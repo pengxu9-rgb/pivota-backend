@@ -5086,9 +5086,39 @@ def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, r
     # B3, accepted as fail-closed refusals (the owner's call): words that begin like money, and 塊 as a counter.
     ("2 円形", True), ("3 円筒", True), ("5 蚊取線香", True), ("2 元気", True), ("1 元旦", True), ("百元店", True),
     ("NT 330ml", True), ("3塊蛋糕", True), ("6塊", True),
+    # P3: currency words in Hangul and katakana, spaced Han words, Han numerals before another country's word.
+    ("100달러", True), ("100 위안", True), ("15000 원화", True), ("100불", True), ("100ドル", True), ("100ウォン", True),
+    ("100ユーロ", True), ("100 美 元", True), ("一百美元", True), ("五千韓元", True), ("100美刀", True), ("100英镑", True),
+    ("3 單 元", False), ("三單元", False),
 ])
 def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
     assert amounts.text_amount_shaped(text) is shaped
+
+
+@pytest.mark.parametrize("probe", ["만 " * 10000, "1美" * 10000, "만 " * 995, "1美" * 995, "1" * 50000])
+def test_outside_usd_every_scan_is_bounded(probe):
+    # P1: no reader runs on unbounded text (one provider answer may be 1 MiB); a longer part is refused unread.
+    import time
+
+    started = time.monotonic()
+    shaped = amounts.text_amount_shaped(probe)
+    assert time.monotonic() - started < 0.5
+    if len(probe) > amounts.TEXT_SCAN_MAX_CHARS:
+        assert shaped is True
+    started = time.monotonic()
+    assert amounts.confirm_card_refused_outside_usd({"items": [probe] * 50}) is True  # over the card cap: refused
+    assert time.monotonic() - started < 0.5
+
+
+def test_outside_usd_prose_over_the_total_cap_is_refused_unread():
+    part = "Your order is on its way. " * 70  # ~1820 characters, no amount
+    assert not amounts.text_amount_shaped(part)
+    assert a2a_rail._text_parts_refused(_text_only(part), None, 5000, "HKD") is False
+    four = _task(*[{"kind": "text", "text": part}] * 4)  # ~7300 characters in all: under the total cap
+    assert a2a_rail._text_parts_refused(four, None, 5000, "HKD") is False
+    five = _task(*[{"kind": "text", "text": part}] * 5)  # each part under its cap, ~9100 in all: refused unread
+    assert a2a_rail._text_parts_refused(five, None, 5000, "HKD") is True
+    assert a2a_rail._text_parts_refused(five, None, 5000, "USD") is False  # USD keeps its own (measured) reading
 
 
 def test_the_relay_carries_a_region_and_postcode_as_the_buyer_gave_them():
