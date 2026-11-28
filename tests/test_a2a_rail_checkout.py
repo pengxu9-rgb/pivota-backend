@@ -5065,6 +5065,12 @@ def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, r
     ("add 2 all", False), ("3 top picks", False), ("Ship to 3 台中市", False), ("香港 2 號", False),
     # A spaced 蚊 is money only when no Han character follows it (蚊帳 a mosquito net, 蚊子街 a street).
     ("1 蚊帳", False), ("No. 5 蚊子街", False), ("100 蚊", True), ("100 蚊 total", True), ("5蚊帳", True),
+    # F3 (before KR / TW / HK go on): 塊 / 块, a spaced bare word before any other Han character, Han numerals, NT.
+    ("330塊", True), ("330 块", True), ("330塊錢", True), ("100 元整", True), ("100 蚊一件", True),
+    ("二百蚊", True), ("港幣一百元", True), ("兩千円", True), ("新台幣三百", True), ("十一円", True),
+    ("NT 330", True), ("NT330", True),
+    ("3-1-2 元麻布", False), ("1 蚊香", False), ("関東一円にお届け", False), ("Darwin NT 0800", False),
+    ("NTUC 5", False), ("3丁目1-2", False),
 ])
 def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
     assert amounts.text_amount_shaped(text) is shaped
