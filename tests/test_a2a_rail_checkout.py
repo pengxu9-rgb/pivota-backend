@@ -5071,6 +5071,21 @@ def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, r
     ("NT 330", True), ("NT330", True),
     ("3-1-2 元麻布", False), ("1 蚊香", False), ("関東一円にお届け", False), ("Darwin NT 0800", False),
     ("NTUC 5", False), ("3丁目1-2", False),
+    # B1: another country's currency word after or before a number.
+    ("100美元", True), ("100 美元", True), ("100韓元", True), ("100 韩元", True), ("15000韓幣", True),
+    ("15000 韓圜", True), ("100日元", True), ("100人民幣", True), ("100欧元", True), ("100澳元", True), ("100加元", True),
+    ("100新加坡元", True), ("100新幣", True), ("100紐元", True), ("100美金", True), ("美金100", True), ("港紙100", True),
+    ("100港紙", True), ("美元 100", True), ("韓元15000", True),
+    ("3單元", False), ("2次元", False), ("公元2026年", False), ("多元 3", False),
+    # B2: Hangul numerals before 원 (a magnitude in the run), and kana yen.
+    ("만원", True), ("만 원", True), ("천원", True), ("오만원", True), ("삼만 오천 원", True), ("만원이에요", True),
+    ("1500 えん", True), ("1500えん", True),
+    ("사원", False), ("구원", False), ("지원 3", False), ("3えんぴつ", False),
+    # Bare Han numerals with no currency word are counts as often as money: not read (the owner's call).
+    ("3萬", False), ("二千五百", False),
+    # B3, accepted as fail-closed refusals (the owner's call): words that begin like money, and 塊 as a counter.
+    ("2 円形", True), ("3 円筒", True), ("5 蚊取線香", True), ("2 元気", True), ("1 元旦", True), ("百元店", True),
+    ("NT 330ml", True), ("3塊蛋糕", True), ("6塊", True),
 ])
 def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
     assert amounts.text_amount_shaped(text) is shaped

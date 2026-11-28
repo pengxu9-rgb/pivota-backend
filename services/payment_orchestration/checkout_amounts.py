@@ -471,6 +471,36 @@ _SPACED_LETTER_CURRENCY_RE = re.compile(
 _HAN_NUMERAL_AMOUNT_RE = re.compile(
     r"(?:(?!一円)" + _HAN_NUMERALS + r"+\s?(?:" + _HAN_PREFIXED_CURRENCY + "|" + _HAN_BARE_CURRENCY + r"))"
     r"|(?:(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)\s?" + _HAN_NUMERALS + r")")
+#: ANOTHER COUNTRY'S CURRENCY WORD after a number, glued or spaced: one to four Han characters, then 元 / 圓 / 圆 / 圜 /
+#: 幣 / 币 ("100美元", "100 韓元", "15000韓幣", "15000 韓圜", "100日元", "100人民幣", "100新加坡元", "100紐元"), and the
+#: colloquial 美金 / 港紙 / 港纸 ("100美金", "100港紙"). Fails closed, except the words in `_NOT_CURRENCY_WORDS`.
+_OTHER_CURRENCY_AFTER_DIGIT_RE = re.compile(
+    r"\d[\d,]*\s*(?P<word>[\u3400-\u9fff]{1,4}?(?:元|圓|圆|圜|幣|币)|美金|港紙|港纸)")
+#: The same words BEFORE a number ("美金100", "港紙 100", "美元 100", "韓元15000").
+_OTHER_CURRENCY_BEFORE_DIGIT_RE = re.compile(
+    r"(?P<word>[\u3400-\u9fff]{1,4}?(?:元|圓|圆|圜|幣|币)|美金|港紙|港纸)[^\d\n]{0,3}\d")
+#: Words that end like a currency word and are not one, by their last two characters: an apartment unit (3單元), a
+#: dimension (2次元), a calendar era (公元2026, 紀元), "plural" (多元).
+_NOT_CURRENCY_WORDS = frozenset({"單元", "单元", "次元", "公元", "紀元", "纪元", "多元"})
+#: An amount in Hangul numerals before 원 ("만원", "만 원", "천원", "오만원", "삼만 오천 원", "만원이에요"): the run must hold
+#: a magnitude (십 / 백 / 천 / 만 / 억), so 사원 (an employee) and 구원 are not read. Fails closed: 만원 (packed full) too.
+_HANGUL_NUMERAL_WON_RE = re.compile(
+    r"(?<![\uac00-\ud7a3])(?=[일이삼사오육칠팔구십백천만억 ]*[십백천만억])[일이삼사오육칠팔구십백천만억]+"
+    r"(?: [일이삼사오육칠팔구십백천만억]+)* ?원")
+#: Yen in kana after a number ("1500 えん", "1500えん"); not えんぴつ (a pencil).
+_KANA_YEN_AFTER_DIGIT_RE = re.compile(r"\d[\d,]*\s*えん(?!ぴつ)")
+
+
+def _other_currency_word(normal: str) -> bool:
+    """Whether `normal` has another country's currency word next to a number (the two patterns above), other than
+    the words in `_NOT_CURRENCY_WORDS`."""
+    for pattern in (_OTHER_CURRENCY_AFTER_DIGIT_RE, _OTHER_CURRENCY_BEFORE_DIGIT_RE):
+        for match in pattern.finditer(normal):
+            if match.group("word")[-2:] not in _NOT_CURRENCY_WORDS:
+                return True
+    return False
+
+
 #: Taiwan's "NT" before a number ("NT 330", "NT330"), upper case only. Not an Australian Northern Territory postcode
 #: ("Darwin NT 0800": NT then 08 and two digits).
 _NT_BEFORE_DIGIT_RE = re.compile(r"(?<![A-Za-z])NT\s*(?!08\d\d(?!\d))\d")
@@ -517,7 +547,8 @@ def text_amount_shaped(text: Any) -> bool:
                     or _SPACED_LETTER_CURRENCY_RE.search(normal) or _LATIN_CURRENCY_WORD_AFTER_DIGIT_RE.search(normal)
                     or _TOTAL_WORD_BEFORE_DIGIT_RE.search(normal) or _HAN_CURRENCY_BEFORE_DIGIT_RE.search(normal)
                     or _MARKET_CODE_ANY_CASE_NEXT_TO_DIGIT_RE.search(normal) or _HAN_NUMERAL_AMOUNT_RE.search(normal)
-                    or _NT_BEFORE_DIGIT_RE.search(normal))
+                    or _NT_BEFORE_DIGIT_RE.search(normal) or _other_currency_word(normal)
+                    or _HANGUL_NUMERAL_WON_RE.search(normal) or _KANA_YEN_AFTER_DIGIT_RE.search(normal))
     except Exception:  # noqa: BLE001 - unreadable text is refused
         return True
 
