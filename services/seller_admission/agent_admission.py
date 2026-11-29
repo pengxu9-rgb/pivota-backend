@@ -2,30 +2,45 @@
 checks right after the answer, and the writer of the agent's own rows. Behind routes/internal_seller_admission.py.
 
 WHAT DECIDES. Whether a stored admission lets a seller be shown is ONE function, migration 304's
-`seller_may_show(selling_domain, brand_key, market, merchant_id) -> (show, tier, reason)`, which calls migration 303's
-`seller_exclusion_for_row` for the exclusion. Nothing here restates either. This module adds only what is the live
+`seller_may_show(selling_domain, brand_key, market, merchant_id) -> (show, tier, reason)` (read here through its
+`seller_may_show_detail`, the same decision with the deciding record's id and origin beside it), which calls migration
+303's `seller_exclusion_for_row` for the exclusion. Nothing here restates either. This module adds only what is the live
 lane's own, in the order Amendment 1 and 2 give:
 
     1-3  exclusion -> held -> withdrawn            seller_may_show; any of them: not shown, nothing written
     4    marketplace host                          held for a person (S5's marketplace list is not built: the known-
                                                    retailer list stands in, as P1's exclusion write already refuses
                                                    those hosts); never shown live, whatever its tier
-    5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written
+    5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written (but an
+                                                   agent's row is not shown while agent writes are not permitted)
     6    this request's live checks                all pass: admitted, a `verified_retailer` row written at once
                                                    (checks_stage 'live', expires decided_at + LIVE_STAGE_TTL);
-                                                   one fails: not shown, nothing written;
-                                                   one cannot be read: a held row, not shown
+                                                   one FAILS or cannot be read: a held row, the failing or unreadable
+                                                   checks named in held_reason (Amendment 1 item 2), not shown.
+                                                   A transient fault at the door is the gateway's skip: no call here,
+                                                   nothing written.
+
+  The live checks are the door's facts (the store answers; prices in the market's currency; the brand listed and in
+  stock) and three the backend reads itself: the seller is not quarantined (services.source_quarantine
+  .is_source_quarantined, on the host and on its registrable domain), not a test merchant
+  (services.test_merchant_policy: its demo storefront-domain prefix, and its excluded merchant ids among the
+  merchant_stores rows of this domain), and on the brand's published seller list for the market. NO BRAND LIST IS
+  STORED ANYWHERE TODAY (no table holds a brand's authorised sellers), so that check is recorded as
+  {check: 'brand_list', source: 'brand_list.not_published', result: 'pass'}: S2 says a verified_retailer is enough
+  where a brand publishes no list. When a store of brand lists exists, this check must read it.
 
   A held or withdrawn row is never shown, even when the live checks pass again (Amendment 2 item 1): the writer never
-  gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one stands.
+  gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one covering it stands.
 
 THE FULL CHECKS (S3's published legal identity, contact details, shipping and returns policies) are reported by the
-gateway after the answer. All found: checks_stage 'full', expires decided_at + AGENT_ADMISSION_MAX_TTL. Any not found:
-withdrawn (withdrawn_by 'agent:full_checks'). Any unreadable (and none not found): held.
+gateway after the answer, with the DECISION TOKEN the admission answered (only its sha256 is stored; a call without
+the matching token is refused). All found: checks_stage 'full', expires decided_at + AGENT_ADMISSION_MAX_TTL. Any not
+found: withdrawn (withdrawn_by 'agent:full_checks'). Any unreadable (and none not found): held.
 
-THE AGENT NEVER TOUCHES A PERSON'S ROW. Every UPDATE here says origin <> 'person', and every write runs in a transaction
-marked `pivota.seller_admission_actor = agent`, in which migration 304's triggers refuse an insert or an update of a
-person's row. A key a person's live row holds is never written by an agent, whatever its tier.
+THE AGENT NEVER TOUCHES A PERSON'S ROW. Every statement here says origin <> 'person'. As DEFENCE IN DEPTH ONLY, every
+write runs in a transaction marked `pivota.seller_admission_actor = agent`, in which migration 304's triggers refuse an
+insert or an update of a person's row: any session can set or omit that mark, so it is not a fence (a real one needs a
+separate database role, out of scope). What binds an agent row is 304's CHECKs and its triggers' unconditional rules.
 
 THE TWO SWITCHES.
   SELLER_ADMISSION_AGENT (env, read per call): off (default; the route answers 404) | report | on.
@@ -33,12 +48,12 @@ THE TWO SWITCHES.
               nothing), with what `on` would have answered beside it.
       on      decides, writes the agent's row, and answers show as decided.
   seller_admission_settings.admission_mode (migration 303, the S12 SELLER_ADMISSION switch, in the database):
-      `on` writes only while that mode permits it: ADMISSION_MODES_PERMITTING_AGENT_WRITES ('report', and phase 3's
-      'enforce_new' and 'enforce' once 303's CHECK is widened). With admission_mode 'off' (303's default) `on`
-      decides but writes nothing, and an admission it cannot write is not shown (reason agent_writes_not_permitted):
-      a seller shown live with no record could never be withdrawn by its full checks. A served tier and every refusal
-      are answered as decided whatever the mode, since they need no write. Today 303's CHECK allows 'off' and
-      'report', so writing is possible once a person sets admission_mode = 'report'.
+      a WIDENING write (an admission, a lapse-and-readmit, the move to 'full') needs that mode to permit agent writes:
+      ADMISSION_MODES_PERMITTING_AGENT_WRITES ('report', and phase 3's 'enforce_new' and 'enforce' once 303's CHECK is
+      widened). A NARROWING write (a hold, a withdrawal) is always made in `on`, whatever the mode. While widening
+      writes are not permitted, an admission is not shown (agent_writes_not_permitted), and neither is a served tier
+      that rests on an agent's own row: only a person's records serve then. Today 303's CHECK allows 'off' and
+      'report', so agent admissions need a person to set admission_mode = 'report'.
 
 THE LOG. One line per call: the mode, the decision's reason and action, whether a row was written, and counts of
 checks passed, failed and unreadable. Never a domain, a brand, a market or an evidence value.
@@ -46,10 +61,13 @@ checks passed, failed and unreadable. Never a domain, a brand, a market or an ev
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -57,7 +75,7 @@ from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Sequence, 
 
 import db.database as _db_core
 from db.database import database
-from services import market_registry
+from services import market_registry, source_quarantine, test_merchant_policy
 from services.seller_admission import exclusions
 from services.seller_admission.brand_key import WILDCARD_BRAND, seller_brand_key
 from services.seller_admission.domain import (
@@ -84,7 +102,7 @@ def agent_mode(env: Optional[Mapping[str, str]] = None) -> str:
     return value if value in (MODE_REPORT, MODE_ON) else MODE_OFF
 
 
-#: migration 303's admission_mode values under which `on` may write an agent row (see the module docstring).
+#: migration 303's admission_mode values under which `on` may make a widening write (see the module docstring).
 ADMISSION_MODES_PERMITTING_AGENT_WRITES = frozenset({"report", "enforce_new", "enforce"})
 
 # ── the record's rules, mirrored from migration 304 ────────────────────────────────────────────────────────
@@ -103,7 +121,7 @@ STAGE_FULL = "full"
 #: The longest an agent's row may stand before it expires: migration 304's CHECK spells the same interval
 #: (interval '30 days'), and tests/test_seller_live_admission.py holds the two equal.
 AGENT_ADMISSION_MAX_TTL = timedelta(days=30)
-#: An admission on the live checks alone, until the full checks report.
+#: An admission on the live checks alone, until the full checks report (304: interval '24 hours').
 LIVE_STAGE_TTL = timedelta(hours=24)
 #: Once the full checks passed.
 FULL_STAGE_TTL = AGENT_ADMISSION_MAX_TTL
@@ -111,14 +129,18 @@ FULL_STAGE_TTL = AGENT_ADMISSION_MAX_TTL
 EVIDENCE_MAX_ITEMS = 16
 EVIDENCE_MAX_BYTES = 4096
 
-#: The transaction-local setting migration 304's triggers read: while it says `agent`, a person's row is never
-#: inserted or updated.
+#: Transaction-local settings migration 304's triggers read (defence in depth only: see the module docstring).
 ACTOR_SETTING = "pivota.seller_admission_actor"
 ACTOR_AGENT = "agent"
+STAGE_SETTING = "pivota.seller_admission_stage_write"
+STAGE_WRITE_FULL = "full"
 
 HELD_BY_LIVE_CHECKS = "agent:live_checks"
 HELD_BY_FULL_CHECKS = "agent:full_checks"
 WITHDRAWN_BY_FULL_CHECKS = "agent:full_checks"
+#: An expired, unheld agent row that is re-admitted lapses first (304 allows this withdrawal only on such a row, and
+#: it alone does not keep the seller down).
+WITHDRAWN_BY_EXPIRY = "agent:expired"
 
 SERVED_TIERS = frozenset({"brand_own", "authorised", "verified_retailer", "established"})
 
@@ -127,6 +149,7 @@ RESULT_FAIL = "fail"
 RESULT_UNREADABLE = "unreadable"
 
 LIVE_CHECKS = ("store_answered", "currency", "brand_listed", "brand_in_stock")
+STANDING_CHECKS = ("not_quarantined", "not_test_merchant", "brand_list")
 FULL_CHECKS = ("legal_identity", "contact", "shipping_policy", "returns_policy")
 
 #: Where each live fact was read, at the seller's own UCP door (the gateway's src/services/liveLane/sellerDoorFacts.js).
@@ -136,22 +159,31 @@ LIVE_CHECK_SOURCES = {
     "brand_listed": "ucp_door.search_catalog",
     "brand_in_stock": "ucp_door.lookup_catalog",
 }
+STANDING_CHECK_SOURCES = {
+    "not_quarantined": "catalog_source_quarantine",
+    "not_test_merchant": "test_merchant_policy",
+    "brand_list": "brand_list.not_published",
+}
 NOT_EXCLUDED_CHECK = "not_excluded"
 NOT_EXCLUDED_SOURCE = "seller_admissions"
 
-# The item shape, as migration 304's seller_admission_agent_evidence_ok spells it.
+# The item shape, as migration 304's seller_admission_agent_evidence_ok spells it. No '%' in a link: percent-encoded
+# text could carry an email address or a query.
 _CHECK_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _SOURCE_TOKEN_RE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
-_SOURCE_LINK_RE = re.compile(r"https?://[a-z0-9.-]+(/[A-Za-z0-9._~%/-]*)?")
+_SOURCE_LINK_RE = re.compile(r"https?://[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?")
 _SOURCE_LINK_MAX = 512
 _READ_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z)?")
 _EVIDENCE_KEYS = ("check", "read_at", "result", "source")
 _RESULTS = (RESULT_PASS, RESULT_FAIL, RESULT_UNREADABLE)
 
+#: The decision token the admission answers: 32 random bytes, base64url. Only its sha256 is stored.
+DECISION_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+
 
 def source_ok(source: Any) -> bool:
-    """A token (`ucp_door.search_catalog`) or an http(s) link with a lower-case host and no user info, port, query or
-    fragment, at most 512 characters."""
+    """A token (`ucp_door.search_catalog`) or an http(s) link with a lower-case host and no user info, port, '%',
+    query or fragment, at most 512 characters."""
     if not isinstance(source, str):
         return False
     if _SOURCE_TOKEN_RE.fullmatch(source):
@@ -200,6 +232,18 @@ def capped_evidence(older: Sequence[Mapping[str, Any]], newer: Sequence[Mapping[
     return kept
 
 
+def new_decision_token() -> Tuple[str, str]:
+    """(token, sha256 hex). The token is answered once; only the digest is stored."""
+    token = secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def token_matches(token: Any, stored_sha256: Optional[str]) -> bool:
+    if not isinstance(token, str) or not DECISION_TOKEN_RE.fullmatch(token) or not stored_sha256:
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), stored_sha256)
+
+
 # ── the input ──────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -213,6 +257,14 @@ class DoorFacts:
     brand_listed: Optional[bool]
     brand_in_stock: Optional[bool]
     read_at: datetime
+
+
+@dataclass(frozen=True)
+class Standing:
+    """What the backend reads itself about the seller: True means the seller IS quarantined / a test merchant."""
+
+    quarantined: bool
+    test_merchant: bool
 
 
 @dataclass(frozen=True)
@@ -238,6 +290,11 @@ class NoDecision(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class TokenRefused(Exception):
+    """The full checks named no admission token, or not the one this row's admission answered. The route answers
+    409 and writes nothing."""
 
 
 class _KeyRefused(Exception):
@@ -289,7 +346,7 @@ class CheckOutcome:
 
 
 def _outcome(results: Sequence[Tuple[str, str, str]], read_at: datetime) -> CheckOutcome:
-    """results: (check, source, result). A failure outranks an unreadable check: a definite no is not a hold."""
+    """results: (check, source, result). A failure outranks an unreadable check in the result; both are named."""
     passed = tuple(c for c, _, r in results if r == RESULT_PASS)
     failed = tuple(c for c, _, r in results if r == RESULT_FAIL)
     unreadable = tuple(c for c, _, r in results if r == RESULT_UNREADABLE)
@@ -304,14 +361,26 @@ def _tri(value: Optional[bool]) -> str:
     return RESULT_PASS if value else RESULT_FAIL
 
 
-def evaluate_live_checks(market: str, facts: DoorFacts) -> CheckOutcome:
-    """Amendment 1's live checks from the door's facts: the store answers; its prices are in the market's currency;
-    the brand is in its own listings and in stock. When the store did not answer, nothing else was read."""
+def _standing_results(standing: Standing) -> List[Tuple[str, str, str]]:
+    return [
+        ("not_quarantined", STANDING_CHECK_SOURCES["not_quarantined"],
+         RESULT_FAIL if standing.quarantined else RESULT_PASS),
+        ("not_test_merchant", STANDING_CHECK_SOURCES["not_test_merchant"],
+         RESULT_FAIL if standing.test_merchant else RESULT_PASS),
+        # No stored brand list exists (module docstring): S2's "no list, a verified_retailer is enough".
+        ("brand_list", STANDING_CHECK_SOURCES["brand_list"], RESULT_PASS),
+    ]
+
+
+def evaluate_live_checks(market: str, facts: DoorFacts, standing: Standing) -> CheckOutcome:
+    """Amendment 1's live checks: the store answers; its prices are in the market's currency; the brand is in its own
+    listings and in stock; the seller is not quarantined or a test merchant; the brand's list (none is stored). When
+    the store did not answer, nothing else at the door was read."""
     expected = market_registry.currency_for(market)
     if not facts.store_answered:
         results = [("store_answered", LIVE_CHECK_SOURCES["store_answered"], RESULT_FAIL)]
         results += [(c, LIVE_CHECK_SOURCES[c], RESULT_UNREADABLE) for c in LIVE_CHECKS[1:]]
-        return _outcome(results, facts.read_at)
+        return _outcome(results + _standing_results(standing), facts.read_at)
     if facts.currency is None:
         currency = RESULT_UNREADABLE
     else:
@@ -322,7 +391,7 @@ def evaluate_live_checks(market: str, facts: DoorFacts) -> CheckOutcome:
         ("brand_listed", LIVE_CHECK_SOURCES["brand_listed"], _tri(facts.brand_listed)),
         ("brand_in_stock", LIVE_CHECK_SOURCES["brand_in_stock"], _tri(facts.brand_in_stock)),
     ]
-    return _outcome(results, facts.read_at)
+    return _outcome(results + _standing_results(standing), facts.read_at)
 
 
 def evaluate_full_checks(checks: Mapping[str, FullCheckFact]) -> CheckOutcome:
@@ -343,11 +412,13 @@ def evaluate_full_checks(checks: Mapping[str, FullCheckFact]) -> CheckOutcome:
 
 @dataclass(frozen=True)
 class MayShow:
-    """seller_may_show's answer."""
+    """seller_may_show_detail's answer: seller_may_show's (show, tier, reason), and the deciding record's origin."""
 
     show: bool
     tier: str
     reason: str
+    record_id: Optional[int] = None
+    origin: Optional[str] = None
 
 
 #: seller_may_show reasons that end the decision before anything of the live lane's own: never shown, never written.
@@ -379,7 +450,7 @@ def decide_live(may: MayShow, *, marketplace: bool, checks: CheckOutcome) -> Dec
             return Decision(ACTION_NONE, True, may.tier, "served_tier")
         return Decision(ACTION_NONE, False, "unverified", "unknown_decision")
     if checks.result == RESULT_FAIL:
-        return Decision(ACTION_NONE, False, "unverified", "live_check_failed")
+        return Decision(ACTION_HOLD, False, "unverified", "live_check_failed")
     if checks.result == RESULT_UNREADABLE:
         return Decision(ACTION_HOLD, False, "unverified", "live_check_unreadable")
     return Decision(ACTION_ADMIT, True, AGENT_TIER, "live_checks_passed")
@@ -402,6 +473,15 @@ def _named(prefix: str, names: Sequence[str]) -> str:
     return f"{prefix}:{','.join(names)}" if names else prefix
 
 
+def held_reason_for(decision: Decision, checks: CheckOutcome) -> str:
+    """held_reason for a hold on the live checks: the marketplace stand-in, or the failing and unreadable checks."""
+    if decision.reason == "marketplace_host":
+        return "marketplace_host"
+    if decision.reason == "live_check_failed":
+        return _named("live_check_failed", checks.failed)
+    return _named("live_check_unreadable", checks.unreadable)
+
+
 # ── the store ──────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -416,28 +496,31 @@ class LiveRow:
     held: bool
     unexpired: bool
     evidence: Tuple[Dict[str, Any], ...]
+    token_sha256: Optional[str] = None
 
 
 _MAY_SHOW_SQL = """
-SELECT show, tier, reason
-FROM seller_may_show(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
+SELECT show, tier, reason, record_id, origin
+FROM seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
 """
 _ADMISSION_MODE_SQL = "SELECT admission_mode FROM seller_admission_settings WHERE id"
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
+_MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'full', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
-       (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence
+       (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence, decision_token_sha256
 FROM seller_admissions
 WHERE selling_domain = :d AND brand_key = :b AND market = :m AND withdrawn_at IS NULL
 FOR UPDATE
 """
+# decided_at and created_at are set by 304's insert trigger (the database's clock), whatever is sent.
 _INSERT_ADMIT_SQL = """
 INSERT INTO seller_admissions (
     selling_domain, brand_key, market, tier, origin, checks_stage, evidence, decided_at, expires_at,
-    created_at, updated_at
+    decision_token_sha256, created_at, updated_at
 ) VALUES (
     :d, :b, :m, 'verified_retailer', :origin, 'live', CAST(:evidence AS JSONB), CURRENT_TIMESTAMP,
-    CURRENT_TIMESTAMP + CAST(:ttl AS INTEGER) * INTERVAL '1 second', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+    CURRENT_TIMESTAMP + CAST(:ttl AS INTEGER) * INTERVAL '1 second', :token_sha, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
 )
 RETURNING id
 """
@@ -452,11 +535,12 @@ INSERT INTO seller_admissions (
 )
 RETURNING id
 """
-_REFRESH_SQL = """
+_EXPIRE_SQL = """
 UPDATE seller_admissions
-SET checks_stage = 'live', evidence = CAST(:evidence AS JSONB), decided_at = CURRENT_TIMESTAMP,
-    expires_at = CURRENT_TIMESTAMP + CAST(:ttl AS INTEGER) * INTERVAL '1 second', updated_at = CURRENT_TIMESTAMP
+SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'agent:expired', withdraw_reason = 'expired',
+    updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL
+  AND expires_at <= CURRENT_TIMESTAMP
 RETURNING id
 """
 _HOLD_SQL = """
@@ -468,8 +552,8 @@ RETURNING id
 """
 _FULL_SQL = """
 UPDATE seller_admissions
-SET checks_stage = 'full', evidence = CAST(:evidence AS JSONB), decided_at = CURRENT_TIMESTAMP,
-    expires_at = CURRENT_TIMESTAMP + CAST(:ttl AS INTEGER) * INTERVAL '1 second', updated_at = CURRENT_TIMESTAMP
+SET checks_stage = 'full', evidence = CAST(:evidence AS JSONB),
+    expires_at = decided_at + CAST(:ttl AS INTEGER) * INTERVAL '1 second', updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL AND checks_stage = 'live'
 RETURNING id
 """
@@ -479,6 +563,11 @@ SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = :by, withdraw_reason = :rea
     evidence = CAST(:evidence AS JSONB), updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL
 RETURNING id
+"""
+# services.test_merchant_policy's domain leg reads merchant_stores the same way; its excluded ids are its own.
+_STORE_MERCHANTS_SQL = """
+SELECT DISTINCT merchant_id FROM merchant_stores
+WHERE lower(coalesce(domain, '')) IN (:host, :domain, :www_domain)
 """
 
 
@@ -518,6 +607,27 @@ class PostgresStore:
             seller_host, brand, exclusions.ExclusionKey(key.selling_domain, key.brand_key))
         return bool(mismatch)
 
+    async def standing(self, seller_host: str, key: SellerKey) -> Standing:
+        """The quarantine and test-merchant checks, with the repo's own predicates. A read that fails is no decision
+        (a transient fault must never become a hold)."""
+        self._require_postgres()
+        host = seller_host.strip().lower().rstrip(".")
+        try:
+            quarantined = any([
+                await source_quarantine.is_source_quarantined(h, None, None, None, None, db=database)
+                for h in (host, key.selling_domain)
+            ])
+            demo = any(h.startswith(test_merchant_policy.DEMO_DOMAIN_PREFIX) for h in (host, key.selling_domain))
+            rows = await database.fetch_all(_STORE_MERCHANTS_SQL, {
+                "host": host, "domain": key.selling_domain, "www_domain": f"www.{key.selling_domain}"})
+            ids = {str(dict(r)["merchant_id"]).strip() for r in rows if dict(r).get("merchant_id")}
+            excluded = await test_merchant_policy.get_excluded_merchant_ids(database) if ids else set()
+        except NoDecision:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the type only; never a value
+            raise NoDecision(f"standing_unreadable:{type(exc).__name__}") from exc
+        return Standing(quarantined=quarantined, test_merchant=demo or bool(ids & excluded))
+
     async def admission_mode(self) -> Optional[str]:
         self._require_postgres()
         row = await database.fetch_one(_ADMISSION_MODE_SQL)
@@ -529,7 +639,9 @@ class PostgresStore:
             _MAY_SHOW_SQL, {"d": key.selling_domain, "b": key.brand_key, "m": key.market, "mid": None})
         if row is None:
             raise NoDecision("decision_function_unavailable")
-        return MayShow(bool(row["show"]), str(row["tier"]), str(row["reason"]))
+        r = dict(row)
+        return MayShow(bool(r["show"]), str(r["tier"]), str(r["reason"]),
+                       int(r["record_id"]) if r["record_id"] is not None else None, r["origin"])
 
     @asynccontextmanager
     async def agent_transaction(self) -> AsyncIterator[None]:
@@ -545,7 +657,7 @@ class PostgresStore:
             return None
         r = dict(row)
         return LiveRow(int(r["id"]), str(r["origin"]), str(r["tier"]), r["checks_stage"], bool(r["held"]),
-                       bool(r["unexpired"]), _evidence_list(r["evidence"]))
+                       bool(r["unexpired"]), _evidence_list(r["evidence"]), r["decision_token_sha256"])
 
     async def _insert(self, sql: str, values: Dict[str, Any]) -> int:
         try:
@@ -555,10 +667,11 @@ class PostgresStore:
                 raise _Concurrent() from exc
             raise
 
-    async def insert_admitted(self, key: SellerKey, origin: str, evidence: Sequence[Mapping[str, Any]]) -> int:
+    async def insert_admitted(self, key: SellerKey, origin: str, evidence: Sequence[Mapping[str, Any]],
+                              token_sha256: str) -> int:
         return await self._insert(_INSERT_ADMIT_SQL, {
             "d": key.selling_domain, "b": key.brand_key, "m": key.market, "origin": origin,
-            "evidence": json.dumps(list(evidence)), "ttl": _ttl_seconds(LIVE_STAGE_TTL)})
+            "evidence": json.dumps(list(evidence)), "ttl": _ttl_seconds(LIVE_STAGE_TTL), "token_sha": token_sha256})
 
     async def insert_held(self, key: SellerKey, origin: str, evidence: Sequence[Mapping[str, Any]], *, by: str,
                           reason: str) -> int:
@@ -566,15 +679,15 @@ class PostgresStore:
             "d": key.selling_domain, "b": key.brand_key, "m": key.market, "origin": origin,
             "evidence": json.dumps(list(evidence)), "ttl": _ttl_seconds(LIVE_STAGE_TTL), "by": by, "reason": reason})
 
-    async def refresh_live(self, row_id: int, evidence: Sequence[Mapping[str, Any]]) -> bool:
-        return await database.fetch_val(_REFRESH_SQL, {
-            "id": row_id, "evidence": json.dumps(list(evidence)), "ttl": _ttl_seconds(LIVE_STAGE_TTL)}) is not None
+    async def expire(self, row_id: int) -> bool:
+        return await database.fetch_val(_EXPIRE_SQL, {"id": row_id}) is not None
 
     async def hold(self, row_id: int, evidence: Sequence[Mapping[str, Any]], *, by: str, reason: str) -> bool:
         return await database.fetch_val(_HOLD_SQL, {
             "id": row_id, "evidence": json.dumps(list(evidence)), "by": by, "reason": reason}) is not None
 
     async def set_full(self, row_id: int, evidence: Sequence[Mapping[str, Any]]) -> bool:
+        await database.fetch_val(_MARK_STAGE_SQL)
         return await database.fetch_val(_FULL_SQL, {
             "id": row_id, "evidence": json.dumps(list(evidence)), "ttl": _ttl_seconds(FULL_STAGE_TTL)}) is not None
 
@@ -602,11 +715,13 @@ def _log(kind: str, mode: str, reason: str, action: str, written: bool, checks: 
 
 
 def _answer(mode: str, show: bool, tier: str, reason: str, checks_stage: Optional[str], *, written: bool,
-            would: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            would: Optional[Dict[str, Any]] = None, decision_token: Optional[str] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {"show": show, "tier": tier, "reason": reason, "checks_stage": checks_stage,
                            "mode": mode, "written": written}
     if would is not None:
         out["would"] = would
+    if decision_token is not None:
+        out["decision_token"] = decision_token
     return out
 
 
@@ -654,7 +769,7 @@ async def run_live_admission(
         decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
 
-    checks = evaluate_live_checks(key.market, facts)
+    checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key))
     marketplace = is_marketplace_stand_in(seller_host, key)
 
     if mode == MODE_REPORT:
@@ -662,20 +777,20 @@ async def run_live_admission(
         _log("live", mode, decision.reason, decision.action, False, checks)
         return _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
                                       STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
-    if not await _writes_permitted(store):
-        decision = decide_live(await store.may_show(key), marketplace=marketplace, checks=checks)
-        if decision.action == ACTION_ADMIT:
-            # An admission that cannot be written is not shown: its full checks could never withdraw it.
-            _log("live", mode, "agent_writes_not_permitted", decision.action, False, checks)
-            return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
-        _log("live", mode, decision.reason, decision.action, False, checks)
-        return _answer(MODE_ON, decision.show, decision.tier, decision.reason, None, written=False)
 
+    widening_permitted = await _writes_permitted(store)
     decision = None
     try:
         async with store.agent_transaction():
-            decision = decide_live(await store.may_show(key), marketplace=marketplace, checks=checks)
-            answer = await _apply_live(store, key, origin, decision, checks)
+            may = await store.may_show(key)
+            decision = decide_live(may, marketplace=marketplace, checks=checks)
+            if not widening_permitted and (decision.action == ACTION_ADMIT or (
+                    decision.show and may.origin != ORIGIN_PERSON)):
+                # An admission that cannot be written is not shown (its full checks could never withdraw it), and an
+                # agent's own row does not serve while agent writes are not permitted. A hold is still made.
+                answer = _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
+            else:
+                answer = await _apply_live(store, key, origin, decision, checks)
     except _Concurrent:
         _log("live", mode, "concurrent_write", decision.action if decision else ACTION_NONE, False, checks)
         return _answer(MODE_ON, False, "unverified", "concurrent_write", None, written=False)
@@ -695,8 +810,7 @@ async def _apply_live(store: Any, key: SellerKey, origin: str, decision: Decisio
         return _answer(MODE_ON, False, row.tier, "held", None, written=False)
 
     if decision.action == ACTION_HOLD:
-        reason = "marketplace_host" if decision.reason == "marketplace_host" else _named(
-            "live_check_unreadable", checks.unreadable)
+        reason = held_reason_for(decision, checks)
         evidence = list(checks.evidence)
         if decision.reason == "marketplace_host":
             evidence = [evidence_item("marketplace_host", "known_retailer_list", checks_read_at(checks), RESULT_FAIL)]
@@ -707,18 +821,16 @@ async def _apply_live(store: Any, key: SellerKey, origin: str, decision: Decisio
         return _answer(MODE_ON, False, "unverified", decision.reason, None, written=held)
 
     # ACTION_ADMIT
-    evidence = list(checks.evidence) + [
-        evidence_item(NOT_EXCLUDED_CHECK, NOT_EXCLUDED_SOURCE, checks_read_at(checks), RESULT_PASS)]
-    if row is None:
-        await store.insert_admitted(key, origin, evidence)
-        return _answer(MODE_ON, True, AGENT_TIER, decision.reason, STAGE_LIVE, written=True)
-    if row.unexpired:
+    if row is not None and row.unexpired:
         # Another request admitted it between seller_may_show and this lock: it is served.
         return _answer(MODE_ON, True, row.tier, "served_tier", row.checks_stage, written=False)
-    refreshed = await store.refresh_live(row.id, evidence)
-    if not refreshed:
+    if row is not None and not await store.expire(row.id):
         return _answer(MODE_ON, False, "unverified", "not_written", None, written=False)
-    return _answer(MODE_ON, True, AGENT_TIER, decision.reason, STAGE_LIVE, written=True)
+    evidence = list(checks.evidence) + [
+        evidence_item(NOT_EXCLUDED_CHECK, NOT_EXCLUDED_SOURCE, checks_read_at(checks), RESULT_PASS)]
+    token, token_sha = new_decision_token()
+    await store.insert_admitted(key, origin, evidence, token_sha)
+    return _answer(MODE_ON, True, AGENT_TIER, decision.reason, STAGE_LIVE, written=True, decision_token=token)
 
 
 def checks_read_at(checks: CheckOutcome) -> datetime:
@@ -736,9 +848,11 @@ async def run_full_checks(
     brand: str,
     market: str,
     checks: Mapping[str, FullCheckFact],
+    decision_token: Any,
     store: Any = None,
 ) -> Dict[str, Any]:
-    """The full checks after the answer, on the agent's live row of this key; in `on`, write the outcome."""
+    """The full checks after the answer, on the agent's live row of this key; in `on`, write the outcome. Raises
+    TokenRefused when the row's admission answered another token (or none)."""
     if mode not in (MODE_REPORT, MODE_ON):
         raise ValueError("the agent admission is off")
     store = store or default_store()
@@ -763,23 +877,23 @@ async def run_full_checks(
     if mode == MODE_REPORT:
         _log("full", mode, verdict, verdict, False, outcome)
         return _report_answer(planned)
-    if not await _writes_permitted(store):
-        _log("full", mode, "agent_writes_not_permitted", verdict, False, outcome)
-        return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
+    widening_permitted = await _writes_permitted(store)
 
     async with store.agent_transaction():
         row = await store.live_row_for_update(key)
-        answer = await _apply_full(store, row, verdict, outcome, planned)
+        answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)
     _log("full", mode, answer["reason"], verdict, answer["written"], outcome)
     return answer
 
 
 async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome: CheckOutcome,
-                      planned: Dict[str, Any]) -> Dict[str, Any]:
+                      planned: Dict[str, Any], decision_token: Any, widening_permitted: bool) -> Dict[str, Any]:
     if row is None:
         return _answer(MODE_ON, False, "unverified", "no_agent_record", None, written=False)
     if row.origin == ORIGIN_PERSON:
         return _answer(MODE_ON, False, "unverified", "person_record_stands", None, written=False)
+    if not token_matches(decision_token, row.token_sha256):
+        raise TokenRefused()
     if row.held:
         return _answer(MODE_ON, False, row.tier, "held", None, written=False)
     if not row.unexpired:
@@ -788,9 +902,12 @@ async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome:
     if verdict == FULL_PASSED:
         if row.checks_stage == STAGE_FULL:
             return _answer(MODE_ON, True, row.tier, "already_full", STAGE_FULL, written=False)
+        if not widening_permitted:
+            return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
         written = await store.set_full(row.id, evidence)
         return {**planned, "written": written} if written else _answer(
             MODE_ON, False, "unverified", "not_written", None, written=False)
+    # Narrowing: made whatever P1's admission_mode says.
     if verdict == FULL_NOT_FOUND:
         written = await store.withdraw(row.id, evidence, by=WITHDRAWN_BY_FULL_CHECKS,
                                        reason=_named(FULL_NOT_FOUND, outcome.failed))

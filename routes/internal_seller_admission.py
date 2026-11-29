@@ -4,7 +4,8 @@
          {request_id, market, seller_host, brand,
           door_facts: {store_answered: bool, currency: str|null, brand_listed: bool|null, brand_in_stock: bool|null,
                        read_at}}
-         -> {show, tier, reason, checks_stage, mode, written[, would]}
+         -> {show, tier, reason, checks_stage, mode, written[, would][, decision_token]}
+         decision_token: only when this call admitted the seller; the full checks must carry it back.
          The live checks of one request, read at the seller's own UCP door by the gateway. null: the door answered but
          that fact could not be read from its answer (held for a person). The backend computes the selling domain and
          the brand key with P1's own functions (services.seller_admission), decides with migration 304's
@@ -12,9 +13,11 @@
 
     POST /internal/sellers/v1/full-checks
          {request_id, market, seller_host, brand,
-          full_checks: {legal_identity, contact, shipping_policy, returns_policy: {found: bool|null, source, read_at}}}
-         -> the same shape. Reported right after the answer. All found: checks_stage 'full'. Any not found: withdrawn.
-         Any unreadable (found null) and none not found: held.
+          full_checks: {legal_identity, contact, shipping_policy, returns_policy: {found: bool|null, source, read_at}},
+          decision_token}
+         -> the same shape. Reported right after the answer, with the decision_token /live-admission answered when it
+         admitted the seller (409 {"error": "decision_token_mismatch"} without the matching one; nothing is written).
+         All found: checks_stage 'full'. Any not found: withdrawn. Any unreadable (found null) and none not found: held.
 
     services/seller_admission/agent_admission.py holds the rules, the order, and how SELLER_ADMISSION_AGENT and
     migration 303's admission_mode work together.
@@ -115,6 +118,8 @@ class FullChecksSet(BaseModel):
 
 class FullChecksBody(_SellerBody):
     full_checks: FullChecksSet
+    # The token /live-admission answered for this row's admission: a call without the matching one is refused (409).
+    decision_token: StrictStr = Field(..., pattern=r"^[A-Za-z0-9_-]{43}$")
 
 
 def _answer(status: int, content: Dict[str, Any]) -> JSONResponse:
@@ -169,6 +174,9 @@ async def _decide(run) -> JSONResponse:
         return _answer(404, {"detail": "Not Found"})
     try:
         result = await run(mode)
+    except agent_admission.TokenRefused:
+        logger.warning("seller_agent_admission: full checks refused (decision token)")
+        return _answer(409, {"error": "decision_token_mismatch"})
     except agent_admission.NoDecision as nothing:
         logger.warning("seller_agent_admission: no decision (%s)", nothing.reason)
         return _answer(503, {"error": "no_decision"})
@@ -204,4 +212,5 @@ async def full_checks(request: Request, caller: AgentContext = Depends(get_agent
         for name, item in ((n, getattr(body.full_checks, n)) for n in agent_admission.FULL_CHECKS)
     }
     return await _decide(lambda mode: agent_admission.run_full_checks(
-        mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, checks=checks))
+        mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, checks=checks,
+        decision_token=body.decision_token))
