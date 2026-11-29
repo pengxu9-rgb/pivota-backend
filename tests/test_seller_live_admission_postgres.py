@@ -72,12 +72,18 @@ KEY = "brand alpha"
 RETAILER = "bigretailer-example.test"
 READ_AT = datetime(2026, 11, 29, 8, 30, 15, tzinfo=timezone.utc)
 
-# merchant_stores is read by raw SQL everywhere in this repo and has no migration of its own: the gate's other files
-# build it the same additive way (tests/test_connection_layer_postgres.py), so this never narrows their copy.
+# merchant_stores is read by raw SQL everywhere in this repo and has no migration of its own, and the gate's files share
+# one throwaway database. A sibling gate (tests/test_squarespace_ledger_postgres.py) builds it with
+# CREATE TABLE IF NOT EXISTS (store_id PRIMARY KEY, merchant_id, platform, domain, status) and adds only its OTHER columns,
+# so whichever file runs first must create at least that shape: a narrower table here left it without `platform` (CI on
+# be#2984). Same CREATE as that file, then additive columns only; never dropped or rebuilt.
 _MERCHANT_STORES_DDL = (
-    "CREATE TABLE IF NOT EXISTS merchant_stores (store_id text)",
+    "CREATE TABLE IF NOT EXISTS merchant_stores (store_id text PRIMARY KEY, merchant_id text, platform text, "
+    "domain text, status text)",
     "ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS merchant_id text",
+    "ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS platform text",
     "ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS domain text",
+    "ALTER TABLE merchant_stores ADD COLUMN IF NOT EXISTS status text",
 )
 _OUR_DOMAINS = (DOMAIN, RETAILER, "pivota-review-demo-x.test", "otherstore.test")
 
