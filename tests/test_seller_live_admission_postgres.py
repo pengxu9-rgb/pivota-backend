@@ -281,8 +281,9 @@ async def test_seller_may_show_calls_p1s_exclusion_lookup_with_the_trimmed_merch
     detail = await db.fetch_val("SELECT prosrc FROM pg_proc WHERE proname = 'seller_may_show_detail'")
     assert "seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, v_merchant)" in detail
     assert "v_merchant text := nullif(btrim(p_merchant_id), '')" in detail
-    # The only other mention of the excluded tier: a lifted exclusion is not a live record that decided again.
-    assert detail.count("tier <> 'excluded'") == 1 and "tier = 'excluded'" not in detail
+    # No other mention of the excluded tier: which withdrawals stay down is seller_admission_withdrawal_stays_down's.
+    assert "tier <> 'excluded'" not in detail and "tier = 'excluded'" not in detail
+    assert "seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)" in detail
     wrapper = await db.fetch_val("SELECT prosrc FROM pg_proc WHERE proname = 'seller_may_show'")
     assert "FROM seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id)" in wrapper
 
@@ -359,11 +360,35 @@ async def test_the_expiry_bounds(db):
     await _refused_by(db, "ck_seller_admissions_origin_agent_live_expiry",
                       _agent_row(expires_at=now + aa.LIVE_STAGE_TTL + timedelta(seconds=2)))
     await _refused_by(db, "ck_seller_admissions_origin_agent_expiry",
-                      _agent_row(checks_stage="full", expires_at=now + aa.AGENT_ADMISSION_MAX_TTL + timedelta(seconds=2)))
-    await _refused_by(db, "ck_seller_admissions_origin_agent_expiry",
                       _agent_row(expires_at=now - timedelta(seconds=5)))
-    await _insert(db, _agent_row(checks_stage="full", expires_at=now + aa.AGENT_ADMISSION_MAX_TTL - timedelta(seconds=5)))
     await _insert(db, _person_row(market="SG", expires_at=now + timedelta(days=400)))  # a person's is not bounded
+    # A full row (reached only through the full checks' flagged update): 30 days and not a second more.
+    rid = await _insert(db, _agent_row(market="JP"))
+    async with db.transaction():
+        await db.fetch_val("SELECT set_config('pivota.seller_admission_stage_write', 'full', true)")
+        with pytest.raises(Exception) as caught:
+            async with db.transaction():
+                await db.execute("UPDATE seller_admissions SET checks_stage = 'full', expires_at = decided_at + "
+                                 "INTERVAL '30 days' + INTERVAL '1 second' WHERE id = :id", {"id": rid})
+        assert "ck_seller_admissions_origin_agent_expiry" in str(caught.value)
+        await db.execute("UPDATE seller_admissions SET checks_stage = 'full', expires_at = decided_at + "
+                         "INTERVAL '30 days' WHERE id = :id", {"id": rid})
+
+
+async def test_an_agent_row_is_inserted_live_only(db):
+    for stage in ("full", None, "partial"):
+        await _refused_by(db, "inserted at checks_stage live only", _agent_row(checks_stage=stage))
+
+
+async def test_the_insert_keeps_the_writers_ttl_on_the_wall_clock(db):
+    rid = await _insert(db, _agent_row(expires_at=_now() + timedelta(hours=10)))
+    row = await _row(db, rid)
+    assert timedelta(hours=10) - timedelta(seconds=2) < row["expires_at"] - row["decided_at"] <= timedelta(hours=10)
+
+
+async def test_an_agent_row_covers_no_merchant_ids(db):
+    await _refused_by(db, "ck_seller_admissions_origin_agent_no_merchant_ids", _agent_row(covered_merchant_ids=["m1"]))
+    await _insert(db, _person_row(covered_merchant_ids=["m1"]))
 
 
 async def test_decided_at_is_bounded_by_the_creation_time(db):
@@ -409,7 +434,14 @@ async def test_the_stage_and_expiry_move_only_live_to_full_in_the_full_checks(db
 
 @pytest.mark.parametrize("over", [{"checks_stage": None}, {"checks_stage": "partial"}])
 async def test_an_agent_row_has_a_checks_stage(db, over):
-    await _refused_by(db, "ck_seller_admissions_origin_checks_stage", _agent_row(**over))
+    """The CHECK itself, with the triggers skipped (the insert trigger refuses these first)."""
+    decided = _now()
+    async with db.transaction():
+        await db.execute("SET LOCAL session_replication_role = replica")
+        with pytest.raises(Exception) as caught:
+            async with db.transaction():
+                await _insert(db, _agent_row(decided_at=decided, created_at=decided, **over))
+    assert "ck_seller_admissions_origin_checks_stage" in str(caught.value)
 
 
 @pytest.mark.parametrize("stage", ["live", "full"])
@@ -709,6 +741,14 @@ async def full_run(token, mode="on", host=HOST, market="US", **over):
 
 
 @pytest.fixture
+def hold_mode(monkeypatch):
+    """LIVE_CHECK_FAIL_ACTION switched to 'hold' (a code edit in real life): the held-row behaviour stays tested."""
+    from services.seller_admission import agent_admission as aa
+
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", "hold")
+
+
+@pytest.fixture
 async def writes(db):
     """P1's admission_mode set to 'report', the mode under which `on` makes widening writes."""
     await db.execute("UPDATE seller_admission_settings SET admission_mode = 'report'")
@@ -769,7 +809,7 @@ async def test_full_checks_without_the_admissions_token_are_refused(writes, toke
     assert await _agent_rows(writes) == before
 
 
-async def test_a_held_row_has_no_token_so_full_checks_on_it_are_refused(writes):
+async def test_a_held_row_has_no_token_so_full_checks_on_it_are_refused(writes, hold_mode):
     from services.seller_admission import agent_admission as aa
 
     await live(brand_in_stock=None)
@@ -802,7 +842,7 @@ async def test_an_unreadable_full_check_holds(writes):
     ({"brand_in_stock": False}, "brand_in_stock"), ({"store_answered": False}, "store_answered"),
     ({"brand_listed": False, "brand_in_stock": None}, "brand_listed"),
 ])
-async def test_a_failing_live_check_writes_a_held_row_naming_it(writes, over, named):
+async def test_a_failing_live_check_writes_a_held_row_naming_it_in_hold_mode(writes, over, named, hold_mode):
     """Amendment 1 item 2: a check that fails is held for a person."""
     out = await live(**over)
     assert (out["show"], out["reason"], out["written"]) == (False, "live_check_failed", True)
@@ -812,7 +852,7 @@ async def test_a_failing_live_check_writes_a_held_row_naming_it(writes, over, na
     assert (again["show"], again["reason"], again["written"]) == (False, "held", False)
 
 
-async def test_an_unreadable_live_check_writes_a_held_row_that_is_never_shown(writes):
+async def test_an_unreadable_live_check_writes_a_held_row_that_is_never_shown_in_hold_mode(writes, hold_mode):
     out = await live(brand_in_stock=None)
     assert (out["show"], out["reason"], out["written"]) == (False, "live_check_unreadable", True)
     [row] = await _agent_rows(writes)
@@ -821,7 +861,7 @@ async def test_an_unreadable_live_check_writes_a_held_row_that_is_never_shown(wr
     assert (again["show"], again["reason"], again["written"]) == (False, "held", False)
 
 
-async def test_a_quarantined_seller_is_held(writes):
+async def test_a_quarantined_seller_is_held_in_hold_mode(writes, hold_mode):
     await writes.execute("INSERT INTO catalog_source_quarantine (match_type, match_value, created_by) "
                          "VALUES ('domain', :d, 'reviewer-a')", {"d": f"www.{DOMAIN}"})
     out = await live()
@@ -831,7 +871,7 @@ async def test_a_quarantined_seller_is_held(writes):
 
 
 @pytest.mark.parametrize("how", ["demo_domain", "known_test_merchant"])
-async def test_a_test_merchant_is_held(writes, how):
+async def test_a_test_merchant_is_held_in_hold_mode(writes, how, hold_mode):
     from services import test_merchant_policy
 
     if how == "demo_domain":
@@ -864,13 +904,123 @@ async def test_an_unreadable_standing_is_no_decision_and_writes_nothing(writes, 
     assert await _count(writes) == 0
 
 
-async def test_a_marketplace_host_is_held_even_when_a_served_tier_covers_it(writes, monkeypatch):
+async def test_a_marketplace_host_is_refused_live_and_a_persons_record_of_it_stays_shown(writes, monkeypatch):
     monkeypatch.setenv("KNOWN_RETAILER_DOMAINS", RETAILER)
     await _insert(writes, _person_row(selling_domain=RETAILER, tier="established", market="*"))
-    out = await live(host=f"https://www.{RETAILER}/")
-    assert (out["show"], out["reason"], out["written"]) == (False, "marketplace_host", True)
-    [row] = await _agent_rows(writes)
-    assert (row["selling_domain"], row["held_reason"]) == (RETAILER, "marketplace_host")
+    for over in ({}, {"currency": None}, {"brand_listed": False}):
+        out = await live(host=f"https://www.{RETAILER}/", **over)
+        assert (out["show"], out["reason"], out["written"]) == (False, "marketplace_host", False)
+    assert await _agent_rows(writes) == []
+    row = dict(await writes.fetch_one(f"SELECT * FROM seller_may_show('{RETAILER}', 'Brand Alpha', 'US', NULL)"))
+    assert row == {"show": True, "tier": "established", "reason": "served_tier"}
+
+
+@pytest.mark.parametrize("over,reason", [
+    ({"currency": "EUR"}, "live_check_failed"), ({"brand_listed": False}, "live_check_failed"),
+    ({"brand_in_stock": False}, "live_check_failed"), ({"store_answered": False}, "live_check_failed"),
+    ({"currency": None}, "live_check_unreadable"), ({"brand_in_stock": None}, "live_check_unreadable")])
+async def test_a_failed_live_check_writes_no_row_by_default(writes, over, reason):
+    """The owner's decision (2026-11-29): refused in the answer; the row count is unchanged and no row is held."""
+    from services.seller_admission import agent_admission as aa
+
+    assert aa.LIVE_CHECK_FAIL_ACTION == "refuse"
+    await _insert(writes, _person_row(market="SG", tier="established"))
+    before = await _count(writes)
+    out = await live(**over)
+    assert (out["show"], out["reason"], out["written"]) == (False, reason, False)
+    assert await _count(writes) == before
+    assert await writes.fetch_val("SELECT COUNT(*) FROM seller_admissions WHERE held_at IS NOT NULL") == 0
+    assert (await live())["reason"] == "live_checks_passed"  # nothing was held: a later passing read admits
+
+
+async def test_an_agent_insert_is_refused_while_a_live_exclusion_covers_it(db):
+    await _insert(db, _person_row(tier="excluded", market="*", brand_key="*"))
+    with pytest.raises(Exception) as caught:
+        await _insert(db, _agent_row())
+    assert "a live exclusion covers" in str(caught.value)
+    await _insert(db, _agent_row(selling_domain="otherstore.test"))
+
+
+async def test_a_withdrawn_rows_key_and_tier_never_move(db):
+    """Moving a withdrawn row's key would let a refused agent insert through."""
+    rid = await _insert(db, _person_row(withdrawn_at=_now(), withdrawn_by="reviewer-a", withdraw_reason="retired"))
+    for column, value in (("selling_domain", "otherstore.test"), ("brand_key", "brand beta"), ("market", "SG"),
+                          ("tier", "established")):
+        await _update_refused(db, f"UPDATE seller_admissions SET {column} = :v WHERE id = :id", {"v": value, "id": rid},
+                              "withdrawal is final")
+    with pytest.raises(Exception) as caught:
+        await _insert(db, _agent_row())
+    assert "withdrawn or is held" in str(caught.value)
+
+
+async def test_a_withdrawal_that_began_before_an_agent_insert_still_outranks_it(db):
+    """Session A opens its transaction at T0; session B admits the seller and commits at T1; then A withdraws a covering
+    person row. withdrawn_at is the wall clock under the lock (after T1), not A's transaction start (T0), so the agent row
+    reads as decided BEFORE the withdrawal and does not undo it."""
+    import asyncpg
+
+    person = await _insert(db, _person_row(brand_key="*", market="*", tier="established",
+                                           decided_at=_now() - timedelta(days=10)))
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    a = await asyncpg.connect(url)
+    b = await asyncpg.connect(url)
+    try:
+        tx = a.transaction()
+        await tx.start()
+        await a.fetchval("SELECT now()")  # A's transaction start is T0
+        await asyncio.sleep(0.2)
+        now = _now()
+        await b.execute(
+            "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence, "
+            "decided_at, expires_at) VALUES ($1, $2, 'US', 'verified_retailer', 'lane_request', 'live', $3::jsonb, $4, $5)",
+            DOMAIN, KEY, json.dumps([item()]), now, now + timedelta(hours=23))
+        await asyncio.sleep(0.2)
+        await a.execute("UPDATE seller_admissions SET withdrawn_at = now(), withdrawn_by = 'reviewer-a', "
+                        "withdraw_reason = 'retired' WHERE id = $1", person)
+        await tx.commit()
+    finally:
+        await a.close()
+        await b.close()
+    withdrawn = await db.fetch_val("SELECT withdrawn_at FROM seller_admissions WHERE id = :id", {"id": person})
+    decided = await db.fetch_val("SELECT decided_at FROM seller_admissions WHERE origin <> 'person'")
+    assert withdrawn > decided
+    row = dict(await db.fetch_one("SELECT * FROM seller_may_show('examplestore.test', 'Brand Alpha', 'US', NULL)"))
+    assert row == {"show": False, "tier": "established", "reason": "withdrawn"}
+
+
+async def test_an_agent_rows_decision_time_is_the_wall_clock_at_the_insert_not_the_transaction_start(db):
+    async with db.transaction():
+        started = await db.fetch_val("SELECT now()")
+        await asyncio.sleep(0.4)
+        rid = await _insert(db, _agent_row())
+    row = await _row(db, rid)
+    assert row["decided_at"] - started >= timedelta(milliseconds=350), (started, row["decided_at"])
+    assert row["created_at"] == row["decided_at"]
+
+
+async def test_a_held_lock_makes_the_writer_answer_no_decision_quickly(writes):
+    """The writer's lock_timeout: a seller whose lock another session holds is no decision, not a wait."""
+    import asyncpg
+    import time
+
+    from services.seller_admission import agent_admission as aa
+
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    a = await asyncpg.connect(url)
+    try:
+        tx = a.transaction()
+        await tx.start()
+        await a.execute("SELECT pg_advisory_xact_lock(hashtextextended('seller_admission:' || $1, 0))", DOMAIN)
+        started = time.monotonic()
+        with pytest.raises(aa.NoDecision) as caught:
+            await live()
+        assert caught.value.reason == "lock_timeout"
+        assert time.monotonic() - started < 3
+        await tx.rollback()
+    finally:
+        await a.close()
+    assert await _count(writes) == 0
+    assert (await live())["written"] is True  # once the lock is free
 
 
 async def test_an_excluded_seller_is_not_shown_and_nothing_is_written(writes):
@@ -880,7 +1030,7 @@ async def test_an_excluded_seller_is_not_shown_and_nothing_is_written(writes):
     assert await _agent_rows(writes) == []
 
 
-async def test_a_persons_row_is_never_written_and_its_tier_never_changed(writes):
+async def test_a_persons_row_is_never_written_and_its_tier_never_changed(writes, hold_mode):
     person = await _insert(writes, _person_row(tier="unverified"))
     before = await _row(writes, person)
     for over in ({}, {"currency": None}, {"brand_listed": False}):
@@ -931,6 +1081,18 @@ async def test_a_served_person_tier_is_shown_and_nothing_is_written(writes):
     assert await _agent_rows(writes) == []
 
 
+async def test_an_expired_rows_failed_full_checks_still_withdraw_it_so_it_is_not_readmitted(writes):
+    import hashlib
+
+    token = "u" * 43
+    await _plant_expired_agent(writes, decision_token_sha256=hashlib.sha256(token.encode()).hexdigest())
+    out = await full_run(token, contact=False)
+    assert (out["reason"], out["written"]) == ("full_check_not_found", True)
+    again = await live()
+    assert (again["show"], again["reason"], again["written"]) == (False, "withdrawn", False)
+    assert len(await _agent_rows(writes)) == 1
+
+
 async def test_an_expired_agent_row_lapses_and_a_fresh_one_is_admitted(writes):
     import hashlib
 
@@ -964,8 +1126,12 @@ async def test_widening_writes_wait_for_p1s_mode_and_narrowing_ones_do_not(db):
     assert await db.fetch_val("SELECT admission_mode FROM seller_admission_settings") == "off"
     out = await live()
     assert (out["show"], out["reason"], out["written"]) == (False, "agent_writes_not_permitted", False)
-    held = await live(currency=None)  # a hold is narrowing: made whatever the mode
-    assert (held["reason"], held["written"]) == ("live_check_unreadable", True)
+    token = "w" * 43
+    import hashlib
+    rid = await _insert(db, _agent_row(market="AU", decision_token_sha256=hashlib.sha256(token.encode()).hexdigest()))
+    held = await full_run(token, market="AU", contact=None)  # a hold is narrowing: made whatever the mode
+    assert (held["reason"], held["written"]) == ("full_check_unreadable", True)
+    assert (await _row(db, rid))["held_by"] == "agent:full_checks"
     await _insert(db, _person_row(tier="established", market="SG"))
     assert (await live(market="SG", currency="SGD"))["reason"] == "served_tier"  # a person's record still serves
 
@@ -1021,7 +1187,7 @@ async def test_every_statement_of_the_writer_prepares(db):
     from services.seller_admission import agent_admission as aa
 
     statements = {n: v for n, v in vars(aa).items() if n.endswith("_SQL") and isinstance(v, str)}
-    assert set(statements) == {"_MAY_SHOW_SQL", "_ADMISSION_MODE_SQL", "_MARK_AGENT_SQL", "_MARK_STAGE_SQL",
+    assert set(statements) == {"_MAY_SHOW_SQL", "_ADMISSION_MODE_SQL", "_MARK_AGENT_SQL", "_MARK_STAGE_SQL", "_LOCK_TIMEOUT_SQL",
                                "_LIVE_ROW_FOR_UPDATE_SQL", "_INSERT_ADMIT_SQL", "_INSERT_HELD_SQL", "_EXPIRE_SQL",
                                "_HOLD_SQL", "_FULL_SQL", "_WITHDRAW_SQL", "_STORE_MERCHANTS_SQL"}
     bind = re.compile(r"(?<![:\w]):([a-zA-Z_][a-zA-Z0-9_]*)")
@@ -1078,6 +1244,20 @@ async def client(writes, monkeypatch):
     app.include_router(route.router)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
+
+
+@pytest.mark.parametrize("facts_over", [{"brand_listed": False}, {"currency": "EUR"}, {"brand_in_stock": None}])
+async def test_a_failed_live_check_writes_nothing_through_the_route(client, writes, monkeypatch, facts_over):
+    monkeypatch.setenv("SELLER_ADMISSION_AGENT", "on")
+    body = {"request_id": "req_pg_2", "market": "US", "seller_host": HOST, "brand": BRAND,
+            "door_facts": {"store_answered": True, "currency": "USD", "brand_listed": True, "brand_in_stock": True,
+                           "read_at": "2026-11-29T08:30:15Z", **facts_over}}
+    before = await _count(writes)
+    res = await client.post("/internal/sellers/v1/live-admission", json=body, headers={"X-API-Key": GATEWAY_KEY})
+    assert res.status_code == 200
+    assert (res.json()["show"], res.json()["written"]) == (False, False)
+    assert await _count(writes) == before
+    assert await writes.fetch_val("SELECT COUNT(*) FROM seller_admissions WHERE held_at IS NOT NULL") == 0
 
 
 async def test_the_route_decides_and_writes_in_on_and_hides_in_off(client, writes, monkeypatch):

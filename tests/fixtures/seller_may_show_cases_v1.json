@@ -891,6 +891,155 @@
         "tier": "unverified",
         "reason": "no_served_tier"
       }
+    },
+    {
+      "name": "a_later_non_served_row_does_not_let_an_older_agent_row_undo_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "unverified",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "established",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "the_latest_withdrawal_governs_a_served_row_between_two_withdrawals",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "established",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_later_expired_served_row_does_not_undo_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "expired": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_later_served_person_row_serves_over_an_older_agent_row_and_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
     }
   ]
 }
