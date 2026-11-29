@@ -1,0 +1,293 @@
+-- 303: THE SELLER ADMISSION RECORD AND ITS KEYS (ADR-033 phase 1, S1, S2, S4, S12; Amendment 3).
+--
+-- ONE RECORD PER (SELLING DOMAIN, BRAND KEY, MARKET), and at most one LIVE record per key: a record is
+-- live until `withdrawn_at` is set. The record holds the tier (S2), the evidence with its source and the
+-- date it was read, the reviewer, the owner's go and an expiry. It also carries the merchant ids it covers,
+-- because a seed or offer row with no domain is looked up by its merchant id (S6).
+--
+--   selling_domain  the storefront's registrable domain, in exactly the form `seller_registrable_domain`
+--                   below gives (a CHECK holds it, with IS NOT DISTINCT FROM so a value with no
+--                   registrable domain fails it rather than passing as NULL). The code copy is
+--                   services/seller_admission/domain.seller_registrable_domain.
+--   brand_key       `seller_brand_key` below, or '*' for every brand. Only `excluded` and `established` may
+--                   carry '*' (S1). The code copy is services/seller_admission/brand_key.seller_brand_key.
+--   market          '*' or a two-letter market code, upper case. An `excluded` record carries '*' in
+--                   phase 1 (Amendment 3 item 1): the stored product view, row trust, public pages and the
+--                   product feed hold one row per product for all markets, so they cannot hide a seller
+--                   in one market only.
+--
+-- RECORDS ARE NEVER DELETED. A record is withdrawn (`withdrawn_at`, `withdrawn_by`, `withdraw_reason`, and
+-- the owner's go for the lift in `withdraw_owner_go_ref`); the trigger refuses DELETE and TRUNCATE.
+--
+-- THE KEYS HAVE DATABASE COPIES, because phase 3's entry rule and the exclusion mark are database rules
+-- (S6) and a trigger cannot call Python. The SQL functions below are copies of the Python ones, held
+-- together by tests/fixtures/seller_admission_key_cases_v1.json: the SQLite suite runs every case through
+-- the Python copy (tests/test_seller_admission_keys.py), the Postgres dialect gate through these
+-- (tests/test_seller_admission_m1_postgres.py). The public-suffix set and the generic second-level labels
+-- are spelled once each below, between `set:begin` and `set:end` markers, and the SQLite suite compares
+-- them with the Python sets and a pinned digest.
+--
+-- LOWER CASE, NOT CASE FOLDING (Amendment 3 item 7): `seller_brand_key` is NFKC then lower(). Postgres
+-- before 18 has no case folding. Python's str.lower differs from a per-letter lower() in two places, and
+-- both are spelled out so the result does not depend on the collation provider: U+0130 (capital I with
+-- dot above) becomes 'i' + U+0307, and a capital sigma after a letter and not before one becomes the
+-- final sigma. lower() itself still follows the database's LC_CTYPE: ADR-033 says staging's locale and
+-- collation provider are checked against production's before this copy is relied on, and the admin
+-- write refuses a key on which the two copies disagree.
+--
+-- `seller_admission_settings` is the SELLER_ADMISSION switch of S12, held in the database because a trigger
+-- cannot read a service's environment. Exactly one row. Its mode is 'off' or 'report' here; phase 3 widens
+-- the CHECK, so `enforce_new` cannot be set by a data edit. Nothing reads it yet: Amendment 3 item 4 says
+-- the entry rule's report trigger is created when the mode goes to 'report', after phase 2.
+--
+-- `seller_exclusion_for_row` is the lookup phase 3's exclusion mark will call: the id of the live
+-- `excluded` record that covers a row, or NULL. Nothing calls it in this migration.
+--
+-- NOTHING HERE CHANGES SERVING. No trigger is put on external_product_seeds, catalog_offers or
+-- catalog_products (that is phase 1's P3), and no reader consults these tables yet.
+--
+-- THESE TABLES HAVE NO STARTUP HEAL, ON PURPOSE (schema-guard-exempt: no startup heal; a gated one-off
+-- builds them). Production does not run db/migrations/ at boot, and this file is applied there once, by
+-- hand, as a gated one-off after its PR has merged. Nothing in db/schema_guard creates these tables or
+-- functions, so a deploy never builds them ahead of that run. Until it has run, the admin exclusion route
+-- (routes/admin_seller_exclusions.py, dark behind SELLER_EXCLUSION_WRITE) cannot write. New, empty tables.
+
+-- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
+-- services.seller_identity.etld1 over brand_claim_service.normalize_host, then
+-- seller_identity._plausible_registrable. Step by step, as the Python does it:
+--   x.strip().rstrip('.')                      (str.strip: Python's whitespace set, spelled out)
+--   normalize_host: strip, lower, the netloc of a URL (urllib's rule: a scheme of letters, digits,
+--                   '+', '-', '.', starting with a letter, then '//'; the netloc ends at '/', '?' or '#';
+--                   a netloc with '[' or ']' never yields a registrable), else the text before the first
+--                   '/'; then the text after the last '@', before the first ':'; one leading 'www.' off
+--   etld1:          no '.' -> none; three or more labels whose last two are a curated suffix -> the last
+--                   three labels; else the last two
+--   plausible:      the first label of the result is not a generic second-level label
+CREATE OR REPLACE FUNCTION seller_registrable_domain(p_value text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+DECLARE
+    ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
+        || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
+        || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
+        || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
+    v text;
+    colon int;
+    rest text;
+    labels int;
+    reg text;
+BEGIN
+    v := rtrim(btrim(p_value, ws), '.');
+    v := lower(btrim(v, ws));
+    IF strpos(v, '://') > 0 THEN
+        -- urllib.parse.urlsplit removes tab, CR and LF anywhere before it parses.
+        v := replace(replace(replace(v, chr(9), ''), chr(10), ''), chr(13), '');
+        colon := strpos(v, ':');
+        rest := v;
+        IF colon > 1 AND substr(v, 1, colon - 1) ~ '^[a-z][a-z0-9+.-]*$' THEN
+            rest := substr(v, colon + 1);
+        END IF;
+        IF left(rest, 2) = '//' THEN
+            v := substring(substr(rest, 3) from '^[^/?#]*');
+        ELSE
+            v := '';
+        END IF;
+        IF strpos(v, '[') > 0 OR strpos(v, ']') > 0 THEN
+            RETURN NULL;
+        END IF;
+    ELSE
+        v := split_part(v, '/', 1);
+    END IF;
+    v := regexp_replace(v, '^.*@', '');
+    v := split_part(v, ':', 1);
+    IF left(v, 4) = 'www.' THEN
+        v := substr(v, 5);
+    END IF;
+    IF v = '' OR strpos(v, '.') = 0 THEN
+        RETURN NULL;
+    END IF;
+    labels := length(v) - length(replace(v, '.', '')) + 1;
+    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (
+        -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
+        ARRAY[
+            'myshopify.com', 'shopify.com', 'wixsite.com', 'bigcartel.com', 'squarespace.com',
+            'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
+            'co.kr', 'or.kr', 'ne.kr', 'go.kr',
+            'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
+            'com.au', 'net.au', 'org.au',
+            'com.br', 'com.cn', 'com.hk', 'com.mx', 'com.my', 'com.ph', 'com.sg', 'com.tr', 'com.tw',
+            'co.id', 'co.il', 'co.in', 'co.nz', 'co.th', 'co.za'
+        ]
+        -- public-suffix set:end
+    ) THEN
+        reg := substring(v from '[^.]*\.[^.]*\.[^.]*$');
+    ELSE
+        reg := substring(v from '[^.]*\.[^.]*$');
+    END IF;
+    IF split_part(reg, '.', 1) = ANY (
+        -- generic second-level labels set:begin (services.seller_identity._GENERIC_SECOND_LEVEL_LABELS)
+        ARRAY['com', 'co', 'net', 'org', 'edu', 'gov', 'ac', 'or', 'ne', 'mil', 'int', 'gob']
+        -- generic second-level labels set:end
+    ) THEN
+        RETURN NULL;
+    END IF;
+    RETURN reg;
+END;
+$fn$;
+
+-- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
+-- services.seller_admission.brand_key.seller_brand_key: the trade mark sign removed, NFKC, then
+-- services.catalog_identity.normalize_brand (strip, lower, ® and ™ removed, '(r)' and '(tm)' removed,
+-- trailing company-suffix tokens popped, whitespace collapsed); '' -> NULL.
+CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+DECLARE
+    ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
+        || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
+        || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
+        || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
+    t text;
+    tokens text[];
+    n int;
+BEGIN
+    t := normalize(replace(p_raw, chr(8482), ''), NFKC);
+    t := btrim(t, ws);
+    IF t = '' THEN
+        RETURN NULL;
+    END IF;
+    -- Where Python's str.lower is not a per-letter map (see the header).
+    t := replace(t, chr(304), 'i' || chr(775));
+    t := regexp_replace(t, '(?<=[[:alpha:]])' || chr(931) || '(?![[:alpha:]])', chr(962), 'g');
+    t := lower(t);
+    t := replace(replace(t, chr(174), ''), chr(8482), '');
+    t := regexp_replace(t, '[' || ws || ']*\((r|tm)\)[' || ws || ']*', ' ', 'g');
+    t := btrim(t, ws);
+    IF t = '' THEN
+        RETURN NULL;
+    END IF;
+    tokens := regexp_split_to_array(t, '[' || ws || ']+');
+    n := coalesce(array_length(tokens, 1), 0);
+    WHILE n > 0 AND rtrim(tokens[n], '.,') = ANY (
+        -- brand suffix tokens set:begin (services.catalog_identity._BRAND_SUFFIX_TOKENS, each rstrip('.,'))
+        ARRAY['inc', 'llc', 'ltd', 'corp', 'co', 'company', chr(174), chr(8482), '(r)', '(tm)']
+        -- brand suffix tokens set:end
+    ) LOOP
+        n := n - 1;
+    END LOOP;
+    IF n = 0 THEN
+        RETURN NULL;
+    END IF;
+    t := btrim(regexp_replace(array_to_string(tokens[1:n], ' '), '[' || ws || ']+', ' ', 'g'), ws);
+    RETURN nullif(t, '');
+END;
+$fn$;
+
+-- ── the record ─────────────────────────────────────────────────────────────────────────────────────────
+-- Postgres tests CHECKs in name order, so each name says which rule a refused row broke first.
+CREATE TABLE IF NOT EXISTS seller_admissions (
+    id BIGSERIAL PRIMARY KEY,
+    selling_domain TEXT NOT NULL
+        CONSTRAINT ck_seller_admissions_domain_is_registrable
+        CHECK (selling_domain IS NOT DISTINCT FROM seller_registrable_domain(selling_domain)),
+    brand_key TEXT NOT NULL
+        CONSTRAINT ck_seller_admissions_brand_key_nonempty CHECK (brand_key <> ''),
+    market TEXT NOT NULL
+        CONSTRAINT ck_seller_admissions_market CHECK (market = '*' OR market ~ '^[A-Z]{2}$'),
+    tier TEXT NOT NULL
+        CONSTRAINT ck_seller_admissions_tier CHECK (tier IN (
+            'brand_own', 'authorised', 'verified_retailer', 'established', 'unverified', 'excluded')),
+    covered_merchant_ids TEXT[] NOT NULL DEFAULT '{}',
+    -- Each item: {"source": ..., "read_at": "YYYY-MM-DD", ...}. The writer checks the items.
+    evidence JSONB NOT NULL DEFAULT '[]'::jsonb
+        CONSTRAINT ck_seller_admissions_evidence_is_array CHECK (jsonb_typeof(evidence) = 'array'),
+    reviewer TEXT,
+    owner_go_ref TEXT,
+    decided_at TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ,
+    withdrawn_at TIMESTAMPTZ,
+    withdrawn_by TEXT,
+    withdraw_reason TEXT,
+    withdraw_owner_go_ref TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- The brand key is the database copy's own form, so a key the two copies spell differently cannot be
+    -- stored (Amendment 3 item 7). seller_brand_key is idempotent on its own output. IS NOT DISTINCT FROM,
+    -- not '=': a value the function maps to NULL ('inc', '') must fail the CHECK, and '=' would pass it.
+    CONSTRAINT ck_seller_admissions_brand_key_normal_form
+        CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM seller_brand_key(brand_key)),
+    -- S1: only `excluded` and `established` may carry the wildcard brand.
+    CONSTRAINT ck_seller_admissions_wildcard_brand_tier
+        CHECK (brand_key <> '*' OR tier IN ('excluded', 'established')),
+    -- Amendment 3 item 1: an exclusion covers every market in phase 1.
+    CONSTRAINT ck_seller_admissions_excluded_every_market
+        CHECK (tier <> 'excluded' OR market = '*'),
+    -- A withdrawal says who withdrew it and why.
+    CONSTRAINT ck_seller_admissions_withdrawal_complete
+        CHECK (withdrawn_at IS NULL OR (withdrawn_by IS NOT NULL AND withdraw_reason IS NOT NULL))
+);
+
+-- One live record per key.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_seller_admissions_live_key
+    ON seller_admissions (selling_domain, brand_key, market)
+    WHERE withdrawn_at IS NULL;
+
+-- The live exclusions: a handful of rows, so an EXISTS over them stays cheap on every write it guards.
+CREATE INDEX IF NOT EXISTS ix_seller_admissions_live_exclusions
+    ON seller_admissions (selling_domain, brand_key)
+    WHERE tier = 'excluded' AND withdrawn_at IS NULL;
+
+-- ── the switch (S12 SELLER_ADMISSION) ───────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS seller_admission_settings (
+    id BOOLEAN PRIMARY KEY DEFAULT TRUE
+        CONSTRAINT ck_seller_admission_settings_one_row CHECK (id),
+    -- Phase 3 widens this CHECK to admit 'enforce_new' and 'enforce'; until then a data edit cannot set them.
+    admission_mode TEXT NOT NULL DEFAULT 'off'
+        CONSTRAINT ck_seller_admission_settings_mode CHECK (admission_mode IN ('off', 'report')),
+    cutoff_at TIMESTAMPTZ,
+    marking BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_by TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
+
+-- ── never deleted ──────────────────────────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION refuse_seller_admission_delete() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    RAISE EXCEPTION '% rows are never deleted (ADR-033): withdraw a record instead', TG_TABLE_NAME;
+END;
+$fn$;
+
+DROP TRIGGER IF EXISTS seller_admissions_never_deleted ON seller_admissions;
+CREATE TRIGGER seller_admissions_never_deleted
+    BEFORE DELETE OR TRUNCATE ON seller_admissions
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_seller_admission_delete();
+
+DROP TRIGGER IF EXISTS seller_admission_settings_never_deleted ON seller_admission_settings;
+CREATE TRIGGER seller_admission_settings_never_deleted
+    BEFORE DELETE OR TRUNCATE ON seller_admission_settings
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_seller_admission_delete();
+
+-- ── seller_exclusion_for_row(domain, brand, market, merchant_id) ─────────────────────────────────────────
+-- The id of the live `excluded` record covering a stored row, or NULL. The row's domain decides when it
+-- has a registrable domain; a row whose domain is missing or yields none is looked up by its merchant id
+-- among the ids a record covers (S6). Brand: the row's key or the wildcard. Market: the row's market or
+-- the wildcard. Several matches: the lowest id, so the answer never depends on a plan.
+CREATE OR REPLACE FUNCTION seller_exclusion_for_row(
+    p_domain text, p_brand text, p_market text, p_merchant_id text
+) RETURNS bigint
+LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
+    SELECT a.id
+    FROM seller_admissions a
+    WHERE a.tier = 'excluded'
+      AND a.withdrawn_at IS NULL
+      AND CASE
+            WHEN seller_registrable_domain(p_domain) IS NOT NULL
+                THEN a.selling_domain = seller_registrable_domain(p_domain)
+            ELSE p_merchant_id IS NOT NULL AND p_merchant_id = ANY (a.covered_merchant_ids)
+          END
+      AND a.brand_key IN (coalesce(seller_brand_key(p_brand), '*'), '*')
+      AND a.market IN (coalesce(upper(btrim(p_market)), '*'), '*')
+    ORDER BY a.id
+    LIMIT 1
+$fn$;

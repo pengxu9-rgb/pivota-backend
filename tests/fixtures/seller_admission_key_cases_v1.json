@@ -1,0 +1,407 @@
+{
+  "about": "ADR-033 S1 key cases, shared by the Python key functions (services/seller_admission), their database copies (migration 303) and the gateway twin. Invented names only. Do not edit by hand without updating the digest pinned in tests/test_seller_admission_keys.py.",
+  "version": 1,
+  "brand_keys": [
+    {
+      "name": "latin_plain",
+      "raw": "Brand Alpha",
+      "key": "brand alpha",
+      "note": "lower case"
+    },
+    {
+      "name": "latin_upper",
+      "raw": "BRAND ALPHA",
+      "key": "brand alpha",
+      "note": "lower case"
+    },
+    {
+      "name": "whitespace_runs_and_edges",
+      "raw": "  Brand \t Alpha\n",
+      "key": "brand alpha",
+      "note": "str.strip and split: tab and newline are whitespace"
+    },
+    {
+      "name": "no_break_space",
+      "raw": "Brand\u00a0Alpha",
+      "key": "brand alpha",
+      "note": "NFKC maps U+00A0 to a space"
+    },
+    {
+      "name": "ideographic_space",
+      "raw": "Brand\u3000Alpha",
+      "key": "brand alpha",
+      "note": "NFKC maps U+3000 to a space"
+    },
+    {
+      "name": "registered_sign",
+      "raw": "Brand Alpha\u00ae",
+      "key": "brand alpha",
+      "note": "the registered sign is removed"
+    },
+    {
+      "name": "trade_mark_sign",
+      "raw": "Brand Alpha\u2122",
+      "key": "brand alpha",
+      "note": "removed BEFORE NFKC, which would spell it TM"
+    },
+    {
+      "name": "trade_mark_sign_mid_word",
+      "raw": "Brand\u2122 Alpha",
+      "key": "brand alpha",
+      "note": "removed wherever it stands"
+    },
+    {
+      "name": "parenthesised_r",
+      "raw": "Brand Alpha (R)",
+      "key": "brand alpha",
+      "note": "(r) after lower case"
+    },
+    {
+      "name": "parenthesised_tm_mid",
+      "raw": "Brand (TM) Alpha",
+      "key": "brand alpha",
+      "note": "(tm) anywhere"
+    },
+    {
+      "name": "fullwidth_letters_and_parenthesised_r",
+      "raw": "\uff22\uff52\uff41\uff4e\uff44 \uff21\uff4c\uff50\uff48\uff41\uff08\uff32\uff09",
+      "key": "brand alpha",
+      "note": "NFKC folds fullwidth forms, then (r) is removed"
+    },
+    {
+      "name": "ligature",
+      "raw": "Brand \ufb01ne",
+      "key": "brand fine",
+      "note": "NFKC expands the fi ligature"
+    },
+    {
+      "name": "suffix_inc",
+      "raw": "Brand Alpha Inc.",
+      "key": "brand alpha",
+      "note": "trailing company suffix"
+    },
+    {
+      "name": "suffix_chain",
+      "raw": "Brand Alpha Co., Ltd.",
+      "key": "brand alpha",
+      "note": "suffixes popped from the end, one after another"
+    },
+    {
+      "name": "suffix_company_llc_corp",
+      "raw": "Brand Alpha Company LLC Corp",
+      "key": "brand alpha",
+      "note": "every listed suffix"
+    },
+    {
+      "name": "suffix_only_at_the_end",
+      "raw": "Co Brand Alpha",
+      "key": "co brand alpha",
+      "note": "a suffix token that is not trailing stays"
+    },
+    {
+      "name": "suffix_alone_is_empty",
+      "raw": "Inc.",
+      "key": null,
+      "note": "nothing left: no key"
+    },
+    {
+      "name": "marks_alone_are_empty",
+      "raw": "\u00ae\u2122",
+      "key": null,
+      "note": "nothing left: no key"
+    },
+    {
+      "name": "empty",
+      "raw": "",
+      "key": null,
+      "note": "no key"
+    },
+    {
+      "name": "whitespace_alone",
+      "raw": " \t ",
+      "key": null,
+      "note": "no key"
+    },
+    {
+      "name": "not_a_string",
+      "raw": null,
+      "key": null,
+      "note": "no key"
+    },
+    {
+      "name": "accent_kept",
+      "raw": "Brand Cr\u00e8me",
+      "key": "brand cr\u00e8me",
+      "note": "accents stay: an unaccented spelling is another key until ADR-032 aliases join them"
+    },
+    {
+      "name": "accent_decomposed_composes",
+      "raw": "Brand Cre\u0300me",
+      "key": "brand cr\u00e8me",
+      "note": "NFKC composes e + combining grave"
+    },
+    {
+      "name": "german_sharp_s",
+      "raw": "Alpha Stra\u00dfe",
+      "key": "alpha stra\u00dfe",
+      "note": "lower case keeps sharp s; case folding would give ss"
+    },
+    {
+      "name": "german_capital_sharp_s",
+      "raw": "ALPHA STRA\u1e9eE",
+      "key": "alpha stra\u00dfe",
+      "note": "capital sharp s lower-cases to sharp s"
+    },
+    {
+      "name": "turkish_dotted_capital_i",
+      "raw": "Brand \u0130ota",
+      "key": "brand i\u0307ota",
+      "note": "str.lower gives i + combining dot above; the SQL copy spells this out"
+    },
+    {
+      "name": "turkish_dotless_small_i",
+      "raw": "Brand \u0131ota",
+      "key": "brand \u0131ota",
+      "note": "dotless i has no lower-case change"
+    },
+    {
+      "name": "greek_final_sigma",
+      "raw": "\u0391\u039b\u03a6\u0391\u03a3",
+      "key": "\u03b1\u03bb\u03c6\u03b1\u03c2",
+      "note": "a capital sigma ending a word lower-cases to the final sigma"
+    },
+    {
+      "name": "greek_sigma_starting_a_word",
+      "raw": "\u03a3\u0391\u039b\u03a6\u0391",
+      "key": "\u03c3\u03b1\u03bb\u03c6\u03b1",
+      "note": "not after a letter: the ordinary sigma"
+    },
+    {
+      "name": "greek_final_sigma_two_words",
+      "raw": "\u0391\u039b\u03a6\u0391\u03a3 \u0392\u0397\u03a4\u0391\u03a3",
+      "key": "\u03b1\u03bb\u03c6\u03b1\u03c2 \u03b2\u03b7\u03c4\u03b1\u03c2",
+      "note": "each word's last sigma"
+    },
+    {
+      "name": "greek_small_sigma_kept",
+      "raw": "\u03b1\u03bb\u03c6\u03b1\u03c3",
+      "key": "\u03b1\u03bb\u03c6\u03b1\u03c3",
+      "note": "lower case never rewrites a small sigma"
+    },
+    {
+      "name": "korean",
+      "raw": "\uc54c\ud30c \ube0c\ub79c\ub4dc",
+      "key": "\uc54c\ud30c \ube0c\ub79c\ub4dc",
+      "note": "a non-Latin name keeps its letters"
+    },
+    {
+      "name": "japanese_halfwidth_katakana",
+      "raw": "\uff8c\uff9e\uff97\uff9d\uff84\uff9e\uff71\uff99\uff8c\uff67",
+      "key": "\u30d6\u30e9\u30f3\u30c9\u30a2\u30eb\u30d5\u30a1",
+      "note": "NFKC folds halfwidth katakana and its voicing marks"
+    },
+    {
+      "name": "chinese",
+      "raw": "\u54c1\u724c\u963f\u5c14\u6cd5",
+      "key": "\u54c1\u724c\u963f\u5c14\u6cd5",
+      "note": "a non-Latin name keeps its letters"
+    },
+    {
+      "name": "cyrillic_with_suffix",
+      "raw": "\u0411\u0440\u0435\u043d\u0434 \u0410\u043b\u044c\u0444\u0430 Inc",
+      "key": "\u0431\u0440\u0435\u043d\u0434 \u0430\u043b\u044c\u0444\u0430",
+      "note": "lower case and suffix stripping on a Cyrillic name"
+    }
+  ],
+  "domains": [
+    {
+      "name": "bare",
+      "raw": "examplestore.test",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": ""
+    },
+    {
+      "name": "upper_case",
+      "raw": "ExampleStore.TEST",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "lower case"
+    },
+    {
+      "name": "surrounding_space",
+      "raw": "  examplestore.test  ",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "str.strip"
+    },
+    {
+      "name": "trailing_dot",
+      "raw": "examplestore.test.",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "a fully qualified name's dot"
+    },
+    {
+      "name": "www",
+      "raw": "www.examplestore.test",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "one leading www. removed"
+    },
+    {
+      "name": "subdomain",
+      "raw": "shop.examplestore.test",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "the last two labels"
+    },
+    {
+      "name": "https_url_with_path_query_fragment",
+      "raw": "https://shop.examplestore.test/products/alpha?x=1#top",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "the URL's host"
+    },
+    {
+      "name": "upper_case_url",
+      "raw": "HTTPS://WWW.ExampleStore.TEST/",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": ""
+    },
+    {
+      "name": "url_with_userinfo_and_port",
+      "raw": "https://user@examplestore.test:8443/",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "user info and port removed"
+    },
+    {
+      "name": "url_query_without_path",
+      "raw": "https://examplestore.test?x=1",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "the host ends at ?"
+    },
+    {
+      "name": "host_with_port",
+      "raw": "examplestore.test:8443",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "port removed"
+    },
+    {
+      "name": "host_with_path",
+      "raw": "examplestore.test/products/alpha",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "text before the first /"
+    },
+    {
+      "name": "scheme_without_slashes",
+      "raw": "mailto:shop@examplestore.test",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "no ://: the text after the last @"
+    },
+    {
+      "name": "not_a_scheme",
+      "raw": "not a url://examplestore.test",
+      "registrable": null,
+      "international": false,
+      "note": "an invalid scheme: urllib finds no host"
+    },
+    {
+      "name": "bracketed_host",
+      "raw": "http://[2001:db8::1]/",
+      "registrable": null,
+      "international": false,
+      "note": "a bracketed address never yields a registrable domain"
+    },
+    {
+      "name": "platform_tenant",
+      "raw": "brand-alpha.myshopify.com",
+      "registrable": "brand-alpha.myshopify.com",
+      "international": false,
+      "note": "a storefront platform's tenant is its own registrable domain"
+    },
+    {
+      "name": "platform_tenant_subdomain",
+      "raw": "shop.brand-alpha.myshopify.com",
+      "registrable": "brand-alpha.myshopify.com",
+      "international": false,
+      "note": "three labels under a curated suffix"
+    },
+    {
+      "name": "platform_suffix_alone",
+      "raw": "myshopify.com",
+      "registrable": "myshopify.com",
+      "international": false,
+      "note": "etld1 keeps a curated two-label suffix given alone; pinned as it is today"
+    },
+    {
+      "name": "curated_country_suffix",
+      "raw": "shop.examplestore.co.uk",
+      "registrable": "examplestore.co.uk",
+      "international": false,
+      "note": "three labels under a curated suffix"
+    },
+    {
+      "name": "curated_country_suffix_alone",
+      "raw": "co.uk",
+      "registrable": null,
+      "international": false,
+      "note": "a registry suffix is never a seller"
+    },
+    {
+      "name": "uncurated_country_domain",
+      "raw": "examplestore.com.vn",
+      "registrable": null,
+      "international": false,
+      "note": "etld1 gives the bare suffix com.vn; the plausibility check refuses it"
+    },
+    {
+      "name": "uncurated_country_domain_deeper",
+      "raw": "shop.examplestore.com.vn",
+      "registrable": null,
+      "international": false,
+      "note": "an uncurated country suffix yields no registrable domain at any depth"
+    },
+    {
+      "name": "bare_tld",
+      "raw": "com",
+      "registrable": null,
+      "international": false,
+      "note": "one label"
+    },
+    {
+      "name": "empty",
+      "raw": "",
+      "registrable": null,
+      "international": false,
+      "note": ""
+    },
+    {
+      "name": "not_a_string",
+      "raw": null,
+      "registrable": null,
+      "international": false,
+      "note": ""
+    },
+    {
+      "name": "international_unicode",
+      "raw": "b\u00fccher-alpha.example",
+      "registrable": "b\u00fccher-alpha.example",
+      "international": true,
+      "note": "kept in Unicode here; refused for an exclusion in phase 1"
+    },
+    {
+      "name": "international_punycode",
+      "raw": "shop.xn--bcher-alpha-9ya.example",
+      "registrable": "xn--bcher-alpha-9ya.example",
+      "international": true,
+      "note": "an xn-- label"
+    }
+  ]
+}

@@ -1,0 +1,425 @@
+"""Migration 303 (ADR-033 phase 1: the seller admission record and its keys) on the PRODUCTION dialect.
+
+Picked up by .github/workflows/postgres-dialect-gate.yml through the `tests/test_*_postgres.py` glob. What only
+Postgres can show:
+
+  * MIGRATION 303 IS THE ONLY BUILDER. The tables have no startup heal; the schema production gets is exactly
+    this file, applied the way the migration runner splits it. It applies twice, and its down file reverts it.
+  * EVERY CHECK, one bad field at a time, including "an exclusion carries the wildcard market" (Amendment 3
+    item 1) and the setting refusing 'enforce_new'. One live record per key. DELETE and TRUNCATE refused.
+  * THE SQL KEY FUNCTIONS agree with every case in tests/fixtures/seller_admission_key_cases_v1.json, the file
+    the Python copies are held to by tests/test_seller_admission_keys.py.
+  * seller_exclusion_for_row: domain, merchant-id fallback, brand wildcard, market wildcard, withdrawn records
+    ignored, lowest id first.
+  * The exclusion write's own statements, and its key check against the SQL copies (Amendment 3 item 7).
+
+This suite drops and rebuilds migration 303's objects, so it runs only against a throwaway database:
+
+    DATABASE_URL=postgresql://postgres@localhost:5432/pivota_seller_admission_m1_test \\
+        .venv/bin/python -m pytest tests/test_seller_admission_m1_postgres.py
+
+THIS MODULE MUST NOT IMPORT `main` (the gate runs every `*_postgres.py` in one process).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+_IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
+
+pytestmark = pytest.mark.skipif(
+    not _IS_PG,
+    reason="needs a Postgres DATABASE_URL: this is the production-dialect gate; see the module docstring",
+)
+
+_REPO = Path(__file__).resolve().parents[1]
+_MIGRATION = _REPO / "db/migrations/303_seller_admissions.sql"
+_DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
+_CASES = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text(encoding="utf-8"))
+_SAFE_DB_MARKERS = ("dialect_check", "_test", "test_")
+_FUNCTIONS = ("seller_registrable_domain", "seller_brand_key", "seller_exclusion_for_row",
+              "refuse_seller_admission_delete")
+
+
+def _assert_throwaway_database() -> None:
+    dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
+    if not any(marker in dbname for marker in _SAFE_DB_MARKERS):
+        pytest.skip(f"refusing to drop migration 303's tables in database {dbname!r}: throwaway databases only")
+
+
+async def _apply(path: Path) -> None:
+    from db.database import database
+    from db.sql_migrations import split_statements
+
+    for statement in split_statements(path.read_text("utf-8")):
+        await database.execute(statement)
+
+
+@pytest.fixture
+async def m303():
+    """Migration 303, freshly applied: the down file first, so every test starts from empty tables (the
+    never-deleted trigger refuses the DELETE a fixture would otherwise use). Left applied afterwards."""
+    from db.database import database
+
+    _assert_throwaway_database()
+    was_connected = database.is_connected
+    if not was_connected:
+        await database.connect()
+    await _apply(_DOWN)
+    await _apply(_MIGRATION)
+    yield database
+    if not was_connected and database.is_connected:
+        await database.disconnect()
+
+
+async def _insert(db, *, domain="examplestore.test", brand="brand alpha", market="*", tier="excluded",
+                  merchants=None, evidence="[]", **extra) -> int:
+    columns = {
+        "selling_domain": domain, "brand_key": brand, "market": market, "tier": tier,
+        "covered_merchant_ids": merchants or [], "evidence": evidence, **extra,
+    }
+    names = ", ".join(columns)
+    params = ", ".join(
+        "CAST(:evidence AS JSONB)" if k == "evidence" else
+        "CAST(:covered_merchant_ids AS TEXT[])" if k == "covered_merchant_ids" else
+        f":{k}"
+        for k in columns
+    )
+    return int(await db.fetch_val(f"INSERT INTO seller_admissions ({names}) VALUES ({params}) RETURNING id", columns))
+
+
+async def _refused_by(db, constraint: str, **fields) -> None:
+    with pytest.raises(Exception) as caught:
+        await _insert(db, **fields)
+    assert constraint in str(caught.value), str(caught.value)
+
+
+# ── the migration ────────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303):
+    await _apply(_MIGRATION)  # a second apply is a no-op, not an error
+    rows = await m303.fetch_all(
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'seller_admissions' ORDER BY ordinal_position")
+    assert [(r["column_name"], r["data_type"], r["is_nullable"]) for r in rows] == [
+        ("id", "bigint", "NO"),
+        ("selling_domain", "text", "NO"),
+        ("brand_key", "text", "NO"),
+        ("market", "text", "NO"),
+        ("tier", "text", "NO"),
+        ("covered_merchant_ids", "ARRAY", "NO"),
+        ("evidence", "jsonb", "NO"),
+        ("reviewer", "text", "YES"),
+        ("owner_go_ref", "text", "YES"),
+        ("decided_at", "timestamp with time zone", "YES"),
+        ("expires_at", "timestamp with time zone", "YES"),
+        ("withdrawn_at", "timestamp with time zone", "YES"),
+        ("withdrawn_by", "text", "YES"),
+        ("withdraw_reason", "text", "YES"),
+        ("withdraw_owner_go_ref", "text", "YES"),
+        ("created_at", "timestamp with time zone", "NO"),
+        ("updated_at", "timestamp with time zone", "NO"),
+    ]
+    settings = await m303.fetch_all("SELECT id, admission_mode, cutoff_at, marking FROM seller_admission_settings")
+    assert [dict(r) for r in settings] == [{"id": True, "admission_mode": "off", "cutoff_at": None, "marking": False}]
+
+
+async def test_the_key_functions_are_immutable_and_the_lookup_stable(m303):
+    rows = await m303.fetch_all(
+        "SELECT proname, CAST(provolatile AS TEXT) AS provolatile FROM pg_proc WHERE proname IN "
+        "('seller_registrable_domain', 'seller_brand_key', 'seller_exclusion_for_row')")
+    assert {r["proname"]: r["provolatile"] for r in rows} == {
+        "seller_registrable_domain": "i", "seller_brand_key": "i", "seller_exclusion_for_row": "s"}
+
+
+async def test_the_down_file_reverts_it(m303):
+    await _insert(m303)
+    await _apply(_DOWN)
+    tables = await m303.fetch_all(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
+        "AND table_name IN ('seller_admissions', 'seller_admission_settings')")
+    assert tables == []
+    functions = await m303.fetch_all(
+        "SELECT proname FROM pg_proc WHERE proname = ANY(CAST(:names AS TEXT[]))", {"names": list(_FUNCTIONS)})
+    assert functions == []
+    await _apply(_MIGRATION)  # and it builds again from nothing
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
+
+
+# ── the CHECKs, one bad field each ───────────────────────────────────────────────────────────────────────
+
+
+async def test_a_valid_exclusion_and_a_valid_market_record_are_stored(m303):
+    await _insert(m303)
+    await _insert(m303, domain="otherstore.test", brand="*", tier="established", market="US")
+
+
+async def test_an_empty_brand_key_is_refused(m303):
+    await _refused_by(m303, "ck_seller_admissions_brand_key_nonempty", brand="")
+
+
+@pytest.mark.parametrize("brand", ["Brand Alpha", "brand alpha inc", "inc", " brand alpha"])
+async def test_a_brand_key_not_in_the_database_copys_form_is_refused(m303, brand):
+    await _refused_by(m303, "ck_seller_admissions_brand_key_normal_form", brand=brand)
+
+
+@pytest.mark.parametrize("domain", ["shop.examplestore.test", "ExampleStore.test", "www.examplestore.test",
+                                    "examplestore.com.vn", "com", ""])
+async def test_a_selling_domain_not_in_registrable_form_is_refused(m303, domain):
+    await _refused_by(m303, "ck_seller_admissions_domain_is_registrable", domain=domain)
+
+
+@pytest.mark.parametrize("market", ["us", "USA", "", "U"])
+async def test_a_market_that_is_not_two_capitals_or_the_wildcard_is_refused(m303, market):
+    await _refused_by(m303, "ck_seller_admissions_market", market=market, tier="established")
+
+
+async def test_an_unknown_tier_is_refused(m303):
+    await _refused_by(m303, "ck_seller_admissions_tier", tier="trusted")
+
+
+@pytest.mark.parametrize("tier", ["brand_own", "authorised", "verified_retailer", "unverified"])
+async def test_the_wildcard_brand_is_only_for_excluded_and_established(m303, tier):
+    await _refused_by(m303, "ck_seller_admissions_wildcard_brand_tier", brand="*", tier=tier)
+
+
+async def test_an_exclusion_covers_every_market(m303):
+    """Amendment 3 item 1."""
+    await _refused_by(m303, "ck_seller_admissions_excluded_every_market", market="US")
+
+
+async def test_evidence_is_a_list(m303):
+    await _refused_by(m303, "ck_seller_admissions_evidence_is_array", evidence='{"source": "x"}')
+
+
+async def test_a_withdrawal_names_who_and_why(m303):
+    from datetime import datetime, timezone
+
+    await _refused_by(m303, "ck_seller_admissions_withdrawal_complete",
+                      withdrawn_at=datetime(2026, 11, 29, tzinfo=timezone.utc))
+
+
+async def test_the_setting_refuses_enforce_new_and_holds_one_row(m303):
+    await m303.execute("UPDATE seller_admission_settings SET admission_mode = 'report'")
+    for mode in ("enforce_new", "enforce", "on"):
+        with pytest.raises(Exception) as caught:
+            await m303.execute("UPDATE seller_admission_settings SET admission_mode = :m", {"m": mode})
+        assert "ck_seller_admission_settings_mode" in str(caught.value)
+    with pytest.raises(Exception) as caught:
+        await m303.execute("INSERT INTO seller_admission_settings (id) VALUES (FALSE)")
+    assert "ck_seller_admission_settings_one_row" in str(caught.value)
+    with pytest.raises(Exception):
+        await m303.execute("INSERT INTO seller_admission_settings (id) VALUES (TRUE)")
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admission_settings")) == 1
+
+
+# ── one live record per key; never deleted ───────────────────────────────────────────────────────────────
+
+
+async def test_one_live_record_per_key(m303):
+    first = await _insert(m303)
+    with pytest.raises(Exception) as caught:
+        await _insert(m303)
+    assert "ux_seller_admissions_live_key" in str(caught.value)
+    await m303.execute(
+        "UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'r', withdraw_reason = 'w' "
+        "WHERE id = :id", {"id": first})
+    second = await _insert(m303)  # the key is free once the first is withdrawn
+    await m303.execute(
+        "UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'r', withdraw_reason = 'w' "
+        "WHERE id = :id", {"id": second})
+    await _insert(m303)  # withdrawn records may share a key
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 3
+    # Another brand, or the wildcard, is another key.
+    await _insert(m303, brand="brand beta")
+    await _insert(m303, brand="*")
+
+
+@pytest.mark.parametrize("statement", [
+    "DELETE FROM seller_admissions",
+    "DELETE FROM seller_admissions WHERE id = -1",
+    "TRUNCATE seller_admissions",
+    "DELETE FROM seller_admission_settings",
+    "TRUNCATE seller_admission_settings",
+])
+async def test_records_are_never_deleted(m303, statement):
+    await _insert(m303)
+    with pytest.raises(Exception) as caught:
+        await m303.execute(statement)
+    assert "never deleted" in str(caught.value)
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 1
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admission_settings")) == 1
+
+
+# ── the SQL key functions, over the shared case file ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("case", _CASES["brand_keys"], ids=[c["name"] for c in _CASES["brand_keys"]])
+async def test_sql_brand_key_agrees_with_the_case_file(m303, case):
+    got = await m303.fetch_val("SELECT seller_brand_key(CAST(:raw AS TEXT))", {"raw": case["raw"]})
+    assert got == case["key"]
+    if case["key"] is not None:
+        again = await m303.fetch_val("SELECT seller_brand_key(CAST(:raw AS TEXT))", {"raw": case["key"]})
+        assert again == case["key"], "the CHECK on brand_key needs the function idempotent"
+
+
+@pytest.mark.parametrize("case", _CASES["domains"], ids=[c["name"] for c in _CASES["domains"]])
+async def test_sql_registrable_domain_agrees_with_the_case_file(m303, case):
+    got = await m303.fetch_val("SELECT seller_registrable_domain(CAST(:raw AS TEXT))", {"raw": case["raw"]})
+    assert got == case["registrable"]
+
+
+# ── seller_exclusion_for_row ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _for_row(db, domain, brand, market, merchant):
+    return await db.fetch_val(
+        "SELECT seller_exclusion_for_row(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))",
+        {"d": domain, "b": brand, "m": market, "mid": merchant})
+
+
+async def test_for_row_matches_on_the_rows_registrable_domain_and_brand_key(m303):
+    rid = await _insert(m303, domain="examplestore.test", brand="brand alpha")
+    assert await _for_row(m303, "https://www.shop.ExampleStore.test/p/1", "BRAND ALPHA Inc.", "US", "m1") == rid
+    assert await _for_row(m303, "examplestore.test", "Brand Beta", "US", "m1") is None
+    assert await _for_row(m303, "otherstore.test", "Brand Alpha", "US", "m1") is None
+    assert await _for_row(m303, "examplestore.test", None, "US", "m1") is None, "a row with no brand key is not 'brand alpha'"
+
+
+async def test_for_row_wildcard_brand_covers_every_brand_and_none(m303):
+    rid = await _insert(m303, domain="examplestore.test", brand="*")
+    for brand in ("Brand Alpha", "Brand Beta", None, ""):
+        assert await _for_row(m303, "examplestore.test", brand, "US", None) == rid
+
+
+async def test_for_row_wildcard_market_covers_every_market_and_none(m303):
+    rid = await _insert(m303)
+    for market in ("US", "sg", " JP ", None, ""):
+        assert await _for_row(m303, "examplestore.test", "Brand Alpha", market, None) == rid
+
+
+async def test_for_row_falls_back_to_the_merchant_id_when_the_row_has_no_registrable_domain(m303):
+    rid = await _insert(m303, domain="examplestore.test", merchants=["merch_a", "merch_b"])
+    for domain in (None, "", "examplestore.com.vn"):
+        assert await _for_row(m303, domain, "Brand Alpha", "US", "merch_b") == rid
+        assert await _for_row(m303, domain, "Brand Alpha", "US", "merch_c") is None
+        assert await _for_row(m303, domain, "Brand Alpha", "US", None) is None
+    # A row whose domain resolves is judged by its domain, not by a covered merchant id.
+    assert await _for_row(m303, "otherstore.test", "Brand Alpha", "US", "merch_a") is None
+
+
+async def test_for_row_ignores_withdrawn_records_and_other_tiers(m303):
+    rid = await _insert(m303)
+    await _insert(m303, domain="examplestore.test", brand="brand alpha", tier="established", market="US")
+    assert await _for_row(m303, "examplestore.test", "Brand Alpha", "US", None) == rid
+    await m303.execute(
+        "UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'r', withdraw_reason = 'w' "
+        "WHERE id = :id", {"id": rid})
+    assert await _for_row(m303, "examplestore.test", "Brand Alpha", "US", None) is None
+
+
+async def test_for_row_answers_the_lowest_id_when_several_match(m303):
+    low = await _insert(m303, brand="*")
+    await _insert(m303, brand="brand alpha")
+    assert await _for_row(m303, "examplestore.test", "Brand Alpha", "US", None) == low
+
+
+# ── the exclusion write's statements on Postgres ─────────────────────────────────────────────────────────
+
+_BIND = re.compile(r"(?<![:\w]):([a-zA-Z_][a-zA-Z0-9_]*)")
+
+
+async def test_every_postgres_statement_of_the_exclusion_module_prepares(m303):
+    import asyncpg
+
+    from services.seller_admission import exclusions
+
+    statements = {
+        name: value for name, value in vars(exclusions).items()
+        if name.endswith("_SQL") or name.endswith("_SQL_POSTGRES")
+        if isinstance(value, str)
+    }
+    reads_other_tables = {"_SEED_CANDIDATES_SQL_POSTGRES", "_OFFER_CANDIDATES_SQL", "_PRODUCT_CANDIDATES_SQL",
+                          "_LINK_CANDIDATES_SQL_POSTGRES", "_A2A_OPEN_CANDIDATES_SQL", "_REAP_OPEN_CANDIDATES_SQL"}
+    ours = {name: sql for name, sql in statements.items() if name not in reads_other_tables}
+    assert set(ours) == {"_LIVE_RECORD_SQL", "_DB_KEYS_SQL", "_INSERT_SQL_POSTGRES", "_LIFT_SQL", "_RECORD_SQL"}
+    conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    failures = []
+    try:
+        for name, sql in sorted(ours.items()):
+            order: list = []
+
+            def positional(match):
+                if match.group(1) not in order:
+                    order.append(match.group(1))
+                return f"${order.index(match.group(1)) + 1}"
+
+            try:
+                await conn.prepare(_BIND.sub(positional, sql))
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+    finally:
+        await conn.close()
+    # The candidate reads plan against the full migrated schema in tests/test_repo_sql_prepare_postgres.py;
+    # this shared gate database may hold narrower copies of those tables.
+    assert not failures, "\n".join(failures)
+
+
+async def test_write_then_lift_on_postgres_with_the_database_key_check(m303, monkeypatch):
+    from services.seller_admission import exclusions
+
+    key = exclusions.exclusion_key("https://www.ExampleStore.test/", "BRAND ALPHA Inc.")
+    assert await exclusions._database_keys_agree("https://www.ExampleStore.test/", "BRAND ALPHA Inc.", key) is None
+    touched = await exclusions.count_touched(key)
+    result = await exclusions.write_exclusion(
+        domain="https://www.ExampleStore.test/", brand="BRAND ALPHA Inc.",
+        evidence=[{"source": "https://www.example.com/notice", "read_at": "2026-11-28"}],
+        owner_go_ref="owner-go-2026-11-29-a", confirm_counts=touched["counts"], requested_by_brand=False,
+        reviewer="reviewer-a@example.com",
+    )
+    row = dict(await m303.fetch_one("SELECT * FROM seller_admissions WHERE id = :id", {"id": result["record_id"]}))
+    assert (row["selling_domain"], row["brand_key"], row["market"], row["tier"]) == (
+        "examplestore.test", "brand alpha", "*", "excluded")
+    evidence = row["evidence"] if isinstance(row["evidence"], list) else json.loads(row["evidence"])
+    assert evidence == [{"read_at": "2026-11-28", "source": "https://www.example.com/notice"}]
+    assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) == result["record_id"]
+
+    with pytest.raises(exclusions.ExclusionRefused) as caught:
+        await exclusions.write_exclusion(
+            domain="examplestore.test", brand="Brand Alpha", evidence=[{"source": "s", "read_at": "2026-11-28"}],
+            owner_go_ref="owner-go-b", confirm_counts=touched["counts"], requested_by_brand=False, reviewer="r",
+        )
+    assert caught.value.code == "live_record_exists"
+
+    lifted = await exclusions.lift_exclusion(
+        record_id=result["record_id"], owner_go_ref="owner-go-lift", reason="lifted", actor="reviewer-a@example.com")
+    assert lifted["withdraw_owner_go_ref"] == "owner-go-lift"
+    assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) is None
+
+
+async def test_a_key_the_database_spells_differently_is_refused(m303):
+    """Amendment 3 item 7, with a real disagreement: the database copy is replaced, for this test, by one that
+    keeps a trailing company suffix; the fixture's down-and-up restores the real one for the next test."""
+    from services.seller_admission import exclusions
+
+    await m303.execute(
+        "CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS "
+        "$fn$ SELECT nullif(lower(btrim(p_raw)), '') $fn$")
+    with pytest.raises(exclusions.ExclusionRefused) as caught:
+        await exclusions.write_exclusion(
+            domain="examplestore.test", brand="Brand Alpha Inc", evidence=[{"source": "s", "read_at": "2026-11-28"}],
+            owner_go_ref="owner-go-a", confirm_counts={}, requested_by_brand=False, reviewer="r",
+        )
+    assert caught.value.code == "key_mismatch_database"
+    assert caught.value.detail["mismatch"]["brand_key"] == {"code": "brand alpha", "database": "brand alpha inc"}
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
