@@ -181,6 +181,9 @@ on:
       # tests/test_agent_run_condition_postgres.py star-imports every case from this file, which the
       # `_postgres` glob does not match; same reason as above.
       - "tests/test_agent_run_condition.py"
+      # tests/test_identity_lane_memberships_postgres.py star-imports every case from this file, which the
+      # `_postgres` glob does not match; same reason as above.
+      - "tests/test_identity_lane_memberships.py"
       - "requirements.txt"
       - "requirements-dev.txt"
       - ".github/workflows/postgres-dialect-gate.yml"

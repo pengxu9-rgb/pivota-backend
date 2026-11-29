@@ -148,6 +148,7 @@ from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
+from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_storefront_referrals import router as agent_storefront_referrals_router
 from routes.reap_return import router as reap_return_router
 from routes.admin_api import router as admin_api_router
@@ -1215,6 +1216,11 @@ app.include_router(agent_commerce_purchases_router)
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
 app.include_router(agent_storefront_handoffs_router)
+# POST /internal/identity/v1/lane-intake and /lane-pointers: the write-back of live get_offers (ADR-032
+# Amendment 1 item 7) -- the door pointers and our match decisions, in their own table (migration 305;
+# no existing reader reads it), and their read-back. Service callers only. Dark (404) unless
+# IDENTITY_LANE_INTAKE is shadow or on, read per request.
+app.include_router(identity_lane_intake_router)
 # POST /agent/v2/storefront-cart-referrals: one referral (a click row and its tracking members) for a
 # store cart the gateway's checkout door builds. Dark (the unknown-path 404) unless
 # UCP_STOREFRONT_CART_REFERRAL_ENABLED, read per request.
