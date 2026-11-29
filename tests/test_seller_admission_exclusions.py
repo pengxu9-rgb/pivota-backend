@@ -132,6 +132,7 @@ async def db(monkeypatch):
             await database.execute("DELETE FROM catalog_products WHERE merchant_id LIKE :a", like)
             await database.execute("DELETE FROM surface_click_events WHERE click_id LIKE :a", like)
             await database.execute("DELETE FROM reap_agentic_purchases WHERE merchant_domain LIKE :a", like)
+            await database.execute("DELETE FROM a2a_rail_purchases WHERE merchant_domain LIKE :a", like)
             for table in reversed(created):
                 await database.execute(f"DROP TABLE IF EXISTS {table}")
     if not was_connected and database.is_connected:
@@ -371,6 +372,13 @@ async def test_dry_run_counts_what_the_exclusion_would_touch(db, monkeypatch):
     await plant_links(OTHER_DOMAIN, 3)
     await plant_checkout(DOMAIN)
     await plant_checkout(OTHER_DOMAIN)
+    # A lookalike whose name ENDS with the key but is another registrable domain: never counted. A pattern of
+    # '%' + key instead of '%.' + key would take it.
+    lookalike = f"bad{DOMAIN}"
+    await plant_seeds(lookalike, BRAND, 2)
+    await plant_catalog(monkeypatch, lookalike, BRAND, 1)
+    await plant_links(lookalike, 1)
+    await plant_checkout(lookalike)
 
     one_brand = (await _dry(f"https://www.{DOMAIN}/collections/all", "BRAND ALPHA Inc.")).json()
     assert one_brand["key"] == {"selling_domain": DOMAIN, "brand_key": "brand alpha", "market": "*"}
@@ -755,6 +763,27 @@ async def test_a_checkout_that_ends_after_as_of_was_still_open_at_it(db):
     later = exclusions._db_time(datetime.now(timezone.utc) + timedelta(seconds=1))
     await database.execute(
         "UPDATE reap_agentic_purchases SET state = 'failed', terminal_at = :t WHERE merchant_domain = :d",
+        {"t": later, "d": DOMAIN})
+    assert (await _write(body)).status_code == 200
+
+
+async def plant_a2a_checkout(domain: str) -> None:
+    from db import a2a_rail_ledger as ledger
+
+    await ledger.create_purchase(
+        agent_id=f"agent_{RUN}", agent_user_ref_hash=f"hash_{RUN}", merchant_domain=domain,
+        checkout_url=f"https://{domain}/cart/123:1", currency="USD", our_price_minor=1250, consent_version="v1",
+    )
+
+
+async def test_an_a2a_checkout_that_ends_after_as_of_was_still_open_at_it(db):
+    """The Reap case above, for a2a_rail_purchases."""
+    await plant_a2a_checkout(DOMAIN)
+    body = await _valid_body()
+    assert body["confirm_counts"]["open_checkouts"] == 1
+    later = exclusions._db_time(datetime.now(timezone.utc) + timedelta(seconds=1))
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET state = 'failed', terminal_at = :t WHERE merchant_domain = :d",
         {"t": later, "d": DOMAIN})
     assert (await _write(body)).status_code == 200
 

@@ -155,6 +155,23 @@ async def test_the_key_functions_lower_case_with_icu_whatever_the_database_local
                          "probe": "\u0431"}
 
 
+async def test_the_icu_collation_inside_does_the_lower_casing_even_on_c_collated_input(m303):
+    """CI's gate database is en_US, where lower() would lower these letters without ICU too. An input collated "C"
+    makes lower() leave them unless the function's own COLLATE "und-x-icu" decides, so a regression that drops it
+    fails here on any database, not only on a C-locale one. Expected values are the Python copy's."""
+    from services.seller_admission.brand_key import seller_brand_key as py_brand_key
+    from services.seller_admission.domain import seller_registrable_domain as py_domain
+
+    brand, host = "\u0391\u039b\u03a6\u0391\u03a3 \u0411\u0440\u0435\u043d\u0434", "B\u00dcCHER-ALPHA.example"
+    row = await m303.fetch_one(
+        'SELECT seller_brand_key(CAST(:b AS TEXT) COLLATE "C") AS brand_key, '
+        'seller_registrable_domain(CAST(:h AS TEXT) COLLATE "C") AS domain_key, '
+        'lower(CAST(:b AS TEXT) COLLATE "C") = CAST(:b AS TEXT) AS c_leaves_it', {"b": brand, "h": host})
+    assert row["c_leaves_it"] is True, "precondition: a C-collated lower() leaves these letters"
+    assert row["brand_key"] == py_brand_key(brand) == "\u03b1\u03bb\u03c6\u03b1\u03c2 \u0431\u0440\u0435\u043d\u0434"
+    assert row["domain_key"] == py_domain(host) == "b\u00fccher-alpha.example"
+
+
 def test_the_migration_refuses_to_apply_without_icu_before_it_creates_anything():
     from db.sql_migrations import split_statements
 
@@ -435,16 +452,23 @@ _SOURCE_ROWS = (
     "('s3', 'active', 'examplestore.test', '{\"brand\": \"Brand Beta\"}'), "
     "('s4', 'disabled', 'examplestore.test', '{\"brand\": \"Brand Alpha\"}'), "
     "('s5', 'active', 'otherstore.test', '{\"brand\": \"Brand Alpha\"}'), "
-    "('s6', 'active', 'examplestoreXtest', '{\"brand\": \"Brand Alpha\"}')",
+    "('s6', 'active', 'examplestoreXtest', '{\"brand\": \"Brand Alpha\"}'), "
+    # A lookalike that ENDS with the key but is another registrable domain, in every table: never counted.
+    "('s7', 'active', 'badexamplestore.test', '{\"brand\": \"Brand Alpha\"}')",
     "INSERT INTO catalog_products VALUES ('p1', 'examplestore.test', 'Brand Alpha'), "
-    "('p2', 'otherstore.test', 'Brand Alpha')",
+    "('p2', 'otherstore.test', 'Brand Alpha'), ('p3', 'badexamplestore.test', 'Brand Alpha')",
     "INSERT INTO catalog_offers VALUES ('o1', 'p1', NULL, NULL), ('o2', 'p1', 'examplestore.test', 'quarantined'), "
-    "('o3', 'p2', NULL, NULL)",
+    "('o3', 'p2', NULL, NULL), ('o4', 'p3', NULL, NULL), ('o5', 'p1', 'badexamplestore.test', NULL)",
     "INSERT INTO surface_click_events (click_id, dest_domain, issued_at) VALUES "
     "('c1', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '1 day'), "
     "('c2', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '8 days'), "
-    "('c3', 'otherstore.test', CURRENT_TIMESTAMP - INTERVAL '1 day')",
-    "INSERT INTO a2a_rail_purchases (id, merchant_domain, state) VALUES ('a1', 'examplestore.test', 'paying')",
+    "('c3', 'otherstore.test', CURRENT_TIMESTAMP - INTERVAL '1 day'), "
+    "('c4', 'badexamplestore.test', CURRENT_TIMESTAMP - INTERVAL '1 day')",
+    "INSERT INTO a2a_rail_purchases (id, merchant_domain, state, terminal_at) VALUES "
+    "('a1', 'examplestore.test', 'paying', NULL), "
+    "('a2', 'examplestore.test', 'completed', CURRENT_TIMESTAMP + INTERVAL '1 hour'), "
+    "('a3', 'examplestore.test', 'failed', CURRENT_TIMESTAMP - INTERVAL '1 hour'), "
+    "('a4', 'badexamplestore.test', 'paying', NULL)",
     "INSERT INTO reap_agentic_purchases (id, merchant_domain, state, terminal_at) VALUES "
     "('r1', 'examplestore.test', 'failed', CURRENT_TIMESTAMP - INTERVAL '1 hour'), "
     "('r2', 'examplestore.test', 'processing', NULL)",
@@ -457,8 +481,8 @@ _EXPECTED_COUNTS = {
     "catalog_products": 1,
     # c1; not c2 (older than the window), c3
     "issued_links_7d": 1,
-    # a1 and r2; not r1 (ended before as_of)
-    "open_checkouts": 2,
+    # a1, a2 (it ends after as_of, so it was open at as_of) and r2; not a3 or r1 (ended before as_of), not a4
+    "open_checkouts": 3,
 }
 
 
