@@ -114,6 +114,32 @@ def intake_identity_enabled(door: str) -> bool:
     return os.getenv(env, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+CONTENT_KEY_FOLD_DOOR_OFF_EVENT = "content_key_fold_door_off"
+
+
+def warn_if_door_off_in_production(door: str, *, writer: str) -> bool:
+    """ADR-032 M11 item 2: one warning per writer call when a production process runs a content_key
+    writer with this door's flag OFF. That writer then builds the key from brand + title + barcode
+    instead of resolving it here, so a listing can land on a key no other door mints. Warn only: the
+    write proceeds exactly as before. The line names the writer, the door and its flag, nothing else.
+    Returns True when it warned. Web, the worker and retailer-ingest-drain run every door flag, so in
+    those processes it never fires; a one-off started without the flags does
+    (docs/runbooks/catalog_jobs_on_gcp.md, "Jobs and one-offs that write content keys")."""
+    if intake_identity_enabled(door):
+        return False
+    try:
+        from config.platform import is_production
+
+        if not is_production():
+            return False
+    except Exception:  # noqa: BLE001 -- the warning must never cost the write
+        return False
+    logger.warning("%s %s", CONTENT_KEY_FOLD_DOOR_OFF_EVENT, json.dumps(
+        {"event": CONTENT_KEY_FOLD_DOOR_OFF_EVENT, "writer": writer, "door": door,
+         "flag": _DOOR_FLAG_ENV.get(door)}, sort_keys=True))
+    return True
+
+
 def canonical_gtin(value: Optional[str]) -> Optional[str]:
     """GS1-canonical GTIN-14 for storage + matching, or None.
 
