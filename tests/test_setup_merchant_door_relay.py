@@ -87,12 +87,39 @@ def _matching_address(**override) -> str:
     return json.dumps(d)
 
 
-def _matching_firewall(cidr: str = CIDR, **override) -> str:
+def _firewall(**override) -> dict:
     d = {"name": FIREWALL, "network": f"{GAPI}/global/networks/default", "direction": "EGRESS",
          "priority": 100, "denied": [{"IPProtocol": "all"}], "destinationRanges": list(STANDARD_DENY_RANGES),
-         "sourceRanges": [cidr], "targetTags": [TAG], "disabled": False, "logConfig": {"enable": True}}
+         "targetTags": [TAG], "disabled": False, "logConfig": {"enable": True}}
     d.update(override)
-    return json.dumps(d)
+    return d
+
+
+def _matching_firewall(**override) -> str:
+    return json.dumps(_firewall(**override))
+
+
+def _allow(name: str, priority: int, **override) -> dict:
+    """An enabled EGRESS ALLOW rule on `default`, all instances, all destinations, unless overridden."""
+    d = {"name": name, "network": f"{GAPI}/global/networks/default", "direction": "EGRESS",
+         "priority": priority, "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}], "disabled": False}
+    d.update(override)
+    return d
+
+
+def _firewall_list(*extra: dict) -> str:
+    """The project's rules: our fence, plus rules that must NOT count as overriding it."""
+    return json.dumps([
+        _firewall(),
+        _allow("default-allow-egress-low-precedence", 1000),
+        _allow("same-priority-loses-to-deny", 100),
+        {**_allow("ingress-is-not-egress", 50), "direction": "INGRESS", "sourceRanges": ["10.0.0.0/8"]},
+        _allow("another-tag-only", 50, targetTags=["some-other-tag"]),
+        _allow("another-network", 50, network=f"{GAPI}/global/networks/other"),
+        _allow("disabled-rule", 50, disabled=True),
+        _allow("public-destination-only", 50, destinationRanges=["203.0.113.0/24"]),
+        _allow("other-source-subnet", 50, sourceRanges=["10.200.0.0/24"], destinationRanges=["10.0.0.0/8"]),
+        *extra])
 
 
 def _policy(project: str = "pivota-prod", *extra) -> str:
@@ -108,12 +135,15 @@ def _binding(role: str, *members: str, **more) -> dict:
     return {"role": role, "members": list(members), **more}
 
 
-# Answers the script's reads from env:
+# Answers the script's reads from env. FAKE_-prefixed names are ones the script itself also assigns
+# (FIREWALL_LIST, CUSTOM_ROLES): an inherited exported name would be overwritten under the fake.
 #   EXISTS=1            every relay resource already exists (the re-run case); each existing
 #                       resource's JSON comes from SUBNET_JSON / ADDRESS_JSON / ROUTER_JSON /
 #                       NAT_JSON / FIREWALL_JSON (defaults: exactly what the script would create)
 #   IMAGE_MISSING=<repos, comma-separated> / IMAGE_DENIED=1
 #   GATEWAY_SA_EXISTS=0, PAYMENT_SCOPE, DEFAULT_PGA, PROJECT_POLICY, PROJECT_POLICY_FAILS=1,
+#   SA_POLICY (sa-gateway's own policy), SA_POLICY_FAILS=1, FAKE_CUSTOM_ROLES (JSON: full role name ->
+#   permissions; a role not in it fails to describe), FAKE_FIREWALL_LIST, FAKE_FIREWALL_LIST_FAILS=1,
 #   SERVICE_POLICY
 FAKE_GCLOUD = textwrap.dedent(
     r"""
@@ -169,6 +199,23 @@ FAKE_GCLOUD = textwrap.dedent(
         existing("ADDRESS_JSON")
     if a[:3] == ["compute", "firewall-rules", "describe"]:
         existing("FIREWALL_JSON")
+    if a[:3] == ["compute", "firewall-rules", "list"]:
+        if env("FAKE_FIREWALL_LIST_FAILS") == "1":
+            sys.stderr.write("ERROR: PERMISSION_DENIED\n"); sys.exit(1)
+        out(env("FAKE_FIREWALL_LIST", "[]"))
+    if a[:3] == ["iam", "service-accounts", "get-iam-policy"]:
+        if env("SA_POLICY_FAILS") == "1":
+            sys.stderr.write("ERROR: PERMISSION_DENIED\n"); sys.exit(1)
+        out(env("SA_POLICY", ""))
+    if a[:3] == ["iam", "roles", "describe"]:
+        if "--project" in a:
+            name = "projects/%s/roles/%s" % (a[a.index("--project") + 1], a[3])
+        else:
+            name = "organizations/%s/roles/%s" % (a[a.index("--organization") + 1], a[3])
+        roles = json.loads(env("FAKE_CUSTOM_ROLES", "{}"))
+        if name not in roles:
+            sys.stderr.write("ERROR: PERMISSION_DENIED\n"); sys.exit(1)
+        out(json.dumps({"name": name, "includedPermissions": roles[name]}))
     if a[:3] == ["run", "services", "describe"]:
         if fmt == "value(status.url)":
             out("RELAY_URL")
@@ -196,7 +243,9 @@ def _run(tmp_path: Path, *args: str, env: Optional[Dict[str, str]] = None, cidr:
             if k not in ("DOOR_RELAY_SUBNET_CIDR", "DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS")}
     defaults = {"NAT_JSON": _matching_nat(), "SUBNET_JSON": _matching_subnet(cidr or CIDR),
                 "ROUTER_JSON": _matching_router(), "ADDRESS_JSON": _matching_address(),
-                "FIREWALL_JSON": _matching_firewall(cidr or CIDR),
+                "FIREWALL_JSON": _matching_firewall(),
+                "FAKE_FIREWALL_LIST": _firewall_list(), "SA_POLICY": json.dumps({"etag": "BwXYZ"}),
+                "FAKE_CUSTOM_ROLES": "{}",
                 "PROJECT_POLICY": _policy(project), "SERVICE_POLICY": _service_policy(project)}
     if cidr is not None:
         defaults["DOOR_RELAY_SUBNET_CIDR"] = cidr
@@ -401,7 +450,12 @@ def test_a_payment_nat_that_still_covers_all_subnets_stops_before_anything_is_cr
     ("FIREWALL_JSON", _matching_firewall(direction="INGRESS"), "direction"),
     ("FIREWALL_JSON", _matching_firewall(denied=[], allowed=[{"IPProtocol": "all"}]), "action"),
     ("FIREWALL_JSON", _matching_firewall(destinationRanges=STANDARD_DENY_RANGES[:3]), "destination-ranges"),
-    ("FIREWALL_JSON", _matching_firewall(sourceRanges=["10.0.1.0/26"]), "source-ranges"),
+    ("FIREWALL_JSON", _matching_firewall(sourceRanges=[CIDR]), "no-source-ranges"),
+    ("FIREWALL_JSON", _matching_firewall(sourceTags=["x"]), "no-source-selectors"),
+    ("FIREWALL_JSON", _matching_firewall(targetServiceAccounts=["sa-door-relay@pivota-prod.iam.gserviceaccount.com"]),
+     "no-other-targets"),
+    ("FIREWALL_JSON", _matching_firewall(logConfig={"enable": False}), "logging"),
+    ("FIREWALL_JSON", _matching_firewall(denied=[{"IPProtocol": "tcp"}]), "action"),
     ("FIREWALL_JSON", _matching_firewall(targetTags=[]), "target-tags"),
     ("FIREWALL_JSON", _matching_firewall(priority=1000), "priority"),
     ("FIREWALL_JSON", _matching_firewall(disabled=True), "enabled"),
@@ -429,17 +483,62 @@ def test_the_egress_fence_is_created_before_the_service_and_denies_every_private
     assert _flag(fw, "--direction") == "EGRESS" and _flag(fw, "--action") == "DENY"
     assert _flag(fw, "--rules") == "all"
     assert int(_flag(fw, "--priority")) <= 100, "ahead of any default-priority allow rule"
-    assert _flag(fw, "--source-ranges") == CIDR, "the relay subnet's range, from DOOR_RELAY_SUBNET_CIDR"
+    assert not _has(fw, "--source-ranges"), "the plain egress form: target + destinations only"
+    assert not _has(fw, "--source-tags") and not _has(fw, "--target-service-accounts")
     assert _flag(fw, "--target-tags") == TAG
+    assert "--enable-logging" in fw
     assert sorted(_flag(fw, "--destination-ranges").split(",")) == sorted(STANDARD_DENY_RANGES)
     assert calls.index(fw) < calls.index(_deploy(calls))
     assert _flag(_deploy(calls), "--network-tags") == TAG, "the tag the rule targets"
 
 
-def test_the_fence_follows_the_operators_range(tmp_path):
+def test_the_fence_never_names_the_subnet_range(tmp_path):
     proc, calls = _run(tmp_path, "prod", SHA, cidr="192.168.0.0/24")
     assert proc.returncode == 0, proc.stderr
-    assert _flag(_one(calls, "compute", "firewall-rules", "create", FIREWALL), "--source-ranges") == "192.168.0.0/24"
+    fw = _one(calls, "compute", "firewall-rules", "create", FIREWALL)
+    assert not [t for t in fw if "192.168.0.0/24" in t], fw
+
+
+@pytest.mark.parametrize("rule", [
+    _allow("all-instances-to-private", 50, destinationRanges=["10.0.0.0/8"]),
+    _allow("all-instances-everywhere", 99),
+    _allow("our-tag-no-destination", 10, targetTags=["pivota-door-relay"]),
+    _allow("our-tag-to-link-local", 10, targetTags=["pivota-door-relay", "x"], destinationRanges=["169.254.0.0/16"]),
+    _allow("our-identity", 10, targetServiceAccounts=["sa-door-relay@pivota-prod.iam.gserviceaccount.com"],
+           destinationRanges=["172.16.0.0/12"]),
+    _allow("source-covers-relay-subnet", 10, sourceRanges=["10.0.0.0/16"], destinationRanges=["192.168.1.0/24"]),
+    _allow("everything-v4", 10, destinationRanges=["0.0.0.0/0"]),
+    _allow("shared-address-space", 10, destinationRanges=["100.64.1.0/24"]),
+])
+def test_an_allow_rule_that_outranks_the_fence_and_reaches_the_relay_is_refused(tmp_path, rule):
+    """A lower priority NUMBER wins, so such a rule silently voids the fence. Refused before
+    anything is created: the fix (that rule's priority, targets or ranges) is its own reviewed step."""
+    proc, calls = _run(tmp_path, "prod", SHA, env={"FAKE_FIREWALL_LIST": _firewall_list(rule)})
+    assert proc.returncode == 1 and rule["name"] in proc.stderr and "nothing changed" in proc.stderr, proc.stderr
+    assert _mutating(calls) == [], _mutating(calls)
+
+
+def test_rules_that_cannot_outrank_or_reach_the_relay_are_not_reported(tmp_path):
+    proc, _calls = _run(tmp_path, "prod", SHA, env={"FAKE_FIREWALL_LIST": _firewall_list()})
+    assert proc.returncode == 0, proc.stderr
+    assert "outrank" not in proc.stderr
+
+
+@pytest.mark.parametrize("env", [{"FAKE_FIREWALL_LIST_FAILS": "1"}, {"FAKE_FIREWALL_LIST": "not json"},
+                                 {"FAKE_FIREWALL_LIST": json.dumps({"not": "a list"})}])
+def test_an_unreadable_firewall_list_is_refused(tmp_path, env):
+    proc, calls = _run(tmp_path, "prod", SHA, env=env)
+    assert proc.returncode == 1 and "firewall rules" in proc.stderr and "nothing changed" in proc.stderr
+    assert _mutating(calls) == []
+
+
+def test_the_staging_checks_are_printed(tmp_path):
+    proc, _calls = _run(tmp_path, "prod", SHA)
+    assert proc.returncode == 0, proc.stderr
+    assert f"firewall-rules describe {FIREWALL}" in proc.stdout
+    assert "no source ranges" in proc.stdout
+    assert "a name resolves and a merchant door is reached" in proc.stdout
+    assert "priority number below 100" in proc.stdout
 
 
 def test_no_private_google_access_on_the_gateways_subnet_is_a_warning_and_nothing_changes_there(tmp_path):
@@ -497,6 +596,118 @@ def test_another_identity_that_can_invoke_the_relay_is_refused_before_anything_i
     assert not [c for c in calls if c[:3] == ["compute", "networks", "subnets"] and "pivota-door-relay" in c]
 
 
+@pytest.mark.parametrize("role", ["roles/run.servicesInvoker", "roles/run.developer",
+                                  "roles/iam.serviceAccountTokenCreator", "roles/iam.serviceAccountUser",
+                                  "roles/iam.serviceAccountOpenIdTokenCreator", "roles/iam.workloadIdentityUser"])
+def test_the_wider_project_roles_are_refused_for_a_service_account(tmp_path, role):
+    """run.servicesInvoker and run.developer carry run.routes.invoke; the token roles granted at
+    project level are inherited by sa-gateway, so their holder can mint its tokens."""
+    proc, calls = _run(tmp_path, "prod", SHA, env={"PROJECT_POLICY": _policy("pivota-prod", _binding(role, _sa("sa-worker")))})
+    assert proc.returncode == 1 and f"REFUSE {role} {_sa('sa-worker')}" in proc.stderr, proc.stderr
+    assert _mutating(calls) == []
+
+
+@pytest.mark.parametrize("role, parent_flag, parent", [
+    ("projects/pivota-prod/roles/doorCaller", "--project", "pivota-prod"),
+    ("organizations/123456/roles/doorCaller", "--organization", "123456"),
+])
+def test_a_custom_role_carrying_invoke_is_an_invoker(tmp_path, role, parent_flag, parent):
+    proc, calls = _run(tmp_path, "prod", SHA, env={
+        "PROJECT_POLICY": _policy("pivota-prod", _binding(role, _sa("sa-worker"))),
+        "FAKE_CUSTOM_ROLES": json.dumps({role: ["run.services.get", "run.routes.invoke"]})})
+    assert proc.returncode == 1 and f"REFUSE {role} {_sa('sa-worker')}" in proc.stderr, proc.stderr
+    describe = _one(calls, "iam", "roles", "describe", "doorCaller")
+    assert _flag(describe, parent_flag) == parent
+    assert _mutating(calls) == []
+
+
+def test_a_custom_role_without_invoke_or_token_permissions_is_not_reported(tmp_path):
+    role = "projects/pivota-prod/roles/reader"
+    proc, calls = _run(tmp_path, "prod", SHA, env={
+        "PROJECT_POLICY": _policy("pivota-prod", _binding(role, _sa("sa-worker"))),
+        "FAKE_CUSTOM_ROLES": json.dumps({role: ["run.services.get", "logging.logEntries.create"]})})
+    assert proc.returncode == 0, proc.stderr
+    assert "REFUSE" not in proc.stderr and "WARNING" not in proc.stderr
+    _one(calls, "iam", "roles", "describe", "reader")
+
+
+@pytest.mark.parametrize("member", [_sa("sa-worker"), "user:dev@example.test", _sa("sa-gateway")])
+def test_an_unreadable_custom_role_is_refused_whoever_holds_it(tmp_path, member):
+    """Fail closed: what the role grants is unknown, so the binding is refused."""
+    role = "projects/pivota-prod/roles/mystery"
+    proc, calls = _run(tmp_path, "prod", SHA, env={"PROJECT_POLICY": _policy("pivota-prod", _binding(role, member))})
+    assert proc.returncode == 1 and "custom role that could not be read" in proc.stderr, proc.stderr
+    assert _mutating(calls) == []
+
+
+def _sa_policy(*bindings: dict) -> str:
+    return json.dumps({"etag": "BwXYZ", "bindings": list(bindings)})
+
+
+@pytest.mark.parametrize("binding, member", [
+    (_binding("roles/iam.serviceAccountTokenCreator", _sa("sa-worker")), "sa-worker"),
+    (_binding("roles/iam.serviceAccountUser", _sa("sa-backend")), "sa-backend"),
+    (_binding("roles/iam.serviceAccountOpenIdTokenCreator", _sa("sa-ci")), "sa-ci"),
+    (_binding("roles/owner", _sa("sa-ci")), "sa-ci"),
+    (_binding("roles/editor", _sa("sa-ci")), "sa-ci"),
+    (_binding("roles/iam.workloadIdentityUser",
+              "principalSet://iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/*"), "principalSet://"),
+    (_binding("roles/iam.serviceAccountTokenCreator", "allAuthenticatedUsers"), "allAuthenticatedUsers"),
+    (_binding("roles/viewer", _sa("sa-door-relay")), "the relay identity holds a role"),
+])
+def test_whoever_can_mint_sa_gateways_tokens_is_refused(tmp_path, binding, member):
+    proc, calls = _run(tmp_path, "prod", SHA, env={"SA_POLICY": _sa_policy(binding)})
+    assert proc.returncode == 1 and member in proc.stderr, proc.stderr
+    assert "on sa-gateway@pivota-prod.iam.gserviceaccount.com" in proc.stderr
+    assert _mutating(calls) == []
+    read = _one(calls, "iam", "service-accounts", "get-iam-policy", "sa-gateway@pivota-prod.iam.gserviceaccount.com")
+    assert _flag(read, "--project") == "pivota-prod"
+
+
+def test_a_custom_token_role_on_sa_gateway_is_refused(tmp_path):
+    role = "projects/pivota-prod/roles/tokenMinter"
+    proc, calls = _run(tmp_path, "prod", SHA, env={
+        "SA_POLICY": _sa_policy(_binding(role, _sa("sa-worker"))),
+        "FAKE_CUSTOM_ROLES": json.dumps({role: ["iam.serviceAccounts.getOpenIdToken"]})})
+    assert proc.returncode == 1 and f"REFUSE {role} {_sa('sa-worker')}" in proc.stderr, proc.stderr
+    assert _mutating(calls) == []
+
+
+def test_a_listed_service_account_on_sa_gateway_is_accepted(tmp_path):
+    worker = _sa("sa-worker")
+    proc, calls = _run(tmp_path, "prod", SHA, env={
+        "SA_POLICY": _sa_policy(_binding("roles/iam.serviceAccountTokenCreator", worker)),
+        "DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS": worker})
+    assert proc.returncode == 0, proc.stderr
+    assert f"ACCEPTED roles/iam.serviceAccountTokenCreator {worker}" in proc.stdout
+    _deploy(calls)
+
+
+@pytest.mark.parametrize("binding", [
+    _binding("roles/iam.serviceAccountUser", "user:dev@example.test"),
+    _binding("roles/owner", "group:ops@example.test"),
+    _binding("roles/iam.serviceAccountTokenCreator", "serviceAccount:service-1@gcp-sa-cloudscheduler.iam.gserviceaccount.com"),
+])
+def test_people_and_agents_on_sa_gateway_are_warned(tmp_path, binding):
+    proc, calls = _run(tmp_path, "prod", SHA, env={"SA_POLICY": _sa_policy(binding)})
+    assert proc.returncode == 0, proc.stderr
+    assert "WARNING" in proc.stderr and binding["members"][0] in proc.stderr
+    _deploy(calls)
+
+
+def test_a_harmless_role_on_sa_gateway_is_not_reported(tmp_path):
+    proc, _calls = _run(tmp_path, "prod", SHA, env={"SA_POLICY": _sa_policy(_binding("roles/iam.serviceAccountViewer", _sa("sa-worker")))})
+    assert proc.returncode == 0, proc.stderr
+    assert "REFUSE" not in proc.stderr and "WARNING" not in proc.stderr
+
+
+@pytest.mark.parametrize("env", [{"SA_POLICY_FAILS": "1"}, {"SA_POLICY": "not json"}, {"SA_POLICY": "null"}])
+def test_an_unreadable_sa_gateway_policy_is_refused(tmp_path, env):
+    proc, calls = _run(tmp_path, "prod", SHA, env=env)
+    assert proc.returncode == 1 and "nothing changed" in proc.stderr, proc.stderr
+    assert _mutating(calls) == []
+
+
 def test_a_listed_service_account_is_accepted_on_this_run_and_said_out_loud(tmp_path):
     worker = _sa("sa-worker")
     proc, calls = _run(tmp_path, "prod", SHA, env={
@@ -520,7 +731,7 @@ def test_the_relay_identity_cannot_be_accepted(tmp_path):
     proc, calls = _run(tmp_path, "prod", SHA, env={
         "PROJECT_POLICY": _policy("pivota-prod", _binding("roles/run.invoker", relay)),
         "DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS": relay})
-    assert proc.returncode == 1 and "the relay identity holds a project role" in proc.stderr
+    assert proc.returncode == 1 and "the relay identity holds a role on the project" in proc.stderr
     assert _mutating(calls) == []
 
 
@@ -567,8 +778,11 @@ def test_an_unreadable_project_policy_is_refused_before_anything_is_created(tmp_
 def test_the_project_policy_is_read_before_anything_is_created(tmp_path):
     proc, calls = _run(tmp_path, "prod", SHA)
     assert proc.returncode == 0, proc.stderr
-    read = calls.index(_one(calls, "projects", "get-iam-policy", "pivota-prod", "--format=json"))
-    assert read < min(calls.index(c) for c in _mutating(calls))
+    first_change = min(calls.index(c) for c in _mutating(calls))
+    for read in (_one(calls, "projects", "get-iam-policy", "pivota-prod", "--format=json"),
+                 _one(calls, "iam", "service-accounts", "get-iam-policy"),
+                 _one(calls, "compute", "firewall-rules", "list")):
+        assert calls.index(read) < first_change, read
 
 
 def test_a_missing_gateway_identity_stops_before_anything_is_created(tmp_path):
@@ -679,7 +893,8 @@ def test_a_rerun_over_an_existing_lane_creates_nothing_and_redeploys_in_place(tm
     # The NAT and subnet are read and checked, never updated.
     assert not [c for c in calls if c[:3] == ["compute", "routers", "nats"] and c[3] != "describe"]
     assert not [c for c in calls if c[:3] == ["compute", "networks", "subnets"] and c[3] != "describe"]
-    assert not [c for c in calls if c[:1] == ["compute"] and "describe" not in c[:4]], "the network is read, never changed"
+    assert not [c for c in calls if c[:1] == ["compute"] and not {"describe", "list"} & set(c[:4])], \
+        "the network is read, never changed"
     _deploy(calls)  # exactly one create-or-update of the service
     _one(calls, "run", "services", "add-iam-policy-binding", SERVICE)
     assert "updated" in proc.stdout
