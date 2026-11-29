@@ -48,6 +48,11 @@ pytestmark = pytest.mark.skipif(
 _REPO = Path(__file__).resolve().parents[1]
 _MIGRATION = _REPO / "db/migrations/303_seller_admissions.sql"
 _DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
+# Migration 304 alters this table and drops the default of its `origin` column, so the exclusion write's statements
+# (which name origin) run against 303 then 304, the schema production gets. 304's own rules are
+# tests/test_seller_live_admission_postgres.py's.
+_M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
+_M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
 _CASES = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text(encoding="utf-8"))
 _SAFE_DB_MARKERS = ("dialect_check", "_test", "test_")
 _FUNCTIONS = ("seller_registrable_domain", "seller_registrable_domain_step", "seller_brand_key",
@@ -89,8 +94,10 @@ async def m303():
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
+    await _apply(_M304_DOWN)
     await _revert(database)
     await _apply(_MIGRATION)
+    await _apply(_M304)
     yield database
     if not was_connected and database.is_connected:
         await database.disconnect()
@@ -99,7 +106,7 @@ async def m303():
 async def _insert(db, *, domain="examplestore.test", brand="brand alpha", market="*", tier="excluded",
                   merchants=None, evidence="[]", **extra) -> int:
     columns = {
-        "selling_domain": domain, "brand_key": brand, "market": market, "tier": tier,
+        "selling_domain": domain, "brand_key": brand, "market": market, "tier": tier, "origin": "person",
         "covered_merchant_ids": merchants or [], "evidence": evidence, **extra,
     }
     names = ", ".join(columns)
@@ -123,6 +130,7 @@ async def _refused_by(db, constraint: str, **fields) -> None:
 
 async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303):
     await _apply(_MIGRATION)  # a second apply is a no-op, not an error
+    await _apply(_M304)
     rows = await m303.fetch_all(
         "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
         "WHERE table_schema = current_schema() AND table_name = 'seller_admissions' ORDER BY ordinal_position")
@@ -144,6 +152,12 @@ async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303)
         ("withdraw_owner_go_ref", "text", "YES"),
         ("created_at", "timestamp with time zone", "NO"),
         ("updated_at", "timestamp with time zone", "NO"),
+        # migration 304
+        ("origin", "text", "NO"),
+        ("checks_stage", "text", "YES"),
+        ("held_at", "timestamp with time zone", "YES"),
+        ("held_by", "text", "YES"),
+        ("held_reason", "text", "YES"),
     ]
     settings = await m303.fetch_all("SELECT id, admission_mode, cutoff_at, marking FROM seller_admission_settings")
     assert [dict(r) for r in settings] == [{"id": True, "admission_mode": "off", "cutoff_at": None, "marking": False}]
@@ -214,6 +228,7 @@ async def test_without_icu_no_table_is_made_even_by_a_caller_that_goes_on_past_t
 
 async def test_the_down_file_reverts_it(m303):
     await _insert(m303)
+    await _apply(_M304_DOWN)
     await _revert(m303)
     tables = await m303.fetch_all(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
@@ -223,6 +238,7 @@ async def test_the_down_file_reverts_it(m303):
         "SELECT proname FROM pg_proc WHERE proname = ANY(CAST(:names AS TEXT[]))", {"names": list(_FUNCTIONS)})
     assert functions == []
     await _apply(_MIGRATION)  # and it builds again from nothing
+    await _apply(_M304)
     assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
 
 

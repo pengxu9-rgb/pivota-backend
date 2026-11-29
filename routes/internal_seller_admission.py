@@ -1,0 +1,207 @@
+"""The gateway's agent admission of a seller found live (ADR-033 Amendment 1 and 2). Service caller only.
+
+    POST /internal/sellers/v1/live-admission
+         {request_id, market, seller_host, brand,
+          door_facts: {store_answered: bool, currency: str|null, brand_listed: bool|null, brand_in_stock: bool|null,
+                       read_at}}
+         -> {show, tier, reason, checks_stage, mode, written[, would]}
+         The live checks of one request, read at the seller's own UCP door by the gateway. null: the door answered but
+         that fact could not be read from its answer (held for a person). The backend computes the selling domain and
+         the brand key with P1's own functions (services.seller_admission), decides with migration 304's
+         seller_may_show, and in `on` writes the agent's row.
+
+    POST /internal/sellers/v1/full-checks
+         {request_id, market, seller_host, brand,
+          full_checks: {legal_identity, contact, shipping_policy, returns_policy: {found: bool|null, source, read_at}}}
+         -> the same shape. Reported right after the answer. All found: checks_stage 'full'. Any not found: withdrawn.
+         Any unreadable (found null) and none not found: held.
+
+    services/seller_admission/agent_admission.py holds the rules, the order, and how SELLER_ADMISSION_AGENT and
+    migration 303's admission_mode work together.
+
+ORDER: the switch (SELLER_ADMISSION_AGENT, read per call: off answers the app's own 404 to every caller, before any
+authentication, and reads no body), then the caller's key (get_agent_context: 401), then the caller must be one of
+Pivota's own services (routes.agent_auth._is_service_caller, as routes/agent_internal_merchant_facts.py does: 403), then
+the body (413 over MAX_REQUEST_BYTES, read as a stream that stops at the cap; 400 for anything malformed, naming the
+member's location and error type only), then the decision. Nothing could be decided: 503 {"error": "no_decision"}.
+
+NOTHING IS ECHOED OR LOGGED: no domain, brand, market, request id or evidence value; the service logs one line of
+counts and reasons. `request_id` is checked for shape and kept nowhere.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, field_validator
+
+from routes import agent_auth
+from routes.agent_auth import AgentContext, get_agent_context
+from services.seller_admission import agent_admission
+
+logger = logging.getLogger(__name__)
+
+PREFIX = "/internal/sellers/v1"
+LIVE_PATH = f"{PREFIX}/live-admission"
+FULL_PATH = f"{PREFIX}/full-checks"
+FLAG = agent_admission.SWITCH
+
+#: A well-formed call is under 2 KB; anything near this is not one.
+MAX_REQUEST_BYTES = 8192
+
+_REQUEST_ID = r"^[A-Za-z0-9_.:-]{1,128}$"
+
+
+def _require_enabled() -> None:
+    if agent_admission.agent_mode() == agent_admission.MODE_OFF:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+# The switch comes FIRST, on the router, so with it off an anonymous caller gets the same 404 as the gateway and
+# nothing shows that the surface exists. A route added here later inherits it.
+router = APIRouter(prefix=PREFIX, tags=["internal-seller-admission"], dependencies=[Depends(_require_enabled)])
+
+
+class DoorFactsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    store_answered: StrictBool
+    currency: Optional[StrictStr] = Field(..., pattern=r"^[A-Za-z]{3}$")
+    brand_listed: Optional[StrictBool]
+    brand_in_stock: Optional[StrictBool]
+    read_at: AwareDatetime
+
+
+class _SellerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: StrictStr = Field(..., pattern=_REQUEST_ID)
+    market: StrictStr = Field(..., min_length=2, max_length=8)
+    seller_host: StrictStr = Field(..., min_length=1, max_length=253)
+    brand: StrictStr = Field(..., min_length=1, max_length=200)
+
+
+class LiveAdmissionBody(_SellerBody):
+    door_facts: DoorFactsBody
+
+
+class FullCheckBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    found: Optional[StrictBool]
+    source: StrictStr = Field(..., min_length=1, max_length=512)
+    read_at: AwareDatetime
+
+    @field_validator("source")
+    @classmethod
+    def _source_shape(cls, value: str) -> str:
+        if not agent_admission.source_ok(value):
+            raise ValueError("a token or an http(s) link with a lower-case host and no query, fragment or user info")
+        return value
+
+
+class FullChecksSet(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    legal_identity: FullCheckBody
+    contact: FullCheckBody
+    shipping_policy: FullCheckBody
+    returns_policy: FullCheckBody
+
+
+class FullChecksBody(_SellerBody):
+    full_checks: FullChecksSet
+
+
+def _answer(status: int, content: Dict[str, Any]) -> JSONResponse:
+    return JSONResponse(status_code=status, content=content)
+
+
+def _invalid_fields(error: ValidationError) -> List[Dict[str, str]]:
+    """The failing members' locations and error types: never their values."""
+    return [
+        {"loc": ".".join(str(part) for part in err.get("loc") or ()), "type": str(err.get("type") or "")}
+        for err in error.errors(include_url=False, include_input=False, include_context=False)
+    ]
+
+
+class _TooLarge(Exception):
+    pass
+
+
+async def _read_capped(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_REQUEST_BYTES:
+            raise _TooLarge()
+    return bytes(body)
+
+
+async def _guarded_body(request: Request, model: type) -> Any:
+    """The caller check, then the body: a JSONResponse to answer at once, or the validated body."""
+    if not await agent_auth._is_service_caller(agent_auth.request_api_key(request)):
+        return _answer(403, {"error": "service_caller_required"})
+    declared = (request.headers.get("content-length") or "").strip()
+    if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+        return _answer(413, {"error": "payload_too_large"})
+    try:
+        raw = await _read_capped(request)
+    except _TooLarge:
+        return _answer(413, {"error": "payload_too_large"})
+    try:
+        payload = json.loads(raw or b"")
+    except (ValueError, RecursionError):
+        return _answer(400, {"error": "invalid_body", "fields": []})
+    try:
+        return model.model_validate(payload)
+    except ValidationError as error:
+        return _answer(400, {"error": "invalid_body", "fields": _invalid_fields(error)})
+
+
+async def _decide(run) -> JSONResponse:
+    mode = agent_admission.agent_mode()
+    if mode == agent_admission.MODE_OFF:  # switched off since the dependency read it
+        return _answer(404, {"detail": "Not Found"})
+    try:
+        result = await run(mode)
+    except agent_admission.NoDecision as nothing:
+        logger.warning("seller_agent_admission: no decision (%s)", nothing.reason)
+        return _answer(503, {"error": "no_decision"})
+    except Exception as exc:  # noqa: BLE001 - never a value in the log: the exception's type only
+        logger.error("seller_agent_admission: no decision (%s)", type(exc).__name__)
+        return _answer(503, {"error": "no_decision"})
+    return _answer(200, result)
+
+
+@router.post("/live-admission")
+async def live_admission(request: Request, caller: AgentContext = Depends(get_agent_context)):
+    body = await _guarded_body(request, LiveAdmissionBody)
+    if isinstance(body, JSONResponse):
+        return body
+    facts = agent_admission.DoorFacts(
+        store_answered=body.door_facts.store_answered,
+        currency=body.door_facts.currency,
+        brand_listed=body.door_facts.brand_listed,
+        brand_in_stock=body.door_facts.brand_in_stock,
+        read_at=body.door_facts.read_at,
+    )
+    return await _decide(lambda mode: agent_admission.run_live_admission(
+        mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, facts=facts))
+
+
+@router.post("/full-checks")
+async def full_checks(request: Request, caller: AgentContext = Depends(get_agent_context)):
+    body = await _guarded_body(request, FullChecksBody)
+    if isinstance(body, JSONResponse):
+        return body
+    checks = {
+        name: agent_admission.FullCheckFact(found=item.found, source=item.source, read_at=item.read_at)
+        for name, item in ((n, getattr(body.full_checks, n)) for n in agent_admission.FULL_CHECKS)
+    }
+    return await _decide(lambda mode: agent_admission.run_full_checks(
+        mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, checks=checks))

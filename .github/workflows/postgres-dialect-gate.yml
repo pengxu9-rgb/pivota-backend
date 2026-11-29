@@ -142,6 +142,10 @@ on:
       # Same reason, for the ADR-033 key functions: tests/test_seller_admission_m1_postgres.py runs every case of
       # this shared file through migration 303's SQL copies, and a PR touching only the file would skip it.
       - "tests/fixtures/seller_admission_key_cases_v1.json"
+      # Same reason, for migration 304: tests/test_seller_live_admission_postgres.py runs every case of these two shared
+      # files through seller_may_show and seller_admission_agent_evidence_ok.
+      - "tests/fixtures/seller_may_show_cases_v1.json"
+      - "tests/seller_live_admission_cases.py"
       - "tests/integration/test_recovery_postgres.py"
       # The two files that can neuter this ENTIRE job, neither matched above.
       # tests/conftest.py pins DATABASE_URL — today conditionally, but making
