@@ -1,13 +1,15 @@
 """The request judge's platform read against a real Postgres: the server cancels a read that runs out
 of time (SET LOCAL statement_timeout), and the pooled connection comes back usable.
 
-Runs only against a THROWAWAY database whose name says so:
+Collected by the Postgres dialect gate, like every *_postgres.py file:
 
-    IDENTITY_REQUEST_JUDGE_PG_URL=postgresql://localhost:5432/irj_scratch_platform_lookup \\
+    DATABASE_URL=postgresql://postgres:postgres@localhost:5432/pivota_dialect_check \\
         pytest tests/test_identity_request_judge_platform_lookup_postgres.py
 
-It creates and drops its own table and view (catalog_products is a VIEW here, so a pg_sleep can make
-the read slow). Synthetic rows only.
+Everything it creates lives in its OWN schema (dropped with CASCADE afterwards), and its one pooled
+connection puts that schema first on its search_path (a connection setting). So its `catalog_products` VIEW (a pg_sleep can
+make the read slow) shadows the real table for this connection only, and the gate database's own
+catalog_products table is never touched. Synthetic rows only.
 """
 
 from __future__ import annotations
@@ -20,36 +22,43 @@ import pytest
 import db.database  # noqa: F401 - installs the repo's cancellation-safe patches on `databases`
 from services import identity_request_judge as rj
 
-PG_URL = (os.getenv("IDENTITY_REQUEST_JUDGE_PG_URL") or "").strip()
+PG_URL = (os.getenv("DATABASE_URL") or "").strip()
+_IS_PG = PG_URL.startswith(("postgresql://", "postgres://"))
+_SAFE_DB_MARKERS = ("dialect_check", "_test", "test_", "localhost/pivota_dialect", "scratch")
 _DBNAME = PG_URL.rsplit("/", 1)[-1].split("?")[0]
 
+# The gate's convention: run only on a throwaway Postgres database.
 pytestmark = pytest.mark.skipif(
-    not PG_URL.startswith(("postgresql://", "postgres://")) or "scratch" not in _DBNAME,
-    reason="needs a throwaway Postgres database named *scratch* in IDENTITY_REQUEST_JUDGE_PG_URL",
+    not _IS_PG or not any(m in _DBNAME or m in PG_URL for m in _SAFE_DB_MARKERS),
+    reason="needs a throwaway Postgres DATABASE_URL",
 )
 
-SLOW_VIEW = ("CREATE OR REPLACE VIEW catalog_products AS SELECT r.product_key, r.source_product_id, r.platform "
-             "FROM irj_cp_rows r CROSS JOIN LATERAL pg_sleep(3)")
-FAST_VIEW = ("CREATE OR REPLACE VIEW catalog_products AS SELECT r.product_key, r.source_product_id, r.platform "
-             "FROM irj_cp_rows r")
+SCHEMA = f"irj_platform_lookup_{os.getpid()}"
+
+SLOW_VIEW = (f"CREATE OR REPLACE VIEW {SCHEMA}.catalog_products AS SELECT r.product_key, r.source_product_id, r.platform "
+             f"FROM {SCHEMA}.irj_cp_rows r CROSS JOIN LATERAL pg_sleep(3)")
+FAST_VIEW = (f"CREATE OR REPLACE VIEW {SCHEMA}.catalog_products AS SELECT r.product_key, r.source_product_id, r.platform "
+             f"FROM {SCHEMA}.irj_cp_rows r")
 
 
 @pytest.fixture()
 async def pg():
     from databases import Database
 
-    database = Database(PG_URL, min_size=1, max_size=1)  # one connection: the next query must reuse it
+    # One connection, so the next query must reuse it. Our schema comes first on ITS search_path, set as a
+    # connection setting: the pool resets session state (a plain SET) whenever a connection is released.
+    database = Database(PG_URL, min_size=1, max_size=1, server_settings={"search_path": f"{SCHEMA}, public"})
     await database.connect()
     try:
-        await database.execute("DROP VIEW IF EXISTS catalog_products")
-        await database.execute("DROP TABLE IF EXISTS irj_cp_rows")
-        await database.execute("CREATE TABLE irj_cp_rows (product_key TEXT PRIMARY KEY, source_product_id TEXT, "
-                               "platform TEXT NOT NULL)")
-        await database.execute("INSERT INTO irj_cp_rows VALUES ('k1', 's1', 'shopify'), ('k2', 's2', 'wix')")
+        await database.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+        await database.execute(f"CREATE SCHEMA {SCHEMA}")
+        await database.execute(f"CREATE TABLE {SCHEMA}.irj_cp_rows (product_key TEXT PRIMARY KEY, "
+                               "source_product_id TEXT, platform TEXT NOT NULL)")
+        await database.execute(f"INSERT INTO {SCHEMA}.irj_cp_rows VALUES ('k1', 's1', 'shopify'), "
+                               "('k2', 's2', 'wix')")
         yield database
     finally:
-        await database.execute("DROP VIEW IF EXISTS catalog_products")
-        await database.execute("DROP TABLE IF EXISTS irj_cp_rows")
+        await database.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
         await database.disconnect()
 
 
