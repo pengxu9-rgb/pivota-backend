@@ -425,6 +425,17 @@ async def test_dry_run_names_the_refusals_the_write_would_meet(db):
     assert (await _dry("bücher-alpha.test")).json()["write_would_refuse"] == ["international_domain"]
 
 
+@pytest.mark.parametrize("domain", ["myshopify.com", "https://www.co.uk/", "192.0.2.10", "http://192.0.2.10:8080/",
+                                    "[2001:db8::1]", "https://[2001:db8::1]/", "2001:db8::1"])
+async def test_a_bare_public_suffix_or_an_ip_literal_is_unregistrable(db, domain):
+    resp = await _dry(domain=domain)
+    assert resp.status_code == 422 and resp.json()["detail"]["refused"] == "unregistrable_domain"
+    body = await _valid_body()
+    body["domain"] = domain
+    await _refusal(body, "unregistrable_domain")
+    assert await _records() == []
+
+
 async def test_dry_run_refuses_a_key_it_cannot_form(db):
     resp = await _dry(brand="Inc.")
     assert resp.status_code == 422 and resp.json()["detail"]["refused"] == "empty_brand_key"

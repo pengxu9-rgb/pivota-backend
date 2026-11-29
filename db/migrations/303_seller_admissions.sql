@@ -63,6 +63,9 @@
 --   etld1:          no '.' -> none; three or more labels whose last two are a curated suffix -> the last
 --                   three labels; else the last two
 --   plausible:      the first label of the result is not a generic second-level label
+--   not a suffix:   the result is not itself a curated public suffix, and its last label is not all digits
+--                   (so an IPv4 address is refused; an IPv6 address never reaches here: bracketed, it is
+--                   refused above, and bare, it has no '.' before its first ':')
 CREATE OR REPLACE FUNCTION seller_registrable_domain(p_value text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
 DECLARE
@@ -70,6 +73,19 @@ DECLARE
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
         || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
         || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
+    public_suffixes CONSTANT text[] :=
+        -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
+        ARRAY[
+            'myshopify.com', 'shopify.com', 'wixsite.com', 'bigcartel.com', 'squarespace.com',
+            'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
+            'co.kr', 'or.kr', 'ne.kr', 'go.kr',
+            'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
+            'com.au', 'net.au', 'org.au',
+            'com.br', 'com.cn', 'com.hk', 'com.mx', 'com.my', 'com.ph', 'com.sg', 'com.tr', 'com.tw',
+            'co.id', 'co.il', 'co.in', 'co.nz', 'co.th', 'co.za'
+        ]
+        -- public-suffix set:end
+    ;
     v text;
     colon int;
     rest text;
@@ -106,19 +122,7 @@ BEGIN
         RETURN NULL;
     END IF;
     labels := length(v) - length(replace(v, '.', '')) + 1;
-    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (
-        -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
-        ARRAY[
-            'myshopify.com', 'shopify.com', 'wixsite.com', 'bigcartel.com', 'squarespace.com',
-            'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
-            'co.kr', 'or.kr', 'ne.kr', 'go.kr',
-            'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
-            'com.au', 'net.au', 'org.au',
-            'com.br', 'com.cn', 'com.hk', 'com.mx', 'com.my', 'com.ph', 'com.sg', 'com.tr', 'com.tw',
-            'co.id', 'co.il', 'co.in', 'co.nz', 'co.th', 'co.za'
-        ]
-        -- public-suffix set:end
-    ) THEN
+    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (public_suffixes) THEN
         reg := substring(v from '[^.]*\.[^.]*\.[^.]*$');
     ELSE
         reg := substring(v from '[^.]*\.[^.]*$');
@@ -128,6 +132,11 @@ BEGIN
         ARRAY['com', 'co', 'net', 'org', 'edu', 'gov', 'ac', 'or', 'ne', 'mil', 'int', 'gob']
         -- generic second-level labels set:end
     ) THEN
+        RETURN NULL;
+    END IF;
+    -- A public suffix given alone is no seller (myshopify.com, co.uk), and a host whose last label is all
+    -- digits is an IPv4 address or no domain at all: no top-level domain is numeric.
+    IF reg = ANY (public_suffixes) OR reg ~ '\.[0-9]+$' THEN
         RETURN NULL;
     END IF;
     RETURN reg;

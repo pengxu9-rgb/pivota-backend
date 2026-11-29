@@ -174,7 +174,8 @@ async def test_a_brand_key_not_in_the_database_copys_form_is_refused(m303, brand
 
 
 @pytest.mark.parametrize("domain", ["shop.examplestore.test", "ExampleStore.test", "www.examplestore.test",
-                                    "examplestore.com.vn", "com", ""])
+                                    "examplestore.com.vn", "com", "", "myshopify.com", "co.uk", "192.0.2.10",
+                                    "[2001:db8::1]"])
 async def test_a_selling_domain_not_in_registrable_form_is_refused(m303, domain):
     await _refused_by(m303, "ck_seller_admissions_domain_is_registrable", domain=domain)
 
@@ -271,6 +272,18 @@ async def test_sql_brand_key_agrees_with_the_case_file(m303, case):
     if case["key"] is not None:
         again = await m303.fetch_val("SELECT seller_brand_key(CAST(:raw AS TEXT))", {"raw": case["key"]})
         assert again == case["key"], "the CHECK on brand_key needs the function idempotent"
+
+
+async def test_no_public_suffix_is_a_registrable_domain_in_sql(m303):
+    from services.brand_claim_service import _PUBLIC_SUFFIXES
+
+    for suffix in sorted(_PUBLIC_SUFFIXES):
+        for raw in (suffix, f"www.{suffix}", f"https://{suffix}/"):
+            assert await m303.fetch_val(
+                "SELECT seller_registrable_domain(CAST(:raw AS TEXT))", {"raw": raw}) is None, raw
+        assert await m303.fetch_val(
+            "SELECT seller_registrable_domain(CAST(:raw AS TEXT))", {"raw": f"examplestore.{suffix}"}
+        ) == f"examplestore.{suffix}"
 
 
 @pytest.mark.parametrize("case", _CASES["domains"], ids=[c["name"] for c in _CASES["domains"]])

@@ -35,7 +35,7 @@ MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
 #: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "9cef5f9b6853cec605b097dcb86743865a98ff0b2f8ae67f5113dbde48fd0e5c"
+CASES_SHA256 = "25d73d9243d9733868d0561c8efba20bf9a305e1d1719fa8ab3d12651c99ab23"
 
 #: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
@@ -57,6 +57,10 @@ REQUIRED_DOMAIN_CASES = {
     "platform_tenant", "platform_tenant_subdomain", "curated_country_suffix", "curated_country_suffix_alone",
     "uncurated_country_domain", "uncurated_country_domain_deeper", "bare_tld", "empty", "not_a_string",
     "international_unicode", "international_punycode",
+    # A public suffix alone, and IP literals, are refused (decided for P1 on 2026-11-29).
+    "platform_suffix_alone", "platform_suffix_alone_www_url", "uncurated_suffix_alone", "ipv4",
+    "ipv4_url_with_port_and_path", "numeric_last_label", "ipv6_bracketed_alone", "ipv6_bracketed_url_with_port",
+    "ipv6_bare",
 }
 
 
@@ -101,6 +105,15 @@ def test_registrable_domain_is_idempotent(case):
     """Migration 303's CHECK holds selling_domain to seller_registrable_domain(selling_domain)."""
     if case["registrable"] is not None:
         assert seller_registrable_domain(case["registrable"]) == case["registrable"]
+
+
+def test_no_public_suffix_is_a_registrable_domain():
+    """Every curated suffix, given alone, through www. and as a URL, yields None: the set is checked whole, not
+    by the few cases in the file."""
+    for suffix in sorted(_PUBLIC_SUFFIXES):
+        for raw in (suffix, f"www.{suffix}", f"https://{suffix}/"):
+            assert seller_registrable_domain(raw) is None, raw
+        assert seller_registrable_domain(f"examplestore.{suffix}") == f"examplestore.{suffix}"
 
 
 def test_lower_case_not_case_folding():

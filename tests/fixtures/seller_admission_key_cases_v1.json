@@ -336,9 +336,16 @@
     {
       "name": "platform_suffix_alone",
       "raw": "myshopify.com",
-      "registrable": "myshopify.com",
+      "registrable": null,
       "international": false,
-      "note": "etld1 keeps a curated two-label suffix given alone; pinned as it is today"
+      "note": "a curated public suffix given alone is no seller"
+    },
+    {
+      "name": "platform_suffix_alone_www_url",
+      "raw": "https://www.wixsite.com/",
+      "registrable": null,
+      "international": false,
+      "note": "the same, reached through www. and a URL"
     },
     {
       "name": "curated_country_suffix",
@@ -374,6 +381,62 @@
       "registrable": null,
       "international": false,
       "note": "one label"
+    },
+    {
+      "name": "uncurated_suffix_alone",
+      "raw": "com.vn",
+      "registrable": null,
+      "international": false,
+      "note": "a generic second-level label: the plausibility check refuses it"
+    },
+    {
+      "name": "ipv4",
+      "raw": "192.0.2.10",
+      "registrable": null,
+      "international": false,
+      "note": "an IPv4 address: its last label is all digits"
+    },
+    {
+      "name": "ipv4_url_with_port_and_path",
+      "raw": "http://192.0.2.10:8080/products/alpha",
+      "registrable": null,
+      "international": false,
+      "note": "the URL's host is an IPv4 address"
+    },
+    {
+      "name": "numeric_last_label",
+      "raw": "shop.examplestore.123",
+      "registrable": null,
+      "international": false,
+      "note": "no top-level domain is numeric"
+    },
+    {
+      "name": "alphanumeric_last_label_kept",
+      "raw": "examplestore.test1",
+      "registrable": "examplestore.test1",
+      "international": false,
+      "note": "only an all-digit last label is refused"
+    },
+    {
+      "name": "ipv6_bracketed_alone",
+      "raw": "[2001:db8::1]",
+      "registrable": null,
+      "international": false,
+      "note": "a bracketed IPv6 address, no scheme"
+    },
+    {
+      "name": "ipv6_bracketed_url_with_port",
+      "raw": "https://[2001:db8::1]:8443/",
+      "registrable": null,
+      "international": false,
+      "note": "a bracketed IPv6 address in a URL"
+    },
+    {
+      "name": "ipv6_bare",
+      "raw": "2001:db8::1",
+      "registrable": null,
+      "international": false,
+      "note": "a bare IPv6 address: no '.' before its first ':'"
     },
     {
       "name": "empty",

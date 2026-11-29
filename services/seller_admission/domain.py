@@ -9,16 +9,25 @@ removed) and the curated `brand_claim_service._PUBLIC_SUFFIXES`, so a tenant of 
 (`x.myshopify.com`) is its own registrable domain. The plausibility check turns the bare suffix an uncurated
 country domain yields (`examplestore.com.vn` -> `com.vn`) into None, so one exclusion can never cover a whole registry.
 
+Two refusals of its own, beyond etld1 (decided for phase 1 P1 on 2026-11-29), in both copies:
+  * a curated public suffix given alone (`myshopify.com`, `co.uk`) is no seller and yields None;
+  * an IP literal yields None. IPv4: a result whose last label is all digits. IPv6: bracketed, urllib refuses it or
+    leaves "[" as the host; bare, the text before its first ":" has no ".". Either way there is no registrable domain.
+
 The database copy is migration 303's `seller_registrable_domain(text)`; the suffix set and the generic
 second-level labels are pinned in both by tests/test_seller_admission_keys.py.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
-from services.brand_claim_service import normalize_host
+from services.brand_claim_service import _PUBLIC_SUFFIXES, normalize_host
 from services.seller_identity import _plausible_registrable, etld1
+
+#: A last label of ASCII digits only: an IPv4 address, or no domain at all (no top-level domain is numeric).
+_NUMERIC_LABEL = re.compile(r"[0-9]+")
 
 
 def seller_registrable_domain(host_or_url: Any) -> Optional[str]:
@@ -30,6 +39,8 @@ def seller_registrable_domain(host_or_url: Any) -> Optional[str]:
     except ValueError:  # urlparse refuses some netlocs (an unbalanced "[", for one)
         return None
     if not _plausible_registrable(registrable):
+        return None
+    if registrable in _PUBLIC_SUFFIXES or _NUMERIC_LABEL.fullmatch(registrable.rsplit(".", 1)[-1]):
         return None
     return registrable
 
