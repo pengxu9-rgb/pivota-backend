@@ -178,13 +178,29 @@ one generation to the other. See §2 `product_key` — the `ext:` generation, an
 - **Writer and reader:** `db/identity_lane_memberships.py` only, through
   `POST /internal/identity/v1/lane-intake` and `/lane-pointers` (`routes/identity_lane_intake.py`).
   No other reader: the catalog arm, the group lane and the autogrouper never see these rows.
-- **Switches:** `IDENTITY_LANE_INTAKE` (off | shadow | on; off = both paths 404).
-  `IDENTITY_LANE_INTAKE_CATALOG_FOUND` (off | on; off = a seller the platform catalog found is not kept;
-  stays off until ADR-031 open dependency 1 is recorded as answered in the ADR).
-- **Contract with the gateway:** lane-intake is called only after the get_offers answer is sent. A 503
-  from lane-pointers means "no pointers": the gateway never fails get_offers on it. Price and stock
-  are re-read live from the door; neither endpoint claims them. `blocked` lists reverted pairs (ids
-  only) that the gateway does not judge again.
+- **Switches:** `IDENTITY_LANE_INTAKE` (off | shadow | on; off = both paths answer the unknown-path 404).
+  `IDENTITY_LANE_INTAKE_CATALOG_FOUND` (off | on; stays off until ADR-031 open dependency 1 is recorded as
+  answered in the ADR). Off: a seller the platform catalog found is never kept (its veto or disagreement
+  still reverts an existing row), and the pointer read leaves such rows out.
+- **found_by is verified:** `door_search` needs the seller domain in our own stored merchant directory
+  (`tierb_cart_link_eligibility.shop_domain` or `merchant_purchasability.merchant_domain`, on the
+  registrable-domain form; never an admission row), else `found_by_unverified`. As of 2026-11-29 the
+  gateway has no store-door search (its live lane searches the Global Catalog only), so every v1 pair is
+  `found_by` = `catalog`.
+- **Contract with the gateway:**
+  - lane-intake is called only after the get_offers answer is sent;
+  - lane-pointers takes the request's candidates (at most 8, canonical form) and returns `blocked`, the
+    exact subset of them that is reverted, any found_by, no cap. On a 503 or any other non-200 the
+    gateway shows NO live-judged candidate in that request (fails closed); it never fails get_offers;
+  - each active pointer carries the `input_fingerprint` it was judged on: a pointer whose fresh door
+    inputs hash differently is stale and is re-judged before use;
+  - price and stock are re-read live from the door; neither endpoint claims them;
+  - P1 (the gateway's live-lane shadow) does not call lane-pointers; a later gateway PR (P6) wires it.
+- **Re-activation (M7, ADR-032 Am1 item 6):** a changed input fingerprint AND a changed version: a
+  model id or prompt version on any change; the judge version only forward (`<prefix>.v<int>`, same
+  prefix, greater number; unparseable or a rollback is no change).
+- **Timing (v1):** `judged_at` is the write time of the last judgement (database clock); `request_id` is
+  unused; on an active row the last writer wins.
 - **MUST NOT:** be read as a membership of `product_group_members` or as an engine move: these rows join
   nothing until a later switch says so.
 

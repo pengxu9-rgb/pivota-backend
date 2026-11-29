@@ -1221,7 +1221,8 @@ app.include_router(agent_storefront_handoffs_router)
 # no existing reader reads it), and their read-back. Service callers only. Dark (404) unless
 # IDENTITY_LANE_INTAKE is shadow or on, read per request; a seller the catalog found is kept only with
 # IDENTITY_LANE_INTAKE_CATALOG_FOUND=on (waits for ADR-031 open dependency 1). Contract: lane-intake is
-# called only after the answer is sent; a 503 from lane-pointers = no pointers, never a failed get_offers.
+# called only after the answer is sent; on any non-200 from lane-pointers the gateway shows no live-judged
+# candidate (fails closed) and never fails get_offers.
 app.include_router(identity_lane_intake_router)
 # POST /agent/v2/storefront-cart-referrals: one referral (a click row and its tracking members) for a
 # store cart the gateway's checkout door builds. Dark (the unknown-path 404) unless

@@ -22,6 +22,8 @@ from main import app
 from routes import identity_lane_intake as route
 from tests.test_identity_lane_memberships import create_table
 
+REAL_DIRECTORY = store.verified_seller_domains
+
 FLAG = route.FLAG
 INTAKE = route.INTAKE_PATH
 POINTERS = route.POINTERS_PATH
@@ -89,10 +91,23 @@ def intake(*pairs: Dict[str, Any], anchor: Optional[Dict[str, Any]] = None, **ov
     return body
 
 
-def pointers_body(anchor: Optional[Dict[str, Any]] = None, **over: Any) -> Dict[str, Any]:
-    body = {"market": "US", "anchor": anchor if anchor is not None else {"product_key": ANCHOR_KEY}}
+def cand(domain: str = "seller-a.invalid", product: str = "1001", variant: str = "2001") -> Dict[str, str]:
+    return {"seller_domain": domain, "store_product_id": product, "store_variant_id": variant}
+
+
+def pointers_body(anchor: Optional[Dict[str, Any]] = None, candidates=None, **over: Any) -> Dict[str, Any]:
+    body = {"market": "US", "anchor": anchor if anchor is not None else {"product_key": ANCHOR_KEY},
+            "candidates": [cand()] if candidates is None else candidates}
     body.update(over)
     return body
+
+
+#: Seller domains our fake directory does NOT hold. Everything else a test names is held.
+UNVERIFIED = {"stranger.invalid"}
+
+
+directory_calls: list = []
+directory_answer: list = []  # [a set, or None for an unreadable directory] overrides the fake's answer
 
 
 @pytest.fixture()
@@ -117,6 +132,19 @@ async def world(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", GATEWAY_AGENT)
     monkeypatch.setenv(FLAG, "on")
     monkeypatch.delenv(CATALOG_FOUND_FLAG, raising=False)
+    # The directory read is the store's own (tests/test_identity_lane_memberships.py runs it on both
+    # dialects; one test below runs it through the route). Here it holds every domain but UNVERIFIED, and
+    # counts its calls.
+    directory_calls.clear()
+    directory_answer.clear()
+
+    async def directory(domains):
+        directory_calls.append(sorted(domains))
+        if directory_answer:
+            return directory_answer[0]
+        return set(domains) - UNVERIFIED
+
+    monkeypatch.setattr(store, "verified_seller_domains", directory)
     if not database.is_connected:
         await database.connect()
     await create_table()
@@ -159,6 +187,8 @@ def _store_must_not_be_touched(monkeypatch) -> None:
 
     monkeypatch.setattr(store, "record_pair", untouchable)
     monkeypatch.setattr(store, "read_pointers", untouchable)
+    monkeypatch.setattr(store, "read_lane", untouchable)
+    monkeypatch.setattr(store, "verified_seller_domains", untouchable)
 
 
 class _Lines(logging.Handler):
@@ -189,8 +219,10 @@ def lines():
 
 def test_both_paths_are_registered_post_only_behind_the_dark_gate_and_the_auth_dependency():
     for path in (INTAKE, POINTERS):
-        routes = [r for r in app.routes if getattr(r, "path", None) == path]
+        routes = [r for r in app.routes if getattr(r, "path", None) == path and "POST" in r.methods]
         assert {m for r in routes for m in r.methods} == {"POST"}, path
+        others = [r for r in app.routes if getattr(r, "path", None) == path and "POST" not in r.methods]
+        assert [r.endpoint for r in others] == [route._no_other_method], "every other method is the 404"
         calls = [d.call for r in routes for d in r.dependant.dependencies]
         assert calls[0] is route._dark_unless_enabled, "the switch runs first"
         assert agent_auth.get_agent_context in calls
@@ -209,6 +241,33 @@ async def test_off_is_404_for_everyone_before_auth_and_touches_no_store(world, m
             assert res.status_code == 404, (path, key, res.text)
         res = await post(world, path, None, raw=b"{not json")
         assert res.status_code == 404
+
+
+async def _unknown_path_404(world):
+    return await post(world, f"{route.PREFIX}/no-such-path-0f3a", intake())
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+async def test_dark_and_other_methods_are_the_unknown_path_404_byte_for_byte(world, monkeypatch, mode):
+    monkeypatch.setenv(FLAG, mode)
+    unknown = await _unknown_path_404(world)
+    assert unknown.status_code == 404
+    answers = []
+    if mode == "off":
+        for path in (INTAKE, POINTERS):
+            answers.append(await post(world, path, intake()))
+    for path in (INTAKE, POINTERS):
+        for method in ("GET", "PUT", "DELETE", "PATCH"):
+            answers.append(await world.request(method, path, headers={"X-API-Key": GATEWAY_KEY}))
+    def same(res):
+        """The body, without the per-request metadata (a timestamp and a request id) every answer carries."""
+        body = res.json()
+        meta = body.pop("metadata", None)
+        return body, sorted(meta) if isinstance(meta, dict) else meta
+
+    for res in answers:
+        assert (res.status_code, same(res)) == (unknown.status_code, same(unknown)), res.request.method
+        assert res.headers.get("content-type") == unknown.headers.get("content-type")
 
 
 async def test_the_switch_is_read_per_call(world, monkeypatch):
@@ -328,8 +387,7 @@ async def test_a_veto_on_first_sight_is_kept_reverted_and_listed_as_blocked(worl
     assert res.json()["counts"] == {"inserted_reverted": 1} and res.json()["written"] is True
     assert await _status() == "reverted"
     res = await post(world, POINTERS, pointers_body())
-    assert res.json() == {"mode": "on", "pointers": [], "blocked": [
-        {"seller_domain": "seller-a.invalid", "store_product_id": "1001", "store_variant_id": "2001"}]}
+    assert res.json() == {"mode": "on", "pointers": [], "blocked": [cand()]}
 
 
 @pytest.mark.parametrize("seed", ["none", "active"])
@@ -396,6 +454,41 @@ async def test_a_seller_the_catalog_found_is_not_kept_while_the_sub_switch_is_of
     assert await _rows() == 1 and await _status("seller-b.invalid") == "active"
 
 
+@pytest.mark.parametrize("reason", ["veto", "disagreed"])
+async def test_with_the_sub_switch_off_a_catalog_found_judgement_still_reverts_an_existing_row(world, reason):
+    """Kept through a door search, then judged not shown on a pair the catalog found: the revert lands,
+    the cause is the judgement's, nothing else of the row moves, and the pointer is no longer served."""
+    assert (await post(world, INTAKE, intake(judged(found_by="door_search")))).json()["counts"] == {"inserted": 1}
+    res = await post(world, INTAKE, intake(not_shown(reason, found_by="catalog", input_fingerprint=FP_B)))
+    assert res.json()["counts"] == {"reverted": 1} and res.json()["written"] is True
+    row = await database.fetch_one(f"SELECT status, found_by, verdict, reverted_reason, reverted_fingerprint "
+                                   f"FROM {store.TABLE}")
+    assert (row["status"], row["found_by"], row["verdict"], row["reverted_reason"], row["reverted_fingerprint"]) == (
+        "reverted", "door_search", "confirmed", reason, FP_B)
+    res = await post(world, POINTERS, pointers_body())
+    assert res.json()["pointers"] == [] and res.json()["blocked"] == [cand()]
+
+
+@pytest.mark.parametrize("reason", ["veto", "disagreed"])
+async def test_with_the_sub_switch_off_a_catalog_found_judgement_never_inserts(world, reason):
+    res = await post(world, INTAKE, intake(not_shown(reason, found_by="catalog")))
+    assert res.json()["counts"] == {"catalog_found_not_kept": 1} and res.json()["written"] is False
+    assert await _rows() == 0
+
+
+async def test_with_the_sub_switch_off_catalog_found_pointers_are_not_served_but_still_block(world, monkeypatch):
+    monkeypatch.setenv(CATALOG_FOUND_FLAG, "on")
+    await post(world, INTAKE, intake(judged(found_by="catalog"), judged(seller_domain="seller-b.invalid"),
+                                     not_shown("veto", found_by="catalog", seller_domain="seller-c.invalid")))
+    asked = [cand(), cand("seller-b.invalid"), cand("seller-c.invalid")]
+    on = (await post(world, POINTERS, pointers_body(candidates=asked))).json()
+    assert sorted(p["seller_domain"] for p in on["pointers"]) == ["seller-a.invalid", "seller-b.invalid"]
+    monkeypatch.setenv(CATALOG_FOUND_FLAG, "off")  # the operator's yes withdrawn: read per call
+    off = (await post(world, POINTERS, pointers_body(candidates=asked))).json()
+    assert [p["seller_domain"] for p in off["pointers"]] == ["seller-b.invalid"]
+    assert off["blocked"] == on["blocked"] == [cand("seller-c.invalid")]
+
+
 async def test_a_seller_the_catalog_found_is_kept_with_the_sub_switch_on_read_per_call(world, monkeypatch):
     monkeypatch.setenv(CATALOG_FOUND_FLAG, " ON ")
     res = await post(world, INTAKE, intake(judged(found_by="catalog")))
@@ -410,6 +503,81 @@ async def test_the_catalog_source_is_refused_even_with_the_sub_switch_on(world, 
     monkeypatch.setenv(CATALOG_FOUND_FLAG, "on")
     res = await post(world, INTAKE, intake(judged(source="shopify_global_catalog", found_by="catalog")))
     assert res.json()["counts"] == {"catalog_not_kept": 1} and await _rows() == 0
+
+
+# ── found_by = door_search is verified against our own merchant directory ────────────────────
+
+
+async def test_an_unverified_door_search_claim_keeps_nothing(world):
+    res = await post(world, INTAKE, intake(judged(seller_domain="stranger.invalid"), judged()))
+    assert [p["outcome"] for p in res.json()["pairs"]] == ["found_by_unverified", "inserted"]
+    assert await _status("stranger.invalid") is None
+
+
+@pytest.mark.parametrize("reason", ["veto", "disagreed"])
+async def test_an_unverified_door_search_judgement_still_reverts_an_existing_row(world, monkeypatch, reason):
+    monkeypatch.setenv(CATALOG_FOUND_FLAG, "on")
+    await post(world, INTAKE, intake(judged(seller_domain="stranger.invalid", found_by="catalog")))
+    assert await _status("stranger.invalid") == "active"
+    res = await post(world, INTAKE, intake(not_shown(reason, seller_domain="stranger.invalid", input_fingerprint=FP_B)))
+    assert res.json()["counts"] == {"reverted": 1}
+    assert await _status("stranger.invalid") == "reverted"
+    res = await post(world, INTAKE, intake(not_shown(reason, seller_domain="stranger.invalid",
+                                                     store_variant_id="2002")))
+    assert res.json()["counts"] == {"found_by_unverified": 1}, "and it never inserts"
+
+
+async def test_an_unreadable_directory_fails_closed_for_kept_verdicts_only(world):
+    await post(world, INTAKE, intake())
+    directory_answer.append(None)
+    res = await post(world, INTAKE, intake(judged(seller_domain="seller-b.invalid"),
+                                           not_shown("disagreed", input_fingerprint=FP_B)))
+    assert [p["outcome"] for p in res.json()["pairs"]] == ["found_by_unverified", "reverted"]
+
+
+async def test_the_directory_is_read_once_per_call_and_only_for_door_search_pairs(world, monkeypatch):
+    monkeypatch.setenv(CATALOG_FOUND_FLAG, "on")
+    await post(world, INTAKE, intake(judged(), judged(seller_domain="seller-b.invalid"),
+                                     judged(seller_domain="seller-b.invalid", store_variant_id="2002"),
+                                     judged(found_by="catalog", seller_domain="seller-c.invalid"),
+                                     judged(source="shopify_global_catalog", seller_domain="seller-d.invalid"),
+                                     judged(seller_domain="shop.seller-e.invalid")))
+    assert directory_calls == [["seller-a.invalid", "seller-b.invalid"]]
+    await post(world, INTAKE, intake(judged(found_by="catalog")))
+    assert len(directory_calls) == 1, "no door_search pair, no read"
+
+
+async def test_the_real_directory_read_through_the_route(world, monkeypatch):
+    """The store's own read, against the two directory tables, through the route."""
+    from tests.schema_guard_tables import schema_guard_tables
+
+    monkeypatch.setattr(store, "verified_seller_domains", REAL_DIRECTORY)
+    async with schema_guard_tables(required=["tierb_cart_link_eligibility", "merchant_purchasability"]):
+        if not database.is_connected:
+            await database.connect()
+        for d in ("shop.held-a.invalid",):
+            await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain = :d", {"d": d})
+        await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain = 'held-b.invalid'")
+        await database.execute("INSERT INTO tierb_cart_link_eligibility (shop_domain, market) VALUES ('shop.held-a.invalid', 'US')")
+        await database.execute("INSERT INTO merchant_purchasability (merchant_domain, market_country, vantage) "
+                               "VALUES ('held-b.invalid', 'US', 'v')")
+        try:
+            res = await post(world, INTAKE, intake(judged(seller_domain="held-a.invalid"),
+                                                   judged(seller_domain="held-b.invalid"),
+                                                   judged(seller_domain="held-c.invalid")))
+            assert [p["outcome"] for p in res.json()["pairs"]] == ["inserted", "inserted", "found_by_unverified"]
+        finally:
+            await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain = 'shop.held-a.invalid'")
+            await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain = 'held-b.invalid'")
+
+
+@pytest.mark.parametrize("over", [{"store_product_id": "0123"}, {"store_variant_id": "0"},
+                                  {"store_product_id": "gid://shopify/Product/0123"},
+                                  {"store_variant_id": "gid://shopify/ProductVariant/02001"}])
+async def test_a_store_id_with_a_leading_zero_is_refused(world, over):
+    res = await post(world, INTAKE, intake(judged(**over), judged(seller_domain="seller-b.invalid")))
+    assert [p["outcome"] for p in res.json()["pairs"]] == ["store_id_invalid", "inserted"]
+    assert await _rows() == 1
 
 
 async def test_a_missing_table_is_a_store_error_not_a_500(world):
@@ -571,7 +739,8 @@ def test_the_body_schema_has_no_member_for_listing_content():
     assert members == {"request_id", "market", "anchor", "pairs", "source", "seller_domain", "store_product_id",
                        "store_variant_id", "verdict", "grain", "fields", "judge_version", "models",
                        "prompt_versions", "input_fingerprint", "product_key", "partner_anchor_fingerprint",
-                       "matcher", "sceptic", "found_by", "not_shown_reason"}
+                       "matcher", "sceptic", "found_by", "not_shown_reason", "candidates"}
+    assert set(route.Candidate.model_fields) == {"seller_domain", "store_product_id", "store_variant_id"}
 
 
 # ── the pointers ─────────────────────────────────────────────────────────────────────────────
@@ -585,14 +754,16 @@ async def test_on_the_pointers_are_the_active_ones_newest_first_capped_at_eight_
             {"m": 100 - i, "d": f"seller-{i}.invalid"})
     await post(world, INTAKE, intake(not_shown("disagreed", seller_domain="seller-9.invalid", input_fingerprint=FP_B)))
     await post(world, INTAKE, intake(judged(seller_domain="seller-x.invalid"), market="CA"))
-    res = await post(world, POINTERS, pointers_body())
+    res = await post(world, POINTERS, pointers_body(candidates=[cand("seller-9.invalid"), cand("seller-5.invalid")]))
     assert res.status_code == 200
     body = res.json()
     assert set(body) == {"mode", "pointers", "blocked"} and body["mode"] == "on"
     assert body["blocked"] == [{"seller_domain": "seller-9.invalid", "store_product_id": "1001", "store_variant_id": "2001"}]
     assert [p["seller_domain"] for p in body["pointers"]] == [f"seller-{i}.invalid" for i in range(8, 0, -1)]
     for p in body["pointers"]:
-        assert set(p) == {"seller_domain", "store_product_id", "store_variant_id", "verdict", "grain", "judged_at"}
+        assert set(p) == {"seller_domain", "store_product_id", "store_variant_id", "verdict", "grain",
+                          "input_fingerprint", "judged_at"}
+        assert p["input_fingerprint"] == FP_A
     other = await post(world, POINTERS, pointers_body(anchor={"partner_anchor_fingerprint": PARTNER_FP}))
     assert other.json()["pointers"] == []
 
@@ -601,17 +772,38 @@ async def test_shadow_reads_and_answers_no_pointers_and_no_blocked_pairs(world, 
     await post(world, INTAKE, intake())
     await post(world, INTAKE, intake(not_shown("veto", seller_domain="seller-b.invalid")))
     monkeypatch.setenv(FLAG, "shadow")
-    res = await post(world, POINTERS, pointers_body())
+    res = await post(world, POINTERS, pointers_body(candidates=[cand("seller-b.invalid")]))
     assert res.json() == {"mode": "shadow", "pointers": [], "blocked": [], "would_return": 1, "would_block": 1}
 
 
-async def test_the_blocked_list_is_capped_at_eight(world):
-    for i in range(10):
+async def test_blocked_is_exactly_the_reverted_candidates_however_many_rows_exist(world):
+    for i in range(12):
         await post(world, INTAKE, intake(not_shown("veto", seller_domain=f"seller-{i}.invalid")))
-    res = await post(world, POINTERS, pointers_body())
-    assert len(res.json()["blocked"]) == 8
-    for b in res.json()["blocked"]:
-        assert set(b) == {"seller_domain", "store_product_id", "store_variant_id"}
+    asked = [cand(f"seller-{i}.invalid") for i in (0, 3, 11, 7, 1, 9, 2, 4)]
+    res = await post(world, POINTERS, pointers_body(candidates=asked))
+    assert res.json()["blocked"] == asked
+    gids = [cand("seller-0.invalid", "gid://shopify/Product/1001", "gid://shopify/ProductVariant/2001")]
+    res = await post(world, POINTERS, pointers_body(candidates=gids))
+    assert res.json()["blocked"] == [cand("seller-0.invalid")], "a gid candidate is matched as its bare id"
+    res = await post(world, POINTERS, pointers_body(candidates=[]))
+    assert res.json()["blocked"] == []
+
+
+@pytest.mark.parametrize("candidates", [
+    [cand(f"seller-{i}.invalid") for i in range(9)],
+    [cand("shop.seller-a.invalid")], [cand("www.seller-a.invalid")], [cand("Seller-A.invalid")],
+    [cand(product="01001")], [cand(variant="0")], [cand(product="abc")],
+    [{**cand(), "title": "x"}], [{"seller_domain": "seller-a.invalid", "store_product_id": "1001"}],
+])
+async def test_a_non_canonical_or_oversized_candidate_list_is_400_so_the_gateway_fails_closed(world, candidates):
+    res = await post(world, POINTERS, pointers_body(candidates=candidates))
+    assert res.status_code == 400
+
+
+async def test_the_candidates_member_is_required(world):
+    body = pointers_body()
+    del body["candidates"]
+    assert (await post(world, POINTERS, body)).status_code == 400
 
 
 @pytest.mark.parametrize("over", [{"limit": 50}, {"title": "x"}, {"market": "us"}, {"request_id": REQUEST_ID}])

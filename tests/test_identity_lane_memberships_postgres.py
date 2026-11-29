@@ -46,11 +46,13 @@ if _IS_PG:
         ANCHOR,
         CAUSE_COLUMNS,
         DECLARED_COLUMNS,
+        JUDGE_ORDER_COLUMNS,
         FP_A,
         FP_B,
         TABLE,
         _DOWN,
         _MIGRATION,
+        _directory_db,
         _lane_db,
         _row,
         disagreed,
@@ -72,11 +74,17 @@ async def test_every_statement_prepares(_lane_db):
 
     statements = _statements()
     assert set(statements) == {"_SELECT_STATUS_SQL", "_UPSERT_SQL", "_VETO_SQL", "_REVERT_SQL",
-                               "_SELECT_POINTERS_SQL", "_SELECT_BLOCKED_SQL"}
+                               "_SELECT_POINTERS_SQL", "_SELECT_BLOCKED_SQL", "_DIRECTORY_SQL"}
     conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
     failures = []
     try:
         for name, sql in sorted(statements.items()):
+            # The directory read plans against two tables other migrations own; prepared when they exist
+            # here (tests/test_repo_sql_prepare_postgres.py plans it against the full schema).
+            if name == "_DIRECTORY_SQL" and not await conn.fetchval(
+                    "SELECT to_regclass('tierb_cart_link_eligibility') IS NOT NULL "
+                    "AND to_regclass('merchant_purchasability') IS NOT NULL"):
+                continue
             order: list = []
 
             def positional(match):
@@ -110,7 +118,8 @@ async def test_the_migration_builds_bounded_columns_only_and_applies_twice(_lane
             assert r["character_maximum_length"] is not None and r["character_maximum_length"] <= 255, dict(r)
     assert set(types.values()) == {"bigint", "integer", "character varying", "timestamp with time zone"}
     nullable = {r["column_name"] for r in rows if r["is_nullable"] == "YES"}
-    assert nullable == {"verdict", "grain", "previous_verdict", "previous_judged_at", "reverted_at", *CAUSE_COLUMNS}
+    assert nullable == {"verdict", "grain", "previous_verdict", "previous_judged_at", "reverted_at", *CAUSE_COLUMNS,
+                        *JUDGE_ORDER_COLUMNS}
     fks = await database.fetch_val(
         "SELECT COUNT(*) FROM information_schema.table_constraints "
         "WHERE table_name = :t AND constraint_type = 'FOREIGN KEY'", {"t": TABLE})
@@ -252,3 +261,22 @@ async def test_a_veto_racing_a_reactivating_confirm_is_labelled_as_it_happened(_
         assert back_out == store.REACTIVATED, (i, back_out)
         assert (veto_out, status) in {(store.REVERTED_OUTCOME, "reverted"),
                                       (store.ALREADY_REVERTED, "active")}, (i, veto_out, status)
+
+
+async def test_the_directory_read_prepares_once_its_tables_exist(_directory_db):
+    import asyncpg
+
+    from db import identity_lane_memberships as store
+
+    order: list = []
+
+    def positional(match):
+        if match.group(1) not in order:
+            order.append(match.group(1))
+        return f"${order.index(match.group(1)) + 1}"
+
+    conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        await conn.prepare(_BIND.sub(positional, store._DIRECTORY_SQL))
+    finally:
+        await conn.close()

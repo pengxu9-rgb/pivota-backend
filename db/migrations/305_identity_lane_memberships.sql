@@ -33,7 +33,10 @@
 --   * a veto on a pair we hold no row for INSERTS a row born reverted, so a veto on first sight is kept
 --     (its verdict and grain are NULL; the CHECK allows that only for a reverted row born so);
 --   * a reverted row is re-activated only when the input fingerprint differs from the cause's AND at
---     least one of the five versions differs. Re-activation clears the cause;
+--     least one of the five versions has changed. The judge version is ORDERED: `<prefix>.v<int>`
+--     (reverted_judge_prefix / reverted_judge_seq) counts only when the prefix is the cause's and the
+--     number is greater; an unparseable version or a rollback is no change. A model id or a prompt
+--     version counts on any change. Re-activation clears the cause;
 --   * a not_shown the judge did not run (deadline, agent error, source terms) writes nothing;
 --   * `withdrawn` is never touched by the intake.
 -- `judgements` counts the writes that changed the row (1 = just inserted); `previous_verdict` and
@@ -97,6 +100,8 @@ CREATE TABLE IF NOT EXISTS identity_lane_memberships (
         CHECK (reverted_reason IN ('veto', 'disagreed')),
     reverted_fingerprint VARCHAR(64),
     reverted_judge_version VARCHAR(64),
+    reverted_judge_prefix VARCHAR(64),
+    reverted_judge_seq INTEGER,
     reverted_matcher_model VARCHAR(64),
     reverted_sceptic_model VARCHAR(64),
     reverted_matcher_prompt_version VARCHAR(32),

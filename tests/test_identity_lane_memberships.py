@@ -39,6 +39,8 @@ CHANGED = {"judge_version": "lj.v3", "matcher_model": "model-m-2", "sceptic_mode
            "matcher_prompt_version": "p3", "sceptic_prompt_version": "p3"}
 CAUSE_COLUMNS = ["reverted_reason", "reverted_fingerprint", "reverted_judge_version", "reverted_matcher_model",
                  "reverted_sceptic_model", "reverted_matcher_prompt_version", "reverted_sceptic_prompt_version"]
+#: The cause's judge version, parsed (`<prefix>.v<int>`), so a rollback is never read as a change.
+JUDGE_ORDER_COLUMNS = ["reverted_judge_prefix", "reverted_judge_seq"]
 
 #: Every column the table has, in order. Keys, closed tokens, versions, a hash, a counter and times.
 DECLARED_COLUMNS = [
@@ -46,7 +48,9 @@ DECLARED_COLUMNS = [
     "source", "found_by", "stage", "verdict", "grain", "fields_agreed", "judge_version",
     "matcher_model", "sceptic_model", "matcher_prompt_version", "sceptic_prompt_version",
     "input_fingerprint", "status", "first_verdict", "judgements", "previous_verdict", "previous_judged_at",
-    "created_at", "last_judged_at", "reverted_at", *CAUSE_COLUMNS,
+    "created_at", "last_judged_at", "reverted_at", "reverted_reason", "reverted_fingerprint",
+    "reverted_judge_version", *JUDGE_ORDER_COLUMNS, "reverted_matcher_model", "reverted_sceptic_model",
+    "reverted_matcher_prompt_version", "reverted_sceptic_prompt_version",
 ]
 #: Words a column carrying listing content would be named with. None may appear in any column name.
 LISTING_CONTENT_WORDS = ("title", "name", "url", "link", "image", "price", "amount", "currency",
@@ -86,6 +90,8 @@ CREATE TABLE IF NOT EXISTS identity_lane_memberships (
     reverted_reason VARCHAR(16) CHECK (reverted_reason IN ('veto', 'disagreed')),
     reverted_fingerprint VARCHAR(64),
     reverted_judge_version VARCHAR(64),
+    reverted_judge_prefix VARCHAR(64),
+    reverted_judge_seq INTEGER,
     reverted_matcher_model VARCHAR(64),
     reverted_sceptic_model VARCHAR(64),
     reverted_matcher_prompt_version VARCHAR(32),
@@ -153,6 +159,10 @@ def pair(**over) -> store.Pair:
         matcher_prompt_version="p2", sceptic_prompt_version="p2", input_fingerprint=FP_A,
     )
     return replace(base, **over)
+
+
+def cand(domain: str = "seller-a.invalid", product: str = "1001", variant: str = "2001") -> dict:
+    return {"seller_domain": domain, "store_product_id": product, "store_variant_id": variant}
 
 
 def veto(**over) -> store.Pair:
@@ -226,7 +236,7 @@ async def test_a_first_confirmed_pair_is_inserted_active_with_its_decision_only(
     assert (row["input_fingerprint"], row["first_verdict"], row["judgements"]) == (FP_A, "confirmed", 1)
     assert row["created_at"] is not None and row["last_judged_at"] is not None
     assert row["previous_verdict"] is None and row["previous_judged_at"] is None
-    assert all(row[c] is None for c in ["reverted_at", *CAUSE_COLUMNS])
+    assert all(row[c] is None for c in ["reverted_at", *CAUSE_COLUMNS, *JUDGE_ORDER_COLUMNS])
     assert await _count() == 1
 
 
@@ -302,9 +312,8 @@ async def test_a_veto_on_first_sight_is_kept_as_a_row_born_reverted(_lane_db):
     assert (row["status"], row["verdict"], row["grain"], row["first_verdict"], row["judgements"]) == (
         "reverted", None, None, "not_shown", 1)
     assert [row[c] for c in CAUSE_COLUMNS] == ["veto", FP_B, "lj.v2", "model-m-1", "model-s-1", "p2", "p2"]
-    assert await store.read_lane("product_key", ANCHOR, "US") == {
-        "pointers": [], "blocked": [{"seller_domain": "seller-a.invalid", "store_product_id": "1001",
-                                     "store_variant_id": "2001"}]}
+    assert await store.read_lane("product_key", ANCHOR, "US", candidates=[cand()]) == {
+        "pointers": [], "blocked": [cand()]}
     # The same judgement again is blocked; a confirm with new inputs AND a new version brings it to life.
     assert await store.record_pair(pair(input_fingerprint=FP_B)) == store.BLOCKED_REVERTED
     assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v3")) == store.REACTIVATED
@@ -399,11 +408,141 @@ async def test_a_new_fingerprint_with_one_changed_version_reactivates_and_clears
     row = await _row()
     assert (row["status"], row["verdict"], row["input_fingerprint"], row[version]) == (
         "active", "likely", FP_C, CHANGED[version])
-    assert all(row[c] is None for c in ["reverted_at", *CAUSE_COLUMNS]), "re-activation clears the cause"
+    assert all(row[c] is None for c in ["reverted_at", *CAUSE_COLUMNS, *JUDGE_ORDER_COLUMNS]), "clears the cause"
     assert row["previous_verdict"] == "not_shown"
     # Reverted again later: a fresh cause, the same rule.
     assert await store.record_pair(disagreed(input_fingerprint=FP_D, **{version: CHANGED[version]})) == store.REVERTED_OUTCOME
     assert await store.record_pair(pair(input_fingerprint=FP_A, **{version: CHANGED[version]})) == store.BLOCKED_REVERTED
+
+
+# ── the judge version is ordered: a rollback is no change ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("version,parsed", [("lj.v2", ("lj", 2)), ("rj.v10", ("rj", 10)), ("a.b.v3", ("a.b", 3)),
+                                            ("lj2", (None, None)), ("lj.v", (None, None)), ("lj.vx", (None, None)),
+                                            ("", (None, None)), (None, (None, None))])
+def test_judge_order_parses_prefix_and_number(version, parsed):
+    assert store.judge_order(version) == parsed
+
+
+async def test_the_cause_records_its_parsed_judge_version(_lane_db):
+    await _reverted_on(FP_B)
+    row = await _row()
+    assert (row["reverted_judge_prefix"], row["reverted_judge_seq"]) == ("lj", 2)
+
+
+@pytest.mark.parametrize("judge_version", ["lj.v1", "lj.v2", "rj.v9", "lj-next", "lj.v0"])
+async def test_a_judge_rollback_another_prefix_or_an_unparseable_version_is_no_change(_lane_db, judge_version):
+    await _reverted_on(FP_B)
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version=judge_version)) == store.BLOCKED_REVERTED
+    assert (await _row())["status"] == "reverted"
+
+
+async def test_a_greater_judge_version_under_the_same_prefix_is_a_change(_lane_db):
+    await _reverted_on(FP_B)
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v10")) == store.REACTIVATED
+
+
+async def test_an_unparseable_cause_judge_version_is_never_moved_past_by_the_judge_alone(_lane_db):
+    assert await store.record_pair(pair(judge_version="legacy")) == store.INSERTED
+    assert await store.record_pair(disagreed(input_fingerprint=FP_B, judge_version="legacy")) == store.REVERTED_OUTCOME
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v9")) == store.BLOCKED_REVERTED
+    # A model change still counts on any change.
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v9",
+                                        matcher_model="model-m-2")) == store.REACTIVATED
+
+
+async def test_a_rollback_does_not_count_even_beside_an_unchanged_model(_lane_db):
+    """Reverted under lj.v3; then lj.v2 with every model and prompt unchanged: blocked."""
+    assert await store.record_pair(pair(judge_version="lj.v3")) == store.INSERTED
+    assert await store.record_pair(disagreed(input_fingerprint=FP_B, judge_version="lj.v3")) == store.REVERTED_OUTCOME
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v2")) == store.BLOCKED_REVERTED
+    assert await store.record_pair(pair(input_fingerprint=FP_C, judge_version="lj.v4")) == store.REACTIVATED
+
+
+# ── revert only: a pair that may not create a row still reverts one ──────────────────────────
+
+
+@pytest.mark.parametrize("reason", [veto, disagreed], ids=["veto", "disagreed"])
+async def test_a_revert_only_judgement_reverts_an_existing_active_row(_lane_db, reason):
+    assert await store.record_pair(pair(found_by="door_search")) == store.INSERTED
+    before = await _row()
+    assert await store.record_pair(reason(input_fingerprint=FP_B, found_by="catalog", revert_only=True)) == store.REVERTED_OUTCOME
+    row = await _row()
+    assert (row["status"], row["reverted_reason"], row["reverted_fingerprint"]) == (
+        "reverted", reason().not_shown_reason, FP_B)
+    assert row["found_by"] == before["found_by"] == "door_search", "a revert changes status and cause only"
+    assert (row["verdict"], row["input_fingerprint"]) == (before["verdict"], before["input_fingerprint"])
+
+
+@pytest.mark.parametrize("reason", [veto, disagreed], ids=["veto", "disagreed"])
+async def test_a_revert_only_judgement_never_inserts(_lane_db, reason):
+    assert await store.record_pair(reason(found_by="catalog", revert_only=True)) == store.NOT_SHOWN_NO_ROW
+    assert await _count() == 0
+
+
+async def test_a_revert_only_kept_verdict_is_refused_not_written(_lane_db):
+    assert await store.record_pair(pair(found_by="catalog", revert_only=True)) == store.STORE_ERROR
+    assert await _count() == 0
+
+
+# ── the merchant directory (found_by = door_search) ──────────────────────────────────────────
+
+_DIRECTORY_DOMAINS = ("held-a.invalid", "shop.held-b.invalid", "www.held-c.invalid", "held-d.invalid")
+
+
+@pytest.fixture
+async def _directory_db(_lane_db):
+    """The two directory tables, with a few `.invalid` rows; removed afterwards."""
+    from tests.schema_guard_tables import schema_guard_tables
+
+    async def clean():
+        for d in _DIRECTORY_DOMAINS:
+            await database.execute("DELETE FROM tierb_cart_link_eligibility WHERE shop_domain = :d", {"d": d})
+            await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain = :d", {"d": d})
+
+    if IS_POSTGRES:
+        from db.sql_migrations import split_statements
+
+        for name in ("228_tierb_cart_link_eligibility.sql", "231_merchant_purchasability.sql"):
+            for statement in split_statements((_REPO / "db/migrations" / name).read_text("utf-8")):
+                await database.execute(statement)
+        guard = None
+    else:
+        guard = schema_guard_tables(required=["tierb_cart_link_eligibility", "merchant_purchasability"])
+        await guard.__aenter__()
+        if not database.is_connected:
+            await database.connect()
+    await clean()
+    await database.execute("INSERT INTO tierb_cart_link_eligibility (shop_domain, market) VALUES ('held-a.invalid', 'US')")
+    await database.execute("INSERT INTO tierb_cart_link_eligibility (shop_domain, market) VALUES ('shop.held-b.invalid', 'US')")
+    await database.execute("INSERT INTO merchant_purchasability (merchant_domain, market_country, vantage) "
+                           "VALUES ('www.held-c.invalid', 'US', 'v')")
+    await database.execute("INSERT INTO merchant_purchasability (merchant_domain, market_country, vantage) "
+                           "VALUES ('held-d.invalid', 'CA', 'v')")
+    try:
+        yield
+    finally:
+        await clean()
+        if guard is not None:
+            await guard.__aexit__(None, None, None)
+
+
+async def test_the_directory_verifies_on_the_registrable_form_in_one_statement(_directory_db, monkeypatch):
+    spy = _StatementSpy()
+    monkeypatch.setattr(store, "database", spy)
+    asked = ["held-a.invalid", "held-b.invalid", "held-c.invalid", "held-d.invalid", "stranger.invalid",
+             "a.invalid", "eld-a.invalid"]
+    got = await store.verified_seller_domains(asked)
+    assert got == {"held-a.invalid", "held-b.invalid", "held-c.invalid", "held-d.invalid"}
+    assert spy.statements == [store._DIRECTORY_SQL], "one read for the whole call"
+
+
+async def test_the_directory_answers_nothing_for_no_domains_and_fails_closed(_directory_db, monkeypatch):
+    assert await store.verified_seller_domains([]) == set()
+    assert await store.verified_seller_domains([f"d{i}.invalid" for i in range(store.MAX_DIRECTORY_DOMAINS + 1)]) is None
+    monkeypatch.setattr(store, "_DIRECTORY_SQL", store._DIRECTORY_SQL.replace("tierb_cart_link_eligibility", "no_such_table"))
+    assert await store.verified_seller_domains(["held-a.invalid"]) is None
 
 
 # ── withdrawn: the SQL guards, with nothing in Python to help them ───────────────────────────
@@ -476,19 +615,23 @@ async def test_the_read_returns_active_pointers_and_blocked_pairs_of_that_anchor
     await store.record_pair(veto(seller_domain="seller-e2.invalid", market="CA"))
     await store.record_pair(pair(seller_domain="seller-f.invalid", anchor_key="ext:test:other"))
     await store.record_pair(pair(seller_domain="seller-g.invalid", anchor_kind="partner_anchor", anchor_key=ANCHOR))
-    lane = await store.read_lane("product_key", ANCHOR, "US")
+    asked = [cand("seller-c.invalid"), cand("seller-h.invalid", variant="2009"), cand("seller-a.invalid"),
+             cand("seller-e2.invalid"), cand("seller-z.invalid"), cand("seller-d.invalid")]
+    lane = await store.read_lane("product_key", ANCHOR, "US", candidates=asked)
     assert set(lane) == {"pointers", "blocked"}
     got = lane["pointers"]
     assert sorted(p["seller_domain"] for p in got) == ["seller-a.invalid", "seller-b.invalid"]
     for p in got:
-        assert set(p) == {"seller_domain", "store_product_id", "store_variant_id", "verdict", "grain", "judged_at"}
+        assert set(p) == {"seller_domain", "store_product_id", "store_variant_id", "verdict", "grain",
+                          "input_fingerprint", "judged_at"}
+        assert p["input_fingerprint"] == FP_A
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", p["judged_at"]), p
     [b] = [p for p in got if p["seller_domain"] == "seller-b.invalid"]
     assert (b["verdict"], b["grain"], b["store_product_id"], b["store_variant_id"]) == ("likely", "family", "1001", "2001")
-    assert sorted(lane["blocked"], key=lambda x: x["seller_domain"]) == [
-        {"seller_domain": "seller-c.invalid", "store_product_id": "1001", "store_variant_id": "2001"},
-        {"seller_domain": "seller-h.invalid", "store_product_id": "1001", "store_variant_id": "2009"},
-    ]
+    # EXACTLY the reverted candidates of this anchor and market, in the candidates' order: not the active
+    # one, not the CA veto, not the unknown seller, not the withdrawn row.
+    assert lane["blocked"] == [cand("seller-c.invalid"), cand("seller-h.invalid", variant="2009")]
+    assert (await store.read_lane("product_key", ANCHOR, "US"))["blocked"] == [], "no candidates, nothing blocked"
     assert await store.read_pointers("product_key", ANCHOR, "US") == got
 
 
@@ -507,20 +650,43 @@ async def test_the_read_is_capped_at_eight_newest_judged_first(_lane_db):
     assert got[0]["seller_domain"] == "seller-0.invalid"
 
 
-async def test_the_blocked_list_is_capped_at_eight_newest_first(_lane_db):
-    for i in range(10):
+async def test_blocked_is_the_exact_subset_of_the_candidates_with_no_cap_and_no_recency_rule(_lane_db):
+    """Twelve reverted pairs, the OLDEST eight asked about: all eight come back, though eight newer
+    reverted rows exist; one id off by one digit, or another variant, is not blocked."""
+    for i in range(12):
         await store.record_pair(veto(seller_domain=f"seller-{i}.invalid"))
         await _age_all("last_judged_at", 100 - i, "seller_domain = :d", {"d": f"seller-{i}.invalid"})
-    lane = await store.read_lane("product_key", ANCHOR, "US", limit=50)
-    assert [b["seller_domain"] for b in lane["blocked"]] == [f"seller-{i}.invalid" for i in range(9, 1, -1)]
-    assert lane["pointers"] == []
+    oldest = [cand(f"seller-{i}.invalid") for i in range(8)]
+    lane = await store.read_lane("product_key", ANCHOR, "US", candidates=oldest, limit=1)
+    assert lane["blocked"] == oldest and lane["pointers"] == []
+    near = [cand("seller-0.invalid", product="10010"), cand("seller-0.invalid", variant="2002"),
+            cand("seller-0.invalid", product="1001", variant="200"), cand("seller-00.invalid")]
+    assert (await store.read_lane("product_key", ANCHOR, "US", candidates=near))["blocked"] == []
+
+
+async def test_more_candidates_than_the_cap_is_an_unreadable_read(_lane_db):
+    many = [cand(f"seller-{i}.invalid") for i in range(store.MAX_CANDIDATES + 1)]
+    assert await store.read_lane("product_key", ANCHOR, "US", candidates=many) is None
+
+
+async def test_the_pointer_read_leaves_out_catalog_found_rows_unless_asked_and_blocked_never_does(_lane_db):
+    await store.record_pair(pair(seller_domain="seller-a.invalid", found_by="door_search"))
+    await store.record_pair(pair(seller_domain="seller-b.invalid", found_by="catalog"))
+    await store.record_pair(veto(seller_domain="seller-c.invalid", found_by="catalog"))
+    asked = [cand("seller-a.invalid"), cand("seller-b.invalid"), cand("seller-c.invalid")]
+    off = await store.read_lane("product_key", ANCHOR, "US", candidates=asked)
+    assert [p["seller_domain"] for p in off["pointers"]] == ["seller-a.invalid"]
+    assert off["blocked"] == [cand("seller-c.invalid")]
+    on = await store.read_lane("product_key", ANCHOR, "US", candidates=asked, include_catalog_found=True)
+    assert sorted(p["seller_domain"] for p in on["pointers"]) == ["seller-a.invalid", "seller-b.invalid"]
+    assert on["blocked"] == [cand("seller-c.invalid")]
 
 
 async def test_a_reactivated_pointer_is_read_again_and_a_reverted_one_is_not(_lane_db):
     await _reverted_on(FP_B)
     assert await store.read_pointers("product_key", ANCHOR, "US") == []
     await store.record_pair(pair(input_fingerprint=FP_C, sceptic_model="model-s-2"))
-    lane = await store.read_lane("product_key", ANCHOR, "US")
+    lane = await store.read_lane("product_key", ANCHOR, "US", candidates=[cand()])
     assert [p["seller_domain"] for p in lane["pointers"]] == ["seller-a.invalid"] and lane["blocked"] == []
 
 
@@ -584,17 +750,18 @@ _NOT_SCANNED = {"tests", "node_modules", "_worktrees", "__pycache__"}
 
 
 def _application_files():
-    """Every .py and .sql file of every top-level directory (bar tests and hidden ones), and every
-    top-level .py file: not a fixed list, so a new package is scanned the day it appears."""
+    """Every .py, .sql, .sh and .js file of every top-level directory (bar tests and hidden ones), and
+    every top-level .py and .sh file: not a fixed list, so a new package is scanned the day it appears."""
     for top in sorted(_REPO.iterdir()):
         if top.name.startswith(".") or top.name in _NOT_SCANNED:
             continue
         if top.is_file():
-            if top.suffix == ".py":
+            if top.suffix in (".py", ".sh", ".js"):
                 yield top
             continue
         for path in sorted(top.rglob("*")):
-            if path.suffix in (".py", ".sql") and "__pycache__" not in path.parts and path.is_file():
+            if (path.suffix in (".py", ".sql", ".sh", ".js") and "__pycache__" not in path.parts
+                    and "node_modules" not in path.parts and path.is_file()):
                 yield path
 
 
