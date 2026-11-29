@@ -23,11 +23,16 @@ judge's own (services/identity_live_judge), unchanged:
          a partner's product text, data and never instructions. Every other pair keeps view `ts1`
          (the truth set's shape, byte-equal to the offline prompt);
        * every other pair needs both sides to pass the Shopify rule on their own (side_ok):
-         `shopify_door` and `shopify_global_catalog` rely on their declared source; a
-         `pivota_catalog` listing passes only when its image is served from its own page's host
-         under /cdn/shop/ (a bare cdn.shopify.com hotlink is not enough); a side with no declared
-         source (the offline truth set, the latency run) keeps identity_judge_gemini.shopify_listing.
-         The backend trusts the gateway's source label.
+         `shopify_door` and `shopify_global_catalog` rely on their declared source (no lookup). A
+         `pivota_catalog` side is decided by the backend's OWN record of the listing's platform:
+         catalog_products.platform for its product_id (lookup_stored_platforms: one batched read
+         per request on the product_key primary key and the source_product_id index). `shopify`
+         passes; any other informative platform (woocommerce, wix, ...) is refused, even with a
+         Shopify CDN image. With no record (no product_id, no row, or only an uninformative
+         platform such as the external-seed mirror's `external_seed`), it falls back to its image:
+         a cdn.shopify.com image, or one on its own page's host under /cdn/shop/. That fallback
+         trusts the gateway's label and the image host. A side with no declared source (the
+         offline truth set, the latency run) keeps identity_judge_gemini.shopify_listing.
      A refusal is not_shown, reason `source_terms`. With no price on the partner side the price
      band cannot run, so such a pair is `likely` at most (and the image cap below already makes
      everything `likely` at most). A veto that cannot run (the normaliser raised) is not_shown too
@@ -251,7 +256,11 @@ def deadline_at(start: float, client_ms: int) -> float:
 class SlotPool:
     """Model-call slots that a pair takes ALL OR NOTHING: both its roles' slots at once, or none,
     so a waiting pair never holds a slot it cannot use. First come, first served. Cancel-safe: a
-    waiter that is cancelled or times out holds nothing; release() never waits."""
+    waiter that is cancelled or times out holds nothing; release() never waits.
+
+    The pool bounds PAIRS, not single calls: a pair needs min(2, capacity) slots and, once it has
+    them, makes its matcher and sceptic calls at once. So a pool of 1 serves one pair at a time and
+    that pair still has 2 calls in flight; a pool of n >= 2 has at most n calls in flight."""
 
     def __init__(self, capacity: int):
         self.capacity = capacity
@@ -316,16 +325,18 @@ def _reset_process_slots() -> None:
 
 
 class CallBudget:
-    """Model calls per rolling minute, for the whole process. take(n) reserves n calls at once or
-    none."""
+    """Model calls per rolling minute. take(n) reserves n calls at once or none. The server's budget
+    (call_budget) reads IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN; a run of its own (the latency
+    command) passes its own `limit`."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.monotonic, *, limit: Optional[int] = None):
         self._clock = clock
+        self._limit = limit
         self._lock = threading.Lock()
         self._stamps: "collections.deque[float]" = collections.deque()
 
     def take(self, n: int) -> bool:
-        limit = calls_per_min()
+        limit = self._limit if self._limit is not None else calls_per_min()
         with self._lock:
             now = self._clock()
             while self._stamps and now - self._stamps[0] >= 60.0:
@@ -451,7 +462,8 @@ def request_side(listing: Mapping[str, Any], *, product_text_only: bool = False)
 
 
 def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
-                 sources: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
+                 sources: Optional[Mapping[str, Optional[str]]] = None,
+                 platforms: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
     """{pair_id, a, b} as the judge reads it, plus each side's DECLARED source (never shown to an
     agent: build_request sends only the citable fields of a and b). A `partner_input` side is its
     allow-listed product text here."""
@@ -461,6 +473,8 @@ def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
                          "b": request_side(b, product_text_only=sources.get("b") == PARTNER_SOURCE)}
     if sources:
         v["sources"] = {"a": sources.get("a"), "b": sources.get("b")}
+    if platforms:
+        v["platforms"] = {"a": platforms.get("a"), "b": platforms.get("b")}
     return v
 
 
@@ -534,17 +548,83 @@ def own_host_shopify_image(side: Mapping[str, Any]) -> bool:
             and img_host == page_host and img.path.startswith("/cdn/shop/"))
 
 
-def side_ok(side: Any, source: Optional[str]) -> bool:
-    """May this (non-partner) side go to a model vendor under the Shopify terms?"""
+def cdn_shopify_image(side: Mapping[str, Any]) -> bool:
+    """The listing's image is on Shopify's CDN host (cdn.shopify.com)."""
+    try:
+        img = urlsplit(str(side.get("image_url") or ""))
+        return img.scheme in ("http", "https") and img.hostname == "cdn.shopify.com"
+    except ValueError:
+        return False
+
+
+def side_ok(side: Any, source: Optional[str], stored: Optional[str] = None) -> bool:
+    """May this (non-partner) side go to a model vendor under the Shopify terms? `stored` is the
+    backend's own record of a pivota_catalog listing's platform (STORED_SHOPIFY, STORED_OTHER,
+    STORED_LOOKUP_FAILED, or None for no record)."""
     if not isinstance(side, Mapping):
         return False
     if source in SELF_DECLARED_SHOPIFY:
         return True
     if source == "pivota_catalog":
-        return own_host_shopify_image(side)
+        if stored == STORED_SHOPIFY:
+            return True
+        if stored is not None:  # a non-Shopify record, or a read that failed: refused
+            return False
+        # no record: trust the gateway's label and the image host
+        return cdn_shopify_image(side) or own_host_shopify_image(side)
     if source is None:  # no declared source: the offline truth set and the latency run
         return jg.shopify_listing(side)
     return False
+
+
+# --- the stored platform of a pivota_catalog listing ------------------------------------------
+
+STORED_SHOPIFY = "shopify"
+STORED_OTHER = "not_shopify"
+STORED_LOOKUP_FAILED = "lookup_failed"
+#: catalog_products.platform values that say nothing about the store's own platform: the external
+#: seed mirror's literal, URL audits, brand-authored and unset rows.
+UNINFORMATIVE_PLATFORMS = frozenset({"", "external_seed", "url_audit", "brand_authored", "custom"})
+
+
+def platform_lookup_query(product_ids: Sequence[str]) -> Tuple[str, Dict[str, str]]:
+    """One batched read: the rows whose product_key (primary key) or source_product_id (indexed)
+    is one of the ids."""
+    names = [f"p{i}" for i in range(len(product_ids))]
+    marks = ", ".join(f":{n}" for n in names)
+    sql = ("SELECT product_key, source_product_id, platform FROM catalog_products "
+           f"WHERE product_key IN ({marks}) OR source_product_id IN ({marks})")
+    return sql, dict(zip(names, product_ids))
+
+
+def interpret_platform_rows(product_ids: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """{product_id: STORED_SHOPIFY | STORED_OTHER} for the ids our records decide; an id whose rows
+    are all uninformative (or that has none) is left out. Rows that disagree are STORED_OTHER."""
+    out: Dict[str, str] = {}
+    for pid in product_ids:
+        platforms = {str(r.get("platform") or "").strip().lower() for r in rows
+                     if pid in (r.get("product_key"), r.get("source_product_id"))}
+        informative = platforms - UNINFORMATIVE_PLATFORMS
+        if informative - {STORED_SHOPIFY}:
+            out[pid] = STORED_OTHER
+        elif informative:
+            out[pid] = STORED_SHOPIFY
+    return out
+
+
+async def lookup_stored_platforms(product_ids: Sequence[str], *, fetch_all: Any = None) -> Dict[str, str]:
+    """The backend's record of each product id's platform (catalog_products.platform), in one read.
+    No ids: no read. Raises on a failed read (the caller refuses those sides)."""
+    ids = sorted({str(p) for p in product_ids if isinstance(p, str) and p})
+    if not ids:
+        return {}
+    if fetch_all is None:
+        from db.database import database
+
+        fetch_all = database.fetch_all
+    sql, values = platform_lookup_query(ids)
+    rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in await fetch_all(sql, values)]
+    return interpret_platform_rows(ids, rows)
 
 
 def source_terms_ok(view: Mapping[str, Any]) -> bool:
@@ -554,11 +634,13 @@ def source_terms_ok(view: Mapping[str, Any]) -> bool:
     sources = _sources(view)
     if sources.get("b") == PARTNER_SOURCE:  # only the anchor can be partner text
         return False
+    stored = view.get("platforms") if isinstance(view.get("platforms"), Mapping) else {}
     if sources.get("a") == PARTNER_SOURCE:
         if not _partner_text_side_ok(view.get("a")):
             return False
-        return side_ok(view.get("b"), sources.get("b"))
-    return side_ok(view.get("a"), sources.get("a")) and side_ok(view.get("b"), sources.get("b"))
+        return side_ok(view.get("b"), sources.get("b"), stored.get("b"))
+    return (side_ok(view.get("a"), sources.get("a"), stored.get("a"))
+            and side_ok(view.get("b"), sources.get("b"), stored.get("b")))
 
 
 # --- the async agent --------------------------------------------------------------------------
@@ -711,8 +793,10 @@ class RequestJudge:
     """The matcher and the sceptic for the request path, on two different models."""
 
     def __init__(self, matcher: AsyncAgent, sceptic: AsyncAgent, *, matcher_model: str, sceptic_model: str,
-                 max_concurrency: int = DEFAULT_CONCURRENCY, clock: Callable[[], float] = time.monotonic):
+                 max_concurrency: int = DEFAULT_CONCURRENCY, clock: Callable[[], float] = time.monotonic,
+                 budget: Optional["CallBudget"] = None):
         check_models(matcher_model, sceptic_model)
+        self.budget = budget  # None: the server's per-process budget (call_budget())
         if not isinstance(max_concurrency, int) or max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
         self.matcher, self.sceptic = matcher, sceptic
@@ -723,7 +807,8 @@ class RequestJudge:
 
     @classmethod
     def from_env(cls, *, post: Optional[AsyncPost] = None, matcher_model: Optional[str] = None,
-                 sceptic_model: Optional[str] = None, max_concurrency: Optional[int] = None) -> "RequestJudge":
+                 sceptic_model: Optional[str] = None, max_concurrency: Optional[int] = None,
+                 budget: Optional["CallBudget"] = None) -> "RequestJudge":
         """The request-path judge as configured (raises JudgeMisconfigured)."""
         m_env, s_env = request_models()
         m, s = matcher_model or m_env, sceptic_model or s_env
@@ -731,7 +816,8 @@ class RequestJudge:
         kw = {"post": post} if post else {}
         return cls(AsyncGeminiAgent("matcher", m, **kw), AsyncGeminiAgent("sceptic", s, **kw),
                    matcher_model=m, sceptic_model=s,
-                   max_concurrency=max_concurrency if max_concurrency is not None else concurrency())
+                   max_concurrency=max_concurrency if max_concurrency is not None else concurrency(),
+                   budget=budget)
 
     async def _ask(self, agent: AsyncAgent, view: Mapping[str, Any], deadline: float,
                    on_post: Callable[[], None]):
@@ -809,7 +895,8 @@ class RequestJudge:
                     finish(i, "not_shown", [REASON_DEADLINE])
                     return
                 try:
-                    if not call_budget().take(CALLS_PER_PAIR):
+                    budget = self.budget if self.budget is not None else call_budget()
+                    if not budget.take(CALLS_PER_PAIR):
                         finish(i, "not_shown", [REASON_BUDGET])
                         return
                     (m, m_err), (s, s_err) = await asyncio.gather(

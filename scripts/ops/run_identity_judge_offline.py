@@ -23,7 +23,8 @@ elapsed ms, verdict and reasons, with p50/p95 per pair and per batch. Models are
 (gemini-4-hydrogen matcher, gemini-3.8-flash sceptic, or IDENTITY_REQUEST_JUDGE_*_MODEL, or
 --matcher-model/--sceptic-model; equal models are refused). The prompts are the scored ones: each
 pair as read back from the truth-set file. It CALLS VERTEX for every pair it keeps (Shopify pairs
-only) and spends the per-process call budget: run it only on the owner's go.
+only), under its own call budget of 2 x pairs (never the server's); it refuses to start when that is
+over --max-calls. Run it only on the owner's go.
 
 EVALUATION ONLY: --agents-only skips the vetoes, so the agents (verifier and grounding still on)
 are scored on pairs the rules would have ended; --only-vetoed keeps just those pairs. Every verdict
@@ -130,10 +131,19 @@ def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Di
         pairs, views = pairs[:args.max_pairs], views[:args.max_pairs]
     if not views:
         raise ValueError("no pairs left to time")
+    # the run's own call budget, sized for it (2 calls per pair), never the server's per-process one
+    needed = rj.CALLS_PER_PAIR * len(views)
+    max_calls = args.max_calls if args.max_calls is not None else needed
+    if max_calls < 1:
+        raise ValueError("--max-calls must be at least 1")
+    if needed > max_calls:
+        raise ValueError(f"the run needs {needed} model calls ({len(views)} pairs x {rj.CALLS_PER_PAIR}), "
+                         f"over --max-calls {max_calls}")
     ts.write_jsonl(args.out, [])  # refuse a repo path BEFORE any call is paid for
+    budget = rj.CallBudget(limit=needed)
     judge = request_judge or rj.RequestJudge.from_env(
         post=post, matcher_model=args.matcher_model, sceptic_model=args.sceptic_model,
-        max_concurrency=args.concurrency)
+        max_concurrency=args.concurrency, budget=budget)
     # each pair exactly as the offline run scored it (read_jsonl -> from_row -> judge_view; sides in
     # the file's alphabetical key order), so the prompt timed is the prompt scored; a request builds
     # the same ts1 prompt (identity_request_judge.request_side)
@@ -151,6 +161,7 @@ def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Di
     written = ts.write_jsonl(args.out, rows)
     verdicts = {str(r["pair_id"]): r["verdict"] for r in rows}
     _print({"judge_offline": "latency", "judge": rj.JUDGE_VERSION, "models": judge.models,
+            "call_budget": needed,
             "prompt_versions": judge.prompt_versions, "deadline_ms": rj.effective_deadline_ms(args.deadline_ms),
             "concurrency": judge.max_concurrency, "batch": args.batch, "batches": len(batches),
             "written": written, "left_out_by_source": left_out,
@@ -193,6 +204,8 @@ def main(argv: Optional[List[str]] = None, *, post: Any = None, request_judge: A
     lt.add_argument("--concurrency", type=int, help="pairs at once (default: IDENTITY_REQUEST_JUDGE_CONCURRENCY or 8)")
     lt.add_argument("--batch", type=int, default=8, help="pairs per request, 1..8")
     lt.add_argument("--max-pairs", type=int, help="time at most this many pairs (after the source filter)")
+    lt.add_argument("--max-calls", type=int,
+                    help="refuse to start if the run needs more model calls than this (default: 2 x pairs)")
     lt.add_argument("--matcher-model")
     lt.add_argument("--sceptic-model")
     args = ap.parse_args(argv)

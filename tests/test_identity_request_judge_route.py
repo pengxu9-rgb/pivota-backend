@@ -37,6 +37,8 @@ AGENTS: Dict[str, Dict[str, Any]] = {
 KEYS = {GATEWAY_KEY: GATEWAY_AGENT, PARTNER_KEY: PARTNER_AGENT}
 
 SENTINEL_TITLE = "Sentinelword Glow Serum 30ml"
+LOOKUPS: list = []
+STORED: Dict[str, Any] = {}
 SENTINEL_HOST = "sentinelhost-a.invalid"
 
 
@@ -106,6 +108,16 @@ async def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(agent_auth, "check_rate_limit", rate)
     monkeypatch.setattr(agent_auth, "check_daily_quota", quota)
     monkeypatch.setattr(agent_auth, "update_agent_stats", stats)
+
+    async def no_records(ids, **_):
+        LOOKUPS.append(sorted(ids))
+        if STORED.get("fail"):
+            raise RuntimeError("db down")
+        return {k: v for k, v in STORED.items() if k in ids}
+
+    LOOKUPS.clear()
+    STORED.clear()
+    monkeypatch.setattr(rj, "lookup_stored_platforms", no_records)
     monkeypatch.setenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", GATEWAY_AGENT)
     monkeypatch.setenv(rj.MODE_ENV, "shadow")
     monkeypatch.setenv(rj.LANE_INTAKE_ENV, "on")
@@ -340,7 +352,7 @@ async def test_one_log_line_per_call_without_listing_text(client, agents, caplog
     assert line["event"] == "identity_request_judge" and line["request_id"] == "req-1" and line["mode"] == "shadow"
     assert line["by_verdict"] == {"confirmed": 0, "likely": 1, "not_shown": 0}
     assert line["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
-    assert set(line["stages_ms"]) == {"parse_ms", "rules_ms", "agents_ms", "total_ms"}
+    assert set(line["stages_ms"]) == {"parse_ms", "platform_lookup_ms", "rules_ms", "agents_ms", "total_ms"}
     assert line["deadline_hit"] is False
 
 
@@ -406,14 +418,42 @@ async def test_a_partner_input_candidate_is_source_terms(client, agents):
                                              ("shopify_door", True)])
 async def test_declared_sources_and_the_shopify_rule(client, agents, source, plain_ok):
     plain = listing(host="store-d.invalid", source=source, url="https://store-d.invalid/p",
-                    image_url="https://img.store-d.invalid/p.jpg")
-    hotlink = listing(host="store-f.invalid", source=source, image_url="https://cdn.shopify.com/s/files/1/p.jpg")
-    own = listing(host="store-e.invalid", source=source)
+                    image_url="https://img.store-d.invalid/p.jpg", product_id="pd-plain")
+    hotlink = listing(host="store-f.invalid", source=source, image_url="https://cdn.shopify.com/s/files/1/p.jpg",
+                      product_id="pd-hot")
+    own = listing(host="store-e.invalid", source=source, product_id="pd-own")
     res = await post(client, body(candidates=[plain, hotlink, own]))
     reasons = [r["reasons"] for r in res.json()["results"]]
     assert reasons[2] == ["unknown:image"]
     assert reasons[0] == (["unknown:image"] if plain_ok else ["source_terms"])
-    assert reasons[1] == (["unknown:image"] if plain_ok else ["source_terms"])  # a hotlink is not enough
+    assert reasons[1] == ["unknown:image"]  # pivota_catalog with no stored record: the cdn image fallback
+    # the lookup runs only for pivota_catalog listings, once, with all their ids
+    assert LOOKUPS == ([["pd-hot", "pd-own", "pd-plain"]] if source == "pivota_catalog" else [])
+
+
+async def test_a_stored_non_shopify_catalog_listing_is_refused_even_with_a_shopify_image(client, agents):
+    STORED.update({"pd-wix": "not_shopify", "pd-shop": "shopify"})
+    scored = dict(source="pivota_catalog", url="https://store-s.invalid/products/p",
+                  image_url="https://cdn.shopify.com/s/files/1/p.jpg?v=123")
+    res = await post(client, body(candidates=[
+        listing(host="store-s.invalid", product_id="pd-wix", **scored),
+        listing(host="store-t.invalid", product_id="pd-shop", source="pivota_catalog",
+                url="https://store-t.invalid/p", image_url="https://img.store-t.invalid/p.jpg"),
+        listing(host="store-u.invalid", product_id=None, **scored)]))
+    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["unknown:image"], ["unknown:image"]]
+    assert LOOKUPS == [["pd-shop", "pd-wix"]]
+
+
+async def test_a_failed_platform_lookup_refuses_the_catalog_sides_only(client, agents):
+    STORED["fail"] = True
+    res = await post(client, body(candidates=[listing(host="store-s.invalid", product_id="pd-1", source="pivota_catalog"),
+                                              listing(host="store-b.invalid")]))
+    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["unknown:image"]]
+
+
+async def test_no_catalog_listing_means_no_lookup(client, agents):
+    await post(client, body())
+    assert LOOKUPS == []
 
 
 async def test_on_is_held_as_shadow_in_code(client, agents, monkeypatch):

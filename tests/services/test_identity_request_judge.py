@@ -649,11 +649,23 @@ def test_links_go_to_google_without_tracking_or_fragment(role):
     ("https://s.invalid/p?utm%5Fsource=x&v=1", "https://s.invalid/p?v=1"),      # a percent-encoded name
     ("https://s.invalid/p?gclid=1&fbclid=2&msclkid=3&srsltid=4&ref=5&_ga=6&igshid=7&yclid=8&dclid=9&ttclid=10&keep=1",
      "https://s.invalid/p?keep=1"),
+    ("https://s.invalid/p?irclickid=1&mkt_tok=2&_pos=3&_sid=4&_ss=5&keep=1", "https://s.invalid/p?keep=1"),
+    ("https://s.invalid/p?u1=1&clickref=2&afftrack=3&xcust=4&aff_sub=5&subId1=6&keep=1", "https://s.invalid/p?keep=1"),
+    ("https://s.invalid/p?v=1;utm_source=x;w=2", "https://s.invalid/p?v=1;w=2"),     # ; separates too
+    ("https://s.invalid/p?v=1;w=2&x=3", "https://s.invalid/p?v=1;w=2&x=3"),          # untouched with ;
+    ("https://s.invalid/p?a=1;b=2&utm_x=3&c=4", "https://s.invalid/p?a=1;b=2&c=4"),  # each keeps its separator
     ("https://s.invalid/p?aff_id=1&affiliate=2&mc_cid=3&mc_eid=4&reference=5&refs=6",
      "https://s.invalid/p?reference=5&refs=6"),
 ])
 def test_strip_link_removes_only_the_denylist(link, expected):
     assert jg.strip_link(link) == expected
+
+
+def test_every_affiliate_subid_param_we_emit_is_stripped():
+    from services import affiliate_subid
+
+    for rule in affiliate_subid.AFFILIATE_SUBID_PARAMS.values():
+        assert jg._tracking(f"{rule.param}=clk_x"), rule.param
 
 
 def test_the_request_side_keeps_the_scored_order_and_drops_empties():
@@ -944,7 +956,7 @@ MYSHOPIFY_PAGE = dict(plain_side("Glow Serum 30ml"), url="https://store-c.myshop
 
 @pytest.mark.parametrize("side,source,ok", [
     (A, "pivota_catalog", True),                 # its image on its own page's host under /cdn/shop/
-    (CDN_HOTLINK, "pivota_catalog", False),      # a bare cdn.shopify.com hotlink is not enough
+    (CDN_HOTLINK, "pivota_catalog", True),       # no stored record: a cdn.shopify.com image is the fallback
     (OTHER_HOST_CDN, "pivota_catalog", False),   # /cdn/shop/ on another host
     (MYSHOPIFY_PAGE, "pivota_catalog", False),
     (plain_side("Glow Serum 30ml"), "pivota_catalog", False),
@@ -959,11 +971,90 @@ def test_the_shopify_side_rule(side, source, ok):
     assert rj.side_ok(side, source) is ok
 
 
+#: The real scored shape: the image on cdn.shopify.com, the page on the store's own domain.
+SCORED_SHAPE = dict(plain_side("Glow Serum 30ml", host="store-s.invalid", price=21.0, currency="USD"),
+                    url="https://store-s.invalid/products/glow-serum",
+                    image_url="https://cdn.shopify.com/s/files/1/0001/files/p.jpg?v=123")
+
+
+@pytest.mark.parametrize("side,stored,ok", [
+    (SCORED_SHAPE, None, True),                     # no stored record: the image fallback
+    (SCORED_SHAPE, rj.STORED_SHOPIFY, True),
+    (plain_side("Glow Serum 30ml"), rj.STORED_SHOPIFY, True),   # our record decides, not the image
+    (SCORED_SHAPE, rj.STORED_OTHER, False),         # our record names another platform: refused
+    (SCORED_SHAPE, rj.STORED_LOOKUP_FAILED, False),
+    (plain_side("Glow Serum 30ml"), None, False),
+])
+def test_a_pivota_catalog_side_is_decided_by_our_stored_platform(side, stored, ok):
+    assert rj.side_ok(side, "pivota_catalog", stored) is ok
+
+
+@pytest.mark.parametrize("source", ["shopify_door", "shopify_global_catalog"])
+def test_a_declared_shopify_source_ignores_any_stored_record(source):
+    assert rj.side_ok(plain_side("Glow Serum 30ml"), source, rj.STORED_OTHER) is True
+
+
+async def test_the_scored_shape_passes_and_a_stored_non_shopify_merchant_is_refused():
+    m = FakeAgent()
+    views = [rj.request_view("p0", SCORED_SHAPE, B, sources={"a": "pivota_catalog", "b": "shopify_door"}),
+             rj.request_view("p1", SCORED_SHAPE, B, sources={"a": "pivota_catalog", "b": "shopify_door"},
+                             platforms={"a": rj.STORED_OTHER}),
+             rj.request_view("p2", SCORED_SHAPE, B, sources={"a": "pivota_catalog", "b": "shopify_door"},
+                             platforms={"a": rj.STORED_SHOPIFY})]
+    out = await run(judge(m), views)
+    assert [r["reasons"] for r in out["results"]] == [["unknown:image"], ["source_terms"], ["unknown:image"]]
+    assert m.calls == ["p0", "p2"]
+
+
+@pytest.mark.parametrize("rows,expected", [
+    ([], {}),
+    ([{"product_key": "k1", "source_product_id": "s1", "platform": "shopify"}], {"k1": "shopify"}),
+    ([{"product_key": "kx", "source_product_id": "k1", "platform": "Shopify "}], {"k1": "shopify"}),
+    ([{"product_key": "k1", "source_product_id": "s1", "platform": "woocommerce"}], {"k1": "not_shopify"}),
+    ([{"product_key": "k1", "source_product_id": "s1", "platform": "external_seed"}], {}),   # says nothing
+    ([{"product_key": "k1", "source_product_id": "s1", "platform": "url_audit"}], {}),
+    ([{"product_key": "a", "source_product_id": "k1", "platform": "shopify"},
+      {"product_key": "b", "source_product_id": "k1", "platform": "wix"}], {"k1": "not_shopify"}),  # disagree
+    ([{"product_key": "a", "source_product_id": "k1", "platform": "shopify"},
+      {"product_key": "b", "source_product_id": "k1", "platform": "external_seed"}], {"k1": "shopify"}),
+])
+def test_stored_platform_rows_are_read_conservatively(rows, expected):
+    assert rj.interpret_platform_rows(["k1"], rows) == expected
+
+
+def test_the_platform_lookup_is_one_valid_indexed_read():
+    import sqlite3
+
+    sql, values = rj.platform_lookup_query(["k1", "s2", "k9"])
+    assert sql.count("catalog_products") == 1 and "product_key IN" in sql and "source_product_id IN" in sql
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE catalog_products (product_key TEXT PRIMARY KEY, source_product_id TEXT, platform TEXT)")
+    db.executemany("INSERT INTO catalog_products VALUES (?, ?, ?)",
+                   [("k1", "x1", "shopify"), ("k2", "s2", "wix"), ("k3", "x3", "shopify")])
+    rows = [dict(zip(("product_key", "source_product_id", "platform"), r)) for r in db.execute(sql, values)]
+    assert sorted(r["product_key"] for r in rows) == ["k1", "k2"]
+    assert rj.interpret_platform_rows(["k1", "s2", "k9"], rows) == {"k1": "shopify", "s2": "not_shopify"}
+
+
+async def test_lookup_stored_platforms_reads_once_and_never_without_ids():
+    calls = []
+
+    async def fetch_all(sql, values):
+        calls.append((sql, dict(values)))
+        return [{"product_key": "k1", "source_product_id": "s1", "platform": "shopify"}]
+
+    assert await rj.lookup_stored_platforms([], fetch_all=fetch_all) == {}
+    assert await rj.lookup_stored_platforms([None, ""], fetch_all=fetch_all) == {}
+    assert calls == []
+    got = await rj.lookup_stored_platforms(["k1", "k2", "k1"], fetch_all=fetch_all)
+    assert got == {"k1": "shopify"} and len(calls) == 1 and sorted(calls[0][1].values()) == ["k1", "k2"]
+
+
 async def test_declared_sources_decide_the_pair_rule():
     m = FakeAgent()
     views = [rj.request_view("p0", A, B, sources={"a": "pivota_catalog", "b": "shopify_global_catalog"}),
              rj.request_view("p1", A, plain_side("Glow Serum 30ml"), sources={"a": "shopify_door", "b": "shopify_door"}),
-             rj.request_view("p2", CDN_HOTLINK, B, sources={"a": "pivota_catalog", "b": "shopify_door"})]
+             rj.request_view("p2", OTHER_HOST_CDN, B, sources={"a": "pivota_catalog", "b": "shopify_door"})]
     out = await run(judge(m), views)
     assert [r["reasons"] for r in out["results"]] == [
         ["unknown:image"], ["unknown:image", "unknown:price"], ["source_terms"]]
@@ -1295,3 +1386,34 @@ async def test_the_log_line_counts_each_view_version(caplog):
     assert line["by_view_version"] == {"ts1": 2, "pa1": 1}
     assert json.loads([r for r in caplog.records if r.name == rj.logger.name][0].getMessage())["by_view_version"] == {
         "pa1": 1, "ts1": 2}
+
+
+# --- the latency command's own call budget ----------------------------------------------------
+
+def test_latency_has_its_own_budget_sized_for_the_run(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv(rj.CALL_BUDGET_ENV, "4")  # the server's budget: far too small for this run
+    monkeypatch.delenv(rj.MATCHER_MODEL_ENV, raising=False)
+    monkeypatch.delenv(rj.SCEPTIC_MODEL_ENV, raising=False)
+    calls = []
+
+    async def post(model, request, timeout_s):
+        calls.append(model)
+        return model_reply(json.dumps(answer()), model=model)
+
+    rc = cli.main(["latency", "--truth", str(_truth(tmp_path, 6)), "--out", str(tmp_path / "l.jsonl")], post=post)
+    printed = json.loads(capsys.readouterr().out)
+    assert rc == 0 and printed["call_budget"] == 14 and "budget" not in printed["reasons"]
+    assert len(calls) == 12  # 6 judged pairs; the vetoed one made none
+    assert rj.call_budget().take(4)  # the server's budget was never touched
+
+
+def test_latency_refuses_a_run_over_max_calls(tmp_path, capsys):
+    rc = cli.main(["latency", "--truth", str(_truth(tmp_path, 6)), "--out", str(tmp_path / "l.jsonl"),
+                   "--max-calls", "13"], post=_never_post)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and "over --max-calls 13" in out["error"]
+    assert not (tmp_path / "l.jsonl").exists()
+    rc = cli.main(["latency", "--truth", str(_truth(tmp_path, 6)), "--out", str(tmp_path / "l.jsonl"),
+                   "--max-calls", "0"], post=_never_post)
+    assert rc == 2
+    capsys.readouterr()

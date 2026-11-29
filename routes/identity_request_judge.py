@@ -66,9 +66,10 @@ are never logged, echoed in an error or stored.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 
 from typing_extensions import Annotated
 
@@ -80,6 +81,8 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StrictFloat,
 from routes import agent_auth
 from routes.agent_auth import AgentContext, get_agent_context
 from services import identity_request_judge as rj
+
+logger = logging.getLogger(__name__)
 
 PATH = "/internal/identity/v1/judge"
 MAX_STRING = 2000
@@ -141,12 +144,30 @@ class JudgeBody(BaseModel):
     candidates: List[Listing] = Field(min_length=1, max_length=rj.MAX_CANDIDATES)
 
 
-def pair_views(body: JudgeBody) -> List[Dict[str, Any]]:
+def catalog_product_ids(body: JudgeBody) -> List[str]:
+    """The product ids of the pivota_catalog listings: the only ones whose platform is looked up."""
+    return [x.product_id for x in [body.anchor, *body.candidates]
+            if x.source == "pivota_catalog" and x.product_id]
+
+
+def _stored(listing: Listing, platforms: Mapping[str, str], failed: bool) -> Optional[str]:
+    if listing.source != "pivota_catalog" or not listing.product_id:
+        return None
+    if failed:
+        return rj.STORED_LOOKUP_FAILED
+    return platforms.get(listing.product_id)
+
+
+def pair_views(body: JudgeBody, platforms: Optional[Mapping[str, str]] = None, *,
+               lookup_failed: bool = False) -> List[Dict[str, Any]]:
     """One view per candidate, built as the truth set builds one (rj.request_view), with the two
-    declared sources beside it."""
+    declared sources and the stored platforms of pivota_catalog sides beside it."""
+    platforms = platforms or {}
     anchor = body.anchor.model_dump()
+    a_stored = _stored(body.anchor, platforms, lookup_failed)
     return [rj.request_view(f"{body.request_id}#{i}", anchor, c.model_dump(),
-                            sources={"a": body.anchor.source, "b": c.source})
+                            sources={"a": body.anchor.source, "b": c.source},
+                            platforms={"a": a_stored, "b": _stored(c, platforms, lookup_failed)})
             for i, c in enumerate(body.candidates)]
 
 
@@ -228,8 +249,22 @@ async def judge(request: Request, started: float = Depends(_started_at),
     except rj.JudgeMisconfigured:
         return _answer(503, {"error": "judge_misconfigured"})
 
-    run = await judge_.run(pair_views(body), deadline=rj.deadline_at(started, body.deadline_ms))
-    stages = {"parse_ms": int(round((parsed - started) * 1000)), **run["stages_ms"]}
+    # the backend's own record of each pivota_catalog listing's platform: one batched read, none at
+    # all when no such listing carries a product id (shopify_door and shopify_global_catalog never)
+    ids = catalog_product_ids(body)
+    platforms: Dict[str, str] = {}
+    lookup_failed = False
+    if ids:
+        try:
+            platforms = await rj.lookup_stored_platforms(ids)
+        except Exception as exc:  # noqa: BLE001 -- those sides are refused, never guessed
+            lookup_failed = True
+            logger.warning(f"{rj.LOG_EVENT}: platform lookup failed: {type(exc).__name__}")
+    looked_up = time.monotonic()
+    run = await judge_.run(pair_views(body, platforms, lookup_failed=lookup_failed),
+                           deadline=rj.deadline_at(started, body.deadline_ms))
+    stages = {"parse_ms": int(round((parsed - started) * 1000)),
+              "platform_lookup_ms": int(round((looked_up - parsed) * 1000)), **run["stages_ms"]}
     rj.log_call(request_id=body.request_id, mode_=mode, run=run, models=judge_.models, stages_ms=stages)
     return {
         "judge_version": rj.JUDGE_VERSION,
