@@ -439,6 +439,29 @@ async def test_over_the_backmark_cap_is_reported(db, monkeypatch):
     assert result["over_backmark_cap"] is True
 
 
+@pytest.mark.parametrize("rows, over", [(10_000, False), (10_001, True)])
+async def test_the_write_refuses_more_rows_to_mark_than_the_cap_and_allows_exactly_the_cap(db, monkeypatch, rows, over):
+    """Amendment 3 item 2 at the real constant: exactly BACKMARK_CAP_ROWS rows to mark is written, one more is the
+    named 409. Once live the record would be marked by the database on every covered write, past any cap."""
+    assert exclusions.BACKMARK_CAP_ROWS == 10_000
+
+    async def seeds(_key, _as_of):
+        return 0, rows  # no active seed, `rows` seeds of any status to mark
+
+    monkeypatch.setitem(exclusions._COUNTERS, "active_seed_rows", seeds)
+    dry = (await _dry()).json()
+    assert dry["rows_to_mark"] == rows and dry["over_backmark_cap"] is over
+    resp = await _write(await _valid_body())
+    if over:
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["refused"] == "over_backmark_cap"
+        assert resp.json()["detail"]["rows_to_mark"] == rows
+        assert await _records() == []
+    else:
+        assert resp.status_code == 200, resp.text
+        assert len(await _records()) == 1
+
+
 async def _boom(_key, _as_of):
     raise RuntimeError("no such table")
 

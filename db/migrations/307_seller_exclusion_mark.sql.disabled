@@ -51,30 +51,64 @@
 -- in seller_exclusion_backmark_runs, the same row functions, and a stop for review above
 -- services.seller_admission.constants.BACKMARK_CAP_ROWS.
 --
--- RECORD UPDATE RULES (left to this phase by migration 303). A record's id, selling_domain, brand_key, market,
--- tier and created_at never change once written, its covered_merchant_ids never change while it is live, and a
--- withdrawal is final: the marks name the record, so a record that changed what it covers under them would mark
--- the wrong rows. A change of any of these is a withdrawal and a new record.
+-- RECORD UPDATE RULES (left to this phase by migration 303). On a LIVE record, exactly these six columns never
+-- change: tier, selling_domain, brand_key, market, created_at and covered_merchant_ids (the marks name the record,
+-- so a record that changed what it covers under them would mark the wrong rows; a change is a withdrawal and a new
+-- record). Every other column stays writable, including ones added later: 304's writers update evidence,
+-- updated_at, checks_stage, expires_at and the held_* / withdrawn_* columns of live rows. A withdrawal is final.
 --
 -- schema-guard-exempt: the column is owned by this hand-applied file, read only by the exclusion mark's own
 -- functions and job; no backend Table names it, so no boot heal must race ACCESS EXCLUSIVE for it.
 --
--- HOW IT IS APPLIED: in PARTS, each run on its own by the one-off. A line `-- @part <name> <mode>` opens a part;
--- db.sql_migrations.split_parts reads them. `transaction` parts run their statements in ONE transaction (their
--- SET LOCAL lock_timeout bounds every lock wait to 3 s; on a lock timeout, retry that part alone); `autocommit`
--- parts run statement by statement outside any transaction (CREATE INDEX CONCURRENTLY cannot run inside one).
+-- HOW IT IS APPLIED: ONLY with scripts/ops/apply_parted_migration.py (dry run by default; --apply), as a gated
+-- one-off after 303 and 304. The order is 303 -> 304 -> 307: 304 (another session's ALTER of seller_admissions) is
+-- applied BEFORE this file, and carries its own SET LOCAL lock_timeout of 5 s. A line `-- @part <name> <mode>` opens
+-- a part (db.sql_migrations.split_parts reads them) and the runner honours each part's mode:
+--   * `transaction`: the part's statements in ONE transaction, under the runner's own SET LOCAL lock_timeout (and the
+--     part's own); on a lock timeout the part rolls back and the runner stops, naming the part to resume from;
+--   * `autocommit`: statement by statement outside any transaction (CREATE INDEX CONCURRENTLY cannot run in one).
+-- DO NOT apply this file whole, or through any runner that sends it as autocommit statements because it contains
+-- CONCURRENTLY: every SET LOCAL becomes a no-op there and the ACCESS EXCLUSIVE waits of part 1 are unbounded.
 -- The order, which is the file's order:
 --   1a 1b 1c  ADD COLUMN + the foreign key NOT VALID, one table per transaction (ACCESS EXCLUSIVE for an instant:
 --             no default, no rewrite, and NOT VALID skips the scan)
---   2a 2b 2c  VALIDATE CONSTRAINT, each in its own transaction (SHARE UPDATE EXCLUSIVE: reads and writes go on)
+--   2a 2b 2c  VALIDATE CONSTRAINT, each in its own transaction (SHARE UPDATE EXCLUSIVE: reads and writes go on). The
+--             runner gives these parts no statement_timeout: the scan takes as long as the table does
 --   3a 3b 3c  the partial index WHERE excluded_by_admission_id IS NOT NULL, CONCURRENTLY, outside a transaction.
---             A failed build leaves an INVALID index: check pg_index.indisvalid, DROP INDEX CONCURRENTLY it, rerun
---             the part
---   4         functions, the re-mark queue and the back-mark checkpoint table (new objects only)
---   5         the triggers, in one transaction (SHARE ROW EXCLUSIVE on each table for an instant)
+--             A failed build leaves an INVALID index: DROP INDEX CONCURRENTLY it and rerun the part (part 7 says so)
+--   4         functions (and the length guards on 303's seller_registrable_domain_step), the re-mark queue and the
+--             back-mark checkpoint table (new objects only)
+--   5         the GRANTS the trigger bodies need, to every role that writes one of the three tables
+--   6         the triggers, in one transaction (SHARE ROW EXCLUSIVE on each table for an instant)
+--   7         the verification: RAISEs unless the three indexes are valid, the three foreign keys validated and every
+--             writing role holds part 5's grants. The apply is complete only when part 7 passes
 -- The trigger obeys seller_admission_settings.marking, which migration 303 creates FALSE: applying this file
 -- changes no row until a person sets marking on. The down file
--- (db/migrations/down/307_seller_exclusion_mark_down.sql) reverts it, and runs before 303's.
+-- (db/migrations/down/307_seller_exclusion_mark_down.sql, also in parts, through the same runner) reverts it, and
+-- runs before 303's.
+--
+-- GRANTS, NOT SECURITY DEFINER. The trigger bodies run as the writing role, which may be a gateway role with only
+-- INSERT/SELECT/UPDATE on a catalog table: without part 5 such a role's plain insert fails, marking off or on
+-- (permission denied for table seller_admission_settings). SECURITY DEFINER trigger functions would avoid the
+-- grants, and a role created later would need nothing; they are not used because then every writer would run the
+-- whole row-key chain (the domain, brand and market functions and seller_exclusion_for_row) with the owner's
+-- rights, each of those functions would need a pinned search_path to stay safe, and a definer function hides which
+-- roles depend on these tables. Part 7 makes a missing grant fail the apply instead. A role given INSERT or UPDATE
+-- on one of the three tables later needs parts 5 and 7 run again.
+--
+-- RUNBOOK: TURNING MARKING FROM OFF TO ON. While marking is off nothing maintains the marks, so a row written or
+-- re-pointed in that time keeps whatever mark it had. After marking goes back on, run the back-mark
+-- (jobs/seller_exclusion_backmark.py) for EVERY live exclusion record: its mark pass both sets the rows the record
+-- covers and clears the rows that still carry its mark but that it no longer covers.
+--
+-- LOCKS FOR LATER DDL. With this file applied, every catalog INSERT or UPDATE that sets a mark takes ROW SHARE on
+-- seller_admissions (the foreign key's check) and every guarded write reads seller_admission_settings and
+-- seller_admissions in the trigger. So ANY future DDL on seller_admissions or seller_admission_settings must carry
+-- SET LOCAL lock_timeout: queued behind or ahead of the catalog writers, its ACCESS EXCLUSIVE would stall them all.
+--
+-- THE RE-MARK QUEUE GROWS while marking is on and a live exclusion exists: every product insert and every brand
+-- change adds or refreshes one row, until the back-mark drains it. A large queue is work owed, not harm; drain it
+-- with `jobs.seller_exclusion_backmark --remark-queue --apply`.
 
 -- @part 1a-seeds-column transaction
 SET LOCAL lock_timeout = '3s';
@@ -152,6 +186,106 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_products_excluded_by_admissio
     WHERE excluded_by_admission_id IS NOT NULL;
 
 -- @part 4-functions transaction
+-- THE LENGTH GUARDS on migration 303's seller_registrable_domain_step (phase 1 P3 review): the reduction is quadratic
+-- in the input's length (64K characters took 6.4 s; 500K had not finished at 190 s), and it runs inside every write
+-- this file's trigger guards. An input longer than 2048 characters returns NULL before any work; a reduced host
+-- longer than 253 (DNS's limit) returns NULL. The code copy holds the same numbers at the same points
+-- (services/seller_admission/domain.MAX_INPUT_CHARS, MAX_HOST_CHARS). Between the markers: 303's function text with
+-- exactly those two guards added, which tests/test_seller_admission_row_keys.py checks against 303. The down file
+-- leaves the guarded function in place (it only refuses inputs no seller has).
+-- registrable domain step with guards:begin
+CREATE OR REPLACE FUNCTION seller_registrable_domain_step(p_value text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+DECLARE
+    ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
+        || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
+        || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
+        || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
+    suffixes CONSTANT text[] :=
+        -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
+        ARRAY[
+            'myshopify.com', 'shopify.com', 'wixsite.com', 'bigcartel.com', 'squarespace.com',
+            'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk',
+            'co.kr', 'or.kr', 'ne.kr', 'go.kr',
+            'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
+            'com.au', 'net.au', 'org.au',
+            'com.br', 'com.cn', 'com.hk', 'com.mx', 'com.my', 'com.ph', 'com.sg', 'com.tr', 'com.tw',
+            'co.id', 'co.il', 'co.in', 'co.nz', 'co.th', 'co.za'
+        ]
+        -- public-suffix set:end
+        ||
+        -- shared-host set:begin (services.deal_code_capture_writer.EXTRA_SHARED_HOSTS)
+        ARRAY[
+            'shop.app', 'square.site', 'mybigcommerce.com', 'shopifypreview.com', 'company.site',
+            'github.io', 'vercel.app', 'herokuapp.com', 'netlify.app',
+            'com.vn', 'com.ar'
+        ]
+        -- shared-host set:end
+    ;
+    v text;
+    colon int;
+    rest text;
+    labels int;
+    reg text;
+BEGIN
+    IF length(p_value) > 2048 THEN
+        RETURN NULL;
+    END IF;
+    v := rtrim(btrim(p_value, ws), '.');
+    v := lower(btrim(v, ws) COLLATE "und-x-icu");
+    IF strpos(v, '://') > 0 THEN
+        -- urllib.parse.urlsplit removes tab, CR and LF anywhere before it parses.
+        v := replace(replace(replace(v, chr(9), ''), chr(10), ''), chr(13), '');
+        colon := strpos(v, ':');
+        rest := v;
+        IF colon > 1 AND substr(v, 1, colon - 1) ~ '^[a-z][a-z0-9+.-]*$' THEN
+            rest := substr(v, colon + 1);
+        END IF;
+        IF left(rest, 2) = '//' THEN
+            v := substring(substr(rest, 3) from '^[^/?#]*');
+        ELSE
+            v := '';
+        END IF;
+        IF strpos(v, '[') > 0 OR strpos(v, ']') > 0 THEN
+            RETURN NULL;
+        END IF;
+    ELSE
+        v := split_part(v, '/', 1);
+    END IF;
+    v := regexp_replace(v, '^.*@', '');
+    v := split_part(v, ':', 1);
+    IF left(v, 4) = 'www.' THEN
+        v := substr(v, 5);
+    END IF;
+    IF length(v) > 253 THEN
+        RETURN NULL;
+    END IF;
+    IF v = '' OR strpos(v, '.') = 0 THEN
+        RETURN NULL;
+    END IF;
+    labels := length(v) - length(replace(v, '.', '')) + 1;
+    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (suffixes) THEN
+        reg := substring(v from '[^.]*\.[^.]*\.[^.]*$');
+    ELSE
+        reg := substring(v from '[^.]*\.[^.]*$');
+    END IF;
+    IF split_part(reg, '.', 1) = ANY (
+        -- generic second-level labels set:begin (services.seller_identity._GENERIC_SECOND_LEVEL_LABELS)
+        ARRAY['com', 'co', 'net', 'org', 'edu', 'gov', 'ac', 'or', 'ne', 'mil', 'int', 'gob']
+        -- generic second-level labels set:end
+    ) THEN
+        RETURN NULL;
+    END IF;
+    -- A suffix given alone is no seller (myshopify.com, co.uk, mybigcommerce.com), and a host whose last
+    -- label is all digits is an IPv4 address or no domain at all: no top-level domain is numeric.
+    IF reg = ANY (suffixes) OR reg ~ '\.[0-9]+$' THEN
+        RETURN NULL;
+    END IF;
+    RETURN reg;
+END;
+$fn$;
+-- registrable domain step with guards:end
+
 -- The row's domain key: the first candidate whose registrable domain exists and is not an affiliate network's
 -- tracking host. row_keys.row_domain_key is the code copy.
 CREATE OR REPLACE FUNCTION seller_exclusion_domain_key(p_candidates text[]) RETURNS text
@@ -358,20 +492,22 @@ CREATE TABLE IF NOT EXISTS seller_exclusion_backmark_runs (
 );
 
 -- ── the record's update rules ─────────────────────────────────────────────────────────────────────────────────
+-- A POSITIVE LIST, and nothing else is frozen: on a live record, tier, selling_domain, brand_key, market,
+-- created_at and covered_merchant_ids never change (the marks name the record, so a record that changed what it
+-- covers would mark the wrong rows). Every other column, including any added later, stays writable: migration
+-- 304's writers update evidence, updated_at, checks_stage, expires_at and the held_* and withdrawn_* columns of live
+-- rows. Once withdrawn, a record's withdrawal is final (304 holds the same rule, with its key).
 CREATE OR REPLACE FUNCTION seller_admissions_update_rules() RETURNS trigger
 LANGUAGE plpgsql AS $fn$
 BEGIN
-    IF NEW.id IS DISTINCT FROM OLD.id
-       OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain
-       OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
-       OR NEW.market IS DISTINCT FROM OLD.market
-       OR NEW.tier IS DISTINCT FROM OLD.tier
-       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
-        RAISE EXCEPTION 'a seller admission record keeps its key, tier and creation time (ADR-033): withdraw it and write a new one'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    IF OLD.withdrawn_at IS NULL AND NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids THEN
-        RAISE EXCEPTION 'a live seller admission record keeps the merchant ids it covers (ADR-033): withdraw it and write a new one'
+    IF OLD.withdrawn_at IS NULL AND (
+           NEW.tier IS DISTINCT FROM OLD.tier
+        OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain
+        OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
+        OR NEW.market IS DISTINCT FROM OLD.market
+        OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids) THEN
+        RAISE EXCEPTION 'a live seller admission record keeps its tier, key, creation time and covered merchant ids (ADR-033): withdraw it and write a new one'
             USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.withdrawn_at IS NOT NULL
@@ -386,7 +522,48 @@ BEGIN
 END;
 $fn$;
 
--- @part 5-triggers transaction
+-- @part 5-grants transaction
+-- THE TRIGGERS RUN AS THE ROLE THAT WRITES THE ROW (they are not SECURITY DEFINER; the header says why), so every
+-- role that may INSERT or UPDATE one of the three tables needs what the trigger bodies read and write: SELECT on
+-- seller_admissions and seller_admission_settings (every table), SELECT, INSERT and UPDATE on
+-- seller_exclusion_remark_queue (catalog_products: the enqueue is an INSERT ... ON CONFLICT DO UPDATE), and SELECT
+-- on catalog_products (catalog_offers: an offer's brand is its product's). Granted here to every such role found in
+-- pg_roles, before part 6 creates the triggers, so no writer is refused in between. Predefined pg_* roles and
+-- superusers are skipped (a superuser needs no grant). Part 7 refuses the apply if any role still lacks one.
+SET LOCAL lock_timeout = '3s';
+
+DO $grants$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT rolname,
+               bool_or(has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')) AS writes_any,
+               bool_or(t = 'catalog_products'
+                       AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')))
+                   AS writes_products,
+               bool_or(t = 'catalog_offers'
+                       AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')))
+                   AS writes_offers
+        FROM pg_roles
+        CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS t
+        WHERE rolname NOT LIKE 'pg\_%' AND NOT rolsuper
+        GROUP BY rolname
+    LOOP
+        IF r.writes_any THEN
+            EXECUTE format('GRANT SELECT ON seller_admissions, seller_admission_settings TO %I', r.rolname);
+        END IF;
+        IF r.writes_products THEN
+            EXECUTE format('GRANT SELECT, INSERT, UPDATE ON seller_exclusion_remark_queue TO %I', r.rolname);
+        END IF;
+        IF r.writes_offers THEN
+            EXECUTE format('GRANT SELECT ON catalog_products TO %I', r.rolname);
+        END IF;
+    END LOOP;
+END
+$grants$;
+
+-- @part 6-triggers transaction
 SET LOCAL lock_timeout = '3s';
 
 DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON external_product_seeds;
@@ -426,3 +603,44 @@ DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;
 CREATE TRIGGER seller_admissions_update_rules
     BEFORE UPDATE ON seller_admissions
     FOR EACH ROW EXECUTE FUNCTION seller_admissions_update_rules();
+
+-- @part 7-verify transaction
+-- The apply is complete only when this passes: the three indexes valid, the three foreign keys validated, and
+-- every role that writes one of the three tables holding the grants of part 5. It changes nothing; it RAISEs.
+-- Rerun parts 5 and 7 (scripts/ops/apply_parted_migration.py --only 5-grants --only 7-verify) whenever a new role
+-- is given INSERT or UPDATE on one of the three tables.
+DO $verify$
+DECLARE
+    v_bad text;
+BEGIN
+    SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
+    FROM unnest(ARRAY['ix_external_product_seeds_excluded_by_admission', 'ix_catalog_offers_excluded_by_admission',
+                      'ix_catalog_products_excluded_by_admission']) AS name
+    WHERE NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                      WHERE c.relname = name AND i.indisvalid);
+    IF v_bad IS NOT NULL THEN
+        RAISE EXCEPTION 'migration 307 is not complete: index missing or not valid: % (drop the invalid index without blocking writers, then rerun its part 3)', v_bad;
+    END IF;
+    SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
+    FROM unnest(ARRAY['fk_external_product_seeds_excluded_by_admission', 'fk_catalog_offers_excluded_by_admission',
+                      'fk_catalog_products_excluded_by_admission']) AS name
+    WHERE NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = name AND convalidated);
+    IF v_bad IS NOT NULL THEN
+        RAISE EXCEPTION 'migration 307 is not complete: foreign key missing or not validated: % (rerun its VALIDATE part)', v_bad;
+    END IF;
+    SELECT string_agg(DISTINCT rolname, ', ' ORDER BY rolname) INTO v_bad
+    FROM pg_roles
+    CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS t
+    WHERE rolname NOT LIKE 'pg\_%' AND NOT rolsuper
+      AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE'))
+      AND (NOT has_table_privilege(oid, 'seller_admissions', 'SELECT')
+           OR NOT has_table_privilege(oid, 'seller_admission_settings', 'SELECT')
+           OR (t = 'catalog_products' AND NOT (has_table_privilege(oid, 'seller_exclusion_remark_queue', 'SELECT')
+                                                AND has_table_privilege(oid, 'seller_exclusion_remark_queue', 'INSERT')
+                                                AND has_table_privilege(oid, 'seller_exclusion_remark_queue', 'UPDATE')))
+           OR (t = 'catalog_offers' AND NOT has_table_privilege(oid, 'catalog_products', 'SELECT')));
+    IF v_bad IS NOT NULL THEN
+        RAISE EXCEPTION 'migration 307 is not complete: these roles write the marked tables but lack the trigger''s grants: % (rerun part 5-grants)', v_bad;
+    END IF;
+END
+$verify$;

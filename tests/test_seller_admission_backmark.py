@@ -213,7 +213,7 @@ async def test_apply_marks_the_records_rows_in_batches_with_a_sleep_between(db, 
     await _plant(monkeypatch)
     rid = await _record()
     pokes, sleeps = _Pokes(), _Sleeps()
-    summary = await _run(rid, apply=True, batch=2, poke=pokes, sleep=sleeps)
+    summary = await _run(rid, apply=True, batch=2, poke=pokes, sleep=sleeps, refresh_serving=True)
     assert summary["status"] == "done" and summary["rows_changed"] == 8
     seeds = await _marks("external_product_seeds")
     marked = {k for k, v in seeds.items() if v == rid}
@@ -321,6 +321,81 @@ async def test_a_batch_that_would_cross_the_cap_is_rolled_back_and_the_run_holds
     assert statuses == {"external_product_seeds": "done", "catalog_offers": "held_over_cap"}
 
 
+async def test_exactly_the_cap_goes_on(db, monkeypatch):
+    await _plant(monkeypatch)
+    rid = await _record()
+    monkeypatch.setattr(backmark, "BACKMARK_CAP_ROWS", 8)  # 8 rows covered: not over the cap
+    summary = await _run(rid, apply=True, batch=2)
+    assert summary["status"] == "done" and summary["rows_set"] == 8
+
+
+async def test_the_running_cap_counts_the_rows_already_marked(db, monkeypatch):
+    """The count saw only the seeds (the rest arrived after it), four of them already marked: the run must count
+    those four valid marks with the rows it sets, and hold before the products push it past the cap."""
+    await _plant(monkeypatch)
+    rid = await _record()
+    await _run(rid, apply=True, batch=50)  # mark everything once
+    for table in ("catalog_offers", "catalog_products"):
+        await database.execute(f"UPDATE {table} SET excluded_by_admission_id = NULL WHERE merchant_id LIKE :a",
+                               {"a": f"%{RUN}%"})
+    real_count = backmark.count_backmark
+
+    async def stale_count(*a, **k):
+        counts = await real_count(*a, **k)
+        for table in ("catalog_offers", "catalog_products"):
+            counts[table] = backmark._zero()
+        return counts
+
+    monkeypatch.setattr(backmark, "count_backmark", stale_count)
+    monkeypatch.setattr(backmark, "BACKMARK_CAP_ROWS", 7)  # 4 valid seed marks + 2 offers + 2 products = 8
+    summary = await _run(rid, apply=True, batch=2, restart=True)
+    assert summary["status"] == "held_over_cap" and summary["held_at"] == "catalog_products", summary
+
+
+async def test_the_mark_pass_clears_stale_marks_and_they_never_count_against_the_cap(db, monkeypatch):
+    """A row whose domain moved while marking was off keeps a mark it no longer has: the record's mark pass clears
+    it, and the cap counts only the record's valid marks (stale ones are not)."""
+    await _plant(monkeypatch)
+    rid = await _record()
+    await _run(rid, apply=True, batch=50)  # 8 rows marked
+    marked_seeds = [k for k, v in (await _marks("external_product_seeds")).items() if v == rid]
+    moved = marked_seeds[:2]
+    for key in moved:  # re-pointed while marking was off: no trigger kept the mark
+        await database.execute("UPDATE external_product_seeds SET domain = :d, canonical_url = NULL, "
+                               "destination_url = :u WHERE id = :k",
+                               {"d": OTHER_DOMAIN, "u": f"https://{OTHER_DOMAIN}/p", "k": key})
+    # Two more seeds covered: 8 rows covered over the three tables (4 seeds, 2 offers, 2 products), 6 of them
+    # already carrying a valid mark; 2 seeds carry a stale one. Cap 8: valid 6 + 2 set = 8 goes on.
+    await p1.plant_seeds(DOMAIN, BRAND, 2)
+    monkeypatch.setattr(backmark, "BACKMARK_CAP_ROWS", 8)
+    dry = await _run(rid)
+    assert dry["counts"]["external_product_seeds"] == {**dry["counts"]["external_product_seeds"],
+                                                       "to_set": 2, "to_clear": 2}
+    summary = await _run(rid, apply=True, batch=2, restart=True)
+    assert summary["status"] == "done", summary
+    seeds = await _marks("external_product_seeds")
+    assert all(seeds[k] is None for k in moved), "the stale marks are cleared"
+    assert sum(1 for v in seeds.values() if v == rid) == 4
+    assert summary["tables"]["external_product_seeds"]["cleared"] == 2
+    assert summary["tables"]["external_product_seeds"]["set"] == 2
+
+
+async def test_serving_is_not_refreshed_by_default_and_the_dry_run_says_what_it_would_touch(db, monkeypatch):
+    await _plant(monkeypatch)
+    rid = await _record()
+    for i, pk in enumerate(sorted(await _marks("catalog_products"))):
+        await database.execute("UPDATE catalog_products SET content_key = :ck WHERE product_key = :pk",
+                               {"ck": f"ck_{RUN}_{i}", "pk": pk})
+    dry = await _run(rid)
+    # seeds attach to their own product keys (4 of them) plus the 2 catalog products the offers name
+    assert dry["poke_product_keys"] == 6 and dry["poke_content_keys"] == 2
+    pokes = _Pokes()
+    summary = await _run(rid, apply=True, poke=pokes)
+    assert summary["status"] == "done" and summary["rows_changed"] == 8
+    assert pokes.calls == [], "no serving refresh unless asked for"
+    assert summary["refresh_serving"] is False
+
+
 # ── the clear pass ─────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -363,11 +438,11 @@ async def test_the_remark_queue_re_marks_offers_from_their_products_brand(db, mo
                            {"b": OTHER_BRAND, "pk": product_key})
     await database.execute("INSERT INTO seller_exclusion_remark_queue (product_key) VALUES (:pk)", {"pk": product_key})
     out = await backmark.drain_remark_queue(apply=True, poke=_Pokes())
-    assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 1, "skipped_busy": 0, "left_in_queue": 0}
     assert (await _marks("catalog_offers"))[offer_id] is None
     assert await database.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
     dry = await backmark.drain_remark_queue(apply=False)
-    assert dry == {"queued": 0, "drained": 0, "offers_changed": 0}
+    assert dry == {"queued": 0, "drained": 0, "offers_changed": 0, "skipped_busy": 0, "left_in_queue": 0}
 
 
 async def test_the_drain_never_moves_a_mark_that_names_a_withdrawn_record(db, monkeypatch):
@@ -381,7 +456,7 @@ async def test_the_drain_never_moves_a_mark_that_names_a_withdrawn_record(db, mo
     [(product_key, _)] = (await _marks("catalog_products")).items()
     await database.execute("INSERT INTO seller_exclusion_remark_queue (product_key) VALUES (:pk)", {"pk": product_key})
     out = await backmark.drain_remark_queue(apply=True, poke=_Pokes())
-    assert out == {"queued": 1, "drained": 1, "offers_changed": 0}
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 0, "skipped_busy": 0, "left_in_queue": 0}
     assert (await _marks("catalog_offers"))[offer_id] == rid, "left for the record's own clear pass"
     await _run(rid, apply=True)
     assert (await _marks("catalog_offers"))[offer_id] is None
@@ -428,6 +503,28 @@ async def test_the_expiry_sweep_with_marking_off_withdraws_and_reports_the_clear
     assert out["backmarks"][expired]["backmark_apply_command"].endswith(f"--admission-id {expired} --apply")
 
 
+async def test_the_expiry_sweep_retries_a_clear_left_pending_and_the_job_exits_2_until_it_is_done(db, monkeypatch,
+                                                                                                    capsys):
+    from jobs import seller_exclusion_expiry_sweep as job
+
+    await _plant(monkeypatch)
+    now = datetime.now(timezone.utc)
+    expired = await _record(brand="*", expires_at=backmark._db_time(now - timedelta(hours=1)))
+    await _run(expired, apply=True)
+    await database.execute("UPDATE seller_admission_settings SET marking = 0")
+    assert await job.run(["--apply"], db=database) == job.EXIT_INCOMPLETE
+    first = json.loads(capsys.readouterr().out.strip().splitlines()[-1].split(" ", 1)[1])
+    assert first["status"] == "incomplete" and first["withdrawn"] == [expired]
+    assert any(v == expired for v in (await _marks("external_product_seeds")).values()), "marks remain"
+    await database.execute("UPDATE seller_admission_settings SET marking = 1")
+    dry = await backmark.expiry_sweep(apply=False)
+    assert dry["uncleared"] == [expired] and dry["expired"] == []
+    assert await job.run(["--apply"], db=database, sleep=_Sleeps()) == job.EXIT_OK
+    second = json.loads(capsys.readouterr().out.strip().splitlines()[-1].split(" ", 1)[1])
+    assert second["status"] == "done" and second["withdrawn"] == [] and str(expired) in second["backmarks"]
+    assert sum((await _marked_by(expired)).values()) == 0
+
+
 # ── the pokes ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -453,7 +550,7 @@ async def test_the_pokes_call_row_trust_and_the_stored_view_for_the_changed_prod
     monkeypatch.setattr(trust, "upsert_catalog_row_trust_many", fake_trust)
     monkeypatch.setattr(view, "refresh_agent_pdp_view_for_content_key", fake_view)
     rid = await _record()
-    summary = await backmark.run_backmark(rid, apply=True, sleep=_Sleeps())
+    summary = await backmark.run_backmark(rid, apply=True, sleep=_Sleeps(), refresh_serving=True)
     assert summary["status"] == "done"
     assert keys in calls["trust"]
     assert set(calls["view"]) == {(f"ck_{RUN}_{i}", "seller_exclusion_backmark") for i in range(2)}

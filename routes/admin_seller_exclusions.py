@@ -9,7 +9,8 @@
                                                 requested_by_brand}
          Writes one `excluded` record with the wildcard market and the reviewer taken from the token.
          `owner_go_ref` is the owner's go for this exclusion (Amendment 3 item 2); `as_of` and `confirm_counts`
-         are a dry run's, at most 15 minutes old, and every count must be readable and equal. Refusals:
+         are a dry run's, at most 15 minutes old, and every count must be readable and equal; more rows to mark
+         than BACKMARK_CAP_ROWS is refused (`over_backmark_cap`, 409). Refusals:
          services.seller_admission.exclusions.EXCLUSION_REFUSALS (409 for a state refusal, 422 otherwise).
          It marks no stored row and starts nothing: it answers `backmark: "pending"` with the record id and the
          exact one-off commands (dry run, then `--apply`) of jobs/seller_exclusion_backmark.py, which runs as its

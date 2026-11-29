@@ -1,9 +1,13 @@
 -- Reverses 307 (ADR-033 phase 1 P3, the exclusion mark). Run it BEFORE 303's down file: the marks and the
--- checkpoint table reference seller_admissions. One transaction, as the one-off runs a `transaction` part: the
--- DROP COLUMNs take ACCESS EXCLUSIVE on three hot tables, so the lock wait is bounded and the whole file is
--- retried on a lock timeout. DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is
--- otherwise changed. Nothing serves from the mark in phase 1 (P4 reads it), so serving is unchanged. Dropping a
--- column drops its partial index and its foreign key with it.
+-- checkpoint table reference seller_admissions. In PARTS, through scripts/ops/apply_parted_migration.py like 307
+-- itself: each part one transaction under SET LOCAL lock_timeout (a part that times out rolls back alone and is
+-- retried from that part). DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is otherwise
+-- changed. Nothing serves from the mark in phase 1 (P4 reads it), so serving is unchanged. Dropping a column drops
+-- its partial index and its foreign key with it. It leaves part 5's grants (SELECT on two tables 303 owns, and on
+-- catalog_products) and the length guards on seller_registrable_domain_step in place: they refuse only inputs no
+-- seller has, and 303's own down file removes the function.
+
+-- @part 1-triggers-and-functions transaction
 SET LOCAL lock_timeout = '3s';
 
 -- A table that is not there has no trigger to drop (DROP TRIGGER IF EXISTS still needs the table).
@@ -43,6 +47,17 @@ DROP FUNCTION IF EXISTS seller_exclusion_domain_key(text[]);
 DROP TABLE IF EXISTS seller_exclusion_backmark_runs;
 DROP TABLE IF EXISTS seller_exclusion_remark_queue;
 
+-- @part 2a-seeds-column transaction
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE IF EXISTS external_product_seeds DROP COLUMN IF EXISTS excluded_by_admission_id;
+
+-- @part 2b-offers-column transaction
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE IF EXISTS catalog_offers DROP COLUMN IF EXISTS excluded_by_admission_id;
+
+-- @part 2c-products-column transaction
+SET LOCAL lock_timeout = '3s';
+
 ALTER TABLE IF EXISTS catalog_products DROP COLUMN IF EXISTS excluded_by_admission_id;

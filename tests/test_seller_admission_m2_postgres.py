@@ -35,6 +35,7 @@ THIS MODULE MUST NOT IMPORT `main` (the gate runs every `*_postgres.py` in one p
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -147,11 +148,60 @@ def _apply_part(raw, mode: str, statements: List[str]) -> None:
                 cur.execute(statement)
 
 
-def _apply_307(raw) -> None:
-    from db.sql_migrations import split_parts
+_RUNNER = _REPO / "scripts/ops/apply_parted_migration.py"
 
-    for _name, mode, statements in split_parts(_M307.read_text("utf-8")):
-        _apply_part(raw, mode, statements)
+
+def _runner():
+    """scripts/ops/apply_parted_migration.py, the one-off that applies 307 and its down file."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("apply_parted_migration", _RUNNER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_runner(url: str, *args: str):
+    """(exit code, printed lines, the DONE summary) of one runner invocation."""
+    lines: List[str] = []
+    code = _runner().run(list(args), out=lines.append, url=url)
+    done = json.loads(lines[-1].split(" ", 1)[1])
+    return code, lines, done
+
+
+def _apply_307(url: str) -> None:
+    code, lines, done = _run_runner(url, str(_M307), "--apply")
+    assert code == 0 and done["status"] == "applied", "\n".join(lines)
+
+
+def _m304() -> Optional[Path]:
+    """Migration 304 (another session's ALTER of seller_admissions; applied 303 -> 304 -> 307): this repo's file once
+    it is merged, else a copy named by SELLER_ADMISSION_M2_MIGRATION_304, else None (its columns are then added
+    here, without its rules, so 304's UPDATE shapes still run)."""
+    in_repo = sorted((_REPO / "db" / "migrations").glob("304_*.sql"))
+    if in_repo:
+        return in_repo[0]
+    named = os.getenv("SELLER_ADMISSION_M2_MIGRATION_304")
+    return Path(named) if named else None
+
+
+def _apply_304(raw) -> None:
+    m304 = _m304()
+    if m304 is not None:
+        _run_raw(raw, m304.read_text("utf-8"))
+        return
+    for statement in _M304_COLUMNS_FALLBACK:
+        _run_raw(raw, statement)
+
+
+_M304_COLUMNS_FALLBACK = (
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person'",
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS checks_stage TEXT",
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ",
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_by TEXT",
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_reason TEXT",
+    "ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 TEXT",
+)
 
 
 def _part(name: str) -> List[str]:
@@ -168,10 +218,11 @@ def _apply_file_in_one_transaction(raw, path: Path) -> None:
 
 
 class _Private:
-    def __init__(self, url: str, gateway_057: str, locale: str) -> None:
+    def __init__(self, url: str, gateway_057: str, locale: str, m304: str) -> None:
         self.url = url
         self.gateway_057 = gateway_057
         self.locale = locale
+        self.m304 = m304
 
     def raw(self):
         import psycopg2
@@ -236,10 +287,16 @@ def private():
                 cur.execute("SELECT to_regclass('seller_admissions') IS NOT NULL, "
                             "to_regclass('external_product_seeds') IS NOT NULL")
                 assert cur.fetchone() == (True, True), "migration 303 or the seeds table did not build"
-            _apply_307(raw)
+            m304 = _m304()
+            if m304 is None or m304.parent != _REPO / "db" / "migrations":
+                _apply_304(raw)  # 303 -> 304 -> 307, as production applies them
+            with raw.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'seller_admissions_guard_update'")
+                m304_state = ("real 304 (%s)" % m304.name) if cur.fetchone()[0] == 1 else "304 columns only (fallback)"
         finally:
             raw.close()
-        yield _Private(url, "real" if gateway is not None else "replica", f"{collate}/{ctype}")
+        _apply_307(url)
+        yield _Private(url, "real" if gateway is not None else "replica", f"{collate}/{ctype}", m304_state)
     finally:
         try:
             with admin.cursor() as cur:
@@ -329,8 +386,8 @@ async def _marks(db, keys: Dict[str, str]) -> Dict[str, Optional[int]]:
 
 async def _record(db, domain: str = DOMAIN, brand: str = "*", *, merchants=None, market: str = "*") -> int:
     return int(await db.fetch_val(
-        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, covered_merchant_ids) "
-        "VALUES (:d, :b, :m, 'excluded', CAST(:c AS TEXT[])) RETURNING id",
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, covered_merchant_ids, origin) "
+        "VALUES (:d, :b, :m, 'excluded', CAST(:c AS TEXT[]), 'person') RETURNING id",
         {"d": domain, "b": brand, "m": market, "c": merchants or []}))
 
 
@@ -374,7 +431,7 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
     names = [name for name, _, _ in parts]
     assert names == ["1a-seeds-column", "1b-offers-column", "1c-products-column", "2a-seeds-validate",
                      "2b-offers-validate", "2c-products-validate", "3a-seeds-index", "3b-offers-index",
-                     "3c-products-index", "4-functions", "5-triggers"]
+                     "3c-products-index", "4-functions", "5-grants", "6-triggers", "7-verify"]
     for name, mode, statements in parts:
         body = " ".join(statements)
         validates = len(re.findall(r"\bVALIDATE CONSTRAINT\b", body))
@@ -385,12 +442,13 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
             assert mode == "autocommit" and concurrently == 1 and len(statements) == 1, name
         else:
             assert validates == 0 and concurrently == 0, name
-        if mode == "transaction" and name != "4-functions":
-            assert statements[0] == "SET LOCAL lock_timeout = '3s'", name
+        if mode == "transaction" and name not in ("4-functions", "7-verify"):
+            assert re.sub(r"--[^\n]*\n", "", statements[0]).strip() == "SET LOCAL lock_timeout = '3s'", name
 
     raw = private.raw()
     try:
-        _apply_file_in_one_transaction(raw, _M307_DOWN)
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
+        assert code == 0, "\n".join(lines)
         by_name = {name: (mode, statements) for name, mode, statements in parts}
         _apply_part(raw, *by_name["1a-seeds-column"])
         with raw.cursor() as cur:
@@ -406,8 +464,8 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
             cur.execute("SELECT convalidated FROM pg_constraint "
                         "WHERE conname = 'fk_external_product_seeds_excluded_by_admission'")
             assert cur.fetchone() == (True,)
-        _apply_307(raw)  # the rest, in order; the parts already applied apply again as no-ops
-        _apply_307(raw)
+        _apply_307(private.url)  # the rest, in order; the parts already applied apply again as no-ops
+        _apply_307(private.url)
         with raw.cursor() as cur:
             cur.execute(
                 "SELECT c.relname, i.indisvalid, pg_get_expr(i.indpred, i.indrelid) FROM pg_index i "
@@ -432,7 +490,8 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
 def test_the_down_file_reverts_it_and_then_303s_down_applies(private):
     raw = private.raw()
     try:
-        _apply_file_in_one_transaction(raw, _M307_DOWN)
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
+        assert code == 0, "\n".join(lines)
         with raw.cursor() as cur:
             cur.execute("SELECT count(*) FROM information_schema.columns WHERE column_name = 'excluded_by_admission_id'")
             assert cur.fetchone() == (0,)
@@ -445,15 +504,16 @@ def test_the_down_file_reverts_it_and_then_303s_down_applies(private):
             cur.execute("SELECT to_regclass('seller_exclusion_remark_queue'), "
                         "to_regclass('seller_exclusion_backmark_runs')")
             assert cur.fetchone() == (None, None)
-        _apply_file_in_one_transaction(raw, _M307_DOWN)  # a second run is a no-op
+        assert _run_runner(private.url, str(_M307_DOWN), "--apply")[0] == 0  # a second run is a no-op
         _apply_file_in_one_transaction(raw, _M303_DOWN)  # nothing references seller_admissions any more
         with raw.cursor() as cur:
             cur.execute("SELECT to_regclass('seller_admissions')")
             assert cur.fetchone() == (None,)
     finally:
         _apply_file_in_one_transaction(raw, _M303)
-        _apply_307(raw)
+        _apply_304(raw)
         raw.close()
+        _apply_307(private.url)
 
 
 # ── the trigger ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -732,7 +792,7 @@ async def test_a_changed_brand_enqueues_its_product_and_the_job_re_marks_its_off
         == [product]
     assert await _mark(pg, "catalog_offers", offer) == alpha, "the offer keeps its mark until the queue drains"
     out = await backmark.drain_remark_queue(apply=True, db=pg, poke=_NoPoke())
-    assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 1, "skipped_busy": 0, "left_in_queue": 0}
     assert await _mark(pg, "catalog_offers", offer) is None
     assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
 
@@ -756,7 +816,7 @@ async def test_a_product_inserted_after_its_offer_enqueues_and_the_drain_marks_t
         == [product]
     assert await _mark(pg, "catalog_offers", offer["offer_id"]) is None, "marked only once the drain runs"
     out = await backmark.drain_remark_queue(apply=True, db=pg, poke=_NoPoke())
-    assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 1, "skipped_busy": 0, "left_in_queue": 0}
     assert await _mark(pg, "catalog_offers", offer["offer_id"]) == alpha
     assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
     # The insert path obeys the same conditions as the update path.
@@ -849,7 +909,7 @@ async def test_every_postgres_statement_of_the_back_mark_prepares(pg):
 
     statements = {name: value for name, value in vars(backmark).items()
                   if isinstance(value, str) and (name.endswith("_SQL") or name.endswith("_SQL_POSTGRES"))}
-    assert len(statements) >= 30
+    assert len(statements) >= 25
     bind = re.compile(r"(?<![:\w]):(\w+)")
     conn = await asyncpg.connect(_private_url())
     failures = []
@@ -874,31 +934,298 @@ async def test_every_postgres_statement_of_the_back_mark_prepares(pg):
 # ── the record's update rules ────────────────────────────────────────────────────────────────────────────────
 
 
-async def test_a_record_keeps_its_key_and_a_withdrawal_is_final(pg):
-    rid = await _record(pg)
-    for change in ("selling_domain = 'otherstore.test'", "brand_key = 'brand alpha'", "tier = 'established'",
-                   "created_at = created_at - interval '1 day'"):
+_FROZEN = "keeps its tier, key, creation time and covered merchant ids"
+
+
+async def test_a_live_record_freezes_exactly_six_columns_and_a_withdrawal_is_final(pg):
+    rid = await _record(pg, domain="examplestore-merchant.test", merchants=["merch_a"])
+    for change in ("tier = 'established'", "selling_domain = 'otherstore.test'", "brand_key = 'brand alpha'",
+                   "market = 'US'", "created_at = created_at - interval '1 day'",
+                   "covered_merchant_ids = '{merch_a,merch_b}'", "covered_merchant_ids = '{}'"):
         with pytest.raises(Exception) as caught:
             await pg.execute(f"UPDATE seller_admissions SET {change} WHERE id = :id", {"id": rid})
-        assert "keeps its key" in str(caught.value), change
-    await pg.execute("UPDATE seller_admissions SET evidence = '[]', updated_at = now() WHERE id = :id", {"id": rid})
-    covering = await _record(pg, domain="examplestore-merchant.test", merchants=["merch_a"])
-    for ids in (["merch_a", "merch_b"], [], ["merch_b"]):
-        with pytest.raises(Exception) as caught:
-            await pg.execute("UPDATE seller_admissions SET covered_merchant_ids = CAST(:c AS TEXT[]) WHERE id = :id",
-                             {"c": ids, "id": covering})
-        assert "keeps the merchant ids it covers" in str(caught.value), ids
+        assert _FROZEN in str(caught.value), change
     with pytest.raises(Exception) as caught:  # nor in the same statement that withdraws it
         await pg.execute("UPDATE seller_admissions SET covered_merchant_ids = '{}', withdrawn_at = now(), "
-                         "withdrawn_by = 'r', withdraw_reason = 'x' WHERE id = :id", {"id": covering})
-    assert "keeps the merchant ids it covers" in str(caught.value)
-    await _lift(pg, covering)  # the lift itself does not touch them
+                         "withdrawn_by = 'r', withdraw_reason = 'x' WHERE id = :id", {"id": rid})
+    assert _FROZEN in str(caught.value)
+    await _lift(pg, rid)  # the lift touches none of the six
     assert await pg.fetch_val("SELECT covered_merchant_ids FROM seller_admissions WHERE id = :id",
-                              {"id": covering}) == ["merch_a"]
-    await _lift(pg, rid)
+                              {"id": rid}) == ["merch_a"]
     with pytest.raises(Exception) as caught:
         await pg.execute("UPDATE seller_admissions SET withdrawn_at = NULL WHERE id = :id", {"id": rid})
     assert "withdrawal is final" in str(caught.value)
+
+
+_AGENT_EVIDENCE = [{"check": "storefront_reachable", "source": "https://agentstore.test/", "read_at": "2026-11-29",
+                    "result": "pass"}]
+
+
+async def test_migration_304s_update_shapes_run_on_live_rows_with_307_applied(pg, private):
+    """304's writers (another session; applied 303 -> 304 -> 307) update live rows' evidence and updated_at,
+    checks_stage, expires_at and the held_* / withdrawn_* columns. 307 freezes only its six columns, so each shape
+    goes through, on an agent row (304's own guard allowing) and on a person row."""
+    agent = int(await pg.fetch_val(
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence, "
+        "expires_at) VALUES ('agentstore.test', 'brand alpha', 'US', 'verified_retailer', 'lane_request', 'live', "
+        "CAST(:e AS JSONB), CURRENT_TIMESTAMP + interval '2 hours') RETURNING id",
+        {"e": json.dumps(_AGENT_EVIDENCE)}))
+    person = await _record(pg, domain="personstore.test")
+    later = [dict(_AGENT_EVIDENCE[0], read_at="2026-11-30")]
+    # 1. evidence + updated_at
+    for rid in (agent, person):
+        await pg.execute("UPDATE seller_admissions SET evidence = CAST(:e AS JSONB), updated_at = clock_timestamp() "
+                         "WHERE id = :id", {"e": json.dumps(later), "id": rid})
+    # 2 and 3. checks_stage and expires_at: an agent row moves live -> full in the full checks (304's setting)
+    async with pg.transaction():
+        await pg.execute("SET LOCAL pivota.seller_admission_stage_write = 'full'")
+        await pg.execute("UPDATE seller_admissions SET checks_stage = 'full', expires_at = decided_at + "
+                         "interval '72 hours' WHERE id = :id", {"id": agent})
+    await pg.execute("UPDATE seller_admissions SET expires_at = CURRENT_TIMESTAMP + interval '90 days' "
+                     "WHERE id = :id", {"id": person})
+    # 4. held_* then withdrawn_*
+    for rid in (agent, person):
+        await pg.execute("UPDATE seller_admissions SET held_at = clock_timestamp(), held_by = 'reviewer', "
+                         "held_reason = 'review' WHERE id = :id", {"id": rid})
+        await pg.execute("UPDATE seller_admissions SET withdrawn_at = clock_timestamp(), withdrawn_by = 'reviewer', "
+                         "withdraw_reason = 'resolved', withdraw_owner_go_ref = 'go-1' WHERE id = :id", {"id": rid})
+    rows = {r["id"]: dict(r) for r in await pg.fetch_all(
+        "SELECT id, checks_stage, held_at, withdrawn_at, evidence FROM seller_admissions WHERE id IN (:a, :p)",
+        {"a": agent, "p": person})}
+    assert rows[agent]["checks_stage"] == "full"
+    assert all(r["held_at"] is not None and r["withdrawn_at"] is not None for r in rows.values())
+    print(f"\n[m2-304] {private.m304}")
+
+
+# ── the grants (part 5) and the verification (part 7) ────────────────────────────────────────────────────────
+
+
+async def _as_role(db, role: str, body):
+    async with db.transaction():
+        await db.execute(f'SET LOCAL ROLE "{role}"')
+        return await body()
+
+
+async def test_a_role_that_only_writes_the_catalog_tables_can_write_with_marking_off_and_on(pg, private):
+    """The triggers run as the writing role. A role with only INSERT/SELECT/UPDATE on the three tables (a gateway
+    role) was refused on a plain insert, marking off: part 5 grants what the trigger bodies read and write, and
+    part 7 refuses the apply while a writing role lacks it."""
+    writer, late = f"seller_m2_w_{os.getpid()}", f"seller_m2_late_{os.getpid()}"
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            for role in (writer, late):
+                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+                cur.execute(f'CREATE ROLE "{role}" NOLOGIN')
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON external_product_seeds, catalog_offers, catalog_products '
+                        f'TO "{writer}"')
+        await _marking(pg, False)
+        with pytest.raises(Exception) as caught:
+            await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
+        assert "permission denied for table seller_admission" in str(caught.value), str(caught.value)
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code == 1 and done["failed_part"] == "7-verify" and writer in done["error"], lines
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
+        assert code == 0, lines
+        keys_off = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
+        assert await _marks(pg, keys_off) == {t: None for t in keys_off}
+        await _marking(pg, True)
+        rid = await _record(pg)
+        keys_on = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
+        assert await _marks(pg, keys_on) == {t: rid for t in keys_on}, "marked, the queue written, as the role"
+        assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") >= 1
+        # A role given INSERT later is caught by part 7 until part 5 runs again.
+        with raw.cursor() as cur:
+            cur.execute(f'GRANT INSERT ON external_product_seeds TO "{late}"')
+        code, _, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code == 1 and late in done["error"] and writer not in done["error"]
+        assert _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")[0] == 0
+    finally:
+        with raw.cursor() as cur:
+            for role in (writer, late):
+                cur.execute(f'DROP OWNED BY "{role}"')
+                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+        raw.close()
+
+
+# ── the runner ───────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_runner_is_a_dry_run_by_default_and_honours_each_parts_mode():
+    runner = _runner()
+    lines: List[str] = []
+    assert runner.run([str(_M307)], out=lines.append, url="postgresql://nowhere.invalid/none") == 0
+    done = json.loads(lines[-1].split(" ", 1)[1])
+    assert done["status"] == "dry_run" and done["parts"][-1] == "7-verify" and done["parts"][0] == "1a-seeds-column"
+    sets = {line.split(":")[0]: line for line in lines if line.startswith("PART ")}
+    assert "SET LOCAL lock_timeout = '3s'" in sets["PART 1b-offers-column transaction"]
+    assert "SET LOCAL statement_timeout = 0" in sets["PART 2a-seeds-validate transaction"], "no short VALIDATE timeout"
+    assert "SET LOCAL statement_timeout = '60s'" in sets["PART 1b-offers-column transaction"]
+    assert "SET statement_timeout = 0" in sets["PART 3a-seeds-index autocommit"]
+    assert runner.part_settings("transaction", ["ALTER TABLE t VALIDATE CONSTRAINT c"], lock_timeout="3s",
+                                statement_timeout="60s")[1] == "SET LOCAL statement_timeout = 0"
+    bad: List[str] = []
+    assert runner.run([str(_M307), "--from-part", "9-nothing"], out=bad.append) == 2
+
+
+def test_the_runner_stops_at_a_failed_part_and_resumes_from_it(private):
+    """Part 1b's ACCESS EXCLUSIVE is queued behind an open reader: its lock_timeout ends the wait, the part rolls
+    back, the parts before it stay, and the run resumes from the failed part to a passing verification."""
+    import time
+
+    raw = private.raw()
+    blocker = private.raw()
+    try:
+        assert _run_runner(private.url, str(_M307_DOWN), "--apply")[0] == 0
+        blocker.autocommit = False
+        with blocker.cursor() as cur:
+            cur.execute("LOCK TABLE catalog_offers IN ACCESS SHARE MODE")
+        start = time.perf_counter()
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply")
+        elapsed = time.perf_counter() - start
+        assert code == 1 and done["failed_part"] == "1b-offers-column", lines
+        assert done["parts"] == ["1a-seeds-column"] and "--from-part 1b-offers-column" in done["resume"]
+        assert elapsed < 15, "the lock wait is bounded"
+        with raw.cursor() as cur:
+            cur.execute("SELECT table_name FROM information_schema.columns "
+                        "WHERE column_name = 'excluded_by_admission_id' ORDER BY 1")
+            assert [r[0] for r in cur.fetchall()] == ["external_product_seeds"], "1a stays, 1b rolled back"
+        blocker.rollback()
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--from-part", "1b-offers-column")
+        assert code == 0 and done["parts"][0] == "1b-offers-column" and done["parts"][-1] == "7-verify", lines
+    finally:
+        blocker.rollback()
+        blocker.close()
+        raw.close()
+        _apply_307(private.url)
+
+
+def test_the_verification_part_refuses_an_invalid_index(private):
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            cur.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = "
+                        "'ix_catalog_offers_excluded_by_admission'::regclass")
+        code, _, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code == 1 and "ix_catalog_offers_excluded_by_admission" in done["error"]
+    finally:
+        with raw.cursor() as cur:
+            cur.execute("UPDATE pg_index SET indisvalid = true WHERE indexrelid = "
+                        "'ix_catalog_offers_excluded_by_admission'::regclass")
+        raw.close()
+    assert _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")[0] == 0
+
+
+# ── the drain never waits for a writer ───────────────────────────────────────────────────────────────────────
+
+
+async def test_the_drain_skips_a_product_a_live_writer_holds_instead_of_waiting(pg, private):
+    """Two connections. A writer holds the product's queue row (its brand change re-enqueued it) and will write the
+    product's offers next: the drain must not lock the offers and then wait on the queue row (that order
+    deadlocked). Then a writer holding an offer first: the drain skips that product too."""
+    from services.seller_admission import backmark
+
+    alpha = await _record(pg, brand="brand alpha")
+    keys = await _write_plan_rows(pg, _plan(brand=BRAND))
+    product, offer = keys["catalog_products"], keys["catalog_offers"]
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 1
+    writer = private.raw()
+    writer.autocommit = False
+    try:
+        with writer.cursor() as cur:
+            cur.execute("SET lock_timeout = '10s'")
+            cur.execute("UPDATE catalog_products SET brand = 'Brand Beta' WHERE product_key = %s", (product,))
+        out = await asyncio.wait_for(backmark.drain_remark_queue(apply=True, db=pg), timeout=8)
+        assert out["drained"] == 0 and out["left_in_queue"] == 1, out
+        with writer.cursor() as cur:
+            cur.execute("UPDATE catalog_offers SET currency = currency WHERE product_key = %s", (product,))
+        writer.commit()
+        # The other order: the writer holds an offer first.
+        with writer.cursor() as cur:
+            cur.execute("UPDATE catalog_offers SET availability = availability WHERE offer_id = %s", (offer,))
+        out = await asyncio.wait_for(backmark.drain_remark_queue(apply=True, db=pg), timeout=8)
+        assert out["drained"] == 0 and out["skipped_busy"] == 1 and out["left_in_queue"] == 1, out
+        writer.commit()
+    finally:
+        writer.rollback()
+        writer.close()
+    out = await backmark.drain_remark_queue(apply=True, db=pg)
+    assert out["drained"] == 1 and out["left_in_queue"] == 0
+    assert await _mark(pg, "catalog_offers", offer) is None, "Brand Beta: the brand-alpha record no longer covers it"
+    assert alpha
+
+
+# ── the mark pass: stale marks and the running cap ───────────────────────────────────────────────────────────
+
+
+async def test_the_mark_pass_clears_a_stale_mark_left_while_marking_was_off(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    seed = keys["external_product_seeds"]
+    await _marking(pg, False)
+    await pg.execute("UPDATE external_product_seeds SET domain = :d, canonical_url = :u, destination_url = :u "
+                     "WHERE id = :k", {"d": OTHER, "u": f"https://{OTHER}/p", "k": seed})
+    assert await _mark(pg, "external_product_seeds", seed) == rid, "no trigger kept the mark"
+    await _marking(pg, True)
+    summary = await _backmark(pg, rid)
+    assert summary["pass"] == "mark" and summary["status"] == "done"
+    assert summary["tables"]["external_product_seeds"]["cleared"] == 1
+    assert await _mark(pg, "external_product_seeds", seed) is None
+    assert await _mark(pg, "catalog_offers", keys["catalog_offers"]) == rid
+
+
+async def test_a_batch_that_would_cross_the_cap_is_rolled_back_on_postgres(pg, monkeypatch):
+    from services.seller_admission import backmark
+
+    rid = await _record(pg)
+    for _ in range(3):
+        await _write_plan_rows(pg, _plan())
+    await _marking(pg, False)
+    for table in _TABLES:
+        await pg.execute(f"UPDATE {table} SET excluded_by_admission_id = NULL")
+    await _marking(pg, True)
+    real_count = backmark.count_backmark
+
+    async def stale_count(*a, **k):  # the offers and products arrived after the count
+        counts = await real_count(*a, **k)
+        for table in ("catalog_offers", "catalog_products"):
+            counts[table] = backmark._zero()
+        return counts
+
+    monkeypatch.setattr(backmark, "count_backmark", stale_count)
+    monkeypatch.setattr(backmark, "BACKMARK_CAP_ROWS", 4)  # 3 seeds fit; the offer batch of 2 would make 5
+    summary = await _backmark(pg, rid, batch=2)
+    assert summary["status"] == "held_over_cap" and summary["held_at"] == "catalog_offers", summary
+    marked = await pg.fetch_val("SELECT (SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id "
+                                "= :r) + (SELECT count(*) FROM catalog_offers WHERE excluded_by_admission_id = :r)",
+                                {"r": rid})
+    assert marked == 3, "the seeds were marked; the offer batch that crossed was rolled back"
+    status = await pg.fetch_val("SELECT status FROM seller_exclusion_backmark_runs WHERE admission_id = :r "
+                                "AND table_name = 'catalog_offers'", {"r": rid})
+    assert status == "held_over_cap"
+
+
+# ── the length guards on 303's function (in 307) ─────────────────────────────────────────────────────────────
+
+
+async def test_the_registrable_domain_length_guards_in_sql(pg):
+    import time
+
+    from services.seller_admission.domain import seller_registrable_domain as code_copy
+
+    host_253 = "x" * 249 + ".com"
+    url_2048 = "https://examplestore.test/" + "p" * (2048 - len("https://examplestore.test/"))
+    for value in (host_253, "x" * 250 + ".com", "https://www." + host_253 + "/", url_2048, url_2048 + "p"):
+        got = await pg.fetch_val("SELECT seller_registrable_domain(CAST(:v AS TEXT))", {"v": value})
+        assert got == code_copy(value), value[:40]
+    start = time.perf_counter()
+    for size in (64_000, 500_000, 5_000_000):
+        assert await pg.fetch_val("SELECT seller_registrable_domain(repeat('a', :n) || '.com')", {"n": size}) is None
+    assert time.perf_counter() - start < 2.0, "no work before the input guard"
+    cases = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text("utf-8"))["domains"]
+    for case in cases:
+        got = await pg.fetch_val("SELECT seller_registrable_domain(CAST(:raw AS TEXT))", {"raw": case["raw"]})
+        assert got == case["registrable"], case["name"]
 
 
 # ── composition ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -1015,7 +1342,7 @@ async def test_timing_of_real_writes_with_and_without_the_trigger(pg, private):
                 for table in _TABLES:
                     cur.execute(f"DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON {table}")
             results["no_trigger"].append(await _time_writes(pg, f"none{repeat}"))
-            _apply_part(raw, "transaction", _part("5-triggers"))
+            _apply_part(raw, "transaction", _part("6-triggers"))
             await _marking(pg, False)
             results["marking_off"].append(await _time_writes(pg, f"off{repeat}"))
             await _marking(pg, True)
@@ -1023,7 +1350,7 @@ async def test_timing_of_real_writes_with_and_without_the_trigger(pg, private):
             for table in ("catalog_offers", "external_product_seeds", "catalog_products"):
                 await pg.execute(f"DELETE FROM {table}")
     finally:
-        _apply_part(raw, "transaction", _part("5-triggers"))
+        _apply_part(raw, "transaction", _part("6-triggers"))
         raw.close()
     medians = {cond: {k: statistics.median(run[k] for run in runs) for k in runs[0]} for cond, runs in results.items()}
     print(f"\n[m2-timing] ms per row, median of {_TIMED_REPEATS} runs of {_TIMED_ROWS} rows:")

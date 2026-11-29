@@ -42,7 +42,8 @@ echoes it and is refused when it is older than AS_OF_MAX_AGE or in the future, s
 still be confirmed on one set of numbers.
 
 THE WRITE stores one `excluded` record with the wildcard market (Amendment 3 item 1) and the reviewer taken
-from the admin token. It marks no stored row itself. From then on the database marks every row written or re-pointed
+from the admin token, and refuses (`over_backmark_cap`, 409) one whose rows to mark exceed BACKMARK_CAP_ROWS:
+exactly the cap is allowed. It marks no stored row itself. From then on the database marks every row written or re-pointed
 (migration 307's trigger, while seller_admission_settings.marking is on); the rows stored before it are marked by
 the back-mark, a gated one-off with the owner's go (jobs/seller_exclusion_backmark.py), whose command the response
 names (`backmark: "pending"`). The same holds for the lift, whose back-mark clears that record's marks. A row the database
@@ -117,11 +118,13 @@ EXCLUSION_REFUSALS = (
     "live_record_exists",  # migration 303: one live record per key
     "stale_as_of",  # the write: the dry run it confirms is too old, or in the future
     "counts_unavailable",  # the write: a count could not be read, so nothing can be confirmed
+    "over_backmark_cap",  # the write: Amendment 3 item 2, more rows to mark than BACKMARK_CAP_ROWS
     "stale_confirm_counts",  # the write: Amendment 3 item 2, confirmed on what a fresh count gives
     "record_refused_by_database",  # a CHECK or other integrity rule refused the row
 )
 #: Refusals that say the request was well formed but the state did not allow it (HTTP 409); the rest are 422.
-STATE_REFUSALS = frozenset({"live_record_exists", "stale_as_of", "counts_unavailable", "stale_confirm_counts"})
+STATE_REFUSALS = frozenset({"live_record_exists", "stale_as_of", "counts_unavailable", "over_backmark_cap",
+                            "stale_confirm_counts"})
 
 
 class ExclusionRefused(Exception):
@@ -579,6 +582,16 @@ async def write_exclusion(
             "counts_unavailable",
             "a count could not be read, so what the exclusion touches cannot be confirmed",
             unavailable=touched["unavailable"],
+        )
+    if touched["over_backmark_cap"]:
+        # Amendment 3 item 2: marking stops for review above the cap. Once live, the record would be marked by the
+        # database on every write that touches a covered row, past any cap, so it is refused before it is stored.
+        raise ExclusionRefused(
+            "over_backmark_cap",
+            f"this exclusion would mark {touched['rows_to_mark']} stored rows, more than the {BACKMARK_CAP_ROWS} "
+            "that marking stops at for review (Amendment 3 item 2)",
+            rows_to_mark=touched["rows_to_mark"],
+            backmark_cap_rows=BACKMARK_CAP_ROWS,
         )
     if not _confirmed(confirm_counts, touched["counts"]):
         raise ExclusionRefused(

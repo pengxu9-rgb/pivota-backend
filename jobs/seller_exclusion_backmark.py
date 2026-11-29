@@ -12,6 +12,14 @@ command). The work is services/seller_admission/backmark.py; read its docstring 
 --restart forgets this record's checkpoint for its pass and walks every table again (a finished pass is otherwise
 skipped; an interrupted one resumes after its last committed batch).
 
+--refresh-serving also rebuilds the stored product views and recomputes row trust for the products each batch
+changed. It is OFF by default: nothing serves from the mark in phase 1, so the refresh would only change what is
+served (phase 1 P4 turns it on). The dry run reports how many products and content keys it would touch.
+
+RUNBOOK: after seller_admission_settings.marking goes from off back to on, run this for EVERY live exclusion record
+(dry run, then --apply): while marking was off nothing kept the marks, and the mark pass both sets the rows a record
+covers and clears the rows that still carry its mark but that it no longer covers.
+
 THE EXIT CODE IS THE VERDICT: 0 done or dry run; 2 refused (the record does not exist, is not an exclusion, or
 marking is off); 3 held for review over BACKMARK_CAP_ROWS (nothing written when the count held it). The last line
 printed is `SELLER_EXCLUSION_BACKMARK_DONE <json>` (DONE_MARKER for scripts/ops/run_oneoff_job.sh); each batch
@@ -41,6 +49,8 @@ def _parser() -> argparse.ArgumentParser:
     target.add_argument("--remark-queue", action="store_true", help="drain the brand re-mark queue only")
     parser.add_argument("--apply", action="store_true", help="write (the default is a dry run)")
     parser.add_argument("--restart", action="store_true", help="forget this record's checkpoint for its pass")
+    parser.add_argument("--refresh-serving", action="store_true",
+                        help="also refresh row trust and the stored product views (off in phase 1)")
     return parser
 
 
@@ -51,11 +61,13 @@ async def run(argv: Optional[Sequence[str]] = None, *, db: Any = None, **kwargs:
     progress = lambda event: _print("SELLER_EXCLUSION_BACKMARK_PROGRESS", event)  # noqa: E731
     try:
         if args.remark_queue:
-            summary = await backmark.drain_remark_queue(apply=args.apply, db=db, progress=progress)
+            summary = await backmark.drain_remark_queue(apply=args.apply, db=db, progress=progress,
+                                                        refresh_serving=args.refresh_serving)
             summary["status"] = "done" if args.apply else "dry_run"
         else:
             summary = await backmark.run_backmark(
-                args.admission_id, apply=args.apply, restart=args.restart, db=db, progress=progress, **kwargs)
+                args.admission_id, apply=args.apply, restart=args.restart, refresh_serving=args.refresh_serving,
+                db=db, progress=progress, **kwargs)
     except backmark.BackmarkRefused as exc:
         _print("SELLER_EXCLUSION_BACKMARK_DONE", {"status": "refused", "refused": exc.code, "message": exc.message})
         return EXIT_REFUSED

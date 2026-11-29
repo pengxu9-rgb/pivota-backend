@@ -158,3 +158,53 @@ def test_the_lookup_copy():
     assert row_keys.exclusion_for_row(records, None, None, None, "merch_b") == 9
     assert row_keys.exclusion_for_row(records, "otherstore.test", None, None, "merch_b") is None, \
         "a row with a domain is never looked up by merchant id"
+
+
+# ── the length guards (phase 1 P3 review) ──────────────────────────────────────────────────────────────────────
+
+M303 = _REPO / "db/migrations/303_seller_admissions.sql"
+_GUARD_INPUT = ("BEGIN\n    v := rtrim(btrim(p_value, ws), '.');",
+                "BEGIN\n    IF length(p_value) > 2048 THEN\n        RETURN NULL;\n    END IF;\n"
+                "    v := rtrim(btrim(p_value, ws), '.');")
+_GUARD_HOST = ("    IF left(v, 4) = 'www.' THEN\n        v := substr(v, 5);\n    END IF;\n",
+               "    IF left(v, 4) = 'www.' THEN\n        v := substr(v, 5);\n    END IF;\n"
+               "    IF length(v) > 253 THEN\n        RETURN NULL;\n    END IF;\n")
+
+
+def _step_function(text: str) -> str:
+    start = text.index("CREATE OR REPLACE FUNCTION seller_registrable_domain_step(p_value text)")
+    return text[start:text.index("$fn$;", start) + len("$fn$;")]
+
+
+def test_307s_registrable_domain_step_is_303s_with_exactly_the_two_length_guards():
+    """307 replaces 303's function (303 may already be applied when 307 is): the same text, the two guards added."""
+    original = _step_function(M303.read_text(encoding="utf-8"))
+    guarded = _step_function(_between("registrable domain step with guards"))
+    assert original.count(_GUARD_INPUT[0]) == 1 and original.count(_GUARD_HOST[0]) == 1
+    assert guarded == original.replace(*_GUARD_INPUT).replace(*_GUARD_HOST)
+
+
+def test_the_length_guards_match_the_sql_numbers():
+    from services.seller_admission import domain
+
+    assert (domain.MAX_INPUT_CHARS, domain.MAX_HOST_CHARS) == (2048, 253)
+    assert "length(p_value) > 2048" in _GUARD_INPUT[1] and "length(v) > 253" in _GUARD_HOST[1]
+
+
+def test_the_length_guards_bound_the_work_and_the_key():
+    import time
+
+    from services.seller_admission.domain import seller_registrable_domain as key
+
+    host_253 = "x" * 249 + ".com"
+    assert len(host_253) == 253 and key(host_253) == host_253
+    assert key("x" * 250 + ".com") is None, "a host over 253 characters has no key"
+    assert key("https://www." + host_253 + "/") == host_253, "'www.' comes off before the host is measured"
+    url_2048 = "https://examplestore.test/" + "p" * (2048 - len("https://examplestore.test/"))
+    assert len(url_2048) == 2048 and key(url_2048) == "examplestore.test"
+    assert key(url_2048 + "p") is None, "an input over 2048 characters has no key"
+    start = time.perf_counter()
+    for size in (64_000, 500_000, 5_000_000):
+        assert key("a" * size + ".com") is None
+        assert key("https://" + "a." * (size // 2) + "com/") is None
+    assert time.perf_counter() - start < 0.5, "no work before the input guard"
