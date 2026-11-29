@@ -60,8 +60,9 @@ identity_truth_set.write_jsonl writes with sort_keys=True, and the offline runne
 back (read_jsonl -> from_row -> judge_view -> build_request), so each side's keys are in
 ALPHABETICAL order. request_side emits that order, None and "" dropped, the price as the barcode
 rows store it (NUMERIC(12,2) reads back as a float: 20 -> 20.0). The pa1 partner side is
-{brand, title, variant_title}, also alphabetical. Links lose their query string and fragment
-before they go to Google, in identity_judge_gemini.build_request, which both paths use.
+{brand, title, variant_title}, also alphabetical. Links lose their fragment and their tracking
+parameters (utm_*, gclid, fbclid, ...; every other parameter kept in order) before they go to Google,
+in identity_judge_gemini.build_request, which both paths use.
 
 `on` is HELD as shadow in code (REQUEST_JUDGE_ON_PERMITTED = False) until the write-back of
 Amendment 1 item 7 and the M11 fix-first items of item 8 exist; it also needs IDENTITY_LANE_INTAKE

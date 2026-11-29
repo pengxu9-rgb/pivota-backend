@@ -574,11 +574,29 @@ EQUALITY_CASES = [
     # a two-decimal float and a whole float
     (_truth_row("k1", "store-a.invalid", price=19.99), _truth_row("k2", "store-b.invalid", price=21.0),
      {"price": 19.99}, {"price": 21}),
-    # links with a query and a fragment: both paths strip them
+    # links with a query and a fragment: both paths keep the query and drop the fragment
     (_truth_row("k1", "store-a.invalid", image_url="https://store-a.invalid/cdn/shop/files/p.jpg?v=17&width=800"),
      _truth_row("k2", "store-b.invalid", url="https://store-b.invalid/products/p?variant=9#reviews"),
      {}, {}),
+    # a Shopify image's ?v=123 goes unchanged; a tracking parameter goes, the rest stays in order
+    (_truth_row("k1", "store-a.invalid", image_url="https://store-a.invalid/cdn/shop/files/p.jpg?v=123"),
+     _truth_row("k2", "store-b.invalid", url="https://store-b.invalid/products/p?utm_source=x&v=1"),
+     {}, {}),
 ]
+
+
+@pytest.mark.parametrize("role", lj.ROLES)
+def test_a_shopify_version_param_is_kept_and_only_tracking_goes(tmp_path, role):
+    ra = _truth_row("k1", "store-a.invalid", image_url="https://store-a.invalid/cdn/shop/files/p.jpg?v=123")
+    rb = _truth_row("k2", "store-b.invalid", url="https://store-b.invalid/products/p?utm_source=x&v=1")
+    online = rj.request_view("tsp_x", _request_listing(ra), _request_listing(rb),
+                             sources={"a": "shopify_door", "b": "shopify_door"})
+    body = rj.build_model_request(role, online, jg.DEFAULT_THINKING)["contents"][0]["parts"][0]["text"]
+    sides = json.loads(body[len("<product_data>\n"):-len("\n</product_data>")])
+    assert sides["a"]["image_url"] == "https://store-a.invalid/cdn/shop/files/p.jpg?v=123"
+    assert sides["b"]["url"] == "https://store-b.invalid/products/p?v=1"
+    assert body == jg.build_request(role, _scored_view(tmp_path, ra, rb), jg.DEFAULT_THINKING)[
+        "contents"][0]["parts"][0]["text"]
 
 
 @pytest.mark.parametrize("ra,rb,la,lb", EQUALITY_CASES)
@@ -606,15 +624,36 @@ def test_the_one_known_difference_is_an_int_price_stored_as_an_int(tmp_path):
 
 
 @pytest.mark.parametrize("role", lj.ROLES)
-def test_links_go_to_google_without_query_or_fragment(role):
-    v = {"pair_id": "p", "a": dict(A, url="https://store-a.invalid/products/p?token=Sentinelq#frag",
+def test_links_go_to_google_without_tracking_or_fragment(role):
+    v = {"pair_id": "p", "a": dict(A, url="https://store-a.invalid/products/p?variant=7&utm_source=Sentinelq&gclid=Sentinelg#frag",
                                    image_url="https://store-a.invalid/cdn/shop/files/p.jpg?v=1"),
          "b": dict(B, url="https://store-b.invalid/products/p#Sentinelfrag")}
     text = json.dumps(jg.build_request(role, v, jg.DEFAULT_THINKING))
-    for bad in ("Sentinelq", "token=", "#frag", "Sentinelfrag", "?v=1"):
+    for bad in ("Sentinelq", "Sentinelg", "utm_source", "gclid", "#frag", "Sentinelfrag"):
         assert bad not in text
-    assert "https://store-a.invalid/products/p" in text and "https://store-a.invalid/cdn/shop/files/p.jpg" in text
-    assert jg.strip_link(None) is None and jg.strip_link("a?b#c") == "a"
+    assert "https://store-a.invalid/products/p?variant=7" in text
+    assert "https://store-a.invalid/cdn/shop/files/p.jpg?v=1" in text
+
+
+@pytest.mark.parametrize("link,expected", [
+    (None, None),
+    ("https://s.invalid/p", "https://s.invalid/p"),
+    ("https://s.invalid/p?v=1", "https://s.invalid/p?v=1"),                     # untouched: byte-identical
+    ("https://s.invalid/p?x=1&&y", "https://s.invalid/p?x=1&&y"),               # even its odd spelling
+    ("https://s.invalid/p?b=2&a=1", "https://s.invalid/p?b=2&a=1"),             # never reordered
+    ("https://s.invalid/p#top", "https://s.invalid/p"),                         # a fragment always goes
+    ("https://s.invalid/p?utm_source=x", "https://s.invalid/p"),
+    ("https://s.invalid/p?utm_source=x&v=1", "https://s.invalid/p?v=1"),
+    ("https://s.invalid/p?z=1&utm_source=x&a=2", "https://s.invalid/p?z=1&a=2"),  # the rest keeps its order
+    ("https://s.invalid/p?v=1&&UTM_Medium=x&w=2", "https://s.invalid/p?v=1&w=2"),
+    ("https://s.invalid/p?utm%5Fsource=x&v=1", "https://s.invalid/p?v=1"),      # a percent-encoded name
+    ("https://s.invalid/p?gclid=1&fbclid=2&msclkid=3&srsltid=4&ref=5&_ga=6&igshid=7&yclid=8&dclid=9&ttclid=10&keep=1",
+     "https://s.invalid/p?keep=1"),
+    ("https://s.invalid/p?aff_id=1&affiliate=2&mc_cid=3&mc_eid=4&reference=5&refs=6",
+     "https://s.invalid/p?reference=5&refs=6"),
+])
+def test_strip_link_removes_only_the_denylist(link, expected):
+    assert jg.strip_link(link) == expected
 
 
 def test_the_request_side_keeps_the_scored_order_and_drops_empties():

@@ -33,7 +33,7 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from services import identity_live_judge as lj
 from services.llm_fence import PRODUCT_DATA_FENCE
@@ -105,24 +105,46 @@ class TransportError(RuntimeError):
 LINK_FIELDS = ("url", "image_url")
 
 
+#: Tracking parameters removed from a link before it goes to the vendor. Every other parameter
+#: stays, in its original order and spelling (a Shopify image's ?v=, a page's ?variant=), so a link
+#: with none of these is sent byte for byte as the offline run scored it.
+TRACKING_PARAMS = frozenset({"gclid", "fbclid", "msclkid", "srsltid", "ref", "_ga", "igshid", "yclid",
+                             "dclid", "ttclid"})
+TRACKING_PREFIXES = ("utm_", "aff", "mc_")
+
+
+def _tracking(name: str) -> bool:
+    n = unquote_plus(name).lower()
+    return n in TRACKING_PARAMS or n.startswith(TRACKING_PREFIXES)
+
+
 def strip_link(value: Any) -> Any:
-    """A link without its query string or fragment: the text before the first "?" or "#". A
-    query can carry tracking ids or tokens, which never go to a model vendor. Not a string: as is."""
+    """A link without its fragment and without tracking parameters (TRACKING_PARAMS,
+    TRACKING_PREFIXES). The rest of the query is kept segment for segment, untouched, so a link
+    with no fragment and no tracking parameter comes back unchanged. Not a string: as is."""
     if not isinstance(value, str):
         return value
-    return value.split("#", 1)[0].split("?", 1)[0]
+    link = value.split("#", 1)[0]
+    if "?" not in link:
+        return link
+    base, query = link.split("?", 1)
+    kept = [seg for seg in query.split("&") if not _tracking(seg.split("=", 1)[0])]
+    if len(kept) == len(query.split("&")):
+        return link
+    kept = [seg for seg in kept if seg]
+    return f"{base}?{'&'.join(kept)}" if kept else base
 
 
 def vendor_sides(view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """The two listings as they are sent to the vendor: the citable fields (lj.agent_sides, in the
-    view's own key order), with url and image_url stripped of their query and fragment."""
+    view's own key order), with url and image_url stripped of tracking parameters and fragment."""
     return {s: {k: (strip_link(v) if k in LINK_FIELDS else v) for k, v in side.items()}
             for s, side in lj.agent_sides(view).items()}
 
 
 def build_request(role: str, view: Mapping[str, Any], thinking: str) -> Dict[str, Any]:
-    """The generateContent body for one role on one pair. Links go without query or fragment
-    (vendor_sides), for the offline runs and the request path alike."""
+    """The generateContent body for one role on one pair. Links go without tracking parameters or
+    fragment (vendor_sides), for the offline runs and the request path alike."""
     return {
         "systemInstruction": {"parts": [{"text": lj.role_instructions(role) + PRODUCT_DATA_FENCE.notice}]},
         "contents": [{"role": "user", "parts": [{"text": PRODUCT_DATA_FENCE.fence_payload(vendor_sides(view))}]}],

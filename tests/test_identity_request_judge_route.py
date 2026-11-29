@@ -499,7 +499,7 @@ async def test_the_route_view_gives_the_scored_prompt(client, agents, tmp_path):
     for role in lj.ROLES:
         got = rj.build_model_request(role, views[0], jg.DEFAULT_THINKING)
         assert got == jg.build_request(role, scored, jg.DEFAULT_THINKING)
-        assert "Sentinelref" not in json.dumps(got) and "?v=3" not in json.dumps(got)
+        assert "Sentinelref" not in json.dumps(got) and "p.jpg?v=3" in json.dumps(got)  # ref goes, v stays
 
 
 async def test_a_switched_off_partner_call_still_counts_quota_before_the_403(client, agents, monkeypatch):
