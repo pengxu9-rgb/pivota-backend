@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 import httpx
@@ -288,7 +289,7 @@ async def _valid_body(domain: str = DOMAIN, brand: str = BRAND) -> Dict[str, Any
     assert resp.status_code == 200, resp.text
     return {
         "domain": domain, "brand": brand, "evidence": EVIDENCE, "owner_go_ref": "owner-go-2026-11-29-a",
-        "confirm_counts": resp.json()["counts"], "requested_by_brand": False,
+        "confirm_counts": resp.json()["counts"], "as_of": resp.json()["as_of"], "requested_by_brand": False,
     }
 
 
@@ -381,7 +382,7 @@ async def test_dry_run_counts_what_the_exclusion_would_touch(db, monkeypatch):
     assert one_brand["unavailable"] == []
     assert one_brand["rows_to_mark"] == 7
     assert one_brand["over_backmark_cap"] is False
-    assert one_brand["write_would_refuse"] == []
+    assert one_brand["as_of"].endswith("Z")
 
     every_brand = (await _dry(DOMAIN, "*")).json()
     assert every_brand["key"]["brand_key"] == "*"
@@ -410,37 +411,113 @@ async def test_over_the_backmark_cap_is_reported(db, monkeypatch):
     assert result["over_backmark_cap"] is True
 
 
-async def test_a_table_that_cannot_be_read_is_unavailable_not_zero(db, monkeypatch):
-    async def boom(_key):
-        raise RuntimeError("no such table")
+async def _boom(_key, _as_of):
+    raise RuntimeError("no such table")
 
-    monkeypatch.setitem(exclusions._COUNTERS, "open_checkouts", boom)
+
+async def test_a_table_that_cannot_be_read_is_unavailable_not_zero(db, monkeypatch):
+    monkeypatch.setitem(exclusions._COUNTERS, "open_checkouts", _boom)
     result = (await _dry()).json()
     assert result["counts"]["open_checkouts"] is None
     assert result["unavailable"] == ["open_checkouts"]
+    assert result["rows_to_mark"] == 0, "checkouts are not marked rows"
 
 
-async def test_dry_run_names_the_refusals_the_write_would_meet(db):
-    assert (await _dry(f"shop.{RETAILER}")).json()["write_would_refuse"] == ["known_retailer_host"]
-    assert (await _dry("bücher-alpha.test")).json()["write_would_refuse"] == ["international_domain"]
+@pytest.mark.parametrize("counter", ["active_seed_rows", "unsuppressed_offers", "catalog_products"])
+async def test_an_unreadable_marked_count_makes_the_cap_unknown_not_false(db, monkeypatch, counter):
+    await plant_seeds(DOMAIN, BRAND, 2)
+    monkeypatch.setitem(exclusions._COUNTERS, counter, _boom)
+    result = (await _dry()).json()
+    assert result["counts"][counter] is None
+    assert result["rows_to_mark"] is None
+    assert result["over_backmark_cap"] is None
 
 
-@pytest.mark.parametrize("domain", ["myshopify.com", "https://www.co.uk/", "192.0.2.10", "http://192.0.2.10:8080/",
-                                    "[2001:db8::1]", "https://[2001:db8::1]/", "2001:db8::1"])
-async def test_a_bare_public_suffix_or_an_ip_literal_is_unregistrable(db, domain):
-    resp = await _dry(domain=domain)
-    assert resp.status_code == 422 and resp.json()["detail"]["refused"] == "unregistrable_domain"
+async def _refuses_before_counting(monkeypatch, domain: str, brand: str, code: str, status: int = 422):
+    """The dry run and the write both refuse with `code`, and nothing was counted."""
+    async def no_count(*_a, **_k):
+        raise AssertionError("counted before refusing")
+
+    body = await _valid_body() if code != "live_record_exists" else None
+    with monkeypatch.context() as m:
+        m.setattr(exclusions, "count_touched", no_count)
+        resp = await _dry(domain=domain, brand=brand)
+        assert resp.status_code == status and resp.json()["detail"]["refused"] == code, resp.text
+        if body is not None:
+            await _refusal(dict(body, domain=domain, brand=brand), code, status)
+            assert await _records() == []
+
+
+async def test_dry_run_refuses_a_known_retailer_before_counting(db, monkeypatch):
+    await _refuses_before_counting(monkeypatch, f"shop.{RETAILER}", BRAND, "known_retailer_host")
+
+
+async def test_dry_run_refuses_an_international_domain_before_counting(db, monkeypatch):
+    await _refuses_before_counting(monkeypatch, "b\u00fccher-alpha.test", BRAND, "international_domain")
+
+
+@pytest.mark.parametrize("domain", ["%.%", "_._", "./", "ex ample.com", "a.%", "examplestore._test",
+                                    "-examplestore.test", "examplestore-.test", "examplestore.t3st",
+                                    "192.0.2.10", "http://192.0.2.10:8080/", "[2001:db8::1]",
+                                    "https://[2001:db8::1]/", "2001:db8::1", "examplestore", ""])
+async def test_an_invalid_host_is_refused_before_counting(db, monkeypatch, domain):
+    if domain == "":
+        # The body schema refuses an empty domain before the service sees it.
+        assert (await _dry(domain=domain)).status_code == 422
+        return
+    await _refuses_before_counting(monkeypatch, domain, BRAND, "invalid_host")
+
+
+@pytest.mark.parametrize("domain", ["myshopify.com", "https://www.co.uk/", "mybigcommerce.com",
+                                    "https://www.github.io/", "com.vn"])
+async def test_a_public_suffix_or_shared_platform_alone_is_refused(db, monkeypatch, domain):
+    await _refuses_before_counting(monkeypatch, domain, BRAND, "shared_platform_host")
+
+
+async def test_a_shared_platform_tenant_keys_to_its_own_host(db, monkeypatch):
+    tenant = f"examplestore-{RUN}.mybigcommerce.com"
+    await plant_seeds(tenant, BRAND, 2)
+    await plant_seeds(f"otherstore-{RUN}.mybigcommerce.com", BRAND, 3)  # another tenant: never covered
+    result = (await _dry(f"https://www.{tenant}/", "*")).json()
+    assert result["key"]["selling_domain"] == tenant
+    assert result["counts"]["active_seed_rows"] == 2
+
+
+async def test_dry_run_refuses_a_key_it_cannot_form(db, monkeypatch):
+    await _refuses_before_counting(monkeypatch, DOMAIN, "Inc.", "empty_brand_key")
+    await _refuses_before_counting(monkeypatch, "examplestore.com.pe", BRAND, "unregistrable_domain")
+
+
+@pytest.mark.parametrize("brand", ["* Inc", "\uff0a", "*\u2122", " * ", "* Co."])
+async def test_a_brand_that_keys_to_the_wildcard_is_refused(db, monkeypatch, brand):
+    await _refuses_before_counting(monkeypatch, DOMAIN, brand, "brand_normalises_to_wildcard")
+
+
+async def test_only_a_literal_asterisk_means_every_brand(db):
+    assert (await _dry(DOMAIN, "*")).json()["key"]["brand_key"] == "*"
+
+
+async def test_dry_run_refuses_a_live_key_before_counting(db, monkeypatch):
     body = await _valid_body()
-    body["domain"] = domain
-    await _refusal(body, "unregistrable_domain")
-    assert await _records() == []
+    assert (await _write(body)).status_code == 200
+    await _refuses_before_counting(monkeypatch, DOMAIN, BRAND, "live_record_exists", 409)
+    async def no_count(*_a, **_k):
+        raise AssertionError("counted before refusing")
+
+    monkeypatch.setattr(exclusions, "count_touched", no_count)
+    await _refusal(dict(body, owner_go_ref="owner-go-b"), "live_record_exists", 409)
 
 
-async def test_dry_run_refuses_a_key_it_cannot_form(db):
-    resp = await _dry(brand="Inc.")
-    assert resp.status_code == 422 and resp.json()["detail"]["refused"] == "empty_brand_key"
-    resp = await _dry(domain="examplestore.com.vn")
-    assert resp.status_code == 422 and resp.json()["detail"]["refused"] == "unregistrable_domain"
+def test_every_like_is_escaped():
+    assert exclusions.like_escape("a_b%c\\d") == "a\\_b\\%c\\\\d"
+    statements = {name: sql for name, sql in vars(exclusions).items() if name.endswith(("_SQL", "_SQL_POSTGRES",
+                                                                                         "_SQL_SQLITE"))}
+    likes = 0
+    for name, sql in statements.items():
+        for match in re.finditer(r"LIKE\s+:\w+(\s+ESCAPE\s+'\\')?", sql):
+            likes += 1
+            assert match.group(1), f"{name}: a LIKE without ESCAPE"
+    assert likes >= 7
 
 
 # ── the write: each refusal, one bad field each ──────────────────────────────────────────────────────────
@@ -513,7 +590,7 @@ async def test_refused_on_an_empty_brand_key(db):
 
 async def test_refused_on_an_unregistrable_domain(db):
     body = await _valid_body()
-    body["domain"] = "examplestore.com.vn"
+    body["domain"] = "examplestore.com.pe"
     await _refusal(body, "unregistrable_domain")
     assert await _records() == []
 
@@ -604,6 +681,139 @@ async def test_a_database_key_mismatch_is_refused(db, monkeypatch):
     assert await _records() == []
 
 
+# ── what the write is confirmed on ───────────────────────────────────────────────────────────────────────
+
+
+async def test_refused_when_a_count_cannot_be_read_even_if_it_is_confirmed_as_unknown(db, monkeypatch):
+    """The reviewed defect: with counters failing, a confirmed None matched and the record was written."""
+    body = await _valid_body()
+    for counter in ("unsuppressed_offers", "catalog_products"):
+        monkeypatch.setitem(exclusions._COUNTERS, counter, _boom)
+    body["confirm_counts"] = dict(body["confirm_counts"], unsuppressed_offers=None, catalog_products=None)
+    detail = await _refusal(body, "counts_unavailable", 409)
+    assert detail["unavailable"] == ["unsuppressed_offers", "catalog_products"]
+    assert await _records() == []
+
+
+async def test_refused_when_confirm_counts_is_empty(db):
+    body = await _valid_body()
+    body["confirm_counts"] = {}
+    await _refusal(body, "stale_confirm_counts", 409)
+    assert await _records() == []
+
+
+@pytest.mark.parametrize("value", [None, True, "0", 0.0])
+async def test_refused_when_a_confirmed_count_is_not_the_integer_counted(db, value):
+    body = await _valid_body()
+    assert body["confirm_counts"]["active_seed_rows"] == 0
+    body["confirm_counts"]["active_seed_rows"] = value
+    await _refusal(body, "stale_confirm_counts", 409)
+    assert await _records() == []
+
+
+async def test_refused_when_confirm_counts_carries_an_extra_count(db):
+    body = await _valid_body()
+    body["confirm_counts"]["something_else"] = 0
+    await _refusal(body, "stale_confirm_counts", 409)
+
+
+@pytest.mark.parametrize("shift", [timedelta(minutes=16), timedelta(minutes=-1)])
+async def test_refused_when_as_of_is_too_old_or_in_the_future(db, shift):
+    body = await _valid_body()
+    as_of = datetime.fromisoformat(body["as_of"].replace("Z", "+00:00"))
+    body["as_of"] = (as_of - shift).isoformat()
+    await _refusal(body, "stale_as_of", 409)
+    assert await _records() == []
+
+
+async def test_refused_without_as_of(db):
+    body = await _valid_body()
+    body.pop("as_of")
+    resp = await _write(body)
+    assert resp.status_code == 422 and "as_of" in resp.text
+
+
+async def test_links_issued_after_as_of_do_not_make_the_confirmation_stale(db):
+    await plant_links(DOMAIN, 1)
+    body = await _valid_body()
+    assert body["confirm_counts"]["issued_links_7d"] == 1
+    await plant_links(DOMAIN, 2)  # the seller's traffic goes on
+    assert (await _write(body)).status_code == 200
+
+
+async def test_a_checkout_that_ends_after_as_of_was_still_open_at_it(db):
+    await plant_checkout(DOMAIN)
+    body = await _valid_body()
+    assert body["confirm_counts"]["open_checkouts"] == 1
+    later = exclusions._db_time(datetime.now(timezone.utc) + timedelta(seconds=1))
+    await database.execute(
+        "UPDATE reap_agentic_purchases SET state = 'failed', terminal_at = :t WHERE merchant_domain = :d",
+        {"t": later, "d": DOMAIN})
+    assert (await _write(body)).status_code == 200
+
+
+async def test_a_row_the_database_refuses_is_a_named_422_not_a_retry(db, monkeypatch):
+    body = await _valid_body()
+
+    async def empty_key(*_a, **_k):
+        return exclusions.ExclusionKey(DOMAIN, "")  # the SQLite table's CHECK refuses an empty brand key
+
+    monkeypatch.setattr(exclusions, "check_refusals", empty_key)
+    monkeypatch.setattr(exclusions, "_sum_groups", lambda _key, _rows: 0)
+    detail = await _refusal(body, "record_refused_by_database")
+    assert "CHECK" in detail["rule"].upper()
+    assert await _records() == []
+
+
+# ── through the live app ─────────────────────────────────────────────────────────────────────────────────
+
+
+async def _main_call(method: str, path: str, *, token: Any = None, content: Any = None, json_body: Any = None):
+    import main
+
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if content is not None:
+        headers["Content-Type"] = "application/json"
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        return await client.request(method, path, headers=headers, content=content, json=json_body)
+
+
+@pytest.mark.parametrize("path", ["/admin/seller-exclusions", "/admin/seller-exclusions/dry-run",
+                                  "/admin/seller-exclusions/1/lift", "/admin/seller-exclusions/anything/else"])
+@pytest.mark.parametrize("method, content", [
+    ("GET", None), ("PUT", b"{}"), ("DELETE", None), ("POST", b"{not json"), ("POST", b""), ("PATCH", b"[]"),
+])
+async def test_off_every_method_and_body_gets_the_apps_own_404(db, monkeypatch, path, method, content):
+    monkeypatch.delenv(FLAG, raising=False)
+    absent = await _main_call(method, f"/no-such-path-{RUN}", content=content)
+    resp = await _main_call(method, path, token=_token(), content=content)
+    assert absent.status_code == 404
+
+    def same_parts(response):  # the app's error envelope stamps a time and a request id on every answer
+        body = dict(response.json())
+        body.pop("metadata", None)
+        return response.status_code, body
+
+    assert same_parts(resp) == same_parts(absent)
+    assert await _records() == []
+
+
+async def test_on_the_live_app_serves_the_dry_run_and_the_write_to_an_admin(db):
+    resp = await _main_call("POST", "/admin/seller-exclusions/dry-run", token=_token(),
+                            json_body={"domain": DOMAIN, "brand": BRAND, "evidence": EVIDENCE})
+    assert resp.status_code == 200, resp.text
+    dry = resp.json()
+    resp = await _main_call("POST", "/admin/seller-exclusions", token=_token(), json_body={
+        "domain": DOMAIN, "brand": BRAND, "evidence": EVIDENCE, "owner_go_ref": "owner-go-2026-11-29-a",
+        "confirm_counts": dry["counts"], "as_of": dry["as_of"]})
+    assert resp.status_code == 200, resp.text
+    assert len(await _records()) == 1
+    anonymous = await _main_call("POST", "/admin/seller-exclusions/dry-run",
+                                 json_body={"domain": DOMAIN, "brand": BRAND})
+    assert anonymous.status_code in (401, 403)
+
+
 # ── write, then lift ─────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -647,7 +857,7 @@ def test_terminal_states_agree_with_both_ledgers():
     from db import a2a_rail_ledger, reap_agentic_ledger
 
     assert exclusions.TERMINAL_PURCHASE_STATES == a2a_rail_ledger.TERMINAL_STATES == reap_agentic_ledger.TERMINAL_STATES
-    for sql in (exclusions._A2A_OPEN_CANDIDATES_SQL, exclusions._REAP_OPEN_CANDIDATES_SQL):
+    for sql in (exclusions._A2A_OPEN_COUNT_SQL, exclusions._REAP_OPEN_COUNT_SQL):
         for state in exclusions.TERMINAL_PURCHASE_STATES:
             assert f"'{state}'" in sql
 

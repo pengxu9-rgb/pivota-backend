@@ -17,23 +17,32 @@
 --                   in one market only.
 --
 -- RECORDS ARE NEVER DELETED. A record is withdrawn (`withdrawn_at`, `withdrawn_by`, `withdraw_reason`, and
--- the owner's go for the lift in `withdraw_owner_go_ref`); the trigger refuses DELETE and TRUNCATE.
+-- the owner's go for the lift in `withdraw_owner_go_ref`); the trigger refuses DELETE and TRUNCATE. UPDATE
+-- is not guarded here: phase 1's P3 adds the update rules with the exclusion mark.
 --
 -- THE KEYS HAVE DATABASE COPIES, because phase 3's entry rule and the exclusion mark are database rules
 -- (S6) and a trigger cannot call Python. The SQL functions below are copies of the Python ones, held
 -- together by tests/fixtures/seller_admission_key_cases_v1.json: the SQLite suite runs every case through
 -- the Python copy (tests/test_seller_admission_keys.py), the Postgres dialect gate through these
--- (tests/test_seller_admission_m1_postgres.py). The public-suffix set and the generic second-level labels
+-- (tests/test_seller_admission_m1_postgres.py), on a database of the usual locale and on a C-locale one.
+-- The public-suffix set, the shared-host set, the generic second-level labels and the brand suffix tokens
 -- are spelled once each below, between `set:begin` and `set:end` markers, and the SQLite suite compares
--- them with the Python sets and a pinned digest.
+-- them with the Python sets and pinned digests.
 --
--- LOWER CASE, NOT CASE FOLDING (Amendment 3 item 7): `seller_brand_key` is NFKC then lower(). Postgres
--- before 18 has no case folding. Python's str.lower differs from a per-letter lower() in two places, and
--- both are spelled out so the result does not depend on the collation provider: U+0130 (capital I with
--- dot above) becomes 'i' + U+0307, and a capital sigma after a letter and not before one becomes the
--- final sigma. lower() itself still follows the database's LC_CTYPE: ADR-033 says staging's locale and
--- collation provider are checked against production's before this copy is relied on, and the admin
--- write refuses a key on which the two copies disagree.
+-- EACH KEY IS ITS OWN KEY. `seller_registrable_domain` and `seller_brand_key` return a value only when it
+-- maps to itself (each wraps a `_step` function and checks step(step(x)) = step(x)), so the CHECKs below
+-- accept every key the functions return.
+--
+-- LOWER CASE, NOT CASE FOLDING (Amendment 3 item 7), WITH ICU. `seller_brand_key` is NFKC, then lower case
+-- with the ICU root collation ("und-x-icu"), then NFKC again. Postgres before 18 has no case folding. The
+-- ICU collation is named explicitly because the database's own LC_CTYPE decides lower() otherwise: under a
+-- C or POSIX ctype lower() leaves every non-ASCII letter as it is, and a key stored there would differ from
+-- the code's. ICU lowers in context the way Python's str.lower does (a capital sigma ending a word becomes
+-- the final sigma; U+0130 becomes 'i' + U+0307). This file REQUIRES the ICU collation and refuses to apply
+-- without it (the first statement), so it cannot half-apply. Production (Cloud SQL, Postgres 17) must have
+-- ICU; the apply kit probes `lower('Б' COLLATE "und-x-icu") = 'б'` before it runs this file. An ICU library
+-- upgrade can change a lower-case mapping, as any collation upgrade can; the admin write refuses a key on
+-- which the code and the database disagree.
 --
 -- `seller_admission_settings` is the SELLER_ADMISSION switch of S12, held in the database because a trigger
 -- cannot read a service's environment. Exactly one row. Its mode is 'off' or 'report' here; phase 3 widens
@@ -46,34 +55,46 @@
 -- NOTHING HERE CHANGES SERVING. No trigger is put on external_product_seeds, catalog_offers or
 -- catalog_products (that is phase 1's P3), and no reader consults these tables yet.
 --
--- THESE TABLES HAVE NO STARTUP HEAL, ON PURPOSE (schema-guard-exempt: no startup heal; a gated one-off
--- builds them). Production does not run db/migrations/ at boot, and this file is applied there once, by
--- hand, as a gated one-off after its PR has merged. Nothing in db/schema_guard creates these tables or
--- functions, so a deploy never builds them ahead of that run. Until it has run, the admin exclusion route
+-- HOW IT IS APPLIED, as migrations 296 to 301 are (schema-guard-exempt: no startup heal; a gated one-off
+-- builds them in production). Off production, db/sql_migrations applies it at startup like every file here
+-- (unless SKIP_HEAVY_STARTUP_INIT is set).
+-- Production does not run db/migrations/ at boot: this file is applied there once, by hand, as a gated
+-- one-off after its PR has merged. Nothing in db/schema_guard creates these tables or functions, so a deploy
+-- never builds them ahead of that run. Until it has run, the admin exclusion route
 -- (routes/admin_seller_exclusions.py, dark behind SELLER_EXCLUSION_WRITE) cannot write. New, empty tables.
+-- The down file (db/migrations/down/303_seller_admissions_down.sql) runs after P3's down file, whose
+-- triggers will call these functions.
+
+DO $icu$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'und-x-icu') THEN
+        RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
+    END IF;
+END
+$icu$;
 
 -- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
--- services.seller_identity.etld1 over brand_claim_service.normalize_host, then
--- seller_identity._plausible_registrable. Step by step, as the Python does it:
+-- services.seller_admission.domain.seller_registrable_domain. The step, as the Python does it:
 --   x.strip().rstrip('.')                      (str.strip: Python's whitespace set, spelled out)
 --   normalize_host: strip, lower, the netloc of a URL (urllib's rule: a scheme of letters, digits,
 --                   '+', '-', '.', starting with a letter, then '//'; the netloc ends at '/', '?' or '#';
 --                   a netloc with '[' or ']' never yields a registrable), else the text before the first
 --                   '/'; then the text after the last '@', before the first ':'; one leading 'www.' off
---   etld1:          no '.' -> none; three or more labels whose last two are a curated suffix -> the last
---                   three labels; else the last two
+--   etld1's rule:   no '.' -> none; three or more labels whose last two are a suffix -> the last three
+--                   labels; else the last two. The suffixes are the public suffixes AND the shared hosting
+--                   platforms, so a platform's tenant is its own registrable domain
 --   plausible:      the first label of the result is not a generic second-level label
---   not a suffix:   the result is not itself a curated public suffix, and its last label is not all digits
---                   (so an IPv4 address is refused; an IPv6 address never reaches here: bracketed, it is
---                   refused above, and bare, it has no '.' before its first ':')
-CREATE OR REPLACE FUNCTION seller_registrable_domain(p_value text) RETURNS text
+--   not a suffix:   the result is not itself a suffix, and its last label is not all digits (so an IPv4
+--                   address is refused; an IPv6 address never reaches here: bracketed, it is refused above,
+--                   and bare, it has no '.' before its first ':')
+CREATE OR REPLACE FUNCTION seller_registrable_domain_step(p_value text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
         || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
         || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
-    public_suffixes CONSTANT text[] :=
+    suffixes CONSTANT text[] :=
         -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
         ARRAY[
             'myshopify.com', 'shopify.com', 'wixsite.com', 'bigcartel.com', 'squarespace.com',
@@ -85,6 +106,14 @@ DECLARE
             'co.id', 'co.il', 'co.in', 'co.nz', 'co.th', 'co.za'
         ]
         -- public-suffix set:end
+        ||
+        -- shared-host set:begin (services.deal_code_capture_writer.EXTRA_SHARED_HOSTS)
+        ARRAY[
+            'shop.app', 'square.site', 'mybigcommerce.com', 'shopifypreview.com', 'company.site',
+            'github.io', 'vercel.app', 'herokuapp.com', 'netlify.app',
+            'com.vn', 'com.ar'
+        ]
+        -- shared-host set:end
     ;
     v text;
     colon int;
@@ -93,7 +122,7 @@ DECLARE
     reg text;
 BEGIN
     v := rtrim(btrim(p_value, ws), '.');
-    v := lower(btrim(v, ws));
+    v := lower(btrim(v, ws) COLLATE "und-x-icu");
     IF strpos(v, '://') > 0 THEN
         -- urllib.parse.urlsplit removes tab, CR and LF anywhere before it parses.
         v := replace(replace(replace(v, chr(9), ''), chr(10), ''), chr(13), '');
@@ -122,7 +151,7 @@ BEGIN
         RETURN NULL;
     END IF;
     labels := length(v) - length(replace(v, '.', '')) + 1;
-    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (public_suffixes) THEN
+    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (suffixes) THEN
         reg := substring(v from '[^.]*\.[^.]*\.[^.]*$');
     ELSE
         reg := substring(v from '[^.]*\.[^.]*$');
@@ -134,20 +163,26 @@ BEGIN
     ) THEN
         RETURN NULL;
     END IF;
-    -- A public suffix given alone is no seller (myshopify.com, co.uk), and a host whose last label is all
-    -- digits is an IPv4 address or no domain at all: no top-level domain is numeric.
-    IF reg = ANY (public_suffixes) OR reg ~ '\.[0-9]+$' THEN
+    -- A suffix given alone is no seller (myshopify.com, co.uk, mybigcommerce.com), and a host whose last
+    -- label is all digits is an IPv4 address or no domain at all: no top-level domain is numeric.
+    IF reg = ANY (suffixes) OR reg ~ '\.[0-9]+$' THEN
         RETURN NULL;
     END IF;
     RETURN reg;
 END;
 $fn$;
 
+CREATE OR REPLACE FUNCTION seller_registrable_domain(p_value text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+    SELECT CASE WHEN seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
+    FROM (SELECT seller_registrable_domain_step(p_value) AS reg) s
+$fn$;
+
 -- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
--- services.seller_admission.brand_key.seller_brand_key: the trade mark sign removed, NFKC, then
--- services.catalog_identity.normalize_brand (strip, lower, ® and ™ removed, '(r)' and '(tm)' removed,
--- trailing company-suffix tokens popped, whitespace collapsed); '' -> NULL.
-CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text
+-- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign removed, NFKC, then
+-- services.catalog_identity.normalize_brand (strip, lower with ICU, ® and ™ removed, '(r)' and '(tm)'
+-- removed, trailing company-suffix tokens popped, whitespace collapsed), then NFKC again; '' -> NULL.
+CREATE OR REPLACE FUNCTION seller_brand_key_step(p_raw text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
@@ -163,10 +198,7 @@ BEGIN
     IF t = '' THEN
         RETURN NULL;
     END IF;
-    -- Where Python's str.lower is not a per-letter map (see the header).
-    t := replace(t, chr(304), 'i' || chr(775));
-    t := regexp_replace(t, '(?<=[[:alpha:]])' || chr(931) || '(?![[:alpha:]])', chr(962), 'g');
-    t := lower(t);
+    t := lower(t COLLATE "und-x-icu");
     t := replace(replace(t, chr(174), ''), chr(8482), '');
     t := regexp_replace(t, '[' || ws || ']*\((r|tm)\)[' || ws || ']*', ' ', 'g');
     t := btrim(t, ws);
@@ -186,8 +218,16 @@ BEGIN
         RETURN NULL;
     END IF;
     t := btrim(regexp_replace(array_to_string(tokens[1:n], ' '), '[' || ws || ']+', ' ', 'g'), ws);
+    -- Lower case can leave text that is not NFKC ('Ϊ́' lower-cases to a decomposed 'ΐ').
+    t := normalize(t, NFKC);
     RETURN nullif(t, '');
 END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+    SELECT CASE WHEN seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
+    FROM (SELECT seller_brand_key_step(p_raw) AS k) s
 $fn$;
 
 -- ── the record ─────────────────────────────────────────────────────────────────────────────────────────

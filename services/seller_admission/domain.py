@@ -1,48 +1,94 @@
 """The ADR-033 seller key: the storefront's registrable domain (S1).
 
-    seller_registrable_domain(x) = services.seller_identity.etld1(x), kept only when it passes
-                                   services.seller_identity._plausible_registrable
+    seller_registrable_domain(x) = the registrable domain of x, by services.seller_identity.etld1's rule, with
+                                   SELLER_SUFFIXES as its suffix set, kept only when it is plausible, is not
+                                   itself a suffix, has no all-digit last label, and is its own key
 
-exactly as `seller_identity.make_observed_retailer_id` takes it: `etld1` reduces a host or URL with
-`brand_claim_service.normalize_host` (scheme, user info, port and path removed, lower case, one leading "www."
-removed) and the curated `brand_claim_service._PUBLIC_SUFFIXES`, so a tenant of a storefront platform
-(`x.myshopify.com`) is its own registrable domain. The plausibility check turns the bare suffix an uncurated
-country domain yields (`examplestore.com.vn` -> `com.vn`) into None, so one exclusion can never cover a whole registry.
+Step by step, as the database copy (migration 303's `seller_registrable_domain(text)`) does it:
 
-Two refusals of its own, beyond etld1 (decided for phase 1 P1 on 2026-11-29), in both copies:
-  * a curated public suffix given alone (`myshopify.com`, `co.uk`) is no seller and yields None;
-  * an IP literal yields None. IPv4: a result whose last label is all digits. IPv6: bracketed, urllib refuses it or
-    leaves "[" as the host; bare, the text before its first ":" has no ".". Either way there is no registrable domain.
+  * the host: `x.strip().rstrip(".")`, then `brand_claim_service.normalize_host` (scheme, user info, port and path
+    removed, lower case, one leading "www." removed);
+  * etld1's rule: three or more labels whose last two are a suffix -> the last three labels; else the last two.
+    The suffix set is SELLER_SUFFIXES: `brand_claim_service._PUBLIC_SUFFIXES` plus the shared hosting platforms of
+    `deal_code_capture_writer.EXTRA_SHARED_HOSTS` (mybigcommerce.com, square.site, github.io, ...), so a tenant
+    of a shared platform keys to its own host and an exclusion of one tenant never covers the platform.
+    `seller_identity.etld1` itself is NOT changed: seller ids are minted from it;
+  * `seller_identity._plausible_registrable`: the first label is not a generic registry label (com, co, net, ...),
+    so an uncurated country domain (`examplestore.com.pe` -> `com.pe`) yields None;
+  * a suffix given alone (`myshopify.com`, `co.uk`, `mybigcommerce.com`) yields None: it is no seller;
+  * a result whose last label is all digits yields None: an IPv4 address, or no domain (no top-level domain is
+    numeric). An IPv6 address never gets this far: bracketed, urllib refuses it or leaves "[" as the host; bare,
+    the text before its first ":" has no ".";
+  * the result must be its own key (`f(f(x)) == f(x)`), else None. This is what lets migration 303's CHECK
+    (`selling_domain = seller_registrable_domain(selling_domain)`) accept every key the function returns: junk
+    such as "./" (which reduces to ".") and "x.www.test" (whose "www.test" would lose its "www.") yields None.
 
-The database copy is migration 303's `seller_registrable_domain(text)`; the suffix set and the generic
-second-level labels are pinned in both by tests/test_seller_admission_keys.py.
+The suffix sets and the generic labels are pinned in both copies by tests/test_seller_admission_keys.py.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, FrozenSet, Optional
 
-from services.brand_claim_service import _PUBLIC_SUFFIXES, normalize_host
-from services.seller_identity import _plausible_registrable, etld1
+from services.brand_claim_service import _PUBLIC_SUFFIXES, is_valid_public_hostname, normalize_host
+from services.deal_code_capture_writer import EXTRA_SHARED_HOSTS
+from services.seller_identity import _plausible_registrable
 
-#: A last label of ASCII digits only: an IPv4 address, or no domain at all (no top-level domain is numeric).
+#: The suffixes under which each registration is its own seller, for this key only.
+SELLER_SUFFIXES: FrozenSet[str] = frozenset(_PUBLIC_SUFFIXES) | frozenset(EXTRA_SHARED_HOSTS)
+
+#: A last label of ASCII digits only.
 _NUMERIC_LABEL = re.compile(r"[0-9]+")
+
+
+def seller_host(value: Any) -> Optional[str]:
+    """The host the key is taken from: stripped, a trailing dot removed, then normalize_host. None if none."""
+    if not isinstance(value, str):
+        return None
+    try:
+        host = normalize_host(value.strip().rstrip("."))
+    except ValueError:  # urlparse refuses some netlocs (an unbalanced "[", for one)
+        return None
+    return host or None
+
+
+def _registrable_step(value: Any) -> Optional[str]:
+    host = seller_host(value)
+    if not host or "." not in host:
+        return None
+    labels = host.split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in SELLER_SUFFIXES:
+        registrable = ".".join(labels[-3:])
+    else:
+        registrable = ".".join(labels[-2:])
+    if not _plausible_registrable(registrable):
+        return None
+    if registrable in SELLER_SUFFIXES or _NUMERIC_LABEL.fullmatch(registrable.rsplit(".", 1)[-1]):
+        return None
+    return registrable
 
 
 def seller_registrable_domain(host_or_url: Any) -> Optional[str]:
     """The registrable domain of a host or URL, or None when it has none we can stand behind."""
-    if not isinstance(host_or_url, str):
-        return None
-    try:
-        registrable = etld1(host_or_url.strip().rstrip("."))
-    except ValueError:  # urlparse refuses some netlocs (an unbalanced "[", for one)
-        return None
-    if not _plausible_registrable(registrable):
-        return None
-    if registrable in _PUBLIC_SUFFIXES or _NUMERIC_LABEL.fullmatch(registrable.rsplit(".", 1)[-1]):
+    registrable = _registrable_step(host_or_url)
+    if registrable is None or _registrable_step(registrable) != registrable:
         return None
     return registrable
+
+
+def is_seller_suffix(value: Any) -> bool:
+    """True when the host of `value` is itself a public suffix or a shared hosting platform (no seller)."""
+    host = seller_host(value)
+    return bool(host) and host in SELLER_SUFFIXES
+
+
+def is_valid_seller_host(value: Any) -> bool:
+    """True when the host of `value` is a well-formed public host name: labels of a-z, 0-9 and '-', 1 to 63
+    characters, no leading or trailing '-', at least two labels, an alphabetic top-level domain
+    (brand_claim_service.is_valid_public_hostname)."""
+    host = seller_host(value)
+    return bool(host) and is_valid_public_hostname(host)
 
 
 def is_international_domain(value: Any) -> bool:

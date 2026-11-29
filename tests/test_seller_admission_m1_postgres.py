@@ -46,8 +46,8 @@ _MIGRATION = _REPO / "db/migrations/303_seller_admissions.sql"
 _DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
 _CASES = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text(encoding="utf-8"))
 _SAFE_DB_MARKERS = ("dialect_check", "_test", "test_")
-_FUNCTIONS = ("seller_registrable_domain", "seller_brand_key", "seller_exclusion_for_row",
-              "refuse_seller_admission_delete")
+_FUNCTIONS = ("seller_registrable_domain", "seller_registrable_domain_step", "seller_brand_key",
+              "seller_brand_key_step", "seller_exclusion_for_row", "refuse_seller_admission_delete")
 
 
 def _assert_throwaway_database() -> None:
@@ -137,9 +137,32 @@ async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303)
 async def test_the_key_functions_are_immutable_and_the_lookup_stable(m303):
     rows = await m303.fetch_all(
         "SELECT proname, CAST(provolatile AS TEXT) AS provolatile FROM pg_proc WHERE proname IN "
-        "('seller_registrable_domain', 'seller_brand_key', 'seller_exclusion_for_row')")
+        "('seller_registrable_domain', 'seller_registrable_domain_step', 'seller_brand_key', "
+        "'seller_brand_key_step', 'seller_exclusion_for_row')")
     assert {r["proname"]: r["provolatile"] for r in rows} == {
-        "seller_registrable_domain": "i", "seller_brand_key": "i", "seller_exclusion_for_row": "s"}
+        "seller_registrable_domain": "i", "seller_registrable_domain_step": "i", "seller_brand_key": "i",
+        "seller_brand_key_step": "i", "seller_exclusion_for_row": "s"}
+
+
+async def test_the_key_functions_lower_case_with_icu_whatever_the_database_locale(m303):
+    """Amendment 3 item 7 with ICU: the key does not follow this database's LC_CTYPE. Run on a C-locale database
+    too (see the module docstring); there lower() alone leaves every non-ASCII letter as it is."""
+    row = await m303.fetch_one(
+        "SELECT seller_brand_key('\u0411\u0440\u0435\u043d\u0434') AS cyrillic, "
+        "seller_brand_key('\u0391\u039b\u03a6\u0391\u03a3') AS greek, "
+        "lower('\u0411' COLLATE \"und-x-icu\") AS probe")
+    assert dict(row) == {"cyrillic": "\u0431\u0440\u0435\u043d\u0434", "greek": "\u03b1\u03bb\u03c6\u03b1\u03c2",
+                         "probe": "\u0431"}
+
+
+def test_the_migration_refuses_to_apply_without_icu_before_it_creates_anything():
+    from db.sql_migrations import split_statements
+
+    first = split_statements(_MIGRATION.read_text("utf-8"))[0]
+    code = "\n".join(line for line in first.splitlines() if not line.lstrip().startswith("--")).strip()
+    assert code.startswith("DO $icu$"), code[:80]
+    assert "pg_collation" in code and "und-x-icu" in code and "RAISE EXCEPTION" in code
+    assert "CREATE" not in code.upper()
 
 
 async def test_the_down_file_reverts_it(m303):
@@ -174,7 +197,8 @@ async def test_a_brand_key_not_in_the_database_copys_form_is_refused(m303, brand
 
 
 @pytest.mark.parametrize("domain", ["shop.examplestore.test", "ExampleStore.test", "www.examplestore.test",
-                                    "examplestore.com.vn", "com", "", "myshopify.com", "co.uk", "192.0.2.10",
+                                    "examplestore.com.pe", "com", "", "myshopify.com", "co.uk", "192.0.2.10",
+                                    "mybigcommerce.com", "./", "x.www.test",
                                     "[2001:db8::1]"])
 async def test_a_selling_domain_not_in_registrable_form_is_refused(m303, domain):
     await _refused_by(m303, "ck_seller_admissions_domain_is_registrable", domain=domain)
@@ -323,7 +347,7 @@ async def test_for_row_wildcard_market_covers_every_market_and_none(m303):
 
 async def test_for_row_falls_back_to_the_merchant_id_when_the_row_has_no_registrable_domain(m303):
     rid = await _insert(m303, domain="examplestore.test", merchants=["merch_a", "merch_b"])
-    for domain in (None, "", "examplestore.com.vn"):
+    for domain in (None, "", "examplestore.com.pe"):
         assert await _for_row(m303, domain, "Brand Alpha", "US", "merch_b") == rid
         assert await _for_row(m303, domain, "Brand Alpha", "US", "merch_c") is None
         assert await _for_row(m303, domain, "Brand Alpha", "US", None) is None
@@ -362,8 +386,8 @@ async def test_every_postgres_statement_of_the_exclusion_module_prepares(m303):
         if name.endswith("_SQL") or name.endswith("_SQL_POSTGRES")
         if isinstance(value, str)
     }
-    reads_other_tables = {"_SEED_CANDIDATES_SQL_POSTGRES", "_OFFER_CANDIDATES_SQL", "_PRODUCT_CANDIDATES_SQL",
-                          "_LINK_CANDIDATES_SQL_POSTGRES", "_A2A_OPEN_CANDIDATES_SQL", "_REAP_OPEN_CANDIDATES_SQL"}
+    reads_other_tables = {"_SEED_COUNTS_SQL_POSTGRES", "_OFFER_COUNTS_SQL", "_PRODUCT_COUNTS_SQL",
+                          "_LINK_COUNT_SQL", "_A2A_OPEN_COUNT_SQL", "_REAP_OPEN_COUNT_SQL"}
     ours = {name: sql for name, sql in statements.items() if name not in reads_other_tables}
     assert set(ours) == {"_LIVE_RECORD_SQL", "_DB_KEYS_SQL", "_INSERT_SQL_POSTGRES", "_LIFT_SQL", "_RECORD_SQL"}
     conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
@@ -388,51 +412,145 @@ async def test_every_postgres_statement_of_the_exclusion_module_prepares(m303):
     assert not failures, "\n".join(failures)
 
 
-async def test_write_then_lift_on_postgres_with_the_database_key_check(m303, monkeypatch):
+# The count statements read tables this shared gate database may hold in a narrower shape (other files create them
+# with IF NOT EXISTS), or not at all. So the write tests build the six source tables, with the columns the counts
+# read, in a private schema first on the search path, inside one transaction that is rolled back: nothing is left
+# in the shared database, and no neighbour meets a narrow table.
+_SOURCE_DDL = (
+    "CREATE TABLE external_product_seeds (id TEXT PRIMARY KEY, status TEXT, domain TEXT, seed_data JSONB)",
+    "CREATE TABLE catalog_products (product_key TEXT PRIMARY KEY, source_domain TEXT, brand TEXT)",
+    "CREATE TABLE catalog_offers (offer_id TEXT PRIMARY KEY, product_key TEXT, source_domain TEXT, "
+    "suppression_reason TEXT)",
+    "CREATE TABLE surface_click_events (click_id TEXT PRIMARY KEY, dest_domain TEXT, issued_at TIMESTAMPTZ, "
+    "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE a2a_rail_purchases (id TEXT PRIMARY KEY, merchant_domain TEXT, state TEXT, "
+    "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, terminal_at TIMESTAMPTZ)",
+    "CREATE TABLE reap_agentic_purchases (id TEXT PRIMARY KEY, merchant_domain TEXT, state TEXT, "
+    "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, terminal_at TIMESTAMPTZ)",
+)
+_SOURCE_ROWS = (
+    "INSERT INTO external_product_seeds VALUES "
+    "('s1', 'active', 'www.examplestore.test', '{\"brand\": \"Brand Alpha\"}'), "
+    "('s2', 'active', 'shop.examplestore.test', '{\"product\": {\"brand\": \"BRAND ALPHA Inc.\"}}'), "
+    "('s3', 'active', 'examplestore.test', '{\"brand\": \"Brand Beta\"}'), "
+    "('s4', 'disabled', 'examplestore.test', '{\"brand\": \"Brand Alpha\"}'), "
+    "('s5', 'active', 'otherstore.test', '{\"brand\": \"Brand Alpha\"}'), "
+    "('s6', 'active', 'examplestoreXtest', '{\"brand\": \"Brand Alpha\"}')",
+    "INSERT INTO catalog_products VALUES ('p1', 'examplestore.test', 'Brand Alpha'), "
+    "('p2', 'otherstore.test', 'Brand Alpha')",
+    "INSERT INTO catalog_offers VALUES ('o1', 'p1', NULL, NULL), ('o2', 'p1', 'examplestore.test', 'quarantined'), "
+    "('o3', 'p2', NULL, NULL)",
+    "INSERT INTO surface_click_events (click_id, dest_domain, issued_at) VALUES "
+    "('c1', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '1 day'), "
+    "('c2', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '8 days'), "
+    "('c3', 'otherstore.test', CURRENT_TIMESTAMP - INTERVAL '1 day')",
+    "INSERT INTO a2a_rail_purchases (id, merchant_domain, state) VALUES ('a1', 'examplestore.test', 'paying')",
+    "INSERT INTO reap_agentic_purchases (id, merchant_domain, state, terminal_at) VALUES "
+    "('r1', 'examplestore.test', 'failed', CURRENT_TIMESTAMP - INTERVAL '1 hour'), "
+    "('r2', 'examplestore.test', 'processing', NULL)",
+)
+_EXPECTED_COUNTS = {
+    # s1 and s2 (a subdomain, brand from product.brand); not s3 (another brand), s4 (disabled), s5, s6
+    "active_seed_rows": 2,
+    # o1 (its product's domain); not o2 (suppressed), o3 (another store)
+    "unsuppressed_offers": 1,
+    "catalog_products": 1,
+    # c1; not c2 (older than the window), c3
+    "issued_links_7d": 1,
+    # a1 and r2; not r1 (ended before as_of)
+    "open_checkouts": 2,
+}
+
+
+async def _with_private_sources(db, body):
+    import uuid
+
+    schema = f"seller_adm_src_{uuid.uuid4().hex[:8]}"
+    transaction = await db.transaction()
+    try:
+        await db.execute(f"CREATE SCHEMA {schema}")
+        await db.execute(f"SET LOCAL search_path TO {schema}, public")
+        for statement in _SOURCE_DDL + _SOURCE_ROWS:
+            await db.execute(statement)
+        return await body()
+    finally:
+        await transaction.rollback()
+
+
+async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key_check(m303):
+    from datetime import datetime, timezone
+
     from services.seller_admission import exclusions
 
-    key = exclusions.exclusion_key("https://www.ExampleStore.test/", "BRAND ALPHA Inc.")
-    assert await exclusions._database_keys_agree("https://www.ExampleStore.test/", "BRAND ALPHA Inc.", key) is None
-    touched = await exclusions.count_touched(key)
-    result = await exclusions.write_exclusion(
-        domain="https://www.ExampleStore.test/", brand="BRAND ALPHA Inc.",
-        evidence=[{"source": "https://www.example.com/notice", "read_at": "2026-11-28"}],
-        owner_go_ref="owner-go-2026-11-29-a", confirm_counts=touched["counts"], requested_by_brand=False,
-        reviewer="reviewer-a@example.com",
-    )
-    row = dict(await m303.fetch_one("SELECT * FROM seller_admissions WHERE id = :id", {"id": result["record_id"]}))
-    assert (row["selling_domain"], row["brand_key"], row["market"], row["tier"]) == (
-        "examplestore.test", "brand alpha", "*", "excluded")
-    evidence = row["evidence"] if isinstance(row["evidence"], list) else json.loads(row["evidence"])
-    assert evidence == [{"read_at": "2026-11-28", "source": "https://www.example.com/notice"}]
-    assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) == result["record_id"]
-
-    with pytest.raises(exclusions.ExclusionRefused) as caught:
-        await exclusions.write_exclusion(
-            domain="examplestore.test", brand="Brand Alpha", evidence=[{"source": "s", "read_at": "2026-11-28"}],
-            owner_go_ref="owner-go-b", confirm_counts=touched["counts"], requested_by_brand=False, reviewer="r",
+    async def body():
+        domain, brand = "https://www.ExampleStore.test/", "BRAND ALPHA Inc."
+        key = await exclusions.check_refusals(domain, brand)
+        assert key == exclusions.ExclusionKey("examplestore.test", "brand alpha")
+        as_of = datetime.now(timezone.utc)
+        touched = await exclusions.count_touched(key, as_of)
+        assert touched["unavailable"] == []
+        assert touched["counts"] == _EXPECTED_COUNTS
+        result = await exclusions.write_exclusion(
+            domain=domain, brand=brand, evidence=[{"source": "https://www.example.com/notice", "read_at": "2026-11-28"}],
+            owner_go_ref="owner-go-2026-11-29-a", confirm_counts=dict(touched["counts"]), as_of=as_of,
+            requested_by_brand=False, reviewer="reviewer-a@example.com",
         )
-    assert caught.value.code == "live_record_exists"
+        row = dict(await m303.fetch_one("SELECT * FROM seller_admissions WHERE id = :id", {"id": result["record_id"]}))
+        assert (row["selling_domain"], row["brand_key"], row["market"], row["tier"]) == (
+            "examplestore.test", "brand alpha", "*", "excluded")
+        evidence = row["evidence"] if isinstance(row["evidence"], list) else json.loads(row["evidence"])
+        assert evidence == [{"read_at": "2026-11-28", "source": "https://www.example.com/notice"}]
+        assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) == result["record_id"]
+        with pytest.raises(exclusions.ExclusionRefused) as caught:
+            await exclusions.check_refusals("examplestore.test", "Brand Alpha")
+        assert caught.value.code == "live_record_exists"
+        lifted = await exclusions.lift_exclusion(
+            record_id=result["record_id"], owner_go_ref="owner-go-lift", reason="lifted", actor="reviewer-a@example.com")
+        assert lifted["withdraw_owner_go_ref"] == "owner-go-lift"
+        assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) is None
 
-    lifted = await exclusions.lift_exclusion(
-        record_id=result["record_id"], owner_go_ref="owner-go-lift", reason="lifted", actor="reviewer-a@example.com")
-    assert lifted["withdraw_owner_go_ref"] == "owner-go-lift"
-    assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) is None
+    await _with_private_sources(m303, body)
+    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0, "rolled back with the sources"
+
+
+async def test_a_row_the_check_refuses_is_the_named_refusal_on_postgres(m303, monkeypatch):
+    from datetime import datetime, timezone
+
+    from services.seller_admission import exclusions
+
+    async def not_registrable(*_a, **_k):
+        return exclusions.ExclusionKey("Shop.ExampleStore.test", "brand alpha")
+
+    monkeypatch.setattr(exclusions, "check_refusals", not_registrable)
+
+    async def body():
+        as_of = datetime.now(timezone.utc)
+        touched = await exclusions.count_touched(exclusions.ExclusionKey("Shop.ExampleStore.test", "brand alpha"), as_of)
+        with pytest.raises(exclusions.ExclusionRefused) as caught:
+            await exclusions.write_exclusion(
+                domain="x", brand="y", evidence=[{"source": "s", "read_at": "2026-11-28"}], owner_go_ref="go",
+                confirm_counts=dict(touched["counts"]), as_of=as_of, requested_by_brand=False, reviewer="r",
+            )
+        assert caught.value.code == "record_refused_by_database"
+        assert "ck_seller_admissions_domain_is_registrable" in caught.value.detail["rule"]
+
+    await _with_private_sources(m303, body)
 
 
 async def test_a_key_the_database_spells_differently_is_refused(m303):
-    """Amendment 3 item 7, with a real disagreement: the database copy is replaced, for this test, by one that
-    keeps a trailing company suffix; the fixture's down-and-up restores the real one for the next test."""
+    """Amendment 3 item 7, with a real disagreement: the database copy is replaced, for this test only, by one
+    that keeps a trailing company suffix. The real function is put back however the test ends."""
     from services.seller_admission import exclusions
 
-    await m303.execute(
-        "CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS "
-        "$fn$ SELECT nullif(lower(btrim(p_raw)), '') $fn$")
-    with pytest.raises(exclusions.ExclusionRefused) as caught:
-        await exclusions.write_exclusion(
-            domain="examplestore.test", brand="Brand Alpha Inc", evidence=[{"source": "s", "read_at": "2026-11-28"}],
-            owner_go_ref="owner-go-a", confirm_counts={}, requested_by_brand=False, reviewer="r",
-        )
-    assert caught.value.code == "key_mismatch_database"
-    assert caught.value.detail["mismatch"]["brand_key"] == {"code": "brand alpha", "database": "brand alpha inc"}
-    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
+    try:
+        await m303.execute(
+            "CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS "
+            "$fn$ SELECT nullif(lower(btrim(p_raw)), '') $fn$")
+        with pytest.raises(exclusions.ExclusionRefused) as caught:
+            await exclusions.check_refusals("examplestore.test", "Brand Alpha Inc")
+        assert caught.value.code == "key_mismatch_database"
+        assert caught.value.detail["mismatch"]["brand_key"] == {"code": "brand alpha", "database": "brand alpha inc"}
+        assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
+    finally:
+        await _apply(_MIGRATION)
+    assert await m303.fetch_val("SELECT seller_brand_key('Brand Alpha Inc')") == "brand alpha"

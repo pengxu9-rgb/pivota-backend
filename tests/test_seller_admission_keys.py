@@ -26,7 +26,8 @@ from services.brand_claim_service import _PUBLIC_SUFFIXES
 from services.catalog_identity import _BRAND_SUFFIX_TOKENS
 from services.seller_admission.brand_key import seller_brand_key
 from services.seller_admission.constants import BACKMARK_CAP_ROWS
-from services.seller_admission.domain import is_international_domain, seller_registrable_domain
+from services.deal_code_capture_writer import EXTRA_SHARED_HOSTS
+from services.seller_admission.domain import SELLER_SUFFIXES, is_international_domain, seller_registrable_domain
 from services.seller_identity import _GENERIC_SECOND_LEVEL_LABELS
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -35,10 +36,11 @@ MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
 #: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "25d73d9243d9733868d0561c8efba20bf9a305e1d1719fa8ab3d12651c99ab23"
+CASES_SHA256 = "25dcf65afd95d3a7a5f2ebe93f81d40ea66331f42cdaf13600608be60326d9da"
 
 #: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
+SHARED_HOSTS_SHA256 = "73618533add1935d92ab76287090d905da81a17fac0009bef4dc2ceba02cd916"
 GENERIC_SECOND_LEVEL_LABELS_SHA256 = "e93422572646acd5b31a34d11dcc2651073cee821990d7bbfa95110d52afc623"
 BRAND_SUFFIX_TOKENS_SHA256 = "1fb952bd3aeaaecbb263512e1f02dd99e5822d5ebc69165e1e24577c83f914f0"
 
@@ -61,6 +63,10 @@ REQUIRED_DOMAIN_CASES = {
     "platform_suffix_alone", "platform_suffix_alone_www_url", "uncurated_suffix_alone", "ipv4",
     "ipv4_url_with_port_and_path", "numeric_last_label", "ipv6_bracketed_alone", "ipv6_bracketed_url_with_port",
     "ipv6_bare",
+    # Shared hosting platforms are suffixes for this key; junk that is not its own key gives None.
+    "shared_host_country_suffix", "shared_platform_tenant", "shared_platform_tenant_subdomain_url",
+    "shared_platform_alone", "shared_platform_alone_www_url", "dot_slash_junk", "userinfo_then_whitespace_junk",
+    "www_registrable_is_not_its_own_key",
 }
 
 
@@ -108,9 +114,10 @@ def test_registrable_domain_is_idempotent(case):
 
 
 def test_no_public_suffix_is_a_registrable_domain():
-    """Every curated suffix, given alone, through www. and as a URL, yields None: the set is checked whole, not
-    by the few cases in the file."""
-    for suffix in sorted(_PUBLIC_SUFFIXES):
+    """Every curated suffix and every shared hosting platform, given alone, through www. and as a URL, yields None,
+    and a registration under it is its own key: the sets are checked whole, not by the few cases in the file."""
+    assert SELLER_SUFFIXES == set(_PUBLIC_SUFFIXES) | set(EXTRA_SHARED_HOSTS)
+    for suffix in sorted(SELLER_SUFFIXES):
         for raw in (suffix, f"www.{suffix}", f"https://{suffix}/"):
             assert seller_registrable_domain(raw) is None, raw
         assert seller_registrable_domain(f"examplestore.{suffix}") == f"examplestore.{suffix}"
@@ -150,6 +157,24 @@ def test_case_file_holds_every_required_case_once():
     assert REQUIRED_BRAND_CASES <= set(brand_names), sorted(REQUIRED_BRAND_CASES - set(brand_names))
     assert REQUIRED_DOMAIN_CASES <= set(domain_names), sorted(REQUIRED_DOMAIN_CASES - set(domain_names))
     assert CASES["version"] == 1
+
+
+def test_shared_host_set_is_pinned_and_matches_the_migration():
+    assert _digest(EXTRA_SHARED_HOSTS) == SHARED_HOSTS_SHA256, (
+        "deal_code_capture_writer.EXTRA_SHARED_HOSTS changed: update migration 303's shared-host set (by a new "
+        "migration that replaces seller_registrable_domain_step), the gateway twin, and this digest together"
+    )
+    assert _migration_set("shared-host set") == set(EXTRA_SHARED_HOSTS)
+    # etld1's rule takes the last three labels under a two-label suffix, so every suffix must have two labels.
+    assert all(len(host.split(".")) == 2 for host in SELLER_SUFFIXES)
+
+
+def test_seller_ids_still_key_on_etld1_unchanged():
+    """The shared-host suffixes are this key's only: seller_identity.etld1, which mints seller ids, is unchanged."""
+    from services.seller_identity import etld1
+
+    assert etld1("examplestore.mybigcommerce.com") == "mybigcommerce.com"
+    assert seller_registrable_domain("examplestore.mybigcommerce.com") == "examplestore.mybigcommerce.com"
 
 
 def test_public_suffix_set_is_pinned_and_matches_the_migration():

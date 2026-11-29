@@ -1,22 +1,27 @@
 """A person's exclusion of a seller (ADR-033 S4; Amendment 3 items 1, 2, 7 and 8). Dark; admin sign-in only.
 
-    POST /admin/seller-exclusions/dry-run      {domain, brand, evidence[]}
-         The record key and what the exclusion would touch: active seed rows, unsuppressed offers,
-         catalog products, links issued in the last 7 days, open checkouts, and whether marking the
-         stored rows would stop for review (BACKMARK_CAP_ROWS). Read-only.
+    POST /admin/seller-exclusions/dry-run      {domain, brand, evidence[], requested_by_brand}
+         Every refusal first; then the record key, `as_of`, and what the exclusion would touch: active seed
+         rows, unsuppressed offers, catalog products, links issued in the 7 days up to `as_of`, checkouts open
+         at `as_of`, and whether marking the stored rows would stop for review (BACKMARK_CAP_ROWS). Read-only.
 
-    POST /admin/seller-exclusions              {domain, brand, evidence[], owner_go_ref, confirm_counts,
+    POST /admin/seller-exclusions              {domain, brand, evidence[], owner_go_ref, confirm_counts, as_of,
                                                 requested_by_brand}
          Writes one `excluded` record with the wildcard market and the reviewer taken from the token.
-         `owner_go_ref` is the owner's go for this exclusion (Amendment 3 item 2); `confirm_counts` must
-         equal a fresh dry run's counts. Refusals: services.seller_admission.exclusions.EXCLUSION_REFUSALS.
+         `owner_go_ref` is the owner's go for this exclusion (Amendment 3 item 2); `as_of` and `confirm_counts`
+         are a dry run's, at most 15 minutes old, and every count must be readable and equal. Refusals:
+         services.seller_admission.exclusions.EXCLUSION_REFUSALS (409 for a state refusal, 422 otherwise).
          It marks no stored row (phase 1 P3 does).
 
     POST /admin/seller-exclusions/{id}/lift    {owner_go_ref, reason}
          Withdraws the record. Nothing is deleted.
 
-DIAL: SELLER_EXCLUSION_WRITE, default off, read per request. Off, every route here answers the app's own 404
-before authentication runs and writes nothing. Nothing reads the records yet, so a record written here changes
+DIAL: SELLER_EXCLUSION_WRITE, default off, read per request. Off, every request whose path is PREFIX or below it
+gets the app's own 404 for an absent path ({"detail": "Not Found"}), for any method and any body, from
+SellerExclusionsDarkMiddleware (registered in main.py) before routing, body parsing or authentication: no 405
+and no 400 shows that the surface exists. OPTIONS is left alone, as RegistryDarkMiddleware leaves it: the app
+answers OPTIONS on every path alike, so it reveals nothing. The router dependency repeats the check for an app
+that mounts the router without the middleware. Nothing reads the records yet, so a record written here changes
 no serving either way.
 
 AUTH: `Depends(require_admin)` on the router: an admin or super_admin sign-in JWT, so the record names a person.
@@ -26,11 +31,12 @@ Never `require_admin_or_key`: a shared admin key cannot say who wrote an exclusi
 from __future__ import annotations
 
 import logging
-from datetime import date
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.responses import JSONResponse
 
 from services.seller_admission import exclusions
 from utils.auth import require_admin
@@ -51,9 +57,24 @@ def _require_enabled() -> None:
         raise HTTPException(status_code=404, detail="Not Found")
 
 
-# The dial comes FIRST, so with it off an anonymous caller gets the same 404 as an admin and nothing shows
-# that the surface exists. The guard is on the ROUTER (tests/test_unauthenticated_admin_ops_routes.py says
-# why): a route added here later inherits both.
+class SellerExclusionsDarkMiddleware:
+    """Pure ASGI. With the dial off, any HTTP request under PREFIX gets the 404 an absent path gets, before routing,
+    body parsing or authentication. OPTIONS passes, as in RegistryDarkMiddleware."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") != "OPTIONS":
+            path = scope.get("path") or ""
+            if (path == PREFIX or path.startswith(PREFIX + "/")) and not write_enabled():
+                await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# The dial comes FIRST, so with it off an anonymous caller gets the same 404 as an admin. The guard is on the
+# ROUTER (tests/test_unauthenticated_admin_ops_routes.py says why): a route added here later inherits both.
 router = APIRouter(
     prefix=PREFIX,
     tags=["admin-seller-exclusions"],
@@ -82,6 +103,7 @@ class DryRunRequest(BaseModel):
     domain: str = Field(..., min_length=1, max_length=2048)
     brand: str = Field(..., min_length=1, max_length=500)
     evidence: List[EvidenceItem] = Field(default_factory=list)
+    requested_by_brand: bool = False
 
 
 class ExclusionRequest(BaseModel):
@@ -89,7 +111,9 @@ class ExclusionRequest(BaseModel):
     brand: str = Field(..., min_length=1, max_length=500)
     evidence: List[EvidenceItem] = Field(..., min_length=1)
     owner_go_ref: str = Field(..., min_length=1, max_length=500)
-    confirm_counts: Dict[str, Optional[int]]
+    # Checked in the service, not coerced here: a confirmed count must be the integer the dry run gave.
+    confirm_counts: Dict[str, Any]
+    as_of: datetime
     requested_by_brand: bool = False
 
     @field_validator("owner_go_ref")
@@ -120,7 +144,7 @@ def _actor(current_user: Dict[str, Any]) -> str:
 
 
 def _refused(exc: exclusions.ExclusionRefused) -> HTTPException:
-    status = 409 if exc.code in {"live_record_exists", "stale_confirm_counts"} else 422
+    status = 409 if exc.code in exclusions.STATE_REFUSALS else 422
     return HTTPException(status_code=status, detail={"refused": exc.code, "message": exc.message, **exc.detail})
 
 
@@ -133,7 +157,7 @@ async def dry_run_seller_exclusion(
     body: DryRunRequest, current_user: Dict[str, Any] = Depends(require_admin)
 ) -> Dict[str, Any]:
     try:
-        result = await exclusions.dry_run(body.domain, body.brand)
+        result = await exclusions.dry_run(body.domain, body.brand, requested_by_brand=body.requested_by_brand)
     except exclusions.ExclusionRefused as exc:
         raise _refused(exc)
     except Exception:
@@ -156,6 +180,7 @@ async def write_seller_exclusion(
             evidence=[item.model_dump(mode="json") for item in body.evidence],
             owner_go_ref=body.owner_go_ref,
             confirm_counts=body.confirm_counts,
+            as_of=body.as_of,
             requested_by_brand=body.requested_by_brand,
             reviewer=reviewer,
         )
@@ -184,6 +209,8 @@ async def lift_seller_exclusion(
         result = await exclusions.lift_exclusion(
             record_id=record_id, owner_go_ref=body.owner_go_ref, reason=body.reason, actor=actor
         )
+    except exclusions.ExclusionRefused as exc:
+        raise _refused(exc)
     except exclusions.RecordNotFound:
         raise HTTPException(status_code=404, detail="no such record")
     except exclusions.NotLiftable:

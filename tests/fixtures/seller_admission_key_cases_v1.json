@@ -183,6 +183,30 @@
       "note": "each word's last sigma"
     },
     {
+      "name": "greek_sigma_before_punctuation_and_a_letter",
+      "raw": "\u0391\u03a3.\u0392",
+      "key": "\u03b1\u03c3.\u03b2",
+      "note": "str.lower and ICU skip the case-ignorable '.': a letter follows, so the ordinary sigma"
+    },
+    {
+      "name": "greek_dialytika_tonos_recomposes",
+      "raw": "\u03aa\u0301",
+      "key": "\u0390",
+      "note": "lower case leaves a decomposed form; NFKC after lower case recomposes it"
+    },
+    {
+      "name": "asterisk_with_suffix_keys_to_the_wildcard",
+      "raw": "* Inc",
+      "key": "*",
+      "note": "the key is '*'; the admin write refuses it unless the brand given is a literal '*'"
+    },
+    {
+      "name": "fullwidth_asterisk_keys_to_the_wildcard",
+      "raw": "\uff0a",
+      "key": "*",
+      "note": "NFKC folds the fullwidth asterisk; the admin write refuses it the same way"
+    },
+    {
       "name": "greek_small_sigma_kept",
       "raw": "\u03b1\u03bb\u03c6\u03b1\u03c3",
       "key": "\u03b1\u03bb\u03c6\u03b1\u03c3",
@@ -363,17 +387,52 @@
     },
     {
       "name": "uncurated_country_domain",
-      "raw": "examplestore.com.vn",
+      "raw": "examplestore.com.pe",
       "registrable": null,
       "international": false,
-      "note": "etld1 gives the bare suffix com.vn; the plausibility check refuses it"
+      "note": "etld1 gives the bare suffix com.pe; the plausibility check refuses it"
     },
     {
       "name": "uncurated_country_domain_deeper",
-      "raw": "shop.examplestore.com.vn",
+      "raw": "shop.examplestore.com.pe",
       "registrable": null,
       "international": false,
       "note": "an uncurated country suffix yields no registrable domain at any depth"
+    },
+    {
+      "name": "shared_host_country_suffix",
+      "raw": "shop.examplestore.com.vn",
+      "registrable": "examplestore.com.vn",
+      "international": false,
+      "note": "com.vn is in the shared-host set: a registration under it is its own seller"
+    },
+    {
+      "name": "shared_platform_tenant",
+      "raw": "examplestore.mybigcommerce.com",
+      "registrable": "examplestore.mybigcommerce.com",
+      "international": false,
+      "note": "a shared hosting platform's tenant keys to its own host, never to the platform"
+    },
+    {
+      "name": "shared_platform_tenant_subdomain_url",
+      "raw": "https://www.shop.examplestore.square.site/products/alpha",
+      "registrable": "examplestore.square.site",
+      "international": false,
+      "note": "the same through www., a subdomain and a URL"
+    },
+    {
+      "name": "shared_platform_alone",
+      "raw": "mybigcommerce.com",
+      "registrable": null,
+      "international": false,
+      "note": "a shared hosting platform given alone is no seller"
+    },
+    {
+      "name": "shared_platform_alone_www_url",
+      "raw": "https://www.github.io/",
+      "registrable": null,
+      "international": false,
+      "note": "the same, reached through www. and a URL"
     },
     {
       "name": "bare_tld",
@@ -381,6 +440,27 @@
       "registrable": null,
       "international": false,
       "note": "one label"
+    },
+    {
+      "name": "dot_slash_junk",
+      "raw": "./",
+      "registrable": null,
+      "international": false,
+      "note": "reduces to '.', which is not its own key"
+    },
+    {
+      "name": "userinfo_then_whitespace_junk",
+      "raw": "99@\t.com",
+      "registrable": null,
+      "international": false,
+      "note": "reduces to a tab-led label, which is not its own key"
+    },
+    {
+      "name": "www_registrable_is_not_its_own_key",
+      "raw": "x.www.test",
+      "registrable": null,
+      "international": false,
+      "note": "www.test would lose its www. when keyed again"
     },
     {
       "name": "uncurated_suffix_alone",

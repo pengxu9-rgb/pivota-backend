@@ -277,7 +277,7 @@ from routes.admin_data_consistency import router as admin_data_consistency_route
 from routes.admin_merchant_canonicalize import router as admin_merchant_canonicalize_router
 from routes.admin_merchant_reset import router as admin_merchant_reset_router
 from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
-from routes.admin_seller_exclusions import router as admin_seller_exclusions_router
+from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
 from routes.admin_shopify_health import router as admin_shopify_health_router
 from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
 from routes.admin_amazon_orders import router as admin_amazon_orders_router
@@ -612,6 +612,8 @@ def _runtime_build_payload() -> dict:
 # Registered FIRST, so it is the innermost middleware: its 404 leaves through every other middleware
 # (headers, logging, CORS) exactly like the router's 404 for a path that does not exist.
 app.add_middleware(RegistryDarkMiddleware)
+# The same for the ADR-033 seller exclusion routes while SELLER_EXCLUSION_WRITE is off (routes/admin_seller_exclusions.py).
+app.add_middleware(SellerExclusionsDarkMiddleware)
 
 @app.middleware("http")
 async def add_service_version_headers(request: Request, call_next):
