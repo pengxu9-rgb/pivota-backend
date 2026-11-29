@@ -1,0 +1,302 @@
+-- 304: AN AGENT'S ADMISSION, AND THE ONE "MAY THIS SELLER BE SHOWN" FUNCTION (ADR-033 Amendment 1 and 2; P3 of
+-- live get_offers). Alters `seller_admissions` (migration 303) only. Nothing is dropped.
+--
+-- WHO WROTE A ROW: `origin`.
+--   person              a person wrote it (the admin exclusion route, S8's record-writing, a person's review)
+--   lane_request        an agent, on the live checks of one request (Amendment 1 item 2)
+--   coverage_gap_check  an agent, on the same checks, run for a coverage gap rather than a buyer's request
+-- Every row 303 already holds was a person's, so the column is added with DEFAULT 'person' to fill them and the
+-- default is dropped in the same file: from here on a writer names its origin or the insert is refused.
+-- `origin` never changes (trigger below): an agent cannot turn a person's row into its own, or the reverse.
+--
+-- WHAT AN AGENT MAY WRITE (CHECKs below; each says which rule a refused row broke):
+--   * the tier `verified_retailer`, and nothing else (Amendment 1 item 1);
+--   * one brand and one market: never the wildcard brand, never the wildcard market;
+--   * no reviewer and no owner's go: an agent is neither;
+--   * a decision time, and an expiry no later than decided_at + 30 days. The 30 days is
+--     services.seller_admission.agent_admission.AGENT_ADMISSION_MAX_TTL, held equal to the interval below by
+--     tests/test_seller_live_admission.py. The writer sets decided_at + 24 hours while checks_stage = 'live'
+--     (LIVE_STAGE_TTL) and decided_at + 30 days once checks_stage = 'full';
+--   * `checks_stage`: 'live' (admitted on the live checks, in the request) or 'full' (the full checks of S3
+--     passed after the answer). NOT NULL on an agent row, NULL on a person's row;
+--   * evidence: at most 16 items and 4 KB as JSON text, each item exactly {check, source, read_at, result},
+--     short tokens and a link at most. No page body and no personal data fits that shape.
+--
+-- HELD FOR A PERSON (Amendment 1 item 2): `held_at`, `held_by`, `held_reason`, all three or none, named after
+-- 303's withdrawn_* columns. A hold is never cleared (trigger below): a person resolves it by withdrawing the row
+-- and writing a new person row, so the history stays.
+--
+-- WITHDRAWN OR HELD STAYS DOWN (Amendment 2 item 1): an agent row is refused while ANY row for the same
+-- (selling_domain, brand_key, market) is withdrawn or held. A person can still insert one.
+--
+-- AN AGENT WRITER NEVER TOUCHES A PERSON'S ROW. The agent writer marks its own transaction with
+-- set_config('pivota.seller_admission_actor', 'agent', true); while that mark stands the triggers refuse an
+-- UPDATE of a person row and an INSERT of a person row. The writer's own statements also say origin <> 'person'.
+--
+-- seller_may_show(selling_domain, brand_key, market, merchant_id) -> (show, tier, reason): the ONE decision of
+-- whether a stored admission lets a seller be shown. The live lane, and later ADR-033 S6's emit checks, call it.
+-- It calls 303's seller_exclusion_for_row for the exclusion and restates none of it. It holds nothing specific to
+-- a live request: a request's own live-check result is combined with its answer by the writer
+-- (services/seller_admission/agent_admission.py), never passed in.
+--
+-- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
+-- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
+
+-- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
+ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
+ALTER TABLE seller_admissions ALTER COLUMN origin DROP DEFAULT;
+ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS checks_stage TEXT;
+ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ;
+ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_by TEXT;
+ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_reason TEXT;
+
+-- ── the evidence shape of an agent row ─────────────────────────────────────────────────────────────────
+-- An array of at most 16 objects, each with exactly the keys check, source, read_at and result:
+--   check    a token, e.g. 'brand_in_stock'
+--   source   a token ('ucp_door.catalog_search') or an http(s) link with no user info, query or fragment
+--   read_at  an ISO 8601 date or UTC time
+--   result   'pass', 'fail' or 'unreadable'
+-- and 4096 bytes at most as JSON text. The writer builds the items itself and checks the same shape first.
+CREATE OR REPLACE FUNCTION seller_admission_agent_evidence_ok(p_evidence jsonb) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+DECLARE
+    item jsonb;
+BEGIN
+    IF p_evidence IS NULL OR jsonb_typeof(p_evidence) <> 'array' THEN
+        RETURN false;
+    END IF;
+    IF jsonb_array_length(p_evidence) > 16 OR octet_length(p_evidence::text) > 4096 THEN
+        RETURN false;
+    END IF;
+    FOR item IN SELECT value FROM jsonb_array_elements(p_evidence) LOOP
+        IF jsonb_typeof(item) <> 'object' THEN
+            RETURN false;
+        END IF;
+        IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(item) AS k)
+                IS DISTINCT FROM ARRAY['check', 'read_at', 'result', 'source'] THEN
+            RETURN false;
+        END IF;
+        IF jsonb_typeof(item -> 'check') <> 'string' OR jsonb_typeof(item -> 'source') <> 'string'
+                OR jsonb_typeof(item -> 'read_at') <> 'string' OR jsonb_typeof(item -> 'result') <> 'string' THEN
+            RETURN false;
+        END IF;
+        IF (item ->> 'check') !~ '^[a-z][a-z0-9_]{0,47}$' THEN
+            RETURN false;
+        END IF;
+        IF NOT ((item ->> 'source') ~ '^[a-z][a-z0-9_.-]{0,63}$'
+                OR ((item ->> 'source') ~ '^https?://[a-z0-9.-]+(/[A-Za-z0-9._~%/-]*)?$'
+                    AND length(item ->> 'source') <= 512)) THEN
+            RETURN false;
+        END IF;
+        IF (item ->> 'read_at') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z)?$' THEN
+            RETURN false;
+        END IF;
+        IF (item ->> 'result') NOT IN ('pass', 'fail', 'unreadable') THEN
+            RETURN false;
+        END IF;
+    END LOOP;
+    RETURN true;
+END;
+$fn$;
+
+-- ── the CHECKs ─────────────────────────────────────────────────────────────────────────────────────────
+-- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin
+    CHECK (origin IN ('person', 'lane_request', 'coverage_gap_check'));
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_tier
+    CHECK (origin = 'person' OR tier = 'verified_retailer');
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_brand;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_brand
+    CHECK (origin = 'person' OR brand_key <> '*');
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_market;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_market
+    CHECK (origin = 'person' OR market ~ '^[A-Z]{2}$');
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_person;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
+    CHECK (origin = 'person' OR (owner_go_ref IS NULL AND reviewer IS NULL));
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
+    CHECK (origin = 'person' OR decided_at IS NOT NULL);
+
+-- AGENT_ADMISSION_MAX_TTL: interval '30 days'.
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
+    CHECK (origin = 'person' OR (
+        expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '30 days'));
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_checks_stage;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_checks_stage
+    CHECK ((origin = 'person' AND checks_stage IS NULL)
+        OR (origin <> 'person' AND checks_stage IS NOT NULL AND checks_stage IN ('live', 'full')));
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
+    CHECK (origin = 'person' OR seller_admission_agent_evidence_ok(evidence));
+
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
+    CHECK ((held_at IS NULL AND held_by IS NULL AND held_reason IS NULL)
+        OR (held_at IS NOT NULL AND held_by IS NOT NULL AND held_reason IS NOT NULL));
+
+-- The key lookups below: every row of one key, live or not.
+CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
+    ON seller_admissions (selling_domain, brand_key, market);
+
+-- ── the triggers ───────────────────────────────────────────────────────────────────────────────────────
+-- BEFORE UPDATE: origin never changes; a hold is never cleared or rewritten; an agent's transaction never
+-- updates a person's row.
+CREATE OR REPLACE FUNCTION seller_admissions_guard_update() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NEW.origin IS DISTINCT FROM OLD.origin THEN
+        RAISE EXCEPTION 'seller_admissions.origin never changes (ADR-033 Amendment 1)'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_origin_immutable';
+    END IF;
+    IF OLD.held_at IS NOT NULL AND (NEW.held_at IS DISTINCT FROM OLD.held_at
+            OR NEW.held_by IS DISTINCT FROM OLD.held_by OR NEW.held_reason IS DISTINCT FROM OLD.held_reason) THEN
+        RAISE EXCEPTION 'a held seller admission is never released: withdraw it and write a new person row'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_hold_kept';
+    END IF;
+    IF OLD.origin = 'person' AND current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
+        RAISE EXCEPTION 'an agent writer never updates a person''s seller admission'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_updates_person';
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+DROP TRIGGER IF EXISTS seller_admissions_guard_update ON seller_admissions;
+CREATE TRIGGER seller_admissions_guard_update
+    BEFORE UPDATE ON seller_admissions
+    FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_update();
+
+-- BEFORE INSERT: an agent row is refused while any row of its key is withdrawn or held; an agent's transaction
+-- never inserts a person's row.
+CREATE OR REPLACE FUNCTION seller_admissions_guard_insert() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NEW.origin = 'person' AND current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
+        RAISE EXCEPTION 'an agent writer never writes a person''s seller admission'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_writes_person';
+    END IF;
+    IF NEW.origin <> 'person' AND EXISTS (
+        SELECT 1 FROM seller_admissions a
+        WHERE a.selling_domain = NEW.selling_domain
+          AND a.brand_key = NEW.brand_key
+          AND a.market = NEW.market
+          AND (a.withdrawn_at IS NOT NULL OR a.held_at IS NOT NULL)
+    ) THEN
+        RAISE EXCEPTION 'an agent may not admit a seller whose admission was withdrawn or is held (ADR-033 Amendment 2)'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_after_withdrawn_or_held';
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON seller_admissions;
+CREATE TRIGGER seller_admissions_guard_insert
+    BEFORE INSERT ON seller_admissions
+    FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_insert();
+
+-- ── seller_may_show(selling_domain, brand_key, market, merchant_id) ────────────────────────────────────────
+-- May a stored admission let this seller be shown for this brand in this market? One row: (show, tier, reason).
+-- The arguments are read as 303's lookup reads them: the domain and the brand through the key functions (both
+-- give a key back unchanged), the market trimmed and upper-cased, NULL read as the wildcard. A seller with no
+-- registrable domain is looked up by its merchant id among the ids a record covers (S6).
+--
+-- In this order, the first that applies decides:
+--   1 excluded        seller_exclusion_for_row (303) finds a live exclusion          (false, 'excluded', 'excluded')
+--   2 no seller key   no registrable domain and no merchant id                      (false, 'unverified', 'no_seller_key')
+--   3 no brand key    the brand has no key (S1: nothing is read for it)             (false, 'unverified', 'empty_brand_key')
+--   4 bad market      not two capitals and not the wildcard                         (false, 'unverified', 'invalid_market')
+--   5 held            a live record covering the key is held for a person           (false, its tier, 'held')
+--   6 withdrawn       a record covering the key was withdrawn (a lifted exclusion is not one) and no live
+--                     record covers it: nobody has decided again                    (false, its tier, 'withdrawn')
+--   7 served          a live, unexpired record covering the key has a served tier   (true,  its tier, 'served_tier')
+--   8 otherwise                                                                       (false, 'unverified', 'no_served_tier')
+-- "Covering": the same seller (domain, else merchant id), the brand key or the wildcard, the market or the
+-- wildcard. Several records: the lowest id, so the answer never depends on a plan. The S5 marketplace rule is
+-- not here: S5 keeps an established marketplace seller served from stored rows, and only the live lane refuses a
+-- marketplace host whatever its tier (Amendment 2 item 1), so the live lane's writer applies it.
+CREATE OR REPLACE FUNCTION seller_may_show(
+    p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
+) RETURNS TABLE (show boolean, tier text, reason text)
+LANGUAGE plpgsql STABLE PARALLEL SAFE AS $fn$
+DECLARE
+    v_domain text := seller_registrable_domain(p_selling_domain);
+    v_brand text := seller_brand_key(p_brand_key);
+    v_market text := coalesce(upper(btrim(p_market)), '*');
+    v_merchant text := nullif(btrim(p_merchant_id), '');
+    v_tier text;
+BEGIN
+    IF seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, p_merchant_id) IS NOT NULL THEN
+        RETURN QUERY SELECT false, 'excluded'::text, 'excluded'::text;
+        RETURN;
+    END IF;
+    IF v_domain IS NULL AND v_merchant IS NULL THEN
+        RETURN QUERY SELECT false, 'unverified'::text, 'no_seller_key'::text;
+        RETURN;
+    END IF;
+    IF v_brand IS NULL THEN
+        RETURN QUERY SELECT false, 'unverified'::text, 'empty_brand_key'::text;
+        RETURN;
+    END IF;
+    IF v_market <> '*' AND v_market !~ '^[A-Z]{2}$' THEN
+        RETURN QUERY SELECT false, 'unverified'::text, 'invalid_market'::text;
+        RETURN;
+    END IF;
+
+    SELECT a.tier INTO v_tier
+    FROM seller_admissions a
+    WHERE a.withdrawn_at IS NULL AND a.held_at IS NOT NULL
+      AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
+               ELSE v_merchant = ANY (a.covered_merchant_ids) END
+      AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
+    ORDER BY a.id LIMIT 1;
+    IF FOUND THEN
+        RETURN QUERY SELECT false, v_tier, 'held'::text;
+        RETURN;
+    END IF;
+
+    SELECT a.tier INTO v_tier
+    FROM seller_admissions a
+    WHERE a.withdrawn_at IS NOT NULL AND a.tier <> 'excluded'
+      AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
+               ELSE v_merchant = ANY (a.covered_merchant_ids) END
+      AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
+      AND NOT EXISTS (
+          SELECT 1 FROM seller_admissions l
+          WHERE l.withdrawn_at IS NULL AND l.tier <> 'excluded'
+            AND CASE WHEN v_domain IS NOT NULL THEN l.selling_domain = v_domain
+                     ELSE v_merchant = ANY (l.covered_merchant_ids) END
+            AND l.brand_key IN (v_brand, '*') AND l.market IN (v_market, '*'))
+    ORDER BY a.id LIMIT 1;
+    IF FOUND THEN
+        RETURN QUERY SELECT false, v_tier, 'withdrawn'::text;
+        RETURN;
+    END IF;
+
+    SELECT a.tier INTO v_tier
+    FROM seller_admissions a
+    WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
+      AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
+      AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
+      AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
+               ELSE v_merchant = ANY (a.covered_merchant_ids) END
+      AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
+    ORDER BY a.id LIMIT 1;
+    IF FOUND THEN
+        RETURN QUERY SELECT true, v_tier, 'served_tier'::text;
+        RETURN;
+    END IF;
+
+    RETURN QUERY SELECT false, 'unverified'::text, 'no_served_tier'::text;
+END;
+$fn$;
