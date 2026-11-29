@@ -3676,6 +3676,9 @@ class OffersResolvePayload(BaseModel):
     product_url: Optional[Any] = Field(
         None, alias="productUrl", description="http(s) product page URL (exact match only; never fetched)"
     )
+    # Set by `_normalize_offers_resolve_payload` when `product_url` and `productUrl` were BOTH sent with
+    # different values: one URL, or the request is refused (`product_url_invalid`). Never read when off.
+    product_url_conflict: bool = Field(False, description="product_url and productUrl differ (internal)")
     limit: int = Field(10, ge=1, le=30, description="Max offers to return")
     # Any, not str: a market that is not a string (123, a list) is refused by name in the handler
     # (`market_invalid`) instead of failing validation as a 500.
@@ -3843,6 +3846,9 @@ def _normalize_offers_resolve_payload(raw_payload: Dict[str, Any]) -> Dict[str, 
                 "gtin", "product_url", "productUrl"):
         if key in payload:
             normalized[key] = payload.get(key)
+    # P5: both spellings of one URL, with different values, name no one URL.
+    if "product_url" in payload and "productUrl" in payload and payload.get("product_url") != payload.get("productUrl"):
+        normalized["product_url_conflict"] = True
     return normalized
 
 
@@ -4965,16 +4971,20 @@ async def _handle_offers_resolve_entry(
     OFFERS_RESOLVE_PARTNER_INPUT=on (read per call), a partner's other ways of naming the product (P5,
     services/offers_partner_input).
 
-    OFF: exactly `_handle_offers_resolve(payload, ...)`, the same arguments and the same answer.
-    ON:
+    OFF, and ON for a request that carries no partner field (gtin, product_url / productUrl,
+    product.brand / title / variant_title): exactly `_handle_offers_resolve(payload, ...)`, the same
+    arguments and the same answer, so turning the switch on changes no existing caller's answer.
+    ON, for a request that carries one:
       - a product_id / sku_id always wins: the partner inputs are not read (not even validated), and the
         answer gains `subject_resolution: {by: product_id, status: resolved}`;
       - otherwise a bad market is refused first, as today; then a malformed gtin / product_url / product
         is refused by name before anything is looked up;
-      - a gtin or product_url that names ONE stored product is answered exactly as if its product id had
-        been sent, plus `subject_resolution`; several -> `ambiguous`, none -> `unresolved`: no offers,
-        `subject_resolution` and the caller's own inputs echoed back as `partner_anchor`. A `product`
-        description is never resolved by text (always `unresolved`).
+      - a gtin or product_url that names ONE stored product (or several that are one resolved group,
+        answered by its keeper, while group-siblings serving is on) is answered exactly as if its
+        product id -- and, for a GTIN on one SKU, that variant as sku_id -- had been sent, plus
+        `subject_resolution`; otherwise `ambiguous`, `unresolved` or, when the lookup failed,
+        `unavailable` (retriable): no offers, and the caller's own inputs echoed back as
+        `partner_anchor`. A `product` description is never resolved by text (always `unresolved`).
     A named refusal never carries `subject_resolution`."""
     async def _core(p: OffersResolvePayload) -> Dict[str, Any]:
         return await _handle_offers_resolve(
@@ -4983,6 +4993,12 @@ async def _handle_offers_resolve_entry(
         )
 
     if not offers_partner_input.partner_input_enabled():
+        return await _core(payload)
+    partner_fields = offers_partner_input.product_fields_of(payload.product)
+    if not offers_partner_input.carries_partner_input(
+        gtin=payload.gtin, product_url=payload.product_url, product=partner_fields,
+        product_url_conflict=payload.product_url_conflict,
+    ):
         return await _core(payload)
     if offers_partner_input.named_product(payload.product):
         return offers_partner_input.with_subject_resolution(await _core(payload), by="product_id", status="resolved")
@@ -4993,22 +5009,57 @@ async def _handle_offers_resolve_entry(
         partner = offers_partner_input.read_partner_input(
             gtin=payload.gtin,
             product_url=payload.product_url,
-            product=offers_partner_input.product_fields_of(payload.product),
+            product=partner_fields,
+            product_url_conflict=payload.product_url_conflict,
         )
     except offers_partner_input.PartnerInputRefused as refused:
         return refused.response()
-    if partner.by == "none":
-        return offers_partner_input.with_subject_resolution(await _core(payload), by="none", status="unresolved")
     merchant_scope = _resolve_offers_merchant_scope(payload=payload, request_metadata=request_metadata)
     from db.database import database as _database
 
-    outcome = await offers_partner_input.resolve_subject(_database, partner, merchant_scope=merchant_scope)
+    # Test/demo merchants are never matched (the serving-side predicate; fail-soft to the static set).
+    # Read before the bounded transaction: a failed read there would abort it.
+    excluded = await get_excluded_merchant_ids(_database) if partner.by in ("gtin", "product_url") else set()
+    outcome = await offers_partner_input.resolve_subject(
+        _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
+        group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
+    )
     if outcome.status == "resolved" and outcome.product_id:
-        resolved = payload.model_copy(
-            update={"product": payload.product.model_copy(update={"product_id": outcome.product_id})}
-        )
+        update: Dict[str, Any] = {"product_id": outcome.product_id}
+        if outcome.sku_id:
+            update["sku_id"] = outcome.sku_id
+        resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
         return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
     return offers_partner_input.not_resolved_response(partner, outcome.status, merchant_scope=merchant_scope)
+
+
+async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optional[str]:
+    """P5: the keeper listing of the ONE resolved group that EVERY one of `product_keys` (the listings a
+    partner's gtin / product_url matched) is a member of, or None.
+
+    The group is the cross-merchant matching M2 group, read by the same two statements the sibling lane
+    and the catalog arm use (`_read_resolved_members`): applied identity_resolution_proposals with a
+    valid matcher verdict, each matched listing itself joined (`is_anchor`). Never content_key equality:
+    a listing that only shares the key is not resolved. One content_key, and one keeper named by its
+    verdicts, among the resolved members; anything else is None (the answer stays ambiguous)."""
+    keys = sorted({str(k).strip() for k in product_keys if str(k or "").strip()})
+    if len(keys) < 2 or len(keys) > 16:
+        return None
+    read = await _read_resolved_members(
+        db, aliases=keys, deadline=time.perf_counter() + OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS,
+    )
+    if read.get("proposals_unread"):
+        return None
+    resolved = read.get("resolved") or []
+    resolved_keys = {str(m.get("product_key") or "") for m in resolved}
+    content_keys = {str(m.get("content_key") or "") for m in resolved}
+    if not set(keys) <= resolved_keys or len(content_keys) != 1:
+        return None
+    keepers = (read.get("keepers") or {}).get(next(iter(content_keys)), set())
+    if len(keepers) != 1:
+        return None
+    keeper = next(iter(keepers))
+    return keeper if keeper in resolved_keys else None
 
 
 async def _handle_offers_resolve(
@@ -10619,6 +10670,16 @@ async def _read_resolved_members(db: Any, *, aliases: List[str], deadline: float
         # (the catalog arm's shadow) would read as one.
         out["proposals_unread"] = True
     out["resolved"], out["matched_offers"], out["matched_seeds"] = _resolved_group_members(members, proposals)
+    # The keeper listing(s) the valid verdicts of each resolved content_key name (P5's partner-input
+    # resolution answers a resolved group by its keeper: `_partner_input_group_keeper`).
+    resolved_cks = {str(m.get("content_key") or "") for m in out["resolved"]}
+    keepers: Dict[str, set] = {}
+    for p in proposals:
+        ck = str(p.get("content_key") or "")
+        keeper = str(p.get("keeper_product_key") or "").strip()
+        if ck in resolved_cks and keeper and _matcher_verdict(p) is not None:
+            keepers.setdefault(ck, set()).add(keeper)
+    out["keepers"] = keepers
     return out
 
 
