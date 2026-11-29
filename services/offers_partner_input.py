@@ -542,7 +542,7 @@ def _row(row: Any) -> Dict[str, Any]:
 
 
 async def _fetch_all(database: Any, sql: str, values: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """One statement through the lookup's budgeted database (`_BudgetedDatabase`): it carries the
+    """One statement through the lookup's budgeted database (`_BudgetedDb`): it carries the
     deadline, client and server side."""
     rows = await database.fetch_all(sql, values)
     return [_row(r) for r in rows or []]
@@ -786,7 +786,7 @@ def _supports_statement_timeout(database: Any) -> bool:
     return url.startswith("postgres") and hasattr(database, "transaction") and hasattr(database, "execute")
 
 
-class _BudgetedDatabase:
+class _BudgetedDb:
     """The lookup's ONLY way to the database: every statement, the resolved-group reads included, runs
     inside one overall client deadline, and (Postgres) under a server statement_timeout of what remains
     of it less SERVER_MARGIN_SECONDS, set right before the statement, so the server always cancels
@@ -823,9 +823,9 @@ async def _bounded(database: Any, work: Callable[[Any], Awaitable[SubjectOutcome
     statement's `SET LOCAL statement_timeout` holds on its connection and ends with it."""
     deadline = time.perf_counter() + LOOKUP_DEADLINE_SECONDS
     if not _supports_statement_timeout(database):
-        return await work(_BudgetedDatabase(database, deadline=deadline, server_side=False))
+        return await work(_BudgetedDb(database, deadline=deadline, server_side=False))
     async with database.transaction():
-        return await work(_BudgetedDatabase(database, deadline=deadline, server_side=True))
+        return await work(_BudgetedDb(database, deadline=deadline, server_side=True))
 
 
 async def resolve_subject(
