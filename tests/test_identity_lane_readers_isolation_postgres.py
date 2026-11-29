@@ -53,14 +53,21 @@ def _lane_rows(engine) -> int:
             for j, status in enumerate(("active", "reverted", "withdrawn")):
                 c.execute(text(
                     "INSERT INTO identity_lane_memberships (anchor_kind, anchor_key, seller_domain, store_product_id,"
-                    " store_variant_id, market, source, stage, verdict, grain, fields_agreed, judge_version,"
-                    " matcher_model, sceptic_model, matcher_prompt_version, sceptic_prompt_version,"
-                    " input_fingerprint, status, created_at, last_judged_at)"
-                    " VALUES ('product_key', :a, :d, :pid, :vid, 'US', 'shopify_door', 'request_judge', 'confirmed',"
-                    "         'variant', 'brand,size', 'lj.v2', 'model-m-1', 'model-s-1', 'p2', 'p2', :fp, :st,"
-                    "         NOW(), NOW())"
+                    " store_variant_id, market, source, found_by, stage, verdict, grain, fields_agreed,"
+                    " judge_version, matcher_model, sceptic_model, matcher_prompt_version, sceptic_prompt_version,"
+                    " input_fingerprint, status, first_verdict, created_at, last_judged_at, reverted_reason,"
+                    " reverted_fingerprint, reverted_judge_version, reverted_matcher_model, reverted_sceptic_model,"
+                    " reverted_matcher_prompt_version, reverted_sceptic_prompt_version)"
+                    " VALUES ('product_key', :a, :d, :pid, :vid, 'US', 'shopify_door', 'door_search', 'request_judge',"
+                    "         'confirmed', 'variant', 'brand,size', 'lj.v2', 'model-m-1', 'model-s-1', 'p2', 'p2', :fp,"
+                    "         :st, 'confirmed', NOW(), NOW(), :reason, :cfp, :cjv, :cm, :cs, :cmp, :csp)"
                 ), {"a": anchor, "d": f"seller-{i}-{j}.invalid", "pid": str(1000 + i), "vid": str(2000 + j),
-                    "fp": "e" * 64, "st": status})
+                    "fp": "e" * 64, "st": status,
+                    # A reverted row carries its cause (the table's CHECK); the others carry none.
+                    **({"reason": "veto", "cfp": "f" * 64, "cjv": "lj.v2", "cm": "model-m-1", "cs": "model-s-1",
+                        "cmp": "p2", "csp": "p2"} if status == "reverted" else
+                       {"reason": None, "cfp": None, "cjv": None, "cm": None, "cs": None, "cmp": None,
+                        "csp": None})})
                 n += 1
     return n
 

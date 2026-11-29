@@ -3,4 +3,5 @@
 -- after this every lane-intake write is a no-op and every pointer read answers no pointers until 305
 -- is applied again. No other table is touched.
 DROP INDEX IF EXISTS idx_identity_lane_memberships_active_anchor;
+DROP INDEX IF EXISTS idx_identity_lane_memberships_reverted_anchor;
 DROP TABLE IF EXISTS identity_lane_memberships;

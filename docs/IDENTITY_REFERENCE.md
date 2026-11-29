@@ -170,6 +170,24 @@ one generation to the other. See §2 `product_key` — the `ext:` generation, an
   exists; `urlwedge:` remains only for the no-seed honest-error path.
 - **MUST NOT:** be persisted, resolved against catalog tables, or handed to any endpoint.
 
+### Request-judge memberships (`identity_lane_memberships`, migration 305; ADR-032 Amendment 1 item 7)
+- **What:** the write-back of live get_offers. One row per (anchor, door pointer): our `prod::` / `ext:`
+  / `sig_` key or a partner anchor's sha256, and a store's registrable domain plus its own product and
+  variant ids and the market, with our verdict, grain, the field names that agreed, the judge and model
+  versions and a fingerprint of the judged inputs. No price, title, URL, image or listing text.
+- **Writer and reader:** `db/identity_lane_memberships.py` only, through
+  `POST /internal/identity/v1/lane-intake` and `/lane-pointers` (`routes/identity_lane_intake.py`).
+  No other reader: the catalog arm, the group lane and the autogrouper never see these rows.
+- **Switches:** `IDENTITY_LANE_INTAKE` (off | shadow | on; off = both paths 404).
+  `IDENTITY_LANE_INTAKE_CATALOG_FOUND` (off | on; off = a seller the platform catalog found is not kept;
+  stays off until ADR-031 open dependency 1 is recorded as answered in the ADR).
+- **Contract with the gateway:** lane-intake is called only after the get_offers answer is sent. A 503
+  from lane-pointers means "no pointers": the gateway never fails get_offers on it. Price and stock
+  are re-read live from the door; neither endpoint claims them. `blocked` lists reverted pairs (ids
+  only) that the gateway does not judge again.
+- **MUST NOT:** be read as a membership of `product_group_members` or as an engine move: these rows join
+  nothing until a later switch says so.
+
 ---
 
 ## 3. Merchant-side identifiers (Trap T3 — the tenant/seller conflation)
