@@ -90,6 +90,7 @@ from services.test_merchant_policy import (
     filter_out_test_merchants,
 )
 from services import market_registry
+from services import offers_partner_input
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
 from services.external_seed_search import (
     SEED_SERVING_CURRENCY_CLAUSE,
@@ -3657,10 +3658,24 @@ class OffersResolveProductRef(BaseModel):
     product_id: Optional[str] = Field(None, description="Product id or external_product_id")
     sku_id: Optional[str] = Field(None, description="SKU / variant id")
     merchant_id: Optional[str] = Field(None, description="Optional merchant scope for deterministic resolution")
+    # P5 (OFFERS_RESOLVE_PARTNER_INPUT, default off): a partner's own description of the product, read
+    # only when no product_id/sku_id is given, never resolved by text (services/offers_partner_input).
+    # Any, not str: a non-string is refused by name (`product_invalid`) instead of failing validation.
+    brand: Optional[Any] = Field(None, description="Partner's brand name (echoed back, never matched)")
+    title: Optional[Any] = Field(None, description="Partner's product name (echoed back, never matched)")
+    variant_title: Optional[Any] = Field(None, description="Partner's variant name (echoed back, never matched)")
 
 
 class OffersResolvePayload(BaseModel):
     product: OffersResolveProductRef
+    # P5 (OFFERS_RESOLVE_PARTNER_INPUT, default off): a partner names the product by barcode or product
+    # URL, read only when no product_id/sku_id is given and resolved only to an EXACT match in our own
+    # stored data (services/offers_partner_input). Any, not str: a malformed value is refused by name
+    # (`gtin_invalid`, `product_url_invalid`) instead of failing validation.
+    gtin: Optional[Any] = Field(None, description="GS1 GTIN-8/12/13/14 (exact match only)")
+    product_url: Optional[Any] = Field(
+        None, alias="productUrl", description="http(s) product page URL (exact match only; never fetched)"
+    )
     limit: int = Field(10, ge=1, le=30, description="Max offers to return")
     # Any, not str: a market that is not a string (123, a list) is refused by name in the handler
     # (`market_invalid`) instead of failing validation as a 500.
@@ -3823,7 +3838,9 @@ def _normalize_offers_resolve_payload(raw_payload: Dict[str, Any]) -> Dict[str, 
                 "include_live_verification_offers", "includeLiveVerificationOffers",
                 "live_verifications", "liveVerifications",
                 "live_verifications_dry_run", "liveVerificationsDryRun",
-                "market_assumed", "marketAssumed"):
+                "market_assumed", "marketAssumed",
+                # P5 partner inputs (read only under OFFERS_RESOLVE_PARTNER_INPUT=on).
+                "gtin", "product_url", "productUrl"):
         if key in payload:
             normalized[key] = payload.get(key)
     return normalized
@@ -4935,6 +4952,63 @@ async def _issue_served_clicks(
         logger.warning(
             "offers.resolve.issue_clicks_failed count=%s error_type=%s", len(served), type(e).__name__,
         )
+
+
+async def _handle_offers_resolve_entry(
+    payload: OffersResolvePayload,
+    request_metadata: Optional[Dict[str, Any]],
+    background_tasks: BackgroundTasks,
+    caller_api_key: Optional[str] = None,
+    caller_assertion: Optional[str] = None,
+) -> Dict[str, Any]:
+    """offers.resolve as the invoke route answers it: `_handle_offers_resolve`, and, under
+    OFFERS_RESOLVE_PARTNER_INPUT=on (read per call), a partner's other ways of naming the product (P5,
+    services/offers_partner_input).
+
+    OFF: exactly `_handle_offers_resolve(payload, ...)`, the same arguments and the same answer.
+    ON:
+      - a product_id / sku_id always wins: the partner inputs are not read (not even validated), and the
+        answer gains `subject_resolution: {by: product_id, status: resolved}`;
+      - otherwise a bad market is refused first, as today; then a malformed gtin / product_url / product
+        is refused by name before anything is looked up;
+      - a gtin or product_url that names ONE stored product is answered exactly as if its product id had
+        been sent, plus `subject_resolution`; several -> `ambiguous`, none -> `unresolved`: no offers,
+        `subject_resolution` and the caller's own inputs echoed back as `partner_anchor`. A `product`
+        description is never resolved by text (always `unresolved`).
+    A named refusal never carries `subject_resolution`."""
+    async def _core(p: OffersResolvePayload) -> Dict[str, Any]:
+        return await _handle_offers_resolve(
+            p, request_metadata, background_tasks,
+            caller_api_key=caller_api_key, caller_assertion=caller_assertion,
+        )
+
+    if not offers_partner_input.partner_input_enabled():
+        return await _core(payload)
+    if offers_partner_input.named_product(payload.product):
+        return offers_partner_input.with_subject_resolution(await _core(payload), by="product_id", status="resolved")
+    market_refusal = _offers_resolve_market_refusal(payload.market)
+    if market_refusal is not None:
+        return market_refusal
+    try:
+        partner = offers_partner_input.read_partner_input(
+            gtin=payload.gtin,
+            product_url=payload.product_url,
+            product=offers_partner_input.product_fields_of(payload.product),
+        )
+    except offers_partner_input.PartnerInputRefused as refused:
+        return refused.response()
+    if partner.by == "none":
+        return offers_partner_input.with_subject_resolution(await _core(payload), by="none", status="unresolved")
+    merchant_scope = _resolve_offers_merchant_scope(payload=payload, request_metadata=request_metadata)
+    from db.database import database as _database
+
+    outcome = await offers_partner_input.resolve_subject(_database, partner, merchant_scope=merchant_scope)
+    if outcome.status == "resolved" and outcome.product_id:
+        resolved = payload.model_copy(
+            update={"product": payload.product.model_copy(update={"product_id": outcome.product_id})}
+        )
+        return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
+    return offers_partner_input.not_resolved_response(partner, outcome.status, merchant_scope=merchant_scope)
 
 
 async def _handle_offers_resolve(
@@ -20806,7 +20880,7 @@ async def invoke_shop_operation(
         payload = OffersResolvePayload(
             **_normalize_offers_resolve_payload(request.payload)
         )
-        return await _handle_offers_resolve(
+        return await _handle_offers_resolve_entry(
             payload, normalized_metadata, background_tasks,
             caller_api_key=request_api_key(http_request),
             caller_assertion=(
