@@ -941,6 +941,66 @@ async def test_an_agent_insert_is_refused_while_a_live_exclusion_covers_it(db):
     await _insert(db, _agent_row(selling_domain="otherstore.test"))
 
 
+async def test_a_hold_resolved_in_one_transaction_serves_the_persons_new_row(db):
+    """The documented resolve path, in ONE transaction: withdraw the held row, then write a person row. The person row's
+    decision time is the wall clock under the lock, after the withdrawal, so it is a later decision and serves."""
+    held = await _insert(db, _agent_row(held_at=_now(), held_by="agent:live_checks", held_reason="live_check_unreadable"))
+    async with db.transaction():
+        await db.execute("UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'reviewer-a', "
+                         "withdraw_reason = 'resolved' WHERE id = :id", {"id": held})
+        await asyncio.sleep(0.05)
+        person = await _insert(db, _person_row())  # decided_at left to the database
+    withdrawn = await db.fetch_val("SELECT withdrawn_at FROM seller_admissions WHERE id = :id", {"id": held})
+    row = await _row(db, person)
+    assert row["decided_at"] > withdrawn and row["created_at"] == row["decided_at"]
+    shown = dict(await db.fetch_one("SELECT * FROM seller_may_show('examplestore.test', 'Brand Alpha', 'US', NULL)"))
+    assert shown == {"show": True, "tier": "verified_retailer", "reason": "served_tier"}
+
+
+async def test_a_person_rows_explicit_decision_time_is_kept_and_its_creation_time_is_the_wall_clock(db):
+    async with db.transaction():
+        started = await db.fetch_val("SELECT now()")
+        await asyncio.sleep(0.3)
+        explicit = await _insert(db, _person_row(decided_at=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+        at_start = await db.fetch_val(
+            "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, decided_at) "
+            "VALUES ('otherstore.test', 'brand alpha', 'US', 'established', 'person', CURRENT_TIMESTAMP) RETURNING id")
+    assert (await _row(db, explicit))["decided_at"] == datetime(2026, 1, 2, tzinfo=timezone.utc)
+    assert (await _row(db, explicit))["created_at"] - started >= timedelta(milliseconds=250)
+    assert (await _row(db, at_start))["decided_at"] - started >= timedelta(milliseconds=250)
+
+
+async def test_the_30_day_bound_is_720_hours_in_a_dst_session(db):
+    """Across a spring-forward in a New York session, '30 days' of calendar time is 719 hours; the writer's 2592000
+    seconds must still be accepted, and one second more refused."""
+    decided = datetime(2027, 3, 1, 17, 0, tzinfo=timezone.utc)  # 12:00 EST; DST starts 2027-03-14
+    async with db.transaction():
+        await db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+        await db.execute("SET LOCAL session_replication_role = replica")
+        rid = await _insert(db, _agent_row(checks_stage="full", decided_at=decided, created_at=decided,
+                                           expires_at=decided + timedelta(seconds=2592000)))
+        with pytest.raises(Exception) as caught:
+            async with db.transaction():
+                await _insert(db, _agent_row(market="SG", checks_stage="full", decided_at=decided, created_at=decided,
+                                             expires_at=decided + timedelta(seconds=2592001)))
+        assert "ck_seller_admissions_origin_agent_expiry" in str(caught.value)
+        live_ok = await _insert(db, _agent_row(market="JP", decided_at=decided, created_at=decided,
+                                               expires_at=decided + timedelta(hours=24)))
+    assert rid and live_ok
+
+
+async def test_a_withdrawn_rows_covered_merchant_ids_never_move(db):
+    """For a seller with no domain the merchant ids are its key: moving them would let a refused agent insert through."""
+    rid = await _insert(db, _person_row(covered_merchant_ids=["merch_a"], withdrawn_at=_now(), withdrawn_by="reviewer-a",
+                                        withdraw_reason="retired"))
+    for value in (["merch_b"], [], ["merch_a", "merch_b"]):
+        await _update_refused(db, "UPDATE seller_admissions SET covered_merchant_ids = CAST(:v AS TEXT[]) WHERE id = :id",
+                              {"v": value, "id": rid}, "withdrawal is final")
+    live = await _insert(db, _person_row(market="SG", covered_merchant_ids=["merch_a"]))
+    await db.execute("UPDATE seller_admissions SET covered_merchant_ids = CAST(:v AS TEXT[]) WHERE id = :id",
+                     {"v": ["merch_b"], "id": live})  # a live row's may change
+
+
 async def test_a_withdrawn_rows_key_and_tier_never_move(db):
     """Moving a withdrawn row's key would let a refused agent insert through."""
     rid = await _insert(db, _person_row(withdrawn_at=_now(), withdrawn_by="reviewer-a", withdraw_reason="retired"))

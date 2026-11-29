@@ -14,13 +14,14 @@
 --   * one brand and one market: never the wildcard brand, never the wildcard market;
 --   * no reviewer and no owner's go: an agent is neither;
 --   * decided_at and created_at are the database's WALL clock (clock_timestamp(), not the transaction's start) at the
---     insert, read after the advisory lock below is held (the insert trigger sets both; a value the writer sends is
+--     insert, read after the advisory lock below is held (for every row: created_at always, and decided_at when the
+--     writer left it NULL or the transaction's start) (the insert trigger sets both; a value the writer sends is
 --     replaced, and the expiry is moved with them so its TTL is kept), and neither ever changes afterwards;
 --     decided_at <= created_at + 1 minute. A withdrawal's withdrawn_at is the same wall clock, read under the same
 --     lock, so an agent row that committed before a withdrawal can never read as decided after it;
 --   * no covered merchant ids (an agent row names a selling domain only);
 --   * an expiry after decided_at and no later than decided_at + 24 hours while checks_stage = 'live', and no later
---     than decided_at + 30 days once 'full'. The 30 days is services.seller_admission.agent_admission
+--     than decided_at + 720 hours (30 days) once 'full'. The 720 hours is services.seller_admission.agent_admission
 --     .AGENT_ADMISSION_MAX_TTL and the 24 hours its LIVE_STAGE_TTL, held equal to the intervals below by
 --     tests/test_seller_live_admission.py;
 --   * `checks_stage`: 'live' (admitted on the live checks, in the request) or 'full' (S3's full checks passed after
@@ -36,7 +37,8 @@
 -- HELD FOR A PERSON (Amendment 1 item 2): `held_at`, `held_by`, `held_reason`, all three or none, named after
 -- 303's withdrawn_* columns. A hold is never cleared (trigger below): a person resolves it by withdrawing the row
 -- and writing a new person row, so the history stays. A WITHDRAWAL IS FINAL TOO: once withdrawn_at is set, none of
--- the withdrawn_* columns changes again, and neither does the row's key (selling_domain, brand_key, market) or tier,
+-- the withdrawn_* columns changes again, and neither does the row's key (selling_domain, brand_key, market), tier or
+-- covered merchant ids (the key of a seller with no domain),
 -- so moving a withdrawn row's key cannot let a refused agent insert through.
 --
 -- WITHDRAWN OR HELD STAYS DOWN (Amendment 2 item 1): an agent row is refused while any row COVERING its key (the
@@ -173,13 +175,14 @@ ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_ori
 ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided_at_creation
     CHECK (origin = 'person' OR decided_at <= created_at + interval '1 minute');
 
--- AGENT_ADMISSION_MAX_TTL: interval '30 days'.
+-- AGENT_ADMISSION_MAX_TTL: interval '720 hours' (30 days), in HOURS: a timestamptz plus '30 days' is calendar days in
+-- the session's time zone, which across a spring-forward is 719 hours and would refuse the writer's 2592000 seconds.
 ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
 ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
     CHECK (origin = 'person' OR (
-        expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '30 days'));
+        expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '720 hours'));
 
--- LIVE_STAGE_TTL: interval '24 hours'.
+-- LIVE_STAGE_TTL: interval '24 hours' (hours, not '1 day', for the same reason).
 ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_live_expiry;
 ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_live_expiry
     CHECK (origin = 'person' OR checks_stage IS DISTINCT FROM 'live'
@@ -227,7 +230,8 @@ BEGIN
             OR NEW.withdraw_reason IS DISTINCT FROM OLD.withdraw_reason
             OR NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref
             OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
-            OR NEW.market IS DISTINCT FROM OLD.market OR NEW.tier IS DISTINCT FROM OLD.tier) THEN
+            OR NEW.market IS DISTINCT FROM OLD.market OR NEW.tier IS DISTINCT FROM OLD.tier
+            OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids) THEN
         RAISE EXCEPTION 'a withdrawal is final: write a new record instead'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_final';
     END IF;
@@ -288,6 +292,13 @@ BEGIN
     v_now := clock_timestamp();
     IF NEW.withdrawn_at IS NOT NULL THEN
         NEW.withdrawn_at := v_now;
+    END IF;
+    -- Every row's creation time, and a decision time left to the database (NULL, or the transaction's start), is the
+    -- wall clock under the lock, person rows included: a person who resolves a hold in ONE transaction (withdraw the
+    -- held row, then write a person row) writes a row decided after that withdrawal, not before it.
+    NEW.created_at := v_now;
+    IF NEW.decided_at IS NULL OR NEW.decided_at = CURRENT_TIMESTAMP THEN
+        NEW.decided_at := v_now;
     END IF;
     IF NEW.origin = 'person' AND current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
         RAISE EXCEPTION 'an agent writer never writes a person''s seller admission'

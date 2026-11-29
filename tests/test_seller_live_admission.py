@@ -79,7 +79,9 @@ def full(**over: Any) -> Dict[str, aa.FullCheckFact]:
 
 def test_the_max_ttl_is_the_interval_the_check_spells():
     assert aa.AGENT_ADMISSION_MAX_TTL == timedelta(days=30)
-    assert "expires_at <= decided_at + interval '30 days'" in _M304
+    assert aa.AGENT_ADMISSION_MAX_TTL == timedelta(hours=720)
+    assert "expires_at <= decided_at + interval '720 hours'" in _M304
+    assert "interval '30 days'" not in _M304 and "interval '1 day'" not in _M304, "calendar days move with DST"
     assert "OR expires_at <= decided_at + interval '24 hours'" in _M304
     assert f"set_config('{aa.STAGE_SETTING}', '{aa.STAGE_WRITE_FULL}', true)" in aa._MARK_STAGE_SQL
     assert f"current_setting('{aa.STAGE_SETTING}', true) IS NOT DISTINCT FROM '{aa.STAGE_WRITE_FULL}'" in _M304

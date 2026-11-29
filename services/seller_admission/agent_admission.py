@@ -140,7 +140,7 @@ STAGE_LIVE = "live"
 STAGE_FULL = "full"
 
 #: The longest an agent's row may stand before it expires: migration 304's CHECK spells the same interval
-#: (interval '30 days'), and tests/test_seller_live_admission.py holds the two equal.
+#: in hours (interval '720 hours': timezone-proof), and tests/test_seller_live_admission.py holds the two equal.
 AGENT_ADMISSION_MAX_TTL = timedelta(days=30)
 #: An admission on the live checks alone, until the full checks report (304: interval '24 hours').
 LIVE_STAGE_TTL = timedelta(hours=24)
