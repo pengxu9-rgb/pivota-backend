@@ -38,10 +38,13 @@
 -- Each of those writes only its own column and none changes a key column, so the mark reads the row as stored;
 -- tests/test_seller_admission_m2_postgres.py holds `zz_seller_exclusion_mark` the last BEFORE row trigger.
 --
--- AN OFFER'S BRAND IS ITS PRODUCT'S. When a product's brand changes, `zz_seller_exclusion_remark_enqueue` (AFTER
--- UPDATE OF brand, the value changed, marking on, a live exclusion exists) puts its product_key on
--- seller_exclusion_remark_queue; the back-mark job (jobs/seller_exclusion_backmark.py) re-marks that product's
--- offers and empties the queue. Until it runs, those offers carry the mark of the old brand.
+-- AN OFFER'S BRAND IS ITS PRODUCT'S. When a product's brand changes (`zz_seller_exclusion_remark_enqueue`, AFTER
+-- UPDATE OF brand, the value changed), or a product is inserted (`zz_seller_exclusion_remark_enqueue_insert`,
+-- AFTER INSERT: offers written before their product were judged with no brand), its product_key is put on
+-- seller_exclusion_remark_queue, while marking is on and a live exclusion exists. Every insert in that state
+-- enqueues, whether or not offers name the product yet; a drain of a key with no offers changes nothing. The
+-- back-mark job (jobs/seller_exclusion_backmark.py) re-marks that product's offers and empties the queue. Until
+-- it runs, those offers carry the mark they were written with.
 --
 -- THE BACK-MARK of rows stored before a record was written, or still marked after it was lifted, is
 -- jobs/seller_exclusion_backmark.py, a gated one-off with the owner's go: keyset batches of 500 with a checkpoint
@@ -49,8 +52,9 @@
 -- services.seller_admission.constants.BACKMARK_CAP_ROWS.
 --
 -- RECORD UPDATE RULES (left to this phase by migration 303). A record's id, selling_domain, brand_key, market,
--- tier and created_at never change once written, and a withdrawal is final: the marks name the record, so a
--- record that changed its key under them would mark the wrong rows.
+-- tier and created_at never change once written, its covered_merchant_ids never change while it is live, and a
+-- withdrawal is final: the marks name the record, so a record that changed what it covers under them would mark
+-- the wrong rows. A change of any of these is a withdrawal and a new record.
 --
 -- schema-guard-exempt: the column is owned by this hand-applied file, read only by the exclusion mark's own
 -- functions and job; no backend Table names it, so no boot heal must race ACCESS EXCLUSIVE for it.
@@ -366,6 +370,10 @@ BEGIN
         RAISE EXCEPTION 'a seller admission record keeps its key, tier and creation time (ADR-033): withdraw it and write a new one'
             USING ERRCODE = 'check_violation';
     END IF;
+    IF OLD.withdrawn_at IS NULL AND NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids THEN
+        RAISE EXCEPTION 'a live seller admission record keeps the merchant ids it covers (ADR-033): withdraw it and write a new one'
+            USING ERRCODE = 'check_violation';
+    END IF;
     IF OLD.withdrawn_at IS NOT NULL
        AND (NEW.withdrawn_at IS DISTINCT FROM OLD.withdrawn_at
             OR NEW.withdrawn_by IS DISTINCT FROM OLD.withdrawn_by
@@ -406,6 +414,12 @@ CREATE TRIGGER zz_seller_exclusion_remark_enqueue
     AFTER UPDATE OF brand ON catalog_products
     FOR EACH ROW
     WHEN (OLD.brand IS DISTINCT FROM NEW.brand)
+    EXECUTE FUNCTION seller_exclusion_enqueue_remark();
+
+DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue_insert ON catalog_products;
+CREATE TRIGGER zz_seller_exclusion_remark_enqueue_insert
+    AFTER INSERT ON catalog_products
+    FOR EACH ROW
     EXECUTE FUNCTION seller_exclusion_enqueue_remark();
 
 DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;

@@ -18,6 +18,7 @@ BEGIN
     IF to_regclass('catalog_products') IS NOT NULL THEN
         DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_products;
         DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON catalog_products;
+        DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue_insert ON catalog_products;
     END IF;
     IF to_regclass('seller_admissions') IS NOT NULL THEN
         DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;

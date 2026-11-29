@@ -25,6 +25,14 @@ tests/test_seller_admission_m2_postgres.py, which runs ROW_KEY_CASES through bot
                           a DEFAULT 'US';
                 products  none: every phase-1 exclusion carries the wildcard market (Amendment 3 item 1).
 
+KNOWN LIMITS (controller, 2026-11-29: kept as they are):
+  * an offer with neither a source_domain nor a payload address never falls back to its product's
+    source_domain: it is looked up by its merchant id, and a record the admin route writes covers none;
+  * a seed's brand is the backend serving order only (SEED_BRAND_PATHS). The gateway also reads seed_data's
+    `brand_name` and `merchant_display_name` in places; those are not read here, so a seed whose only brand
+    field is one of them has no brand key and matches only a wildcard-brand record. A snapshot stored as a JSON
+    string is not parsed (serving parses it).
+
 AFFILIATE HOSTS. A tracking link's host is the network's, not the seller's: the repo's one list of them is
 services.outbound_warm_handoff.AFFILIATE_HOST_SUFFIXES (the redirector networks a warm hand-off never touches).
 Each entry is its own registrable domain (a test holds that), so "the row's registrable domain is in the list"

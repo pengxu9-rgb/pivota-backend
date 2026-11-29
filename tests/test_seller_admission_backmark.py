@@ -13,7 +13,8 @@ tests/test_seller_admission_m2_postgres.py. What this file holds:
   * the clear pass after a lift clears only that record's marks: a row another live record covers is re-marked by
     it, and another withdrawn record's marks wait for its own clear;
   * marking off: the apply is refused, and the job exits 2;
-  * the brand re-mark queue is drained and the offers re-marked from their product's brand;
+  * the brand re-mark queue is drained and the offers re-marked from their product's brand, never moving a mark
+    that names a withdrawn record (its own clear pass does);
   * the expiry sweep: a dry run lists, the apply withdraws (withdrawn_by 'expiry') and clears;
   * the pokes call the row-trust and stored-view entry points for the changed product keys;
   * rows built the way the real writers write them: seeds from the enrichment builder (ingestion
@@ -367,6 +368,23 @@ async def test_the_remark_queue_re_marks_offers_from_their_products_brand(db, mo
     assert await database.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
     dry = await backmark.drain_remark_queue(apply=False)
     assert dry == {"queued": 0, "drained": 0, "offers_changed": 0}
+
+
+async def test_the_drain_never_moves_a_mark_that_names_a_withdrawn_record(db, monkeypatch):
+    """Only a withdrawn record's own clear pass clears its marks: the queue drain leaves them."""
+    await p1.plant_catalog(monkeypatch, DOMAIN, BRAND, 1)
+    rid = await _record(brand="*")
+    await _run(rid, apply=True)
+    [(offer_id, mark)] = (await _marks("catalog_offers")).items()
+    assert mark == rid
+    await _withdraw(rid)
+    [(product_key, _)] = (await _marks("catalog_products")).items()
+    await database.execute("INSERT INTO seller_exclusion_remark_queue (product_key) VALUES (:pk)", {"pk": product_key})
+    out = await backmark.drain_remark_queue(apply=True, poke=_Pokes())
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 0}
+    assert (await _marks("catalog_offers"))[offer_id] == rid, "left for the record's own clear pass"
+    await _run(rid, apply=True)
+    assert (await _marks("catalog_offers"))[offer_id] is None
 
 
 # ── the expiry sweep ───────────────────────────────────────────────────────────────────────────────────────────

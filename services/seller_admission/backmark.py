@@ -34,9 +34,16 @@ AFTER EACH BATCH, for the product keys it changed: the row-trust refresh
 (agent_pdp_view_assembler.refresh_agent_pdp_view_for_content_key, refresh_source REFRESH_SOURCE). A failed poke
 is counted and listed, never undoes the batch. A seed changes its attached product's key.
 
-THE BRAND RE-MARK QUEUE. A product whose brand changed puts its key on seller_exclusion_remark_queue (migration
-307's AFTER trigger); `drain_remark_queue` re-marks that product's offers through the offer function and removes
-the key, unless it was enqueued again meanwhile. Every apply run drains it after its pass.
+THE BRAND RE-MARK QUEUE. A product whose brand changed, and a product just inserted (offers written before their
+product were judged with no brand), puts its key on seller_exclusion_remark_queue (migration 307's AFTER UPDATE OF
+brand and AFTER INSERT triggers, while marking is on and a live exclusion exists); `drain_remark_queue` re-marks
+that product's offers through the offer function and removes the key, unless it was enqueued again meanwhile.
+It never moves a mark that names a WITHDRAWN record: that record's own clear pass does (its own go), so a drain
+cannot clear another lifted record's marks before its clear runs. Every apply run drains it after its pass.
+
+KNOWN LIMITS (kept as they are; services/seller_admission/row_keys.py says more): an offer with no address of its
+own never falls back to its product's domain, and a seed's brand is read in the backend serving order only (not
+the gateway's `brand_name` / `merchant_display_name`).
 
 MARKING OFF. When seller_admission_settings.marking is false the database marks nothing, so neither does this: a
 run with --apply is refused (`marking_off`); the dry run still counts.
@@ -265,6 +272,9 @@ SET excluded_by_admission_id = seller_exclusion_for_offer(source_domain, offer_p
 WHERE product_key = :pk
   AND excluded_by_admission_id IS DISTINCT FROM
       seller_exclusion_for_offer(source_domain, offer_payload, currency, product_key, merchant_id)
+  AND (excluded_by_admission_id IS NULL
+       OR EXISTS (SELECT 1 FROM seller_admissions a
+                  WHERE a.id = catalog_offers.excluded_by_admission_id AND a.withdrawn_at IS NULL))
 RETURNING offer_id AS k, product_key
 """
 _QUEUE_OFFERS_SQL_SQLITE = """
@@ -687,9 +697,10 @@ async def drain_remark_queue(
                     n = len(changed)
                 else:
                     n = 0
+                    live = {int(r["id"]) for r in records}
                     for offer in [dict(r) for r in await db.fetch_all(_QUEUE_OFFERS_SQL_SQLITE, {"pk": pk})]:
                         fresh = _offer_fresh(records, offer)
-                        if fresh != offer["cur"]:
+                        if fresh != offer["cur"] and (offer["cur"] is None or int(offer["cur"]) in live):
                             await db.execute(_OFFER_SET_SQL, {"v": fresh, "k": offer["k"]})
                             n += 1
                 if n:

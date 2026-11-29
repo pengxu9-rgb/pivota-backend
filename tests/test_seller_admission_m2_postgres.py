@@ -16,7 +16,10 @@ one-off does (db.sql_migrations.split_parts), and holds:
   * the keys: the seed market from its currency, never its `market` column, and the frozen SQL agreeing with the
     code; an offer's brand from its product row; an affiliate tracking host never the domain; the merchant-id
     fallback; the code copy (services/seller_admission/row_keys.py) equal to the SQL copy on ROW_KEY_CASES;
-  * the brand re-mark queue enqueues (only on a changed brand, only with marking on) and the job drains it;
+  * the brand re-mark queue enqueues (on a changed brand, and on a product inserted after its offer; only with
+    marking on and a live exclusion) and the job drains it;
+  * the record's covered merchant ids never change while it is live;
+  * the sandbox export plans the three tables with 307 applied, the mark dropped;
   * the back-mark job on Postgres agrees with the trigger, row for row, and every statement of it prepares;
   * the record update rules; the trigger fires last of the BEFORE row triggers (081, 138, 246, 260, gateway 057);
   * the down file reverts 307, after which 303's down file applies;
@@ -522,6 +525,7 @@ async def test_the_trigger_watches_the_key_columns_exactly(pg):
         ("catalog_products", "zz_seller_exclusion_mark"): (
             sorted(["source_domain", "brand", "merchant_id", "excluded_by_admission_id"]), True, True, True),
         ("catalog_products", "zz_seller_exclusion_remark_enqueue"): (["brand"], False, False, True),
+        ("catalog_products", "zz_seller_exclusion_remark_enqueue_insert"): ([], False, True, False),
         ("external_product_seeds", "zz_seller_exclusion_mark"): (
             sorted(["domain", "canonical_url", "destination_url", "seed_data", "price_currency", "seller_ref",
                     "excluded_by_admission_id"]), True, True, True),
@@ -714,6 +718,9 @@ async def test_a_changed_brand_enqueues_its_product_and_the_job_re_marks_its_off
     keys = await _write_plan_rows(pg, _plan(brand=BRAND))
     product, offer = keys["catalog_products"], keys["catalog_offers"]
     assert await _mark(pg, "catalog_offers", offer) == alpha
+    # The product's own insert enqueued it (the insert path); start this test from an empty queue.
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 1
+    await pg.execute("DELETE FROM seller_exclusion_remark_queue")
     await pg.execute("UPDATE catalog_products SET brand = brand WHERE product_key = :k", {"k": product})
     assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0, "an unchanged brand: no"
     await _marking(pg, False)
@@ -728,6 +735,72 @@ async def test_a_changed_brand_enqueues_its_product_and_the_job_re_marks_its_off
     assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
     assert await _mark(pg, "catalog_offers", offer) is None
     assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
+
+
+async def test_a_product_inserted_after_its_offer_enqueues_and_the_drain_marks_the_offer(pg):
+    """An offer written before its product was judged with no brand, so a brand-scoped exclusion missed it. The
+    product's insert enqueues its key (marking on, a live exclusion) and the drain re-judges its offers."""
+    import services.catalog_enrichment_agent.apply as apply_mod
+    from services.seller_admission import backmark
+
+    alpha = await _record(pg, brand="brand alpha")
+    plan = _plan(brand=BRAND)
+    offer = plan["offers"][0]
+    await pg.execute(apply_mod._OFFER_UPSERT_SQL, _bound(apply_mod._OFFER_UPSERT_SQL, offer))
+    assert await _mark(pg, "catalog_offers", offer["offer_id"]) is None, "no product yet: no brand to match"
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
+    await pg.execute(apply_mod._PDP_UPSERT_SQL, _bound(apply_mod._PDP_UPSERT_SQL, plan["pdp"]))
+    product = plan["pdp"]["product_key"]
+    assert await _mark(pg, "catalog_products", product) == alpha
+    assert [r["product_key"] for r in await pg.fetch_all("SELECT product_key FROM seller_exclusion_remark_queue")] \
+        == [product]
+    assert await _mark(pg, "catalog_offers", offer["offer_id"]) is None, "marked only once the drain runs"
+    out = await backmark.drain_remark_queue(apply=True, db=pg, poke=_NoPoke())
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
+    assert await _mark(pg, "catalog_offers", offer["offer_id"]) == alpha
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
+    # The insert path obeys the same conditions as the update path.
+    await _marking(pg, False)
+    await _write_plan_rows(pg, _plan(brand=BRAND))
+    await _marking(pg, True)
+    await _lift(pg, alpha)
+    await _write_plan_rows(pg, _plan(brand=BRAND))
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
+
+
+# ── the sandbox export ───────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_the_sandbox_export_plans_the_three_tables_with_307_applied(private):
+    """jobs/sandbox_catalog_copy plans each table from its real columns (as the export reads them, from
+    pg_attribute) with 307 applied: the mark is dropped, never copied and never the reason for a refusal. Any
+    OTHER column the export would refuse here is printed (it predates 307) and taken out so the plan goes on."""
+    import asyncpg
+
+    from jobs import sandbox_catalog_copy as C
+
+    specs = {s.name: s for s in C.CATALOG_TABLES}
+    conn = await asyncpg.connect(private.url)
+    others: Dict[str, List[str]] = {}
+    try:
+        for table in _TABLES:
+            columns = await C._source_columns(conn, "public", table)
+            types = await C._table_column_types(conn, "public", table)
+            assert "excluded_by_admission_id" in columns, table
+            while True:
+                try:
+                    planned = [c for c, _ in C.plan_columns(specs[table], columns, types)]
+                    break
+                except C.CopyRefused as exc:
+                    named = re.search(r"column (\w+)", str(exc)).group(1)
+                    assert named != "excluded_by_admission_id", str(exc)
+                    others.setdefault(table, []).append(named)
+                    columns = [c for c in columns if c != named]
+            assert "excluded_by_admission_id" not in planned, table
+            assert planned, table
+    finally:
+        await conn.close()
+    print(f"\n[m2-sandbox] columns the export would refuse that predate 307: {others or 'none'}")
 
 
 # ── the job agrees with the trigger ──────────────────────────────────────────────────────────────────────────
@@ -809,6 +882,19 @@ async def test_a_record_keeps_its_key_and_a_withdrawal_is_final(pg):
             await pg.execute(f"UPDATE seller_admissions SET {change} WHERE id = :id", {"id": rid})
         assert "keeps its key" in str(caught.value), change
     await pg.execute("UPDATE seller_admissions SET evidence = '[]', updated_at = now() WHERE id = :id", {"id": rid})
+    covering = await _record(pg, domain="examplestore-merchant.test", merchants=["merch_a"])
+    for ids in (["merch_a", "merch_b"], [], ["merch_b"]):
+        with pytest.raises(Exception) as caught:
+            await pg.execute("UPDATE seller_admissions SET covered_merchant_ids = CAST(:c AS TEXT[]) WHERE id = :id",
+                             {"c": ids, "id": covering})
+        assert "keeps the merchant ids it covers" in str(caught.value), ids
+    with pytest.raises(Exception) as caught:  # nor in the same statement that withdraws it
+        await pg.execute("UPDATE seller_admissions SET covered_merchant_ids = '{}', withdrawn_at = now(), "
+                         "withdrawn_by = 'r', withdraw_reason = 'x' WHERE id = :id", {"id": covering})
+    assert "keeps the merchant ids it covers" in str(caught.value)
+    await _lift(pg, covering)  # the lift itself does not touch them
+    assert await pg.fetch_val("SELECT covered_merchant_ids FROM seller_admissions WHERE id = :id",
+                              {"id": covering}) == ["merch_a"]
     await _lift(pg, rid)
     with pytest.raises(Exception) as caught:
         await pg.execute("UPDATE seller_admissions SET withdrawn_at = NULL WHERE id = :id", {"id": rid})
