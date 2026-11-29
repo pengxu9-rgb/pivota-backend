@@ -18,13 +18,22 @@ not available), outside the top-level tests/ directory. Untracked local one-offs
 laptop and CI see the same list. Migrations are their own group (MIGRATION_BASELINE): a new migration
 that writes these tables is a writer too, and must still pass once the ADR-033 rule is enforced.
 
-SQL comments (`/* ... */` and `-- ...`) are stripped inside SQL text only, first: in each Python string
-literal (by `tokenize`; a file it cannot read goes through a small string lexer), in .sql files, and in
-the SQL text of .sh files (heredoc bodies and `-c` / `--command` arguments; a glob elsewhere in a script
-is not a comment). Not comments: a `--` that begins a flag (`--no-psqlrc`), a `--` or `/*` inside a '...'
-SQL literal, and an unterminated `/*`. A write commented out inside a SQL string is not a write. Then the
-text is whitespace-collapsed, so a statement split over lines, or a table name on the line after
-INSERT INTO / UPDATE, is one string.
+Each file is read three ways, and a write found in ANY of them counts (so a listed file stops counting
+only when none of them finds it):
+
+  1. the raw text;
+  2. the text with SQL comments (`/* ... */` and `-- ...`) stripped inside SQL text only: in each Python
+     string literal (by `tokenize`; a file it cannot read goes through a small string lexer), in .sql
+     files, and in the SQL text of .sh files (heredoc bodies and `-c` / `--command` arguments; a glob
+     elsewhere in a script is not a comment). Not stripped: a `--` that begins a flag (`--no-psqlrc`), a
+     `--` or `/*` inside a '...' SQL literal as far as a toggle on `'` can tell, an unterminated `/*`;
+  3. the text of 2 with `--word` also stripped (so `UPDATE t --note` + newline + `SET` is seen).
+
+Stripping can therefore only ADD a match: a misread literal (E'\'', $q$...$q$, a piece that starts inside
+a literal) cannot hide a write. The accepted cost: a write commented out inside a SQL string counts as
+a write again (the raw text holds it), so the list may overstate. That fails closed. Each text is
+whitespace-collapsed, so a statement split over lines, or a table name on the line after INSERT INTO /
+UPDATE, is one string.
 
 Write styles caught:
 
@@ -63,6 +72,7 @@ Known blind spots (a write in one of these shapes is NOT seen):
 
 from __future__ import annotations
 
+import functools
 import io
 import re
 import subprocess
@@ -336,14 +346,16 @@ _FROM_IMPORT_LINE_RE = re.compile(r"(?m)^\s*from\s+([\w.]+)\s+import\s+([^(\n]+)
 _STRING_HEAD = re.compile(r"^([rRbBuUfF]*)('''|\"\"\"|'|\")")
 _FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
 # A heredoc body, and the quoted argument of `-c` / `--command`, are the SQL text of a shell script.
-_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n(?P<body>.*?)\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n(?:(?P<body>.*?)\n)??[ \t]*\2[ \t]*(?=\n|$)", re.S)
 _DASH_C = re.compile(r"(?<![\w-])(?:-c|--command)(?:\s+|=)(?:\"(?P<dq>(?:[^\"\\]|\\.)*)\"|'(?P<sq>[^']*)')", re.S)
 
 
-def _strip_sql_comments(text: str, in_string: bool = False) -> str:
+def _strip_sql_comments(text: str, in_string: bool = False, flags: bool = False) -> str:
     """`text` without its SQL comments: `/* ... */`, and `--` to the end of the line (in a string literal,
-    also to a `\\n` escape). Not comments: a `--` that begins a flag (`--no-psqlrc`, `--word`), anything
-    inside a '...' SQL literal, and an unterminated `/*` (kept, so a stray one cannot hide the rest)."""
+    also to a `\\n` escape). Not comments: a `--` that begins a flag (`--no-psqlrc`, `--word`) unless
+    `flags` is set, anything inside a '...' SQL literal (as far as a toggle on `'` can tell), and an
+    unterminated `/*`. This reading can be wrong (E'\\'', $q$...$q$, a piece that starts inside a literal);
+    that is why scan_source also matches the raw text: stripping can only add a match."""
     if "--" not in text and "/*" not in text:
         return text
     out: List[str] = []
@@ -360,7 +372,8 @@ def _strip_sql_comments(text: str, in_string: bool = False) -> str:
                 out.append(" ")
                 i = j + 2
                 continue
-        elif c == "-" and text.startswith("--", i) and not (i + 2 < n and (text[i + 2].isalnum() or text[i + 2] == "_")):
+        elif c == "-" and text.startswith("--", i) and (
+                flags or not (i + 2 < n and (text[i + 2].isalnum() or text[i + 2] == "_"))):
             j = i + 2
             while j < n and text[j] != "\n" and not (in_string and text.startswith("\\n", j)):
                 j += 1
@@ -372,31 +385,37 @@ def _strip_sql_comments(text: str, in_string: bool = False) -> str:
     return "".join(out)
 
 
-def _strip_in_string(body: str) -> str:
-    return _strip_sql_comments(body, in_string=True)
+def _strip_in_string(body: str, flags: bool = False) -> str:
+    return _strip_sql_comments(body, in_string=True, flags=flags)
 
 
-def _strip_spans(text: str, spans: Iterable[Tuple[int, int]]) -> str:
+def _strip_spans(text: str, spans: Iterable[Tuple[int, int]], flags: bool = False) -> str:
     out, pos = [], 0
     for start, end in sorted(spans):
         if start < pos:
             continue
         out.append(text[pos:start])
-        out.append(_strip_sql_comments(text[start:end]))
+        out.append(_strip_sql_comments(text[start:end], flags=flags))
         pos = end
     out.append(text[pos:])
     return "".join(out)
 
 
-def _strip_sql_comments_in_shell(source: str) -> str:
-    """Only the SQL text of a shell script (heredoc bodies, `-c` arguments) loses its comments: a glob like
-    `ls /tmp/*.log ... for d in */` elsewhere in the script is not a comment."""
-    if "--" not in source and "/*" not in source:
-        return source
-    spans = [m.span("body") for m in _HEREDOC.finditer(source)]
+def _shell_sql_spans(source: str) -> List[Tuple[int, int]]:
+    """(start, end) of the SQL text of a shell script: heredoc bodies (an empty one has none) and the
+    quoted argument of `-c` / `--command`."""
+    spans = [m.span("body") for m in _HEREDOC.finditer(source) if m.group("body") is not None]
     for m in _DASH_C.finditer(source):
         spans.append(m.span("dq") if m.group("dq") is not None else m.span("sq"))
-    return _strip_spans(source, spans)
+    return spans
+
+
+def _strip_sql_comments_in_shell(source: str, flags: bool = False) -> str:
+    """Only the SQL text of a shell script loses its comments: a glob like `ls /tmp/*.log ... for d in */`
+    elsewhere in the script is not a comment."""
+    if "--" not in source and "/*" not in source:
+        return source
+    return _strip_spans(source, _shell_sql_spans(source), flags)
 
 
 def _python_string_spans(source: str) -> List[Tuple[int, int]]:
@@ -422,27 +441,18 @@ def _python_string_spans(source: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _strip_sql_comments_in_python_strings(source: str) -> str:
-    """The source with SQL comments removed from inside each string literal; code and # comments are
-    untouched. A file `tokenize` cannot read goes through the small lexer instead."""
-    if "--" not in source and "/*" not in source:
-        return source
-    lines = io.StringIO(source).readlines()
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line))
+@functools.lru_cache(maxsize=8)
+def _python_body_spans(source: str) -> Tuple[Tuple[int, int], ...]:
+    """(start, end) of the body of each string literal that holds `--` or `/*`, by `tokenize`; a file it
+    cannot read goes through the small lexer instead. Cached: each file is stripped twice."""
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
     except (tokenize.TokenError, SyntaxError):
-        out, pos = [], 0
-        for start, end in _python_string_spans(source):
-            out.append(source[pos:start])
-            out.append(_strip_in_string(source[start:end]))
-            pos = end
-        out.append(source[pos:])
-        return "".join(out)
-    out: List[str] = []
-    pos = 0
+        return tuple(_python_string_spans(source))
+    offsets = [0]
+    for line in io.StringIO(source).readlines():
+        offsets.append(offsets[-1] + len(line))
+    spans = []
     for tok in tokens:
         if tok.type != tokenize.STRING and (_FSTRING_MIDDLE is None or tok.type != _FSTRING_MIDDLE):
             continue
@@ -450,28 +460,35 @@ def _strip_sql_comments_in_python_strings(source: str) -> str:
             continue
         start = offsets[tok.start[0] - 1] + tok.start[1]
         end = offsets[tok.end[0] - 1] + tok.end[1]
-        text = source[start:end]
         if tok.type == tokenize.STRING:
-            head = _STRING_HEAD.match(text)
-            if not head or len(text) < len(head.group(0)) + len(head.group(2)):
+            head = _STRING_HEAD.match(source[start:end])
+            if not head or end - start < len(head.group(0)) + len(head.group(2)):
                 continue
-            h, q = len(head.group(0)), len(head.group(2))
-            text = text[:h] + _strip_in_string(text[h:len(text) - q]) + text[len(text) - q:]
-        else:
-            text = _strip_in_string(text)
+            start, end = start + len(head.group(0)), end - len(head.group(2))
+        spans.append((start, end))
+    return tuple(spans)
+
+
+def _strip_sql_comments_in_python_strings(source: str, flags: bool = False) -> str:
+    """The source with SQL comments removed from inside each string literal; code and # comments are
+    untouched."""
+    if "--" not in source and "/*" not in source:
+        return source
+    out, pos = [], 0
+    for start, end in _python_body_spans(source):
         out.append(source[pos:start])
-        out.append(text)
+        out.append(_strip_in_string(source[start:end], flags))
         pos = end
     out.append(source[pos:])
     return "".join(out)
 
 
-def _prepare(rel: str, source: str) -> str:
+def _prepare(rel: str, source: str, flags: bool = False) -> str:
     if rel.endswith(".sql"):
-        return _strip_sql_comments(source)
+        return _strip_sql_comments(source, flags=flags)
     if rel.endswith(".sh"):
-        return _strip_sql_comments_in_shell(source)
-    return _strip_sql_comments_in_python_strings(source)
+        return _strip_sql_comments_in_shell(source, flags)
+    return _strip_sql_comments_in_python_strings(source, flags)
 
 
 def _collapse(source: str) -> str:
@@ -559,6 +576,32 @@ def _bare_table(value: str) -> str:
     return value.split(".")[-1].strip('"')
 
 
+class _Variants:
+    """The texts a write is looked for in: the raw source, the source with SQL comments stripped, and
+    the same with `--word` also read as a comment. A write found in ANY of them counts, so stripping can
+    only add a match, never remove one. The stripped texts are built only when the raw one is not enough
+    (speed), and only when the file has a comment marker at all."""
+
+    def __init__(self, rel: str, source: str):
+        self._rel, self._source = rel, source
+        self._texts = [_collapse(source)]
+        self._built = "--" not in source and "/*" not in source
+
+    def __iter__(self):
+        yield self._texts[0]
+        if not self._built:
+            self._built = True
+            for flags in (False, True):
+                text = _collapse(_prepare(self._rel, self._source, flags=flags))
+                if text not in self._texts:
+                    self._texts.append(text)
+        yield from self._texts[1:]
+
+
+def _variants(rel: str, source: str) -> List[str]:
+    return list(_Variants(rel, source))
+
+
 def scan_source(rel: str, source: str, sources: Optional[Mapping[str, str]] = None) -> Tuple[Set[str], bool]:
     """(tables this file writes, whether it has an unresolved dynamic-table write)."""
     if not _WRITE_WORD.search(source):
@@ -570,27 +613,26 @@ def scan_source(rel: str, source: str, sources: Optional[Mapping[str, str]] = No
         return set(), False
     sources = sources or {}
     is_python = rel.endswith(".py")
-    prepared = _prepare(rel, source)
-    text = _collapse(prepared)
+    texts = _Variants(rel, source)
     written: Set[str] = set()
     for table in mentioned:
-        if any(p.search(text) for p in _TABLE_PATTERNS[table]):
+        if any(p.search(text) for text in texts for p in _TABLE_PATTERNS[table]):
             written.add(table)
             continue
         if not is_python:
             continue
-        if any(p.search(text) for p in _STRING_TABLE_PATTERNS[table]):
+        if any(p.search(text) for text in texts for p in _STRING_TABLE_PATTERNS[table]):
             written.add(table)
             continue
-        for alias in _table_aliases(prepared, table):
-            if any(p.search(text) for p in _core_patterns(alias)):
+        for alias in _table_aliases(source, table):
+            if any(p.search(text) for text in texts for p in _core_patterns(alias)):
                 written.add(table)
                 break
     unresolved = False
     for pattern in _DYNAMIC_PATTERNS:
-        for m in pattern.finditer(text):
+        for m in (m for text in texts for m in pattern.finditer(text)):
             simple = _SIMPLE_PLACEHOLDER.fullmatch(m.group("table"))
-            resolved = _resolve_constant(simple.group(1), prepared, sources) if simple and is_python else None
+            resolved = _resolve_constant(simple.group(1), source, sources) if simple and is_python else None
             if resolved is None:
                 unresolved = True
             elif _bare_table(resolved) in TABLES:
@@ -883,12 +925,12 @@ def test_an_unresolved_table_name_is_flagged_dynamic(source):
     assert unresolved and written == set(), source
 
 
-def test_sql_files_are_read_without_their_comments():
+def test_sql_files_are_also_read_without_their_comments():
     assert scan_source("db/migrations/900_x.sql", "UPDATE catalog_products SET a = 1 WHERE b;")[0] == {
         "catalog_products"}
-    assert scan_source("db/migrations/900_x.sql", "-- UPDATE catalog_products SET a = 1\nSELECT 1;")[0] == set()
-    assert scan_source("db/migrations/900_x.sql", "/* UPDATE catalog_products\n SET a = 1 */ SELECT 1;")[0] == set()
     assert scan_source("db/migrations/900_x.sql", "UPDATE catalog_offers\n-- why\nSET a = 1;")[0] == {
+        "catalog_offers"}
+    assert scan_source("db/migrations/900_x.sql", "UPDATE /* why */ catalog_offers SET a = 1;")[0] == {
         "catalog_offers"}
 
 
@@ -905,19 +947,27 @@ def test_sql_files_are_read_without_their_comments():
     "cp = catalog_products.alias('cp')\nrows = await database.fetch_all(select(cp.c.title))",
     "offers = sa.table('catalog_offers', sa.column('price'))\nrows = await db.fetch_all(select(offers))",
     "print(f\"About to UPDATE {count} catalog_skus rows\")",
-    # a write commented out inside the SQL string
-    "db.execute('''SELECT 1;\n-- UPDATE catalog_offers SET price = 1\n''')",
-    "db.execute('SELECT 1 /* UPDATE catalog_products SET title = 1 */')",
 ])
-def test_reads_prose_and_commented_out_writes_are_not_writes(source):
+def test_reads_and_prose_are_not_writes(source):
     written, unresolved = scan_source("services/x.py", source)
     assert written == set() and not unresolved, source
 
 
-def test_a_shell_flag_is_not_a_comment_but_a_standalone_double_dash_is():
+@pytest.mark.parametrize("rel,source", [
+    ("services/x.py", "db.execute('''SELECT 1;\n-- UPDATE catalog_offers SET price = 1\n''')"),
+    ("services/x.py", "db.execute('SELECT 1 /* UPDATE catalog_products SET title = 1 */')"),
+    ("db/migrations/900_x.sql", "-- UPDATE catalog_products SET a = 1\nSELECT 1;"),
+    ("scripts/x.sh", "psql <<SQL\n-- UPDATE catalog_offers SET a = 1;\nSQL\n"),
+])
+def test_a_commented_out_write_counts_as_a_write_the_accepted_cost(rel, source):
+    """The raw text is always read too, so a write commented out inside SQL text still counts: the list may
+    overstate, which fails closed. Stripping only ever adds matches."""
+    assert scan_source(rel, source)[0] != set(), source
+
+
+def test_a_shell_flag_before_a_heredoc_is_not_a_comment():
     assert scan_source("scripts/x.sh", "psql --set ON_ERROR_STOP=1 <<SQL\nUPDATE catalog_offers SET a = 1;\nSQL\n")[0] == {
         "catalog_offers"}
-    assert scan_source("scripts/x.sh", "psql <<SQL\n-- UPDATE catalog_offers SET a = 1;\nSQL\n")[0] == set()
 
 
 # ── the comment stripping cannot hide a writer (each case has exactly one shape that once did) ────────
@@ -965,3 +1015,44 @@ def test_the_untokenizable_case_really_does_not_tokenize():
 ])
 def test_what_counts_as_a_sql_comment(text, stripped):
     assert _strip_sql_comments(text) == stripped
+
+
+# ── a misread literal or flag cannot hide a writer: the raw text and the --word reading are read too ──
+
+_MISREAD_CASES = [
+    # C1: an E'\'' escape flips a toggle on ', so the real '--' value after it reads as a comment
+    ("db/migrations/900_x.sql", "INSERT INTO t (a, b) VALUES (E'\\'', '--'); UPDATE catalog_offers SET a = 1;\n"),
+    ("services/x.py", "db.execute(\"INSERT INTO t (a, b) VALUES (E'\\\\'', '--'); UPDATE catalog_offers SET a = 1\")"),
+    # D2: a dollar-quoted body holding a ' flips it the same way
+    ("db/migrations/900_x.sql", "INSERT INTO t (a, b) VALUES ($q$it's$q$, '--'); UPDATE catalog_offers SET a = 1;\n"),
+    # T1: an f-string piece that starts inside a literal ('{a}')
+    ("services/x.py", "db.execute(f\"INSERT INTO t (a, b) VALUES ('{a}', '--'); UPDATE catalog_offers SET a = 1\")"),
+    # T3: a +-joined piece that starts inside a literal
+    ("services/x.py", "db.execute(\"INSERT INTO t (a, b) VALUES ('\" + a + \"', '--'); UPDATE catalog_offers SET a = 1\")"),
+    # --word read as a flag hides SET on the next line: in a .sql file and in a string
+    ("db/migrations/900_x.sql", "UPDATE catalog_offers --note\nSET a = 1;\n"),
+    ("services/x.py", "db.execute('UPDATE catalog_offers --note\\n SET a = 1')"),
+    # an empty heredoc before the heredoc that holds the write
+    ("scripts/x.sh", "cat <<EOF\nEOF\npsql <<EOF\nUPDATE catalog_offers -- why\nSET a = 1;\nEOF\n"),
+]
+
+
+@pytest.mark.parametrize("rel,source", _MISREAD_CASES)
+def test_a_misread_literal_or_flag_cannot_hide_a_writer(rel, source):
+    assert scan_source(rel, source)[0] == {"catalog_offers"}, source
+
+
+def test_the_misread_cases_really_are_misread_by_the_strip_alone():
+    """Proves each case above exercises the fallback: the comment-stripped reading alone loses the write,
+    and the raw or --word reading finds it."""
+    pattern = _TABLE_PATTERNS["catalog_offers"]
+    for rel, source in _MISREAD_CASES[:7]:
+        if rel.endswith(".py") and "{a}" in source:
+            continue  # one f-string token in Python 3.11: no split there, kept as a guard for 3.12
+        stripped = _collapse(_prepare(rel, source))
+        assert not any(p.search(stripped) for p in pattern), source
+
+
+def test_an_empty_heredoc_has_no_span_and_the_next_one_is_exact():
+    source = _MISREAD_CASES[-1][1]
+    assert [source[a:b] for a, b in _shell_sql_spans(source)] == ["UPDATE catalog_offers -- why\nSET a = 1;"]
