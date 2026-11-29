@@ -65,6 +65,7 @@ are never logged, echoed in an error or stored.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -90,6 +91,10 @@ MAX_STRING = 2000
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_LOC_SEGMENT = 64
 REQUEST_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"  # middleware/synthetic_call._BODY_ID_RE
+PLATFORM_LOOKUP_TIMEOUT = "platform_lookup_timeout"
+#: The client-side bound on the platform read waits this much past the server's statement_timeout,
+#: so the server's cancel normally lands first; inside rj.DEADLINE_MARGIN_MS.
+CLIENT_LOOKUP_GRACE_S = 0.03
 
 router = APIRouter(prefix="/internal/identity/v1", tags=["internal-identity-judge"])
 
@@ -251,18 +256,35 @@ async def judge(request: Request, started: float = Depends(_started_at),
 
     # the backend's own record of each pivota_catalog listing's platform: one batched read, none at
     # all when no such listing carries a product id (shopify_door and shopify_global_catalog never)
+    # The read runs inside the request's deadline (less the response margin). Postgres bounds it
+    # itself (SET LOCAL statement_timeout sized to the time left, in lookup_stored_platforms), so the
+    # statement stops on the server and its connection returns usable; the client wait_for, a little
+    # later (still inside the response margin), is only the last resort. Out of time, or a read
+    # slower than the time left, is a failed lookup and those sides are refused.
+    deadline = rj.deadline_at(started, body.deadline_ms)
     ids = catalog_product_ids(body)
     platforms: Dict[str, str] = {}
     lookup_failed = False
+    lookup = "none"
     if ids:
-        try:
-            platforms = await rj.lookup_stored_platforms(ids)
-        except Exception as exc:  # noqa: BLE001 -- those sides are refused, never guessed
-            lookup_failed = True
-            logger.warning(f"{rj.LOG_EVENT}: platform lookup failed: {type(exc).__name__}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            lookup_failed, lookup = True, PLATFORM_LOOKUP_TIMEOUT
+        else:
+            try:
+                platforms = await asyncio.wait_for(rj.lookup_stored_platforms(ids, deadline=deadline),
+                                                   timeout=remaining + CLIENT_LOOKUP_GRACE_S)
+                lookup = "ok"
+            except (asyncio.TimeoutError, rj.PlatformLookupTimeout):
+                lookup_failed, lookup = True, PLATFORM_LOOKUP_TIMEOUT
+            except Exception as exc:  # noqa: BLE001 -- those sides are refused, never guessed
+                lookup_failed, lookup = True, "platform_lookup_failed"
+                logger.warning(f"{rj.LOG_EVENT}: platform lookup failed: {type(exc).__name__}")
+        if lookup == PLATFORM_LOOKUP_TIMEOUT:
+            logger.warning(f"{rj.LOG_EVENT}: {PLATFORM_LOOKUP_TIMEOUT}")
     looked_up = time.monotonic()
-    run = await judge_.run(pair_views(body, platforms, lookup_failed=lookup_failed),
-                           deadline=rj.deadline_at(started, body.deadline_ms))
+    run = await judge_.run(pair_views(body, platforms, lookup_failed=lookup_failed), deadline=deadline)
+    run = {**run, "platform_lookup": lookup}
     stages = {"parse_ms": int(round((parsed - started) * 1000)),
               "platform_lookup_ms": int(round((looked_up - parsed) * 1000)), **run["stages_ms"]}
     rj.log_call(request_id=body.request_id, mode_=mode, run=run, models=judge_.models, stages_ms=stages)

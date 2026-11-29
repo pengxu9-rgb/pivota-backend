@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Dict, Optional
 
 import httpx
@@ -39,6 +40,7 @@ KEYS = {GATEWAY_KEY: GATEWAY_AGENT, PARTNER_KEY: PARTNER_AGENT}
 SENTINEL_TITLE = "Sentinelword Glow Serum 30ml"
 LOOKUPS: list = []
 STORED: Dict[str, Any] = {}
+REAL_LOOKUP = rj.lookup_stored_platforms  # before the client fixture replaces it
 SENTINEL_HOST = "sentinelhost-a.invalid"
 
 
@@ -109,7 +111,7 @@ async def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(agent_auth, "check_daily_quota", quota)
     monkeypatch.setattr(agent_auth, "update_agent_stats", stats)
 
-    async def no_records(ids, **_):
+    async def no_records(ids, **_kw):
         LOOKUPS.append(sorted(ids))
         if STORED.get("fail"):
             raise RuntimeError("db down")
@@ -565,3 +567,87 @@ def test_every_loc_segment_is_capped():
     fields = route._invalid_fields(Fake())
     assert fields == [{"loc": "anchor." + "k" * route.MAX_LOC_SEGMENT + ".3", "type": "t" * route.MAX_LOC_SEGMENT},
                       {"loc": "anchor.<extra>", "type": "extra_forbidden"}]
+
+
+
+# --- the platform read runs inside the deadline -----------------------------------------------
+
+SCORED_CATALOG = dict(source="pivota_catalog", host="store-s.invalid", url="https://store-s.invalid/products/p",
+                      image_url="https://cdn.shopify.com/s/files/1/p.jpg?v=123", product_id="pd-slow")
+
+
+def _slow_lookup(monkeypatch, delay, reads):
+    async def slow_fetch_all(sql, values):
+        reads.append(1)
+        await asyncio.sleep(delay)
+        return [{"product_key": "pd-slow", "source_product_id": "x", "platform": "shopify"}]
+
+    async def lookup(ids, **kw):
+        assert "deadline" in kw  # the route passes its deadline down to the server-side bound
+        return await REAL_LOOKUP(ids, fetch_all=slow_fetch_all)
+
+    monkeypatch.setattr(rj, "lookup_stored_platforms", lookup)
+
+
+async def test_a_slow_platform_read_is_cut_at_the_deadline_and_its_sides_refused(client, agents, monkeypatch, caplog):
+    real = agent_auth.get_agent_by_key
+
+    async def slowish(api_key, metrics_out=None):
+        await asyncio.sleep(0.1)
+        return await real(api_key, metrics_out)
+
+    monkeypatch.setattr(agent_auth, "get_agent_by_key", slowish)
+    reads = []
+    _slow_lookup(monkeypatch, 5, reads)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await asyncio.wait_for(post(client, body(deadline_ms=600, candidates=[listing(**SCORED_CATALOG),
+                                                                                    listing(host="store-b.invalid")])), 5)
+    elapsed = time.monotonic() - started
+    assert elapsed <= 0.6 + rj.DEADLINE_MARGIN_MS / 1000  # the client's deadline plus the margin
+    out = res.json()
+    # the catalog side is refused; the read used the request's time, so the other pair has none left
+    assert [r["reasons"] for r in out["results"]] == [["source_terms"], ["deadline"]] and reads == [1]
+    msgs = [r.getMessage() for r in caplog.records if r.name in (rj.logger.name, route.logger.name)]
+    line = json.loads([m for m in msgs if m.startswith("{")][0])
+    assert line["platform_lookup"] == "platform_lookup_timeout"
+    assert any(m.endswith("platform_lookup_timeout") for m in msgs if not m.startswith("{"))
+
+
+async def test_no_time_left_skips_the_platform_read(client, agents, monkeypatch):
+    real = agent_auth.get_agent_by_key
+
+    async def slow(api_key, metrics_out=None):
+        await asyncio.sleep(0.2)
+        return await real(api_key, metrics_out)
+
+    monkeypatch.setattr(agent_auth, "get_agent_by_key", slow)
+    reads = []
+    _slow_lookup(monkeypatch, 0, reads)
+    res = await post(client, body(deadline_ms=200, candidates=[listing(**SCORED_CATALOG)]))
+    assert res.json()["results"][0]["reasons"] == ["source_terms"] and reads == []
+
+
+async def test_a_quick_platform_read_is_used_and_logged_ok(client, agents, monkeypatch, caplog):
+    reads = []
+    _slow_lookup(monkeypatch, 0, reads)
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await post(client, body(candidates=[listing(**dict(SCORED_CATALOG, image_url="https://img.x.invalid/p.jpg"))]))
+    assert res.json()["results"][0]["reasons"] == ["unknown:image"] and reads == [1]  # stored shopify decides
+    line = json.loads([r.getMessage() for r in caplog.records if r.name == rj.logger.name][0])
+    assert line["platform_lookup"] == "ok"
+
+
+async def test_a_deadline_passed_by_a_hair_still_skips_the_read(client, agents, monkeypatch):
+    """Inside the client grace (30 ms) but past the deadline: no read is started at all."""
+    real = agent_auth.get_agent_by_key
+
+    async def slow(api_key, metrics_out=None):
+        await asyncio.sleep(0.126)  # two lookups: just past the 250 ms the deadline leaves
+        return await real(api_key, metrics_out)
+
+    monkeypatch.setattr(agent_auth, "get_agent_by_key", slow)
+    reads = []
+    _slow_lookup(monkeypatch, 0, reads)
+    res = await post(client, body(deadline_ms=300, candidates=[listing(**SCORED_CATALOG)]))
+    assert res.json()["results"][0]["reasons"] == ["source_terms"] and reads == []

@@ -612,18 +612,57 @@ def interpret_platform_rows(product_ids: Sequence[str], rows: Sequence[Mapping[s
     return out
 
 
-async def lookup_stored_platforms(product_ids: Sequence[str], *, fetch_all: Any = None) -> Dict[str, str]:
+class PlatformLookupTimeout(RuntimeError):
+    """The platform read ran out of the request's time (the server cancelled it, or none was left)."""
+
+
+def _supports_statement_timeout(db: Any) -> bool:
+    url = str(getattr(db, "url", "") or "").strip().lower()
+    return url.startswith("postgres") and hasattr(db, "transaction") and hasattr(db, "execute")
+
+
+def _is_server_cancel(exc: BaseException) -> bool:
+    """Postgres cancelled the statement (SQLSTATE 57014, asyncpg's QueryCanceledError)."""
+    return getattr(exc, "sqlstate", None) == "57014" or type(exc).__name__ == "QueryCanceledError"
+
+
+async def lookup_stored_platforms(product_ids: Sequence[str], *, fetch_all: Any = None, db: Any = None,
+                                  deadline: Optional[float] = None,
+                                  clock: Callable[[], float] = time.monotonic) -> Dict[str, str]:
     """The backend's record of each product id's platform (catalog_products.platform), in one read.
-    No ids: no read. Raises on a failed read (the caller refuses those sides)."""
+    No ids: no read. Raises on a failed read (the caller refuses those sides).
+
+    BOUNDED ON THE SERVER. On Postgres the read runs in one transaction under
+    `SET LOCAL statement_timeout` sized to the time left until `deadline` (at least 1 ms), as
+    services/offers_partner_input does: Postgres itself stops a slow read, so it never keeps running
+    on the server holding a pooled connection after the request gave up, and the connection goes
+    back to the pool usable (a client-side cancel can poison it: see db/database.py). A server
+    cancel, or no time left, is PlatformLookupTimeout. `fetch_all` (tests) and a non-Postgres
+    database read as they are."""
     ids = sorted({str(p) for p in product_ids if isinstance(p, str) and p})
     if not ids:
         return {}
-    if fetch_all is None:
-        from db.database import database
-
-        fetch_all = database.fetch_all
     sql, values = platform_lookup_query(ids)
-    rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in await fetch_all(sql, values)]
+    if fetch_all is not None:
+        raw = await fetch_all(sql, values)
+    else:
+        if db is None:
+            from db.database import database as db
+        if deadline is not None and _supports_statement_timeout(db):
+            ms = int((deadline - clock()) * 1000)
+            if ms < 1:
+                raise PlatformLookupTimeout("no time left")
+            try:
+                async with db.transaction():
+                    await db.execute(f"SET LOCAL statement_timeout = '{max(1, ms)}ms'")
+                    raw = await db.fetch_all(sql, values)
+            except Exception as exc:
+                if _is_server_cancel(exc):
+                    raise PlatformLookupTimeout("cancelled by the server") from exc
+                raise
+        else:
+            raw = await db.fetch_all(sql, values)
+    rows = [dict(r._mapping) if hasattr(r, "_mapping") else dict(r) for r in raw]
     return interpret_platform_rows(ids, rows)
 
 
@@ -967,6 +1006,7 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
             "models": dict(models), "pairs": len(run.get("results") or []), "calls": run.get("calls", 0),
             "partner_anchor_pairs": int(run.get("partner_anchor_pairs") or 0),
             "by_view_version": dict(run.get("by_view_version") or {}),
+            "platform_lookup": str(run.get("platform_lookup") or "none"),
             "by_verdict": by_verdict, "by_reason": dict(sorted(by_reason.items())),
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}
     logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))

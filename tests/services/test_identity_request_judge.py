@@ -1417,3 +1417,72 @@ def test_latency_refuses_a_run_over_max_calls(tmp_path, capsys):
                    "--max-calls", "0"], post=_never_post)
     assert rc == 2
     capsys.readouterr()
+
+
+# --- the platform read is bounded on the server ------------------------------------------------
+
+class _FakePg:
+    """A Postgres-shaped database: records statements; fetch_all answers, or fails like a cancel."""
+
+    url = "postgresql://scratch.invalid/irj"
+
+    def __init__(self, fail=None):
+        self.statements, self.fail, self.in_tx = [], fail, False
+
+    def transaction(self):
+        db = self
+
+        class Tx:
+            async def __aenter__(self):
+                db.in_tx = True
+                db.statements.append("BEGIN")
+
+            async def __aexit__(self, *exc):
+                db.in_tx = False
+                db.statements.append("ROLLBACK" if exc[0] else "COMMIT")
+
+        return Tx()
+
+    async def execute(self, sql):
+        self.statements.append(sql)
+
+    async def fetch_all(self, sql, values):
+        self.statements.append(("SELECT", self.in_tx))
+        if self.fail:
+            raise self.fail
+        return [{"product_key": "k1", "source_product_id": "s1", "platform": "shopify"}]
+
+
+class _QueryCanceled(Exception):
+    sqlstate = "57014"
+
+
+async def test_the_read_runs_under_a_statement_timeout_sized_to_the_time_left():
+    db = _FakePg()
+    got = await rj.lookup_stored_platforms(["k1"], db=db, deadline=100.25, clock=lambda: 100.0)
+    assert got == {"k1": "shopify"}
+    assert db.statements == ["BEGIN", "SET LOCAL statement_timeout = '250ms'", ("SELECT", True), "COMMIT"]
+
+
+async def test_a_server_cancel_is_a_lookup_timeout():
+    db = _FakePg(fail=_QueryCanceled("canceling statement due to statement timeout"))
+    with pytest.raises(rj.PlatformLookupTimeout):
+        await rj.lookup_stored_platforms(["k1"], db=db, deadline=100.25, clock=lambda: 100.0)
+    assert db.statements[-1] == "ROLLBACK"
+
+
+async def test_no_time_left_makes_no_read_and_other_errors_pass_through():
+    db = _FakePg()
+    with pytest.raises(rj.PlatformLookupTimeout):
+        await rj.lookup_stored_platforms(["k1"], db=db, deadline=100.0005, clock=lambda: 100.0)
+    assert db.statements == []
+    db = _FakePg(fail=RuntimeError("other"))
+    with pytest.raises(RuntimeError):
+        await rj.lookup_stored_platforms(["k1"], db=db, deadline=101.0, clock=lambda: 100.0)
+
+
+async def test_a_non_postgres_database_reads_without_a_statement_timeout():
+    db = _FakePg()
+    db.url = "sqlite+aiosqlite:///./x.db"
+    assert await rj.lookup_stored_platforms(["k1"], db=db, deadline=101.0) == {"k1": "shopify"}
+    assert db.statements == [("SELECT", False)]
