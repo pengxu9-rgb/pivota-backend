@@ -161,10 +161,34 @@ def _runner():
     return module
 
 
-def _run_runner(url: str, *args: str):
-    """(exit code, printed lines, the DONE summary) of one runner invocation."""
+#: Every runner call is bounded twice, so a runner that ignored a part's mode (its SET LOCALs then no-ops) cannot hang
+#: this module: the connection's own session lock_timeout and statement_timeout (libpq `options`), and a wall clock
+#: on the thread it runs in.
+_RUNNER_SESSION_OPTIONS = "-c lock_timeout=20s -c statement_timeout=120s"
+_RUNNER_WALL_SECONDS = 90
+
+
+def _with_options(url: str, options: str) -> str:
+    from urllib.parse import quote
+
+    return f"{url}{'&' if '?' in url else '?'}options={quote(options)}"
+
+
+def _run_runner(url: str, *args: str, role: Optional[str] = None):
+    """(exit code, printed lines, the DONE summary) of one runner invocation, bounded (see above). `role`: the
+    session runs as that role (libpq `options` -c role=...), as an applying role without some grant option would."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+    options = _RUNNER_SESSION_OPTIONS + (f" -c role={role}" if role else "")
     lines: List[str] = []
-    code = _runner().run(list(args), out=lines.append, url=url)
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_runner().run, list(args), out=lines.append, url=_with_options(url, options))
+    try:
+        code = future.result(timeout=_RUNNER_WALL_SECONDS)
+    except FutureTimeout:
+        raise AssertionError(f"the runner did not finish in {_RUNNER_WALL_SECONDS} s: " + "\n".join(lines))
+    finally:
+        pool.shutdown(wait=False)
     done = json.loads(lines[-1].split(" ", 1)[1])
     return code, lines, done
 
@@ -1006,20 +1030,39 @@ async def _as_role(db, role: str, body):
         return await body()
 
 
+def _roles(raw, *names: str) -> None:
+    with raw.cursor() as cur:
+        for role in names:
+            cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+            cur.execute(f'CREATE ROLE "{role}" NOLOGIN')
+
+
+def _drop_roles(raw, *names: str) -> None:
+    with raw.cursor() as cur:
+        for role in names:
+            cur.execute(f"SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+            if cur.fetchone():
+                cur.execute(f'DROP OWNED BY "{role}"')
+                cur.execute(f'DROP ROLE "{role}"')
+
+
 async def test_a_role_that_only_writes_the_catalog_tables_can_write_with_marking_off_and_on(pg, private):
     """The triggers run as the writing role. A role with only INSERT/SELECT/UPDATE on the three tables (a gateway
-    role) was refused on a plain insert, marking off: part 5 grants what the trigger bodies read and write, and
-    part 7 refuses the apply while a writing role lacks it."""
-    writer, late = f"seller_m2_w_{os.getpid()}", f"seller_m2_late_{os.getpid()}"
+    role) writes with marking off before part 5 ever saw it (the settings are PUBLIC-readable), is refused with
+    marking on until part 5 runs, and part 7 refuses the apply while it lacks a grant."""
+    pid = os.getpid()
+    writer, late = f"seller_m2_w_{pid}", f"seller_m2_late_{pid}"
     raw = private.raw()
     try:
+        _roles(raw, writer, late)
         with raw.cursor() as cur:
-            for role in (writer, late):
-                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
-                cur.execute(f'CREATE ROLE "{role}" NOLOGIN')
             cur.execute(f'GRANT SELECT, INSERT, UPDATE ON external_product_seeds, catalog_offers, catalog_products '
                         f'TO "{writer}"')
         await _marking(pg, False)
+        keys_off = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
+        assert await _marks(pg, keys_off) == {t: None for t in keys_off}, "marking off: only the settings are read"
+        await _marking(pg, True)
+        rid = await _record(pg)
         with pytest.raises(Exception) as caught:
             await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
         assert "permission denied for table seller_admission" in str(caught.value), str(caught.value)
@@ -1027,10 +1070,6 @@ async def test_a_role_that_only_writes_the_catalog_tables_can_write_with_marking
         assert code == 1 and done["failed_part"] == "7-verify" and writer in done["error"], lines
         code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
         assert code == 0, lines
-        keys_off = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
-        assert await _marks(pg, keys_off) == {t: None for t in keys_off}
-        await _marking(pg, True)
-        rid = await _record(pg)
         keys_on = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
         assert await _marks(pg, keys_on) == {t: rid for t in keys_on}, "marked, the queue written, as the role"
         assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") >= 1
@@ -1040,12 +1079,126 @@ async def test_a_role_that_only_writes_the_catalog_tables_can_write_with_marking
         code, _, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
         assert code == 1 and late in done["error"] and writer not in done["error"]
         assert _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")[0] == 0
+        assert await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()") == []
     finally:
-        with raw.cursor() as cur:
-            for role in (writer, late):
-                cur.execute(f'DROP OWNED BY "{role}"')
-                cur.execute(f'DROP ROLE IF EXISTS "{role}"')
+        _drop_roles(raw, writer, late)
         raw.close()
+
+
+async def test_a_column_level_writer_and_an_offer_writer_without_products_are_found_and_granted(pg, private):
+    """A role with INSERT on some COLUMNS of the seeds (has_table_privilege does not see it) and a role that writes
+    offers but cannot read catalog_products (the offer trigger reads an offer's brand there): both are refused with
+    marking on, both are listed by seller_exclusion_grants_missing(), and part 5 makes both work."""
+    import services.catalog_enrichment_agent.apply as apply_mod
+
+    pid = os.getpid()
+    columns, offers = f"seller_m2_col_{pid}", f"seller_m2_off_{pid}"
+    raw = private.raw()
+    try:
+        _roles(raw, columns, offers)
+        with raw.cursor() as cur:
+            cur.execute(f'GRANT INSERT (id, market, destination_url, domain, price_currency, seed_data) '
+                        f'ON external_product_seeds TO "{columns}"')
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON catalog_offers TO "{offers}"')
+        rid = await _record(pg)
+        plan = _plan()
+
+        async def seed_insert():
+            await pg.execute("INSERT INTO external_product_seeds (id, market, destination_url, domain, price_currency, "
+                             "seed_data) VALUES (:i, 'US', :u, :d, 'USD', CAST(:s AS JSONB))",
+                             {"i": f"m2col-{uuid.uuid4().hex[:8]}", "u": f"https://{DOMAIN}/p", "d": DOMAIN,
+                              "s": json.dumps({"brand": BRAND})})
+
+        async def offer_upsert():
+            await pg.execute(apply_mod._OFFER_UPSERT_SQL, _bound(apply_mod._OFFER_UPSERT_SQL, plan["offers"][0]))
+
+        for role, body in ((columns, seed_insert), (offers, offer_upsert)):
+            with pytest.raises(Exception) as caught:
+                await _as_role(pg, role, body)
+            assert "permission denied" in str(caught.value), (role, str(caught.value))
+        missing = {(r["role_name"], r["object_name"], r["privilege"])
+                   for r in await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()")}
+        assert (columns, "seller_admissions", "SELECT") in missing
+        assert (offers, "seller_admissions", "SELECT") in missing
+        assert (offers, "catalog_products", "SELECT") in missing
+        assert not any(role == columns and obj == "catalog_products" for role, obj, _ in missing)
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
+        assert code == 0, lines
+        await _as_role(pg, columns, seed_insert)
+        await _as_role(pg, offers, offer_upsert)
+        assert await _mark(pg, "catalog_offers", plan["offers"][0]["offer_id"]) == rid, "every brand: no product needed"
+        assert await pg.fetch_val("SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id = :r",
+                                  {"r": rid}) == 1
+    finally:
+        _drop_roles(raw, columns, offers)
+        raw.close()
+
+
+async def test_when_public_writes_a_table_public_gets_the_triggers_grants_so_a_later_role_works(pg, private):
+    """PUBLIC holding INSERT on the seeds makes every role a writer, including roles created after the apply: part 5
+    then grants the rest to PUBLIC too, and a role created afterwards writes with marking on."""
+    later = f"seller_m2_pub_{os.getpid()}"
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            cur.execute("GRANT SELECT, INSERT ON external_product_seeds TO PUBLIC")
+        missing = {(r["role_name"], r["object_name"], r["privilege"])
+                   for r in await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()")}
+        assert ("PUBLIC", "seller_admissions", "SELECT") in missing
+        assert ("PUBLIC", "seller_admission_settings", "SELECT") not in missing, "part 5 already gave PUBLIC that"
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
+        assert code == 0, lines
+        _roles(raw, later)  # created after the grants: it holds nothing of its own
+        rid = await _record(pg)
+
+        async def seed_insert():
+            await pg.execute("INSERT INTO external_product_seeds (id, market, destination_url, domain) "
+                             "VALUES (:i, 'US', :u, :d)",
+                             {"i": f"m2pub-{uuid.uuid4().hex[:8]}", "u": f"https://{DOMAIN}/p", "d": DOMAIN})
+
+        await _as_role(pg, later, seed_insert)
+        assert await pg.fetch_val("SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id = :r",
+                                  {"r": rid}) == 1
+    finally:
+        _drop_roles(raw, later)
+        with raw.cursor() as cur:
+            cur.execute("REVOKE SELECT, INSERT ON external_product_seeds FROM PUBLIC")
+            cur.execute("REVOKE SELECT ON seller_admissions FROM PUBLIC")
+        raw.close()
+
+
+async def test_part_5_stops_the_apply_when_a_grant_only_warns(pg, private):
+    """The applying role holds no grant option on catalog_products, so its GRANT to an offer writer only WARNS. Part
+    5 must then fail, before part 6 creates any trigger, and the runner must print the warning."""
+    pid = os.getpid()
+    applier, offers = f"seller_m2_apply_{pid}", f"seller_m2_off2_{pid}"
+    raw = private.raw()
+    try:
+        _roles(raw, applier, offers)
+        with raw.cursor() as cur:
+            cur.execute(f'GRANT SELECT ON seller_admissions, seller_admission_settings TO "{applier}" WITH GRANT OPTION')
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON seller_exclusion_remark_queue TO "{applier}" '
+                        f'WITH GRANT OPTION')
+            cur.execute(f'GRANT SELECT ON catalog_products TO "{applier}"')  # no grant option
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON catalog_offers TO "{offers}"')
+            for statement in _part("6-triggers"):  # back to between parts 4 and 5: no trigger yet
+                if statement.lstrip().startswith("DROP TRIGGER"):
+                    cur.execute(statement)
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
+            assert cur.fetchone() == (0,)
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants", role=applier)
+        assert code == 1 and done["failed_part"] == "5-grants", lines
+        assert f"{offers} needs SELECT on catalog_products" in done["error"]
+        assert any(line.startswith("NOTICE 5-grants:") and "no privileges were granted" in line for line in lines), lines
+        assert done["notices"]["5-grants"]
+        with raw.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
+            assert cur.fetchone() == (0,), "part 6 never ran"
+    finally:
+        _drop_roles(raw, offers, applier)  # the writer first: some of its grants are the applier's
+        raw.close()
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants")
+        assert code == 0, lines
 
 
 # ── the runner ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -1085,7 +1238,9 @@ def test_the_runner_stops_at_a_failed_part_and_resumes_from_it(private):
         elapsed = time.perf_counter() - start
         assert code == 1 and done["failed_part"] == "1b-offers-column", lines
         assert done["parts"] == ["1a-seeds-column"] and "--from-part 1b-offers-column" in done["resume"]
-        assert elapsed < 15, "the lock wait is bounded"
+        # The part's own SET LOCAL lock_timeout (3 s) ended the wait, inside its transaction: not the session's 20 s,
+        # which is all that would bound it if the part ran as autocommit statements (SET LOCAL a no-op there).
+        assert elapsed < 8, f"the part's own lock_timeout did not bound the wait ({elapsed:.1f} s)"
         with raw.cursor() as cur:
             cur.execute("SELECT table_name FROM information_schema.columns "
                         "WHERE column_name = 'excluded_by_admission_id' ORDER BY 1")
@@ -1140,10 +1295,13 @@ async def test_the_drain_skips_a_product_a_live_writer_holds_instead_of_waiting(
         with writer.cursor() as cur:
             cur.execute("UPDATE catalog_offers SET currency = currency WHERE product_key = %s", (product,))
         writer.commit()
-        # The other order: the writer holds an offer first.
+        # The other order: the writer holds an offer first. The drain does not wait for it at all (NOWAIT), not
+        # even for its own lock_timeout: a bounded wall time, well under the 3 s a wait would take.
         with writer.cursor() as cur:
             cur.execute("UPDATE catalog_offers SET availability = availability WHERE offer_id = %s", (offer,))
+        start = time.perf_counter()
         out = await asyncio.wait_for(backmark.drain_remark_queue(apply=True, db=pg), timeout=8)
+        assert time.perf_counter() - start < 1.5, "the drain waited for the writer's lock"
         assert out["drained"] == 0 and out["skipped_busy"] == 1 and out["left_in_queue"] == 1, out
         writer.commit()
     finally:
@@ -1215,13 +1373,21 @@ async def test_the_registrable_domain_length_guards_in_sql(pg):
 
     host_253 = "x" * 249 + ".com"
     url_2048 = "https://examplestore.test/" + "p" * (2048 - len("https://examplestore.test/"))
-    for value in (host_253, "x" * 250 + ".com", "https://www." + host_253 + "/", url_2048, url_2048 + "p"):
+    long_url = "https://www.examplestore.test/products/" + "p" * 500_000 + "?q=" + "@" * 1000
+    long_netloc = "https://" + "u" * 1100 + "@examplestore.test:443/"  # short host, extracted over 1024
+    for value in (host_253, "x" * 250 + ".com", "https://www." + host_253 + "/", url_2048, url_2048 + "p",
+                  long_url, long_netloc):
         got = await pg.fetch_val("SELECT seller_registrable_domain(CAST(:v AS TEXT))", {"v": value})
         assert got == code_copy(value), value[:40]
+    assert code_copy(long_url) == "examplestore.test" and code_copy(long_netloc) is None
     start = time.perf_counter()
     for size in (64_000, 500_000, 5_000_000):
         assert await pg.fetch_val("SELECT seller_registrable_domain(repeat('a', :n) || '.com')", {"n": size}) is None
-    assert time.perf_counter() - start < 2.0, "no work before the input guard"
+        assert await pg.fetch_val("SELECT seller_registrable_domain('https://' || repeat('a.', :n) || 'com/')",
+                                  {"n": size // 2}) is None
+        assert await pg.fetch_val("SELECT seller_registrable_domain('https://examplestore.test/' || repeat('p', :n))",
+                                  {"n": size}) == "examplestore.test", "a long URL with a short host keeps its key"
+    assert time.perf_counter() - start < 3.0, "linear: no step reads past the extracted-host guard"
     cases = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text("utf-8"))["domains"]
     for case in cases:
         got = await pg.fetch_val("SELECT seller_registrable_domain(CAST(:raw AS TEXT))", {"raw": case["raw"]})

@@ -733,14 +733,29 @@ async def run_backmark(
 # ── the brand re-mark queue ────────────────────────────────────────────────────────────────────────────────────
 
 
+#: SQLSTATE lock_not_available: what FOR UPDATE NOWAIT raises when a writer holds the row.
+LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _sqlstate(exc: BaseException) -> Optional[str]:
+    """The SQLSTATE of a driver error (asyncpg: `sqlstate`; psycopg: `pgcode`), through its causes."""
+    seen = 0
+    while exc is not None and seen < 5:
+        code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if code:
+            return str(code)
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return None
+
+
 async def _remark_one(db: Any, product_key: str) -> int:
     """Inside the caller's transaction, after the queue row is claimed: re-mark the product's offers."""
     if _db_core.IS_POSTGRES:
         try:
             async with db.transaction():  # a savepoint: a NOWAIT refusal rolls back only this
                 await db.fetch_all(_QUEUE_LOCK_OFFERS_SQL_POSTGRES, {"pk": product_key})
-        except Exception as exc:  # noqa: BLE001 - only a lock that is not available is "busy"
-            if "lock" in f"{type(exc).__name__} {exc}".lower():
+        except Exception as exc:  # noqa: BLE001 - only lock_not_available (SQLSTATE 55P03) is "busy"
+            if _sqlstate(exc) == LOCK_NOT_AVAILABLE:
                 raise _Busy() from exc
             raise
         return len(await db.fetch_all(_QUEUE_REMARK_SQL_POSTGRES, {"pk": product_key}))

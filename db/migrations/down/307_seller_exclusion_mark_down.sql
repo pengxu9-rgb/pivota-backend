@@ -3,8 +3,8 @@
 -- itself: each part one transaction under SET LOCAL lock_timeout (a part that times out rolls back alone and is
 -- retried from that part). DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is otherwise
 -- changed. Nothing serves from the mark in phase 1 (P4 reads it), so serving is unchanged. Dropping a column drops
--- its partial index and its foreign key with it. It leaves part 5's grants (SELECT on two tables 303 owns, and on
--- catalog_products) and the length guards on seller_registrable_domain_step in place: they refuse only inputs no
+-- its partial index and its foreign key with it. It leaves part 5's grants (SELECT on two tables 303 owns, SELECT on
+-- the settings to PUBLIC, and SELECT on catalog_products) and the length guards on seller_registrable_domain_step in place: they refuse only inputs no
 -- seller has, and 303's own down file removes the function.
 
 -- @part 1-triggers-and-functions transaction
@@ -43,6 +43,8 @@ DROP FUNCTION IF EXISTS seller_exclusion_offer_market(text);
 DROP FUNCTION IF EXISTS seller_exclusion_seed_market(text, jsonb);
 DROP FUNCTION IF EXISTS seller_exclusion_seed_brand(jsonb);
 DROP FUNCTION IF EXISTS seller_exclusion_domain_key(text[]);
+DROP FUNCTION IF EXISTS seller_exclusion_grants_missing();
+DROP FUNCTION IF EXISTS seller_exclusion_public_holds(text, text[]);
 
 DROP TABLE IF EXISTS seller_exclusion_backmark_runs;
 DROP TABLE IF EXISTS seller_exclusion_remark_queue;

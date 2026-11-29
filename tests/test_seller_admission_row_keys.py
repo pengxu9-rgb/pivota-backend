@@ -163,9 +163,9 @@ def test_the_lookup_copy():
 # ── the length guards (phase 1 P3 review) ──────────────────────────────────────────────────────────────────────
 
 M303 = _REPO / "db/migrations/303_seller_admissions.sql"
-_GUARD_INPUT = ("BEGIN\n    v := rtrim(btrim(p_value, ws), '.');",
-                "BEGIN\n    IF length(p_value) > 2048 THEN\n        RETURN NULL;\n    END IF;\n"
-                "    v := rtrim(btrim(p_value, ws), '.');")
+_GUARD_EXTRACTED = ("    v := regexp_replace(v, '^.*@', '');\n",
+                    "    IF length(v) > 1024 THEN\n        RETURN NULL;\n    END IF;\n"
+                    "    v := regexp_replace(v, '^.*@', '');\n")
 _GUARD_HOST = ("    IF left(v, 4) = 'www.' THEN\n        v := substr(v, 5);\n    END IF;\n",
                "    IF left(v, 4) = 'www.' THEN\n        v := substr(v, 5);\n    END IF;\n"
                "    IF length(v) > 253 THEN\n        RETURN NULL;\n    END IF;\n")
@@ -177,21 +177,39 @@ def _step_function(text: str) -> str:
 
 
 def test_307s_registrable_domain_step_is_303s_with_exactly_the_two_length_guards():
-    """307 replaces 303's function (303 may already be applied when 307 is): the same text, the two guards added."""
+    """307 replaces 303's function (303 may already be applied when 307 is): the same text, the two guards added: the
+    extracted host capped right after it is cut from the input and before the user-info step, the reduced host at
+    253. The input itself is not capped."""
     original = _step_function(M303.read_text(encoding="utf-8"))
     guarded = _step_function(_between("registrable domain step with guards"))
-    assert original.count(_GUARD_INPUT[0]) == 1 and original.count(_GUARD_HOST[0]) == 1
-    assert guarded == original.replace(*_GUARD_INPUT).replace(*_GUARD_HOST)
+    assert original.count(_GUARD_EXTRACTED[0]) == 1 and original.count(_GUARD_HOST[0]) == 1
+    assert guarded == original.replace(*_GUARD_EXTRACTED).replace(*_GUARD_HOST)
+    assert "length(p_value)" not in guarded, "no cap on the raw input"
 
 
 def test_the_length_guards_match_the_sql_numbers():
     from services.seller_admission import domain
 
-    assert (domain.MAX_INPUT_CHARS, domain.MAX_HOST_CHARS) == (2048, 253)
-    assert "length(p_value) > 2048" in _GUARD_INPUT[1] and "length(v) > 253" in _GUARD_HOST[1]
+    assert (domain.MAX_EXTRACTED_HOST_CHARS, domain.MAX_HOST_CHARS) == (1024, 253)
+    assert "length(v) > 1024" in _GUARD_EXTRACTED[1] and "length(v) > 253" in _GUARD_HOST[1]
 
 
-def test_the_length_guards_bound_the_work_and_the_key():
+def test_the_host_reduction_is_normalize_hosts_on_the_case_file():
+    """seller_host spells out brand_claim_service.normalize_host's steps (to place the guards between them): the same
+    host on every case-file input."""
+    import json
+
+    from services.brand_claim_service import normalize_host
+    from services.seller_admission.domain import seller_host
+
+    cases = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text("utf-8"))["domains"]
+    for case in cases:
+        raw = case["raw"]
+        if isinstance(raw, str):
+            assert seller_host(raw) == (normalize_host(raw.strip().rstrip(".")) or None), case["name"]
+
+
+def test_the_length_guards_bound_the_work_and_keep_long_urls():
     import time
 
     from services.seller_admission.domain import seller_registrable_domain as key
@@ -200,11 +218,14 @@ def test_the_length_guards_bound_the_work_and_the_key():
     assert len(host_253) == 253 and key(host_253) == host_253
     assert key("x" * 250 + ".com") is None, "a host over 253 characters has no key"
     assert key("https://www." + host_253 + "/") == host_253, "'www.' comes off before the host is measured"
-    url_2048 = "https://examplestore.test/" + "p" * (2048 - len("https://examplestore.test/"))
-    assert len(url_2048) == 2048 and key(url_2048) == "examplestore.test"
-    assert key(url_2048 + "p") is None, "an input over 2048 characters has no key"
+    long_url = "https://www.examplestore.test/products/" + "p" * 500_000 + "?q=" + "@" * 1000
+    assert key(long_url) == "examplestore.test", "a long URL with a short host keeps its key"
+    # Over 1024 as cut from the URL, though user info and port come off to a short host: no key.
+    assert key("https://" + "u" * 1100 + "@examplestore.test:443/") is None, "an extracted host over 1024"
+    assert key("https://" + "u" * 900 + "@examplestore.test:443/") == "examplestore.test"
     start = time.perf_counter()
     for size in (64_000, 500_000, 5_000_000):
         assert key("a" * size + ".com") is None
         assert key("https://" + "a." * (size // 2) + "com/") is None
-    assert time.perf_counter() - start < 0.5, "no work before the input guard"
+        assert key("https://examplestore.test/" + "p" * size) == "examplestore.test"
+    assert time.perf_counter() - start < 1.0, "linear: no step reads past the extracted-host guard"

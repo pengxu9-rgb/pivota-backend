@@ -23,6 +23,9 @@ instance 307's grants and verification after a new writing role appears.
     ... --apply --from-part 2b-offers-validate
     ... --apply --only 5-grants --only 7-verify
 
+THE SERVER'S NOTICES are printed for each part (`NOTICE <part>: ...`) and kept in the summary: a GRANT the
+applying role holds no grant option for is only a WARNING, and it must not be lost.
+
 Exit 0 when every part ran (or on a dry run), 1 when a part failed, 2 on a usage error (no parts, an unknown part).
 The last line is `PARTED_MIGRATION_DONE <json>` (DONE_MARKER for scripts/ops/run_oneoff_job.sh).
 """
@@ -124,6 +127,16 @@ def run(argv: Optional[Sequence[str]] = None, *, out: Callable[[str], None] = pr
         return done("dry_run", EXIT_OK)
 
     conn = _connect(url or os.environ["DATABASE_URL"])
+    summary["notices"] = {}
+
+    def flush_notices(part: str) -> None:
+        notices = [n.strip() for n in conn.notices]
+        del conn.notices[:]
+        for notice in notices:
+            out(f"NOTICE {part}: {notice}")
+        if notices:
+            summary["notices"][part] = notices
+
     try:
         for name, mode, statements in parts:
             sets = part_settings(mode, statements, lock_timeout=args.lock_timeout,
@@ -150,10 +163,12 @@ def run(argv: Optional[Sequence[str]] = None, *, out: Callable[[str], None] = pr
                         cur.execute("RESET statement_timeout")
                         cur.execute("RESET lock_timeout")
             except Exception as exc:  # noqa: BLE001 - the part is named and the run stops
+                flush_notices(name)
                 error = f"{type(exc).__name__}: {str(exc).strip().splitlines()[0] if str(exc).strip() else ''}"
                 out(f"PART_FAILED {name}: {error}")
                 resume = f"scripts/ops/apply_parted_migration.py {args.path} --apply --from-part {name}"
                 return done("failed", EXIT_FAILED, failed_part=name, error=error[:500], resume=resume)
+            flush_notices(name)
             summary["parts"].append(name)
             out(f"PART_DONE {name}")
     finally:

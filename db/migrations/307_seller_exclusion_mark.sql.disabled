@@ -78,7 +78,9 @@
 --             A failed build leaves an INVALID index: DROP INDEX CONCURRENTLY it and rerun the part (part 7 says so)
 --   4         functions (and the length guards on 303's seller_registrable_domain_step), the re-mark queue and the
 --             back-mark checkpoint table (new objects only)
---   5         the GRANTS the trigger bodies need, to every role that writes one of the three tables
+--   5         the GRANTS the trigger bodies need, to every role that writes one of the three tables (any column), and
+--             SELECT on the settings to PUBLIC; it ends by RAISING if any grant is still missing, so a GRANT that
+--             only warned (no grant option) stops the apply before part 6 creates a trigger
 --   6         the triggers, in one transaction (SHARE ROW EXCLUSIVE on each table for an instant)
 --   7         the verification: RAISEs unless the three indexes are valid, the three foreign keys validated and every
 --             writing role holds part 5's grants. The apply is complete only when part 7 passes
@@ -93,8 +95,12 @@
 -- grants, and a role created later would need nothing; they are not used because then every writer would run the
 -- whole row-key chain (the domain, brand and market functions and seller_exclusion_for_row) with the owner's
 -- rights, each of those functions would need a pinned search_path to stay safe, and a definer function hides which
--- roles depend on these tables. Part 7 makes a missing grant fail the apply instead. A role given INSERT or UPDATE
--- on one of the three tables later needs parts 5 and 7 run again.
+-- roles depend on these tables. Parts 5 and 7 make a missing grant fail the apply instead. The marking-off path
+-- reads only seller_admission_settings, which PUBLIC may read, so it never breaks; a role given INSERT or UPDATE on
+-- one of the three tables later still needs parts 5 and 7 run again for the marking-on path (unless PUBLIC holds
+-- that INSERT or UPDATE, in which case part 5 granted the rest to PUBLIC too). seller_exclusion_grants_missing()
+-- lists what is missing at any time; phase 1 P9's daily check is to call it. The runner prints the server's
+-- notices for each part, so a GRANT's warning is never lost.
 --
 -- RUNBOOK: TURNING MARKING FROM OFF TO ON. While marking is off nothing maintains the marks, so a row written or
 -- re-pointed in that time keeps whatever mark it had. After marking goes back on, run the back-mark
@@ -187,12 +193,15 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_products_excluded_by_admissio
 
 -- @part 4-functions transaction
 -- THE LENGTH GUARDS on migration 303's seller_registrable_domain_step (phase 1 P3 review): the reduction is quadratic
--- in the input's length (64K characters took 6.4 s; 500K had not finished at 190 s), and it runs inside every write
--- this file's trigger guards. An input longer than 2048 characters returns NULL before any work; a reduced host
--- longer than 253 (DNS's limit) returns NULL. The code copy holds the same numbers at the same points
--- (services/seller_admission/domain.MAX_INPUT_CHARS, MAX_HOST_CHARS). Between the markers: 303's function text with
--- exactly those two guards added, which tests/test_seller_admission_row_keys.py checks against 303. The down file
--- leaves the guarded function in place (it only refuses inputs no seller has).
+-- in the length of what its later steps read (64K characters took 6.4 s; 500K had not finished at 190 s), and it runs
+-- inside every write this file's trigger guards. The host as first cut from the input (a URL's netloc, else the text
+-- before the first '/'), longer than 1024 characters, returns NULL before the user-info step and everything after
+-- it; a reduced host longer than 253 (DNS's limit) returns NULL. The input itself is not capped: an offer whose
+-- only address is a long URL keeps its key, and the steps before the cut are linear. The code copy holds the same
+-- numbers at the same points (services/seller_admission/domain.MAX_EXTRACTED_HOST_CHARS, MAX_HOST_CHARS). Between
+-- the markers: 303's function text with exactly those two guards added, which
+-- tests/test_seller_admission_row_keys.py checks against 303. The down file leaves the guarded function in place
+-- (it only refuses hosts no seller has).
 -- registrable domain step with guards:begin
 CREATE OR REPLACE FUNCTION seller_registrable_domain_step(p_value text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
@@ -228,9 +237,6 @@ DECLARE
     labels int;
     reg text;
 BEGIN
-    IF length(p_value) > 2048 THEN
-        RETURN NULL;
-    END IF;
     v := rtrim(btrim(p_value, ws), '.');
     v := lower(btrim(v, ws) COLLATE "und-x-icu");
     IF strpos(v, '://') > 0 THEN
@@ -251,6 +257,9 @@ BEGIN
         END IF;
     ELSE
         v := split_part(v, '/', 1);
+    END IF;
+    IF length(v) > 1024 THEN
+        RETURN NULL;
     END IF;
     v := regexp_replace(v, '^.*@', '');
     v := split_part(v, ':', 1);
@@ -522,46 +531,96 @@ BEGIN
 END;
 $fn$;
 
+-- ── the grants the trigger bodies need, as data: part 5 grants from it, part 5 and part 7 refuse on it, and phase 1
+-- P9's daily check can call it. One row per (role, object, privilege) missing. A writer is a role (not a pg_*
+-- predefined role, not a superuser) with INSERT or UPDATE on ANY column of one of the three tables
+-- (has_any_column_privilege: a column-level grant is a writer too). Every writer needs SELECT on seller_admissions
+-- and seller_admission_settings; a catalog_products writer also SELECT, INSERT and UPDATE on the re-mark queue (the
+-- enqueue is INSERT ... ON CONFLICT DO UPDATE); a catalog_offers writer also SELECT on catalog_products (an offer's
+-- brand is its product's). Where PUBLIC itself holds INSERT or UPDATE on one of the tables (table- or
+-- column-level), PUBLIC must hold the same objects, so a role created later is covered too: role_name 'PUBLIC'.
+CREATE OR REPLACE FUNCTION seller_exclusion_public_holds(p_table text, p_privileges text[]) RETURNS boolean
+LANGUAGE sql STABLE AS $fn$
+    -- A NULL ACL is the owner's default, which grants PUBLIC nothing on a table.
+    SELECT EXISTS (
+        SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+        WHERE c.oid = to_regclass(p_table) AND c.relacl IS NOT NULL
+          AND a.grantee = 0 AND a.privilege_type = ANY (p_privileges))
+    OR EXISTS (
+        SELECT 1 FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
+        WHERE att.attrelid = to_regclass(p_table) AND att.attnum > 0 AND NOT att.attisdropped
+          AND att.attacl IS NOT NULL AND a.grantee = 0 AND a.privilege_type = ANY (p_privileges))
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_exclusion_grants_missing()
+RETURNS TABLE (role_name text, object_name text, privilege text)
+LANGUAGE sql STABLE AS $fn$
+    WITH writers AS (
+        SELECT r.oid, CAST(r.rolname AS text) AS role_name, w.t AS table_name
+        FROM pg_roles r
+        CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS w(t)
+        WHERE r.rolname NOT LIKE 'pg\_%' AND NOT r.rolsuper
+          AND (has_any_column_privilege(r.oid, w.t, 'INSERT') OR has_any_column_privilege(r.oid, w.t, 'UPDATE'))
+    ),
+    public_writers AS (
+        SELECT w.t AS table_name
+        FROM unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS w(t)
+        WHERE seller_exclusion_public_holds(w.t, ARRAY['INSERT', 'UPDATE'])
+    ),
+    needs(object_name, privilege, for_table) AS (
+        VALUES ('seller_admissions', 'SELECT', '*'),
+               ('seller_admission_settings', 'SELECT', '*'),
+               ('seller_exclusion_remark_queue', 'SELECT', 'catalog_products'),
+               ('seller_exclusion_remark_queue', 'INSERT', 'catalog_products'),
+               ('seller_exclusion_remark_queue', 'UPDATE', 'catalog_products'),
+               ('catalog_products', 'SELECT', 'catalog_offers')
+    )
+    SELECT DISTINCT w.role_name, n.object_name, n.privilege
+    FROM writers w JOIN needs n ON n.for_table IN ('*', w.table_name)
+    WHERE NOT has_table_privilege(w.oid, n.object_name, n.privilege)
+    UNION
+    SELECT DISTINCT 'PUBLIC', n.object_name, n.privilege
+    FROM public_writers p JOIN needs n ON n.for_table IN ('*', p.table_name)
+    WHERE NOT seller_exclusion_public_holds(n.object_name, ARRAY[n.privilege])
+    ORDER BY 1, 2, 3
+$fn$;
+
 -- @part 5-grants transaction
 -- THE TRIGGERS RUN AS THE ROLE THAT WRITES THE ROW (they are not SECURITY DEFINER; the header says why), so every
--- role that may INSERT or UPDATE one of the three tables needs what the trigger bodies read and write: SELECT on
--- seller_admissions and seller_admission_settings (every table), SELECT, INSERT and UPDATE on
--- seller_exclusion_remark_queue (catalog_products: the enqueue is an INSERT ... ON CONFLICT DO UPDATE), and SELECT
--- on catalog_products (catalog_offers: an offer's brand is its product's). Granted here to every such role found in
--- pg_roles, before part 6 creates the triggers, so no writer is refused in between. Predefined pg_* roles and
--- superusers are skipped (a superuser needs no grant). Part 7 refuses the apply if any role still lacks one.
+-- writer of the three tables needs what the trigger bodies read and write: seller_exclusion_grants_missing() lists
+-- what is missing and this part grants each row of it. seller_admission_settings is granted to PUBLIC first: a
+-- one-row switch with nothing secret, so the marking-off path never breaks for a role created later. This part
+-- ENDS BY REFUSING when anything is still missing (a GRANT the applying role holds no grant option for only
+-- WARNS): it then fails, and part 6 never creates a trigger that would break that writer. Part 7 checks again.
 SET LOCAL lock_timeout = '3s';
+
+GRANT SELECT ON seller_admission_settings TO PUBLIC;
 
 DO $grants$
 DECLARE
     r record;
 BEGIN
-    FOR r IN
-        SELECT rolname,
-               bool_or(has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')) AS writes_any,
-               bool_or(t = 'catalog_products'
-                       AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')))
-                   AS writes_products,
-               bool_or(t = 'catalog_offers'
-                       AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE')))
-                   AS writes_offers
-        FROM pg_roles
-        CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS t
-        WHERE rolname NOT LIKE 'pg\_%' AND NOT rolsuper
-        GROUP BY rolname
-    LOOP
-        IF r.writes_any THEN
-            EXECUTE format('GRANT SELECT ON seller_admissions, seller_admission_settings TO %I', r.rolname);
-        END IF;
-        IF r.writes_products THEN
-            EXECUTE format('GRANT SELECT, INSERT, UPDATE ON seller_exclusion_remark_queue TO %I', r.rolname);
-        END IF;
-        IF r.writes_offers THEN
-            EXECUTE format('GRANT SELECT ON catalog_products TO %I', r.rolname);
+    FOR r IN SELECT * FROM seller_exclusion_grants_missing() LOOP
+        IF r.role_name = 'PUBLIC' THEN
+            EXECUTE format('GRANT %s ON %I TO PUBLIC', r.privilege, r.object_name);
+        ELSE
+            EXECUTE format('GRANT %s ON %I TO %I', r.privilege, r.object_name, r.role_name);
         END IF;
     END LOOP;
 END
 $grants$;
+
+DO $check$
+DECLARE
+    v_missing text;
+BEGIN
+    SELECT string_agg(format('%s needs %s on %s', role_name, privilege, object_name), '; ') INTO v_missing
+    FROM seller_exclusion_grants_missing();
+    IF v_missing IS NOT NULL THEN
+        RAISE EXCEPTION 'migration 307 part 5: the trigger''s grants could not all be given (the applying role needs the grant option): %', v_missing;
+    END IF;
+END
+$check$;
 
 -- @part 6-triggers transaction
 SET LOCAL lock_timeout = '3s';
@@ -628,19 +687,10 @@ BEGIN
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 is not complete: foreign key missing or not validated: % (rerun its VALIDATE part)', v_bad;
     END IF;
-    SELECT string_agg(DISTINCT rolname, ', ' ORDER BY rolname) INTO v_bad
-    FROM pg_roles
-    CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS t
-    WHERE rolname NOT LIKE 'pg\_%' AND NOT rolsuper
-      AND (has_table_privilege(oid, t, 'INSERT') OR has_table_privilege(oid, t, 'UPDATE'))
-      AND (NOT has_table_privilege(oid, 'seller_admissions', 'SELECT')
-           OR NOT has_table_privilege(oid, 'seller_admission_settings', 'SELECT')
-           OR (t = 'catalog_products' AND NOT (has_table_privilege(oid, 'seller_exclusion_remark_queue', 'SELECT')
-                                                AND has_table_privilege(oid, 'seller_exclusion_remark_queue', 'INSERT')
-                                                AND has_table_privilege(oid, 'seller_exclusion_remark_queue', 'UPDATE')))
-           OR (t = 'catalog_offers' AND NOT has_table_privilege(oid, 'catalog_products', 'SELECT')));
+    SELECT string_agg(format('%s needs %s on %s', role_name, privilege, object_name), '; ') INTO v_bad
+    FROM seller_exclusion_grants_missing();
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'migration 307 is not complete: these roles write the marked tables but lack the trigger''s grants: % (rerun part 5-grants)', v_bad;
+        RAISE EXCEPTION 'migration 307 is not complete: writers of the marked tables lack the trigger''s grants: % (rerun part 5-grants)', v_bad;
     END IF;
 END
 $verify$;
