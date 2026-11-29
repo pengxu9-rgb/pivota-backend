@@ -63,6 +63,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -115,16 +117,21 @@ def intake_identity_enabled(door: str) -> bool:
 
 
 CONTENT_KEY_FOLD_DOOR_OFF_EVENT = "content_key_fold_door_off"
+CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS = 300.0
+# (writer, door) -> [monotonic time of the last line, calls held back since it]. Per process.
+_fold_warn_state: Dict[Tuple[str, str], List[float]] = {}
+_fold_warn_lock = threading.Lock()
 
 
-def warn_if_door_off_in_production(door: str, *, writer: str) -> bool:
-    """ADR-032 M11 item 2: one warning per writer call when a production process runs a content_key
-    writer with this door's flag OFF. That writer then builds the key from brand + title + barcode
-    instead of resolving it here, so a listing can land on a key no other door mints. Warn only: the
-    write proceeds exactly as before. The line names the writer, the door and its flag, nothing else.
-    Returns True when it warned. Web, the worker and retailer-ingest-drain run every door flag, so in
-    those processes it never fires; a one-off started without the flags does
-    (docs/runbooks/catalog_jobs_on_gcp.md, "Jobs and one-offs that write content keys")."""
+def warn_if_door_off_in_production(door: str, *, writer: str, now=time.monotonic) -> bool:
+    """ADR-032 M11 item 2: a warning when a production process runs a content_key writer with this
+    door's flag OFF. That writer then builds the key from brand + title + barcode instead of resolving
+    it here, so a listing can land on a key no other door mints. Warn only: the write proceeds exactly
+    as before. Rate-limited per process: at most one line per (writer, door) every
+    CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS, carrying the count of calls held back since the previous
+    line. The line holds names and counts only (writer, door, flag), never row data. Returns True when
+    it logged. Web, the worker and retailer-ingest-drain run every door flag, so in those processes it
+    never fires; a one-off started without the flags does."""
     if intake_identity_enabled(door):
         return False
     try:
@@ -134,9 +141,18 @@ def warn_if_door_off_in_production(door: str, *, writer: str) -> bool:
             return False
     except Exception:  # noqa: BLE001 -- the warning must never cost the write
         return False
+    key, t = (writer, door), now()
+    with _fold_warn_lock:
+        state = _fold_warn_state.get(key)
+        if state is not None and t - state[0] < CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS:
+            state[1] += 1
+            return False
+        held = int(state[1]) if state is not None else 0
+        _fold_warn_state[key] = [t, 0]
     logger.warning("%s %s", CONTENT_KEY_FOLD_DOOR_OFF_EVENT, json.dumps(
         {"event": CONTENT_KEY_FOLD_DOOR_OFF_EVENT, "writer": writer, "door": door,
-         "flag": _DOOR_FLAG_ENV.get(door)}, sort_keys=True))
+         "flag": _DOOR_FLAG_ENV.get(door), "calls_held_back": held,
+         "interval_seconds": CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS}, sort_keys=True))
     return True
 
 

@@ -27,6 +27,13 @@ SYNC_FLAG = "ENABLE_INTAKE_IDENTITY_SYNC"
 ENRICH_FLAG = "ENABLE_INTAKE_IDENTITY_ENRICHMENT"
 
 
+@pytest.fixture(autouse=True)
+def fresh_rate_limit():
+    identity._fold_warn_state.clear()
+    yield
+    identity._fold_warn_state.clear()
+
+
 def _lines(caplog) -> List[Dict[str, Any]]:
     out = []
     for r in caplog.records:
@@ -50,7 +57,34 @@ def test_production_with_the_door_off_warns_once_with_names_only(monkeypatch, ca
     caplog.set_level(logging.WARNING, logger=identity.logger.name)
     assert identity.warn_if_door_off_in_production(door, writer="w") is True
     assert _lines(caplog) == [{"event": identity.CONTENT_KEY_FOLD_DOOR_OFF_EVENT, "writer": "w", "door": door,
-                               "flag": flag}]
+                               "flag": flag, "calls_held_back": 0,
+                               "interval_seconds": identity.CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS}]
+
+
+def test_the_warning_is_rate_limited_per_writer_and_door_and_counts_what_it_held(monkeypatch, caplog):
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.delenv(SYNC_FLAG, raising=False)
+    monkeypatch.delenv(ENRICH_FLAG, raising=False)
+    caplog.set_level(logging.WARNING, logger=identity.logger.name)
+    clock = [1000.0]
+    warn = lambda door, w: identity.warn_if_door_off_in_production(door, writer=w, now=lambda: clock[0])  # noqa: E731
+    interval = identity.CONTENT_KEY_FOLD_WARN_INTERVAL_SECONDS
+    assert warn(identity.DOOR_CATALOG_SYNC, "sync") is True
+    assert [warn(identity.DOOR_CATALOG_SYNC, "sync") for _ in range(3)] == [False, False, False]
+    # the same writer at another door, and another writer at the same door, each have their own budget
+    assert warn(identity.DOOR_CATALOG_ENRICHMENT, "sync") is True
+    assert warn(identity.DOOR_CATALOG_SYNC, "other") is True
+    clock[0] += interval - 0.001
+    assert warn(identity.DOOR_CATALOG_SYNC, "sync") is False
+    clock[0] += 0.001
+    assert warn(identity.DOOR_CATALOG_SYNC, "sync") is True
+    # the count starts again after each line
+    clock[0] += interval
+    assert warn(identity.DOOR_CATALOG_SYNC, "sync") is True
+    got = [(ln["writer"], ln["door"], ln["calls_held_back"]) for ln in _lines(caplog)]
+    assert got == [("sync", identity.DOOR_CATALOG_SYNC, 0), ("sync", identity.DOOR_CATALOG_ENRICHMENT, 0),
+                   ("other", identity.DOOR_CATALOG_SYNC, 0), ("sync", identity.DOOR_CATALOG_SYNC, 4),
+                   ("sync", identity.DOOR_CATALOG_SYNC, 0)]
 
 
 @pytest.mark.parametrize("env,flag_value", [("production", "1"), ("staging", None), ("development", None)])
