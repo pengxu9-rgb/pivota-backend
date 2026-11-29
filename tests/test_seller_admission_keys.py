@@ -36,7 +36,7 @@ MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
 #: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "25dcf65afd95d3a7a5f2ebe93f81d40ea66331f42cdaf13600608be60326d9da"
+CASES_SHA256 = "a15f5c821965b4b8021df4b96515754399f3e07b355e0d6fa124abe3f9d2dcfc"
 
 #: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
@@ -58,7 +58,7 @@ REQUIRED_DOMAIN_CASES = {
     "url_with_userinfo_and_port", "host_with_port", "host_with_path", "not_a_scheme", "bracketed_host",
     "platform_tenant", "platform_tenant_subdomain", "curated_country_suffix", "curated_country_suffix_alone",
     "uncurated_country_domain", "uncurated_country_domain_deeper", "bare_tld", "empty", "not_a_string",
-    "international_unicode", "international_punycode",
+    "international_unicode", "international_upper_case", "international_punycode",
     # A public suffix alone, and IP literals, are refused (decided for P1 on 2026-11-29).
     "platform_suffix_alone", "platform_suffix_alone_www_url", "uncurated_suffix_alone", "ipv4",
     "ipv4_url_with_port_and_path", "numeric_last_label", "ipv6_bracketed_alone", "ipv6_bracketed_url_with_port",

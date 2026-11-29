@@ -435,8 +435,11 @@ async def test_an_unreadable_marked_count_makes_the_cap_unknown_not_false(db, mo
 
 async def _refuses_before_counting(monkeypatch, domain: str, brand: str, code: str, status: int = 422):
     """The dry run and the write both refuse with `code`, and nothing was counted."""
-    async def no_count(*_a, **_k):
-        raise AssertionError("counted before refusing")
+    calls = []
+
+    async def no_count(*a, **_k):
+        calls.append(a)  # recorded, not raised: a raise could be swallowed by the code under test
+        return {"counts": {}, "unavailable": [], "rows_to_mark": 0, "backmark_cap_rows": 0, "over_backmark_cap": False}
 
     body = await _valid_body() if code != "live_record_exists" else None
     with monkeypatch.context() as m:
@@ -446,6 +449,7 @@ async def _refuses_before_counting(monkeypatch, domain: str, brand: str, code: s
         if body is not None:
             await _refusal(dict(body, domain=domain, brand=brand), code, status)
             assert await _records() == []
+    assert calls == [], "counted before refusing"
 
 
 async def test_dry_run_refuses_a_known_retailer_before_counting(db, monkeypatch):
@@ -501,11 +505,14 @@ async def test_dry_run_refuses_a_live_key_before_counting(db, monkeypatch):
     body = await _valid_body()
     assert (await _write(body)).status_code == 200
     await _refuses_before_counting(monkeypatch, DOMAIN, BRAND, "live_record_exists", 409)
-    async def no_count(*_a, **_k):
-        raise AssertionError("counted before refusing")
+    calls = []
+
+    async def no_count(*a, **_k):
+        calls.append(a)
 
     monkeypatch.setattr(exclusions, "count_touched", no_count)
     await _refusal(dict(body, owner_go_ref="owner-go-b"), "live_record_exists", 409)
+    assert calls == []
 
 
 def test_every_like_is_escaped():

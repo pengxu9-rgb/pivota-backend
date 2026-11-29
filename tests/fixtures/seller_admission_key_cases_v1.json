@@ -540,6 +540,13 @@
       "note": "kept in Unicode here; refused for an exclusion in phase 1"
     },
     {
+      "name": "international_upper_case",
+      "raw": "B\u00dcCHER-ALPHA.example",
+      "registrable": "b\u00fccher-alpha.example",
+      "international": true,
+      "note": "lower case with ICU in SQL: a C-locale lower() would keep the capital"
+    },
+    {
       "name": "international_punycode",
       "raw": "shop.xn--bcher-alpha-9ya.example",
       "registrable": "xn--bcher-alpha-9ya.example",
