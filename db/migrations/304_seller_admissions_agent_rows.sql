@@ -13,14 +13,19 @@
 --   * the tier `verified_retailer`, and nothing else (Amendment 1 item 1);
 --   * one brand and one market: never the wildcard brand, never the wildcard market;
 --   * no reviewer and no owner's go: an agent is neither;
---   * decided_at and created_at are the database's clock at the insert (the insert trigger sets both; a value the
---     writer sends is replaced), and neither ever changes afterwards; decided_at <= created_at + 1 minute;
+--   * decided_at and created_at are the database's WALL clock (clock_timestamp(), not the transaction's start) at the
+--     insert, read after the advisory lock below is held (the insert trigger sets both; a value the writer sends is
+--     replaced, and the expiry is moved with them so its TTL is kept), and neither ever changes afterwards;
+--     decided_at <= created_at + 1 minute. A withdrawal's withdrawn_at is the same wall clock, read under the same
+--     lock, so an agent row that committed before a withdrawal can never read as decided after it;
+--   * no covered merchant ids (an agent row names a selling domain only);
 --   * an expiry after decided_at and no later than decided_at + 24 hours while checks_stage = 'live', and no later
 --     than decided_at + 30 days once 'full'. The 30 days is services.seller_admission.agent_admission
 --     .AGENT_ADMISSION_MAX_TTL and the 24 hours its LIVE_STAGE_TTL, held equal to the intervals below by
 --     tests/test_seller_live_admission.py;
 --   * `checks_stage`: 'live' (admitted on the live checks, in the request) or 'full' (S3's full checks passed after
---     the answer). NOT NULL on an agent row, NULL on a person's row. It moves only from 'live' to 'full', and with
+--     the answer). NOT NULL on an agent row, NULL on a person's row. An agent row is INSERTED 'live' only (the insert
+--     trigger refuses anything else). It moves only from 'live' to 'full', and with
 --     it the expiry, and only in the writer's full-checks statement, which marks its own transaction with
 --     set_config('pivota.seller_admission_stage_write', 'full', true);
 --   * the decision token's sha256 (decision_token_sha256): the full checks of a row are accepted only with the
@@ -31,14 +36,16 @@
 -- HELD FOR A PERSON (Amendment 1 item 2): `held_at`, `held_by`, `held_reason`, all three or none, named after
 -- 303's withdrawn_* columns. A hold is never cleared (trigger below): a person resolves it by withdrawing the row
 -- and writing a new person row, so the history stays. A WITHDRAWAL IS FINAL TOO: once withdrawn_at is set, none of
--- the withdrawn_* columns changes again.
+-- the withdrawn_* columns changes again, and neither does the row's key (selling_domain, brand_key, market) or tier,
+-- so moving a withdrawn row's key cannot let a refused agent insert through.
 --
 -- WITHDRAWN OR HELD STAYS DOWN (Amendment 2 item 1): an agent row is refused while any row COVERING its key (the
 -- same selling domain; its brand key or '*'; its market or '*') is held, or withdrawn in a way that stays down
 -- (seller_admission_withdrawal_stays_down: not a lifted exclusion, and not an agent row that only lapsed,
--- withdrawn_by 'agent:expired'). A person can still insert. The insert takes a transaction advisory lock on the
--- selling domain, and so does an update that sets withdrawn_at or held_at, so a withdrawal and an agent insert
--- for the same seller are never decided on each other's stale view.
+-- withdrawn_by 'agent:expired'), or while a live exclusion covers it (303's seller_exclusion_for_row). A person can
+-- still insert. The insert takes a transaction advisory lock on the selling domain, and so does an update that sets
+-- withdrawn_at or held_at, so a withdrawal and an agent insert for the same seller are never decided on each other's
+-- stale view. The lock key is namespaced: hashtextextended('seller_admission:' || selling_domain, 0).
 --
 -- AN AGENT WRITER NEVER TOUCHES A PERSON'S ROW: every statement the writer sends says origin <> 'person'. As
 -- DEFENCE IN DEPTH ONLY, the writer also marks its transaction with set_config('pivota.seller_admission_actor',
@@ -57,6 +64,12 @@
 --
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
 -- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
+--
+-- APPLY NOTES. SELLER_EXCLUSION_WRITE (P1's admin exclusion route) STAYS OFF across the whole deploy + 304 apply
+-- window: the exclusion INSERT breaks in either order. Code first, the INSERT names `origin`, which does not exist
+-- until 304 is applied; 304 first, the code still running names no origin, which 304 refuses (no default). Turn it
+-- on only once both the deploy and 304 are done. SELLER_ADMISSION_AGENT stays off until then too. Once any agent row
+-- exists, 304 is effectively irreversible (its down file refuses).
 
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
 ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
@@ -148,6 +161,10 @@ ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_ori
 ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
     CHECK (origin = 'person' OR (owner_go_ref IS NULL AND reviewer IS NULL));
 
+ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_merchant_ids;
+ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_merchant_ids
+    CHECK (origin = 'person' OR covered_merchant_ids = '{}');
+
 ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
 ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
     CHECK (origin = 'person' OR decided_at IS NOT NULL);
@@ -208,7 +225,9 @@ BEGIN
     IF OLD.withdrawn_at IS NOT NULL AND (NEW.withdrawn_at IS DISTINCT FROM OLD.withdrawn_at
             OR NEW.withdrawn_by IS DISTINCT FROM OLD.withdrawn_by
             OR NEW.withdraw_reason IS DISTINCT FROM OLD.withdraw_reason
-            OR NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref) THEN
+            OR NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref
+            OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
+            OR NEW.market IS DISTINCT FROM OLD.market OR NEW.tier IS DISTINCT FROM OLD.tier) THEN
         RAISE EXCEPTION 'a withdrawal is final: write a new record instead'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_final';
     END IF;
@@ -243,7 +262,12 @@ BEGIN
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
     END IF;
     IF (OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL) OR (OLD.held_at IS NULL AND NEW.held_at IS NOT NULL) THEN
-        PERFORM pg_advisory_xact_lock(hashtextextended(NEW.selling_domain, 0));
+        PERFORM pg_advisory_xact_lock(hashtextextended('seller_admission:' || NEW.selling_domain, 0));
+        -- The wall clock under the lock, not the transaction's start: an agent row committed before this withdrawal
+        -- took the lock must read as decided before it.
+        IF OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL THEN
+            NEW.withdrawn_at := clock_timestamp();
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -257,15 +281,31 @@ CREATE TRIGGER seller_admissions_guard_update
 -- BEFORE INSERT.
 CREATE OR REPLACE FUNCTION seller_admissions_guard_insert() RETURNS trigger
 LANGUAGE plpgsql AS $fn$
+DECLARE
+    v_now timestamptz;
 BEGIN
-    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.selling_domain, 0));
+    PERFORM pg_advisory_xact_lock(hashtextextended('seller_admission:' || NEW.selling_domain, 0));
+    v_now := clock_timestamp();
+    IF NEW.withdrawn_at IS NOT NULL THEN
+        NEW.withdrawn_at := v_now;
+    END IF;
     IF NEW.origin = 'person' AND current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
         RAISE EXCEPTION 'an agent writer never writes a person''s seller admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_writes_person';
     END IF;
     IF NEW.origin <> 'person' THEN
-        NEW.decided_at := CURRENT_TIMESTAMP;
-        NEW.created_at := CURRENT_TIMESTAMP;
+        IF NEW.checks_stage IS DISTINCT FROM 'live' THEN
+            RAISE EXCEPTION 'an agent row is inserted at checks_stage live only'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_inserted_live';
+        END IF;
+        -- The expiry keeps the TTL the writer asked for (relative to its transaction's start), from the wall clock.
+        NEW.expires_at := v_now + (NEW.expires_at - CURRENT_TIMESTAMP);
+        NEW.decided_at := v_now;
+        NEW.created_at := v_now;
+        IF seller_exclusion_for_row(NEW.selling_domain, NEW.brand_key, NEW.market, NULL) IS NOT NULL THEN
+            RAISE EXCEPTION 'an agent may not admit a seller a live exclusion covers (ADR-033 S4)'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_while_excluded';
+        END IF;
         IF EXISTS (
             SELECT 1 FROM seller_admissions a
             WHERE a.selling_domain = NEW.selling_domain
@@ -300,11 +340,12 @@ CREATE TRIGGER seller_admissions_guard_insert
 --   3 no brand key    the brand has no key (S1: nothing is read for it)             (false, 'unverified', 'empty_brand_key')
 --   4 bad market      not two capitals and not the wildcard                         (false, 'unverified', 'invalid_market')
 --   5 held            a live record covering the key is held for a person           (false, its tier, 'held')
---   6 withdrawn       a record covering the key was withdrawn in a way that stays down, and no live record
---                     covering it was decided after that withdrawal: nobody has decided again
---                                                                                     (false, its tier, 'withdrawn')
---   7 served          a live, unexpired, unheld record covering the key has a served tier
---                                                                                     (true,  its tier, 'served_tier')
+--   6 served          a live, unexpired, unheld record covering the key has a served tier, and, when a covering
+--                     record was withdrawn in a way that stays down, it was decided AFTER the latest such withdrawal
+--                     (only a served-tier decision undoes a withdrawal; a later non-served row does not, and an
+--                     older served row does not)                                     (true,  its tier, 'served_tier')
+--   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
+--                                                                                     (false, the withdrawn record's tier, 'withdrawn')
 --   8 otherwise                                                                       (false, 'unverified', 'no_served_tier')
 -- "Covering": the same seller (domain, else merchant id), the brand key or the wildcard, the market or the
 -- wildcard. Several records: the lowest id, so the answer never depends on a plan. The S5 marketplace rule is
@@ -322,6 +363,10 @@ DECLARE
     v_id bigint;
     v_tier text;
     v_origin text;
+    v_wid bigint;
+    v_wtier text;
+    v_worigin text;
+    v_withdrawn timestamptz;
 BEGIN
     v_id := seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, v_merchant);
     IF v_id IS NOT NULL THEN
@@ -353,36 +398,31 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
+    -- The latest covering withdrawal that stays down: after it, only a served-tier record decided LATER may serve.
+    SELECT a.id, a.tier, a.origin, a.withdrawn_at INTO v_wid, v_wtier, v_worigin, v_withdrawn
     FROM seller_admissions a
     WHERE a.withdrawn_at IS NOT NULL AND seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
-      AND NOT EXISTS (
-          SELECT 1 FROM seller_admissions l
-          WHERE l.withdrawn_at IS NULL AND l.tier <> 'excluded'
-            AND coalesce(l.decided_at, l.created_at) > a.withdrawn_at
-            AND CASE WHEN v_domain IS NOT NULL THEN l.selling_domain = v_domain
-                     ELSE v_merchant = ANY (l.covered_merchant_ids) END
-            AND l.brand_key IN (v_brand, '*') AND l.market IN (v_market, '*'))
-    ORDER BY a.id LIMIT 1;
-    IF FOUND THEN
-        RETURN QUERY SELECT false, v_tier, 'withdrawn'::text, v_id, v_origin;
-        RETURN;
-    END IF;
+    ORDER BY a.withdrawn_at DESC, a.id DESC LIMIT 1;
 
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
     FROM seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
       AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
+      AND (v_withdrawn IS NULL OR coalesce(a.decided_at, a.created_at) > v_withdrawn)
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
     ORDER BY a.id LIMIT 1;
     IF FOUND THEN
         RETURN QUERY SELECT true, v_tier, 'served_tier'::text, v_id, v_origin;
+        RETURN;
+    END IF;
+    IF v_withdrawn IS NOT NULL THEN
+        RETURN QUERY SELECT false, v_wtier, 'withdrawn'::text, v_wid, v_worigin;
         RETURN;
     END IF;
 

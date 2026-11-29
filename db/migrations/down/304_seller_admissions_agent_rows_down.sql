@@ -1,8 +1,10 @@
--- Reverses 304. Migration 303's table stays, with every row. It DESTROYS each row's origin, checks stage, hold and
--- decision token, so it REFUSES to run while any agent row or any held row exists: after it, such a row would read
--- as an ordinary row of its tier, and an agent's admission or a hold would silently become a person's record. A
--- person withdraws or resolves those rows first (they are never deleted), or the down is not run. The guard reads
--- the columns only when 304's columns are there, so a second run, or a run on a database without 303, is a no-op.
+-- Reverses 304. Migration 303's table stays, with every row. ONCE ANY AGENT ROW (or a held row) EXISTS, 304 IS
+-- EFFECTIVELY IRREVERSIBLE: the down would destroy each row's origin, checks stage, hold and decision token, and an
+-- agent's admission or a hold would silently read as a person's record, so this file refuses (the DO block below) while
+-- any such row exists. Rows are never deleted, so there is no way to empty them first; a person may withdraw them, but
+-- a withdrawn agent row is still an agent row. In practice: run this only before SELLER_ADMISSION_AGENT has written.
+-- The guard reads the columns only when 304's columns are there, so a second run, or one on a database without 303,
+-- is a no-op.
 DO $guard$
 DECLARE
     guard_rows integer := 0;

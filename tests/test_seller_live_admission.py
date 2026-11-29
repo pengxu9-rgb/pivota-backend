@@ -46,6 +46,12 @@ READ_AT = datetime(2026, 11, 29, 8, 30, 15, 123456, tzinfo=timezone.utc)
 
 
 CLEAN = aa.Standing(quarantined=False, test_merchant=False)
+
+
+@pytest.fixture
+def hold_mode(monkeypatch):
+    """LIVE_CHECK_FAIL_ACTION switched to 'hold' (a code edit in real life): the held-row behaviour stays tested."""
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", "hold")
 TOKEN = "T" * 43
 TOKEN_SHA = __import__("hashlib").sha256(TOKEN.encode()).hexdigest()
 
@@ -222,10 +228,12 @@ def test_exclusion_held_and_withdrawn_stop_before_anything_else(reason, tier, ma
     assert out == aa.Decision("none", False, tier, reason)
 
 
-def test_a_marketplace_host_is_held_whatever_its_tier():
-    assert aa.decide_live(SERVED, marketplace=True, checks=PASS) == aa.Decision(
-        "hold", False, "unverified", "marketplace_host")
-    assert aa.decide_live(NOT_SERVED, marketplace=True, checks=PASS).action == "hold"
+def test_a_marketplace_host_is_refused_whatever_its_tier_and_nothing_is_written():
+    """A held row would hide a person's own record of the seller everywhere: the refusal is in the answer only."""
+    for may in (SERVED, NOT_SERVED, SERVED_AGENT):
+        for checks in (PASS, FAIL, UNREADABLE):
+            assert aa.decide_live(may, marketplace=True, checks=checks) == aa.Decision(
+                "none", False, "unverified", "marketplace_host")
 
 
 def test_a_served_tier_is_shown_and_writes_nothing():
@@ -235,12 +243,51 @@ def test_a_served_tier_is_shown_and_writes_nothing():
 
 
 def test_first_seen_runs_the_live_checks():
+    """The owner's decision (2026-11-29): a failed or unreadable live check is refused and nothing is written."""
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=PASS) == aa.Decision(
         "admit", True, "verified_retailer", "live_checks_passed")
+    assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL) == aa.Decision(
+        "none", False, "unverified", "live_check_failed")
+    assert aa.decide_live(NOT_SERVED, marketplace=False, checks=UNREADABLE) == aa.Decision(
+        "none", False, "unverified", "live_check_unreadable")
+
+
+def test_hold_is_still_a_value_the_constant_can_take(hold_mode):
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL) == aa.Decision(
         "hold", False, "unverified", "live_check_failed")
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=UNREADABLE) == aa.Decision(
         "hold", False, "unverified", "live_check_unreadable")
+
+
+def test_live_check_fail_action_is_refuse_and_a_code_constant_no_env_switches(monkeypatch):
+    import importlib
+
+    assert aa.LIVE_CHECK_FAIL_ACTION == "refuse"
+    source = Path(aa.__file__).read_text("utf-8")
+    assert re.search(r"^LIVE_CHECK_FAIL_ACTION = \"refuse\"$", source, re.M)
+    assert len(re.findall(r"LIVE_CHECK_FAIL_ACTION\s*=(?!=)", source)) == 1, "assigned once, at module level"
+    assert not re.search(r"(getenv|environ|settings)[^\n]*FAIL_ACTION|FAIL_ACTION[^\n]*(getenv|environ)", source)
+    for name in ("LIVE_CHECK_FAIL_ACTION", "SELLER_ADMISSION_LIVE_CHECK_FAIL_ACTION", "SELLER_ADMISSION_AGENT_FAIL_ACTION",
+                 "SELLER_LIVE_CHECK_FAIL_ACTION"):
+        monkeypatch.setenv(name, "hold")
+    monkeypatch.setenv(aa.SWITCH, "on")
+    reloaded = importlib.reload(aa)
+    try:
+        assert reloaded.LIVE_CHECK_FAIL_ACTION == "refuse"
+        assert reloaded.decide_live(NOT_SERVED, marketplace=False, checks=FAIL).action == "none"
+    finally:
+        importlib.reload(aa)
+
+
+def test_a_failed_live_check_follows_live_check_fail_action(monkeypatch):
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", "hold")
+    assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL).action == "hold"
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", "refuse")
+    assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL) == aa.Decision(
+        "none", False, "unverified", "live_check_failed")
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", "maybe")
+    with pytest.raises(ValueError):
+        aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL)
 
 
 def test_an_unknown_reason_or_a_served_tier_without_show_fails_closed():
@@ -422,7 +469,7 @@ async def test_an_agents_own_row_does_not_serve_while_writes_are_not_permitted()
 @pytest.mark.parametrize("over,reason", [({"currency": None}, "live_check_unreadable"),
                                          ({"brand_listed": False}, "live_check_failed")])
 @pytest.mark.parametrize("mode_value", ["off", None])
-async def test_a_hold_is_written_whatever_p1s_mode(over, reason, mode_value):
+async def test_a_hold_is_written_whatever_p1s_mode(over, reason, mode_value, hold_mode):
     store = FakeStore(admission_mode=mode_value)
     out = await live(store, **over)
     assert (out["show"], out["reason"], out["written"]) == (False, reason, True)
@@ -444,7 +491,7 @@ async def test_an_unreadable_admission_setting_permits_nothing():
     ({"store_answered": False}, "live_check_failed:store_answered"),
     ({"brand_listed": False, "brand_in_stock": None}, "live_check_failed:brand_listed"),
 ])
-async def test_a_failing_live_check_writes_a_held_row_naming_it(over, named):
+async def test_a_failing_live_check_writes_a_held_row_naming_it(over, named, hold_mode):
     """Amendment 1 item 2: a check that fails is held for a person, not dropped."""
     store = FakeStore()
     out = await live(store, **over)
@@ -454,7 +501,7 @@ async def test_a_failing_live_check_writes_a_held_row_naming_it(over, named):
     assert aa.evidence_ok(evidence)
 
 
-async def test_a_quarantined_or_test_seller_is_held():
+async def test_a_quarantined_or_test_seller_is_held(hold_mode):
     for standing, named in ((aa.Standing(True, False), "live_check_failed:not_quarantined"),
                             (aa.Standing(False, True), "live_check_failed:not_test_merchant")):
         store = FakeStore()
@@ -473,7 +520,7 @@ async def test_an_unreadable_standing_is_no_decision():
         await live(Broken(writes_forbidden=True))
 
 
-async def test_an_unreadable_check_writes_a_held_row():
+async def test_an_unreadable_check_writes_a_held_row(hold_mode):
     store = FakeStore()
     out = await live(store, currency=None)
     assert (out["show"], out["reason"], out["written"]) == (False, "live_check_unreadable", True)
@@ -483,14 +530,56 @@ async def test_an_unreadable_check_writes_a_held_row():
     assert aa.evidence_ok(evidence)
 
 
-async def test_a_marketplace_host_writes_a_held_row(monkeypatch):
+async def test_a_marketplace_host_is_refused_and_writes_nothing(monkeypatch):
     monkeypatch.setenv("KNOWN_RETAILER_DOMAINS", RETAILER)
-    store = FakeStore(may=SERVED)
-    out = await live(store, host=f"https://www.{RETAILER}/")
-    assert (out["show"], out["reason"], out["written"]) == (False, "marketplace_host", True)
-    [(op, key, _o, evidence, by, reason)] = store.writes
-    assert (op, key.selling_domain, by, reason) == ("insert_held", RETAILER, "agent:live_checks", "marketplace_host")
-    assert [e["check"] for e in evidence] == ["marketplace_host"]
+    for may in (SERVED, NOT_SERVED):
+        store = FakeStore(may=may, writes_forbidden=True)
+        out = await live(store, host=f"https://www.{RETAILER}/")
+        assert (out["show"], out["reason"], out["written"]) == (False, "marketplace_host", False)
+        assert "row" not in store.calls
+
+
+@pytest.mark.parametrize("over,reason", [
+    ({"brand_listed": False}, "live_check_failed"), ({"brand_in_stock": False}, "live_check_failed"),
+    ({"currency": "EUR"}, "live_check_failed"), ({"store_answered": False}, "live_check_failed"),
+    ({"currency": None}, "live_check_unreadable"), ({"brand_listed": None}, "live_check_unreadable")])
+async def test_a_failed_or_unreadable_live_check_writes_no_row(over, reason):
+    """The default (owner, 2026-11-29): refused in the answer, nothing written, no row even prepared."""
+    for mode_value in ("report", "off"):
+        store = FakeStore(writes_forbidden=True, admission_mode=mode_value)
+        out = await live(store, **over)
+        assert (out["show"], out["reason"], out["written"]) == (False, reason, False)
+        assert "row" not in store.calls
+
+
+async def test_a_quarantined_or_test_seller_writes_no_row_by_default():
+    for standing in (aa.Standing(True, False), aa.Standing(False, True)):
+        store = FakeStore(writes_forbidden=True)
+        store.standing_value = standing
+        out = await live(store)
+        assert (out["show"], out["reason"], out["written"]) == (False, "live_check_failed", False)
+
+
+async def test_a_lock_wait_past_the_timeout_is_no_decision():
+    class Locked(FakeStore):
+        @asynccontextmanager
+        async def agent_transaction(self):
+            raise RuntimeError("LockNotAvailableError: canceling statement due to lock timeout")
+            yield  # pragma: no cover
+
+    with pytest.raises(aa.NoDecision) as caught:
+        await live(Locked())
+    assert caught.value.reason == "lock_timeout"
+    with pytest.raises(aa.NoDecision):
+        await aa.run_full_checks(mode="on", seller_host=HOST, brand=BRAND, market="US", checks=full(),
+                                 decision_token=TOKEN, store=Locked(row=agent_row()))
+    with pytest.raises(RuntimeError):  # any other fault propagates (the route answers 503 without a reason)
+        class Broken(FakeStore):
+            @asynccontextmanager
+            async def agent_transaction(self):
+                raise RuntimeError("something else")
+                yield  # pragma: no cover
+        await live(Broken())
 
 
 @pytest.mark.parametrize("reason", ["excluded", "held", "withdrawn"])
@@ -502,7 +591,7 @@ async def test_stopped_sellers_are_never_written(reason):
 
 
 @pytest.mark.parametrize("over", [{}, {"currency": None}])
-async def test_a_persons_live_row_is_never_written(over, monkeypatch):
+async def test_a_persons_live_row_is_never_written(over, monkeypatch, hold_mode):
     """The writer never updates a person row and never changes its tier: it does not even try."""
     store = FakeStore(row=agent_row(origin="person", tier="unverified", checks_stage=None), writes_forbidden=True)
     out = await live(store, **over)
@@ -528,7 +617,7 @@ async def test_an_unexpired_agent_row_found_under_the_lock_is_served():
     assert (out["show"], out["reason"], out["written"]) == (True, "served_tier", False)
 
 
-async def test_an_unreadable_check_holds_an_existing_agent_row():
+async def test_an_unreadable_check_holds_an_existing_agent_row(hold_mode):
     store = FakeStore(row=agent_row(unexpired=False))
     out = await live(store, brand_in_stock=None)
     assert out["written"] is True
@@ -583,7 +672,7 @@ async def full_run(store, mode="on", token=TOKEN, **over):
 
 
 async def test_all_found_moves_the_row_to_full():
-    store = FakeStore(row=agent_row())
+    store = FakeStore(row=agent_row(), may=SERVED_AGENT)
     out = await full_run(store)
     assert out == {"show": True, "tier": "verified_retailer", "reason": "full_checks_passed", "checks_stage": "full",
                    "mode": "on", "written": True}
@@ -612,13 +701,29 @@ async def test_an_unreadable_full_check_holds():
     (None, "no_agent_record"),
     (agent_row(origin="person", checks_stage=None), "person_record_stands"),
     (agent_row(held=True), "held"),
-    (agent_row(unexpired=False), "record_expired"),
 ])
 @pytest.mark.parametrize("over", [{}, {"contact": False}, {"contact": None}])
 async def test_full_checks_write_only_the_agents_live_row(row, reason, over):
     store = FakeStore(row=row, writes_forbidden=True)
     out = await full_run(store, **over)
     assert (out["show"], out["reason"], out["written"]) == (False, reason, False)
+
+
+async def test_an_expired_row_is_not_moved_to_full_but_is_still_narrowed():
+    """So the next live call cannot re-admit a seller whose full checks failed after its row expired."""
+    store = FakeStore(row=agent_row(unexpired=False), writes_forbidden=True)
+    assert (await full_run(store))["reason"] == "record_expired"
+    for over, op in (({"contact": False}, "withdraw"), ({"contact": None}, "hold")):
+        store = FakeStore(row=agent_row(unexpired=False))
+        out = await full_run(store, **over)
+        assert out["written"] is True and [w[0] for w in store.writes] == [op]
+
+
+async def test_the_full_checks_answer_is_what_seller_may_show_says_after_the_write():
+    store = FakeStore(row=agent_row(), may=NOT_SERVED)
+    out = await full_run(store)
+    assert (out["reason"], out["written"], out["show"]) == ("full_checks_passed", True, False)
+    assert ("may_show", aa.SellerKey(DOMAIN, "brand alpha", "US")) in store.calls
 
 
 async def test_full_checks_on_a_full_row_pass_without_a_write_and_still_withdraw_on_a_failure():
@@ -837,6 +942,18 @@ async def test_the_gateway_gets_the_decision(client, monkeypatch):
     assert answer == {"show": True, "tier": "verified_retailer", "reason": "live_checks_passed",
                           "checks_stage": "live", "mode": "on", "written": True}
     assert store.writes[0][1] == aa.SellerKey(DOMAIN, "brand alpha", "US")
+
+
+@pytest.mark.parametrize("facts_over", [{"brand_listed": False}, {"currency": "EUR"}, {"brand_in_stock": None}])
+async def test_a_failed_live_check_writes_nothing_through_the_route(client, monkeypatch, facts_over):
+    store = _store(monkeypatch, FakeStore(writes_forbidden=True))
+    body = live_body()
+    body["door_facts"].update(facts_over)
+    res = await post(client, route.LIVE_PATH, body)
+    assert res.status_code == 200
+    out = res.json()
+    assert (out["show"], out["written"]) == (False, False) and out["reason"] in ("live_check_failed", "live_check_unreadable")
+    assert "decision_token" not in out and store.writes == []
 
 
 async def test_full_checks_through_the_route(client, monkeypatch):

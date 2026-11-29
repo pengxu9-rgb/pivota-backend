@@ -8,15 +8,21 @@ WHAT DECIDES. Whether a stored admission lets a seller be shown is ONE function,
 lane's own, in the order Amendment 1 and 2 give:
 
     1-3  exclusion -> held -> withdrawn            seller_may_show; any of them: not shown, nothing written
-    4    marketplace host                          held for a person (S5's marketplace list is not built: the known-
-                                                   retailer list stands in, as P1's exclusion write already refuses
-                                                   those hosts); never shown live, whatever its tier
+    4    marketplace host                          refused in the answer, and NOTHING written (S5's marketplace list is
+                                                   not built: the known-retailer list stands in, as P1's exclusion
+                                                   write already refuses those hosts): never shown live, whatever its
+                                                   tier, while a person's own record of it keeps serving elsewhere
     5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written (but an
                                                    agent's row is not shown while agent writes are not permitted)
     6    this request's live checks                all pass: admitted, a `verified_retailer` row written at once
                                                    (checks_stage 'live', expires decided_at + LIVE_STAGE_TTL);
-                                                   one FAILS or cannot be read: a held row, the failing or unreadable
-                                                   checks named in held_reason (Amendment 1 item 2), not shown.
+                                                   one FAILS or cannot be read: LIVE_CHECK_FAIL_ACTION decides.
+                                                   'refuse' (the owner's decision, 2026-11-29, and the default):
+                                                   refused in the answer, NO row written, like a marketplace host.
+                                                   'hold' (kept so the constant can be switched in code): a held row
+                                                   naming the failing or unreadable checks. Not shown either way.
+                                                   This departs from ADR-033 Amendment 1 item 2 ("a check that fails
+                                                   is held"); holds remain for the full checks only.
                                                    A transient fault at the door is the gateway's skip: no call here,
                                                    nothing written.
 
@@ -50,10 +56,15 @@ THE TWO SWITCHES.
   seller_admission_settings.admission_mode (migration 303, the S12 SELLER_ADMISSION switch, in the database):
       a WIDENING write (an admission, a lapse-and-readmit, the move to 'full') needs that mode to permit agent writes:
       ADMISSION_MODES_PERMITTING_AGENT_WRITES ('report', and phase 3's 'enforce_new' and 'enforce' once 303's CHECK is
-      widened). A NARROWING write (a hold, a withdrawal) is always made in `on`, whatever the mode. While widening
+      widened), read inside the writer's own transaction. A NARROWING write (a hold, a withdrawal) is always made in
+      `on`, whatever the mode, on an expired but not yet lapsed agent row too. While widening
       writes are not permitted, an admission is not shown (agent_writes_not_permitted), and neither is a served tier
       that rests on an agent's own row: only a person's records serve then. Today 303's CHECK allows 'off' and
       'report', so agent admissions need a person to set admission_mode = 'report'.
+
+THE LOCK. 304's triggers take a transaction advisory lock per selling domain; the writer sets lock_timeout to
+LOCK_TIMEOUT_MS for its transaction, so a write that cannot get the lock answers no decision (503), never a wait on the
+request path.
 
 THE LOG. One line per call: the mode, the decision's reason and action, whether a row was written, and counts of
 checks passed, failed and unreadable. Never a domain, a brand, a market or an evidence value.
@@ -101,6 +112,16 @@ def agent_mode(env: Optional[Mapping[str, str]] = None) -> str:
     value = str(raw or "").strip().lower()
     return value if value in (MODE_REPORT, MODE_ON) else MODE_OFF
 
+
+#: What a live check that FAILS or cannot be read does. 'refuse' (owner, 2026-11-29: "Yes, refuse"): refused in the
+#: answer and NO row written, as for a marketplace host. 'hold': a held row naming the checks (ADR-033 Amendment 1
+#: item 2's text, which the owner's decision departs from). A CODE CONSTANT ONLY: it is never read from the
+#: environment or any config, so a deploy edit cannot switch holds back on.
+LIVE_CHECK_FAIL_ACTION = "refuse"
+LIVE_CHECK_FAIL_ACTIONS = ("hold", "refuse")
+
+#: The longest the writer waits for 304's per-seller advisory lock before it answers no decision.
+LOCK_TIMEOUT_MS = 500
 
 #: migration 303's admission_mode values under which `on` may make a widening write (see the module docstring).
 ADMISSION_MODES_PERMITTING_AGENT_WRITES = frozenset({"report", "enforce_new", "enforce"})
@@ -444,15 +465,18 @@ def decide_live(may: MayShow, *, marketplace: bool, checks: CheckOutcome) -> Dec
     if may.reason not in ("served_tier", "no_served_tier"):
         return Decision(ACTION_NONE, False, "unverified", "unknown_decision")  # fail closed on a reason not known here
     if marketplace:
-        return Decision(ACTION_HOLD, False, "unverified", "marketplace_host")
+        # Refused in the answer only: a held row would hide a person's own record of the seller everywhere.
+        return Decision(ACTION_NONE, False, "unverified", "marketplace_host")
     if may.reason == "served_tier":
         if may.show and may.tier in SERVED_TIERS:
             return Decision(ACTION_NONE, True, may.tier, "served_tier")
         return Decision(ACTION_NONE, False, "unverified", "unknown_decision")
-    if checks.result == RESULT_FAIL:
-        return Decision(ACTION_HOLD, False, "unverified", "live_check_failed")
-    if checks.result == RESULT_UNREADABLE:
-        return Decision(ACTION_HOLD, False, "unverified", "live_check_unreadable")
+    if checks.result in (RESULT_FAIL, RESULT_UNREADABLE):
+        if LIVE_CHECK_FAIL_ACTION not in LIVE_CHECK_FAIL_ACTIONS:
+            raise ValueError("LIVE_CHECK_FAIL_ACTION is 'hold' or 'refuse'")
+        action = ACTION_HOLD if LIVE_CHECK_FAIL_ACTION == "hold" else ACTION_NONE
+        reason = "live_check_failed" if checks.result == RESULT_FAIL else "live_check_unreadable"
+        return Decision(action, False, "unverified", reason)
     return Decision(ACTION_ADMIT, True, AGENT_TIER, "live_checks_passed")
 
 
@@ -474,9 +498,7 @@ def _named(prefix: str, names: Sequence[str]) -> str:
 
 
 def held_reason_for(decision: Decision, checks: CheckOutcome) -> str:
-    """held_reason for a hold on the live checks: the marketplace stand-in, or the failing and unreadable checks."""
-    if decision.reason == "marketplace_host":
-        return "marketplace_host"
+    """held_reason for a hold on the live checks: the failing checks, else the unreadable ones."""
     if decision.reason == "live_check_failed":
         return _named("live_check_failed", checks.failed)
     return _named("live_check_unreadable", checks.unreadable)
@@ -506,6 +528,7 @@ FROM seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT)
 _ADMISSION_MODE_SQL = "SELECT admission_mode FROM seller_admission_settings WHERE id"
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
 _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'full', true)"
+_LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
        (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence, decision_token_sha256
@@ -584,6 +607,11 @@ def _evidence_list(value: Any) -> Tuple[Dict[str, Any], ...]:
     return tuple(dict(i) for i in value if isinstance(i, Mapping)) if isinstance(value, list) else ()
 
 
+def _is_lock_timeout(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "locknotavailable" in text or "lock timeout" in text or "55p03" in text
+
+
 def _is_unique_violation(exc: Exception) -> bool:
     text = f"{type(exc).__name__} {exc}".lower()
     return "ux_seller_admissions_live_key" in text or "uniqueviolation" in text or "duplicate key" in text
@@ -647,6 +675,7 @@ class PostgresStore:
     async def agent_transaction(self) -> AsyncIterator[None]:
         self._require_postgres()
         async with database.transaction():
+            await database.fetch_val(_LOCK_TIMEOUT_SQL, {"ms": str(LOCK_TIMEOUT_MS)})
             await database.fetch_val(_MARK_AGENT_SQL)
             yield
 
@@ -778,10 +807,10 @@ async def run_live_admission(
         return _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
                                       STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
 
-    widening_permitted = await _writes_permitted(store)
     decision = None
     try:
         async with store.agent_transaction():
+            widening_permitted = await _writes_permitted(store)
             may = await store.may_show(key)
             decision = decide_live(may, marketplace=marketplace, checks=checks)
             if not widening_permitted and (decision.action == ACTION_ADMIT or (
@@ -794,6 +823,11 @@ async def run_live_admission(
     except _Concurrent:
         _log("live", mode, "concurrent_write", decision.action if decision else ACTION_NONE, False, checks)
         return _answer(MODE_ON, False, "unverified", "concurrent_write", None, written=False)
+    except Exception as exc:  # noqa: BLE001 - only the lock wait is named; anything else propagates
+        if _is_lock_timeout(exc):
+            _log("live", mode, "lock_timeout", decision.action if decision else ACTION_NONE, False, checks)
+            raise NoDecision("lock_timeout") from exc
+        raise
     _log("live", mode, answer["reason"], decision.action, answer["written"], checks)
     return answer
 
@@ -812,8 +846,6 @@ async def _apply_live(store: Any, key: SellerKey, origin: str, decision: Decisio
     if decision.action == ACTION_HOLD:
         reason = held_reason_for(decision, checks)
         evidence = list(checks.evidence)
-        if decision.reason == "marketplace_host":
-            evidence = [evidence_item("marketplace_host", "known_retailer_list", checks_read_at(checks), RESULT_FAIL)]
         if row is None:
             await store.insert_held(key, origin, evidence, by=HELD_BY_LIVE_CHECKS, reason=reason)
             return _answer(MODE_ON, False, "unverified", decision.reason, None, written=True)
@@ -877,11 +909,21 @@ async def run_full_checks(
     if mode == MODE_REPORT:
         _log("full", mode, verdict, verdict, False, outcome)
         return _report_answer(planned)
-    widening_permitted = await _writes_permitted(store)
-
-    async with store.agent_transaction():
-        row = await store.live_row_for_update(key)
-        answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)
+    try:
+        async with store.agent_transaction():
+            widening_permitted = await _writes_permitted(store)
+            row = await store.live_row_for_update(key)
+            answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)
+            if answer["reason"] in (FULL_PASSED, FULL_NOT_FOUND, FULL_UNREADABLE, "already_full"):
+                # What a reader sees now is seller_may_show's answer, not this call's verdict.
+                may = await store.may_show(key)
+                shown = may.show and (may.origin == ORIGIN_PERSON or widening_permitted)
+                answer = {**answer, "show": shown, "tier": may.tier if shown else answer["tier"]}
+    except Exception as exc:  # noqa: BLE001 - only the lock wait is named; anything else propagates
+        if _is_lock_timeout(exc):
+            _log("full", mode, "lock_timeout", verdict, False, outcome)
+            raise NoDecision("lock_timeout") from exc
+        raise
     _log("full", mode, answer["reason"], verdict, answer["written"], outcome)
     return answer
 
@@ -896,10 +938,10 @@ async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome:
         raise TokenRefused()
     if row.held:
         return _answer(MODE_ON, False, row.tier, "held", None, written=False)
-    if not row.unexpired:
-        return _answer(MODE_ON, False, "unverified", "record_expired", None, written=False)
     evidence = capped_evidence(row.evidence, outcome.evidence)
     if verdict == FULL_PASSED:
+        if not row.unexpired:
+            return _answer(MODE_ON, False, "unverified", "record_expired", None, written=False)
         if row.checks_stage == STAGE_FULL:
             return _answer(MODE_ON, True, row.tier, "already_full", STAGE_FULL, written=False)
         if not widening_permitted:
@@ -907,7 +949,8 @@ async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome:
         written = await store.set_full(row.id, evidence)
         return {**planned, "written": written} if written else _answer(
             MODE_ON, False, "unverified", "not_written", None, written=False)
-    # Narrowing: made whatever P1's admission_mode says.
+    # Narrowing: made whatever P1's admission_mode says, and on an expired agent row that has not lapsed yet too, so
+    # the next live call cannot re-admit it.
     if verdict == FULL_NOT_FOUND:
         written = await store.withdraw(row.id, evidence, by=WITHDRAWN_BY_FULL_CHECKS,
                                        reason=_named(FULL_NOT_FOUND, outcome.failed))
