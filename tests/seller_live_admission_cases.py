@@ -37,6 +37,9 @@ EVIDENCE_CASES = [
     ("an_upper_case_host", [item(source="https://ExampleStore.test/")], False),
     ("a_space_in_the_source", [item(source="ucp door")], False),
     ("a_long_link", [item(source="https://examplestore.test/" + "a" * 500)], False),
+    ("a_percent_encoded_email", [item(source="https://examplestore.test/p/jane%40example.test")], False),
+    ("a_percent_encoded_query", [item(source="https://examplestore.test/p%3Femail%3Dx")], False),
+    ("a_question_mark", [item(source="https://examplestore.test/p?")], False),
     ("a_local_read_at", [item(read_at="2026-11-29T08:30:15+08:00")], False),
     ("a_non_object", ["pass"], False),
 ]

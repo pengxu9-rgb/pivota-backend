@@ -158,6 +158,7 @@ async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303)
         ("held_at", "timestamp with time zone", "YES"),
         ("held_by", "text", "YES"),
         ("held_reason", "text", "YES"),
+        ("decision_token_sha256", "text", "YES"),
     ]
     settings = await m303.fetch_all("SELECT id, admission_mode, cutoff_at, marking FROM seller_admission_settings")
     assert [dict(r) for r in settings] == [{"id": True, "admission_mode": "off", "cutoff_at": None, "marking": False}]
