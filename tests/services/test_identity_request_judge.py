@@ -19,6 +19,17 @@ from services import identity_request_judge as rj
 from services import identity_truth_set as ts
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
+LIKELY_NO_IMAGE = ("likely", ["unknown:image"])  # a clean pair: confirmed by lj.judge, capped here
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_state(monkeypatch):
+    monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
+    monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
+    rj._reset_process_slots()
+    rj._intake_warned[0] = False
+    yield
+    rj._reset_process_slots()
 
 
 def shop_side(title, host="store-a.invalid", **kw):
@@ -54,8 +65,9 @@ class FakeAgent:
         self.delay, self.error, self.before = delay, error, before
         self.calls, self.inflight, self.max_inflight = [], 0, 0
 
-    async def __call__(self, v, *, deadline):
+    async def __call__(self, v, *, deadline, on_post=lambda: None):
         self.calls.append(v["pair_id"])
+        on_post()
         self.inflight += 1
         self.max_inflight = max(self.max_inflight, self.inflight)
         try:
@@ -124,6 +136,7 @@ def test_the_runner_refuses_equal_or_non_gemini_models():
 @pytest.mark.parametrize("raw,expected", [(None, "off"), ("", "off"), ("off", "off"), ("bogus", "off"),
                                           ("1", "off"), ("shadow", "shadow"), (" On ", "on")])
 def test_mode_is_read_per_call(monkeypatch, raw, expected):
+    monkeypatch.setenv(rj.LANE_INTAKE_ENV, "on")
     if raw is None:
         monkeypatch.delenv(rj.MODE_ENV, raising=False)
     else:
@@ -148,11 +161,11 @@ def test_the_deadline_is_capped_by_the_server():
 
 # --- the runner -------------------------------------------------------------------------------
 
-async def test_a_clean_pair_is_confirmed_at_variant_grain():
+async def test_a_clean_pair_is_capped_at_likely_without_an_image_gate_at_variant_grain():
     m, s = FakeAgent(), FakeAgent()
     out = await run(judge(m, s), [view()])
     r = out["results"][0]
-    assert (r["index"], r["verdict"], r["reasons"], r["grain"]) == (0, "confirmed", [], "variant")
+    assert (r["index"], r["verdict"], r["reasons"], r["grain"]) == (0, "likely", ["unknown:image"], "variant")
     assert r["fields"] == {"brand": "agree", "line": "agree", "size": "agree", "shade": "not_applicable",
                            "form": "agree", "price": "agree"}
     assert isinstance(r["elapsed_ms"], int) and out["deadline_hit"] is False and out["calls"] == 2
@@ -171,7 +184,7 @@ async def test_a_vetoed_pair_makes_no_model_call():
     out = await run(judge(m, s), [view(b=shop_side("Glow Serum 50ml", host="store-b.invalid")), view(pid="p1")])
     assert out["results"][0]["verdict"] == "not_shown"
     assert out["results"][0]["reasons"] == ["veto:size"]
-    assert out["results"][1]["verdict"] == "confirmed"
+    assert (out["results"][1]["verdict"], out["results"][1]["reasons"]) == LIKELY_NO_IMAGE
     assert m.calls == s.calls == ["p1"] and out["calls"] == 2
 
 
@@ -201,13 +214,13 @@ async def test_matcher_and_sceptic_run_in_parallel():
 
     m, s = FakeAgent(before=meet("matcher", "sceptic")), FakeAgent(before=meet("sceptic", "matcher"))
     out = await run(judge(m, s), [view()])
-    assert out["results"][0]["verdict"] == "confirmed"
+    assert (out["results"][0]["verdict"], out["results"][0]["reasons"]) == LIKELY_NO_IMAGE
 
 
 async def test_pairs_run_under_the_semaphore():
     m = FakeAgent(delay=0.05)
     out = await run(judge(m, max_concurrency=2), [view(pid=f"p{i}") for i in range(6)])
-    assert [r["verdict"] for r in out["results"]] == ["confirmed"] * 6
+    assert [r["verdict"] for r in out["results"]] == ["likely"] * 6
     assert m.max_inflight == 2
 
 
@@ -221,15 +234,16 @@ async def test_pairs_unfinished_at_the_deadline_are_not_shown():
     slow, fast = FakeAgent(delay=10), FakeAgent()
 
     class ByPair:
-        async def __call__(self, v, *, deadline):
-            return await (slow if v["pair_id"] == "slow" else fast)(v, deadline=deadline)
+        async def __call__(self, v, *, deadline, on_post):
+            return await (slow if v["pair_id"] == "slow" else fast)(v, deadline=deadline, on_post=on_post)
 
     started = time.monotonic()
     out = await run(judge(ByPair(), ByPair()), [view(pid="fast"), view(pid="slow")], deadline_ms=150)
     assert time.monotonic() - started < 1.5
-    assert out["results"][0]["verdict"] == "confirmed"
+    assert out["results"][0]["verdict"] == "likely"
     assert (out["results"][1]["verdict"], out["results"][1]["reasons"]) == ("not_shown", ["deadline"])
-    assert out["deadline_hit"] is True and out["results"][1]["elapsed_ms"] >= 100
+    # 150 ms less the 50 ms response margin
+    assert out["deadline_hit"] is True and 90 <= out["results"][1]["elapsed_ms"] < 140
 
 
 async def test_the_server_cap_bounds_a_long_client_deadline(monkeypatch):
@@ -241,7 +255,7 @@ async def test_the_server_cap_bounds_a_long_client_deadline(monkeypatch):
 async def test_pairs_waiting_on_the_semaphore_at_the_deadline_are_not_shown():
     m = FakeAgent(delay=0.3)
     out = await run(judge(m, max_concurrency=1), [view(pid=f"p{i}") for i in range(3)], deadline_ms=450)
-    assert [r["verdict"] for r in out["results"]] == ["confirmed", "not_shown", "not_shown"]
+    assert [r["verdict"] for r in out["results"]] == ["likely", "not_shown", "not_shown"]
     assert m.calls == ["p0", "p1"]  # p2 never got a slot
 
 
@@ -394,8 +408,8 @@ async def test_the_log_line_holds_counts_and_ids_never_listing_text(caplog):
     for text in ("Sentinelword", "sentinelhost", "Sentinelvariant", "31.17", "https://", "cdn/shop"):
         assert text not in msg
     assert line["event"] == "identity_request_judge" and line["request_id"] == "req-1"
-    assert line["by_verdict"] == {"confirmed": 1, "likely": 0, "not_shown": 1}
-    assert line["by_reason"] == {"veto:size": 1}
+    assert line["by_verdict"] == {"confirmed": 0, "likely": 1, "not_shown": 1}
+    assert line["by_reason"] == {"unknown:image": 1, "veto:size": 1}
     assert line["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
     assert line["deadline_hit"] is False and set(line["stages_ms"]) == {"parse_ms", "rules_ms", "agents_ms",
                                                                          "total_ms"}
@@ -444,7 +458,7 @@ def test_latency_runs_the_truth_set_through_the_request_runner(tmp_path, capsys)
     assert printed["batch_ms"]["n"] == 2 and printed["deadline_hit_batches"] == 0
     rows = ts.read_jsonl(str(out))
     assert {r["pair_id"]: r["verdict"] for r in rows} == {
-        "tsp_same0": "confirmed", "tsp_same1": "confirmed", "tsp_same2": "confirmed", "tsp_diff": "not_shown"}
+        "tsp_same0": "likely", "tsp_same1": "likely", "tsp_same2": "likely", "tsp_diff": "not_shown"}
     assert all(isinstance(r["elapsed_ms"], int) for r in rows)
     assert set(rows[0]) == {"pair_id", "batch", "verdict", "reasons", "grain", "elapsed_ms", "batch_deadline_hit"}
     assert sorted(m.calls) == ["tsp_same0", "tsp_same1", "tsp_same2"]  # the vetoed pair made no call
@@ -475,7 +489,291 @@ def test_latency_refuses_a_repo_path_before_any_call(tmp_path, capsys):
     capsys.readouterr()
 
 
+async def _never_post(model, request, timeout_s):
+    raise AssertionError("the latency run reached a transport")
+
+
 def test_latency_refuses_equal_models(tmp_path, capsys):
     rc = cli.main(["latency", "--truth", str(_truth(tmp_path)), "--out", str(tmp_path / "l.jsonl"),
-                   "--matcher-model", "gemini-z", "--sceptic-model", "gemini-z"])
+                   "--matcher-model", "gemini-z", "--sceptic-model", "gemini-z"], post=_never_post)
     assert rc == 2 and "different" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_latency_passes_post_through_to_the_request_agents(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(rj.MATCHER_MODEL_ENV, raising=False)
+    monkeypatch.delenv(rj.SCEPTIC_MODEL_ENV, raising=False)
+    seen = []
+
+    async def post(model, request, timeout_s):
+        seen.append((model, request))
+        return model_reply(json.dumps(answer()), model=model)
+
+    async def real_transport(*a, **k):
+        raise AssertionError("the real transport was reached")
+
+    monkeypatch.setattr(rj, "vertex_post_async", real_transport)
+    rc = cli.main(["latency", "--truth", str(_truth(tmp_path, 1)), "--out", str(tmp_path / "l.jsonl")], post=post)
+    printed = json.loads(capsys.readouterr().out)
+    assert rc == 0 and sorted(m for m, _ in seen) == ["gemini-3.8-flash", "gemini-4-hydrogen"]
+    assert printed["reasons"] == {"unknown:image": 1, "veto:conflict:mini": 1}
+    # the latency run sends the request path's view shape: the prompt a request would send
+    truth = ts.read_jsonl(str(tmp_path / "truth.jsonl"))
+    tp = ts.judge_view(ts.from_row([r for r in truth if r["pair_id"] == "tsp_same0"][0]))
+    rv = rj.request_view(tp["pair_id"], tp["a"], tp["b"])
+    sent = [r for _, r in seen]
+    assert sorted(sent, key=json.dumps) == sorted(
+        (jg.build_request(role, rv, jg.DEFAULT_THINKING) for role in lj.ROLES), key=json.dumps)
+    # this synthetic row is not in the truth set's field order, so the reshaping is visible
+    assert jg.build_request("matcher", tp, jg.DEFAULT_THINKING) not in sent
+
+
+# --- prompt byte-equality with the offline run ------------------------------------------------
+
+def _truth_row(key, host, **kw):
+    """A listing as the truth set's barcode SQL returns it (NUMERIC(12,2) prices read back as floats)."""
+    row = {"listing_key": key, "host": host, "brand": "Brand Alpha", "title": "Glow Serum 30ml",
+           "variant_title": None, "gtin": "00000000000000", "price": 20.0, "currency": "USD",
+           "availability": "in_stock", "image_url": f"https://{host}/cdn/shop/files/p.jpg",
+           "url": f"https://{host}/products/p"}
+    row.update(kw)
+    return row
+
+
+def _request_listing(row, **kw):
+    """The same listing as the gateway sends it (the route's Listing, all members present)."""
+    out = {"source": "shopify_door", "host": row["host"], "url": row["url"], "title": row["title"],
+           "variant_title": row["variant_title"], "brand": row["brand"], "price": row["price"],
+           "currency": row["currency"], "image_url": row["image_url"], "gtin": row["gtin"],
+           "product_id": "gid-p", "variant_id": "gid-v"}
+    out.update(kw)
+    return out
+
+
+@pytest.mark.parametrize("ra,rb,la,lb", [
+    # an int price in the request, the truth set's float
+    (_truth_row("k1", "store-a.invalid"), _truth_row("k2", "store-b.invalid", price=22.5),
+     {"price": 20}, {"price": 22.5}),
+    # missing fields: no variant title, no brand on one side, an empty image, no price or currency
+    (_truth_row("k1", "store-a.invalid", variant_title="30 ml", brand=None),
+     _truth_row("k2", "store-b.invalid", image_url="", price=None, currency=None, url="https://x.myshopify.com/p"),
+     {}, {}),
+    # a two-decimal float and a whole float
+    (_truth_row("k1", "store-a.invalid", price=19.99), _truth_row("k2", "store-b.invalid", price=21.0),
+     {"price": 19.99}, {"price": 21}),
+])
+@pytest.mark.parametrize("role", lj.ROLES)
+def test_a_request_path_prompt_is_byte_equal_to_the_offline_one(role, ra, rb, la, lb):
+    offline = ts.judge_view(ts.TruthPair(pair_id="tsp_x", a=ts._side(ra), b=ts._side(rb), label="same",
+                                         grade="silver", basis="barcode_clean", source="test"))
+    online = rj.request_view("tsp_x", _request_listing(ra, **la), _request_listing(rb, **lb),
+                             sources={"a": "shopify_door", "b": "pivota_catalog"})
+    want = jg.build_request(role, offline, jg.DEFAULT_THINKING)
+    got = jg.build_request(role, online, jg.DEFAULT_THINKING)
+    assert got == want
+    assert got["contents"][0]["parts"][0]["text"] == want["contents"][0]["parts"][0]["text"]
+    assert list(lj.agent_sides(online)["a"]) == list(lj.agent_sides(offline)["a"])
+
+
+def test_the_request_side_keeps_the_truth_set_order_and_drops_empties():
+    side = rj.request_side({"url": "u", "price": 20, "host": "h", "brand": "", "title": "t",
+                            "variant_title": None, "image_url": "i", "currency": "USD", "gtin": "1"})
+    assert list(side) == ["host", "title", "price", "currency", "image_url", "url"]
+    assert side["price"] == 20.0 and isinstance(side["price"], float)
+    assert rj.truth_set_price(True) is True and rj.truth_set_price(19.999) == 20.0
+
+
+# --- the image gate cap -----------------------------------------------------------------------
+
+def test_the_cap_turns_confirmed_into_likely_and_leaves_not_shown():
+    assert rj.cap_without_image_gate("confirmed", []) == ("likely", ["unknown:image"])
+    assert rj.cap_without_image_gate("likely", ["unknown:size"]) == ("likely", ["unknown:image", "unknown:size"])
+    assert rj.cap_without_image_gate("not_shown", ["veto:size"]) == ("not_shown", ["veto:size"])
+
+
+async def test_nothing_is_confirmed_on_the_request_path():
+    out = await run(judge(), [view(pid=f"p{i}") for i in range(4)])
+    assert {r["verdict"] for r in out["results"]} == {"likely"}
+    assert all("unknown:image" in r["reasons"] for r in out["results"])
+    assert {r["grain"] for r in out["results"]} == {"variant"}
+
+
+async def test_a_likely_pair_names_the_image_too():
+    out = await run(judge(), [view(b=shop_side("Glow Serum", host="store-b.invalid", price=22, currency="USD"))])
+    assert out["results"][0]["reasons"] == ["unknown:image", "unknown:size"]
+
+
+# --- the absolute deadline --------------------------------------------------------------------
+
+async def test_run_takes_an_absolute_deadline():
+    m = FakeAgent(delay=0.2)
+    out = await asyncio.wait_for(judge(m).run([view()], deadline=time.monotonic() + 0.05), 2)
+    assert out["results"][0]["reasons"] == ["deadline"]
+
+
+async def test_run_needs_a_deadline():
+    with pytest.raises(ValueError):
+        await judge().run([view()])
+
+
+def test_the_absolute_deadline_keeps_the_response_margin():
+    assert rj.deadline_at(100.0, 1000) == pytest.approx(100.95)
+    assert rj.deadline_at(100.0, 10 ** 6) == pytest.approx(102.45)
+    assert rj.deadline_at(100.0, 30) == 100.0
+
+
+# --- the process-wide call slots --------------------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected", [(None, 16), ("3", 3), ("0", 1), ("500", 64), ("x", 16)])
+def test_process_concurrency_env_is_clamped(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rj.PROCESS_CONCURRENCY_ENV, raw)
+    assert rj.process_concurrency() == expected
+
+
+async def test_two_requests_share_the_process_call_slots(monkeypatch):
+    monkeypatch.setenv(rj.PROCESS_CONCURRENCY_ENV, "3")
+    rj._reset_process_slots()
+    shared = FakeAgent(delay=0.05)
+    j1, j2 = judge(shared, shared), judge(shared, shared)
+    o1, o2 = await asyncio.gather(run(j1, [view(pid=f"x{i}") for i in range(4)]),
+                                  run(j2, [view(pid=f"y{i}") for i in range(4)]))
+    assert shared.max_inflight == 3
+    assert {r["verdict"] for r in o1["results"] + o2["results"]} == {"likely"}
+
+
+async def test_a_call_that_gets_no_process_slot_before_the_deadline_is_a_deadline(monkeypatch):
+    monkeypatch.setenv(rj.PROCESS_CONCURRENCY_ENV, "1")
+    rj._reset_process_slots()
+    slots = rj.process_slots()
+    await slots.acquire()  # another request holds the only slot
+    try:
+        m = FakeAgent()
+        j = judge(m)
+        got, err = await asyncio.wait_for(j._ask(m, view(), time.monotonic() + 0.05, lambda: None), 1.0)
+        assert got is None and isinstance(err, rj.AgentTimeout) and m.calls == []
+        out = await run(j, [view()], deadline_ms=150)
+        assert out["results"][0]["reasons"] == ["deadline"] and m.calls == []
+    finally:
+        slots.release()
+
+
+# --- declared sources -------------------------------------------------------------------------
+
+async def test_a_partner_input_listing_never_goes_to_a_model_vendor():
+    m, s = FakeAgent(), FakeAgent()
+    views = [rj.request_view("p0", A, B, sources={"a": "partner_input", "b": "shopify_door"}),
+             rj.request_view("p1", A, B, sources={"a": "shopify_door", "b": "partner_input"}),
+             rj.request_view("p2", A, B, sources={"a": "pivota_catalog", "b": "shopify_global_catalog"}),
+             rj.request_view("p3", A, plain_side("Glow Serum 30ml"),
+                             sources={"a": "shopify_door", "b": "shopify_door"})]
+    out = await run(judge(m, s), views)
+    assert [r["reasons"] for r in out["results"]] == [
+        ["source_terms"], ["source_terms"], ["unknown:image"], ["source_terms"]]
+    assert m.calls == s.calls == ["p2"]
+
+
+async def test_the_agent_refuses_a_partner_input_view_before_any_call():
+    async def post(model, request, timeout_s):
+        raise AssertionError("posted")
+
+    a = rj.AsyncGeminiAgent("matcher", "gemini-test-m", post=post)
+    with pytest.raises(jg.SourceNotAllowed):
+        await a(rj.request_view("p0", A, B, sources={"a": "partner_input"}), deadline=time.monotonic() + 1)
+
+
+# --- the lane-intake dependency ---------------------------------------------------------------
+
+def test_on_without_lane_intake_is_shadow_with_one_warning(monkeypatch, caplog):
+    monkeypatch.setenv(rj.MODE_ENV, "on")
+    monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
+    with caplog.at_level(logging.WARNING, logger=rj.logger.name):
+        assert [rj.mode(), rj.mode()] == ["shadow", "shadow"]
+    assert len([r for r in caplog.records if rj.LANE_INTAKE_ENV in r.getMessage()]) == 1
+    monkeypatch.setenv(rj.LANE_INTAKE_ENV, "shadow")
+    assert rj.mode() == "shadow"
+    monkeypatch.setenv(rj.LANE_INTAKE_ENV, " ON ")
+    assert rj.mode() == "on"
+
+
+# --- counting, task failures, cancellation, clients -------------------------------------------
+
+async def test_only_calls_actually_posted_are_counted():
+    class NoPost:
+        async def __call__(self, v, *, deadline, on_post):
+            raise rj.AgentHTTPError("refused before posting")
+
+    out = await run(judge(NoPost(), FakeAgent()), [view()])
+    assert out["calls"] == 1
+
+
+async def test_the_real_agent_counts_a_post_once_and_not_without_time():
+    n = []
+
+    async def post(model, request, timeout_s):
+        return model_reply(json.dumps(answer()), model=model)
+
+    a = rj.AsyncGeminiAgent("matcher", "gemini-test-m", post=post)
+    await a(view(), deadline=time.monotonic() + 1, on_post=lambda: n.append(1))
+    with pytest.raises(rj.AgentTimeout):
+        await a(view(), deadline=time.monotonic() - 1, on_post=lambda: n.append(1))
+    assert n == [1]
+
+
+async def test_a_pair_task_failure_is_retrieved_and_logged_by_class_only(monkeypatch, caplog):
+    def broken(answer, error):
+        raise RuntimeError("Sentinelword text")
+
+    monkeypatch.setattr(rj, "_replay", broken)
+    with caplog.at_level(logging.WARNING, logger=rj.logger.name):
+        out = await run(judge(), [view()])
+    assert out["results"][0]["reasons"] == ["error"]
+    msgs = [r.getMessage() for r in caplog.records if r.name == rj.logger.name]
+    assert msgs == ["identity_request_judge: a pair task failed: RuntimeError"]
+
+
+async def test_an_agent_running_at_the_deadline_is_cancelled_before_run_returns():
+    seen = []
+
+    class Hangs:
+        async def __call__(self, v, *, deadline, on_post):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)  # the cancel takes a moment to land
+                seen.append("cancelled")
+                raise
+
+    out = await run(judge(Hangs(), FakeAgent()), [view()], deadline_ms=120)
+    assert seen == ["cancelled"]
+    assert out["results"][0]["reasons"] == ["deadline"]
+
+
+def test_each_loop_gets_its_own_client_and_shutdown_closes_it():
+    async def get():
+        return rj._shared_client(), rj._shared_client()
+
+    async def get_and_close():
+        c = rj._shared_client()
+        await rj.aclose_shared_clients()
+        return c
+
+    loop1, loop2 = asyncio.new_event_loop(), asyncio.new_event_loop()  # both alive at once
+    try:
+        c1, c1b = loop1.run_until_complete(get())
+        c2 = loop2.run_until_complete(get_and_close())
+        assert c1 is c1b and c1 is not c2 and c2.is_closed and not c1.is_closed
+        loop1.run_until_complete(rj.aclose_shared_clients())
+        assert c1.is_closed
+    finally:
+        loop1.close()
+        loop2.close()
+
+
+def test_the_app_shutdown_closes_the_shared_client():
+    import inspect
+
+    import main
+
+    assert "await aclose_shared_clients()" in inspect.getsource(main.app_lifespan)

@@ -112,7 +112,7 @@ def _latency_summary(ms: List[int]) -> Dict[str, Any]:
 
 
 def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Dict[str, Any]],
-             request_judge: Any) -> int:
+             request_judge: Any, post: Any = None) -> int:
     """The truth set through the request-path runner, in batches of --batch pairs, one after another
     (each batch is one gateway request). Writes one row per pair: ids, verdict, reasons, timings."""
     from services import identity_judge_gemini as jg
@@ -131,7 +131,11 @@ def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Di
         raise ValueError("no pairs left to time")
     ts.write_jsonl(args.out, [])  # refuse a repo path BEFORE any call is paid for
     judge = request_judge or rj.RequestJudge.from_env(
-        matcher_model=args.matcher_model, sceptic_model=args.sceptic_model, max_concurrency=args.concurrency)
+        post=post, matcher_model=args.matcher_model, sceptic_model=args.sceptic_model,
+        max_concurrency=args.concurrency)
+    # each pair as the request path builds it (rj.request_view), so the prompts timed are the
+    # prompts a request sends
+    views = [rj.request_view(v["pair_id"], v["a"], v["b"]) for v in views]
     batches = [views[i:i + args.batch] for i in range(0, len(views), args.batch)]
 
     async def go() -> List[Dict[str, Any]]:
@@ -158,7 +162,8 @@ def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Di
 
 def main(argv: Optional[List[str]] = None, *, post: Any = None, request_judge: Any = None) -> int:
     """`post` stands in for the Gemini transport in tests; a real run uses services/vertex_gemini.
-    `request_judge` stands in for the request-path judge of `latency` (fake agents in tests)."""
+    For `latency`, `post` is the request path's ASYNC transport (model, request, timeout_s), and
+    `request_judge` stands in for the whole request-path judge (fake agents in tests)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
@@ -202,7 +207,7 @@ def main(argv: Optional[List[str]] = None, *, post: Any = None, request_judge: A
         if args.cmd == "latency":
             if args.max_pairs is not None and args.max_pairs < 1:
                 raise ValueError("--max-pairs must be at least 1")
-            return _latency(args, pairs, views, request_judge)
+            return _latency(args, pairs, views, request_judge, post)
         uses_model = _is_model(args.matcher) or _is_model(args.sceptic)
         if uses_model and not args.record:
             raise ValueError("a gemini agent needs --record FILE (every call is kept for replay)")

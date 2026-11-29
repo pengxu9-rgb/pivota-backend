@@ -5,19 +5,34 @@ builds a get_offers answer. This module is that endpoint's engine; the rules are
 judge's own (services/identity_live_judge), unchanged:
 
   1. Rules first, for every candidate, before any model call: normalise, then every veto. A vetoed
-     pair is ended by lj.judge itself and makes NO model call. A pair whose two listings do not
-     both read as Shopify listings (identity_judge_gemini.shopify_pair, the one source whose
-     written terms allow a model vendor) makes no call either: not_shown, reason `source_terms`.
-     A veto that cannot run (the normaliser raised) is not_shown too (Amendment 1 item 1).
+     pair is ended by lj.judge itself and makes NO model call. Then the source terms, before any
+     call: a listing whose DECLARED source is `partner_input` never goes to a model vendor, and
+     every other pair needs both listings to read as Shopify listings
+     (identity_judge_gemini.shopify_pair, the one source whose written terms allow a model vendor).
+     Either refusal is not_shown, reason `source_terms`. A veto that cannot run (the normaliser
+     raised) is not_shown too (Amendment 1 item 1).
   2. Two agents per remaining pair, the matcher and the sceptic IN PARALLEL, on two DIFFERENT
      models (Amendment 2 item 2: gemini-4-hydrogen and gemini-3.8-flash, the prompt texts scored
-     offline on 28 November). Pairs run concurrently under a semaphore (default 8).
+     offline on 28 November). Pairs of one request run under a semaphore (default 8), and every
+     model call of the process (per event loop) under a second one (default 16).
   3. lj.judge combines the answers (vetoes on, verifier, grounding): the request path never uses
      judge_agents_only.
+  4. NO IMAGE GATE YET. Amendment 1 items 1 and 2: when a check that is not a veto (the image read)
+     could not run, or the image is missing, the verdict is `likely` at most. The request path
+     reads no image, so every `confirmed` from lj.judge is capped here at `likely` with reason
+     `unknown:image` (and `likely` gains the same reason). Until an image gate exists, nothing is
+     confirmed on the request path. The offline judge's combine is unchanged.
 
-The whole call is bounded by the request's deadline (the client's deadline_ms, capped at
-MAX_DEADLINE_MS). Each model call's timeout is the time left; a pair unfinished at the deadline,
-or whose call ran out of time, is not_shown with reason `deadline`.
+The whole call is bounded by an ABSOLUTE deadline: the route takes it at handler entry (before the
+caller's key is checked), so auth and parsing count against it, and keeps DEADLINE_MARGIN_MS of the
+client's budget (capped at MAX_DEADLINE_MS) for the response. Each model call's timeout is the time
+left; a pair unfinished at the deadline, whose call ran out of time, or whose call could not get a
+process slot before the deadline, is not_shown with reason `deadline`.
+
+The request-path view of a pair is built exactly as the truth set builds one
+(identity_truth_set._side / judge_view): the side fields in SIDE_FIELDS order, None and "" dropped,
+the price as the truth set stores it (a float with two decimals, as NUMERIC(12,2) reads back), so
+the prompt a model is sent in a request is byte-equal to the one the offline run scored.
 
 The async agent (AsyncGeminiAgent) builds its request exactly as the offline GeminiAgent does
 (identity_judge_gemini.build_request: role text, product-data fence, answer schema) and reads the
@@ -25,6 +40,8 @@ reply the same way (read_response: modelVersion must be the model asked for, one
 finish STOP, not blocked; parse_agent_answer). Unlike the offline agent it never retries: a 429,
 a 5xx, any other HTTP error, a timeout or an unparseable reply is an agent error, and the pair is
 not shown. The offline GeminiAgent and its defaults are untouched.
+
+Open follow-up, not built here: a GTIN veto (two different valid GTINs on the two sides).
 
 Nothing here logs or returns listing text, titles, URLs or prices: results carry verdicts,
 reason tokens and per-field agreement readings only.
@@ -35,46 +52,75 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
+import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from services import identity_judge_gemini as jg
 from services import identity_live_judge as lj
+from services import identity_truth_set as ts
 
 logger = logging.getLogger(__name__)
 
 MODE_ENV = "IDENTITY_REQUEST_JUDGE"
 MODES = ("off", "shadow", "on")
+LANE_INTAKE_ENV = "IDENTITY_LANE_INTAKE"
 MATCHER_MODEL_ENV = "IDENTITY_REQUEST_JUDGE_MATCHER_MODEL"
 SCEPTIC_MODEL_ENV = "IDENTITY_REQUEST_JUDGE_SCEPTIC_MODEL"
 CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_CONCURRENCY"
+PROCESS_CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_PROCESS_CONCURRENCY"
 
 DEFAULT_MATCHER_MODEL = "gemini-4-hydrogen"
 DEFAULT_SCEPTIC_MODEL = "gemini-3.8-flash"
 DEFAULT_CONCURRENCY = 8
 MAX_CONCURRENCY = 8
+DEFAULT_PROCESS_CONCURRENCY = 16  # model calls at once in this process (per event loop)
+MAX_PROCESS_CONCURRENCY = 64
 MAX_CANDIDATES = 8
 MAX_DEADLINE_MS = 2500  # the server's cap on the client's deadline_ms
+DEADLINE_MARGIN_MS = 50  # kept from the budget for writing the response
 
-JUDGE_VERSION = f"rj.v1/{lj.JUDGE_VERSION}"
+JUDGE_VERSION = f"rj.v2/{lj.JUDGE_VERSION}"
 LOG_EVENT = "identity_request_judge"
 MAX_LOGGED_REQUEST_ID = 128
 REASON_DEADLINE = "deadline"
 REASON_SOURCE_TERMS = "source_terms"
 REASON_VETO_ERROR = "veto:error"
 REASON_ERROR = "error"
+REASON_NO_IMAGE_GATE = "unknown:image"
 VERDICTS = ("confirmed", "likely", "not_shown")
+#: Declared listing sources whose listings never go to a model vendor.
+NO_VENDOR_SOURCES = frozenset({"partner_input"})
+#: The fields of one side of a request-path view, in the truth set's order (no key, no availability).
+VIEW_FIELDS = tuple(f for f in ts.SIDE_FIELDS if f not in ("listing_key", "availability"))
 
 AsyncPost = Callable[[str, Dict[str, Any], float], Awaitable[Dict[str, Any]]]
 
 
 # --- switches and configuration ---------------------------------------------------------------
 
+_intake_warned = [False]
+
+
+def lane_intake_on() -> bool:
+    return str(os.getenv(LANE_INTAKE_ENV) or "").strip().lower() == "on"
+
+
 def mode() -> str:
-    """IDENTITY_REQUEST_JUDGE, read per call: off (default, and for any unknown value), shadow, on."""
+    """IDENTITY_REQUEST_JUDGE, read per call: off (default, and for any unknown value), shadow, on.
+    `on` holds only while IDENTITY_LANE_INTAKE is on (Amendment 1 item 9); otherwise it is shadow,
+    with one warning per process."""
     v = str(os.getenv(MODE_ENV) or "").strip().lower()
-    return v if v in MODES else "off"
+    if v not in MODES:
+        return "off"
+    if v == "on" and not lane_intake_on():
+        if not _intake_warned[0]:
+            _intake_warned[0] = True
+            logger.warning(f"{LOG_EVENT}: {MODE_ENV}=on needs {LANE_INTAKE_ENV}=on; judging in shadow")
+        return "shadow"
+    return v
 
 
 class JudgeMisconfigured(ValueError):
@@ -97,14 +143,23 @@ def request_models() -> Tuple[str, str]:
     return matcher, sceptic
 
 
-def concurrency() -> int:
-    """Pairs judged at once: IDENTITY_REQUEST_JUDGE_CONCURRENCY clamped to 1..MAX_CONCURRENCY."""
-    raw = str(os.getenv(CONCURRENCY_ENV) or "").strip()
+def _clamped_env(name: str, default: int, top: int) -> int:
+    raw = str(os.getenv(name) or "").strip()
     try:
-        n = int(raw) if raw else DEFAULT_CONCURRENCY
+        n = int(raw) if raw else default
     except ValueError:
-        return DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, n))
+        return default
+    return max(1, min(top, n))
+
+
+def concurrency() -> int:
+    """Pairs of one request judged at once: IDENTITY_REQUEST_JUDGE_CONCURRENCY clamped to 1..8."""
+    return _clamped_env(CONCURRENCY_ENV, DEFAULT_CONCURRENCY, MAX_CONCURRENCY)
+
+
+def process_concurrency() -> int:
+    """Model calls at once in the process: IDENTITY_REQUEST_JUDGE_PROCESS_CONCURRENCY clamped to 1..64."""
+    return _clamped_env(PROCESS_CONCURRENCY_ENV, DEFAULT_PROCESS_CONCURRENCY, MAX_PROCESS_CONCURRENCY)
 
 
 def effective_deadline_ms(client_ms: int) -> int:
@@ -112,17 +167,31 @@ def effective_deadline_ms(client_ms: int) -> int:
     return max(0, min(int(client_ms), MAX_DEADLINE_MS))
 
 
-# --- the async agent --------------------------------------------------------------------------
-
-class AgentTimeout(RuntimeError):
-    """The call did not answer before the request's deadline."""
-
-
-class AgentHTTPError(RuntimeError):
-    """The model endpoint answered with a status other than 200. Never retried."""
+def deadline_at(start: float, client_ms: int) -> float:
+    """The absolute (time.monotonic) deadline of a call that started at `start`: the capped
+    budget less DEADLINE_MARGIN_MS for the response."""
+    return start + max(0, effective_deadline_ms(client_ms) - DEADLINE_MARGIN_MS) / 1000.0
 
 
-_clients: Dict[int, Any] = {}
+# --- per-loop shared state: the process call slots and the httpx client -----------------------
+
+#: Keyed by the loop object itself (weakly), so a reused id() can never hand back a dead loop's state.
+_slots: "weakref.WeakKeyDictionary[Any, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_clients: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+
+
+def process_slots() -> asyncio.Semaphore:
+    """The process-wide (per event loop) model-call semaphore, sized when first used."""
+    loop = asyncio.get_running_loop()
+    sem = _slots.get(loop)
+    if sem is None:
+        sem = _slots[loop] = asyncio.Semaphore(process_concurrency())
+    return sem
+
+
+def _reset_process_slots() -> None:
+    """Test hook: the next call sizes the semaphore from the env again."""
+    _slots.clear()
 
 
 def _shared_client() -> Any:
@@ -130,12 +199,65 @@ def _shared_client() -> Any:
     import httpx
 
     loop = asyncio.get_running_loop()
-    client = _clients.get(id(loop))
+    client = _clients.get(loop)
     if client is None or client.is_closed:
-        client = httpx.AsyncClient()
-        _clients.clear()  # a client belongs to the loop that made it
-        _clients[id(loop)] = client
+        client = _clients[loop] = httpx.AsyncClient()
     return client
+
+
+async def aclose_shared_clients() -> None:
+    """App shutdown: close the current loop's shared client."""
+    loop = asyncio.get_running_loop()
+    client = _clients.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+# --- the request-path view --------------------------------------------------------------------
+
+def truth_set_price(v: Any) -> Any:
+    """A price as the truth set stores one: a finite number reads back from NUMERIC(12,2) as a float
+    with two decimals (20 -> 20.0). Anything else is returned as it is."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        return v
+    return round(float(v), 2)
+
+
+def request_side(listing: Mapping[str, Any]) -> Dict[str, Any]:
+    """One side of a request-path view, built as identity_truth_set._side builds one: the fields in
+    SIDE_FIELDS order, None and "" dropped, the price as the truth set stores it."""
+    out: Dict[str, Any] = {}
+    for k in VIEW_FIELDS:
+        v = listing.get(k)
+        if v in (None, ""):
+            continue
+        out[k] = truth_set_price(v) if k == "price" else v
+    return out
+
+
+def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
+                 sources: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
+    """{pair_id, a, b} as the judge reads it, plus each side's DECLARED source (never shown to an
+    agent: build_request sends only the citable fields of a and b)."""
+    v: Dict[str, Any] = {"pair_id": pair_id, "a": request_side(a), "b": request_side(b)}
+    if sources:
+        v["sources"] = {"a": sources.get("a"), "b": sources.get("b")}
+    return v
+
+
+def _declared_no_vendor(view: Mapping[str, Any]) -> bool:
+    sources = view.get("sources") if isinstance(view.get("sources"), Mapping) else {}
+    return any(sources.get(s) in NO_VENDOR_SOURCES for s in ("a", "b"))
+
+
+# --- the async agent --------------------------------------------------------------------------
+
+class AgentTimeout(RuntimeError):
+    """The call did not answer (or could not start) before the request's deadline."""
+
+
+class AgentHTTPError(RuntimeError):
+    """The model endpoint answered with a status other than 200. Never retried."""
 
 
 async def vertex_post_async(model: str, request: Dict[str, Any], timeout_s: float, *,
@@ -156,10 +278,15 @@ async def vertex_post_async(model: str, request: Dict[str, Any], timeout_s: floa
     return resp.json()
 
 
+def _noop() -> None:
+    return None
+
+
 class AsyncGeminiAgent:
     """One role on one model, for the request path. `await agent(view, deadline=t)` returns the
     parsed answer or raises (the judge then does not show the pair). `deadline` is a
-    time.monotonic() instant; the call's timeout is the time left until it."""
+    time.monotonic() instant; the call's timeout is the time left until it. `on_post` is called
+    right before the request is posted, so a caller counts only calls actually made."""
 
     def __init__(self, role: str, model: str, *, thinking: str = jg.DEFAULT_THINKING,
                  post: Optional[AsyncPost] = None, clock: Callable[[], float] = time.monotonic):
@@ -172,21 +299,23 @@ class AsyncGeminiAgent:
         self.role, self.model, self.thinking = role, model, thinking
         self._post, self._clock = post or vertex_post_async, clock
 
-    async def __call__(self, view: Mapping[str, Any], *, deadline: float) -> Dict[str, Any]:
-        if not jg.shopify_pair(view):
+    async def __call__(self, view: Mapping[str, Any], *, deadline: float,
+                       on_post: Callable[[], None] = _noop) -> Dict[str, Any]:
+        if _declared_no_vendor(view) or not jg.shopify_pair(view):
             raise jg.SourceNotAllowed("a listing is not from a source whose terms allow a model vendor")
         remaining = deadline - self._clock()
         if remaining <= 0:
             raise AgentTimeout("no time left")
         request = jg.build_request(self.role, view, self.thinking)
+        on_post()
         try:
             payload = await asyncio.wait_for(self._post(self.model, request, remaining), timeout=remaining)
         except asyncio.TimeoutError as exc:
             raise AgentTimeout("timeout") from exc
-        _text, _finish, problem = jg.read_response(payload, self.model)
+        text, _finish, problem = jg.read_response(payload, self.model)
         if problem:
             raise lj.AnswerError(problem)
-        answer = lj.parse_agent_answer(_text)
+        answer = lj.parse_agent_answer(text)
         if answer is None:
             raise lj.AnswerError("not one JSON object")
         return answer
@@ -238,6 +367,14 @@ def reason_token(reason: str) -> str:
     return ":".join(reason.split(":")[:2]) if ":dropped:" in reason else reason
 
 
+def cap_without_image_gate(verdict: str, reasons: Sequence[str]) -> Tuple[str, List[str]]:
+    """No image is read on the request path (Amendment 1 items 1 and 2): confirmed becomes likely,
+    and a likely verdict says the image is unknown too."""
+    if verdict in ("confirmed", "likely"):
+        return "likely", sorted(set(reasons) | {REASON_NO_IMAGE_GATE})
+    return verdict, list(reasons)
+
+
 # --- the runner -------------------------------------------------------------------------------
 
 def _never_called(view: Mapping[str, Any]) -> None:
@@ -278,20 +415,38 @@ class RequestJudge:
                    matcher_model=m, sceptic_model=s,
                    max_concurrency=max_concurrency if max_concurrency is not None else concurrency())
 
-    async def _ask(self, agent: AsyncAgent, view: Mapping[str, Any], deadline: float):
+    async def _ask(self, agent: AsyncAgent, view: Mapping[str, Any], deadline: float,
+                   on_post: Callable[[], None]):
+        """One agent call inside a process slot; waiting for the slot is bounded by the deadline."""
+        slots = process_slots()
         try:
-            return await agent(view, deadline=deadline), None
+            await asyncio.wait_for(slots.acquire(), timeout=max(0.0, deadline - self._clock()))
+        except asyncio.TimeoutError:
+            return None, AgentTimeout("no process slot before the deadline")
+        try:
+            return await agent(view, deadline=deadline, on_post=on_post), None
         except Exception as exc:  # an agent error: the pair is not shown
             return None, exc
+        finally:
+            slots.release()
 
-    async def run(self, views: Sequence[Mapping[str, Any]], *, deadline_ms: int) -> Dict[str, Any]:
-        """Judge each {pair_id, a, b} view. Returns {results, deadline_hit, stages_ms, calls}; results
-        are in view order, each {index, verdict, reasons, fields, grain, elapsed_ms}."""
+    async def run(self, views: Sequence[Mapping[str, Any]], *, deadline_ms: Optional[int] = None,
+                  deadline: Optional[float] = None) -> Dict[str, Any]:
+        """Judge each {pair_id, a, b[, sources]} view. `deadline` is an absolute time.monotonic()
+        instant (the route's, taken at handler entry); without it the deadline is deadline_at(now,
+        deadline_ms). Returns {results, deadline_hit, stages_ms, calls}; results are in view order,
+        each {index, verdict, reasons, fields, grain, elapsed_ms}; calls counts posts made."""
         start = self._clock()
-        deadline = start + effective_deadline_ms(deadline_ms) / 1000.0
+        if deadline is None:
+            if deadline_ms is None:
+                raise ValueError("run needs deadline_ms or deadline")
+            deadline = deadline_at(start, deadline_ms)
         results: List[Optional[Dict[str, Any]]] = [None] * len(views)
         fields: List[Dict[str, str]] = [{} for _ in views]
         calls = [0]
+
+        def posted() -> None:
+            calls[0] += 1
 
         def finish(i: int, verdict: str, reasons: Sequence[str]) -> None:
             results[i] = {"index": i, "verdict": verdict, "reasons": [reason_token(r) for r in reasons],
@@ -311,6 +466,8 @@ class RequestJudge:
             if vetoed:
                 out = lj.judge(view, _never_called, _never_called)  # judge ends it on the veto
                 finish(i, out["verdict"], out["reasons"])
+            elif _declared_no_vendor(view):
+                finish(i, "not_shown", [REASON_SOURCE_TERMS])
             elif not jg.shopify_pair(view):
                 finish(i, "not_shown", [REASON_SOURCE_TERMS])
             else:
@@ -324,23 +481,26 @@ class RequestJudge:
         async def one(i: int) -> None:
             view = views[i]
             async with sem:
-                calls[0] += 2
                 (m, m_err), (s, s_err) = await asyncio.gather(
-                    self._ask(self.matcher, view, deadline), self._ask(self.sceptic, view, deadline))
+                    self._ask(self.matcher, view, deadline, posted), self._ask(self.sceptic, view, deadline, posted))
             if isinstance(m_err, AgentTimeout) or isinstance(s_err, AgentTimeout):
                 timed_out.append(i)
                 finish(i, "not_shown", [REASON_DEADLINE])
                 return
             out = lj.judge(view, _replay(m, m_err), _replay(s, s_err))
-            finish(i, out["verdict"], out["reasons"])
+            finish(i, *cap_without_image_gate(out["verdict"], out["reasons"]))
 
         tasks = {i: asyncio.create_task(one(i)) for i in to_agents}
         pending: set = set()
         if tasks:
-            _done, pending = await asyncio.wait(tasks.values(), timeout=max(0.0, deadline - self._clock()))
+            done, pending = await asyncio.wait(tasks.values(), timeout=max(0.0, deadline - self._clock()))
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:  # retrieve every failure, so asyncio never reports one as unretrieved
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning(f"{LOG_EVENT}: a pair task failed: {type(exc).__name__}")
         for i, t in tasks.items():
             if results[i] is not None:
                 continue
@@ -370,7 +530,8 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
         by_verdict[r["verdict"]] = by_verdict.get(r["verdict"], 0) + 1
         for reason in set(r.get("reasons") or []):
             by_reason[reason] = by_reason.get(reason, 0) + 1
-    line = {"event": LOG_EVENT, "request_id": str(request_id)[:MAX_LOGGED_REQUEST_ID], "mode": mode_, "judge_version": JUDGE_VERSION,
+    line = {"event": LOG_EVENT, "request_id": str(request_id)[:MAX_LOGGED_REQUEST_ID], "mode": mode_,
+            "judge_version": JUDGE_VERSION,
             "models": dict(models), "pairs": len(run.get("results") or []), "calls": run.get("calls", 0),
             "by_verdict": by_verdict, "by_reason": dict(sorted(by_reason.items())),
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}

@@ -3,8 +3,14 @@
 ADR-032 Amendment 1 items 1 and 9 and Amendment 2. The engine is services/identity_request_judge:
 for each candidate against the anchor, the normaliser and every veto first (a vetoed pair makes no
 model call), then a matcher and a sceptic on two different models, in parallel, under the
-request's deadline. A pair whose listings are not both Shopify listings is never sent to a model
-vendor (not_shown, reason `source_terms`).
+request's deadline. A pair with a listing declared `partner_input`, or whose listings are not both
+Shopify listings, is never sent to a model vendor (not_shown, reason `source_terms`). No image is
+read yet, so nothing is `confirmed` on this path: a confirmed pair is capped at `likely` with reason
+`unknown:image` (Amendment 1 items 1 and 2).
+
+THE DEADLINE STARTS AT HANDLER ENTRY. The first dependency (_started_at) takes a monotonic time
+before the caller's key is checked, so auth and parsing count against the client's deadline_ms
+(capped at 2500 ms, less a 50 ms margin for the response).
 
 ORDER: the caller's key (get_agent_context: 401 without a valid key), then the caller must be one
 of Pivota's own services, the gateway (routes.agent_auth._is_service_caller, as
@@ -13,17 +19,19 @@ then the body (413 / 400), then the model configuration (503), then the judge.
 
 THE SWITCH. `IDENTITY_REQUEST_JUDGE` = off (default, and any unknown value) | shadow | on, read per
 call. Off answers 404 {"error": "judge_off"} before the body is read. Shadow and on judge
-identically and echo `mode`; what the gateway does with a shadow verdict is the gateway's.
+identically and echo `mode`; what the gateway does with a shadow verdict is the gateway's. `on`
+holds only while `IDENTITY_LANE_INTAKE` is on (Amendment 1 item 9); otherwise the call runs and
+echoes as shadow, with one warning per process.
 
 Request:
-    {"request_id": str, "market": "US", "deadline_ms": int, "anchor": Listing, "candidates": [Listing, 1..8]}
+    {"request_id": str ([A-Za-z0-9_.:-]{1,128}), "market": "US", "deadline_ms": int, "anchor": Listing, "candidates": [Listing, 1..8]}
     Listing: {"source": "pivota_catalog" | "partner_input" | "shopify_global_catalog" | "shopify_door",
               "host": str, "url": str, "title": str, "variant_title": str|null, "brand": str|null,
               "price": number|null, "currency": str|null, "image_url": str|null, "gtin": str|null,
               "product_id": str|null, "variant_id": str|null}
-    Every string is at most 2000 characters and must encode as UTF-8 (a lone surrogate is
-    refused); market is two upper-case letters; an unknown member is refused; deadline_ms is a
-    positive integer, capped at 2500 by the server. gtin, product_id, variant_id, source and
+    The body is strict UTF-8 JSON with no duplicate key. Every string is at most 2000 characters
+    and must encode as UTF-8 (a lone surrogate is refused); market is two upper-case letters; an
+    unknown member is refused; deadline_ms is a positive integer, capped at 2500 by the server. gtin, product_id, variant_id, source and
     market are validated and are not shown to the agents (the judge sees the citable fields only).
 
 Response 200:
@@ -38,7 +46,8 @@ Refusals (the app's error middleware wraps a 4xx/5xx body; the route's own conte
     401 / 403 {"error": "service_caller_required"}
     404 {"error": "judge_off"}
     413 {"error": "payload_too_large"}
-    400 {"error": "invalid_body", "fields": [{"loc", "type"}]}   (never the values)
+    400 {"error": "invalid_body", "fields": [{"loc", "type"}]}   (never the values; each loc segment
+        is capped at 64 characters and an unknown member's name is reported as `<extra>`)
     503 {"error": "judge_misconfigured"}   the two role models are equal or not Gemini ids
 
 One structured log line per call (`identity_request_judge`): request id, mode, counts by verdict
@@ -68,6 +77,8 @@ PATH = "/internal/identity/v1/judge"
 MAX_STRING = 2000
 #: Nine listings of eleven strings each, at most 2000 characters, JSON-escaped up to six times.
 MAX_REQUEST_BYTES = 1024 * 1024
+MAX_LOC_SEGMENT = 64
+REQUEST_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"  # middleware/synthetic_call._BODY_ID_RE
 
 router = APIRouter(prefix="/internal/identity/v1", tags=["internal-identity-judge"])
 
@@ -115,23 +126,19 @@ class Listing(BaseModel):
 class JudgeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    request_id: Annotated[Text, Field(min_length=1)]
+    request_id: Annotated[StrictStr, Field(pattern=REQUEST_ID_PATTERN)]
     market: Text = Field(pattern=r"^[A-Z]{2}$")
     deadline_ms: StrictInt = Field(ge=1)
     anchor: Listing
     candidates: List[Listing] = Field(min_length=1, max_length=rj.MAX_CANDIDATES)
 
 
-def listing_view(listing: Listing) -> Dict[str, Any]:
-    """A listing as identity_live_judge reads one side: only the fields it knows."""
-    return {"host": listing.host, "url": listing.url, "title": listing.title,
-            "variant_title": listing.variant_title, "brand": listing.brand, "price": listing.price,
-            "currency": listing.currency, "image_url": listing.image_url}
-
-
 def pair_views(body: JudgeBody) -> List[Dict[str, Any]]:
-    anchor = listing_view(body.anchor)
-    return [{"pair_id": f"{body.request_id}#{i}", "a": anchor, "b": listing_view(c)}
+    """One view per candidate, built as the truth set builds one (rj.request_view), with the two
+    declared sources beside it."""
+    anchor = body.anchor.model_dump()
+    return [rj.request_view(f"{body.request_id}#{i}", anchor, c.model_dump(),
+                            sources={"a": body.anchor.source, "b": c.source})
             for i, c in enumerate(body.candidates)]
 
 
@@ -140,9 +147,23 @@ def _answer(status: int, content: Dict[str, Any]) -> JSONResponse:
 
 
 def _invalid_fields(error: ValidationError) -> List[Dict[str, str]]:
-    """The failing members' locations and error types: never their values."""
-    return [{"loc": ".".join(str(p) for p in err.get("loc") or ()), "type": str(err.get("type") or "")}
-            for err in error.errors(include_url=False, include_input=False, include_context=False)]
+    """The failing members' locations and error types: never their values. An unknown member's name
+    is the caller's text, so it is reported as `<extra>`; every segment is capped."""
+    out = []
+    for err in error.errors(include_url=False, include_input=False, include_context=False):
+        loc = [str(p)[:MAX_LOC_SEGMENT] for p in err.get("loc") or ()]
+        typ = str(err.get("type") or "")
+        if typ == "extra_forbidden" and loc:
+            loc[-1] = "<extra>"
+        out.append({"loc": ".".join(loc), "type": typ[:MAX_LOC_SEGMENT]})
+    return out
+
+
+def _no_duplicate_keys(pairs: List[Any]) -> Dict[str, Any]:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
 
 
 class _TooLarge(Exception):
@@ -163,15 +184,20 @@ def _make_judge() -> rj.RequestJudge:
     return rj.RequestJudge.from_env()
 
 
+def _started_at() -> float:
+    """The handler's first dependency: the monotonic time the deadline counts from."""
+    return time.monotonic()
+
+
 @router.post("/judge")
-async def judge(request: Request, caller: AgentContext = Depends(get_agent_context)):
+async def judge(request: Request, started: float = Depends(_started_at),
+                caller: AgentContext = Depends(get_agent_context)):
     if not await agent_auth._is_service_caller(agent_auth.request_api_key(request)):
         return _answer(403, {"error": "service_caller_required"})
     mode = rj.mode()
     if mode == "off":
         return _answer(404, {"error": "judge_off"})
 
-    started = time.monotonic()
     declared = (request.headers.get("content-length") or "").strip()
     if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
         return _answer(413, {"error": "payload_too_large"})
@@ -180,8 +206,8 @@ async def judge(request: Request, caller: AgentContext = Depends(get_agent_conte
     except _TooLarge:
         return _answer(413, {"error": "payload_too_large"})
     try:
-        payload = json.loads(raw or b"")
-    except (ValueError, RecursionError):
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except (ValueError, RecursionError):  # UnicodeDecodeError and a duplicate key are ValueErrors
         return _answer(400, {"error": "invalid_body", "fields": []})
     try:
         body = JudgeBody.model_validate(payload)
@@ -194,7 +220,7 @@ async def judge(request: Request, caller: AgentContext = Depends(get_agent_conte
     except rj.JudgeMisconfigured:
         return _answer(503, {"error": "judge_misconfigured"})
 
-    run = await judge_.run(pair_views(body), deadline_ms=body.deadline_ms)
+    run = await judge_.run(pair_views(body), deadline=rj.deadline_at(started, body.deadline_ms))
     stages = {"parse_ms": int(round((parsed - started) * 1000)), **run["stages_ms"]}
     rj.log_call(request_id=body.request_id, mode_=mode, run=run, models=judge_.models, stages_ms=stages)
     return {

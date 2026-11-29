@@ -19,7 +19,10 @@ import pytest
 import routes.agent_auth as agent_auth
 from main import app
 from routes import identity_request_judge as route
+from services import identity_judge_gemini as jg
+from services import identity_live_judge as lj
 from services import identity_request_judge as rj
+from services import identity_truth_set as ts
 
 PATH = route.PATH
 
@@ -48,7 +51,7 @@ def listing(title="Glow Serum 30ml", host="store-a.invalid", **kw) -> Dict[str, 
 
 def body(**kw) -> Dict[str, Any]:
     out = {"request_id": "req-1", "market": "US", "deadline_ms": 1500,
-           "anchor": listing(source="partner_input"),
+           "anchor": listing(),
            "candidates": [listing(host="store-b.invalid", price=22),
                           listing("Glow Serum 50ml", host="store-c.invalid")]}
     out.update(kw)
@@ -65,8 +68,9 @@ class FakeAgent:
     def __init__(self):
         self.calls = []
 
-    async def __call__(self, view, *, deadline):
+    async def __call__(self, view, *, deadline, on_post=lambda: None):
         self.calls.append(view)
+        on_post()
         return ok_answer()
 
 
@@ -104,6 +108,10 @@ async def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(agent_auth, "update_agent_stats", stats)
     monkeypatch.setenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", GATEWAY_AGENT)
     monkeypatch.setenv(rj.MODE_ENV, "shadow")
+    monkeypatch.setenv(rj.LANE_INTAKE_ENV, "on")
+    monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
+    rj._reset_process_slots()
+    rj._intake_warned[0] = False
     monkeypatch.delenv(rj.MATCHER_MODEL_ENV, raising=False)
     monkeypatch.delenv(rj.SCEPTIC_MODEL_ENV, raising=False)
     transport = httpx.ASGITransport(app=app)
@@ -175,7 +183,7 @@ async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monke
     assert out["prompt_versions"] == {"matcher": "p1", "sceptic": "p2"}
     r0, r1 = out["results"]
     assert set(r0) == {"index", "verdict", "reasons", "fields", "grain", "elapsed_ms"}
-    assert (r0["index"], r0["verdict"], r0["grain"]) == (0, "confirmed", "variant")
+    assert (r0["index"], r0["verdict"], r0["reasons"], r0["grain"]) == (0, "likely", ["unknown:image"], "variant")
     assert (r1["index"], r1["verdict"], r1["reasons"]) == (1, "not_shown", ["veto:size"])
     assert len(agents["matcher"].calls) == 1  # the vetoed candidate made no call
 
@@ -191,8 +199,10 @@ async def test_the_agents_see_the_listing_fields_the_judge_reads(client, agents)
     await post(client, body())
     v = agents["matcher"].calls[0]
     assert v["pair_id"] == "req-1#0"
-    assert set(v["a"]) == {"host", "url", "title", "variant_title", "brand", "price", "currency", "image_url"}
-    assert v["a"]["host"] == "store-a.invalid" and v["b"]["host"] == "store-b.invalid" and v["b"]["price"] == 22
+    assert list(v["a"]) == ["host", "brand", "title", "price", "currency", "image_url", "url"]  # None dropped
+    assert v["a"]["host"] == "store-a.invalid" and v["b"]["host"] == "store-b.invalid"
+    assert v["b"]["price"] == 22.0 and isinstance(v["b"]["price"], float)
+    assert v["sources"] == {"a": "shopify_door", "b": "shopify_door"}
 
 
 async def test_a_non_shopify_candidate_is_source_terms_and_makes_no_call(client, agents):
@@ -218,7 +228,7 @@ async def test_the_real_agents_use_the_request_path_models(client, monkeypatch):
 
     monkeypatch.setattr(rj, "vertex_post_async", fake_post)
     res = await post(client, body(deadline_ms=99999))
-    assert res.json()["results"][0]["verdict"] == "confirmed"
+    assert res.json()["results"][0]["verdict"] == "likely"
     assert sorted(m for m, _ in seen) == ["gemini-3.8-flash", "gemini-4-hydrogen"]
     assert all(0 < t <= rj.MAX_DEADLINE_MS / 1000 for _, t in seen)  # the server cap
 
@@ -241,6 +251,10 @@ def _with(path, value):
     _with(("request_id",), KeyError),
     _with(("request_id",), ""),
     _with(("request_id",), 7),
+    _with(("request_id",), "req 1"),
+    _with(("request_id",), "req/1"),
+    _with(("request_id",), "r" * 129),
+    _with(("request_id",), "r\u00e9q"),
     _with(("market",), "us"),
     _with(("market",), "USA"),
     _with(("market",), None),
@@ -318,7 +332,7 @@ async def test_one_log_line_per_call_without_listing_text(client, agents, caplog
         assert text not in msg
     line = json.loads(msg)
     assert line["event"] == "identity_request_judge" and line["request_id"] == "req-1" and line["mode"] == "shadow"
-    assert line["by_verdict"] == {"confirmed": 1, "likely": 0, "not_shown": 0}
+    assert line["by_verdict"] == {"confirmed": 0, "likely": 1, "not_shown": 0}
     assert line["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
     assert set(line["stages_ms"]) == {"parse_ms", "rules_ms", "agents_ms", "total_ms"}
     assert line["deadline_hit"] is False
@@ -326,7 +340,7 @@ async def test_one_log_line_per_call_without_listing_text(client, agents, caplog
 
 async def test_a_slow_judge_answers_inside_the_deadline(client, monkeypatch):
     class Slow:
-        async def __call__(self, view, *, deadline):
+        async def __call__(self, view, *, deadline, on_post):
             await asyncio.sleep(10)
 
     monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
@@ -335,3 +349,129 @@ async def test_a_slow_judge_answers_inside_the_deadline(client, monkeypatch):
     out = res.json()
     assert out["deadline_hit"] is True and out["results"][0]["reasons"] == ["deadline"]
     assert out["results"][1]["reasons"] == ["veto:size"]
+
+
+# --- review follow-ups ------------------------------------------------------------------------
+
+async def test_a_partner_key_with_the_judge_off_is_403_not_404(client, agents, monkeypatch):
+    monkeypatch.setenv(rj.MODE_ENV, "off")
+    res = await post(client, body(), key=PARTNER_KEY)
+    assert (res.status_code, refusal(res)) == (403, {"error": "service_caller_required"})
+
+
+async def test_a_streamed_body_over_the_cap_without_a_length_is_413(client, agents):
+    chunk = b" " * (64 * 1024)
+    sent = []
+
+    async def stream():
+        yield b'{"request_id": "req-1", "pad": "'
+        for _ in range(route.MAX_REQUEST_BYTES // len(chunk) + 2):
+            sent.append(1)
+            yield chunk
+        yield b'"}'
+
+    res = await client.post(PATH, content=stream(), headers={"Content-Type": "application/json",
+                                                             "X-API-Key": GATEWAY_KEY})
+    assert (res.status_code, refusal(res)) == (413, {"error": "payload_too_large"})
+    assert agents["made"] == []
+
+
+async def test_a_partner_input_anchor_is_source_terms_and_makes_no_call(client, agents):
+    res = await post(client, body(anchor=listing(source="partner_input")))
+    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["veto:size"]]
+    assert agents["matcher"].calls == [] and agents["sceptic"].calls == []
+
+
+@pytest.mark.parametrize("source", ["pivota_catalog", "shopify_global_catalog", "shopify_door"])
+async def test_other_declared_sources_still_need_shopify_listings(client, agents, source):
+    plain = listing(host="store-d.invalid", source=source, url="https://store-d.invalid/p",
+                    image_url="https://img.store-d.invalid/p.jpg")
+    ok = listing(host="store-e.invalid", source=source)
+    res = await post(client, body(candidates=[plain, ok]))
+    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["unknown:image"]]
+    assert len(agents["matcher"].calls) == 1
+
+
+async def test_on_without_lane_intake_is_judged_and_echoed_as_shadow(client, agents, monkeypatch):
+    monkeypatch.setenv(rj.MODE_ENV, "on")
+    monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
+    res = await post(client, body())
+    assert res.status_code == 200 and res.json()["mode"] == "shadow"
+    monkeypatch.setenv(rj.LANE_INTAKE_ENV, "on")
+    assert (await post(client, body())).json()["mode"] == "on"
+
+
+async def test_auth_time_counts_against_the_deadline(client, monkeypatch):
+    real = agent_auth.get_agent_by_key
+
+    async def slow_lookup(api_key, metrics_out=None):
+        await asyncio.sleep(0.25)
+        return await real(api_key, metrics_out)
+
+    monkeypatch.setattr(agent_auth, "get_agent_by_key", slow_lookup)
+
+    class Quick:
+        async def __call__(self, view, *, deadline, on_post):
+            await asyncio.sleep(0.15)
+            return ok_answer()
+
+    monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
+        Quick(), Quick(), matcher_model="gemini-test-m", sceptic_model="gemini-test-s"))
+    # 400 ms less the 50 ms margin: the key lookups (two, 0.25 s each) leave no time for 0.15 s agents
+    res = await asyncio.wait_for(post(client, body(deadline_ms=400)), 5)
+    out = res.json()
+    assert out["deadline_hit"] is True and out["results"][0]["reasons"] == ["deadline"]
+
+
+def test_started_at_is_the_first_dependency():
+    deps = [d.call for r in app.routes if getattr(r, "path", None) == PATH for d in r.dependant.dependencies]
+    assert deps[0] is route._started_at and deps.index(route._started_at) < deps.index(agent_auth.get_agent_context)
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps(body()).encode().replace(b'"Glow Serum 30ml"', b'"Glow \xff Serum"', 1),  # not UTF-8
+    json.dumps(body()).encode("utf-16"),
+    json.dumps(body()).replace('"market": "US"', '"market": "US", "market": "CA"', 1).encode(),
+    json.dumps(body()).replace('"title": "Glow Serum 30ml"', '"title": "Glow Serum 30ml", "title": "x"', 1).encode(),
+])
+async def test_a_body_that_is_not_strict_utf8_json_or_repeats_a_key_is_400(client, agents, raw):
+    res = await post(client, None, raw=raw)
+    assert res.status_code == 400 and refusal(res) == {"error": "invalid_body", "fields": []}
+    assert agents["made"] == []
+
+
+async def test_an_unknown_member_is_reported_as_extra_and_locs_are_capped(client, agents):
+    b = body()
+    b["anchor"]["Sentinelword_" + "k" * 300] = 1
+    b["candidates"][0]["colour"] = "red"
+    res = await post(client, b)
+    fields = refusal(res)["fields"]
+    assert res.status_code == 400 and "Sentinelword" not in res.text and "colour" not in res.text
+    assert {"loc": "anchor.<extra>", "type": "extra_forbidden"} in fields
+    assert {"loc": "candidates.0.<extra>", "type": "extra_forbidden"} in fields
+    assert all(len(seg) <= route.MAX_LOC_SEGMENT for f in fields for seg in f["loc"].split("."))
+
+
+async def test_the_route_view_gives_the_offline_prompt(client, agents):
+    b = body(anchor=listing(variant_title=None, brand=None, price=20),
+             candidates=[listing(host="store-b.invalid", price=22.5, image_url="", currency=None,
+                                 url="https://x.myshopify.com/p")])
+    views = route.pair_views(route.JudgeBody.model_validate(b))
+    rows = [{**{k: v for k, v in x.items() if k in ts.SIDE_FIELDS}, "listing_key": k, "price": (
+        float(x["price"]) if x["price"] is not None else None)} for k, x in (("ka", b["anchor"]), ("kb", b["candidates"][0]))]
+    offline = ts.judge_view(ts.TruthPair(pair_id=views[0]["pair_id"], a=ts._side(rows[0]), b=ts._side(rows[1]),
+                                         label="same", grade="silver", basis="barcode_clean", source="test"))
+    for role in lj.ROLES:
+        assert jg.build_request(role, views[0], jg.DEFAULT_THINKING) == jg.build_request(
+            role, offline, jg.DEFAULT_THINKING)
+
+
+def test_every_loc_segment_is_capped():
+    class Fake:
+        def errors(self, **_):
+            return [{"loc": ("anchor", "k" * 500, 3), "type": "t" * 500},
+                    {"loc": ("anchor", "Sentinelword" * 10), "type": "extra_forbidden"}]
+
+    fields = route._invalid_fields(Fake())
+    assert fields == [{"loc": "anchor." + "k" * route.MAX_LOC_SEGMENT + ".3", "type": "t" * route.MAX_LOC_SEGMENT},
+                      {"loc": "anchor.<extra>", "type": "extra_forbidden"}]

@@ -2278,6 +2278,11 @@ async def app_lifespan(_app: FastAPI):
             group_shadow_armer.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await group_shadow_armer
+        # The request-path identity judge's shared httpx client (services/identity_request_judge).
+        with suppress(asyncio.CancelledError, Exception):
+            from services.identity_request_judge import aclose_shared_clients
+
+            await aclose_shared_clients()
         # ORDER IS LOAD-BEARING, and it was the wrong way round.
         #
         # `shutdown()` is `database.disconnect()`, which closes the asyncpg pool.
