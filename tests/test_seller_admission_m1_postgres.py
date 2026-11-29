@@ -53,6 +53,7 @@ _DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
 # own. 304's own rules are tests/test_seller_live_admission_postgres.py's.
 _M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
 _M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
+_M307_DOWN = _REPO / "db/migrations/down/307_seller_exclusion_mark_down.sql"
 _CASES = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text(encoding="utf-8"))
 _SAFE_DB_MARKERS = ("dialect_check", "_test", "test_")
 _FUNCTIONS = ("seller_registrable_domain", "seller_registrable_domain_step", "seller_brand_key",
@@ -103,6 +104,7 @@ async def m303():
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
+    await _apply(_M307_DOWN)  # phase 1 P3's marks reference these tables, so its down file runs first
     await _drop_all(database)
     await _apply(_MIGRATION)
     yield database
@@ -1593,7 +1595,7 @@ async def test_every_postgres_statement_of_the_exclusion_module_prepares(m304):
         if name.endswith("_SQL") or name.endswith("_SQL_POSTGRES")
         if isinstance(value, str)
     }
-    reads_other_tables = {"_SEED_COUNTS_SQL_POSTGRES", "_OFFER_COUNTS_SQL", "_PRODUCT_COUNTS_SQL",
+    reads_other_tables = {"_SEED_CANDIDATES_SQL_POSTGRES", "_OFFER_CANDIDATES_SQL_POSTGRES", "_PRODUCT_CANDIDATES_SQL",
                           "_LINK_COUNT_SQL", "_A2A_OPEN_COUNT_SQL", "_REAP_OPEN_COUNT_SQL"}
     ours = {name: sql for name, sql in statements.items() if name not in reads_other_tables}
     assert set(ours) == {"_LIVE_RECORD_SQL", "_DB_KEYS_SQL", "_INSERT_SQL_POSTGRES", "_LIFT_SQL", "_RECORD_SQL"}
@@ -1624,10 +1626,11 @@ async def test_every_postgres_statement_of_the_exclusion_module_prepares(m304):
 # read, in a private schema first on the search path, inside one transaction that is rolled back: nothing is left
 # in the shared database, and no neighbour meets a narrow table.
 _SOURCE_DDL = (
-    "CREATE TABLE external_product_seeds (id TEXT PRIMARY KEY, status TEXT, domain TEXT, seed_data JSONB)",
+    "CREATE TABLE external_product_seeds (id TEXT PRIMARY KEY, status TEXT, domain TEXT, seed_data JSONB, "
+    "canonical_url TEXT, destination_url TEXT)",
     "CREATE TABLE catalog_products (product_key TEXT PRIMARY KEY, source_domain TEXT, brand TEXT)",
     "CREATE TABLE catalog_offers (offer_id TEXT PRIMARY KEY, product_key TEXT, source_domain TEXT, "
-    "suppression_reason TEXT)",
+    "suppression_reason TEXT, offer_payload JSONB)",
     "CREATE TABLE surface_click_events (click_id TEXT PRIMARY KEY, dest_domain TEXT, issued_at TIMESTAMPTZ, "
     "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
     "CREATE TABLE a2a_rail_purchases (id TEXT PRIMARY KEY, merchant_domain TEXT, state TEXT, "
@@ -1638,7 +1641,10 @@ _SOURCE_DDL = (
 _SOURCE_ROWS = (
     "INSERT INTO external_product_seeds VALUES "
     "('s1', 'active', 'www.examplestore.test', '{\"brand\": \"Brand Alpha\"}'), "
-    "('s2', 'active', 'shop.examplestore.test', '{\"product\": {\"brand\": \"BRAND ALPHA Inc.\"}}'), "
+    "('s2', 'active', 'shop.examplestore.test', '{\"vendor\": \"BRAND ALPHA Inc.\"}'), "
+    # The brand as serving reads it (row_keys.SEED_BRAND_PATHS): product.brand is not read.
+    "('s8', 'active', 'examplestore.test', '{\"product\": {\"brand\": \"Brand Alpha\"}}'), "
+
     "('s3', 'active', 'examplestore.test', '{\"brand\": \"Brand Beta\"}'), "
     "('s4', 'disabled', 'examplestore.test', '{\"brand\": \"Brand Alpha\"}'), "
     "('s5', 'active', 'otherstore.test', '{\"brand\": \"Brand Alpha\"}'), "
@@ -1647,8 +1653,17 @@ _SOURCE_ROWS = (
     "('s7', 'active', 'badexamplestore.test', '{\"brand\": \"Brand Alpha\"}')",
     "INSERT INTO catalog_products VALUES ('p1', 'examplestore.test', 'Brand Alpha'), "
     "('p2', 'otherstore.test', 'Brand Alpha'), ('p3', 'badexamplestore.test', 'Brand Alpha')",
-    "INSERT INTO catalog_offers VALUES ('o1', 'p1', NULL, NULL), ('o2', 'p1', 'examplestore.test', 'quarantined'), "
-    "('o3', 'p2', NULL, NULL), ('o4', 'p3', NULL, NULL), ('o5', 'p1', 'badexamplestore.test', NULL)",
+    # No domain column: the canonical URL is the address, port and 'www.' reduced away.
+    "INSERT INTO external_product_seeds (id, status, domain, seed_data, canonical_url, destination_url) VALUES "
+    "('s9', 'active', NULL, '{\"brand\": \"Brand Alpha\"}', 'https://www.examplestore.test:443/p/9', 'https://x.test/')",
+    "INSERT INTO catalog_offers (offer_id, product_key, source_domain, suppression_reason, offer_payload) VALUES "
+    "('o1', 'p1', NULL, NULL, '{\"destination_url\": \"https://www.examplestore.test/p/1\"}'), "
+    "('o6', 'p1', NULL, NULL, '{\"destination_url\": \"https://click.linksynergy.com/x?murl=examplestore.test\"}')",
+    "INSERT INTO catalog_offers VALUES "
+    "('o2', 'p1', 'examplestore.test', 'quarantined'), "
+    # An offer with no address of its own is not its product's seller by this count: the mark finds it by
+    # merchant id (no record of this route covers one). An affiliate tracking link is not an address.
+    "('o3', 'p2', NULL, NULL), ('o4', 'p1', NULL, NULL), ('o5', 'p1', 'badexamplestore.test', NULL)",
     "INSERT INTO surface_click_events (click_id, dest_domain, issued_at) VALUES "
     "('c1', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '1 day'), "
     "('c2', 'examplestore.test', CURRENT_TIMESTAMP - INTERVAL '8 days'), "
@@ -1664,9 +1679,10 @@ _SOURCE_ROWS = (
     "('r2', 'examplestore.test', 'processing', NULL)",
 )
 _EXPECTED_COUNTS = {
-    # s1 and s2 (a subdomain, brand from product.brand); not s3 (another brand), s4 (disabled), s5, s6
-    "active_seed_rows": 2,
-    # o1 (its product's domain); not o2 (suppressed), o3 (another store)
+    # s1, s2 (a subdomain, brand from vendor) and s9 (its canonical URL); not s3 (another brand), s4 (disabled),
+    # s5, s6, s7, s8 (product.brand is not read)
+    "active_seed_rows": 3,
+    # o1 (its payload's address); not o2 (suppressed), o3, o4 (no address), o5, o6 (an affiliate link)
     "unsuppressed_offers": 1,
     "catalog_products": 1,
     # c1; not c2 (older than the window), c3
@@ -1704,6 +1720,9 @@ async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key
         touched = await exclusions.count_touched(key, as_of)
         assert touched["unavailable"] == []
         assert touched["counts"] == _EXPECTED_COUNTS
+        # Every status is marked: s4 (disabled) and o2 (suppressed) too.
+        assert touched["marked_rows"] == {"external_product_seeds": 4, "catalog_offers": 2, "catalog_products": 1}
+        assert touched["rows_to_mark"] == 7
         result = await exclusions.write_exclusion(
             domain=domain, brand=brand, evidence=[{"source": "https://www.example.com/notice", "read_at": "2026-11-28"}],
             owner_go_ref="owner-go-2026-11-29-a", confirm_counts=dict(touched["counts"]), as_of=as_of,

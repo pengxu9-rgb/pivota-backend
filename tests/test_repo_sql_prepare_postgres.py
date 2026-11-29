@@ -683,15 +683,30 @@ def _apply_migrations(raw) -> Tuple[int, int]:
       including the ones that build the rest of the fixture — dies with
       InFailedSqlTransaction. The fixture collapses instead of the gate
       reporting. Hence the explicit reset after every file.
+
+    A file cut into PARTS (`-- @part`, db.sql_migrations.split_parts; 307 is the first) is run statement by
+    statement, as its one-off runs it: its CREATE INDEX CONCURRENTLY parts cannot run inside the implicit
+    transaction a whole-file execute would put them in, and the file would otherwise always fail here.
     """
     from psycopg2 import extensions
+
+    from db.sql_migrations import split_parts
 
     applied = failed = 0
     for path in _fixture_migration_paths():
         cursor = raw.cursor()
         body = path.read_text(encoding="utf-8")
         try:
-            cursor.execute(body)
+            try:
+                parts = split_parts(body)
+            except ValueError:
+                parts = None
+            if parts is None:
+                cursor.execute(body)
+            else:
+                for _name, _mode, statements in parts:
+                    for statement in statements:
+                        cursor.execute(statement)
             applied += 1
         except Exception:  # noqa: BLE001 — see docstring: a failed migration costs coverage only
             failed += 1
@@ -1445,13 +1460,16 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "276_surface_click_events_discount_code.sql.disabled" in names
     # Employee Shopify Orders is gated until this table has been applied.
     assert "286_employee_shopify_orders.sql.disabled" in names
+    # 307 is the exclusion mark (ADR-033 phase 1 P3): its back-mark job's SQL names the column and the row
+    # functions. Its parts are applied statement by statement (_apply_migrations), so it builds here.
+    assert "307_seller_exclusion_mark.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 7
+    assert sum(n.endswith(".sql.disabled") for n in names) == 8
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)
@@ -1468,6 +1486,11 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     prepare("SELECT name_norm, own_name_norm FROM catalog_products WHERE product_key = :pk")
     prepare("SELECT count(*) FROM catalog_products WHERE name_norm IS NULL OR own_name_norm IS NULL")
     prepare("SELECT catalog_products_identity_fold(CAST(:s AS text))")
+    # 307 built: the mark column on all three tables, and the row functions.
+    for table in ("external_product_seeds", "catalog_offers", "catalog_products"):
+        assert "excluded_by_admission_id" in _columns_declared_by_migrations()[table]
+        prepare(f"SELECT excluded_by_admission_id FROM {table} LIMIT 1")
+    prepare("SELECT seller_exclusion_for_product(CAST(:d AS text), CAST(:b AS text), CAST(:m AS text))")
 
 
 def test_a_fixture_gap_is_reported_as_unchecked_not_as_a_pass(prepare) -> None:

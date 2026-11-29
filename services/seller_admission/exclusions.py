@@ -16,27 +16,36 @@ THE DRY RUN says what an exclusion would touch, read-only (Amendment 3 item 2), 
   open_checkouts        a2a_rail_purchases and reap_agentic_purchases rows open at `as_of`: created by then,
                         and not in a terminal state or reaching one only after it
 
-whose host is the key's selling domain or a subdomain of it. That is the same as "whose registrable domain is the
-key", because a key is never itself a suffix (services/seller_admission/domain.py). The host is read from one
-column per table: a seed's `domain`, an offer's own `source_domain` else its product's, a product's
-`source_domain`, a link's `dest_domain`, a purchase's `merchant_domain`. A row whose column is empty is not
-counted: which seller it belongs to is the exclusion mark's question (phase 1 P3), answered by merchant id. A
-column holding a host with a port or a trailing dot is not matched either.
+whose registrable domain is the key. The three STORED-ROW counts reduce a row exactly as the exclusion mark does
+(services/seller_admission/row_keys.py, whose database copy is migration 307's row functions): the first of a
+seed's `domain`, `canonical_url`, `destination_url`, an offer's own `source_domain` then its payload's
+`destination_url`, a product's `source_domain`, whose registrable domain exists and is not an affiliate network's
+tracking host; a URL, a port, a trailing dot and a leading 'www.' are reduced away. A SQL prefilter (the key's
+text in an address column, lower-cased) picks the candidates; only a host whose key text appears after removing
+a tab or line break from a URL, or after lower-casing a non-ASCII letter, could be missed by it. A row with no
+domain is not counted: the mark finds it by merchant id, and a record this route writes covers no merchant id.
+Links and checkouts are matched on their one column (`dest_domain`, `merchant_domain`), a host or a subdomain.
 
-Brand. For a brand key other than '*', the seed, offer and product counts are grouped by the row's brand in SQL
-(a seed's seed_data `brand`, else `product.brand`; an offer's product's `brand`), and a group counts when its
-seller_brand_key is the key. Links and checkouts carry no brand, so for one brand they are the whole domain's:
+Brand. For a brand key other than '*', a stored row counts when the seller_brand_key of its brand is the key: a
+seed's brand as the mark reads it (row_keys.SEED_BRAND_PATHS, the first non-empty string), an offer's product's
+`brand`, a product's `brand`. Links and checkouts carry no brand, so for one brand they are the whole domain's:
 an upper bound.
 
-`rows_to_mark` (seeds, offers and products together) and `over_backmark_cap` (against BACKMARK_CAP_ROWS) are None
-when any of those three counts is None; a count that cannot be read is never read as zero.
+`marked_rows` counts what the mark would cover in each of the three tables, of EVERY status (a disabled seed and a
+suppressed offer are marked too, so a re-activated one stays excluded). `rows_to_mark` is their sum and
+`over_backmark_cap` compares it with BACKMARK_CAP_ROWS; both are None when any of those counts is None: a count
+that cannot be read is never read as zero. It is an upper bound for one record: a row another live record already
+covers keeps that record's mark when its id is lower.
 
 `as_of` anchors the two counts that move on their own (links, checkouts). The dry run returns it; the write
 echoes it and is refused when it is older than AS_OF_MAX_AGE or in the future, so a seller with live traffic can
 still be confirmed on one set of numbers.
 
 THE WRITE stores one `excluded` record with the wildcard market (Amendment 3 item 1) and the reviewer taken
-from the admin token. It marks no stored row: that is P3's job, under BACKMARK_CAP_ROWS. A row the database
+from the admin token. It marks no stored row itself. From then on the database marks every row written or re-pointed
+(migration 307's trigger, while seller_admission_settings.marking is on); the rows stored before it are marked by
+the back-mark, a gated one-off with the owner's go (jobs/seller_exclusion_backmark.py), whose command the response
+names (`backmark: "pending"`). The same holds for the lift, whose back-mark clears that record's marks. A row the database
 itself refuses (a CHECK, a NOT NULL) is the named refusal `record_refused_by_database`, never a retry.
 
 THE LIFT withdraws the record. Nothing is ever deleted (migration 303 refuses DELETE).
@@ -48,11 +57,12 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import db.database as _db_core
 from db.database import database
 from services.offer_seller_identity import is_known_retailer
+from services.seller_admission import backmark, row_keys
 from services.seller_admission.brand_key import WILDCARD_BRAND, is_version_dependent, seller_brand_key
 from services.seller_admission.constants import BACKMARK_CAP_ROWS
 from services.seller_admission.domain import (
@@ -242,37 +252,60 @@ async def check_refusals(domain: Any, brand: Any, *, requested_by_brand: bool = 
 # `if IS_POSTGRES:` statement, so tests/test_repo_sql_prepare_postgres.py follows and plans every one. Every LIKE
 # pattern is escaped (_like_suffix) and says ESCAPE '\' explicitly.
 
-_SEED_COUNTS_SQL_POSTGRES = """
-SELECT coalesce(nullif(seed_data ->> 'brand', ''), seed_data -> 'product' ->> 'brand') AS brand, COUNT(*) AS n
+_SEED_CANDIDATES_SQL_POSTGRES = """
+SELECT status, domain, canonical_url, destination_url,
+       CASE WHEN jsonb_typeof(seed_data #> '{brand}') = 'string' THEN seed_data #>> '{brand}' END AS b0,
+       CASE WHEN jsonb_typeof(seed_data #> '{snapshot,brand}') = 'string' THEN seed_data #>> '{snapshot,brand}' END AS b1,
+       CASE WHEN jsonb_typeof(seed_data #> '{vendor}') = 'string' THEN seed_data #>> '{vendor}' END AS b2,
+       CASE WHEN jsonb_typeof(seed_data #> '{snapshot,vendor}') = 'string' THEN seed_data #>> '{snapshot,vendor}' END AS b3,
+       CASE WHEN jsonb_typeof(seed_data #> '{manufacturer}') = 'string' THEN seed_data #>> '{manufacturer}' END AS b4,
+       CASE WHEN jsonb_typeof(seed_data #> '{snapshot,manufacturer}') = 'string'
+            THEN seed_data #>> '{snapshot,manufacturer}' END AS b5
 FROM external_product_seeds
-WHERE status = 'active'
-  AND (lower(trim(domain)) = :d OR lower(trim(domain)) LIKE :sub ESCAPE '\\')
-GROUP BY 1
+WHERE lower(domain) LIKE :contains ESCAPE '\\'
+   OR lower(canonical_url) LIKE :contains ESCAPE '\\'
+   OR lower(destination_url) LIKE :contains ESCAPE '\\'
 """
-_SEED_COUNTS_SQL_SQLITE = """
-SELECT coalesce(nullif(json_extract(seed_data, '$.brand'), ''), json_extract(seed_data, '$.product.brand')) AS brand,
-       COUNT(*) AS n
+_SEED_CANDIDATES_SQL_SQLITE = """
+SELECT status, domain, canonical_url, destination_url,
+       CASE WHEN json_type(seed_data, '$.brand') = 'text' THEN json_extract(seed_data, '$.brand') END AS b0,
+       CASE WHEN json_type(seed_data, '$.snapshot.brand') = 'text' THEN json_extract(seed_data, '$.snapshot.brand') END AS b1,
+       CASE WHEN json_type(seed_data, '$.vendor') = 'text' THEN json_extract(seed_data, '$.vendor') END AS b2,
+       CASE WHEN json_type(seed_data, '$.snapshot.vendor') = 'text' THEN json_extract(seed_data, '$.snapshot.vendor') END AS b3,
+       CASE WHEN json_type(seed_data, '$.manufacturer') = 'text' THEN json_extract(seed_data, '$.manufacturer') END AS b4,
+       CASE WHEN json_type(seed_data, '$.snapshot.manufacturer') = 'text'
+            THEN json_extract(seed_data, '$.snapshot.manufacturer') END AS b5
 FROM external_product_seeds
-WHERE status = 'active'
-  AND (lower(trim(domain)) = :d OR lower(trim(domain)) LIKE :sub ESCAPE '\\')
-GROUP BY 1
+WHERE lower(domain) LIKE :contains ESCAPE '\\'
+   OR lower(canonical_url) LIKE :contains ESCAPE '\\'
+   OR lower(destination_url) LIKE :contains ESCAPE '\\'
 """
 
-_OFFER_COUNTS_SQL = """
-SELECT cp.brand AS brand, COUNT(*) AS n
+_OFFER_CANDIDATES_SQL_POSTGRES = """
+SELECT co.suppression_reason, co.source_domain,
+       CASE WHEN jsonb_typeof(co.offer_payload -> 'destination_url') = 'string'
+            THEN co.offer_payload ->> 'destination_url' END AS payload_url,
+       cp.brand AS brand
 FROM catalog_offers co
 LEFT JOIN catalog_products cp ON cp.product_key = co.product_key
-WHERE co.suppression_reason IS NULL
-  AND (lower(trim(coalesce(nullif(trim(co.source_domain), ''), cp.source_domain))) = :d
-       OR lower(trim(coalesce(nullif(trim(co.source_domain), ''), cp.source_domain))) LIKE :sub ESCAPE '\\')
-GROUP BY cp.brand
+WHERE lower(co.source_domain) LIKE :contains ESCAPE '\\'
+   OR lower(co.offer_payload ->> 'destination_url') LIKE :contains ESCAPE '\\'
+"""
+_OFFER_CANDIDATES_SQL_SQLITE = """
+SELECT co.suppression_reason, co.source_domain,
+       CASE WHEN json_type(co.offer_payload, '$.destination_url') = 'text'
+            THEN json_extract(co.offer_payload, '$.destination_url') END AS payload_url,
+       cp.brand AS brand
+FROM catalog_offers co
+LEFT JOIN catalog_products cp ON cp.product_key = co.product_key
+WHERE lower(co.source_domain) LIKE :contains ESCAPE '\\'
+   OR lower(json_extract(co.offer_payload, '$.destination_url')) LIKE :contains ESCAPE '\\'
 """
 
-_PRODUCT_COUNTS_SQL = """
-SELECT brand, COUNT(*) AS n
+_PRODUCT_CANDIDATES_SQL = """
+SELECT source_domain, brand
 FROM catalog_products
-WHERE lower(trim(source_domain)) = :d OR lower(trim(source_domain)) LIKE :sub ESCAPE '\\'
-GROUP BY brand
+WHERE lower(source_domain) LIKE :contains ESCAPE '\\'
 """
 
 _LINK_COUNT_SQL = """
@@ -313,29 +346,60 @@ def _db_time(moment: datetime) -> Any:
     return moment.astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def _sum_groups(key: ExclusionKey, rows: Sequence[Any]) -> int:
-    total = 0
+def _brand_matches(key: ExclusionKey, brand: Any) -> bool:
+    return key.brand_key == WILDCARD_BRAND or seller_brand_key(brand) == key.brand_key
+
+
+def _candidate_values(key: ExclusionKey) -> Dict[str, str]:
+    # The prefilter: the key's text anywhere in an address column, lower-cased. Every host the reduction maps to
+    # the key contains it (the key is ASCII; see the module docstring for the two spellings this misses).
+    return {"contains": "%" + like_escape(key.selling_domain) + "%"}
+
+
+async def _count_seeds(key: ExclusionKey, as_of: datetime) -> Tuple[int, int]:
+    """(active seed rows, all seed rows) of the key, by the exclusion mark's own reduction (row_keys)."""
+    if _db_core.IS_POSTGRES:
+        rows = await database.fetch_all(_SEED_CANDIDATES_SQL_POSTGRES, _candidate_values(key))
+    else:
+        rows = await database.fetch_all(_SEED_CANDIDATES_SQL_SQLITE, _candidate_values(key))
+    active = every = 0
     for row in rows:
         row = dict(row)
-        if key.brand_key == WILDCARD_BRAND or seller_brand_key(row.get("brand")) == key.brand_key:
-            total += int(row["n"])
-    return total
+        if row_keys.seed_row_domain_key(row["domain"], row["canonical_url"], row["destination_url"]) != key.selling_domain:
+            continue
+        if not _brand_matches(key, row_keys.first_brand(row[f"b{i}"] for i in range(len(row_keys.SEED_BRAND_PATHS)))):
+            continue
+        every += 1
+        active += int(row["status"] == "active")
+    return active, every
 
 
-async def _count_seeds(key: ExclusionKey, as_of: datetime) -> int:
+async def _count_offers(key: ExclusionKey, as_of: datetime) -> Tuple[int, int]:
+    """(unsuppressed offers, all offers) of the key: the offer's own address, its brand its product's."""
     if _db_core.IS_POSTGRES:
-        rows = await database.fetch_all(_SEED_COUNTS_SQL_POSTGRES, _host_values(key))
+        rows = await database.fetch_all(_OFFER_CANDIDATES_SQL_POSTGRES, _candidate_values(key))
     else:
-        rows = await database.fetch_all(_SEED_COUNTS_SQL_SQLITE, _host_values(key))
-    return _sum_groups(key, rows)
+        rows = await database.fetch_all(_OFFER_CANDIDATES_SQL_SQLITE, _candidate_values(key))
+    unsuppressed = every = 0
+    for row in rows:
+        row = dict(row)
+        if row_keys.row_domain_key((row["source_domain"], row["payload_url"])) != key.selling_domain:
+            continue
+        if not _brand_matches(key, row["brand"]):
+            continue
+        every += 1
+        unsuppressed += int(row["suppression_reason"] is None)
+    return unsuppressed, every
 
 
-async def _count_offers(key: ExclusionKey, as_of: datetime) -> int:
-    return _sum_groups(key, await database.fetch_all(_OFFER_COUNTS_SQL, _host_values(key)))
-
-
-async def _count_products(key: ExclusionKey, as_of: datetime) -> int:
-    return _sum_groups(key, await database.fetch_all(_PRODUCT_COUNTS_SQL, _host_values(key)))
+async def _count_products(key: ExclusionKey, as_of: datetime) -> Tuple[int, int]:
+    rows = await database.fetch_all(_PRODUCT_CANDIDATES_SQL, _candidate_values(key))
+    n = sum(
+        1 for row in (dict(r) for r in rows)
+        if row_keys.product_row_domain_key(row["source_domain"]) == key.selling_domain
+        and _brand_matches(key, row["brand"])
+    )
+    return n, n
 
 
 async def _count_links(key: ExclusionKey, as_of: datetime) -> int:
@@ -363,22 +427,37 @@ _COUNTERS = {
 }
 
 
+#: The table each stored-row count is of; the mark is set on every row of the key there, whatever its status.
+MARKED_ROW_TABLES = {
+    "active_seed_rows": "external_product_seeds",
+    "unsuppressed_offers": "catalog_offers",
+    "catalog_products": "catalog_products",
+}
+
+
 async def count_touched(key: ExclusionKey, as_of: datetime) -> Dict[str, Any]:
     """What an exclusion on `key` would touch, as of `as_of`. Read-only."""
     counts: Dict[str, Optional[int]] = {}
+    marked_rows: Dict[str, Optional[int]] = {}
     unavailable: List[str] = []
     for name in COUNT_KEYS:
         try:
-            counts[name] = await _COUNTERS[name](key, as_of)
+            value = await _COUNTERS[name](key, as_of)
         except Exception:  # noqa: BLE001 - a table this host cannot read is reported, never read as zero
             logger.warning("seller exclusion dry run: %s could not be counted", name, exc_info=True)
-            counts[name] = None
+            value = None
             unavailable.append(name)
-    marked = [counts[name] for name in MARKED_ROW_KEYS]
-    rows_to_mark = None if any(value is None for value in marked) else sum(marked)
+        if name in MARKED_ROW_TABLES:
+            shown, every = value if value is not None else (None, None)
+            counts[name] = shown
+            marked_rows[MARKED_ROW_TABLES[name]] = every
+        else:
+            counts[name] = value
+    rows_to_mark = None if any(v is None for v in marked_rows.values()) else sum(marked_rows.values())
     return {
         "counts": counts,
         "unavailable": unavailable,
+        "marked_rows": marked_rows,
         "rows_to_mark": rows_to_mark,
         "backmark_cap_rows": BACKMARK_CAP_ROWS,
         "over_backmark_cap": None if rows_to_mark is None else rows_to_mark > BACKMARK_CAP_ROWS,
@@ -526,15 +605,17 @@ async def write_exclusion(
         if _is_integrity_violation(exc):
             raise _database_refusal(exc) from exc
         raise
+    record_id = int(row["id"])
     return {
-        "record_id": int(row["id"]),
+        "record_id": record_id,
         "key": {"selling_domain": key.selling_domain, "brand_key": key.brand_key, "market": EVERY_MARKET},
         "tier": EXCLUDED,
         "reviewer": reviewer,
         "owner_go_ref": owner_go_ref,
         "as_of": _iso(as_of),
         **touched,
-        "rows_marked": 0,  # phase 1 P3 marks the stored rows
+        # The stored rows are marked by the back-mark, a gated one-off with its own go: never from here.
+        **await backmark.pending_backmark(record_id),
     }
 
 
@@ -579,4 +660,6 @@ async def lift_exclusion(*, record_id: int, owner_go_ref: str, reason: str, acto
         "withdrawn_by": actor,
         "withdraw_reason": reason,
         "withdraw_owner_go_ref": owner_go_ref,
+        # The record's marks are cleared by the back-mark's clear pass, a gated one-off with its own go.
+        **await backmark.pending_backmark(int(record["id"])),
     }

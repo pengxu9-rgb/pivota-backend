@@ -1,0 +1,951 @@
+"""Migration 307 (ADR-033 phase 1 P3: the exclusion mark on stored rows) on the PRODUCTION dialect.
+
+Picked up by .github/workflows/postgres-dialect-gate.yml through the `tests/test_*_postgres.py` glob. It builds a
+PRIVATE database (created here and dropped here, never the shared gate database: the trigger and the new column
+must not reach the other gate files' tables), with the locale of DATABASE_URL's database, from the models and every
+migration in version order (303 included; 307 left out), plus the gateway's mig 057 seed trigger (its own file when
+a PIVOTA-Agent checkout sits beside this repo, else the replica below). Then it applies 307 PART BY PART, as the
+one-off does (db.sql_migrations.split_parts), and holds:
+
+  * the parts: VALIDATE and CREATE INDEX CONCURRENTLY each run as their own step, CONCURRENTLY outside any
+    transaction (and it fails inside one); NOT VALID until its VALIDATE part; the index partial and valid;
+  * the trigger: mark on insert; set and clear on a re-pointed domain; a cleared mark put back while its record
+    stands; no firing on a heartbeat-only update (and the trigger's column list is the key columns exactly);
+    `marking` off returns at once (a row function that raises is never reached), as does "no live exclusion";
+  * two overlapping exclusions, one lifted: the row is marked by the other; lifting clears only that record's marks;
+  * the keys: the seed market from its currency, never its `market` column, and the frozen SQL agreeing with the
+    code; an offer's brand from its product row; an affiliate tracking host never the domain; the merchant-id
+    fallback; the code copy (services/seller_admission/row_keys.py) equal to the SQL copy on ROW_KEY_CASES;
+  * the brand re-mark queue enqueues (only on a changed brand, only with marking on) and the job drains it;
+  * the back-mark job on Postgres agrees with the trigger, row for row, and every statement of it prepares;
+  * the record update rules; the trigger fires last of the BEFORE row triggers (081, 138, 246, 260, gateway 057);
+  * the down file reverts 307, after which 303's down file applies;
+  * a real writer (catalog_enrichment_agent.apply.apply_ingest_plan) writes rows the trigger marks;
+  * TIMING: the ingestion seed upsert and the enrichment offer upsert, and catalog_sync's offer update, with no
+    trigger, with the trigger and marking off, and with marking on: printed (run with -s to read them).
+
+    DATABASE_URL=postgresql://postgres@localhost:5432/pivota_seller_admission_m2_test \\
+        .venv/bin/python -m pytest tests/test_seller_admission_m2_postgres.py
+
+THIS MODULE MUST NOT IMPORT `main` (the gate runs every `*_postgres.py` in one process).
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import pkgutil
+import re
+import statistics
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+_IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
+
+pytestmark = pytest.mark.skipif(
+    not _IS_PG,
+    reason="needs a Postgres DATABASE_URL: this is the production-dialect gate; see the module docstring",
+)
+
+_REPO = Path(__file__).resolve().parents[1]
+_M303 = _REPO / "db/migrations/303_seller_admissions.sql"
+_M303_DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
+_M307 = _REPO / "db/migrations/307_seller_exclusion_mark.sql.disabled"
+_M307_DOWN = _REPO / "db/migrations/down/307_seller_exclusion_mark_down.sql"
+_PRIVATE_DB = f"seller_adm_m2_{os.getpid()}_test"
+_TABLES = ("external_product_seeds", "catalog_offers", "catalog_products")
+_KEY = {"external_product_seeds": "id", "catalog_offers": "offer_id", "catalog_products": "product_key"}
+DOMAIN = "examplestore.test"
+OTHER = "otherstore.test"
+BRAND = "Brand Alpha"
+OTHER_BRAND = "Brand Beta"
+
+#: The gateway's mig 057 trigger on seeds (PIVOTA-Agent src/db/migrations/057_eps_search_text_column.sql), reduced
+#: to its shape: BEFORE INSERT OR UPDATE OF the address and seed_data columns, writing only search_text.
+_GATEWAY_057_REPLICA = (
+    "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS search_text text NOT NULL DEFAULT ''",
+    """CREATE OR REPLACE FUNCTION external_product_seeds_search_text_sync() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.search_text := lower(concat_ws(E'\\n', coalesce(NEW.title, ''), coalesce(NEW.domain, ''),
+                                     coalesce(NEW.canonical_url, ''), coalesce(NEW.destination_url, '')));
+  RETURN NEW;
+END;
+$$""",
+    "DROP TRIGGER IF EXISTS trg_eps_search_text_sync ON external_product_seeds",
+    "CREATE TRIGGER trg_eps_search_text_sync BEFORE INSERT OR UPDATE OF title, domain, canonical_url, "
+    "destination_url, seed_data ON external_product_seeds FOR EACH ROW "
+    "EXECUTE FUNCTION external_product_seeds_search_text_sync()",
+)
+
+
+def _private_url() -> str:
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    return urlunsplit(parts._replace(path=f"/{_PRIVATE_DB}"))
+
+
+def _version_key(path: Path) -> list:
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", path.name)]
+
+
+def _gateway_057() -> Optional[Path]:
+    if os.getenv("SELLER_ADMISSION_M2_GATEWAY_057") == "replica":  # as CI, which has no gateway checkout
+        return None
+    for root in (_REPO.parent, _REPO.parent.parent):
+        candidate = root / "PIVOTA-Agent" / "src" / "db" / "migrations" / "057_eps_search_text_column.sql"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _run_raw(raw, sql: str) -> None:
+    from psycopg2 import extensions
+
+    cursor = raw.cursor()
+    try:
+        cursor.execute(sql)
+    finally:
+        cursor.close()
+        if raw.info.transaction_status != extensions.TRANSACTION_STATUS_IDLE:
+            reset = raw.cursor()
+            try:
+                reset.execute("ROLLBACK")
+            finally:
+                reset.close()
+
+
+def _apply_part(raw, mode: str, statements: List[str]) -> None:
+    """One part as the one-off runs it: a transaction, or statement by statement outside one."""
+    if mode == "transaction":
+        raw.autocommit = False
+        try:
+            with raw.cursor() as cur:
+                for statement in statements:
+                    cur.execute(statement)
+            raw.commit()
+        except Exception:
+            raw.rollback()
+            raise
+        finally:
+            raw.autocommit = True
+    else:
+        for statement in statements:
+            with raw.cursor() as cur:
+                cur.execute(statement)
+
+
+def _apply_307(raw) -> None:
+    from db.sql_migrations import split_parts
+
+    for _name, mode, statements in split_parts(_M307.read_text("utf-8")):
+        _apply_part(raw, mode, statements)
+
+
+def _part(name: str) -> List[str]:
+    from db.sql_migrations import split_parts
+
+    [statements] = [ss for n, _, ss in split_parts(_M307.read_text("utf-8")) if n == name]
+    return statements
+
+
+def _apply_file_in_one_transaction(raw, path: Path) -> None:
+    from db.sql_migrations import split_statements
+
+    _apply_part(raw, "transaction", split_statements(path.read_text("utf-8")))
+
+
+class _Private:
+    def __init__(self, url: str, gateway_057: str, locale: str) -> None:
+        self.url = url
+        self.gateway_057 = gateway_057
+        self.locale = locale
+
+    def raw(self):
+        import psycopg2
+
+        conn = psycopg2.connect(self.url)
+        conn.autocommit = True
+        conn.set_client_encoding("UTF8")
+        return conn
+
+
+@pytest.fixture(scope="module")
+def private():
+    """The private database: models, every migration but 307 in version order, the gateway's 057; then 307."""
+    import psycopg2
+    from sqlalchemy import create_engine
+
+    import db  # noqa: F401
+    for mod in pkgutil.iter_modules([str(_REPO / "db")]):
+        if mod.name != "migrations":
+            try:
+                importlib.import_module(f"db.{mod.name}")
+            except Exception:  # noqa: BLE001 - a module that will not import owns no tables
+                pass
+    from db.database import metadata
+    from db.sql_migrations import list_hand_applied_migration_files
+
+    admin = psycopg2.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute("SELECT datcollate, datctype FROM pg_database WHERE datname = current_database()")
+            collate, ctype = cur.fetchone()
+            cur.execute(f'DROP DATABASE IF EXISTS "{_PRIVATE_DB}"')
+            cur.execute(f'CREATE DATABASE "{_PRIVATE_DB}" TEMPLATE template0 ENCODING \'UTF8\' '
+                        f'LC_COLLATE %s LC_CTYPE %s', (collate, ctype))
+    except psycopg2.Error as exc:
+        admin.close()
+        pytest.fail(f"could not create the private database {_PRIVATE_DB!r}: {exc} (this gate needs CREATEDB)")
+    url = _private_url()
+    try:
+        engine = create_engine(url, future=True)
+        metadata.create_all(engine, checkfirst=True)
+        engine.dispose()
+        raw = psycopg2.connect(url)
+        raw.autocommit = True
+        raw.set_client_encoding("UTF8")
+        try:
+            paths = list((_REPO / "db" / "migrations").glob("*.sql"))
+            paths += [Path(p) for p in list_hand_applied_migration_files(str(_REPO)) if Path(p) != _M307]
+            for path in sorted(paths, key=_version_key):
+                try:
+                    _run_raw(raw, path.read_text("utf-8"))
+                except Exception:  # noqa: BLE001 - as the prepare gate: a file that cannot apply costs coverage
+                    pass
+            gateway = _gateway_057()
+            if gateway is not None:
+                _run_raw(raw, gateway.read_text("utf-8"))
+            else:
+                for statement in _GATEWAY_057_REPLICA:
+                    _run_raw(raw, statement)
+            with raw.cursor() as cur:
+                cur.execute("SELECT to_regclass('seller_admissions') IS NOT NULL, "
+                            "to_regclass('external_product_seeds') IS NOT NULL")
+                assert cur.fetchone() == (True, True), "migration 303 or the seeds table did not build"
+            _apply_307(raw)
+        finally:
+            raw.close()
+        yield _Private(url, "real" if gateway is not None else "replica", f"{collate}/{ctype}")
+    finally:
+        try:
+            with admin.cursor() as cur:
+                cur.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                            "WHERE datname = %s AND pid <> pg_backend_pid()", (_PRIVATE_DB,))
+                cur.execute(f'DROP DATABASE IF EXISTS "{_PRIVATE_DB}"')
+        finally:
+            admin.close()
+
+
+async def _reset(db) -> None:
+    for table in ("catalog_offers", "external_product_seeds", "catalog_products", "seller_exclusion_remark_queue",
+                  "seller_exclusion_backmark_runs"):
+        await db.execute(f"DELETE FROM {table}")
+    await db.execute("ALTER TABLE seller_admissions DISABLE TRIGGER USER")
+    try:
+        await db.execute("DELETE FROM seller_admissions")
+    finally:
+        await db.execute("ALTER TABLE seller_admissions ENABLE TRIGGER USER")
+    await db.execute("UPDATE seller_admission_settings SET marking = TRUE")
+
+
+@pytest.fixture
+async def pg(private):
+    from databases import Database
+
+    db = Database(private.url)
+    await db.connect()
+    try:
+        await _reset(db)
+        yield db
+    finally:
+        await db.disconnect()
+
+
+# ── rows, from the real writers' statements ──────────────────────────────────────────────────────────────────
+
+
+def _binds(sql: str) -> List[str]:
+    return sorted(set(re.findall(r"(?<![:\w]):(\w+)", sql)))
+
+
+def _bound(sql: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    out = {}
+    for name in _binds(sql):
+        value = row.get(name)
+        out[name] = json.dumps(value) if isinstance(value, (dict, list)) else value
+    return out
+
+
+def _plan(domain: str = DOMAIN, brand: str = BRAND, name: Optional[str] = None, currency: str = "USD"):
+    """An ingest plan exactly as the enrichment agent builds one (ingestion.ingest_validated_record)."""
+    from services.catalog_enrichment_agent.ingestion import ingest_validated_record
+
+    name = name or f"Item {uuid.uuid4().hex[:8]}"
+    slug = name.lower().replace(" ", "-")
+    return ingest_validated_record({
+        "pdp": {"brand": brand, "product_name": name, "category_path": "beauty/makeup/lip/lipstick",
+                "currency": currency, "source_domain": domain},
+        "offers": [{"merchant_inferred": "Example Store", "destination_url": f"https://www.{domain}/products/{slug}",
+                    "canonical_url": f"https://www.{domain}/products/{slug}",
+                    "image_url": f"https://www.{domain}/img/{slug}.jpg", "price": 12.0, "in_stock": True,
+                    "validated_at": "2026-11-20T10:00:00Z"}],
+    })
+
+
+async def _write_plan_rows(db, plan) -> Dict[str, str]:
+    """The plan's product, offer and seed rows through apply's own upserts (_PDP_, _OFFER_, _SEED_UPSERT_SQL)."""
+    import services.catalog_enrichment_agent.apply as apply_mod
+
+    await db.execute(apply_mod._PDP_UPSERT_SQL, _bound(apply_mod._PDP_UPSERT_SQL, plan["pdp"]))
+    offer = plan["offers"][0]
+    await db.execute(apply_mod._OFFER_UPSERT_SQL, _bound(apply_mod._OFFER_UPSERT_SQL, offer))
+    seed = dict(plan["seeds"][0], seller_ref=None, seed_kind=None)
+    await db.execute(apply_mod._SEED_UPSERT_SQL, _bound(apply_mod._SEED_UPSERT_SQL, seed))
+    return {"catalog_products": plan["pdp"]["product_key"], "catalog_offers": offer["offer_id"],
+            "external_product_seeds": seed["id"]}
+
+
+async def _mark(db, table: str, key: str) -> Optional[int]:
+    return await db.fetch_val(f"SELECT excluded_by_admission_id FROM {table} WHERE {_KEY[table]} = :k", {"k": key})
+
+
+async def _marks(db, keys: Dict[str, str]) -> Dict[str, Optional[int]]:
+    return {table: await _mark(db, table, key) for table, key in keys.items()}
+
+
+async def _record(db, domain: str = DOMAIN, brand: str = "*", *, merchants=None, market: str = "*") -> int:
+    return int(await db.fetch_val(
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, covered_merchant_ids) "
+        "VALUES (:d, :b, :m, 'excluded', CAST(:c AS TEXT[])) RETURNING id",
+        {"d": domain, "b": brand, "m": market, "c": merchants or []}))
+
+
+async def _lift(db, rid: int) -> None:
+    await db.execute("UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'reviewer', "
+                     "withdraw_reason = 'lifted' WHERE id = :id", {"id": rid})
+
+
+async def _marking(db, on: bool) -> None:
+    await db.execute("UPDATE seller_admission_settings SET marking = :on", {"on": on})
+
+
+class _NoPoke:
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, keys):
+        self.calls.append(list(keys))
+        return {}
+
+
+async def _no_sleep(_s):
+    return None
+
+
+async def _backmark(db, rid: int, **kw):
+    from services.seller_admission import backmark
+
+    kw.setdefault("poke", _NoPoke())
+    kw.setdefault("sleep", _no_sleep)
+    return await backmark.run_backmark(rid, apply=True, db=db, **kw)
+
+
+# ── the parts ────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_must(private):
+    from db.sql_migrations import split_parts
+
+    parts = split_parts(_M307.read_text("utf-8"))
+    names = [name for name, _, _ in parts]
+    assert names == ["1a-seeds-column", "1b-offers-column", "1c-products-column", "2a-seeds-validate",
+                     "2b-offers-validate", "2c-products-validate", "3a-seeds-index", "3b-offers-index",
+                     "3c-products-index", "4-functions", "5-triggers"]
+    for name, mode, statements in parts:
+        body = " ".join(statements)
+        validates = len(re.findall(r"\bVALIDATE CONSTRAINT\b", body))
+        concurrently = len(re.findall(r"\bCONCURRENTLY\b", body))
+        if "validate" in name:
+            assert mode == "transaction" and validates == 1 and concurrently == 0, name
+        elif "index" in name:
+            assert mode == "autocommit" and concurrently == 1 and len(statements) == 1, name
+        else:
+            assert validates == 0 and concurrently == 0, name
+        if mode == "transaction" and name != "4-functions":
+            assert statements[0] == "SET LOCAL lock_timeout = '3s'", name
+
+    raw = private.raw()
+    try:
+        _apply_file_in_one_transaction(raw, _M307_DOWN)
+        by_name = {name: (mode, statements) for name, mode, statements in parts}
+        _apply_part(raw, *by_name["1a-seeds-column"])
+        with raw.cursor() as cur:
+            cur.execute("SELECT convalidated FROM pg_constraint "
+                        "WHERE conname = 'fk_external_product_seeds_excluded_by_admission'")
+            assert cur.fetchone() == (False,), "NOT VALID until its own VALIDATE part"
+        # CONCURRENTLY inside a transaction is refused: the part must run outside one.
+        with pytest.raises(Exception) as caught:
+            _apply_part(raw, "transaction", by_name["3a-seeds-index"][1])
+        assert "cannot run inside a transaction block" in str(caught.value)
+        _apply_part(raw, *by_name["2a-seeds-validate"])
+        with raw.cursor() as cur:
+            cur.execute("SELECT convalidated FROM pg_constraint "
+                        "WHERE conname = 'fk_external_product_seeds_excluded_by_admission'")
+            assert cur.fetchone() == (True,)
+        _apply_307(raw)  # the rest, in order; the parts already applied apply again as no-ops
+        _apply_307(raw)
+        with raw.cursor() as cur:
+            cur.execute(
+                "SELECT c.relname, i.indisvalid, pg_get_expr(i.indpred, i.indrelid) FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'ix_%_excluded_by_admission' "
+                "ORDER BY 1")
+            assert cur.fetchall() == [
+                ("ix_catalog_offers_excluded_by_admission", True, "(excluded_by_admission_id IS NOT NULL)"),
+                ("ix_catalog_products_excluded_by_admission", True, "(excluded_by_admission_id IS NOT NULL)"),
+                ("ix_external_product_seeds_excluded_by_admission", True, "(excluded_by_admission_id IS NOT NULL)"),
+            ]
+            cur.execute("SELECT conname, convalidated, confdeltype FROM pg_constraint "
+                        "WHERE conname LIKE 'fk_%_excluded_by_admission' ORDER BY 1")
+            assert cur.fetchall() == [
+                ("fk_catalog_offers_excluded_by_admission", True, "r"),
+                ("fk_catalog_products_excluded_by_admission", True, "r"),
+                ("fk_external_product_seeds_excluded_by_admission", True, "r"),
+            ]
+    finally:
+        raw.close()
+
+
+def test_the_down_file_reverts_it_and_then_303s_down_applies(private):
+    raw = private.raw()
+    try:
+        _apply_file_in_one_transaction(raw, _M307_DOWN)
+        with raw.cursor() as cur:
+            cur.execute("SELECT count(*) FROM information_schema.columns WHERE column_name = 'excluded_by_admission_id'")
+            assert cur.fetchone() == (0,)
+            cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%' "
+                        "OR proname = 'seller_admissions_update_rules'")
+            assert cur.fetchone() == (1,), "only 303's seller_exclusion_for_row is left"
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%' "
+                        "OR tgname = 'seller_admissions_update_rules'")
+            assert cur.fetchone() == (0,)
+            cur.execute("SELECT to_regclass('seller_exclusion_remark_queue'), "
+                        "to_regclass('seller_exclusion_backmark_runs')")
+            assert cur.fetchone() == (None, None)
+        _apply_file_in_one_transaction(raw, _M307_DOWN)  # a second run is a no-op
+        _apply_file_in_one_transaction(raw, _M303_DOWN)  # nothing references seller_admissions any more
+        with raw.cursor() as cur:
+            cur.execute("SELECT to_regclass('seller_admissions')")
+            assert cur.fetchone() == (None,)
+    finally:
+        _apply_file_in_one_transaction(raw, _M303)
+        _apply_307(raw)
+        raw.close()
+
+
+# ── the trigger ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_a_row_is_marked_on_insert_through_the_real_upserts(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    other = await _write_plan_rows(pg, _plan(domain=OTHER))
+    assert await _marks(pg, other) == {t: None for t in other}
+
+
+async def test_a_re_pointed_row_is_cleared_and_marked_again(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    seed, offer, product = (keys["external_product_seeds"], keys["catalog_offers"], keys["catalog_products"])
+    await pg.execute("UPDATE external_product_seeds SET domain = :d, canonical_url = :u, destination_url = :u "
+                     "WHERE id = :k", {"d": OTHER, "u": f"https://{OTHER}/p", "k": seed})
+    await pg.execute("UPDATE catalog_offers SET source_domain = :d WHERE offer_id = :k", {"d": OTHER, "k": offer})
+    await pg.execute("UPDATE catalog_products SET source_domain = :d WHERE product_key = :k",
+                     {"d": OTHER, "k": product})
+    assert await _marks(pg, keys) == {t: None for t in keys}
+    await pg.execute("UPDATE external_product_seeds SET domain = :d WHERE id = :k", {"d": f"www.{DOMAIN}.", "k": seed})
+    await pg.execute("UPDATE catalog_offers SET source_domain = :d WHERE offer_id = :k",
+                     {"d": f"https://{DOMAIN}:443/", "k": offer})
+    await pg.execute("UPDATE catalog_products SET source_domain = :d WHERE product_key = :k",
+                     {"d": f"shop.{DOMAIN}", "k": product})
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+
+
+async def test_a_cleared_mark_is_put_back_while_its_record_stands(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    for table, key in keys.items():
+        await pg.execute(f"UPDATE {table} SET excluded_by_admission_id = NULL WHERE {_KEY[table]} = :k", {"k": key})
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+
+
+async def test_a_heartbeat_only_update_does_not_fire(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    await _lift(pg, rid)  # had the trigger fired, it would clear the mark
+    await pg.execute("UPDATE external_product_seeds SET last_crawled_at = now(), last_crawl_attempt_at = now(), "
+                     "updated_at = now(), status = 'active' WHERE id = :k", {"k": keys["external_product_seeds"]})
+    await pg.execute("UPDATE catalog_offers SET updated_at = now(), availability = 'in_stock', list_price = 13 "
+                     "WHERE offer_id = :k", {"k": keys["catalog_offers"]})
+    await pg.execute("UPDATE catalog_products SET updated_at = now(), title = 'Renamed' WHERE product_key = :k",
+                     {"k": keys["catalog_products"]})
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    await pg.execute("UPDATE external_product_seeds SET domain = domain WHERE id = :k",
+                     {"k": keys["external_product_seeds"]})
+    assert await _mark(pg, "external_product_seeds", keys["external_product_seeds"]) is None
+
+
+async def test_the_trigger_watches_the_key_columns_exactly(pg):
+    rows = await pg.fetch_all(
+        "SELECT c.relname AS t, t.tgname AS name, "
+        "ARRAY(SELECT a.attname FROM unnest(t.tgattr) AS k(n) JOIN pg_attribute a "
+        "      ON a.attrelid = t.tgrelid AND a.attnum = k.n ORDER BY a.attname) AS cols, "
+        "(t.tgtype & 2) <> 0 AS before, (t.tgtype & 4) <> 0 AS on_insert, (t.tgtype & 16) <> 0 AS on_update "
+        "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "WHERE t.tgname LIKE 'zz_seller_exclusion%' ORDER BY 1, 2")
+    got = {(r["t"], r["name"]): (sorted(r["cols"]), r["before"], r["on_insert"], r["on_update"]) for r in rows}
+    assert got == {
+        ("catalog_offers", "zz_seller_exclusion_mark"): (
+            sorted(["source_domain", "offer_payload", "currency", "product_key", "merchant_id",
+                    "excluded_by_admission_id"]), True, True, True),
+        ("catalog_products", "zz_seller_exclusion_mark"): (
+            sorted(["source_domain", "brand", "merchant_id", "excluded_by_admission_id"]), True, True, True),
+        ("catalog_products", "zz_seller_exclusion_remark_enqueue"): (["brand"], False, False, True),
+        ("external_product_seeds", "zz_seller_exclusion_mark"): (
+            sorted(["domain", "canonical_url", "destination_url", "seed_data", "price_currency", "seller_ref",
+                    "excluded_by_admission_id"]), True, True, True),
+    }
+
+
+async def test_marking_off_returns_at_once(pg, private):
+    """Off, the trigger reads the setting and returns: a row function that raises is never reached. The same with
+    marking on and no live exclusion. With marking on and one live, it is reached."""
+    rid = await _record(pg)
+    await _marking(pg, False)
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: None for t in keys}
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            for fn, args in (
+                ("seller_exclusion_for_seed", "p_domain text, p_canonical_url text, p_destination_url text, "
+                                              "p_seed_data jsonb, p_price_currency text, p_seller_ref text"),
+                ("seller_exclusion_for_offer", "p_source_domain text, p_offer_payload jsonb, p_currency text, "
+                                               "p_product_key text, p_merchant_id text"),
+                ("seller_exclusion_for_product", "p_source_domain text, p_brand text, p_merchant_id text"),
+            ):
+                cur.execute(f"CREATE OR REPLACE FUNCTION {fn}({args}) RETURNS bigint LANGUAGE plpgsql AS "
+                            "$fn$ BEGIN RAISE EXCEPTION 'reached the row function'; END $fn$")
+        await _write_plan_rows(pg, _plan())  # marking off: never reached
+        await _marking(pg, True)
+        await _lift(pg, rid)
+        await _write_plan_rows(pg, _plan())  # marking on, no live exclusion: never reached
+        await _record(pg)
+        with pytest.raises(Exception) as caught:
+            await _write_plan_rows(pg, _plan())
+        assert "reached the row function" in str(caught.value)
+    finally:
+        _apply_part(raw, "transaction", _part("4-functions"))
+        raw.close()
+
+
+async def test_no_live_exclusion_clears_a_mark_left_by_a_withdrawn_record(pg):
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    await _lift(pg, rid)
+    await pg.execute("UPDATE catalog_products SET brand = brand WHERE product_key = :k", {"k": keys["catalog_products"]})
+    assert await _mark(pg, "catalog_products", keys["catalog_products"]) is None
+
+
+async def test_two_overlapping_exclusions_one_lifted_leave_the_row_marked_by_the_other(pg):
+    every_brand = await _record(pg, brand="*")
+    one_brand = await _record(pg, brand="brand alpha")
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: every_brand for t in keys}, "the lowest id first"
+    await _lift(pg, every_brand)
+    summary = await _backmark(pg, every_brand)
+    assert summary["pass"] == "clear" and summary["status"] == "done"
+    assert await _marks(pg, keys) == {t: one_brand for t in keys}
+
+
+async def test_lifting_clears_only_that_records_marks(pg):
+    first = await _record(pg, domain=DOMAIN)
+    second = await _record(pg, domain=OTHER)
+    mine = await _write_plan_rows(pg, _plan(domain=DOMAIN))
+    theirs = await _write_plan_rows(pg, _plan(domain=OTHER))
+    await _lift(pg, first)
+    await _lift(pg, second)  # withdrawn too, but its own clear has not run
+    await _marking(pg, False)  # so no write can re-mark under the test
+    await _marking(pg, True)
+    summary = await _backmark(pg, first)
+    assert summary["rows_changed"] == 3
+    assert await _marks(pg, mine) == {t: None for t in mine}
+    assert await _marks(pg, theirs) == {t: second for t in theirs}
+
+
+# ── the keys ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_the_seed_market_is_its_currencys_never_its_market_column(pg, private):
+    """Phase 1 refuses an exclusion for one market, so this test lifts that CHECK for itself (and puts it back) to
+    show the seed's market is read from its currency: a 'US'-partition seed priced in SGD is an SG row."""
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE seller_admissions DROP CONSTRAINT ck_seller_admissions_excluded_every_market")
+        sg = await _record(pg, market="SG")
+        sgd = _plan(currency="SGD")
+        usd = _plan(currency="USD")
+        assert sgd["seeds"][0]["market"] == usd["seeds"][0]["market"], "one storage partition for both"
+        keys_sgd = await _write_plan_rows(pg, sgd)
+        keys_usd = await _write_plan_rows(pg, usd)
+        assert await _mark(pg, "external_product_seeds", keys_sgd["external_product_seeds"]) == sg
+        assert await _mark(pg, "external_product_seeds", keys_usd["external_product_seeds"]) is None
+        assert await _mark(pg, "catalog_offers", keys_sgd["catalog_offers"]) == sg, "the offer's from its currency"
+        assert await _mark(pg, "catalog_offers", keys_usd["catalog_offers"]) is None
+        await pg.execute("UPDATE external_product_seeds SET market = 'SG' WHERE id = :k",
+                         {"k": keys_usd["external_product_seeds"]})
+        await pg.execute("UPDATE external_product_seeds SET seed_data = seed_data WHERE id = :k",
+                         {"k": keys_usd["external_product_seeds"]})
+        assert await _mark(pg, "external_product_seeds", keys_usd["external_product_seeds"]) is None
+    finally:
+        await _reset(pg)  # the one-market record goes before the CHECK comes back
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_excluded_every_market "
+                        "CHECK (tier <> 'excluded' OR market = '*')")
+        raw.close()
+
+
+async def test_an_offers_brand_is_its_products(pg):
+    alpha = await _record(pg, brand="brand alpha")
+    alpha_keys = await _write_plan_rows(pg, _plan(brand=BRAND))
+    beta_keys = await _write_plan_rows(pg, _plan(brand=OTHER_BRAND))
+    assert await _mark(pg, "catalog_offers", alpha_keys["catalog_offers"]) == alpha
+    assert await _mark(pg, "catalog_offers", beta_keys["catalog_offers"]) is None
+    # A brand written into the offer's own payload is not read: only its product's.
+    await pg.execute("UPDATE catalog_offers SET offer_payload = offer_payload || '{\"brand\": \"Brand Alpha\"}' "
+                     "WHERE offer_id = :k", {"k": beta_keys["catalog_offers"]})
+    assert await _mark(pg, "catalog_offers", beta_keys["catalog_offers"]) is None
+    assert alpha  # noqa
+
+
+async def test_an_affiliate_tracking_host_is_never_the_domain_and_the_merchant_id_is_the_fallback(pg):
+    tracker = await _record(pg, domain="linksynergy.com")
+    keys = await _write_plan_rows(pg, _plan())
+    offer = keys["catalog_offers"]
+    await pg.execute(
+        "UPDATE catalog_offers SET source_domain = NULL, offer_payload = CAST(:p AS jsonb) WHERE offer_id = :k",
+        {"p": json.dumps({"destination_url": "https://click.linksynergy.com/deeplink?id=x&murl=https%3A%2F%2Fa.test"}),
+         "k": offer})
+    assert await _mark(pg, "catalog_offers", offer) is None, "the tracker is not the seller"
+    merchant = await pg.fetch_val("SELECT merchant_id FROM catalog_offers WHERE offer_id = :k", {"k": offer})
+    by_merchant = await _record(pg, domain="examplestore-merchant.test", merchants=[merchant])
+    await pg.execute("UPDATE catalog_offers SET currency = currency WHERE offer_id = :k", {"k": offer})
+    assert await _mark(pg, "catalog_offers", offer) == by_merchant
+    # A seed with no registrable address is found by its seller of record.
+    seed = keys["external_product_seeds"]
+    await pg.execute("UPDATE external_product_seeds SET domain = NULL, canonical_url = NULL, "
+                     "destination_url = 'https://192.0.2.10/p', seller_ref = :m WHERE id = :k",
+                     {"m": merchant, "k": seed})
+    assert await _mark(pg, "external_product_seeds", seed) == by_merchant
+    assert tracker
+
+
+#: Each case runs through the code copy (row_keys) and the SQL copy (migration 307), which must agree.
+ROW_KEY_CASES = [
+    {"cands": ["https://www.ExampleStore.test:8443/p?x=1", None], "seed_data": {"brand": "Brand Alpha"},
+     "currency": "USD"},
+    {"cands": ["", "examplestore.test.", "https://x.test"], "seed_data": {"brand": "", "vendor": "V"},
+     "currency": " sgd "},
+    {"cands": ["https://click.linksynergy.com/x", "https://shop.example.co.uk/p"], "seed_data": {"snapshot": {"brand": "S"}},
+     "currency": "EUR"},
+    {"cands": ["myshopify.com", "tenant.myshopify.com"], "seed_data": {"brand": 5, "vendor": ["x"], "manufacturer": "M"},
+     "currency": None},
+    {"cands": ["192.0.2.1", "localhost"], "seed_data": {"snapshot": "{\"brand\": \"in a string\"}"}, "currency": "JPY"},
+    {"cands": ["https://www.awin1.com/c", "go.prf.hn"], "seed_data": [], "currency": "AUD"},
+    {"cands": [None, None, None], "seed_data": None, "currency": "GBP"},
+    {"cands": ["WWW.Other-Store.TEST"], "seed_data": {"snapshot": {"vendor": "SV", "manufacturer": "SM"}},
+     "currency": "CAD", "price_currency": "CAD", "snapshot_currency": "USD"},
+]
+
+
+async def test_the_code_copy_agrees_with_the_sql_copy(pg):
+    from services.seller_admission import row_keys
+
+    for case in ROW_KEY_CASES:
+        seed_data = case["seed_data"]
+        if case.get("snapshot_currency"):
+            seed_data = dict(seed_data, snapshot=dict(seed_data.get("snapshot", {}),
+                                                      price_currency=case["snapshot_currency"]))
+        sd = None if seed_data is None else json.dumps(seed_data)
+        row = await pg.fetch_one(
+            "SELECT seller_exclusion_domain_key(CAST(:c AS text[])) AS dk, "
+            "seller_exclusion_seed_brand(CAST(:sd AS jsonb)) AS brand, "
+            "seller_exclusion_seed_market(:cur, CAST(:sd AS jsonb)) AS seed_market, "
+            "seller_exclusion_offer_market(:cur) AS offer_market, "
+            "seller_exclusion_offer_payload_url(CAST(:p AS jsonb)) AS url",
+            {"c": case["cands"], "sd": sd, "cur": case["currency"],
+             "p": json.dumps({"destination_url": case["cands"][0]})})
+        assert row["dk"] == row_keys.row_domain_key(case["cands"]), case
+        assert row["brand"] == row_keys.seed_row_brand(seed_data), case
+        assert row["seed_market"] == row_keys.seed_row_market(case["currency"], seed_data), case
+        assert row["offer_market"] == row_keys.offer_row_market(case["currency"]), case
+        assert row["url"] == row_keys.offer_payload_url({"destination_url": case["cands"][0]}), case
+
+
+# ── the brand re-mark queue ──────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_a_changed_brand_enqueues_its_product_and_the_job_re_marks_its_offers(pg):
+    from services.seller_admission import backmark
+
+    alpha = await _record(pg, brand="brand alpha")
+    keys = await _write_plan_rows(pg, _plan(brand=BRAND))
+    product, offer = keys["catalog_products"], keys["catalog_offers"]
+    assert await _mark(pg, "catalog_offers", offer) == alpha
+    await pg.execute("UPDATE catalog_products SET brand = brand WHERE product_key = :k", {"k": product})
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0, "an unchanged brand: no"
+    await _marking(pg, False)
+    await pg.execute("UPDATE catalog_products SET brand = 'Brand Gamma' WHERE product_key = :k", {"k": product})
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0, "marking off: no"
+    await _marking(pg, True)
+    await pg.execute("UPDATE catalog_products SET brand = :b WHERE product_key = :k", {"b": OTHER_BRAND, "k": product})
+    assert [r["product_key"] for r in await pg.fetch_all("SELECT product_key FROM seller_exclusion_remark_queue")] \
+        == [product]
+    assert await _mark(pg, "catalog_offers", offer) == alpha, "the offer keeps its mark until the queue drains"
+    out = await backmark.drain_remark_queue(apply=True, db=pg, poke=_NoPoke())
+    assert out == {"queued": 1, "drained": 1, "offers_changed": 1}
+    assert await _mark(pg, "catalog_offers", offer) is None
+    assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") == 0
+
+
+# ── the job agrees with the trigger ──────────────────────────────────────────────────────────────────────────
+
+
+async def test_the_back_mark_sets_exactly_what_the_trigger_would(pg):
+    every_brand = await _record(pg, domain=DOMAIN, brand="*")
+    one_brand = await _record(pg, domain=OTHER, brand="brand beta")
+    rows = []
+    for plan in (_plan(), _plan(), _plan(domain=OTHER, brand=OTHER_BRAND), _plan(domain=OTHER, brand=BRAND),
+                 _plan(domain="thirdstore.test")):
+        rows.append(await _write_plan_rows(pg, plan))
+    by_trigger = [await _marks(pg, keys) for keys in rows]
+    assert {v for m in by_trigger for v in m.values()} == {every_brand, one_brand, None}
+    # Stored before the records: the rows lose their marks with marking off, as if written before 307.
+    await _marking(pg, False)
+    for table in _TABLES:
+        await pg.execute(f"UPDATE {table} SET excluded_by_admission_id = NULL")
+    await _marking(pg, True)
+    for rid in (every_brand, one_brand):
+        summary = await _backmark(pg, rid, batch=2)
+        assert summary["status"] == "done"
+    assert [await _marks(pg, keys) for keys in rows] == by_trigger
+
+
+async def test_the_back_mark_holds_over_the_cap_on_postgres(pg, monkeypatch):
+    from services.seller_admission import backmark
+
+    rid = await _record(pg)
+    for _ in range(2):
+        await _write_plan_rows(pg, _plan())
+    await _marking(pg, False)
+    for table in _TABLES:
+        await pg.execute(f"UPDATE {table} SET excluded_by_admission_id = NULL")
+    await _marking(pg, True)
+    monkeypatch.setattr(backmark, "BACKMARK_CAP_ROWS", 5)  # 6 rows covered
+    summary = await _backmark(pg, rid)
+    assert summary["status"] == "held_over_cap" and summary["held_at"] == "count" and summary["rows_covered"] == 6
+    assert await pg.fetch_val("SELECT count(*) FROM catalog_offers WHERE excluded_by_admission_id IS NOT NULL") == 0
+
+
+async def test_every_postgres_statement_of_the_back_mark_prepares(pg):
+    import asyncpg
+
+    from services.seller_admission import backmark
+
+    statements = {name: value for name, value in vars(backmark).items()
+                  if isinstance(value, str) and (name.endswith("_SQL") or name.endswith("_SQL_POSTGRES"))}
+    assert len(statements) >= 30
+    bind = re.compile(r"(?<![:\w]):(\w+)")
+    conn = await asyncpg.connect(_private_url())
+    failures = []
+    try:
+        for name, sql in sorted(statements.items()):
+            order: list = []
+
+            def positional(match):
+                if match.group(1) not in order:
+                    order.append(match.group(1))
+                return f"${order.index(match.group(1)) + 1}"
+
+            try:
+                await conn.prepare(bind.sub(positional, sql))
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"{name}: {type(exc).__name__}: {exc}")
+    finally:
+        await conn.close()
+    assert not failures, "\n".join(failures)
+
+
+# ── the record's update rules ────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_a_record_keeps_its_key_and_a_withdrawal_is_final(pg):
+    rid = await _record(pg)
+    for change in ("selling_domain = 'otherstore.test'", "brand_key = 'brand alpha'", "tier = 'established'",
+                   "created_at = created_at - interval '1 day'"):
+        with pytest.raises(Exception) as caught:
+            await pg.execute(f"UPDATE seller_admissions SET {change} WHERE id = :id", {"id": rid})
+        assert "keeps its key" in str(caught.value), change
+    await pg.execute("UPDATE seller_admissions SET evidence = '[]', updated_at = now() WHERE id = :id", {"id": rid})
+    await _lift(pg, rid)
+    with pytest.raises(Exception) as caught:
+        await pg.execute("UPDATE seller_admissions SET withdrawn_at = NULL WHERE id = :id", {"id": rid})
+    assert "withdrawal is final" in str(caught.value)
+
+
+# ── composition ──────────────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_the_mark_fires_last_of_the_before_row_triggers(pg, private):
+    rows = await pg.fetch_all(
+        "SELECT c.relname AS t, t.tgname AS name FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "WHERE NOT t.tgisinternal AND (t.tgtype & 1) <> 0 AND (t.tgtype & 2) <> 0 "
+        "AND c.relname IN ('external_product_seeds', 'catalog_offers', 'catalog_products') ORDER BY 1, 2")
+    by_table: Dict[str, List[str]] = {}
+    for r in rows:
+        by_table.setdefault(r["t"], []).append(r["name"])
+    for table, names in by_table.items():
+        assert names[-1] == "zz_seller_exclusion_mark", (table, names)
+    # The existing triggers are there to compose with: 081, 138, 246, 260 and the gateway's 057.
+    assert {"trg_enforce_seed_data_lock", "trg_eps_search_text_sync"} <= set(by_table["external_product_seeds"])
+    assert "trg_catalog_offers_forget_unread_price_check" in by_table["catalog_offers"]
+    assert {"trg_catalog_products_content_changed_at", "trg_catalog_products_stamp_name_norm_insert",
+            "trg_catalog_products_stamp_name_norm_update"} <= set(by_table["catalog_products"])
+    rid = await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    seed = await pg.fetch_one("SELECT search_text, excluded_by_admission_id FROM external_product_seeds WHERE id = :k",
+                              {"k": keys["external_product_seeds"]})
+    assert DOMAIN in seed["search_text"] and seed["excluded_by_admission_id"] == rid
+    product = await pg.fetch_one("SELECT name_norm, excluded_by_admission_id FROM catalog_products "
+                                 "WHERE product_key = :k", {"k": keys["catalog_products"]})
+    assert product["name_norm"] and product["excluded_by_admission_id"] == rid
+    print(f"\n[m2] gateway mig 057 trigger: {private.gateway_057}; private database locale {private.locale}")
+
+
+async def test_a_real_writer_writes_rows_the_trigger_marks(pg, monkeypatch):
+    """catalog_enrichment_agent.apply.apply_ingest_plan, the enrichment agent's own writer, end to end. Some of its
+    helpers read the module-global database handle; every module's binding of it is pointed at the private
+    database for this test only."""
+    import db.database as core
+    import services.catalog_enrichment_agent.apply  # noqa: F401 -- imported before the handles are swapped
+    from services.catalog_enrichment_agent.apply import apply_ingest_plan
+
+    shared = core.database
+    for module in list(sys.modules.values()):
+        if module is not None and getattr(module, "database", None) is shared:
+            monkeypatch.setattr(module, "database", pg)
+
+    from services.catalog_enrichment_agent.ingestion import ingest_validated_jsonl
+
+    rid = await _record(pg)
+    slug = f"item-{uuid.uuid4().hex[:8]}"
+    plan = ingest_validated_jsonl([{
+        "pdp": {"brand": BRAND, "product_name": f"Item {slug}", "category_path": "beauty/makeup/lip/lipstick",
+                "currency": "USD", "source_domain": DOMAIN},
+        "offers": [{"merchant_inferred": "Example Store", "destination_url": f"https://www.{DOMAIN}/products/{slug}",
+                    "canonical_url": f"https://www.{DOMAIN}/products/{slug}",
+                    "image_url": f"https://www.{DOMAIN}/img/{slug}.jpg", "price": 12.0, "in_stock": True,
+                    "validated_at": "2026-11-20T10:00:00Z"}],
+    }])
+    counts = await apply_ingest_plan(plan, batch_label="m2-real-writer", db=pg)
+    summary = json.dumps(counts, default=str, sort_keys=True)
+    assert counts["pdps"] == 1 and counts["seeds"] == 1, summary
+    pk = plan["pdps"][0]["product_key"]
+    assert await _mark(pg, "catalog_products", pk) == rid
+    offers = await pg.fetch_all("SELECT excluded_by_admission_id AS m FROM catalog_offers WHERE product_key = :k",
+                                {"k": pk})
+    seeds = await pg.fetch_all("SELECT excluded_by_admission_id AS m FROM external_product_seeds "
+                               "WHERE attached_product_key = :k", {"k": pk})
+    assert offers and {r["m"] for r in offers} == {rid}
+    assert seeds and {r["m"] for r in seeds} == {rid}
+
+
+# ── timing ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+_TIMED_ROWS = 300
+_TIMED_REPEATS = 3
+
+
+async def _time_writes(db, label: str) -> Dict[str, float]:
+    """Milliseconds per row for each writer shape: the seed upsert and the offer upsert of the enrichment apply
+    (inserts, then the same rows again through their ON CONFLICT arm), and catalog_sync's SQLAlchemy offer
+    update (`table.update().values(...)`, the shape its _upsert_by_pk sends)."""
+    import services.catalog_enrichment_agent.apply as apply_mod
+    from db.catalog import catalog_offers
+
+    plans = [_plan(name=f"Timed {label} {i}") for i in range(_TIMED_ROWS)]
+    for plan in plans:
+        await db.execute(apply_mod._PDP_UPSERT_SQL, _bound(apply_mod._PDP_UPSERT_SQL, plan["pdp"]))
+    out = {}
+    seeds = [_bound(apply_mod._SEED_UPSERT_SQL, dict(p["seeds"][0], seller_ref=None, seed_kind=None)) for p in plans]
+    offers = [_bound(apply_mod._OFFER_UPSERT_SQL, p["offers"][0]) for p in plans]
+    for name, sql, rows in (("seed_upsert", apply_mod._SEED_UPSERT_SQL, seeds),
+                            ("offer_upsert", apply_mod._OFFER_UPSERT_SQL, offers)):
+        for arm in ("insert", "update"):
+            start = time.perf_counter()
+            for row in rows:
+                await db.execute(sql, row)
+            out[f"{name}_{arm}"] = (time.perf_counter() - start) * 1000 / len(rows)
+    start = time.perf_counter()
+    for p in plans:
+        o = p["offers"][0]
+        await db.execute(catalog_offers.update().where(catalog_offers.c.offer_id == o["offer_id"]).values(
+            source_domain=o["source_domain"], currency=o["currency"], list_price=o["list_price"],
+            offer_payload=o["offer_payload"], availability=o["availability"]))
+    out["catalog_sync_offer_update"] = (time.perf_counter() - start) * 1000 / len(plans)
+    return out
+
+
+async def test_timing_of_real_writes_with_and_without_the_trigger(pg, private):
+    raw = private.raw()
+    results: Dict[str, List[Dict[str, float]]] = {"no_trigger": [], "marking_off": [], "marking_on": []}
+    try:
+        await _record(pg, domain="unrelatedstore.test")  # live, covers none of the rows: the full path runs
+        for repeat in range(_TIMED_REPEATS):
+            with raw.cursor() as cur:
+                for table in _TABLES:
+                    cur.execute(f"DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON {table}")
+            results["no_trigger"].append(await _time_writes(pg, f"none{repeat}"))
+            _apply_part(raw, "transaction", _part("5-triggers"))
+            await _marking(pg, False)
+            results["marking_off"].append(await _time_writes(pg, f"off{repeat}"))
+            await _marking(pg, True)
+            results["marking_on"].append(await _time_writes(pg, f"on{repeat}"))
+            for table in ("catalog_offers", "external_product_seeds", "catalog_products"):
+                await pg.execute(f"DELETE FROM {table}")
+    finally:
+        _apply_part(raw, "transaction", _part("5-triggers"))
+        raw.close()
+    medians = {cond: {k: statistics.median(run[k] for run in runs) for k in runs[0]} for cond, runs in results.items()}
+    print(f"\n[m2-timing] ms per row, median of {_TIMED_REPEATS} runs of {_TIMED_ROWS} rows:")
+    for shape in medians["no_trigger"]:
+        base = medians["no_trigger"][shape]
+        print(f"[m2-timing] {shape:28s} no trigger {base:7.3f} | trigger, marking off "
+              f"{medians['marking_off'][shape]:7.3f} ({medians['marking_off'][shape] - base:+.3f}) | "
+              f"marking on {medians['marking_on'][shape]:7.3f} ({medians['marking_on'][shape] - base:+.3f})")
+    # A generous bound: the dial-off path is one primary-key read per row.
+    for shape, base in medians["no_trigger"].items():
+        assert medians["marking_off"][shape] < base * 1.5 + 0.5, (shape, medians)

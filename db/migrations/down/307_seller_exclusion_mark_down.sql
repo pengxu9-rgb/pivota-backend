@@ -1,0 +1,47 @@
+-- Reverses 307 (ADR-033 phase 1 P3, the exclusion mark). Run it BEFORE 303's down file: the marks and the
+-- checkpoint table reference seller_admissions. One transaction, as the one-off runs a `transaction` part: the
+-- DROP COLUMNs take ACCESS EXCLUSIVE on three hot tables, so the lock wait is bounded and the whole file is
+-- retried on a lock timeout. DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is
+-- otherwise changed. Nothing serves from the mark in phase 1 (P4 reads it), so serving is unchanged. Dropping a
+-- column drops its partial index and its foreign key with it.
+SET LOCAL lock_timeout = '3s';
+
+-- A table that is not there has no trigger to drop (DROP TRIGGER IF EXISTS still needs the table).
+DO $down$
+BEGIN
+    IF to_regclass('external_product_seeds') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON external_product_seeds;
+    END IF;
+    IF to_regclass('catalog_offers') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_offers;
+    END IF;
+    IF to_regclass('catalog_products') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_products;
+        DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON catalog_products;
+    END IF;
+    IF to_regclass('seller_admissions') IS NOT NULL THEN
+        DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;
+    END IF;
+END
+$down$;
+
+DROP FUNCTION IF EXISTS seller_exclusion_mark_seed();
+DROP FUNCTION IF EXISTS seller_exclusion_mark_offer();
+DROP FUNCTION IF EXISTS seller_exclusion_mark_product();
+DROP FUNCTION IF EXISTS seller_exclusion_enqueue_remark();
+DROP FUNCTION IF EXISTS seller_admissions_update_rules();
+DROP FUNCTION IF EXISTS seller_exclusion_for_seed(text, text, text, jsonb, text, text);
+DROP FUNCTION IF EXISTS seller_exclusion_for_offer(text, jsonb, text, text, text);
+DROP FUNCTION IF EXISTS seller_exclusion_for_product(text, text, text);
+DROP FUNCTION IF EXISTS seller_exclusion_offer_payload_url(jsonb);
+DROP FUNCTION IF EXISTS seller_exclusion_offer_market(text);
+DROP FUNCTION IF EXISTS seller_exclusion_seed_market(text, jsonb);
+DROP FUNCTION IF EXISTS seller_exclusion_seed_brand(jsonb);
+DROP FUNCTION IF EXISTS seller_exclusion_domain_key(text[]);
+
+DROP TABLE IF EXISTS seller_exclusion_backmark_runs;
+DROP TABLE IF EXISTS seller_exclusion_remark_queue;
+
+ALTER TABLE IF EXISTS external_product_seeds DROP COLUMN IF EXISTS excluded_by_admission_id;
+ALTER TABLE IF EXISTS catalog_offers DROP COLUMN IF EXISTS excluded_by_admission_id;
+ALTER TABLE IF EXISTS catalog_products DROP COLUMN IF EXISTS excluded_by_admission_id;

@@ -1,0 +1,414 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). Prod deploys do NOT run startup migrations
+-- (main.startup() returns early in fast mode, SKIP_HEAVY_STARTUP_INIT='true'), and the suffix keeps the file out of
+-- the boot runner wherever the full startup runs. It is applied by hand, as a gated one-off, after its PR merges
+-- and after migration 303.
+--
+-- 307: THE EXCLUSION MARK ON STORED ROWS (ADR-033 phase 1 P3; S6 "Exclusion, in stored state"; S11; Amendment 3).
+--
+-- WHAT. A nullable `excluded_by_admission_id BIGINT REFERENCES seller_admissions(id) ON DELETE RESTRICT` on
+-- external_product_seeds, catalog_offers and catalog_products: the id of the live `excluded` record that covers
+-- the row, or NULL. It is its own column, apart from the offer's single suppression_reason, so lifting an
+-- exclusion clears only this mark and a row suppressed for another reason stays suppressed. Nothing serves from
+-- it yet (phase 1 P4 reads it).
+--
+-- THE ROW'S KEY is one function per table, each handing P1's `seller_exclusion_for_row` the row's domain, brand,
+-- market and merchant id (services/seller_admission/row_keys.py is the code copy and says what each reads):
+--   seller_exclusion_for_seed(domain, canonical_url, destination_url, seed_data, price_currency, seller_ref)
+--   seller_exclusion_for_offer(source_domain, offer_payload, currency, product_key, merchant_id)
+--   seller_exclusion_for_product(source_domain, brand, merchant_id)
+-- The seed market is `services.seed_serving.seed_row_market_sql`, frozen below and pinned by
+-- tests/test_seller_admission_row_keys.py (a change to the generated SQL fails that test): never the `market`
+-- column, which is a storage partition. The offer market comes from `currency` (region_pricing), never
+-- catalog_offers.market. An affiliate network's tracking host (services.outbound_warm_handoff
+-- .AFFILIATE_HOST_SUFFIXES, spelled below between markers) is never a row's domain.
+--
+-- THE DATABASE KEEPS IT. `zz_seller_exclusion_mark`, BEFORE INSERT and BEFORE UPDATE OF the key columns only
+-- (never a heartbeat column such as last_crawled_at), sets NEW.excluded_by_admission_id to the function's answer:
+-- it sets the mark, moves it, or clears it. It also fires on UPDATE OF the mark itself, so a writer cannot clear a
+-- mark while its record stands: the trigger puts it back. Its body returns at once when
+-- seller_admission_settings.marking is false (one primary-key read of a one-row table), and when no live
+-- exclusion exists it clears any mark left by a withdrawn record and returns, without calling the function.
+--   * Seeds: domain, canonical_url, destination_url, seed_data, price_currency, seller_ref.
+--   * Offers: source_domain, offer_payload, currency, product_key, merchant_id.
+--   * Catalog products: source_domain, brand, merchant_id.
+-- FIRING ORDER. Postgres fires a table's BEFORE row triggers in name order, so the `zz_` name fires after the
+-- existing ones: 081's trg_enforce_seed_data_lock (UPDATE OF seed_data; logs only), the gateway's mig 057
+-- trg_eps_search_text_sync (sets search_text), 138's trg_catalog_products_content_changed_at, 260's
+-- trg_catalog_products_stamp_name_norm_insert/_update and 246's trg_catalog_offers_forget_unread_price_check.
+-- Each of those writes only its own column and none changes a key column, so the mark reads the row as stored;
+-- tests/test_seller_admission_m2_postgres.py holds `zz_seller_exclusion_mark` the last BEFORE row trigger.
+--
+-- AN OFFER'S BRAND IS ITS PRODUCT'S. When a product's brand changes, `zz_seller_exclusion_remark_enqueue` (AFTER
+-- UPDATE OF brand, the value changed, marking on, a live exclusion exists) puts its product_key on
+-- seller_exclusion_remark_queue; the back-mark job (jobs/seller_exclusion_backmark.py) re-marks that product's
+-- offers and empties the queue. Until it runs, those offers carry the mark of the old brand.
+--
+-- THE BACK-MARK of rows stored before a record was written, or still marked after it was lifted, is
+-- jobs/seller_exclusion_backmark.py, a gated one-off with the owner's go: keyset batches of 500 with a checkpoint
+-- in seller_exclusion_backmark_runs, the same row functions, and a stop for review above
+-- services.seller_admission.constants.BACKMARK_CAP_ROWS.
+--
+-- RECORD UPDATE RULES (left to this phase by migration 303). A record's id, selling_domain, brand_key, market,
+-- tier and created_at never change once written, and a withdrawal is final: the marks name the record, so a
+-- record that changed its key under them would mark the wrong rows.
+--
+-- schema-guard-exempt: the column is owned by this hand-applied file, read only by the exclusion mark's own
+-- functions and job; no backend Table names it, so no boot heal must race ACCESS EXCLUSIVE for it.
+--
+-- HOW IT IS APPLIED: in PARTS, each run on its own by the one-off. A line `-- @part <name> <mode>` opens a part;
+-- db.sql_migrations.split_parts reads them. `transaction` parts run their statements in ONE transaction (their
+-- SET LOCAL lock_timeout bounds every lock wait to 3 s; on a lock timeout, retry that part alone); `autocommit`
+-- parts run statement by statement outside any transaction (CREATE INDEX CONCURRENTLY cannot run inside one).
+-- The order, which is the file's order:
+--   1a 1b 1c  ADD COLUMN + the foreign key NOT VALID, one table per transaction (ACCESS EXCLUSIVE for an instant:
+--             no default, no rewrite, and NOT VALID skips the scan)
+--   2a 2b 2c  VALIDATE CONSTRAINT, each in its own transaction (SHARE UPDATE EXCLUSIVE: reads and writes go on)
+--   3a 3b 3c  the partial index WHERE excluded_by_admission_id IS NOT NULL, CONCURRENTLY, outside a transaction.
+--             A failed build leaves an INVALID index: check pg_index.indisvalid, DROP INDEX CONCURRENTLY it, rerun
+--             the part
+--   4         functions, the re-mark queue and the back-mark checkpoint table (new objects only)
+--   5         the triggers, in one transaction (SHARE ROW EXCLUSIVE on each table for an instant)
+-- The trigger obeys seller_admission_settings.marking, which migration 303 creates FALSE: applying this file
+-- changes no row until a person sets marking on. The down file
+-- (db/migrations/down/307_seller_exclusion_mark_down.sql) reverts it, and runs before 303's.
+
+-- @part 1a-seeds-column transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+
+DO $fk$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_external_product_seeds_excluded_by_admission') THEN
+        ALTER TABLE external_product_seeds
+            ADD CONSTRAINT fk_external_product_seeds_excluded_by_admission
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+    END IF;
+END
+$fk$;
+
+-- @part 1b-offers-column transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE catalog_offers ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+
+DO $fk$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_catalog_offers_excluded_by_admission') THEN
+        ALTER TABLE catalog_offers
+            ADD CONSTRAINT fk_catalog_offers_excluded_by_admission
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+    END IF;
+END
+$fk$;
+
+-- @part 1c-products-column transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+
+DO $fk$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_catalog_products_excluded_by_admission') THEN
+        ALTER TABLE catalog_products
+            ADD CONSTRAINT fk_catalog_products_excluded_by_admission
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+    END IF;
+END
+$fk$;
+
+-- @part 2a-seeds-validate transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE external_product_seeds VALIDATE CONSTRAINT fk_external_product_seeds_excluded_by_admission;
+
+-- @part 2b-offers-validate transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE catalog_offers VALIDATE CONSTRAINT fk_catalog_offers_excluded_by_admission;
+
+-- @part 2c-products-validate transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE catalog_products VALIDATE CONSTRAINT fk_catalog_products_excluded_by_admission;
+
+-- @part 3a-seeds-index autocommit
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_external_product_seeds_excluded_by_admission
+    ON external_product_seeds (excluded_by_admission_id)
+    WHERE excluded_by_admission_id IS NOT NULL;
+
+-- @part 3b-offers-index autocommit
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_offers_excluded_by_admission
+    ON catalog_offers (excluded_by_admission_id)
+    WHERE excluded_by_admission_id IS NOT NULL;
+
+-- @part 3c-products-index autocommit
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_products_excluded_by_admission
+    ON catalog_products (excluded_by_admission_id)
+    WHERE excluded_by_admission_id IS NOT NULL;
+
+-- @part 4-functions transaction
+-- The row's domain key: the first candidate whose registrable domain exists and is not an affiliate network's
+-- tracking host. row_keys.row_domain_key is the code copy.
+CREATE OR REPLACE FUNCTION seller_exclusion_domain_key(p_candidates text[]) RETURNS text
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+DECLARE
+    affiliate_hosts CONSTANT text[] :=
+        -- affiliate hosts set:begin (services.outbound_warm_handoff.AFFILIATE_HOST_SUFFIXES)
+        ARRAY[
+            'linksynergy.com', 'rakuten.com', 'rakutenadvertising.com', 'shareasale.com', 'skimresources.com',
+            'awin1.com', 'go2cloud.org', 'impact.com', 'prf.hn', 'sjv.io', 'pxf.io'
+        ]
+        -- affiliate hosts set:end
+    ;
+    candidate text;
+    k text;
+BEGIN
+    IF p_candidates IS NULL THEN
+        RETURN NULL;
+    END IF;
+    FOREACH candidate IN ARRAY p_candidates LOOP
+        IF candidate IS NOT NULL THEN
+            k := seller_registrable_domain(candidate);
+            IF k IS NOT NULL AND NOT (k = ANY (affiliate_hosts)) THEN
+                RETURN k;
+            END IF;
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$fn$;
+
+-- A seed's brand: the first non-empty STRING among these seed_data paths, the order the backend serves a seed
+-- product's brand in (routes/agent_api._build_external_seed_product). row_keys.seed_row_brand is the code copy.
+CREATE OR REPLACE FUNCTION seller_exclusion_seed_brand(p_seed_data jsonb) RETURNS text
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+DECLARE
+    path text;
+    v jsonb;
+BEGIN
+    IF p_seed_data IS NULL THEN
+        RETURN NULL;
+    END IF;
+    FOREACH path IN ARRAY
+        -- seed brand paths:begin (services.seller_admission.row_keys.SEED_BRAND_PATHS)
+        ARRAY['{brand}', '{snapshot,brand}', '{vendor}', '{snapshot,vendor}', '{manufacturer}', '{snapshot,manufacturer}']
+        -- seed brand paths:end
+    LOOP
+        v := p_seed_data #> CAST(path AS text[]);
+        IF jsonb_typeof(v) = 'string' AND (v #>> '{}') <> '' THEN
+            RETURN v #>> '{}';
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$fn$;
+
+-- A seed's market: the market its own currency prices, never its `market` partition. The expression between the
+-- markers is services.seed_serving.seed_row_market_sql('s') as generated, frozen; the pin test fails when the
+-- generator's output changes, and then this function is replaced in a new migration.
+CREATE OR REPLACE FUNCTION seller_exclusion_seed_market(p_price_currency text, p_seed_data jsonb) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+    SELECT
+        -- seed market sql:begin
+        (CASE (CASE WHEN nullif(upper(trim(s.price_currency)), '') IS NULL THEN nullif(upper(trim(s.seed_data#>>'{snapshot,price_currency}')), '') ELSE (CASE coalesce(nullif(upper(trim(s.seed_data#>>'{snapshot,price_currency}')), ''), '') WHEN nullif(upper(trim(s.price_currency)), '') THEN nullif(upper(trim(s.price_currency)), '') WHEN '' THEN (CASE WHEN s.seed_data IS NULL OR (jsonb_typeof(s.seed_data) IN ('object', 'null') AND (s.seed_data->'snapshot' IS NULL OR jsonb_typeof(s.seed_data->'snapshot') IN ('object', 'null'))) THEN nullif(upper(trim(s.price_currency)), '') END) END) END) WHEN 'USD' THEN 'US' WHEN 'GBP' THEN 'GB' WHEN 'SEK' THEN 'SE' WHEN 'KRW' THEN 'KR' WHEN 'HKD' THEN 'HK' WHEN 'SGD' THEN 'SG' WHEN 'CAD' THEN 'CA' ELSE NULL END)
+        -- seed market sql:end
+    FROM (SELECT p_price_currency AS price_currency, p_seed_data AS seed_data) s
+$fn$;
+
+-- An offer's market: the one market its currency prices (region_pricing.market_for_pricing_currency), never
+-- catalog_offers.market. Between the markers: row_keys.offer_market_sql('p_currency'), frozen and pinned.
+CREATE OR REPLACE FUNCTION seller_exclusion_offer_market(p_currency text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+    SELECT
+        -- offer market sql:begin
+        (CASE nullif(upper(trim(p_currency)), '') WHEN 'USD' THEN 'US' WHEN 'GBP' THEN 'GB' WHEN 'JPY' THEN 'JP' WHEN 'AUD' THEN 'AU' WHEN 'SEK' THEN 'SE' WHEN 'KRW' THEN 'KR' WHEN 'HKD' THEN 'HK' WHEN 'SGD' THEN 'SG' WHEN 'CAD' THEN 'CA' ELSE NULL END)
+        -- offer market sql:end
+$fn$;
+
+-- An offer's address in its payload, when the payload states one as a string.
+CREATE OR REPLACE FUNCTION seller_exclusion_offer_payload_url(p_offer_payload jsonb) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+    SELECT CASE WHEN jsonb_typeof(p_offer_payload -> 'destination_url') = 'string'
+                THEN p_offer_payload ->> 'destination_url' END
+$fn$;
+
+-- ── the row functions: the live `excluded` record covering a row, or NULL ────────────────────────────────────
+CREATE OR REPLACE FUNCTION seller_exclusion_for_seed(
+    p_domain text, p_canonical_url text, p_destination_url text, p_seed_data jsonb, p_price_currency text,
+    p_seller_ref text
+) RETURNS bigint
+LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
+    SELECT seller_exclusion_for_row(
+        seller_exclusion_domain_key(ARRAY[p_domain, p_canonical_url, p_destination_url]),
+        seller_exclusion_seed_brand(p_seed_data),
+        seller_exclusion_seed_market(p_price_currency, p_seed_data),
+        nullif(btrim(p_seller_ref), '')
+    )
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_exclusion_for_offer(
+    p_source_domain text, p_offer_payload jsonb, p_currency text, p_product_key text, p_merchant_id text
+) RETURNS bigint
+LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
+    SELECT seller_exclusion_for_row(
+        seller_exclusion_domain_key(ARRAY[p_source_domain, seller_exclusion_offer_payload_url(p_offer_payload)]),
+        (SELECT p.brand FROM catalog_products p WHERE p.product_key = p_product_key),
+        seller_exclusion_offer_market(p_currency),
+        p_merchant_id
+    )
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_exclusion_for_product(
+    p_source_domain text, p_brand text, p_merchant_id text
+) RETURNS bigint
+LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
+    SELECT seller_exclusion_for_row(seller_exclusion_domain_key(ARRAY[p_source_domain]), p_brand, NULL, p_merchant_id)
+$fn$;
+
+-- ── the trigger bodies ────────────────────────────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION seller_exclusion_mark_seed() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+        NEW.excluded_by_admission_id := NULL;
+        RETURN NEW;
+    END IF;
+    NEW.excluded_by_admission_id := seller_exclusion_for_seed(
+        NEW.domain, NEW.canonical_url, NEW.destination_url, NEW.seed_data, NEW.price_currency, NEW.seller_ref);
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_exclusion_mark_offer() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+        NEW.excluded_by_admission_id := NULL;
+        RETURN NEW;
+    END IF;
+    NEW.excluded_by_admission_id := seller_exclusion_for_offer(
+        NEW.source_domain, NEW.offer_payload, NEW.currency, NEW.product_key, NEW.merchant_id);
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION seller_exclusion_mark_product() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+        NEW.excluded_by_admission_id := NULL;
+        RETURN NEW;
+    END IF;
+    NEW.excluded_by_admission_id := seller_exclusion_for_product(NEW.source_domain, NEW.brand, NEW.merchant_id);
+    RETURN NEW;
+END;
+$fn$;
+
+-- ── the brand re-mark queue ───────────────────────────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS seller_exclusion_remark_queue (
+    product_key TEXT PRIMARY KEY,
+    enqueued_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE OR REPLACE FUNCTION seller_exclusion_enqueue_remark() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+        RETURN NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    -- A key enqueued again moves its time, so a drain that read the older time does not remove it.
+    INSERT INTO seller_exclusion_remark_queue (product_key, enqueued_at)
+    VALUES (NEW.product_key, clock_timestamp())
+    ON CONFLICT (product_key) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at;
+    RETURN NULL;
+END;
+$fn$;
+
+-- ── the back-mark checkpoint: one row per (record, pass, table) ───────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS seller_exclusion_backmark_runs (
+    admission_id BIGINT NOT NULL REFERENCES seller_admissions (id) ON DELETE RESTRICT,
+    pass TEXT NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_pass CHECK (pass IN ('mark', 'clear')),
+    table_name TEXT NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_table CHECK (table_name IN (
+        'external_product_seeds', 'catalog_offers', 'catalog_products')),
+    last_key TEXT NOT NULL DEFAULT '',
+    rows_scanned BIGINT NOT NULL DEFAULT 0,
+    rows_changed BIGINT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running'
+        CONSTRAINT ck_seller_exclusion_backmark_runs_status CHECK (status IN ('running', 'done', 'held_over_cap')),
+    started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (admission_id, pass, table_name)
+);
+
+-- ── the record's update rules ─────────────────────────────────────────────────────────────────────────────────
+CREATE OR REPLACE FUNCTION seller_admissions_update_rules() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain
+       OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
+       OR NEW.market IS DISTINCT FROM OLD.market
+       OR NEW.tier IS DISTINCT FROM OLD.tier
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'a seller admission record keeps its key, tier and creation time (ADR-033): withdraw it and write a new one'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.withdrawn_at IS NOT NULL
+       AND (NEW.withdrawn_at IS DISTINCT FROM OLD.withdrawn_at
+            OR NEW.withdrawn_by IS DISTINCT FROM OLD.withdrawn_by
+            OR NEW.withdraw_reason IS DISTINCT FROM OLD.withdraw_reason
+            OR NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref) THEN
+        RAISE EXCEPTION 'a seller admission record''s withdrawal is final (ADR-033)'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+-- @part 5-triggers transaction
+SET LOCAL lock_timeout = '3s';
+
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON external_product_seeds;
+CREATE TRIGGER zz_seller_exclusion_mark
+    BEFORE INSERT OR UPDATE OF domain, canonical_url, destination_url, seed_data, price_currency, seller_ref,
+        excluded_by_admission_id
+    ON external_product_seeds
+    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_seed();
+
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_offers;
+CREATE TRIGGER zz_seller_exclusion_mark
+    BEFORE INSERT OR UPDATE OF source_domain, offer_payload, currency, product_key, merchant_id,
+        excluded_by_admission_id
+    ON catalog_offers
+    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_offer();
+
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_products;
+CREATE TRIGGER zz_seller_exclusion_mark
+    BEFORE INSERT OR UPDATE OF source_domain, brand, merchant_id, excluded_by_admission_id
+    ON catalog_products
+    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_product();
+
+DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON catalog_products;
+CREATE TRIGGER zz_seller_exclusion_remark_enqueue
+    AFTER UPDATE OF brand ON catalog_products
+    FOR EACH ROW
+    WHEN (OLD.brand IS DISTINCT FROM NEW.brand)
+    EXECUTE FUNCTION seller_exclusion_enqueue_remark();
+
+DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;
+CREATE TRIGGER seller_admissions_update_rules
+    BEFORE UPDATE ON seller_admissions
+    FOR EACH ROW EXECUTE FUNCTION seller_admissions_update_rules();
