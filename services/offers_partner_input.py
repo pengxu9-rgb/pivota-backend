@@ -790,7 +790,10 @@ class _BudgetedDb:
     """The lookup's ONLY way to the database: every statement, the resolved-group reads included, runs
     inside one overall client deadline, and (Postgres) under a server statement_timeout of what remains
     of it less SERVER_MARGIN_SECONDS, set right before the statement, so the server always cancels
-    first. A statement that would start with no more than the margin left is not sent."""
+    first. A statement that would start with no more than the margin left is not sent.
+
+    It wraps the shared Database and opens no pool. Its name avoids the "Database" suffix on purpose:
+    tests/test_only_one_connection_pool.py reads any call ending in it as a second pool."""
 
     def __init__(self, database: Any, *, deadline: float, server_side: bool):
         self._db = database
