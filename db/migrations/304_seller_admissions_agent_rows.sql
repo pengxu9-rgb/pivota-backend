@@ -73,6 +73,13 @@
 -- on only once both the deploy and 304 are done. SELLER_ADMISSION_AGENT stays off until then too. Once any agent row
 -- exists, 304 is effectively irreversible (its down file refuses).
 
+-- LOCKS. Every statement below takes ACCESS EXCLUSIVE on seller_admissions (ADD COLUMN, DROP/ADD CONSTRAINT,
+-- triggers). Once ADR-033 P3's 307 is applied, every catalog INSERT takes ROW SHARE on seller_admissions through
+-- its foreign key, so a DDL here queued behind a long writer would stall catalog writes behind it. The
+-- lock_timeout bounds that wait: the migration fails fast and is retried, instead of queueing writers. Apply
+-- order: 303, then 304, then 307.
+SET LOCAL lock_timeout = '5s';
+
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
 ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
 ALTER TABLE seller_admissions ALTER COLUMN origin DROP DEFAULT;

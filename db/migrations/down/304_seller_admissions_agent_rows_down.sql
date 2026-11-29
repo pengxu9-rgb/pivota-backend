@@ -4,7 +4,9 @@
 -- any such row exists. Rows are never deleted, so there is no way to empty them first; a person may withdraw them, but
 -- a withdrawn agent row is still an agent row. In practice: run this only before SELLER_ADMISSION_AGENT has written.
 -- The guard reads the columns only when 304's columns are there, so a second run, or one on a database without 303,
--- is a no-op.
+-- is a no-op. The lock_timeout bounds the wait for seller_admissions' lock, as in 304 itself.
+SET LOCAL lock_timeout = '5s';
+
 DO $guard$
 DECLARE
     guard_rows integer := 0;
