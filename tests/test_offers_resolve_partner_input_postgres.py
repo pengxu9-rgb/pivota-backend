@@ -89,7 +89,8 @@ async def db():
     try:
         for table in (catalog_products, catalog_skus):
             await scoped.execute(str(CreateTable(table).compile(dialect=postgresql.dialect())))
-        for name in ("044_external_product_seeds.sql", "178_catalog_products_gtin.sql", "179_identity_resolution_d2.sql"):
+        for name in ("044_external_product_seeds.sql", "134_catalog_source_quarantine.sql",
+                     "178_catalog_products_gtin.sql", "179_identity_resolution_d2.sql"):
             await _apply(scoped, _MIGRATIONS / name)
         yield scoped
     finally:
@@ -98,15 +99,19 @@ async def db():
         await admin.disconnect()
 
 
+MIRROR = "external_product_seeds_mirror_v1"
+
+
 async def _product(db, key, merchant, sig, *, gtin=None, url=None, source_ref=None, source_pid=None, suppressed=None,
-                   suppressed_at=None, sync_status="live", content_key=None):
+                   suppressed_at=None, sync_status="live", content_key=None, source_system=None):
     await db.execute(
         "INSERT INTO catalog_products (product_key, merchant_id, platform, source_product_id, title,"
         " pivota_signature_id, gtin, canonical_url, source_ref, suppression_reason, suppressed_at, sync_status,"
-        " content_key)"
-        " VALUES (:k, :m, 'external_seed', :sp, 'Hydra Serum', :sig, :g, :u, :sr, :s, :sat, :st, :ck)",
+        " content_key, source_system)"
+        " VALUES (:k, :m, 'external_seed', :sp, 'Hydra Serum', :sig, :g, :u, :sr, :s, :sat, :st, :ck, :ss)",
         {"k": key, "m": merchant, "sp": source_pid or key, "sig": sig, "g": gtin, "u": url, "sr": source_ref,
-         "s": suppressed, "sat": suppressed_at, "st": sync_status, "ck": content_key},
+         "s": suppressed, "sat": suppressed_at, "st": sync_status, "ck": content_key,
+         "ss": source_system or (MIRROR if source_ref else None)},
     )
 
 
@@ -120,11 +125,14 @@ async def _sku(db, product_key, merchant, variant, barcode, *, suppressed=None, 
     )
 
 
-async def _seed(db, seed_id, external_id, *, canonical=None, destination=URL, status="active", market="US"):
+async def _seed(db, seed_id, external_id, *, canonical=None, destination=URL, status="active", market="US",
+                currency="USD", domain="shop.invalid"):
     await db.execute(
-        "INSERT INTO external_product_seeds (id, external_product_id, market, destination_url, canonical_url, status)"
-        " VALUES (:i, :e, :mk, :d, :c, :s)",
-        {"i": seed_id, "e": external_id, "mk": market, "d": destination, "c": canonical, "s": status},
+        "INSERT INTO external_product_seeds (id, external_product_id, market, destination_url, canonical_url, status,"
+        " price_currency, domain)"
+        " VALUES (:i, :e, :mk, :d, :c, :s, :cur, :dom)",
+        {"i": seed_id, "e": external_id, "mk": market, "d": destination, "c": canonical, "s": status,
+         "cur": currency, "dom": domain},
     )
 
 
@@ -135,11 +143,11 @@ async def _gtin(db, *, scope=None, excluded=()):
     return await decide(identities, overflow=overflow)
 
 
-async def _url(db, url=URL, *, scope=None, excluded=()):
+async def _url(db, url=URL, *, scope=None, excluded=(), market=None):
     from services.offers_partner_input import decide, lookup_product_url, product_url_listing
 
     identities, overflow = await lookup_product_url(db, product_url_listing(url), merchant_scope=scope,
-                                                    excluded_merchants=excluded)
+                                                    excluded_merchants=excluded, market=market)
     return await decide(identities, overflow=overflow)
 
 
@@ -234,9 +242,11 @@ async def test_url_seed_counts_as_its_mirror_listing_never_by_destination(db) ->
     out = await _url(db)
     assert (out.status, out.product_id) == ("resolved", SIG_A)
 
-    # A legacy mirror row found by its source_product_id (no source_ref) is the same listing too.
+    # A row of another writer that carries the seed's external id as its source_product_id is not its
+    # mirror (the mirror's link is source_ref + its source_system): the seed is then an unmirrored product
+    # of its own, a second product.
     await _seed(db, "seed_2", "ext_2", canonical=URL + "/")
-    await _product(db, "prod::external_seed::external_seed::ext_2", "external_seed", SIG_B, source_pid="ext_2")
+    await _product(db, "prod::crawl::ext_2", "merch_crawl", SIG_B, source_pid="ext_2", source_system="crawl_v1")
     out = await _url(db)
     assert out.status == "ambiguous" and out.candidates == 2
 
@@ -252,6 +262,50 @@ async def test_url_unmirrored_seed_in_two_markets_is_one_product(db) -> None:
     out = await _url(db)
     assert (out.status, out.product_id) == ("resolved", "ext_" + "1" * 24)
     assert (await _url(db, scope="merch_one")).status == "unresolved"
+
+
+async def test_an_unmirrored_seed_passes_the_seed_lanes_currency_and_quarantine_gates(db) -> None:
+    await _seed(db, "seed_gb", "ext_gb", canonical=URL, currency="GBP", domain="shop.invalid")
+    assert (await _url(db)).status == "unresolved"                       # a US buyer is never served GBP
+    out = await _url(db, market="GB")
+    assert (out.status, out.product_id) == ("resolved", "ext_gb")
+    await db.execute(
+        "INSERT INTO catalog_source_quarantine (match_type, match_value, state, reason, created_by)"
+        " VALUES ('domain', 'www.shop.invalid', 'active', 'test', 'test')"
+    )
+    assert (await _url(db, market="GB")).status == "unresolved"          # quarantined by domain
+
+
+async def test_an_unmirrored_seed_never_resolves_for_a_market_nothing_is_priced_in(db) -> None:
+    from services.external_seed_search import seed_serving_currency
+
+    assert seed_serving_currency("DE") is None
+    await _seed(db, "seed_us", "ext_us", canonical=URL, currency="USD")
+    assert (await _url(db)).status == "resolved"
+    assert (await _url(db, market="DE")).status == "unresolved"
+
+
+async def test_only_the_mirrors_own_row_is_a_seeds_mirror(db) -> None:
+    # Another writer's row whose source_ref happens to carry the seed's id is not its mirror: the seed is
+    # then unmirrored, its own product (and that row, with no matching URL, is no match at all).
+    await _seed(db, "seed_1", "ext_1", canonical=URL)
+    await _product(db, "prod::crawl", "merch_crawl", SIG_B, source_ref="seed_1", source_system="crawl_v1")
+    out = await _url(db)
+    assert (out.status, out.product_id) == ("resolved", "ext_1")
+    out = await _url(db, scope="merch_crawl")
+    assert out.status == "unresolved"
+
+
+async def test_a_query_named_store_of_60_listings_resolves_the_asked_one(db) -> None:
+    base = "https://cafe.invalid/product/detail.html"
+    for i in range(1, 61):
+        await _product(db, f"k{i:02d}", "merch_cafe", f"sig_{i:032d}", url=f"{base}?product_no={i}&cate_no=24")
+    out = await _url(db, f"{base}?cate_no=24&product_no=37&utm_source=partner")
+    assert (out.status, out.product_id) == ("resolved", f"sig_{37:032d}")
+    # Without the query pairs in the prefilter, the 60 rows would hit its cap of 50 and never resolve.
+    from services.offers_partner_input import URL_PREFILTER_CAP
+
+    assert 60 > URL_PREFILTER_CAP
 
 
 async def test_url_seed_mirrored_to_another_merchant_never_resolves_under_a_scope(db) -> None:
@@ -331,36 +385,80 @@ class _Recorder:
         return await self._db.execute(query, values)
 
     async def fetch_all(self, query, values=None):
-        row = await self._db.fetch_one("SHOW statement_timeout")
-        self.timeouts.append(row[0])
         if self.slow_sql:
-            await self._db.fetch_all("SELECT pg_sleep(5)")
+            # The lookup's own statement, made slow on the server; sent right after the budget's SET LOCAL.
+            return await self._db.fetch_all("SELECT pg_sleep(5)")
+        row = await self._db.fetch_one("SHOW statement_timeout")
+        self.timeouts.append(_ms(row[0]))
         return await self._db.fetch_all(query, values)
 
 
-async def test_the_lookups_run_under_a_server_statement_timeout(db) -> None:
-    from services.offers_partner_input import read_partner_input, resolve_subject
+def _ms(setting: str) -> int:
+    """`SHOW statement_timeout` as milliseconds ("1399ms", "1s", "0")."""
+    setting = setting.strip()
+    if setting.endswith("ms"):
+        return int(setting[:-2])
+    if setting.endswith("s"):
+        return int(setting[:-1]) * 1000
+    return int(setting)
+
+
+async def test_every_statement_runs_under_what_remains_of_one_deadline_less_the_margin(db) -> None:
+    from services import offers_partner_input as opi
 
     await _product(db, "k1", "merch_one", SIG_A, url=URL)
+    await _seed(db, "seed_1", "ext_1", canonical=URL)
+    await _product(db, "prod::m", "merch_obs", SIG_A + "x", source_ref="seed_1")
     rec = _Recorder(db)
-    out = await resolve_subject(rec, read_partner_input(product_url=URL), merchant_scope=None)
-    assert out.status == "resolved"
-    assert rec.timeouts and set(rec.timeouts) == {"1500ms"}
+    out = await opi.resolve_subject(rec, opi.read_partner_input(product_url=URL), merchant_scope=None)
+    assert out.status == "ambiguous"
+    budget_ms = int((opi.LOOKUP_DEADLINE_SECONDS - opi.SERVER_MARGIN_SECONDS) * 1000)
+    assert len(rec.timeouts) == 3                                   # catalog, seed, mirror
+    assert all(0 < t <= budget_ms for t in rec.timeouts), rec.timeouts
+    assert rec.timeouts == sorted(rec.timeouts, reverse=True)       # what REMAINS of one deadline
     # Outside the lookup's transaction the session's own setting is back.
-    assert (await db.fetch_one("SHOW statement_timeout"))[0] != "1500ms"
+    assert _ms((await db.fetch_one("SHOW statement_timeout"))[0]) not in rec.timeouts
 
 
-async def test_postgres_itself_stops_a_slow_lookup_and_the_answer_is_unavailable(db, monkeypatch) -> None:
+async def test_postgres_cancels_a_slow_statement_before_the_client_gives_up(db, caplog) -> None:
+    import logging
     import time
 
     from services import offers_partner_input as opi
 
-    monkeypatch.setattr(opi, "LOOKUP_TIMEOUT_SECONDS", 30)  # so only the server can stop it
     rec = _Recorder(db, slow_sql=True)
     started = time.perf_counter()
-    out = await opi.resolve_subject(rec, opi.read_partner_input(gtin=EAN13), merchant_scope=None)
+    with caplog.at_level(logging.WARNING, logger="services.offers_partner_input"):
+        out = await opi.resolve_subject(rec, opi.read_partner_input(gtin=EAN13), merchant_scope=None)
+    elapsed = time.perf_counter() - started
     assert out.status == "unavailable"
-    assert time.perf_counter() - started < 4
+    assert elapsed < opi.LOOKUP_DEADLINE_SECONDS + 0.3
+    # The SERVER stopped it (asyncpg's QueryCanceledError), not the client's wait (TimeoutError).
+    assert "error_type=QueryCanceledError" in caplog.text, caplog.text
+
+
+async def test_the_index_check_script_reads_306s_index(db) -> None:
+    import asyncpg
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts" / "ops"))
+    import check_catalog_url_trgm_index as check
+
+    url = _async_url().replace("postgresql+asyncpg://", "postgresql://")
+    conn = await asyncpg.connect(url, server_settings={"search_path": _SCHEMA})
+    try:
+        assert (await check.collect(conn))["ok"] is False                   # not built yet
+        await _apply(db, _UP_306)
+        result = await check.collect(conn)
+        assert result == {"index": check.INDEX_NAME, "present": True, "valid": True, "ready": True, "ok": True}
+        # A build that failed part-way leaves the index invalid: the check says so.
+        await db.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:i)", {"i": check.INDEX_NAME})
+        assert (await check.collect(conn))["ok"] is False
+        # READ ONLY: the check can write nothing.
+        async with conn.transaction(readonly=True):
+            with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
+                await conn.execute("CREATE TABLE should_not_exist (x int)")
+    finally:
+        await conn.close()
 
 
 # ── a resolved group, answered by its keeper ───────────────────────────────────────────────────

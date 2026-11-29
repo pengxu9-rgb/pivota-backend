@@ -10,14 +10,18 @@ named no product id (an id always wins):
     source's barcode as given, mig 262), through intake identity's `gtin_spellings` (the 14-digit
     form and its zero-stripped 13/12/8 forms). A barcode on a SKU names ONE VARIANT: the answer is
     for that variant (`product.sku_id` = its `source_variant_id`), and a barcode on two or more SKUs
-    of one listing is `ambiguous`.
+    of one listing is `ambiguous`. A RESTRICTED-CIRCULATION code (GS1 prefixes 02, 04, 20-29; a GTIN-8
+    starting 0 or 2) is a store's own local number, so one store's code can be another retailer's
+    product: it is valid input and is never matched (`unresolved`, reason `restricted_gtin`).
   - `product_url`: an http(s) URL of at most 2048 characters, normalised (scheme and host lower-case,
     `www.` dropped, default port dropped, fragment dropped, a trailing slash dropped, tracking query
     parameters dropped, every other query parameter KEPT and sorted -- a store that names its
     product in the query (`detail?prdtNo=A`, `?product_no=12`, `?product_id=50`) is two products
     for two values). A host whose listing keys `retailer_listing_identity` knows
     (catalog_enrichment_agent.ingestion._LISTING_QUERY_KEYS) keeps exactly those keys. A URL with no
-    path (a homepage, a fragment-routed `/#/p/99`) names no listing and is `unresolved`. Matched
+    path (a homepage) names no listing, nor does a fragment route (`#/product/12`, `#!/item/5`:
+    the page is a router, and the route the fragment names is dropped with it), on either side: such
+    a URL is `unresolved`, and a stored one never matches. Matched
     EXACTLY, after the same normalisation, against `catalog_products.canonical_url` and the active
     seed's `external_product_seeds.canonical_url` -- never `destination_url`, the affiliate network's
     tracking link, which normalises alike for a whole network. The SQL `LIKE` below is only a
@@ -37,11 +41,13 @@ mirrored to, or, unmirrored, as its `external_product_id` (one product sold in t
 seed rows with one id). A resolved product is named by its catalog signature (`pivota_signature_id`),
 or, for an unmirrored seed, its `external_product_id`.
 
-COST. The lookups run in one transaction under `SET LOCAL statement_timeout` (Postgres stops the
-statement, not only the client), select only the columns they read, and use the partial btrees on
+COST. The lookups run in one transaction under ONE deadline (LOOKUP_DEADLINE_SECONDS, client side),
+and before each statement the server's `statement_timeout` is set to what remains of it less 250 ms,
+so Postgres cancels a slow statement before the client gives up. They select only the columns they
+read, and use the partial btrees on
 the barcodes, prod's `idx_eps_active_any_canonical_url_trgm` (migration 270, `status = 'active'`) for
 seeds and migration 306's trigram GIN on `LOWER(catalog_products.canonical_url)`. A lookup that fails
-or times out is `unavailable` (retriable), never `unresolved`.
+or times out (a resolved-group read included) is `unavailable` (retriable), never `unresolved`.
 
 Switch: OFFERS_RESOLVE_PARTNER_INPUT = off (default) | on, read per call. Off, none of this runs and
 offers.resolve answers byte for byte as before. On, a request that carries no partner field also
@@ -54,6 +60,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
@@ -83,12 +90,20 @@ URL_PREFILTER_CAP = 50
 # Barcode hits (one per listing gtin, one per SKU) read for one GTIN. As many means some may be unread:
 # never resolves.
 GTIN_ROW_CAP = 20
-LOOKUP_TIMEOUT_SECONDS = 1.5
-STATEMENT_TIMEOUT_MS = 1500
+# The whole lookup's client deadline (every statement in series), and how much earlier the server's
+# statement_timeout ends than the client's wait for that statement. 250 ms, not 100: Postgres raises the
+# cancel about 150 ms after statement_timeout (measured on PostgreSQL 15, whatever the statement: a
+# sleep, a scan or many short sleeps), so with 100 ms the client gave up first and the statement kept
+# running; tests/test_offers_resolve_partner_input_postgres.py pins that the server cancels first.
+LOOKUP_DEADLINE_SECONDS = 1.5
+SERVER_MARGIN_SECONDS = 0.25
+# At most this many query key=value pairs join the URL prefilter (each an indexed LIKE conjunct).
+URL_PREFILTER_MAX_PAIRS = 4
 
 BY_VALUES = ("product_id", "product_group_id", "gtin", "product_url", "product", "none")
 STATUS_VALUES = ("resolved", "ambiguous", "unresolved", "unavailable")
 REFUSAL_REASONS = ("gtin_invalid", "product_url_invalid", "product_invalid")
+RESTRICTED_GTIN_REASON = "restricted_gtin"
 # The refusals by name a caller gets for a bad input; none of them carries `subject_resolution`.
 NAMED_REFUSAL_REASONS = frozenset({"market_invalid", "market_not_priced", *REFUSAL_REASONS})
 
@@ -139,6 +154,17 @@ def gtin14_or_none(raw: Any) -> Optional[str]:
     return digits.zfill(14)
 
 
+def gtin_is_restricted(gtin14: str) -> bool:
+    """A GS1 RESTRICTED-CIRCULATION number: a code a store assigns for its own use (variable-measure,
+    in-store, coupons), not a product's global identity. On the 14-digit form: a GTIN-8 (six leading
+    zeros) starting 0 or 2; else the GTIN-13 prefix 02, 04 or 20-29 -- which is also a UPC-12 starting 2
+    or 4, and the zero-padded GTIN-14 of either."""
+    if gtin14.startswith("000000"):
+        return gtin14[6] in "02"
+    prefix = gtin14[1:3]
+    return prefix in ("02", "04") or prefix[0] == "2"
+
+
 def _has_control_or_space(text: str) -> bool:
     return any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text)
 
@@ -155,8 +181,8 @@ def _listing_query_keys(host: str) -> Optional[Tuple[str, ...]]:
     return _LISTING_QUERY_KEYS.get(host)
 
 
-def _split_url(raw: Any) -> Optional[Tuple[str, str, str, str, List[Tuple[str, str]]]]:
-    """(scheme, host, port part, path, query pairs) of an http(s) product URL we can read, or None."""
+def _split_url(raw: Any) -> Optional[Tuple[str, str, str, str, List[Tuple[str, str]], str]]:
+    """(scheme, host, port part, path, query pairs, fragment) of an http(s) product URL we can read, or None."""
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -178,7 +204,7 @@ def _split_url(raw: Any) -> Optional[Tuple[str, str, str, str, List[Tuple[str, s
         host = host[4:]
     port_part = f":{port}" if port is not None and port != _DEFAULT_PORTS[scheme] else ""
     pairs = parse_qsl(parts.query, keep_blank_values=True)
-    return scheme, host, port_part, parts.path.rstrip("/"), pairs
+    return scheme, host, port_part, parts.path.rstrip("/"), pairs, parts.fragment
 
 
 def normalize_product_url(raw: Any) -> Optional[str]:
@@ -195,7 +221,7 @@ def normalize_product_url(raw: Any) -> Optional[str]:
     split = _split_url(raw)
     if split is None:
         return None
-    scheme, host, port_part, path, pairs = split
+    scheme, host, port_part, path, pairs, _fragment = split
     listing_keys = _listing_query_keys(host)
     if listing_keys:
         kept = [(k, v) for k, v in pairs if k in listing_keys]
@@ -207,10 +233,11 @@ def normalize_product_url(raw: Any) -> Optional[str]:
 
 def product_url_listing(raw: Any) -> Optional[str]:
     """`normalize_product_url(raw)` when the URL names a LISTING, else None: it has a path (a homepage
-    or a fragment-routed page names none), and a host that names its listing in the query
-    (`_LISTING_QUERY_KEYS`) carries each of its keys exactly once with a value."""
+    names none), its fragment is not a route (`#/product/12`, `#!/item/5`: the normalised form drops
+    the fragment, so two routed products would be one URL), and a host that names its listing in the
+    query (`_LISTING_QUERY_KEYS`) carries each of its keys exactly once with a value."""
     split = _split_url(raw)
-    if split is None or not split[3]:
+    if split is None or not split[3] or split[5].startswith(("/", "!")):
         return None
     listing_keys = _listing_query_keys(split[1])
     if listing_keys:
@@ -362,6 +389,11 @@ class SubjectOutcome:
     product_id: Optional[str] = None
     sku_id: Optional[str] = None
     candidates: int = 0
+    reason: Optional[str] = None
+
+
+class GroupReadUnavailable(Exception):
+    """The resolved-group evidence could not be read: nothing is known, so the answer is `unavailable`."""
 
 
 # (database, the matched listings' product keys) -> the keeper product_key of the ONE resolved group
@@ -510,7 +542,9 @@ def _row(row: Any) -> Dict[str, Any]:
 
 
 async def _fetch_all(database: Any, sql: str, values: Dict[str, Any]) -> List[Dict[str, Any]]:
-    rows = await asyncio.wait_for(database.fetch_all(sql, values), timeout=LOOKUP_TIMEOUT_SECONDS)
+    """One statement through the lookup's budgeted database (`_BudgetedDatabase`): it carries the
+    deadline, client and server side."""
+    rows = await database.fetch_all(sql, values)
     return [_row(r) for r in rows or []]
 
 
@@ -556,36 +590,103 @@ def url_prefilter_pattern(normalized: str) -> str:
     return f"%{_escape_like(host_path.lower())}%"
 
 
-# Prod's idx_eps_active_any_canonical_url_trgm (recorded in migration 270) is keyed on
-# `gin (lower(canonical_url) gin_trgm_ops) WHERE status = 'active'`, which this predicate matches. The
-# older 051 index adds `attached_product_key IS NULL`, true of 5 of 26,950 active rows (2026-10-19):
-# a seed attached to a listing is still a seed this URL names, so the predicate does not add it.
-SEED_URL_PREFILTER_SQL = f"""
+def url_prefilter_pair_patterns(normalized: str) -> List[str]:
+    """One more LIKE conjunct per kept query pair (`%product\\_no=12%`), so a store that names its
+    products in the query is narrowed to the asked product, not capped at its first 50 rows. Only a
+    pair spelt with unreserved characters joins (its percent-encoded and plain spellings are the same
+    string, so a stored URL cannot hide it), at most URL_PREFILTER_MAX_PAIRS of them; the others are
+    still compared exactly after normalisation."""
+    query = normalized.split("?", 1)[1] if "?" in normalized else ""
+    out: List[str] = []
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        pair = f"{key}={value}"
+        if not key or not value or quote(key, safe="") != key or quote(value, safe="") != value:
+            continue
+        out.append(f"%{_escape_like(pair.lower())}%")
+        if len(out) >= URL_PREFILTER_MAX_PAIRS:
+            break
+    return out
+
+
+def _pair_conjuncts(column: str, n_pairs: int) -> str:
+    return "".join(f"\n      AND LOWER({column}) LIKE :url_q{i} ESCAPE '\\'" for i in range(n_pairs))
+
+
+def _prefilter_values(listing_url: str) -> Dict[str, Any]:
+    values: Dict[str, Any] = {"url_like": url_prefilter_pattern(listing_url)}
+    for i, pattern in enumerate(url_prefilter_pair_patterns(listing_url)):
+        values[f"url_q{i}"] = pattern
+    return values
+
+
+def _n_pairs(values: Mapping[str, Any]) -> int:
+    return sum(1 for key in values if key.startswith("url_q"))
+
+
+def seed_url_prefilter_sql(n_pairs: int = 0) -> str:
+    """Prod's idx_eps_active_any_canonical_url_trgm (recorded in migration 270) is keyed on
+    `gin (lower(canonical_url) gin_trgm_ops) WHERE status = 'active'`, which this predicate matches. The
+    older 051 index adds `attached_product_key IS NULL`, true of 5 of 26,950 active rows (2026-10-19):
+    a seed attached to a listing is still a seed this URL names, so the predicate does not add it."""
+    return f"""
     SELECT id, external_product_id, canonical_url
     FROM external_product_seeds
     WHERE status = 'active'
-      AND LOWER(canonical_url) LIKE :url_like ESCAPE '\\'
+      AND LOWER(canonical_url) LIKE :url_like ESCAPE '\\'{_pair_conjuncts("canonical_url", n_pairs)}
     ORDER BY id
     LIMIT {URL_PREFILTER_CAP}
     """
 
-# Every mirror row of the matched seeds, live or not: a seed whose only mirror is suppressed, not live
-# or a test merchant's is not served under its external id instead.
+
+SEED_URL_PREFILTER_SQL = seed_url_prefilter_sql(0)
+
+
+def mirror_source_system() -> str:
+    """The source_system the seed mirror stamps on a seed's catalog row, beside source_ref = the seed's
+    id (services/external_offer_dual_write: "that pair is the stable seed->product link")."""
+    from services.external_offer_dual_write import MIRROR_SOURCE_SYSTEM
+
+    return MIRROR_SOURCE_SYSTEM
+
+
+# Every mirror row of the matched seeds, live or not, by the mirror's own link only (source_ref = the
+# seed's id AND the mirror's source_system). Not source_product_id = external_product_id: that column is
+# any writer's product id, and a row of another writer that happens to carry the same string is not this
+# seed's mirror. A seed whose only mirror is suppressed, not live or a test merchant's is not served
+# under its external id instead.
 SEED_MIRROR_SQL = """
-    SELECT source_ref, source_product_id, product_key, merchant_id, pivota_signature_id,
+    SELECT source_ref, product_key, merchant_id, pivota_signature_id,
            suppression_reason, suppressed_at, sync_status
     FROM catalog_products
-    WHERE (source_ref = ANY(:seed_ids) OR source_product_id = ANY(:external_ids))
+    WHERE source_ref = ANY(:seed_ids)
+      AND source_system = :mirror_system
     ORDER BY product_key
     """
 
 
-def catalog_url_prefilter_sql(*, scoped: bool) -> str:
+def seed_servable_sql() -> str:
+    """The unmirrored seeds that pass the seed lane's own gates: active, priced in the buyer market's
+    serving currency (external_seed_search.SEED_SERVING_CURRENCY_CLAUSE) and past the shared quarantine
+    anti-join (external_seed_search.build_seed_quarantine_anti_join) -- the predicates every seed lane of
+    offers.resolve reads, imported, not spelt again."""
+    from services.external_seed_search import SEED_SERVING_CURRENCY_CLAUSE, build_seed_quarantine_anti_join
+
+    return f"""
+    SELECT id
+    FROM external_product_seeds
+    WHERE id = ANY(:seed_ids)
+      AND status = 'active'
+      AND {SEED_SERVING_CURRENCY_CLAUSE}
+    {build_seed_quarantine_anti_join()}
+    """
+
+
+def catalog_url_prefilter_sql(*, scoped: bool, n_pairs: int = 0) -> str:
     """Served by migration 306's idx_catalog_products_canonical_url_trgm (LOWER(canonical_url))."""
     return f"""
         SELECT cp.product_key, cp.merchant_id, cp.pivota_signature_id, cp.canonical_url
         FROM catalog_products cp
-        WHERE LOWER(cp.canonical_url) LIKE :url_like ESCAPE '\\'
+        WHERE LOWER(cp.canonical_url) LIKE :url_like ESCAPE '\\'{_pair_conjuncts("cp.canonical_url", n_pairs)}
           AND {_live_listing_clause("cp", scoped=scoped)}
         ORDER BY cp.product_key
         LIMIT {URL_PREFILTER_CAP}
@@ -605,17 +706,19 @@ def _mirror_allowed(row: Mapping[str, Any], *, merchant_scope: Optional[str], ex
 
 async def lookup_product_url(
     database: Any, listing_url: str, *, merchant_scope: Optional[str], excluded_merchants: Iterable[str] = (),
+    market: Optional[str] = None,
 ) -> Tuple[Dict[str, Listing], bool]:
     """(the listings whose stored canonical URL is `listing_url` after normalisation, whether a
-    prefilter reached its cap)."""
-    like = url_prefilter_pattern(listing_url)
+    prefilter reached its cap). `market`: the buyer market an unmirrored seed must be served in."""
+    prefilter = _prefilter_values(listing_url)
+    n_pairs = _n_pairs(prefilter)
     excluded = frozenset(str(m) for m in excluded_merchants if m)
     identities: Dict[str, Listing] = {}
 
     catalog_rows = await _fetch_all(
         database,
-        catalog_url_prefilter_sql(scoped=bool(merchant_scope)),
-        {"url_like": like, **_exclusion_values(excluded, merchant_scope)},
+        catalog_url_prefilter_sql(scoped=bool(merchant_scope), n_pairs=n_pairs),
+        {**prefilter, **_exclusion_values(excluded, merchant_scope)},
     )
     overflow = len(catalog_rows) >= URL_PREFILTER_CAP
     for row in catalog_rows:
@@ -627,43 +730,54 @@ async def lookup_product_url(
                 str(row.get("pivota_signature_id") or "").strip() or None, key, row.get("merchant_id")
             )
 
-    seed_rows = await _fetch_all(database, SEED_URL_PREFILTER_SQL, {"url_like": like})
+    seed_rows = await _fetch_all(database, seed_url_prefilter_sql(n_pairs), prefilter)
     overflow = overflow or len(seed_rows) >= URL_PREFILTER_CAP
     seeds = [r for r in seed_rows if product_url_listing(r.get("canonical_url")) == listing_url]
-    if seeds:
-        seed_ids = [str(s.get("id") or "").strip() for s in seeds]
-        external_ids = [str(s.get("external_product_id") or "").strip() for s in seeds]
-        mirrors = await _fetch_all(
-            database,
-            SEED_MIRROR_SQL,
-            {
-                # An empty list binds as an untyped array; "" is never an id (see offers.resolve's sig arm).
-                "seed_ids": [i for i in seed_ids if i] or [""],
-                "external_ids": [i for i in external_ids if i] or [""],
-            },
-        )
-        for seed_id, external_id in zip(seed_ids, external_ids):
-            mirrored = [
-                m for m in mirrors
-                if (seed_id and str(m.get("source_ref") or "").strip() == seed_id)
-                or (external_id and str(m.get("source_product_id") or "").strip() == external_id)
-            ]
-            for m in mirrored:
-                if not _mirror_allowed(m, merchant_scope=merchant_scope, excluded=excluded):
-                    continue
-                key = str(m.get("product_key") or "").strip()
-                if key:
-                    identities[f"cp:{key}"] = Listing(
-                        str(m.get("pivota_signature_id") or "").strip() or None, key, m.get("merchant_id")
-                    )
-            # A seed with no mirror row is its own product, keyed by its external_product_id (one
-            # product in two markets is two seed rows with one id). Under a merchant scope it names no
-            # seller we can check, so it does not count.
-            if not mirrored and not merchant_scope:
-                if external_id:
-                    identities[f"ext:{external_id}"] = Listing(external_id)
-                elif seed_id:
-                    identities[f"seed:{seed_id}"] = Listing(None)
+    if not seeds:
+        return identities, overflow
+    seed_ids = [str(s.get("id") or "").strip() for s in seeds]
+    mirrors = await _fetch_all(
+        database,
+        SEED_MIRROR_SQL,
+        # An empty list binds as an untyped array; "" is never an id (see offers.resolve's sig arm).
+        {"seed_ids": [i for i in seed_ids if i] or [""], "mirror_system": mirror_source_system()},
+    )
+    unmirrored: List[Tuple[str, str]] = []
+    for seed, seed_id in zip(seeds, seed_ids):
+        external_id = str(seed.get("external_product_id") or "").strip()
+        mirrored = [m for m in mirrors if seed_id and str(m.get("source_ref") or "").strip() == seed_id]
+        for m in mirrored:
+            if not _mirror_allowed(m, merchant_scope=merchant_scope, excluded=excluded):
+                continue
+            key = str(m.get("product_key") or "").strip()
+            if key:
+                identities[f"cp:{key}"] = Listing(
+                    str(m.get("pivota_signature_id") or "").strip() or None, key, m.get("merchant_id")
+                )
+        # A seed with no mirror row is its own product, keyed by its external_product_id (one product in
+        # two markets is two seed rows with one id). Under a merchant scope it names no seller we can
+        # check, so it does not count.
+        if not mirrored and not merchant_scope and seed_id:
+            unmirrored.append((seed_id, external_id))
+    if unmirrored:
+        # ... and it counts only when the seed lane itself would serve it (currency, quarantine).
+        from services.external_seed_search import seed_serving_currency
+
+        currency = seed_serving_currency(market)
+        servable: set = set()
+        if currency is not None:
+            rows = await _fetch_all(
+                database, seed_servable_sql(),
+                {"seed_ids": [i for i, _ in unmirrored], "serving_currency": currency},
+            )
+            servable = {str(r.get("id") or "").strip() for r in rows}
+        for seed_id, external_id in unmirrored:
+            if seed_id not in servable:
+                continue
+            if external_id:
+                identities[f"ext:{external_id}"] = Listing(external_id)
+            else:
+                identities[f"seed:{seed_id}"] = Listing(None)
     return identities, overflow
 
 
@@ -672,14 +786,46 @@ def _supports_statement_timeout(database: Any) -> bool:
     return url.startswith("postgres") and hasattr(database, "transaction") and hasattr(database, "execute")
 
 
-async def _bounded(database: Any, work: Callable[[], Awaitable[SubjectOutcome]]) -> SubjectOutcome:
-    """`work` in one transaction under `SET LOCAL statement_timeout`, so Postgres itself stops a slow
-    statement (the per-statement client timeout alone leaves it running). Not Postgres: as it is."""
+class _BudgetedDatabase:
+    """The lookup's ONLY way to the database: every statement, the resolved-group reads included, runs
+    inside one overall client deadline, and (Postgres) under a server statement_timeout of what remains
+    of it less SERVER_MARGIN_SECONDS, set right before the statement, so the server always cancels
+    first. A statement that would start with no more than the margin left is not sent."""
+
+    def __init__(self, database: Any, *, deadline: float, server_side: bool):
+        self._db = database
+        self.deadline = deadline
+        self._server_side = server_side
+        self.url = getattr(database, "url", None)
+
+    def _remaining(self) -> float:
+        remaining = self.deadline - time.perf_counter()
+        if remaining <= SERVER_MARGIN_SECONDS:
+            raise asyncio.TimeoutError("partner-input lookup deadline spent")
+        return remaining
+
+    async def _bounded(self, method: str, query: Any, values: Any) -> Any:
+        remaining = self._remaining()
+        if self._server_side:
+            server_ms = max(1, int((remaining - SERVER_MARGIN_SECONDS) * 1000))
+            await self._db.execute(f"SET LOCAL statement_timeout = {server_ms}")
+        return await asyncio.wait_for(getattr(self._db, method)(query, values), timeout=remaining)
+
+    async def fetch_all(self, query: Any, values: Any = None) -> Any:
+        return await self._bounded("fetch_all", query, values)
+
+    async def fetch_one(self, query: Any, values: Any = None) -> Any:
+        return await self._bounded("fetch_one", query, values)
+
+
+async def _bounded(database: Any, work: Callable[[Any], Awaitable[SubjectOutcome]]) -> SubjectOutcome:
+    """`work(db)` under ONE deadline (LOOKUP_DEADLINE_SECONDS), in one transaction on Postgres so each
+    statement's `SET LOCAL statement_timeout` holds on its connection and ends with it."""
+    deadline = time.perf_counter() + LOOKUP_DEADLINE_SECONDS
     if not _supports_statement_timeout(database):
-        return await work()
+        return await work(_BudgetedDatabase(database, deadline=deadline, server_side=False))
     async with database.transaction():
-        await database.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT_MS}ms'")
-        return await work()
+        return await work(_BudgetedDatabase(database, deadline=deadline, server_side=True))
 
 
 async def resolve_subject(
@@ -689,25 +835,28 @@ async def resolve_subject(
     merchant_scope: Optional[str],
     excluded_merchants: Iterable[str] = (),
     group_keeper: Optional[GroupKeeper] = None,
+    market: Optional[str] = None,
 ) -> SubjectOutcome:
     """The stored product `partner` names. A `product` description is never resolved by text here; a
-    URL that names no listing is unresolved without a lookup; a lookup that fails or times out is
-    `unavailable`."""
+    URL that names no listing, and a restricted-circulation GTIN, are unresolved without a lookup; a
+    lookup that fails or times out is `unavailable`."""
     excluded = frozenset(str(m) for m in excluded_merchants if m)
+    if partner.by == "gtin" and partner.gtin14 and gtin_is_restricted(partner.gtin14):
+        return SubjectOutcome("unresolved", reason=RESTRICTED_GTIN_REASON)
     listing_url = product_url_listing(partner.product_url) if partner.by == "product_url" else None
     if partner.by not in ("gtin", "product_url") or (partner.by == "product_url" and not listing_url):
         return SubjectOutcome("unresolved")
 
-    async def work() -> SubjectOutcome:
+    async def work(db: Any) -> SubjectOutcome:
         if partner.by == "gtin" and partner.gtin14:
             identities, overflow = await lookup_gtin(
-                database, partner.gtin14, merchant_scope=merchant_scope, excluded_merchants=excluded
+                db, partner.gtin14, merchant_scope=merchant_scope, excluded_merchants=excluded
             )
         else:
             identities, overflow = await lookup_product_url(
-                database, listing_url or "", merchant_scope=merchant_scope, excluded_merchants=excluded
+                db, listing_url or "", merchant_scope=merchant_scope, excluded_merchants=excluded, market=market
             )
-        return await decide(identities, overflow=overflow, database=database, group_keeper=group_keeper,
+        return await decide(identities, overflow=overflow, database=db, group_keeper=group_keeper,
                             merchant_scope=merchant_scope, excluded_merchants=excluded)
 
     try:
@@ -727,10 +876,12 @@ def is_named_refusal(response: Any) -> bool:
     return isinstance(error, dict) and error.get("reason") in NAMED_REFUSAL_REASONS
 
 
-def subject_resolution(by: str, status: str) -> Dict[str, Any]:
+def subject_resolution(by: str, status: str, reason: Optional[str] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {"by": by, "status": status}
     if status == "unavailable":
         out["retriable"] = True
+    if reason:
+        out["reason"] = reason
     return out
 
 
@@ -748,9 +899,11 @@ def with_subject_resolution(
     return out
 
 
-def not_resolved_response(partner: PartnerInput, status: str, *, merchant_scope: Optional[str]) -> Dict[str, Any]:
+def not_resolved_response(
+    partner: PartnerInput, status: str, *, merchant_scope: Optional[str], why: Optional[str] = None,
+) -> Dict[str, Any]:
     """The answer for a partner input that names no single stored product: no offers, and why."""
-    reason = {
+    reason = why or {
         "ambiguous": "subject_ambiguous",
         "unavailable": "subject_lookup_unavailable",
     }.get(status, "subject_unresolved")
@@ -784,7 +937,7 @@ def not_resolved_response(partner: PartnerInput, status: str, *, merchant_scope:
             "reason": reason,
             "sources": sources,
         },
-        "subject_resolution": subject_resolution(partner.by, status),
+        "subject_resolution": subject_resolution(partner.by, status, why),
         "partner_anchor": partner.anchor(),
     }
 
@@ -816,6 +969,7 @@ __all__ = [
     "decide",
     "gs1_check_digit_ok",
     "gtin14_or_none",
+    "gtin_is_restricted",
     "gtin_lookup_sql",
     "is_named_refusal",
     "lookup_gtin",

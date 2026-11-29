@@ -144,11 +144,12 @@ class FakeStore:
     statement. The resolved-group reads (`_read_resolved_members`) are answered from `proposals` and
     the products' `content_key`. Every other statement (offers.resolve's own lanes) answers no rows."""
 
-    def __init__(self, *, products=(), skus=(), seeds=(), proposals=()):
+    def __init__(self, *, products=(), skus=(), seeds=(), proposals=(), proposals_error=False):
         self.products = [{"sync_status": "live", "suppressed_at": None, **p} for p in products]
         self.skus = list(skus)
-        self.seeds = list(seeds)
+        self.seeds = [{"price_currency": "USD", **s} for s in seeds]
         self.proposals = list(proposals)
+        self.proposals_error = proposals_error
         self.queries: List[str] = []
         self.values: List[Dict[str, Any]] = []
 
@@ -158,6 +159,11 @@ class FakeStore:
             return False
         needle = pattern.strip("%").replace("\\_", "_").replace("\\%", "%").replace("\\\\", "\\")
         return needle in str(value).lower()
+
+    def _likes(self, q: str, v: Dict[str, Any], value: Any) -> bool:
+        """Every LIKE conjunct the statement carries: the host+path one and each query pair's."""
+        keys = ["url_like"] + sorted(k for k in v if k.startswith("url_q") and f":{k} " in q)
+        return all(self._like(v[k], value) for k in keys)
 
     def _live(self, q: str, v: Dict[str, Any]) -> List[Dict[str, Any]]:
         """The rows the statement's own predicates keep: each is applied only when the SQL says it."""
@@ -188,16 +194,22 @@ class FakeStore:
             rows.sort(key=lambda r: (r["product_key"], r["sku_key"] or ""))
             return rows[: opi.GTIN_ROW_CAP]
         if "LOWER(cp.canonical_url) LIKE :url_like" in q:
-            rows = [p for p in self._live(q, v) if self._like(v["url_like"], p.get("canonical_url"))]
+            rows = [p for p in self._live(q, v) if self._likes(q, v, p.get("canonical_url"))]
             return sorted(rows, key=lambda p: p["product_key"])[: opi.URL_PREFILTER_CAP]
         if "FROM external_product_seeds" in q and ":url_like" in q:
             assert "destination_url" not in q
             rows = [s for s in self.seeds
-                    if s.get("status", "active") == "active" and self._like(v["url_like"], s.get("canonical_url"))]
+                    if s.get("status", "active") == "active" and self._likes(q, v, s.get("canonical_url"))]
             return sorted(rows, key=lambda s: s["id"])[: opi.URL_PREFILTER_CAP]
         if "source_ref = ANY(:seed_ids)" in q:
+            assert "source_system = :mirror_system" in q
             return [p for p in self.products
-                    if p.get("source_ref") in v["seed_ids"] or p.get("source_product_id") in v["external_ids"]]
+                    if p.get("source_ref") in v["seed_ids"] and p.get("source_system") == v["mirror_system"]]
+        if "id = ANY(:seed_ids)" in q and "FROM external_product_seeds" in q:  # the seed lane's own gates
+            return [{"id": s["id"]} for s in self.seeds
+                    if s["id"] in v["seed_ids"] and s.get("status", "active") == "active"
+                    and (":serving_currency" not in q or str(s.get("price_currency") or "").upper() == v["serving_currency"])
+                    and ("catalog_source_quarantine" not in q or not s.get("quarantined"))]
         if "cp.product_key = :keeper_key" in q:
             return [p for p in self._live(q, v) if p["product_key"] == v["keeper_key"]]
         if "SELECT s.product_key, s.source_ref, s.source_product_id" in q:  # _read_resolved_members' listings
@@ -209,6 +221,8 @@ class FakeStore:
                      "source_product_id": p.get("source_product_id"), "content_key": p["content_key"],
                      "is_anchor": p["product_key"] in al} for p in out][: v["limit"]]
         if "FROM identity_resolution_proposals" in q:
+            if self.proposals_error:
+                raise RuntimeError("proposals unreadable")
             return [p for p in self.proposals if p["content_key"] in v["cks"]]
         return []
 
@@ -306,6 +320,43 @@ def test_unicode_digits_are_refused_although_python_reads_them_as_digits() -> No
     assert opi.gtin14_or_none(arabic) is None
 
 
+def _with_check_digit(body: str) -> str:
+    weighted = sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(reversed(body)))
+    return body + str((10 - weighted % 10) % 10)
+
+
+@pytest.mark.parametrize("body, restricted", [
+    # EAN-13 / GTIN-13: prefix 02 and 20-29 are restricted circulation; 04 is the UPC-12 "4" below
+    ("020123456789", True), ("200123456789", True), ("212345678901", True), ("250000000001", True),
+    ("290000000001", True), ("400638133393", False), ("012345678901", False), ("300000000001", False),
+    ("030000000001", False), ("190000000001", False),
+    # UPC-12 starting 2 or 4 (as the GTIN-13 "02"/"04" in 14-digit form)
+    ("21234567890", True), ("41234567890", True), ("03600029145", False), ("71234567890", False),
+    # GTIN-8 starting 0 or 2
+    ("0123456", True), ("2123456", True), ("7351353", False), ("9123456", False),
+])
+def test_restricted_circulation_gtins(body: str, restricted: bool) -> None:
+    code = _with_check_digit(body)
+    gtin14 = opi.gtin14_or_none(code)
+    assert gtin14 is not None, code                       # valid input
+    assert opi.gtin_is_restricted(gtin14) is restricted, code
+    # Its zero-padded GTIN-14 (and, for a short code, the GTIN-13 form) is the same number.
+    assert opi.gtin_is_restricted(opi.gtin14_or_none(code.zfill(14))) is restricted
+    if len(code) < 13:
+        assert opi.gtin_is_restricted(opi.gtin14_or_none(code.zfill(13))) is restricted
+
+
+@pytest.mark.parametrize("body", ["020123456789", "250000000001", "41234567890", "0123456", "2123456"])
+def test_a_restricted_gtin_is_accepted_and_never_matched(switch_on, core_spy, store, client, body) -> None:
+    code = _with_check_digit(body)
+    fake = store(products=[_product("k1", SIG_A, gtin=code.zfill(14))])
+    response = _invoke(client, {"product": {}, "gtin": code})
+    assert response["status"] == "success"
+    assert response["subject_resolution"] == {"by": "gtin", "status": "unresolved", "reason": "restricted_gtin"}
+    assert response["metadata"]["reason"] == "restricted_gtin"
+    assert response["offers"] == [] and fake.partner_queries() == [] and core_spy == []
+
+
 # ── URL normalisation ──────────────────────────────────────────────────────────────────────────
 
 
@@ -400,8 +451,24 @@ def test_a_url_with_no_path_names_no_listing(raw: str) -> None:
     assert opi.product_url_listing(raw) is None
 
 
-def test_a_page_with_a_fragment_route_is_the_page_itself() -> None:
-    assert opi.product_url_listing("https://shop.invalid/index.html#/p/99") == "https://shop.invalid/index.html"
+@pytest.mark.parametrize("raw", [
+    "https://shop.invalid/index.html#/product/12", "https://shop.invalid/index.html#/product/99",
+    "https://shop.invalid/shop#!/item/5", "https://shop.invalid/shop/#!/item/6", "https://shop.invalid/#/p/99",
+    "https://shop.invalid/app?x=1#/p/7",
+])
+def test_a_fragment_route_names_no_listing(raw: str) -> None:
+    # `#/product/12` and `#/product/99` would both be the router page `index.html`: never one listing.
+    assert opi.normalize_product_url(raw) is not None
+    assert opi.product_url_listing(raw) is None
+
+
+@pytest.mark.parametrize("raw, listing", [
+    ("https://shop.invalid/p/serum#reviews", "https://shop.invalid/p/serum"),
+    ("https://shop.invalid/p/serum#", "https://shop.invalid/p/serum"),
+    ("https://shop.invalid/p/serum#section/2", "https://shop.invalid/p/serum"),
+])
+def test_a_plain_fragment_is_dropped(raw: str, listing: str) -> None:
+    assert opi.product_url_listing(raw) == listing
 
 
 def test_url_length_limit_is_2048() -> None:
@@ -672,7 +739,7 @@ def test_a_timed_out_lookup_is_unavailable(switch_on, core_spy, client, monkeypa
 
     import routes.agent_shop_gateway as gateway
 
-    monkeypatch.setattr(opi, "LOOKUP_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(opi, "LOOKUP_DEADLINE_SECONDS", 0.15)
 
     async def slow(query, values=None):
         await asyncio.sleep(1)
@@ -682,6 +749,80 @@ def test_a_timed_out_lookup_is_unavailable(switch_on, core_spy, client, monkeypa
     body = _invoke(client, {"product": {}, "product_url": "https://shop.invalid/p/serum"})
     assert body["subject_resolution"]["status"] == "unavailable"
     assert core_spy == []
+
+
+def test_the_whole_lookup_has_one_deadline(switch_on, core_spy, client, monkeypatch) -> None:
+    """Each statement is quick enough alone; together they pass the ONE deadline: unavailable, on time."""
+    import asyncio
+    import time
+
+    import routes.agent_shop_gateway as gateway
+
+    monkeypatch.setattr(opi, "LOOKUP_DEADLINE_SECONDS", 0.8)
+    statements: List[str] = []
+
+    async def each_0_4s(query, values=None):
+        statements.append(str(query))
+        await asyncio.sleep(0.4)
+        return []
+
+    monkeypatch.setattr(gateway.database, "fetch_all", each_0_4s)
+    started = time.perf_counter()
+    body = _invoke(client, {"product": {}, "product_url": "https://shop.invalid/p/serum"})
+    assert body["subject_resolution"]["status"] == "unavailable"
+    assert time.perf_counter() - started < 1.1
+    assert len(statements) == 2  # the catalog read finished in 0.4 s; the seed read ran out of the 0.8 s
+
+
+def test_a_store_that_names_products_in_the_query_resolves_among_60(switch_on, core_spy, store, client) -> None:
+    base = "https://cafe.invalid/product/detail.html"
+    rows = [_product(f"k{i:02d}", f"sig_{i:032d}", url=f"{base}?product_no={i}&cate_no=24") for i in range(1, 61)]
+    fake = store(products=rows)
+    body = _invoke(client, {"product": {}, "product_url": f"{base}?cate_no=24&product_no=37&utm_source=x"})
+    assert body["subject_resolution"]["status"] == "resolved"
+    assert core_spy[-1].product.product_id == f"sig_{37:032d}"
+    catalog = next(v for q, v in zip(fake.queries, fake.values) if "LOWER(cp.canonical_url) LIKE :url_like" in q)
+    assert sorted(v for k, v in catalog.items() if k.startswith("url_q")) == ["%cate\\_no=24%", "%product\\_no=37%"]
+
+
+def test_a_mirror_is_only_the_mirrors_own_row(switch_on, core_spy, store, client) -> None:
+    # Another writer's row carrying the seed's external id as its source_product_id is not its mirror.
+    store(products=[_product("prod::other", SIG_B, source_product_id="ext_1", source_ref="s1", source_system="crawl_v1")],
+          seeds=[{"id": "s1", "external_product_id": "ext_1", "canonical_url": URL}])
+    body = _invoke(client, {"product": {}, "product_url": URL})
+    assert body["subject_resolution"]["status"] == "resolved"
+    assert core_spy[-1].product.product_id == "ext_1"
+
+
+@pytest.mark.parametrize("seed, market, status", [
+    ({"price_currency": "GBP"}, None, "unresolved"),       # a US buyer is never served a GBP seed
+    ({"price_currency": "GBP"}, "GB", "resolved"),
+    ({"price_currency": None}, None, "unresolved"),
+    ({"quarantined": True}, None, "unresolved"),
+    ({}, "ZZ", None),                                      # a market nothing is priced in: refused first
+])
+def test_an_unmirrored_seed_resolves_only_when_the_seed_lane_would_serve_it(
+    switch_on, core_spy, store, client, seed, market, status,
+) -> None:
+    store(seeds=[{"id": "s1", "external_product_id": "ext_1", "canonical_url": URL, **seed}])
+    body = _invoke(client, {"product": {}, "product_url": URL, **({"market": market} if market else {})})
+    if status is None:
+        assert body["error"]["reason"] == "market_not_priced"
+        return
+    assert body["subject_resolution"]["status"] == status
+
+
+def test_an_id_that_serves_nothing_is_not_reported_resolved(switch_on, store, client, monkeypatch) -> None:
+    import routes.agent_shop_gateway as gateway
+
+    store()
+
+    async def core_without_offers(payload, *args, **kwargs):
+        return {"status": "success", "input": {"product_id": payload.product.product_id}, "offers": [], "offers_count": 0}
+
+    monkeypatch.setattr(gateway, "_handle_offers_resolve", core_without_offers)
+    body = _invoke(client, {"product": {"product_id": SIG_A}, "gtin": EAN13})
+    assert body["subject_resolution"] == {"by": "product_id", "status": "unresolved"}
 
 
 # ── GTIN / URL on several listings of one resolved group ──────────────────────────────────────
@@ -744,6 +885,33 @@ def test_a_group_with_two_keepers_or_a_dead_keeper_does_not_answer(switch_on, gr
     rows["products"][0]["sync_status"] = "archived"
     rows["products"].append(_product("k3", SIG_C, merchant="merch_three", gtin="0" + EAN13, content_key=CK))
     rows["proposals"].append(_attach("k3", "k1"))
+    store(**rows)
+    assert _invoke(client, {"product": {}, "gtin": EAN13})["subject_resolution"]["status"] == "ambiguous"
+    assert core_spy == []
+
+
+def test_unreadable_group_evidence_is_unavailable_not_ambiguous(switch_on, group_on, core_spy, store, client) -> None:
+    store(**_group_rows(), proposals_error=True)
+    body = _invoke(client, {"product": {}, "gtin": EAN13})
+    assert body["subject_resolution"] == {"by": "gtin", "status": "unavailable", "retriable": True}
+    assert core_spy == []
+
+
+def test_a_suppressed_keeper_does_not_answer(switch_on, group_on, core_spy, store, client) -> None:
+    rows = _group_rows(keeper="k3")
+    rows["products"].append(_product("k3", SIG_C, merchant="merch_three", content_key=CK, suppression_reason="dup"))
+    rows["proposals"] = [_attach("k1", "k3"), _attach("k2", "k3")]
+    store(**rows)
+    assert _invoke(client, {"product": {}, "gtin": EAN13})["subject_resolution"]["status"] == "ambiguous"
+    assert core_spy == []
+
+
+def test_a_keeper_that_moved_to_another_content_key_does_not_answer(switch_on, group_on, core_spy, store, client) -> None:
+    # The verdicts on CK still name k3 as keeper, but k3 is now a listing of another key: not a member
+    # of this group, however live it is.
+    rows = _group_rows(keeper="k3")
+    rows["products"].append(_product("k3", SIG_C, merchant="merch_three", content_key="ck_" + "9" * 32))
+    rows["proposals"] = [_attach("k1", "k3"), _attach("k2", "k3")]
     store(**rows)
     assert _invoke(client, {"product": {}, "gtin": EAN13})["subject_resolution"]["status"] == "ambiguous"
     assert core_spy == []
@@ -860,7 +1028,7 @@ def test_url_on_two_listings_is_ambiguous(switch_on, core_spy, store, client) ->
 
 def test_url_on_a_mirrored_seed_is_its_listing(switch_on, core_spy, store, client) -> None:
     store(
-        products=[_product("prod::external_seed::external_seed::ext_1", SIG_A, url=URL, source_ref="s1")],
+        products=[_product("prod::external_seed::external_seed::ext_1", SIG_A, url=URL, source_ref="s1", source_system="external_product_seeds_mirror_v1")],
         seeds=[{"id": "s1", "external_product_id": "ext_1", "canonical_url": URL}],
     )
     body = _invoke(client, {"product": {}, "product_url": URL})
@@ -922,7 +1090,7 @@ def test_url_under_a_merchant_scope_ignores_an_unmirrored_seed(switch_on, core_s
 def test_a_seed_mirrored_to_another_merchant_never_resolves_under_a_scope(switch_on, core_spy, store, client) -> None:
     """M2: under merchant X's scope, a seed mirrored to merchant Y's listing must not resolve to Y."""
     store(
-        products=[_product("prod::y", SIG_B, merchant="merch_y", url=None, source_ref="s1")],
+        products=[_product("prod::y", SIG_B, merchant="merch_y", url=None, source_ref="s1", source_system="external_product_seeds_mirror_v1")],
         seeds=[{"id": "s1", "external_product_id": "ext_1", "canonical_url": URL}],
     )
     body = _invoke(client, {"product": {"merchant_id": "merch_x"}, "product_url": URL})
@@ -936,7 +1104,7 @@ def test_a_seed_whose_only_mirror_is_not_servable_does_not_resolve_by_its_extern
 ) -> None:
     excluded.add("merch_rig")
     extra = {k: v for k, v in mirror.items() if k != "merchant"}
-    store(products=[_product("prod::m", SIG_A, merchant=mirror.get("merchant", "merch_one"), source_ref="s1", **extra)],
+    store(products=[_product("prod::m", SIG_A, merchant=mirror.get("merchant", "merch_one"), source_ref="s1", source_system="external_product_seeds_mirror_v1", **extra)],
           seeds=[{"id": "s1", "external_product_id": "ext_1", "canonical_url": URL}])
     body = _invoke(client, {"product": {}, "product_url": URL})
     assert body["subject_resolution"]["status"] == "unresolved", mirror

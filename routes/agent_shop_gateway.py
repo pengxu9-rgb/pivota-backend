@@ -5001,7 +5001,12 @@ async def _handle_offers_resolve_entry(
     ):
         return await _core(payload)
     if offers_partner_input.named_product(payload.product):
-        return offers_partner_input.with_subject_resolution(await _core(payload), by="product_id", status="resolved")
+        # The id wins; it is "resolved" only when it actually serves an offer.
+        answered = await _core(payload)
+        served = isinstance(answered, dict) and bool(answered.get("offers"))
+        return offers_partner_input.with_subject_resolution(
+            answered, by="product_id", status="resolved" if served else "unresolved"
+        )
     market_refusal = _offers_resolve_market_refusal(payload.market)
     if market_refusal is not None:
         return market_refusal
@@ -5023,6 +5028,8 @@ async def _handle_offers_resolve_entry(
     outcome = await offers_partner_input.resolve_subject(
         _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
         group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
+        # An unmirrored seed counts only when the seed lane would serve it in this market's currency.
+        market=_normalized_offers_resolve_market(payload.market),
     )
     if outcome.status == "resolved" and outcome.product_id:
         update: Dict[str, Any] = {"product_id": outcome.product_id}
@@ -5030,7 +5037,9 @@ async def _handle_offers_resolve_entry(
             update["sku_id"] = outcome.sku_id
         resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
         return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
-    return offers_partner_input.not_resolved_response(partner, outcome.status, merchant_scope=merchant_scope)
+    return offers_partner_input.not_resolved_response(
+        partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+    )
 
 
 async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optional[str]:
@@ -5041,15 +5050,17 @@ async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optio
     and the catalog arm use (`_read_resolved_members`): applied identity_resolution_proposals with a
     valid matcher verdict, each matched listing itself joined (`is_anchor`). Never content_key equality:
     a listing that only shares the key is not resolved. One content_key, and one keeper named by its
-    verdicts, among the resolved members; anything else is None (the answer stays ambiguous)."""
+    verdicts, among the resolved members; anything else is None (the answer stays ambiguous). Evidence
+    that could not be read (`proposals_unread`) is no judgement: GroupReadUnavailable (the answer is
+    `unavailable`, retriable). `db` is the partner lookup's budgeted database: its deadline is this
+    read's too."""
     keys = sorted({str(k).strip() for k in product_keys if str(k or "").strip()})
     if len(keys) < 2 or len(keys) > 16:
         return None
-    read = await _read_resolved_members(
-        db, aliases=keys, deadline=time.perf_counter() + OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS,
-    )
+    deadline = getattr(db, "deadline", None) or time.perf_counter() + OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS
+    read = await _read_resolved_members(db, aliases=keys, deadline=deadline)
     if read.get("proposals_unread"):
-        return None
+        raise offers_partner_input.GroupReadUnavailable("identity_resolution_proposals unread")
     resolved = read.get("resolved") or []
     resolved_keys = {str(m.get("product_key") or "") for m in resolved}
     content_keys = {str(m.get("content_key") or "") for m in resolved}

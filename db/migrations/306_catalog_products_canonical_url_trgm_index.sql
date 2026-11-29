@@ -10,6 +10,17 @@
 --
 -- THE BACKEND SWITCH MAY GO ON ONLY AFTER THIS INDEX IS BUILT AND VALID (pg_index.indisvalid).
 --
+-- A FAILED BUILD IS NOT ROLLED BACK. A CONCURRENTLY build that fails (cancelled, deadlocked, connection
+-- lost) leaves the index in place with pg_index.indisvalid = false: the planner never uses it. A rerun
+-- of this file then SKIPS it (IF NOT EXISTS checks the name only) and the runner records 306 as
+-- applied. So the prod one-off must, after the build, check the index:
+--     python scripts/ops/check_catalog_url_trgm_index.py      (read-only; exit 0 = valid and ready)
+-- or the same read by hand:
+--     SELECT indisvalid AND indisready FROM pg_index
+--      WHERE indexrelid = to_regclass('idx_catalog_products_canonical_url_trgm');
+-- and when it is false (or NULL): DROP INDEX CONCURRENTLY idx_catalog_products_canonical_url_trgm;
+-- then build it again and check again. OFFERS_RESOLVE_PARTNER_INPUT stays off until the check passes.
+--
 -- CONCURRENTLY, like 243/262: the runner sends it on an AUTOCOMMIT connection (db/sql_migrations
 -- detects CONCURRENTLY), statement by statement, and it does not block the catalog writers. Prod does
 -- not run numbered migrations on deploy: apply it from a one-off, with the primary under 35 percent
