@@ -21,8 +21,9 @@ async agents with no retry, the matcher and the sceptic in parallel, pairs under
 each batch of up to 8 pairs under the same deadline as one gateway request) and records every pair's
 elapsed ms, verdict and reasons, with p50/p95 per pair and per batch. Models are the request path's
 (gemini-4-hydrogen matcher, gemini-3.8-flash sceptic, or IDENTITY_REQUEST_JUDGE_*_MODEL, or
---matcher-model/--sceptic-model; equal models are refused). It CALLS VERTEX for every pair it keeps
-(Shopify pairs only): run it only on the owner's go.
+--matcher-model/--sceptic-model; equal models are refused). The prompts are the scored ones: each
+pair as read back from the truth-set file. It CALLS VERTEX for every pair it keeps (Shopify pairs
+only) and spends the per-process call budget: run it only on the owner's go.
 
 EVALUATION ONLY: --agents-only skips the vetoes, so the agents (verifier and grounding still on)
 are scored on pairs the rules would have ended; --only-vetoed keeps just those pairs. Every verdict
@@ -133,9 +134,9 @@ def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Di
     judge = request_judge or rj.RequestJudge.from_env(
         post=post, matcher_model=args.matcher_model, sceptic_model=args.sceptic_model,
         max_concurrency=args.concurrency)
-    # each pair as the request path builds it (rj.request_view), so the prompts timed are the
-    # prompts a request sends
-    views = [rj.request_view(v["pair_id"], v["a"], v["b"]) for v in views]
+    # each pair exactly as the offline run scored it (read_jsonl -> from_row -> judge_view; sides in
+    # the file's alphabetical key order), so the prompt timed is the prompt scored; a request builds
+    # the same ts1 prompt (identity_request_judge.request_side)
     batches = [views[i:i + args.batch] for i in range(0, len(views), args.batch)]
 
     async def go() -> List[Dict[str, Any]]:

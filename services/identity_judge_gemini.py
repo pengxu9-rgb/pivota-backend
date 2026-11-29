@@ -102,11 +102,30 @@ class TransportError(RuntimeError):
     """The call failed with a status worth retrying (429, 5xx) or timed out."""
 
 
+LINK_FIELDS = ("url", "image_url")
+
+
+def strip_link(value: Any) -> Any:
+    """A link without its query string or fragment: the text before the first "?" or "#". A
+    query can carry tracking ids or tokens, which never go to a model vendor. Not a string: as is."""
+    if not isinstance(value, str):
+        return value
+    return value.split("#", 1)[0].split("?", 1)[0]
+
+
+def vendor_sides(view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """The two listings as they are sent to the vendor: the citable fields (lj.agent_sides, in the
+    view's own key order), with url and image_url stripped of their query and fragment."""
+    return {s: {k: (strip_link(v) if k in LINK_FIELDS else v) for k, v in side.items()}
+            for s, side in lj.agent_sides(view).items()}
+
+
 def build_request(role: str, view: Mapping[str, Any], thinking: str) -> Dict[str, Any]:
-    """The generateContent body for one role on one pair."""
+    """The generateContent body for one role on one pair. Links go without query or fragment
+    (vendor_sides), for the offline runs and the request path alike."""
     return {
         "systemInstruction": {"parts": [{"text": lj.role_instructions(role) + PRODUCT_DATA_FENCE.notice}]},
-        "contents": [{"role": "user", "parts": [{"text": PRODUCT_DATA_FENCE.fence_payload(lj.agent_sides(view))}]}],
+        "contents": [{"role": "user", "parts": [{"text": PRODUCT_DATA_FENCE.fence_payload(vendor_sides(view))}]}],
         "generationConfig": {
             "maxOutputTokens": MAX_OUTPUT_TOKENS,
             "thinkingConfig": {"thinkingLevel": thinking},

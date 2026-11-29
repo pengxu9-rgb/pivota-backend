@@ -112,6 +112,9 @@ async def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
     rj._reset_process_slots()
     rj._intake_warned[0] = False
+    rj._on_held_warned[0] = False
+    rj._reset_call_budget()
+    monkeypatch.delenv(rj.CALL_BUDGET_ENV, raising=False)
     monkeypatch.delenv(rj.MATCHER_MODEL_ENV, raising=False)
     monkeypatch.delenv(rj.SCEPTIC_MODEL_ENV, raising=False)
     transport = httpx.ASGITransport(app=app)
@@ -173,6 +176,7 @@ async def test_off_is_404_before_the_body_is_read(client, agents, monkeypatch, v
 
 @pytest.mark.parametrize("value,mode", [("shadow", "shadow"), ("on", "on"), (" On ", "on")])
 async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monkeypatch, value, mode):
+    monkeypatch.setattr(rj, "REQUEST_JUDGE_ON_PERMITTED", True)
     monkeypatch.setenv(rj.MODE_ENV, value)
     res = await post(client, body())
     assert res.status_code == 200
@@ -190,6 +194,7 @@ async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monke
 
 
 async def test_the_mode_is_read_per_call(client, agents, monkeypatch):
+    monkeypatch.setattr(rj, "REQUEST_JUDGE_ON_PERMITTED", True)
     monkeypatch.setenv(rj.MODE_ENV, "off")
     assert (await post(client, body())).status_code == 404
     monkeypatch.setenv(rj.MODE_ENV, "on")
@@ -200,7 +205,7 @@ async def test_the_agents_see_the_listing_fields_the_judge_reads(client, agents)
     await post(client, body())
     v = agents["matcher"].calls[0]
     assert v["pair_id"] == "req-1#0"
-    assert list(v["a"]) == ["host", "brand", "title", "price", "currency", "image_url", "url"]  # None dropped
+    assert list(v["a"]) == ["brand", "currency", "host", "image_url", "price", "title", "url"]  # sorted, None dropped
     assert v["a"]["host"] == "store-a.invalid" and v["b"]["host"] == "store-b.invalid"
     assert v["b"]["price"] == 22.0 and isinstance(v["b"]["price"], float)
     assert v["sources"] == {"a": "shopify_door", "b": "shopify_door"}
@@ -397,17 +402,28 @@ async def test_a_partner_input_candidate_is_source_terms(client, agents):
     assert res.json()["results"][0]["reasons"] == ["source_terms"] and agents["matcher"].calls == []
 
 
-@pytest.mark.parametrize("source", ["pivota_catalog", "shopify_global_catalog", "shopify_door"])
-async def test_other_declared_sources_still_need_shopify_listings(client, agents, source):
+@pytest.mark.parametrize("source,plain_ok", [("pivota_catalog", False), ("shopify_global_catalog", True),
+                                             ("shopify_door", True)])
+async def test_declared_sources_and_the_shopify_rule(client, agents, source, plain_ok):
     plain = listing(host="store-d.invalid", source=source, url="https://store-d.invalid/p",
                     image_url="https://img.store-d.invalid/p.jpg")
-    ok = listing(host="store-e.invalid", source=source)
-    res = await post(client, body(candidates=[plain, ok]))
-    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["unknown:image"]]
-    assert len(agents["matcher"].calls) == 1
+    hotlink = listing(host="store-f.invalid", source=source, image_url="https://cdn.shopify.com/s/files/1/p.jpg")
+    own = listing(host="store-e.invalid", source=source)
+    res = await post(client, body(candidates=[plain, hotlink, own]))
+    reasons = [r["reasons"] for r in res.json()["results"]]
+    assert reasons[2] == ["unknown:image"]
+    assert reasons[0] == (["unknown:image"] if plain_ok else ["source_terms"])
+    assert reasons[1] == (["unknown:image"] if plain_ok else ["source_terms"])  # a hotlink is not enough
+
+
+async def test_on_is_held_as_shadow_in_code(client, agents, monkeypatch):
+    monkeypatch.setenv(rj.MODE_ENV, "on")
+    res = await post(client, body())
+    assert res.status_code == 200 and res.json()["mode"] == "shadow"
 
 
 async def test_on_without_lane_intake_is_judged_and_echoed_as_shadow(client, agents, monkeypatch):
+    monkeypatch.setattr(rj, "REQUEST_JUDGE_ON_PERMITTED", True)
     monkeypatch.setenv(rj.MODE_ENV, "on")
     monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
     res = await post(client, body())
@@ -467,18 +483,37 @@ async def test_an_unknown_member_is_reported_as_extra_and_locs_are_capped(client
     assert all(len(seg) <= route.MAX_LOC_SEGMENT for f in fields for seg in f["loc"].split("."))
 
 
-async def test_the_route_view_gives_the_offline_prompt(client, agents):
-    b = body(anchor=listing(variant_title=None, brand=None, price=20),
+async def test_the_route_view_gives_the_scored_prompt(client, agents, tmp_path):
+    b = body(anchor=listing(variant_title=None, brand=None, price=20.0,
+                            image_url="https://store-a.invalid/cdn/shop/files/p.jpg?v=3"),
              candidates=[listing(host="store-b.invalid", price=22.5, image_url="", currency=None,
-                                 url="https://x.myshopify.com/p")])
+                                 url="https://x.myshopify.com/p?ref=Sentinelref")])
     views = route.pair_views(route.JudgeBody.model_validate(b))
-    rows = [{**{k: v for k, v in x.items() if k in ts.SIDE_FIELDS}, "listing_key": k, "price": (
-        float(x["price"]) if x["price"] is not None else None)} for k, x in (("ka", b["anchor"]), ("kb", b["candidates"][0]))]
-    offline = ts.judge_view(ts.TruthPair(pair_id=views[0]["pair_id"], a=ts._side(rows[0]), b=ts._side(rows[1]),
-                                         label="same", grade="silver", basis="barcode_clean", source="test"))
+    rows = [{**{k: v for k, v in x.items() if k in ts.SIDE_FIELDS}, "listing_key": k}
+            for k, x in (("ka", b["anchor"]), ("kb", b["candidates"][0]))]
+    pair = ts.TruthPair(pair_id=views[0]["pair_id"], a=ts._side(rows[0]), b=ts._side(rows[1]),
+                        label="same", grade="silver", basis="barcode_clean", source="test")
+    path = tmp_path / "t.jsonl"
+    ts.write_jsonl(str(path), [ts.to_row(pair)])
+    scored = ts.judge_view(ts.from_row(ts.read_jsonl(str(path))[0]))
     for role in lj.ROLES:
-        assert jg.build_request(role, views[0], jg.DEFAULT_THINKING) == jg.build_request(
-            role, offline, jg.DEFAULT_THINKING)
+        got = rj.build_model_request(role, views[0], jg.DEFAULT_THINKING)
+        assert got == jg.build_request(role, scored, jg.DEFAULT_THINKING)
+        assert "Sentinelref" not in json.dumps(got) and "?v=3" not in json.dumps(got)
+
+
+async def test_a_switched_off_partner_call_still_counts_quota_before_the_403(client, agents, monkeypatch):
+    """Info, pinned: with the switch off a non-service key still runs get_agent_context (its quota
+    count and its stats write) before the 403."""
+    counted = []
+
+    async def stats(agent_id, increment_requests=1, **_):
+        counted.append(agent_id)
+
+    monkeypatch.setattr(agent_auth, "update_agent_stats", stats)
+    monkeypatch.setenv(rj.MODE_ENV, "off")
+    res = await post(client, body(), key=PARTNER_KEY)
+    assert res.status_code == 403 and counted == [PARTNER_AGENT]
 
 
 def test_every_loc_segment_is_capped():

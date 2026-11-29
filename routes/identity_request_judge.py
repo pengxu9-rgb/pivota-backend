@@ -22,8 +22,11 @@ then the body (413 / 400), then the model configuration (503), then the judge.
 THE SWITCH. `IDENTITY_REQUEST_JUDGE` = off (default, and any unknown value) | shadow | on, read per
 call. Off answers 404 {"error": "judge_off"} before the body is read. Shadow and on judge
 identically and echo `mode`; what the gateway does with a shadow verdict is the gateway's. `on`
-holds only while `IDENTITY_LANE_INTAKE` is on (Amendment 1 item 9); otherwise the call runs and
-echoes as shadow, with one warning per process.
+holds only while `IDENTITY_LANE_INTAKE` is on (Amendment 1 item 9), and is HELD as shadow in code
+(identity_request_judge.REQUEST_JUDGE_ON_PERMITTED = False) until the write-back (item 7) and the M11
+fix-first items (item 8) exist; held, the call runs and echoes as shadow, with one warning per
+process. With the switch off, a caller still passes get_agent_context first (a quota count and an
+update_agent_stats write) before the 403 or the 404.
 
 Request:
     {"request_id": str ([A-Za-z0-9_.:-]{1,128}), "market": "US", "deadline_ms": int, "anchor": Listing, "candidates": [Listing, 1..8]}

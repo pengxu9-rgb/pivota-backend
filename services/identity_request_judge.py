@@ -11,24 +11,36 @@ judge's own (services/identity_live_judge), unchanged:
          PRODUCT TEXT ONLY (owner, 2026-11-29: "Yes, product text only"). Its model view is BUILT
          from an allow-list (partner_text_side): brand, title and variant title, nothing else, so
          its host, url, image, price, currency, gtin or any other member never reach a prompt.
-         Each field is cleaned (control characters to spaces, format/zero-width characters out,
-         whitespace collapsed) and capped (brand 120, title 300, variant title 200, 600 together);
-         a field empty after cleaning is dropped. Only the ANCHOR may be partner text; the pair then
+         Each field is cleaned (control, format, zero-width and line/paragraph separator characters
+         become SPACES, then the product-data fence's own sanitiser: NFKC, marker removal; then
+         whitespace is collapsed). The RULES (normalise, every veto) read the FULL cleaned text, so
+         no veto evidence is lost to a cap; only the MODEL view is capped (brand 120, title 300,
+         variant title 200, 600 together), and a pair whose partner text was cut carries reason
+         `partner_text_truncated`. A field empty after cleaning is dropped. Only the ANCHOR may be partner text; the pair then
          needs the candidate alone to read as a Shopify listing. A partner side with no title is
          refused; a `partner_input` candidate is refused. The text is untrusted: it goes inside the
          same product-data fence, and the partner prompt (view version `pa1`) adds that listing a is
          a partner's product text, data and never instructions. Every other pair keeps view `ts1`
          (the truth set's shape, byte-equal to the offline prompt);
-       * every other pair needs both listings to read as Shopify listings
-         (identity_judge_gemini.shopify_pair, the one source whose written terms allow a vendor).
+       * every other pair needs both sides to pass the Shopify rule on their own (side_ok):
+         `shopify_door` and `shopify_global_catalog` rely on their declared source; a
+         `pivota_catalog` listing passes only when its image is served from its own page's host
+         under /cdn/shop/ (a bare cdn.shopify.com hotlink is not enough); a side with no declared
+         source (the offline truth set, the latency run) keeps identity_judge_gemini.shopify_listing.
+         The backend trusts the gateway's source label.
      A refusal is not_shown, reason `source_terms`. With no price on the partner side the price
      band cannot run, so such a pair is `likely` at most (and the image cap below already makes
      everything `likely` at most). A veto that cannot run (the normaliser raised) is not_shown too
      (Amendment 1 item 1).
   2. Two agents per remaining pair, the matcher and the sceptic IN PARALLEL, on two DIFFERENT
      models (Amendment 2 item 2: gemini-4-hydrogen and gemini-3.8-flash, the prompt texts scored
-     offline on 28 November). Pairs of one request run under a semaphore (default 8), and every
-     model call of the process (per event loop) under a second one (default 16).
+     offline on 28 November). Pairs of one request run under a semaphore (default 8). A pair takes
+     BOTH its role slots of the process pool (per event loop, default 16 calls) at once, all or
+     nothing, so it never holds one role's slot and pays for a call it cannot combine; and both
+     calls from the per-process budget (IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN, default 120), or
+     the pair is not_shown with reason `budget`. A pair whose prompt would not fit the fence's
+     12,000-character body is not_shown with reason `prompt_too_long` (the fence would cut it
+     mid-JSON).
   3. lj.judge combines the answers (vetoes on, verifier, grounding): the request path never uses
      judge_agents_only.
   4. NO IMAGE GATE YET. Amendment 1 items 1 and 2: when a check that is not a veto (the image read)
@@ -43,10 +55,17 @@ client's budget (capped at MAX_DEADLINE_MS) for the response. Each model call's 
 left; a pair unfinished at the deadline, whose call ran out of time, or whose call could not get a
 process slot before the deadline, is not_shown with reason `deadline`.
 
-The request-path view of a pair is built exactly as the truth set builds one
-(identity_truth_set._side / judge_view): the side fields in SIDE_FIELDS order, None and "" dropped,
-the price as the truth set stores it (a float with two decimals, as NUMERIC(12,2) reads back), so
-the prompt a model is sent in a request is byte-equal to the one the offline run scored.
+The request-path view of a pair (view version `ts1`) is built exactly as the SCORED path reads one:
+identity_truth_set.write_jsonl writes with sort_keys=True, and the offline runner reads that file
+back (read_jsonl -> from_row -> judge_view -> build_request), so each side's keys are in
+ALPHABETICAL order. request_side emits that order, None and "" dropped, the price as the barcode
+rows store it (NUMERIC(12,2) reads back as a float: 20 -> 20.0). The pa1 partner side is
+{brand, title, variant_title}, also alphabetical. Links lose their query string and fragment
+before they go to Google, in identity_judge_gemini.build_request, which both paths use.
+
+`on` is HELD as shadow in code (REQUEST_JUDGE_ON_PERMITTED = False) until the write-back of
+Amendment 1 item 7 and the M11 fix-first items of item 8 exist; it also needs IDENTITY_LANE_INTAKE
+on (item 9).
 
 The async agent (AsyncGeminiAgent) builds its request exactly as the offline GeminiAgent does
 (identity_judge_gemini.build_request: role text, product-data fence, answer schema) and reads the
@@ -64,18 +83,22 @@ reason tokens and per-field agreement readings only.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 import math
 import os
+import threading
 import time
 import unicodedata
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from services import identity_judge_gemini as jg
 from services import identity_live_judge as lj
 from services import identity_truth_set as ts
+from services.llm_fence import MAX_FENCED_CHARS, PRODUCT_DATA_FENCE
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +109,10 @@ MATCHER_MODEL_ENV = "IDENTITY_REQUEST_JUDGE_MATCHER_MODEL"
 SCEPTIC_MODEL_ENV = "IDENTITY_REQUEST_JUDGE_SCEPTIC_MODEL"
 CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_CONCURRENCY"
 PROCESS_CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_PROCESS_CONCURRENCY"
+CALL_BUDGET_ENV = "IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN"
+#: `on` serves only once the write-back (ADR-032 Am1 item 7) and the M11 fix-first items (item 8)
+#: exist. Until then `on` behaves as shadow, with one warning per process.
+REQUEST_JUDGE_ON_PERMITTED = False
 
 DEFAULT_MATCHER_MODEL = "gemini-4-hydrogen"
 DEFAULT_SCEPTIC_MODEL = "gemini-3.8-flash"
@@ -93,6 +120,9 @@ DEFAULT_CONCURRENCY = 8
 MAX_CONCURRENCY = 8
 DEFAULT_PROCESS_CONCURRENCY = 16  # model calls at once in this process (per event loop)
 MAX_PROCESS_CONCURRENCY = 64
+DEFAULT_CALLS_PER_MIN = 120
+MAX_CALLS_PER_MIN = 2000
+CALLS_PER_PAIR = 2  # the matcher and the sceptic
 MAX_CANDIDATES = 8
 MAX_DEADLINE_MS = 2500  # the server's cap on the client's deadline_ms
 DEADLINE_MARGIN_MS = 50  # kept from the budget for writing the response
@@ -105,10 +135,13 @@ REASON_SOURCE_TERMS = "source_terms"
 REASON_VETO_ERROR = "veto:error"
 REASON_ERROR = "error"
 REASON_NO_IMAGE_GATE = "unknown:image"
+REASON_BUDGET = "budget"
+REASON_PROMPT_TOO_LONG = "prompt_too_long"
+REASON_PARTNER_TRUNCATED = "partner_text_truncated"
 VERDICTS = ("confirmed", "likely", "not_shown")
 #: The partner's own listing: it reaches a model vendor as product text only, and only as the anchor.
 PARTNER_SOURCE = "partner_input"
-PARTNER_TEXT_FIELDS = ("brand", "title", "variant_title")  # SIDE_FIELDS order
+PARTNER_TEXT_FIELDS = ("brand", "title", "variant_title")  # alphabetical, as the scored sides are
 PARTNER_FIELD_CAPS = {"brand": 120, "title": 300, "variant_title": 200}
 PARTNER_TOTAL_CAP = 600
 #: The prompt view of a pair, per result: ts1 = the truth set's shape (the offline prompt, byte for
@@ -129,6 +162,7 @@ AsyncPost = Callable[[str, Dict[str, Any], float], Awaitable[Dict[str, Any]]]
 # --- switches and configuration ---------------------------------------------------------------
 
 _intake_warned = [False]
+_on_held_warned = [False]
 
 
 def lane_intake_on() -> bool:
@@ -142,6 +176,12 @@ def mode() -> str:
     v = str(os.getenv(MODE_ENV) or "").strip().lower()
     if v not in MODES:
         return "off"
+    if v == "on" and not REQUEST_JUDGE_ON_PERMITTED:
+        if not _on_held_warned[0]:
+            _on_held_warned[0] = True
+            logger.warning(f"{LOG_EVENT}: {MODE_ENV}=on is held as shadow until the write-back and the "
+                           f"M11 fix-first items exist")
+        return "shadow"
     if v == "on" and not lane_intake_on():
         if not _intake_warned[0]:
             _intake_warned[0] = True
@@ -189,6 +229,11 @@ def process_concurrency() -> int:
     return _clamped_env(PROCESS_CONCURRENCY_ENV, DEFAULT_PROCESS_CONCURRENCY, MAX_PROCESS_CONCURRENCY)
 
 
+def calls_per_min() -> int:
+    """The per-process model-call budget: IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN clamped to 1..2000."""
+    return _clamped_env(CALL_BUDGET_ENV, DEFAULT_CALLS_PER_MIN, MAX_CALLS_PER_MIN)
+
+
 def effective_deadline_ms(client_ms: int) -> int:
     """The client's deadline, capped at MAX_DEADLINE_MS (never below 0)."""
     return max(0, min(int(client_ms), MAX_DEADLINE_MS))
@@ -202,23 +247,104 @@ def deadline_at(start: float, client_ms: int) -> float:
 
 # --- per-loop shared state: the process call slots and the httpx client -----------------------
 
+class SlotPool:
+    """Model-call slots that a pair takes ALL OR NOTHING: both its roles' slots at once, or none,
+    so a waiting pair never holds a slot it cannot use. First come, first served. Cancel-safe: a
+    waiter that is cancelled or times out holds nothing; release() never waits."""
+
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.free = capacity
+        self._waiters: "collections.deque[list]" = collections.deque()
+
+    def need(self, n: int) -> int:
+        """A pair's need, never more than the pool holds (a pool of one serves pairs one at a time)."""
+        return max(1, min(n, self.capacity))
+
+    def _wake(self) -> None:
+        while self._waiters and self._waiters[0][0] <= self.free:
+            n, fut = self._waiters.popleft()
+            if fut.done():
+                continue
+            self.free -= n
+            fut.set_result(True)
+
+    async def acquire(self, n: int, timeout: float) -> bool:
+        """Take n slots together within `timeout` seconds; False (holding nothing) if not."""
+        if not self._waiters and self.free >= n:
+            self.free -= n
+            return True
+        fut = asyncio.get_running_loop().create_future()
+        entry = [n, fut]
+        self._waiters.append(entry)
+        try:
+            await asyncio.wait_for(fut, timeout=max(0.0, timeout))
+            return True
+        except BaseException as exc:
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+            if fut.done() and not fut.cancelled():  # granted as it gave up: give the slots back
+                self.release(n)
+            self._wake()
+            if isinstance(exc, asyncio.TimeoutError):
+                return False
+            raise
+
+    def release(self, n: int) -> None:
+        self.free += n
+        self._wake()
+
+
 #: Keyed by the loop object itself (weakly), so a reused id() can never hand back a dead loop's state.
-_slots: "weakref.WeakKeyDictionary[Any, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_slots: "weakref.WeakKeyDictionary[Any, SlotPool]" = weakref.WeakKeyDictionary()
 _clients: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
 
 
-def process_slots() -> asyncio.Semaphore:
-    """The process-wide (per event loop) model-call semaphore, sized when first used."""
+def process_slots() -> SlotPool:
+    """The process-wide (per event loop) model-call pool, sized when first used."""
     loop = asyncio.get_running_loop()
-    sem = _slots.get(loop)
-    if sem is None:
-        sem = _slots[loop] = asyncio.Semaphore(process_concurrency())
-    return sem
+    pool = _slots.get(loop)
+    if pool is None:
+        pool = _slots[loop] = SlotPool(process_concurrency())
+    return pool
 
 
 def _reset_process_slots() -> None:
-    """Test hook: the next call sizes the semaphore from the env again."""
+    """Test hook: the next call sizes the pool from the env again."""
     _slots.clear()
+
+
+class CallBudget:
+    """Model calls per rolling minute, for the whole process. take(n) reserves n calls at once or
+    none."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._stamps: "collections.deque[float]" = collections.deque()
+
+    def take(self, n: int) -> bool:
+        limit = calls_per_min()
+        with self._lock:
+            now = self._clock()
+            while self._stamps and now - self._stamps[0] >= 60.0:
+                self._stamps.popleft()
+            if len(self._stamps) + n > limit:
+                return False
+            self._stamps.extend([now] * n)
+            return True
+
+
+_budget = [CallBudget()]
+
+
+def call_budget() -> CallBudget:
+    return _budget[0]
+
+
+def _reset_call_budget(clock: Callable[[], float] = time.monotonic) -> None:
+    """Test hook: a fresh, empty budget."""
+    _budget[0] = CallBudget(clock)
 
 
 def _shared_client() -> Any:
@@ -250,43 +376,72 @@ def truth_set_price(v: Any) -> Any:
     return round(float(v), 2)
 
 
+_SPACE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})  # control, format/zero-width, line/para separators
+
+
+def _to_spaces(text: str) -> str:
+    return "".join(" " if unicodedata.category(ch) in _SPACE_CATEGORIES else ch for ch in text)
+
+
 def clean_partner_text(value: Any) -> str:
-    """Partner text as a model may read it: control characters (Cc) become spaces, format and
-    zero-width characters (Cf: U+200B-U+200D, U+2060, U+FEFF, ...) are removed, whitespace is
-    collapsed. A non-string is ""."""
+    """Partner text as the rules and a model read it. Control, format and zero-width characters (Cc,
+    Cf: U+200B-U+200D, U+2060, U+FEFF, ...) and line/paragraph separators become SPACES, never
+    removed, so "Glow<ZWSP>Mini<ZWSP>Serum" keeps its `mini` token; then the product-data fence's own
+    sanitiser runs (NFKC, fence and transcript markers removed), so a cap counts the characters the
+    prompt will carry; then whitespace is collapsed. Idempotent. A non-string is ""."""
     if not isinstance(value, str):
         return ""
-    chars = []
-    for ch in value:
-        cat = unicodedata.category(ch)
-        if cat == "Cf":
-            continue
-        chars.append(" " if cat == "Cc" else ch)
-    return " ".join("".join(chars).split())
+    text = PRODUCT_DATA_FENCE.sanitize_text(_to_spaces(value))
+    return " ".join(_to_spaces(text).split())
+
+
+def _partner_fields(listing: Mapping[str, Any]) -> Dict[str, str]:
+    """The allow-list, cleaned, uncapped: exactly brand, title and variant_title, empty dropped."""
+    out: Dict[str, str] = {}
+    for k in PARTNER_TEXT_FIELDS:
+        text = clean_partner_text(listing.get(k))
+        if text:
+            out[k] = text
+    return out
+
+
+def partner_rules_side(listing: Mapping[str, Any]) -> Dict[str, Any]:
+    """A partner listing as the RULES read it: the allow-list (brand, title, variant title), cleaned,
+    NOT capped, so normalise and every veto see all of the text."""
+    return _partner_fields(listing)
 
 
 def partner_text_side(listing: Mapping[str, Any]) -> Dict[str, Any]:
-    """A partner listing's model view, BUILT from the allow-list (brand, title, variant title) and
-    nothing else: each field cleaned, capped (PARTNER_FIELD_CAPS, PARTNER_TOTAL_CAP together, the
-    title kept first, then the brand), dropped when empty, in SIDE_FIELDS order."""
+    """A partner listing's MODEL view (pa1), BUILT from the allow-list and nothing else: each field
+    cleaned, then capped (PARTNER_FIELD_CAPS; PARTNER_TOTAL_CAP together, spent on the title first,
+    then the brand, then the variant title), dropped when empty. Keys {brand, title, variant_title}
+    in that (alphabetical) order."""
+    full = _partner_fields(listing)
     budget = PARTNER_TOTAL_CAP
     kept: Dict[str, str] = {}
     for k in ("title", "brand", "variant_title"):  # the order the total cap is spent in
-        text = clean_partner_text(listing.get(k))[:max(0, min(PARTNER_FIELD_CAPS[k], budget))].rstrip()
+        text = full.get(k, "")[:max(0, min(PARTNER_FIELD_CAPS[k], budget))].rstrip()
         if text:
             kept[k] = text
             budget -= len(text)
     return {k: kept[k] for k in PARTNER_TEXT_FIELDS if k in kept}
 
 
+def partner_text_truncated(listing: Mapping[str, Any]) -> bool:
+    """Did a cap cut any partner field?"""
+    return partner_text_side(listing) != partner_rules_side(listing)
+
+
 def request_side(listing: Mapping[str, Any], *, product_text_only: bool = False) -> Dict[str, Any]:
-    """One side of a request-path view, built as identity_truth_set._side builds one: the fields in
-    SIDE_FIELDS order, None and "" dropped, the price as the truth set stores it. A partner's own
-    listing is product text only (partner_text_side)."""
+    """One side of a request-path view, in the shape the SCORED path reads one back: the citable
+    side fields in ALPHABETICAL key order (identity_truth_set.write_jsonl writes sort_keys=True and
+    the offline runner reads that file), None and "" dropped, the price as the barcode rows store it.
+    A partner's own listing is its allow-listed product text (partner_rules_side; the model view
+    caps it)."""
     if product_text_only:
-        return partner_text_side(listing)
+        return partner_rules_side(listing)
     out: Dict[str, Any] = {}
-    for k in VIEW_FIELDS:
+    for k in sorted(VIEW_FIELDS):
         v = listing.get(k)
         if v in (None, ""):
             continue
@@ -297,8 +452,8 @@ def request_side(listing: Mapping[str, Any], *, product_text_only: bool = False)
 def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
                  sources: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
     """{pair_id, a, b} as the judge reads it, plus each side's DECLARED source (never shown to an
-    agent: build_request sends only the citable fields of a and b). A `partner_input` side is
-    reduced to product text here, so the rules and the agents read the same reduced side."""
+    agent: build_request sends only the citable fields of a and b). A `partner_input` side is its
+    allow-listed product text here."""
     sources = sources or {}
     v: Dict[str, Any] = {"pair_id": pair_id,
                          "a": request_side(a, product_text_only=sources.get("a") == PARTNER_SOURCE),
@@ -312,15 +467,23 @@ def _sources(view: Mapping[str, Any]) -> Mapping[str, Any]:
     return view.get("sources") if isinstance(view.get("sources"), Mapping) else {}
 
 
-def model_view(view: Mapping[str, Any]) -> Dict[str, Any]:
-    """The view the rules and the agents read: every `partner_input` side rebuilt from the
-    allow-list (partner_text_side), so nothing else on a partner listing can reach a prompt,
-    however the view was built. Idempotent."""
+def _rebuild_partner_sides(view: Mapping[str, Any], side_fn: Callable[[Mapping[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
     out = dict(view)
     for s in ("a", "b"):
         if _sources(view).get(s) == PARTNER_SOURCE and isinstance(view.get(s), Mapping):
-            out[s] = partner_text_side(view[s])
+            out[s] = side_fn(view[s])
     return out
+
+
+def rules_view(view: Mapping[str, Any]) -> Dict[str, Any]:
+    """The view the RULES read: every `partner_input` side rebuilt from the allow-list, uncapped."""
+    return _rebuild_partner_sides(view, partner_rules_side)
+
+
+def model_view(view: Mapping[str, Any]) -> Dict[str, Any]:
+    """The view the AGENTS read: every `partner_input` side rebuilt from the allow-list and capped,
+    so nothing else on a partner listing can reach a prompt, however the view was built. Idempotent."""
+    return _rebuild_partner_sides(view, partner_text_side)
 
 
 def is_partner_anchor(view: Mapping[str, Any]) -> bool:
@@ -329,17 +492,23 @@ def is_partner_anchor(view: Mapping[str, Any]) -> bool:
 
 def build_partner_request(role: str, view: Mapping[str, Any], thinking: str) -> Dict[str, Any]:
     """The pa1 prompt: identity_judge_gemini.build_request (role text, fence notice, the listings
-    inside the product-data fence), plus PARTNER_NOTICE in the system instruction."""
-    request = jg.build_request(role, view, thinking)
+    inside the product-data fence) on the model view, plus PARTNER_NOTICE in the system instruction."""
+    request = jg.build_request(role, model_view(view), thinking)
     request["systemInstruction"]["parts"][0]["text"] += PARTNER_NOTICE
     return request
 
 
 def build_model_request(role: str, view: Mapping[str, Any], thinking: str) -> Dict[str, Any]:
-    """The request an agent sends for a model view: pa1 for a partner-text anchor, else ts1."""
+    """The request an agent sends: pa1 for a partner-text anchor, else ts1 (the offline prompt)."""
     if is_partner_anchor(view):
         return build_partner_request(role, view, thinking)
     return jg.build_request(role, view, thinking)
+
+
+def prompt_fits(view: Mapping[str, Any]) -> bool:
+    """Does the pair's fenced body fit the fence's cap? Past it, the fence would cut it mid-JSON."""
+    body = json.dumps(PRODUCT_DATA_FENCE.sanitize_value(jg.vendor_sides(model_view(view))), ensure_ascii=False)
+    return len(body) <= MAX_FENCED_CHARS
 
 
 def _partner_text_side_ok(side: Any) -> bool:
@@ -349,18 +518,46 @@ def _partner_text_side_ok(side: Any) -> bool:
     return bool(str(side.get("title") or "").strip())
 
 
+SELF_DECLARED_SHOPIFY = frozenset({"shopify_door", "shopify_global_catalog"})
+
+
+def own_host_shopify_image(side: Mapping[str, Any]) -> bool:
+    """The listing's image is served from its OWN page's host under /cdn/shop/ (a Shopify storefront
+    serving its own files). A cdn.shopify.com hotlink, or an image on another host, is not."""
+    try:
+        page, img = urlsplit(str(side.get("url") or "")), urlsplit(str(side.get("image_url") or ""))
+        page_host, img_host = page.hostname, img.hostname
+    except ValueError:
+        return False
+    return (page.scheme in ("http", "https") and img.scheme in ("http", "https") and bool(page_host)
+            and img_host == page_host and img.path.startswith("/cdn/shop/"))
+
+
+def side_ok(side: Any, source: Optional[str]) -> bool:
+    """May this (non-partner) side go to a model vendor under the Shopify terms?"""
+    if not isinstance(side, Mapping):
+        return False
+    if source in SELF_DECLARED_SHOPIFY:
+        return True
+    if source == "pivota_catalog":
+        return own_host_shopify_image(side)
+    if source is None:  # no declared source: the offline truth set and the latency run
+        return jg.shopify_listing(side)
+    return False
+
+
 def source_terms_ok(view: Mapping[str, Any]) -> bool:
     """May this pair go to a model vendor? A partner_input ANCHOR as product text with a title,
-    against a candidate that reads as a Shopify listing on its own; otherwise both sides Shopify
-    listings. A partner_input candidate never."""
+    against a candidate that passes the Shopify rule on its own; otherwise both sides pass it. A
+    partner_input candidate never."""
     sources = _sources(view)
     if sources.get("b") == PARTNER_SOURCE:  # only the anchor can be partner text
         return False
     if sources.get("a") == PARTNER_SOURCE:
         if not _partner_text_side_ok(view.get("a")):
             return False
-        return jg.shopify_listing(view.get("b") or {})
-    return jg.shopify_pair(view)
+        return side_ok(view.get("b"), sources.get("b"))
+    return side_ok(view.get("a"), sources.get("a")) and side_ok(view.get("b"), sources.get("b"))
 
 
 # --- the async agent --------------------------------------------------------------------------
@@ -371,6 +568,10 @@ class AgentTimeout(RuntimeError):
 
 class AgentHTTPError(RuntimeError):
     """The model endpoint answered with a status other than 200. Never retried."""
+
+
+class PromptTooLong(lj.AnswerError):
+    """The pair's fenced body would pass the fence's cap (and be cut mid-JSON)."""
 
 
 async def vertex_post_async(model: str, request: Dict[str, Any], timeout_s: float, *,
@@ -417,6 +618,8 @@ class AsyncGeminiAgent:
         view = model_view(view)
         if not source_terms_ok(view):
             raise jg.SourceNotAllowed("a listing is not from a source whose terms allow a model vendor")
+        if not prompt_fits(view):
+            raise PromptTooLong("the pair does not fit the product-data fence")
         remaining = deadline - self._clock()
         if remaining <= 0:
             raise AgentTimeout("no time left")
@@ -531,18 +734,11 @@ class RequestJudge:
 
     async def _ask(self, agent: AsyncAgent, view: Mapping[str, Any], deadline: float,
                    on_post: Callable[[], None]):
-        """One agent call inside a process slot; waiting for the slot is bounded by the deadline."""
-        slots = process_slots()
-        try:
-            await asyncio.wait_for(slots.acquire(), timeout=max(0.0, deadline - self._clock()))
-        except asyncio.TimeoutError:
-            return None, AgentTimeout("no process slot before the deadline")
+        """One agent call (its slot is held by the pair, see run)."""
         try:
             return await agent(view, deadline=deadline, on_post=on_post), None
         except Exception as exc:  # an agent error: the pair is not shown
             return None, exc
-        finally:
-            slots.release()
 
     async def run(self, views: Sequence[Mapping[str, Any]], *, deadline_ms: Optional[int] = None,
                   deadline: Optional[float] = None) -> Dict[str, Any]:
@@ -551,7 +747,9 @@ class RequestJudge:
         deadline_ms). Returns {results, deadline_hit, stages_ms, calls}; results are in view order,
         each {index, verdict, reasons, fields, grain, elapsed_ms}; calls counts posts made."""
         start = self._clock()
-        views = [model_view(v) if isinstance(v, Mapping) else v for v in views]
+        # the rules read the full (allow-listed, cleaned) partner text; the agents the capped view
+        views = [rules_view(v) if isinstance(v, Mapping) else v for v in views]
+        mviews = [model_view(v) if isinstance(v, Mapping) else v for v in views]
         if deadline is None:
             if deadline_ms is None:
                 raise ValueError("run needs deadline_ms or deadline")
@@ -560,6 +758,8 @@ class RequestJudge:
         fields: List[Dict[str, str]] = [{} for _ in views]
         partner = [isinstance(v, Mapping) and is_partner_anchor(v) for v in views]
         view_versions = [PARTNER_VIEW_VERSION if p else VIEW_VERSION for p in partner]
+        truncated = [bool(p) and isinstance(v.get("a"), Mapping) and partner_text_truncated(v["a"])
+                     for p, v in zip(partner, views)]
         calls = [0]
 
         def posted() -> None:
@@ -586,6 +786,8 @@ class RequestJudge:
                 finish(i, out["verdict"], out["reasons"])
             elif not source_terms_ok(view):
                 finish(i, "not_shown", [REASON_SOURCE_TERMS])
+            elif not prompt_fits(mviews[i]):
+                finish(i, "not_shown", [REASON_PROMPT_TOO_LONG])
             else:
                 to_agents.append(i)
         rules_done = self._clock()
@@ -594,25 +796,49 @@ class RequestJudge:
         sem = asyncio.Semaphore(self.max_concurrency)
         timed_out: List[int] = []
 
+        pool = process_slots()
+        need = pool.need(CALLS_PER_PAIR)
+
         async def one(i: int) -> None:
-            view = views[i]
+            mview = mviews[i]
             async with sem:
-                (m, m_err), (s, s_err) = await asyncio.gather(
-                    self._ask(self.matcher, view, deadline, posted), self._ask(self.sceptic, view, deadline, posted))
+                # both roles' slots at once, or none: a pair never holds one and pays for a lone call
+                if not await pool.acquire(need, deadline - self._clock()):
+                    timed_out.append(i)
+                    finish(i, "not_shown", [REASON_DEADLINE])
+                    return
+                try:
+                    if not call_budget().take(CALLS_PER_PAIR):
+                        finish(i, "not_shown", [REASON_BUDGET])
+                        return
+                    (m, m_err), (s, s_err) = await asyncio.gather(
+                        self._ask(self.matcher, mview, deadline, posted),
+                        self._ask(self.sceptic, mview, deadline, posted))
+                finally:
+                    pool.release(need)
             if isinstance(m_err, AgentTimeout) or isinstance(s_err, AgentTimeout):
                 timed_out.append(i)
                 finish(i, "not_shown", [REASON_DEADLINE])
                 return
-            out = lj.judge(view, _replay(m, m_err), _replay(s, s_err))
-            finish(i, *cap_without_image_gate(out["verdict"], out["reasons"]))
+            out = lj.judge(views[i], _replay(m, m_err), _replay(s, s_err))
+            verdict, reasons = cap_without_image_gate(out["verdict"], out["reasons"])
+            if truncated[i]:  # the model read less than the rules did: likely at most
+                verdict = "not_shown" if verdict == "not_shown" else "likely"
+                reasons = sorted(set(reasons) | {REASON_PARTNER_TRUNCATED})
+            finish(i, verdict, reasons)
 
         tasks = {i: asyncio.create_task(one(i)) for i in to_agents}
         pending: set = set()
+        done: set = set()
         if tasks:
-            done, pending = await asyncio.wait(tasks.values(), timeout=max(0.0, deadline - self._clock()))
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                done, pending = await asyncio.wait(tasks.values(), timeout=max(0.0, deadline - self._clock()))
+            finally:  # also on an outer cancel: no pair task is ever left running
+                left = [t for t in tasks.values() if not t.done()]
+                for t in left:
+                    t.cancel()
+                if left:
+                    await asyncio.gather(*left, return_exceptions=True)
             for t in done:  # retrieve every failure, so asyncio never reports one as unretrieved
                 exc = t.exception()
                 if exc is not None:
@@ -630,6 +856,7 @@ class RequestJudge:
             "deadline_hit": bool(pending) or bool(timed_out),
             "calls": calls[0],
             "partner_anchor_pairs": sum(partner),
+            "by_view_version": {VIEW_VERSION: len(views) - sum(partner), PARTNER_VIEW_VERSION: sum(partner)},
             "stages_ms": {"rules_ms": int(round((rules_done - start) * 1000)),
                           "agents_ms": int(round((end - rules_done) * 1000)),
                           "total_ms": int(round((end - start) * 1000))},
@@ -651,6 +878,7 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
             "judge_version": JUDGE_VERSION,
             "models": dict(models), "pairs": len(run.get("results") or []), "calls": run.get("calls", 0),
             "partner_anchor_pairs": int(run.get("partner_anchor_pairs") or 0),
+            "by_view_version": dict(run.get("by_view_version") or {}),
             "by_verdict": by_verdict, "by_reason": dict(sorted(by_reason.items())),
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}
     logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))
