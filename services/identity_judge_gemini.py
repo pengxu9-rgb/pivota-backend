@@ -1,7 +1,9 @@
 """A Gemini model as the matcher or the sceptic of the live judge (services/identity_live_judge.py).
 
-OFFLINE RUNS ONLY (scripts/ops/run_identity_judge_offline.py). Nothing on a request path imports
-this module, and the judge's rules stay in charge: vetoes run before any agent, the verifier drops
+GeminiAgent is for OFFLINE RUNS ONLY (scripts/ops/run_identity_judge_offline.py). The request
+path's async agent (services/identity_request_judge.AsyncGeminiAgent) reuses this module's request
+building, response reading and source rule, never GeminiAgent itself, its retries or its defaults.
+The judge's rules stay in charge: vetoes run before any agent, the verifier drops
 an answer that cites a field its input does not have, and grounding stops an agent from creating
 agreement the text does not show. A model can therefore hold a pair back or leave it at likely; it
 can never confirm a size, shade or price the listings do not state.

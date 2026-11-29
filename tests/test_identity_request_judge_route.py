@@ -1,0 +1,337 @@
+"""`POST /internal/identity/v1/judge` (routes/identity_request_judge.py), through the real app.
+
+The real get_agent_context and the real service-caller check (only the key/agent lookups and the
+rate/quota counters are stubbed, as in tests/test_agent_internal_merchant_facts.py on be#2969), the
+real body validation, the real runner and the real rules. The agents are fakes, or the real async
+agent on a fake transport: no socket is opened and no model is called.
+Synthetic data only: placeholder brands and .invalid hosts."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any, Dict, Optional
+
+import httpx
+import pytest
+
+import routes.agent_auth as agent_auth
+from main import app
+from routes import identity_request_judge as route
+from services import identity_request_judge as rj
+
+PATH = route.PATH
+
+GATEWAY_KEY = "ak_live_" + "1d" * 32
+PARTNER_KEY = "ak_live_" + "6e" * 32
+GATEWAY_AGENT = "agent_gateway_identity_judge_test"
+PARTNER_AGENT = "agent_identity_judge_partner"
+AGENTS: Dict[str, Dict[str, Any]] = {
+    GATEWAY_AGENT: {"agent_id": GATEWAY_AGENT, "agent_name": "Gateway", "is_active": True},
+    PARTNER_AGENT: {"agent_id": PARTNER_AGENT, "agent_name": "Partner", "is_active": True},
+}
+KEYS = {GATEWAY_KEY: GATEWAY_AGENT, PARTNER_KEY: PARTNER_AGENT}
+
+SENTINEL_TITLE = "Sentinelword Glow Serum 30ml"
+SENTINEL_HOST = "sentinelhost-a.invalid"
+
+
+def listing(title="Glow Serum 30ml", host="store-a.invalid", **kw) -> Dict[str, Any]:
+    out = {"source": "shopify_door", "host": host, "url": f"https://{host}/products/p", "title": title,
+           "variant_title": None, "brand": "Brand Alpha", "price": 20, "currency": "USD",
+           "image_url": f"https://{host}/cdn/shop/files/p.jpg", "gtin": None, "product_id": "gid-1",
+           "variant_id": "gid-2"}
+    out.update(kw)
+    return out
+
+
+def body(**kw) -> Dict[str, Any]:
+    out = {"request_id": "req-1", "market": "US", "deadline_ms": 1500,
+           "anchor": listing(source="partner_input"),
+           "candidates": [listing(host="store-b.invalid", price=22),
+                          listing("Glow Serum 50ml", host="store-c.invalid")]}
+    out.update(kw)
+    return out
+
+
+def ok_answer():
+    return {"same": True, "fields": {"brand": "agree", "line": "agree", "size": "agree",
+                                     "shade": "not_applicable", "form": "agree"},
+            "cites": ["a.title", "b.title"]}
+
+
+class FakeAgent:
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, view, *, deadline):
+        self.calls.append(view)
+        return ok_answer()
+
+
+@pytest.fixture()
+def agents(monkeypatch):
+    m, s = FakeAgent(), FakeAgent()
+    made = []
+
+    def make():
+        made.append(1)
+        return rj.RequestJudge(m, s, matcher_model="gemini-test-m", sceptic_model="gemini-test-s")
+
+    monkeypatch.setattr(route, "_make_judge", make)
+    return {"matcher": m, "sceptic": s, "made": made}
+
+
+@pytest.fixture()
+async def client(monkeypatch: pytest.MonkeyPatch):
+    async def get_agent_by_key(api_key, metrics_out=None):
+        agent_id = KEYS.get(api_key)
+        return dict(AGENTS[agent_id]) if agent_id else None
+
+    async def rate(agent_id, rate_limit=None):
+        return True, 1, 60
+
+    async def quota(agent_id, daily_quota=None):
+        return True, 1, 1000
+
+    async def stats(agent_id, increment_requests=1, **_):
+        return None
+
+    monkeypatch.setattr(agent_auth, "get_agent_by_key", get_agent_by_key)
+    monkeypatch.setattr(agent_auth, "check_rate_limit", rate)
+    monkeypatch.setattr(agent_auth, "check_daily_quota", quota)
+    monkeypatch.setattr(agent_auth, "update_agent_stats", stats)
+    monkeypatch.setenv("ISSUING_ASSERTION_VOUCHER_AGENT_IDS", GATEWAY_AGENT)
+    monkeypatch.setenv(rj.MODE_ENV, "shadow")
+    monkeypatch.delenv(rj.MATCHER_MODEL_ENV, raising=False)
+    monkeypatch.delenv(rj.SCEPTIC_MODEL_ENV, raising=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+async def post(client, payload: Any, *, key: Optional[str] = GATEWAY_KEY, raw: Optional[bytes] = None, **headers):
+    out = {"Content-Type": "application/json", **headers}
+    if key is not None:
+        out["X-API-Key"] = key
+    return await client.post(PATH, content=raw if raw is not None else json.dumps(payload).encode(), headers=out)
+
+
+def refusal(res) -> Dict[str, Any]:
+    """The route's own content. The app's error middleware wraps a 4xx/5xx; the route's content is `detail`."""
+    b = res.json()
+    return b["detail"] if isinstance(b, dict) and isinstance(b.get("detail"), dict) else b
+
+
+# --- registration and auth --------------------------------------------------------------------
+
+def test_the_route_is_registered_with_the_agent_auth_dependency():
+    methods = {m for r in app.routes if getattr(r, "path", None) == PATH for m in getattr(r, "methods", ())}
+    assert methods == {"POST"}
+    deps = [d.call for r in app.routes if getattr(r, "path", None) == PATH for d in r.dependant.dependencies]
+    assert agent_auth.get_agent_context in deps
+
+
+async def test_no_key_is_401(client, agents):
+    res = await post(client, body(), key=None)
+    assert res.status_code == 401 and agents["made"] == []
+
+
+async def test_an_unknown_key_is_refused(client, agents):
+    res = await post(client, body(), key="ak_live_" + "99" * 32)
+    assert res.status_code in (401, 403) and agents["made"] == []
+
+
+async def test_an_agent_that_is_not_a_pivota_service_is_403(client, agents):
+    res = await post(client, body(), key=PARTNER_KEY)
+    assert (res.status_code, refusal(res)) == (403, {"error": "service_caller_required"})
+    assert agents["made"] == [] and agents["matcher"].calls == []
+
+
+# --- the switch -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", [None, "", "off", "OFF", "1", "true", "enabled"])
+async def test_off_is_404_before_the_body_is_read(client, agents, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(rj.MODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rj.MODE_ENV, value)
+    for raw in (None, b"{not json"):
+        res = await post(client, body(), raw=raw)
+        assert (res.status_code, refusal(res)) == (404, {"error": "judge_off"})
+    assert agents["made"] == []
+
+
+@pytest.mark.parametrize("value,mode", [("shadow", "shadow"), ("on", "on"), (" On ", "on")])
+async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monkeypatch, value, mode):
+    monkeypatch.setenv(rj.MODE_ENV, value)
+    res = await post(client, body())
+    assert res.status_code == 200
+    out = res.json()
+    assert set(out) == {"judge_version", "models", "prompt_versions", "mode", "deadline_hit", "results"}
+    assert out["mode"] == mode and out["deadline_hit"] is False and out["judge_version"] == rj.JUDGE_VERSION
+    assert out["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
+    assert out["prompt_versions"] == {"matcher": "p1", "sceptic": "p2"}
+    r0, r1 = out["results"]
+    assert set(r0) == {"index", "verdict", "reasons", "fields", "grain", "elapsed_ms"}
+    assert (r0["index"], r0["verdict"], r0["grain"]) == (0, "confirmed", "variant")
+    assert (r1["index"], r1["verdict"], r1["reasons"]) == (1, "not_shown", ["veto:size"])
+    assert len(agents["matcher"].calls) == 1  # the vetoed candidate made no call
+
+
+async def test_the_mode_is_read_per_call(client, agents, monkeypatch):
+    monkeypatch.setenv(rj.MODE_ENV, "off")
+    assert (await post(client, body())).status_code == 404
+    monkeypatch.setenv(rj.MODE_ENV, "on")
+    assert (await post(client, body())).json()["mode"] == "on"
+
+
+async def test_the_agents_see_the_listing_fields_the_judge_reads(client, agents):
+    await post(client, body())
+    v = agents["matcher"].calls[0]
+    assert v["pair_id"] == "req-1#0"
+    assert set(v["a"]) == {"host", "url", "title", "variant_title", "brand", "price", "currency", "image_url"}
+    assert v["a"]["host"] == "store-a.invalid" and v["b"]["host"] == "store-b.invalid" and v["b"]["price"] == 22
+
+
+async def test_a_non_shopify_candidate_is_source_terms_and_makes_no_call(client, agents):
+    plain = listing(host="store-d.invalid", source="pivota_catalog", url="https://store-d.invalid/p",
+                    image_url="https://img.store-d.invalid/p.jpg")
+    res = await post(client, body(candidates=[plain]))
+    assert res.json()["results"][0]["reasons"] == ["source_terms"] and agents["matcher"].calls == []
+
+
+async def test_equal_models_answer_judge_misconfigured(client, monkeypatch):
+    monkeypatch.setenv(rj.MATCHER_MODEL_ENV, "gemini-3.8-flash")  # the sceptic's default
+    res = await post(client, body())
+    assert (res.status_code, refusal(res)) == (503, {"error": "judge_misconfigured"})
+
+
+async def test_the_real_agents_use_the_request_path_models(client, monkeypatch):
+    seen = []
+
+    async def fake_post(model, request, timeout_s):
+        seen.append((model, timeout_s))
+        return {"modelVersion": model, "candidates": [
+            {"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(ok_answer())}]}}]}
+
+    monkeypatch.setattr(rj, "vertex_post_async", fake_post)
+    res = await post(client, body(deadline_ms=99999))
+    assert res.json()["results"][0]["verdict"] == "confirmed"
+    assert sorted(m for m, _ in seen) == ["gemini-3.8-flash", "gemini-4-hydrogen"]
+    assert all(0 < t <= rj.MAX_DEADLINE_MS / 1000 for _, t in seen)  # the server cap
+
+
+# --- the body ---------------------------------------------------------------------------------
+
+def _with(path, value):
+    b = body()
+    target = b
+    for p in path[:-1]:
+        target = target[p]
+    if value is KeyError:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return b
+
+
+@pytest.mark.parametrize("payload", [
+    _with(("request_id",), KeyError),
+    _with(("request_id",), ""),
+    _with(("request_id",), 7),
+    _with(("market",), "us"),
+    _with(("market",), "USA"),
+    _with(("market",), None),
+    _with(("deadline_ms",), 0),
+    _with(("deadline_ms",), "1500"),
+    _with(("deadline_ms",), 1.5),
+    _with(("deadline_ms",), True),
+    _with(("candidates",), []),
+    _with(("candidates",), [listing()] * 9),
+    _with(("anchor",), "a listing"),
+    _with(("anchor", "title"), "x" * 2001),
+    _with(("anchor", "title"), 12),
+    _with(("anchor", "title"), None),
+    _with(("anchor", "host"), KeyError),
+    _with(("anchor", "source"), "somewhere_else"),
+    _with(("anchor", "brand"), ["Brand Alpha"]),
+    _with(("anchor", "price"), "20"),
+    _with(("anchor", "price"), True),
+    _with(("anchor", "gtin"), "1" * 2001),
+    _with(("anchor", "colour"), "red"),
+    _with(("extra",), 1),
+    [body()],
+])
+async def test_a_malformed_body_is_400_and_never_judged(client, agents, payload):
+    res = await post(client, payload)
+    got = refusal(res)
+    assert res.status_code == 400 and got["error"] == "invalid_body"
+    assert agents["made"] == []
+
+
+@pytest.mark.parametrize("raw", [
+    b"{not json",
+    b"",
+    json.dumps(body()).replace('"Glow Serum 30ml"', '"Glow \\ud800 Serum"', 1).encode(),  # a lone surrogate
+    json.dumps(body()).replace('"price": 22', '"price": NaN', 1).encode(),
+    json.dumps(body()).replace('"price": 22', '"price": Infinity', 1).encode(),
+])
+async def test_a_body_json_cannot_carry_cleanly_is_400(client, agents, raw):
+    res = await post(client, None, raw=raw)
+    assert res.status_code == 400 and refusal(res)["error"] == "invalid_body"
+    assert agents["made"] == []
+
+
+async def test_a_refusal_names_locations_never_values(client, agents):
+    res = await post(client, _with(("anchor", "title"), "Sentinelword " + "x" * 2001))
+    text = res.text
+    assert res.status_code == 400 and "Sentinelword" not in text
+    assert {"loc": "anchor.title", "type": "string_too_long"} in refusal(res)["fields"]
+
+
+async def test_an_oversize_request_is_413(client, agents):
+    res = await post(client, body(), **{"Content-Length": str(route.MAX_REQUEST_BYTES + 1)})
+    assert (res.status_code, refusal(res)) == (413, {"error": "payload_too_large"})
+    assert agents["made"] == []
+
+
+async def test_eight_candidates_and_a_2000_character_title_are_accepted(client, agents):
+    res = await post(client, body(candidates=[listing(host=f"s{i}.invalid", title="Glow Serum 30ml " + "y" * 1984)
+                                              for i in range(8)]))
+    assert res.status_code == 200 and len(res.json()["results"]) == 8
+
+
+# --- the log line -----------------------------------------------------------------------------
+
+async def test_one_log_line_per_call_without_listing_text(client, agents, caplog):
+    b = body(anchor=listing(SENTINEL_TITLE, host=SENTINEL_HOST, price=31.17, variant_title="Sentinelvariant"),
+             candidates=[listing(SENTINEL_TITLE, host="sentinelhost-b.invalid", price=33.33)])
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await post(client, b)
+    assert res.status_code == 200
+    lines = [r for r in caplog.records if r.name == rj.logger.name]
+    assert len(lines) == 1
+    msg = lines[0].getMessage()
+    for text in ("Sentinelword", "sentinelhost", "Sentinelvariant", "31.17", "33.33", "https://", "gid-"):
+        assert text not in msg
+    line = json.loads(msg)
+    assert line["event"] == "identity_request_judge" and line["request_id"] == "req-1" and line["mode"] == "shadow"
+    assert line["by_verdict"] == {"confirmed": 1, "likely": 0, "not_shown": 0}
+    assert line["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
+    assert set(line["stages_ms"]) == {"parse_ms", "rules_ms", "agents_ms", "total_ms"}
+    assert line["deadline_hit"] is False
+
+
+async def test_a_slow_judge_answers_inside_the_deadline(client, monkeypatch):
+    class Slow:
+        async def __call__(self, view, *, deadline):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
+        Slow(), Slow(), matcher_model="gemini-test-m", sceptic_model="gemini-test-s"))
+    res = await asyncio.wait_for(post(client, body(deadline_ms=150)), 3)
+    out = res.json()
+    assert out["deadline_hit"] is True and out["results"][0]["reasons"] == ["deadline"]
+    assert out["results"][1]["reasons"] == ["veto:size"]

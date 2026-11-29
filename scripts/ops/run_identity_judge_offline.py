@@ -16,6 +16,14 @@ Agents:
                    tokens) so the run can be replayed with replay:FILE at no cost.
 `prompts` writes the model prompts for one role.
 
+LATENCY: `latency` runs the truth set through the REQUEST-PATH runner (services/identity_request_judge:
+async agents with no retry, the matcher and the sceptic in parallel, pairs under the same semaphore,
+each batch of up to 8 pairs under the same deadline as one gateway request) and records every pair's
+elapsed ms, verdict and reasons, with p50/p95 per pair and per batch. Models are the request path's
+(gemini-4-hydrogen matcher, gemini-3.8-flash sceptic, or IDENTITY_REQUEST_JUDGE_*_MODEL, or
+--matcher-model/--sceptic-model; equal models are refused). It CALLS VERTEX for every pair it keeps
+(Shopify pairs only): run it only on the owner's go.
+
 EVALUATION ONLY: --agents-only skips the vetoes, so the agents (verifier and grounding still on)
 are scored on pairs the rules would have ended; --only-vetoed keeps just those pairs. Every verdict
 row then carries mode "agents_only" and the vetoes it skipped; such a run measures the agents and
@@ -28,13 +36,16 @@ repository (identity_truth_set.write_jsonl refuses otherwise). It prints counts 
   python3 -m scripts.ops.run_identity_judge_offline run --truth T --matcher replay:DIR/answers.jsonl --sceptic replay:DIR/answers.jsonl --out V
   python3 -m scripts.ops.run_identity_judge_offline run --truth T --matcher gemini --sceptic gemini --record DIR/answers.jsonl --out V
   python3 -m scripts.ops.run_identity_judge_offline prompts --truth T --role sceptic --out DIR/prompts.jsonl
+  python3 -m scripts.ops.run_identity_judge_offline latency --truth T --out DIR/latency.jsonl [--deadline-ms 2500] [--concurrency 8]
 
-`run` exits 0 when the gate passes, 1 when it fails, 2 on a refusal.
+`run` exits 0 when the gate passes, 1 when it fails, 2 on a refusal; `latency` exits 0 when it ran,
+2 on a refusal.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -93,8 +104,61 @@ def _answers_by_label(pairs: List[ts.TruthPair], records: List[Dict[str, Any]]) 
     return {k: dict(sorted(v.items())) for k, v in sorted(out.items())}
 
 
-def main(argv: Optional[List[str]] = None, *, post: Any = None) -> int:
-    """`post` stands in for the Gemini transport in tests; a real run uses services/vertex_gemini."""
+def _latency_summary(ms: List[int]) -> Dict[str, Any]:
+    from services import identity_request_judge as rj
+
+    return {"n": len(ms), "p50": rj.percentile(ms, 50), "p95": rj.percentile(ms, 95),
+            "max": max(ms) if ms else None}
+
+
+def _latency(args: argparse.Namespace, pairs: List[ts.TruthPair], views: List[Dict[str, Any]],
+             request_judge: Any) -> int:
+    """The truth set through the request-path runner, in batches of --batch pairs, one after another
+    (each batch is one gateway request). Writes one row per pair: ids, verdict, reasons, timings."""
+    from services import identity_judge_gemini as jg
+    from services import identity_request_judge as rj
+
+    if args.deadline_ms < 1 or args.batch < 1 or args.batch > rj.MAX_CANDIDATES:
+        raise ValueError(f"--deadline-ms must be at least 1 and --batch 1..{rj.MAX_CANDIDATES}")
+    if args.concurrency is not None and not 1 <= args.concurrency <= rj.MAX_CONCURRENCY:
+        raise ValueError(f"--concurrency must be 1..{rj.MAX_CONCURRENCY}")
+    keep = [i for i, v in enumerate(views) if jg.shopify_pair(v)]
+    left_out = len(views) - len(keep)
+    pairs, views = [pairs[i] for i in keep], [views[i] for i in keep]
+    if args.max_pairs is not None:
+        pairs, views = pairs[:args.max_pairs], views[:args.max_pairs]
+    if not views:
+        raise ValueError("no pairs left to time")
+    ts.write_jsonl(args.out, [])  # refuse a repo path BEFORE any call is paid for
+    judge = request_judge or rj.RequestJudge.from_env(
+        matcher_model=args.matcher_model, sceptic_model=args.sceptic_model, max_concurrency=args.concurrency)
+    batches = [views[i:i + args.batch] for i in range(0, len(views), args.batch)]
+
+    async def go() -> List[Dict[str, Any]]:
+        return [await judge.run(b, deadline_ms=args.deadline_ms) for b in batches]
+
+    runs = asyncio.run(go())
+    rows: List[Dict[str, Any]] = []
+    for n, (batch, run) in enumerate(zip(batches, runs)):
+        for view, r in zip(batch, run["results"]):
+            rows.append({"pair_id": view["pair_id"], "batch": n, "verdict": r["verdict"], "reasons": r["reasons"],
+                         "grain": r["grain"], "elapsed_ms": r["elapsed_ms"], "batch_deadline_hit": run["deadline_hit"]})
+    written = ts.write_jsonl(args.out, rows)
+    verdicts = {str(r["pair_id"]): r["verdict"] for r in rows}
+    _print({"judge_offline": "latency", "judge": rj.JUDGE_VERSION, "models": judge.models,
+            "prompt_versions": judge.prompt_versions, "deadline_ms": rj.effective_deadline_ms(args.deadline_ms),
+            "concurrency": judge.max_concurrency, "batch": args.batch, "batches": len(batches),
+            "written": written, "left_out_by_source": left_out,
+            "pair_ms": _latency_summary([r["elapsed_ms"] for r in rows]),
+            "batch_ms": _latency_summary([run["stages_ms"]["total_ms"] for run in runs]),
+            "deadline_hit_batches": sum(bool(run["deadline_hit"]) for run in runs),
+            "reasons": lj.reason_counts(rows), "score": ts.score(pairs, verdicts)})
+    return 0
+
+
+def main(argv: Optional[List[str]] = None, *, post: Any = None, request_judge: Any = None) -> int:
+    """`post` stands in for the Gemini transport in tests; a real run uses services/vertex_gemini.
+    `request_judge` stands in for the request-path judge of `latency` (fake agents in tests)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
@@ -116,6 +180,15 @@ def main(argv: Optional[List[str]] = None, *, post: Any = None) -> int:
     p.add_argument("--truth", required=True)
     p.add_argument("--role", required=True, choices=lj.ROLES)
     p.add_argument("--out", required=True)
+    lt = sub.add_parser("latency", help="time the request-path runner over the truth set (CALLS VERTEX)")
+    lt.add_argument("--truth", required=True)
+    lt.add_argument("--out", required=True, help="per-pair timings, JSON lines (outside the repo)")
+    lt.add_argument("--deadline-ms", type=int, default=2500, help="per batch, as a gateway request (server cap 2500)")
+    lt.add_argument("--concurrency", type=int, help="pairs at once (default: IDENTITY_REQUEST_JUDGE_CONCURRENCY or 8)")
+    lt.add_argument("--batch", type=int, default=8, help="pairs per request, 1..8")
+    lt.add_argument("--max-pairs", type=int, help="time at most this many pairs (after the source filter)")
+    lt.add_argument("--matcher-model")
+    lt.add_argument("--sceptic-model")
     args = ap.parse_args(argv)
 
     try:
@@ -126,6 +199,10 @@ def main(argv: Optional[List[str]] = None, *, post: Any = None) -> int:
                                            "prompt": lj.build_agent_prompt(args.role, v)} for v in views))
             _print({"judge_offline": "prompts", "role": args.role, "written": n})
             return 0
+        if args.cmd == "latency":
+            if args.max_pairs is not None and args.max_pairs < 1:
+                raise ValueError("--max-pairs must be at least 1")
+            return _latency(args, pairs, views, request_judge)
         uses_model = _is_model(args.matcher) or _is_model(args.sceptic)
         if uses_model and not args.record:
             raise ValueError("a gemini agent needs --record FILE (every call is kept for replay)")
