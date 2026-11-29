@@ -182,7 +182,8 @@ async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monke
     assert out["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
     assert out["prompt_versions"] == {"matcher": "p1", "sceptic": "p2"}
     r0, r1 = out["results"]
-    assert set(r0) == {"index", "verdict", "reasons", "fields", "grain", "elapsed_ms"}
+    assert set(r0) == {"index", "verdict", "reasons", "fields", "grain", "view_version", "elapsed_ms"}
+    assert r0["view_version"] == "ts1"
     assert (r0["index"], r0["verdict"], r0["reasons"], r0["grain"]) == (0, "likely", ["unknown:image"], "variant")
     assert (r1["index"], r1["verdict"], r1["reasons"]) == (1, "not_shown", ["veto:size"])
     assert len(agents["matcher"].calls) == 1  # the vetoed candidate made no call
@@ -376,10 +377,24 @@ async def test_a_streamed_body_over_the_cap_without_a_length_is_413(client, agen
     assert agents["made"] == []
 
 
-async def test_a_partner_input_anchor_is_source_terms_and_makes_no_call(client, agents):
-    res = await post(client, body(anchor=listing(source="partner_input")))
-    assert [r["reasons"] for r in res.json()["results"]] == [["source_terms"], ["veto:size"]]
-    assert agents["matcher"].calls == [] and agents["sceptic"].calls == []
+async def test_a_partner_input_anchor_is_judged_as_product_text_only(client, agents, caplog):
+    anchor = listing(source="partner_input", host="partner-shop.invalid", title="Sentinelpartner Glow Serum 30ml",
+                     variant_title="Sentinelshade", price=19.5, gtin="00012345678905")
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await post(client, body(anchor=anchor))
+    r0, r1 = res.json()["results"]
+    assert (r0["verdict"], r0["view_version"]) == ("likely", "pa1") and "unknown:price" in r0["reasons"]
+    assert r1["reasons"] == ["veto:size"]
+    seen = agents["matcher"].calls[0]["a"]
+    assert seen == {"brand": "Brand Alpha", "title": "Sentinelpartner Glow Serum 30ml", "variant_title": "Sentinelshade"}
+    line = json.loads([x for x in caplog.records if x.name == rj.logger.name][0].getMessage())
+    assert line["partner_anchor_pairs"] == 2
+    assert "Sentinel" not in json.dumps(line) and "partner-shop" not in json.dumps(line)
+
+
+async def test_a_partner_input_candidate_is_source_terms(client, agents):
+    res = await post(client, body(candidates=[listing(host="store-b.invalid", source="partner_input")]))
+    assert res.json()["results"][0]["reasons"] == ["source_terms"] and agents["matcher"].calls == []
 
 
 @pytest.mark.parametrize("source", ["pivota_catalog", "shopify_global_catalog", "shopify_door"])

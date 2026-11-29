@@ -3,8 +3,10 @@
 ADR-032 Amendment 1 items 1 and 9 and Amendment 2. The engine is services/identity_request_judge:
 for each candidate against the anchor, the normaliser and every veto first (a vetoed pair makes no
 model call), then a matcher and a sceptic on two different models, in parallel, under the
-request's deadline. A pair with a listing declared `partner_input`, or whose listings are not both
-Shopify listings, is never sent to a model vendor (not_shown, reason `source_terms`). No image is
+request's deadline. A listing declared `partner_input` is sent as product text only (brand, title,
+variant title; owner 2026-11-29) and only as the anchor, against a candidate that reads as a Shopify
+listing; any other pair needs both listings to read as Shopify listings. Anything else is never
+sent to a model vendor (not_shown, reason `source_terms`). No image is
 read yet, so nothing is `confirmed` on this path: a confirmed pair is capped at `likely` with reason
 `unknown:image` (Amendment 1 items 1 and 2).
 
@@ -39,8 +41,11 @@ Response 200:
      "mode": "shadow" | "on", "deadline_hit": bool,
      "results": [{"index", "verdict": "confirmed" | "likely" | "not_shown", "reasons": [str],
                   "fields": {brand, line, size, shade, form, price: agree|differ|unknown|not_applicable},
-                  "grain": "variant" | "family", "elapsed_ms": int}]}
-    `index` is the candidate's position in `candidates`.
+                  "grain": "variant" | "family", "view_version": "ts1" | "pa1", "elapsed_ms": int}]}
+    `index` is the candidate's position in `candidates`. `view_version` names the prompt view: ts1
+    is the truth set's shape (the offline prompt byte for byte), pa1 a `partner_input` anchor sent
+    as product text only with the partner notice (services/identity_request_judge). The log line
+    counts `partner_anchor_pairs` and never carries partner text.
 
 Refusals (the app's error middleware wraps a 4xx/5xx body; the route's own content is `detail`):
     401 / 403 {"error": "service_caller_required"}
