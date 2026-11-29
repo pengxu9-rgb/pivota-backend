@@ -6,7 +6,7 @@
 
 ## Amendment 2 (owner, 2026-11-29): a seller found live is gated in the request
 
-*Decided by the owner on 2026-11-29. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2.*
+*Decided by the owner on 2026-11-29. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2, ADR-034 Amendment 2.*
 
 1. **What gates a seller found live.** A seller that a lane returns in a request is shown only when a served tier already covers it for that brand and market, or an admission record for it passed Amendment 1's live checks in that same request.
    - The lane module checks this before the answer is built. It does so whenever ADR-031's `LIVE_LANE_SERVE` is `on`, whatever the mode of `SELLER_ADMISSION`. `SELLER_ADMISSION_AGENT=on` turns this gate on.
@@ -19,10 +19,10 @@
 4. **Phases 1 to 3 continue** for the writers that store seed, offer and catalog product rows. `enforce_new` still comes before any lane stores a seller a person did not choose, and before affiliate feeds serve.
 5. **The write-back stays out of the guarded tables.** The pointers and match decisions kept after the answer (ADR-031 Amendment 1, item 3; ADR-032 Amendment 1, item 7) go to their own records. A write-back that would create a seed, offer or catalog product row waits for `enforce_new`.
 6. **Text this amendment overrides:**
-   - Amendment 1, item 6's "`enforce_new` is done before any live seller is served": it is now done before any lane stores a seller a person did not choose;
+   - Amendment 1, item 6's bullet on phase 3's link to ADR-031's phase 6, and its "`enforce_new` is done before any live seller is served": it is now done before any lane stores a seller a person did not choose;
    - S6's "This is the whole of `enforce_new`", and S12's row for `SELLER_ADMISSION`, as far as they hold the lane module's check: for a seller found live, that check no longer waits for `enforce_new` (item 1);
    - phase 3's "before any ADR-031 phase serves" and its "this phase must be done before either", for the catalog serving a seller found live only. Affiliate feeds still wait for phase 3 (item 4);
-   - ADR-034's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live: the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on`.
+   - ADR-034's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live: the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on` (ADR-034 Amendment 2).
 
 ## Amendment 1 (owner, 2026-11-26): agents run the checks and admit
 

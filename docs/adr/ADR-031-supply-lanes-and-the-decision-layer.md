@@ -6,7 +6,7 @@
 
 ## Amendment 2 (owner, 2026-11-29): the switch condition and the first sources
 
-*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-032 Amendment 2, ADR-033 Amendment 2.*
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-032 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*
 
 1. **When `LIVE_LANE_SERVE` may be `on`.** Only while ADR-032's `IDENTITY_REQUEST_JUDGE` is on (which needs `IDENTITY_LANE_INTAKE` on, ADR-032 Amendment 1 item 9), and ADR-033's `SELLER_ADMISSION_AGENT` and `SELLER_EXCLUSION` are on.
    - This replaces Amendment 1 item 2's condition that `SELLER_ADMISSION` be at `enforce_new` or above (ADR-033 Amendment 2).
