@@ -64,6 +64,15 @@
 -- with the deciding record's id and origin beside it (the writer needs the origin); seller_may_show is a projection
 -- of it, so the rules have one copy.
 --
+-- EVERY NAME SAYS ITS SCHEMA AND EVERY FUNCTION PINS ITS PATH. A session's pg_temp is searched first for tables AND
+-- types, so an unqualified seller_admissions in a body would read a TEMP TABLE of that name: the gate would find no
+-- exclusion, hold or withdrawal, and "no_served_tier" is not a stop for the live lane. pg_dump's restore loads rows with
+-- an empty search_path, where an unqualified function in a CHECK is not found. Operators follow the path too, which
+-- only the pin covers (and the pin carries into 303's functions when 304's call them). Held by
+-- tests/test_seller_live_admission_names.py and tests/test_seller_live_admission_search_path_postgres.py.
+-- A data-only restore is NOT a full restore: the triggers exist by then and would re-stamp times, so it needs
+-- pg_restore --disable-triggers.
+--
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
 -- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
 --
@@ -81,13 +90,13 @@
 SET LOCAL lock_timeout = '5s';
 
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
-ALTER TABLE seller_admissions ALTER COLUMN origin DROP DEFAULT;
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS checks_stage TEXT;
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ;
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_by TEXT;
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS held_reason TEXT;
-ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 TEXT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
+ALTER TABLE public.seller_admissions ALTER COLUMN origin DROP DEFAULT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS checks_stage TEXT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_by TEXT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_reason TEXT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 TEXT;
 
 -- ── the evidence shape of an agent row ─────────────────────────────────────────────────────────────────
 -- An array of at most 16 objects, each with exactly the keys check, source, read_at and result:
@@ -97,8 +106,9 @@ ALTER TABLE seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 TEX
 --   read_at  an ISO 8601 date or UTC time
 --   result   'pass', 'fail' or 'unreadable'
 -- and 4096 bytes at most as JSON text. The writer builds the items itself and checks the same shape first.
-CREATE OR REPLACE FUNCTION seller_admission_agent_evidence_ok(p_evidence jsonb) RETURNS boolean
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_admission_agent_evidence_ok(p_evidence jsonb) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
     item jsonb;
 BEGIN
@@ -143,85 +153,87 @@ $fn$;
 -- A withdrawn record keeps its seller down (Amendment 2 item 1) unless it is a lifted exclusion (a person allowing
 -- the seller again) or an agent row that only lapsed (withdrawn_by 'agent:expired', which the update trigger allows
 -- only on an expired, unheld agent row). One copy, used by the insert trigger and by seller_may_show_detail.
-CREATE OR REPLACE FUNCTION seller_admission_withdrawal_stays_down(p_tier text, p_withdrawn_by text) RETURNS boolean
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_admission_withdrawal_stays_down(p_tier text, p_withdrawn_by text) RETURNS boolean
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT p_tier IS DISTINCT FROM 'excluded' AND p_withdrawn_by IS DISTINCT FROM 'agent:expired'
 $fn$;
 
 -- ── the CHECKs ─────────────────────────────────────────────────────────────────────────────────────────
 -- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin
     CHECK (origin IN ('person', 'lane_request', 'coverage_gap_check'));
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_tier
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_tier
     CHECK (origin = 'person' OR tier = 'verified_retailer');
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_brand;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_brand
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_brand;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_brand
     CHECK (origin = 'person' OR brand_key <> '*');
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_market;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_market
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_market;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_market
     CHECK (origin = 'person' OR market ~ '^[A-Z]{2}$');
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_person;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_person;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
     CHECK (origin = 'person' OR (owner_go_ref IS NULL AND reviewer IS NULL));
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_merchant_ids;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_merchant_ids
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_merchant_ids;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_merchant_ids
     CHECK (origin = 'person' OR covered_merchant_ids = '{}');
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
     CHECK (origin = 'person' OR decided_at IS NOT NULL);
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided_at_creation;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided_at_creation
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided_at_creation;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided_at_creation
     CHECK (origin = 'person' OR decided_at <= created_at + interval '1 minute');
 
 -- AGENT_ADMISSION_MAX_TTL: interval '720 hours' (30 days), in HOURS: a timestamptz plus '30 days' is calendar days in
 -- the session's time zone, which across a spring-forward is 719 hours and would refuse the writer's 2592000 seconds.
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
     CHECK (origin = 'person' OR (
         expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '720 hours'));
 
 -- LIVE_STAGE_TTL: interval '24 hours' (hours, not '1 day', for the same reason).
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_live_expiry;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_live_expiry
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_live_expiry;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_live_expiry
     CHECK (origin = 'person' OR checks_stage IS DISTINCT FROM 'live'
         OR expires_at <= decided_at + interval '24 hours');
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_checks_stage;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_checks_stage
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_checks_stage;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_checks_stage
     CHECK ((origin = 'person' AND checks_stage IS NULL)
         OR (origin <> 'person' AND checks_stage IS NOT NULL AND checks_stage IN ('live', 'full')));
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_decision_token;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_decision_token
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_decision_token;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_decision_token
     CHECK (decision_token_sha256 IS NULL
         OR (origin <> 'person' AND decision_token_sha256 ~ '^[0-9a-f]{64}$'));
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
-    CHECK (origin = 'person' OR seller_admission_agent_evidence_ok(evidence));
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
+    CHECK (origin = 'person' OR public.seller_admission_agent_evidence_ok(evidence));
 
-ALTER TABLE seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
-ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
+ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
+ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
     CHECK ((held_at IS NULL AND held_by IS NULL AND held_reason IS NULL)
         OR (held_at IS NOT NULL AND held_by IS NOT NULL AND held_reason IS NOT NULL));
 
 -- The key lookups below: every row of one selling domain, live or not.
 CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
-    ON seller_admissions (selling_domain, brand_key, market);
+    ON public.seller_admissions (selling_domain, brand_key, market);
 
 -- ── the triggers ───────────────────────────────────────────────────────────────────────────────────────
 -- BEFORE UPDATE.
-CREATE OR REPLACE FUNCTION seller_admissions_guard_update() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_admissions_guard_update() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 BEGIN
     IF NEW.origin IS DISTINCT FROM OLD.origin THEN
         RAISE EXCEPTION 'seller_admissions.origin never changes (ADR-033 Amendment 1)'
@@ -284,14 +296,15 @@ BEGIN
 END;
 $fn$;
 
-DROP TRIGGER IF EXISTS seller_admissions_guard_update ON seller_admissions;
+DROP TRIGGER IF EXISTS seller_admissions_guard_update ON public.seller_admissions;
 CREATE TRIGGER seller_admissions_guard_update
-    BEFORE UPDATE ON seller_admissions
-    FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_update();
+    BEFORE UPDATE ON public.seller_admissions
+    FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_update();
 
 -- BEFORE INSERT.
-CREATE OR REPLACE FUNCTION seller_admissions_guard_insert() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_admissions_guard_insert() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
     v_now timestamptz;
 BEGIN
@@ -320,16 +333,16 @@ BEGIN
         NEW.expires_at := v_now + (NEW.expires_at - CURRENT_TIMESTAMP);
         NEW.decided_at := v_now;
         NEW.created_at := v_now;
-        IF seller_exclusion_for_row(NEW.selling_domain, NEW.brand_key, NEW.market, NULL) IS NOT NULL THEN
+        IF public.seller_exclusion_for_row(NEW.selling_domain, NEW.brand_key, NEW.market, NULL) IS NOT NULL THEN
             RAISE EXCEPTION 'an agent may not admit a seller a live exclusion covers (ADR-033 S4)'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_while_excluded';
         END IF;
         IF EXISTS (
-            SELECT 1 FROM seller_admissions a
+            SELECT 1 FROM public.seller_admissions a
             WHERE a.selling_domain = NEW.selling_domain
               AND a.brand_key IN (NEW.brand_key, '*')
               AND a.market IN (NEW.market, '*')
-              AND ((a.withdrawn_at IS NOT NULL AND seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by))
+              AND ((a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by))
                    OR (a.withdrawn_at IS NULL AND a.held_at IS NOT NULL))
         ) THEN
             RAISE EXCEPTION 'an agent may not admit a seller whose admission was withdrawn or is held (ADR-033 Amendment 2)'
@@ -340,10 +353,10 @@ BEGIN
 END;
 $fn$;
 
-DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON seller_admissions;
+DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON public.seller_admissions;
 CREATE TRIGGER seller_admissions_guard_insert
-    BEFORE INSERT ON seller_admissions
-    FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_insert();
+    BEFORE INSERT ON public.seller_admissions
+    FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_insert();
 
 -- ── seller_may_show_detail / seller_may_show ─────────────────────────────────────────────────────────────
 -- May a stored admission let this seller be shown for this brand in this market? One row: (show, tier, reason),
@@ -369,13 +382,14 @@ CREATE TRIGGER seller_admissions_guard_insert
 -- wildcard. Several records: the lowest id, so the answer never depends on a plan. The S5 marketplace rule is
 -- not here: S5 keeps an established marketplace seller served from stored rows, and only the live lane refuses a
 -- marketplace host whatever its tier (Amendment 2 item 1), so the live lane's writer applies it.
-CREATE OR REPLACE FUNCTION seller_may_show_detail(
+CREATE OR REPLACE FUNCTION public.seller_may_show_detail(
     p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
 ) RETURNS TABLE (show boolean, tier text, reason text, record_id bigint, origin text)
-LANGUAGE plpgsql STABLE PARALLEL SAFE AS $fn$
+LANGUAGE plpgsql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
-    v_domain text := seller_registrable_domain(p_selling_domain);
-    v_brand text := seller_brand_key(p_brand_key);
+    v_domain text := public.seller_registrable_domain(p_selling_domain);
+    v_brand text := public.seller_brand_key(p_brand_key);
     v_market text := coalesce(upper(btrim(p_market)), '*');
     v_merchant text := nullif(btrim(p_merchant_id), '');
     v_id bigint;
@@ -386,7 +400,7 @@ DECLARE
     v_worigin text;
     v_withdrawn timestamptz;
 BEGIN
-    v_id := seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, v_merchant);
+    v_id := public.seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, v_merchant);
     IF v_id IS NOT NULL THEN
         RETURN QUERY SELECT false, 'excluded'::text, 'excluded'::text, v_id, 'person'::text;
         RETURN;
@@ -405,7 +419,7 @@ BEGIN
     END IF;
 
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
-    FROM seller_admissions a
+    FROM public.seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NOT NULL
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
@@ -418,15 +432,15 @@ BEGIN
 
     -- The latest covering withdrawal that stays down: after it, only a served-tier record decided LATER may serve.
     SELECT a.id, a.tier, a.origin, a.withdrawn_at INTO v_wid, v_wtier, v_worigin, v_withdrawn
-    FROM seller_admissions a
-    WHERE a.withdrawn_at IS NOT NULL AND seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)
+    FROM public.seller_admissions a
+    WHERE a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
     ORDER BY a.withdrawn_at DESC, a.id DESC LIMIT 1;
 
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
-    FROM seller_admissions a
+    FROM public.seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
       AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
@@ -448,9 +462,10 @@ BEGIN
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_may_show(
+CREATE OR REPLACE FUNCTION public.seller_may_show(
     p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
 ) RETURNS TABLE (show boolean, tier text, reason text)
-LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
-    SELECT d.show, d.tier, d.reason FROM seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id) d
+LANGUAGE sql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
+    SELECT d.show, d.tier, d.reason FROM public.seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id) d
 $fn$;

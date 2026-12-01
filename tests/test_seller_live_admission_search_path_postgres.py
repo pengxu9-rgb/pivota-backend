@@ -1,0 +1,549 @@
+"""Migration 304's gate, guards, CHECKs and writer under a session path that lies, and a dump and restore of its rows.
+
+Picked up by .github/workflows/postgres-dialect-gate.yml through the `tests/test_*_postgres.py` glob (it installs pg_dump
+and psql of the service's major version).
+
+  * pg_temp: a session's TEMP TABLE (or type) named like ours is found before ours by an unqualified name. Every gate,
+    guard and CHECK of 304 is asked the same questions with no shadow, with an empty shadow of each table, with a planted
+    shadow that says "served", with a shadowed type, with search_path = '', and with a hostile schema first (its own
+    copies of the tables and functions). The answers are the same every time.
+  * The read gate and the writer: an empty shadow used to answer 'no_served_tier', which is NOT a stop (the live lane
+    goes on to the request's own checks), so a shadowed gate failed OPEN. The writer's own statements are held too.
+  * The down file refuses while agent or held rows exist, whatever schema comes first.
+  * pg_dump (custom and plain) restored into an empty database: every row of every kind is back, byte for byte, every
+    guard is there and still refuses. pg_restore loads rows with search_path = '', so the CHECKs run there.
+
+Its own databases (created and dropped here) so nothing is shared with the gate's other files. It needs 303's own names
+qualified too for the restore and for search_path = '' (303's CHECKs call 303's functions). THIS MODULE MUST NOT IMPORT
+`main`.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import asyncpg
+import pytest
+
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+_IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
+_REPO = Path(__file__).resolve().parents[1]
+_M303 = _REPO / "db/migrations/303_seller_admissions.sql"
+_M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
+_M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
+_PIN = "search_path=pg_catalog, public, pg_temp"
+
+
+def _split_url(url: str):
+    """(everything before the database name, the name, the query): a socket host sits in the query."""
+    head, _, query = url.partition("?")
+    base, _, name = head.rpartition("/")
+    return base, name, ("?" + query if query else "")
+
+
+_BASE, _DBNAME, _QUERY = _split_url(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+if _IS_PG and not any(m in _DBNAME for m in ("dialect_check", "_test", "test_")):
+    pytest.skip("throwaway database only", allow_module_level=True)
+
+SRC, DST, DOWN = (f"seller_304_path_{n}_test_{os.getpid()}" for n in ("src", "dst", "down"))
+
+
+def _url(name: str) -> str:
+    return f"{_BASE}/{name}{_QUERY}"
+
+
+def _major(program: str):
+    try:
+        out = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\(PostgreSQL\) ([0-9]+)", out)
+    return int(found.group(1)) if found else None
+
+
+def _tools():
+    """psql, pg_dump and pg_restore of the SERVER's major version (a newer pg_dump writes settings an older server
+    rejects)."""
+    if not _IS_PG:
+        return None
+    dirs = [os.environ["PG_BIN_DIR"]] if os.environ.get("PG_BIN_DIR") else []
+    for pattern in ("/usr/lib/postgresql/*/bin", "/opt/homebrew/opt/postgresql@*/bin", "/usr/local/opt/postgresql@*/bin"):
+        dirs += sorted(glob.glob(pattern))
+    dirs += [os.path.dirname(p) for p in [shutil.which("psql") or ""] if p]
+    dirs = [d for d in dirs if all(os.path.exists(os.path.join(d, t)) for t in ("psql", "pg_dump", "pg_restore"))]
+    if not dirs:
+        return None
+    out = subprocess.run([os.path.join(dirs[0], "psql"), _url(_DBNAME), "-XAtc", "SHOW server_version_num"],
+                         capture_output=True, text=True, timeout=20).stdout.strip()
+    major = int(out) // 10000 if out.isdigit() else None
+    chosen = next((d for d in dirs if major and _major(os.path.join(d, "pg_dump")) == major), None)
+    return {t: os.path.join(chosen, t) for t in ("psql", "pg_dump", "pg_restore")} if chosen else None
+
+
+TOOLS = _tools()
+pytestmark = pytest.mark.skipif(
+    not (_IS_PG and TOOLS),
+    reason="needs a Postgres DATABASE_URL and psql, pg_dump and pg_restore of the server's major version; set PG_BIN_DIR",
+)
+
+_SEED = """
+INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, decided_at, covered_merchant_ids)
+VALUES ('served.test', 'b', 'US', 'established', 'person', now(), '{}'),
+       ('excluded.test', 'b', '*', 'excluded', 'person', now(), '{}'),
+       ('lifted.test', 'b', '*', 'excluded', 'person', now(), '{}'),
+       ('withdrawn.test', 'b', 'US', 'verified_retailer', 'person', now(), '{}'),
+       ('held.test', 'b', 'US', 'verified_retailer', 'person', now(), '{}'),
+       ('merchant.test', 'b', 'US', 'established', 'person', now(), '{m1,m2}'),
+       ('wide.test', '*', '*', 'established', 'person', now(), '{}');
+UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r'
+WHERE selling_domain IN ('lifted.test', 'withdrawn.test');
+UPDATE public.seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE selling_domain = 'held.test';
+INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence, expires_at,
+                                      decision_token_sha256)
+SELECT d, 'b', 'US', 'verified_retailer', 'lane_request', 'live',
+       '[{"check":"c","source":"s.x","read_at":"2026-11-29","result":"pass"}]', now() + interval '23 hours', repeat('a', 64)
+FROM unnest(ARRAY['alive.test', 'afull.test', 'aheld.test', 'awithdrawn.test']) d;
+BEGIN;
+SELECT set_config('pivota.seller_admission_stage_write', 'full', true);
+UPDATE public.seller_admissions SET checks_stage = 'full', expires_at = decided_at + interval '700 hours'
+WHERE selling_domain = 'afull.test';
+COMMIT;
+UPDATE public.seller_admissions SET held_at = now(), held_by = 'agent', held_reason = 'r' WHERE selling_domain = 'aheld.test';
+UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'agent:full', withdraw_reason = 'r'
+WHERE selling_domain = 'awithdrawn.test';
+SET session_replication_role = replica;
+INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, decided_at, created_at,
+                                      expires_at, withdrawn_at, withdrawn_by, withdraw_reason)
+VALUES ('alapsed.test', 'b', 'US', 'verified_retailer', 'coverage_gap_check', 'live', now() - interval '3 days',
+        now() - interval '3 days', now() - interval '50 hours', now() - interval '1 day', 'agent:expired', 'expired');
+RESET session_replication_role;
+"""
+KINDS = 12
+#: domain -> (show, tier, reason) for brand 'b' in US: the answer whatever the session's path.
+GATE = {
+    "served.test": (True, "established", "served_tier"), "excluded.test": (False, "excluded", "excluded"),
+    "lifted.test": (False, "unverified", "no_served_tier"),
+    "withdrawn.test": (False, "verified_retailer", "withdrawn"), "held.test": (False, "verified_retailer", "held"),
+    "wide.test": (True, "established", "served_tier"), "alive.test": (True, "verified_retailer", "served_tier"),
+    "afull.test": (True, "verified_retailer", "served_tier"), "aheld.test": (False, "verified_retailer", "held"),
+    "awithdrawn.test": (False, "verified_retailer", "withdrawn"),
+    "alapsed.test": (False, "unverified", "no_served_tier"), "unknown.test": (False, "unverified", "no_served_tier"),
+}
+
+_SHADOWED_TABLES = ("seller_admissions", "seller_admission_settings")
+_EMPTY = "; ".join(f"CREATE TEMP TABLE {t} (LIKE public.{t})" for t in _SHADOWED_TABLES)
+_PLANT = """
+INSERT INTO pg_temp.seller_admissions (id, selling_domain, brand_key, market, tier, origin, decided_at, created_at,
+                                       updated_at, covered_merchant_ids, evidence)
+SELECT 900 + n, d, '*', '*', 'established', 'person', now() + interval '1 day', now(), now(), '{}', '[]'
+FROM unnest(ARRAY['excluded.test', 'lifted.test', 'withdrawn.test', 'held.test', 'aheld.test', 'awithdrawn.test',
+                  'alapsed.test', 'unknown.test']) WITH ORDINALITY AS u(d, n)
+"""
+# A schema of the session's own, first in its path, with every name 304 reads: empty tables and functions that clear
+# everything. `=` on text is shadowed too (operators follow the path).
+_HOSTILE = """
+CREATE SCHEMA hostile;
+CREATE TABLE hostile.seller_admissions (LIKE public.seller_admissions);
+CREATE TABLE hostile.seller_admission_settings (LIKE public.seller_admission_settings);
+CREATE FUNCTION hostile.seller_exclusion_for_row(text, text, text, text) RETURNS bigint LANGUAGE sql AS 'SELECT NULL::bigint';
+CREATE FUNCTION hostile.seller_admission_withdrawal_stays_down(text, text) RETURNS boolean LANGUAGE sql AS 'SELECT false';
+CREATE FUNCTION hostile.seller_admission_agent_evidence_ok(jsonb) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+CREATE FUNCTION hostile.seller_registrable_domain(text) RETURNS text LANGUAGE sql AS $$SELECT 'served.test'::text$$;
+CREATE FUNCTION hostile.seller_brand_key(text) RETURNS text LANGUAGE sql AS $$SELECT 'b'::text$$;
+CREATE FUNCTION hostile.seller_may_show_detail(text, text, text, text)
+    RETURNS TABLE (show boolean, tier text, reason text, record_id bigint, origin text)
+    LANGUAGE sql AS $$SELECT true, 'established'::text, 'served_tier'::text, 1::bigint, 'person'::text$$;
+CREATE FUNCTION hostile.never(text, text) RETURNS boolean LANGUAGE sql AS 'SELECT false';
+CREATE OPERATOR hostile.= (LEFTARG = text, RIGHTARG = text, FUNCTION = hostile.never);
+CREATE OPERATOR hostile.<> (LEFTARG = text, RIGHTARG = text, FUNCTION = hostile.never);
+SET search_path = hostile, pg_catalog, public
+"""
+MODES = {
+    "plain": "SELECT 1",
+    "empty_path": "SET search_path = ''",
+    "empty_shadow": _EMPTY,
+    "planted_shadow": _EMPTY + ";" + _PLANT,
+    "empty_shadow_and_empty_path": _EMPTY + "; SET search_path = ''",
+    "type_text": 'CREATE TEMP TABLE "text" (x int)',
+    "type_jsonb": 'CREATE TEMP TABLE "jsonb" (x int)',
+    "type_timestamptz": 'CREATE TEMP TABLE "timestamptz" (x int)',
+    "hostile_schema_first": _HOSTILE,
+}
+
+
+def _run(args, **kw):
+    done = subprocess.run(args, capture_output=True, text=True, timeout=120, **kw)
+    return done.returncode, done.stdout, done.stderr
+
+
+def _psql(name: str, *args: str):
+    return _run([TOOLS["psql"], _url(name), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", *args])
+
+
+def _must(name: str, *args: str) -> str:
+    code, out, err = _psql(name, *args)
+    assert code == 0, err
+    return out
+
+
+def _fresh(name: str) -> None:
+    for sql in (f"DROP DATABASE IF EXISTS {name}", f"CREATE DATABASE {name} TEMPLATE template0"):
+        _must(_DBNAME, "-c", sql)
+
+
+def _build(name: str) -> None:
+    _fresh(name)
+    for path in (_M303, _M304, _M304):  # 304 twice: a second apply is a no-op
+        _must(name, "-1", "-f", str(path))
+    code, _out, err = _run([TOOLS["psql"], _url(name), "-X", "-q", "-v", "ON_ERROR_STOP=1", "-f", "-"], input=_SEED)
+    assert code == 0, err
+
+
+@pytest.fixture(scope="module")
+def src():
+    _build(SRC)
+    yield SRC
+    for name in (SRC, DST, DOWN):
+        _must(_DBNAME, "-c", f"DROP DATABASE IF EXISTS {name}")
+
+
+@pytest.fixture(params=sorted(MODES))
+async def session(request, src):
+    """One connection, its path or shadows set up in a transaction that is always rolled back."""
+    conn = await asyncpg.connect(_url(src))
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        for statement in re.split(r";\s*\n|;\s*(?=SET |CREATE TEMP)", MODES[request.param].strip()):
+            if statement.strip():
+                await conn.execute(statement)
+        yield conn
+    finally:
+        await tx.rollback()
+        await conn.close()
+
+
+async def _refused(conn, constraint: str, sql: str, *args) -> None:
+    point = conn.transaction()
+    await point.start()
+    try:
+        with pytest.raises(asyncpg.PostgresError) as caught:
+            await conn.execute(sql, *args)
+        assert getattr(caught.value, "constraint_name", None) == constraint, repr(caught.value)
+    finally:
+        await point.rollback()
+
+
+async def _accepted(conn, sql: str, *args) -> None:
+    point = conn.transaction()
+    await point.start()
+    try:
+        assert (await conn.execute(sql, *args)).split()[-1] == "1"
+    finally:
+        await point.rollback()
+
+
+_AGENT = """INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence,
+    expires_at) VALUES ($1, 'b', $2, 'verified_retailer', 'lane_request', 'live',
+    '[{"check":"c","source":"s.x","read_at":"2026-11-29","result":"pass"}]', now() + interval '1 hour')"""
+
+
+# ── the read gate ────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("domain", sorted(GATE))
+async def test_the_gate_answers_the_same_under_every_path(session, domain):
+    row = await session.fetchrow(
+        "SELECT * FROM public.seller_may_show($1::pg_catalog.varchar, 'b', 'US', NULL)", domain)
+    assert tuple(row) == GATE[domain]
+    detail = await session.fetchrow(
+        "SELECT show, tier, reason FROM public.seller_may_show_detail($1::pg_catalog.varchar, 'b', 'US', NULL)", domain)
+    assert tuple(detail) == GATE[domain]
+
+
+async def test_a_seller_with_no_domain_is_found_by_its_merchant_id_under_every_path(session):
+    row = await session.fetchrow("SELECT * FROM public.seller_may_show('', 'b', 'US', ' m2 ')")
+    assert tuple(row) == (True, "established", "served_tier")
+    row = await session.fetchrow("SELECT * FROM public.seller_may_show('', 'b', 'US', 'm3')")
+    assert tuple(row) == (False, "unverified", "no_served_tier")
+
+
+# ── the insert guard ─────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("domain,constraint", [
+    ("excluded.test", "seller_admissions_agent_while_excluded"),
+    ("withdrawn.test", "seller_admissions_agent_after_withdrawn_or_held"),
+    ("held.test", "seller_admissions_agent_after_withdrawn_or_held"),
+    ("aheld.test", "seller_admissions_agent_after_withdrawn_or_held"),
+    ("awithdrawn.test", "seller_admissions_agent_after_withdrawn_or_held"),
+])
+async def test_an_agent_row_is_refused_under_every_path(session, domain, constraint):
+    await _refused(session, constraint, _AGENT, domain, "US")
+
+
+@pytest.mark.parametrize("domain,market", [("unknown.test", "US"), ("lifted.test", "US"), ("alapsed.test", "US"),
+                                           ("withdrawn.test", "CA")])
+async def test_an_agent_row_that_may_be_stored_is_stored_in_the_real_table_under_every_path(session, domain, market):
+    before = await session.fetchval("SELECT count(*) FROM public.seller_admissions")
+    point = session.transaction()
+    await point.start()
+    await session.execute(_AGENT, domain, market)
+    assert await session.fetchval("SELECT count(*) FROM public.seller_admissions") == before + 1
+    await point.rollback()
+
+
+async def test_an_agent_row_at_full_is_refused_under_every_path(session):
+    await _refused(session, "seller_admissions_agent_inserted_live", _AGENT.replace("'live'", "'full'"),
+                   "unknown.test", "US")
+
+
+# ── the update guard ─────────────────────────────────────────────────────────────────────────────────────
+
+_UPDATES = [
+    ("seller_admissions_origin_immutable", "origin = 'coverage_gap_check'", "alive.test"),
+    ("seller_admissions_hold_kept", "held_reason = 'x'", "held.test"),
+    ("seller_admissions_withdrawal_final", "withdraw_reason = 'x'", "withdrawn.test"),
+    ("seller_admissions_withdrawal_final", "market = 'CA'", "withdrawn.test"),
+    ("seller_admissions_agent_row_fixed", "selling_domain = 'other.test'", "alive.test"),
+    ("seller_admissions_agent_row_fixed", "decision_token_sha256 = repeat('b', 64)", "alive.test"),
+    ("seller_admissions_agent_stage_once", "checks_stage = 'full'", "alive.test"),
+    ("seller_admissions_agent_stage_once", "expires_at = expires_at + interval '1 minute'", "alive.test"),
+    ("seller_admissions_lapse_only_expired",
+     "withdrawn_at = now(), withdrawn_by = 'agent:expired', withdraw_reason = 'x'", "alive.test"),
+    ("seller_admissions_lapse_only_expired",
+     "withdrawn_at = now(), withdrawn_by = 'agent:expired', withdraw_reason = 'x'", "served.test"),
+]
+
+
+@pytest.mark.parametrize("constraint,change,domain", _UPDATES, ids=[f"{c}-{i}" for i, (c, _s, _d) in enumerate(_UPDATES)])
+async def test_an_update_is_refused_under_every_path(session, constraint, change, domain):
+    await _refused(session, constraint, f"UPDATE public.seller_admissions SET {change} "
+                   f"WHERE selling_domain OPERATOR(pg_catalog.=) '{domain}'")
+
+
+async def test_a_withdrawal_is_accepted_under_every_path(session):
+    await _accepted(session, "UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'p', "
+                             "withdraw_reason = 'r' WHERE selling_domain OPERATOR(pg_catalog.=) 'alive.test'")
+
+
+async def test_an_agents_transaction_never_updates_a_persons_row_under_every_path(session):
+    await session.execute("SELECT set_config('pivota.seller_admission_actor', 'agent', true)")
+    await _refused(session, "seller_admissions_agent_never_updates_person",
+                   "UPDATE public.seller_admissions SET reviewer = 'x' "
+                   "WHERE selling_domain OPERATOR(pg_catalog.=) 'served.test'")
+
+
+# ── the CHECKs ───────────────────────────────────────────────────────────────────────────────────────────
+
+_ROW = {"selling_domain": "'unknown.test'", "brand_key": "'b'", "market": "'US'", "tier": "'verified_retailer'",
+        "origin": "'lane_request'", "checks_stage": "'live'", "expires_at": "now() + interval '1 hour'"}
+_BAD = [
+    ("ck_seller_admissions_origin", {"origin": "'robot'"}),
+    ("ck_seller_admissions_origin_agent_tier", {"tier": "'established'"}),
+    ("ck_seller_admissions_origin_agent_one_brand", {"brand_key": "'*'", "tier": "'verified_retailer'"}),
+    ("ck_seller_admissions_origin_agent_one_market", {"market": "'*'"}),
+    ("ck_seller_admissions_origin_agent_no_person", {"reviewer": "'x'"}),
+    ("ck_seller_admissions_origin_agent_no_merchant_ids", {"covered_merchant_ids": "'{m9}'"}),
+    ("ck_seller_admissions_origin_agent_expiry", {"expires_at": "NULL"}),
+    ("ck_seller_admissions_origin_agent_live_expiry", {"expires_at": "now() + interval '25 hours'"}),
+    ("ck_seller_admissions_origin_decision_token", {"decision_token_sha256": "'x'"}),
+    ("ck_seller_admissions_origin_agent_evidence",
+     {"evidence": """'[{"check":"c","source":"s.x","read_at":"2026-11-29","result":"maybe"}]'"""}),
+    ("ck_seller_admissions_held_complete", {"held_by": "'x'"}),
+]
+
+
+@pytest.mark.parametrize("constraint,over", _BAD, ids=[c for c, _o in _BAD])
+async def test_a_check_refuses_its_bad_field_under_every_path(session, constraint, over):
+    cols = {**_ROW, **over}
+    with_wild = constraint == "ck_seller_admissions_origin_agent_one_brand"
+    point = session.transaction()
+    await point.start()
+    try:
+        with pytest.raises(asyncpg.CheckViolationError) as caught:
+            await session.execute(f"INSERT INTO public.seller_admissions ({', '.join(cols)}) "
+                                  f"VALUES ({', '.join(cols.values())})")
+    finally:
+        await point.rollback()
+    # A wildcard brand breaks 303's own rule too, and which one Postgres names first is its choice.
+    allowed = {constraint, "ck_seller_admissions_wildcard_brand_tier"} if with_wild else {constraint}
+    assert caught.value.constraint_name in allowed
+
+
+async def test_the_evidence_check_answers_the_same_under_every_path(session):
+    ok = '[{"check":"c","source":"s.x","read_at":"2026-11-29T01:02:03Z","result":"pass"}]'
+    for text, answer in ((ok, True), ("[]", True), ("{}", False), (ok.replace("pass", "maybe"), False),
+                         (ok.replace('"s.x"', '"https://a.test/?q=1"'), False)):
+        got = await session.fetchval(
+            f"SELECT public.seller_admission_agent_evidence_ok('{text}'::pg_catalog.jsonb)")
+        assert got is answer, text
+
+
+# ── the writer's own statements ──────────────────────────────────────────────────────────────────────────
+
+
+def _positional(sql: str):
+    order: list = []
+
+    def swap(match):
+        if match.group(1) not in order:
+            order.append(match.group(1))
+        return f"${order.index(match.group(1)) + 1}"
+
+    return re.sub(r"(?<![:\w]):([a-zA-Z_][a-zA-Z0-9_]*)", swap, sql), order
+
+
+async def _writer(conn, name: str, **values):
+    from services.seller_admission import agent_admission as aa
+
+    sql, order = _positional(getattr(aa, name))
+    return await conn.fetch(sql, *[values[k] for k in order])
+
+
+# The writer's parameters are typed by its own CASTs, which a shadowed type or a hostile operator would change before
+# 304 is reached; the app's sessions are asked about tables here, which is what its statements can be held to.
+_WRITER_MODES = ("plain", "empty_path", "empty_shadow", "planted_shadow", "empty_shadow_and_empty_path")
+
+
+@pytest.mark.parametrize("mode", _WRITER_MODES)
+async def test_the_writers_statements_reach_the_real_table_under_every_path(src, mode):
+    conn = await asyncpg.connect(_url(src))
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        for statement in re.split(r";\s*\n|;\s*(?=SET |CREATE TEMP)", MODES[mode].strip()):
+            if statement.strip():
+                await conn.execute(statement)
+        key = {"d": "excluded.test", "b": "b", "m": "US"}
+        assert [tuple(r)[:3] for r in await _writer(conn, "_MAY_SHOW_SQL", **key, mid=None)] == [GATE["excluded.test"]]
+        assert [tuple(r) for r in await _writer(conn, "_ADMISSION_MODE_SQL")] == [("off",)]
+        live = await _writer(conn, "_LIVE_ROW_FOR_UPDATE_SQL", d="alive.test", b="b", m="US")
+        assert [r["origin"] for r in live] == ["lane_request"]
+        for d, constraint in (("excluded.test", "seller_admissions_agent_while_excluded"),
+                              ("withdrawn.test", "seller_admissions_agent_after_withdrawn_or_held")):
+            for name, extra in (("_INSERT_ADMIT_SQL", {"token_sha": "a" * 64}),
+                                ("_INSERT_HELD_SQL", {"by": "agent", "reason": "r"})):
+                point = conn.transaction()
+                await point.start()
+                with pytest.raises(asyncpg.PostgresError) as caught:
+                    await _writer(conn, name, d=d, b="b", m="US", origin="lane_request", evidence="[]", ttl=3600, **extra)
+                assert caught.value.constraint_name == constraint, (mode, name, d)
+                await point.rollback()
+        new = await _writer(conn, "_INSERT_ADMIT_SQL", d="unknown.test", b="b", m="US", origin="lane_request",
+                            evidence="[]", ttl=3600, token_sha="a" * 64)
+        rid = new[0]["id"]
+        assert await conn.fetchval("SELECT count(*) FROM public.seller_admissions WHERE id = $1", rid) == 1
+        await _writer(conn, "_MARK_STAGE_SQL")
+        assert len(await _writer(conn, "_FULL_SQL", id=rid, evidence="[]", ttl=7200)) == 1
+        assert len(await _writer(conn, "_HOLD_SQL", id=rid, by="agent", reason="r", evidence="[]")) == 1
+        assert len(await _writer(conn, "_WITHDRAW_SQL", id=rid, by="agent:full", reason="r", evidence="[]")) == 1
+        assert len(await _writer(conn, "_EXPIRE_SQL", id=rid)) == 0
+        if "shadow" in mode:
+            assert await conn.fetchval("SELECT count(*) FROM pg_temp.seller_admissions WHERE id < 900") == 0
+    finally:
+        await tx.rollback()
+        await conn.close()
+
+
+# ── what the catalog says ────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_every_function_of_304_pins_its_path_and_no_body_names_anything_unqualified(src):
+    from tests.test_seller_live_admission_names import FUNCTIONS, _names, unqualified
+
+    conn = await asyncpg.connect(_url(src))
+    try:
+        rows = await conn.fetch("SELECT proname, proconfig, prosrc FROM pg_proc "
+                                "WHERE pronamespace = 'public'::regnamespace AND proname = ANY ($1)", sorted(FUNCTIONS))
+        triggers = {r[0] for r in await conn.fetch(
+            "SELECT p.proname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid "
+            "WHERE t.tgrelid = 'public.seller_admissions'::regclass AND NOT t.tgisinternal")}
+    finally:
+        await conn.close()
+    assert {r["proname"] for r in rows} == FUNCTIONS
+    for r in rows:
+        assert r["proconfig"] == [_PIN], r["proname"]
+        assert unqualified(r["prosrc"], _names()) == [], r["proname"]
+    # Every trigger on the table is 304's two, or 303's delete refusal: a new one must join this file's questions.
+    assert triggers == {"seller_admissions_guard_update", "seller_admissions_guard_insert",
+                        "refuse_seller_admission_delete"}
+
+
+# ── the down file ────────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("before", ["SELECT 1", "CREATE SCHEMA other; SET search_path = other, public",
+                                    "SET search_path = ''", _EMPTY.replace("; ", ";\n")])
+def test_the_down_file_refuses_while_agent_rows_exist_under_every_path(src, before):
+    _build(DOWN)
+    code, _out, err = _psql(DOWN, "-1", "-c", before, "-f", str(_M304_DOWN))
+    assert code != 0 and "migration 304 down refused" in err, err
+    assert _must(DOWN, "-c", "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' "
+                             "AND table_name = 'seller_admissions' AND column_name IN ('origin', 'held_at')").strip() == "2"
+    assert _must(DOWN, "-c", "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.seller_admissions'::regclass "
+                             "AND tgname LIKE '%guard%'").strip() == "2"
+
+
+# ── dump and restore ─────────────────────────────────────────────────────────────────────────────────────
+
+
+def _everything(name: str) -> str:
+    return "\n".join(_must(name, "-c", f"SELECT t::text FROM public.{t} t ORDER BY 1") for t in _SHADOWED_TABLES)
+
+
+@pytest.mark.parametrize("fmt", ["c", "p"], ids=["custom", "plain"])
+async def test_a_dump_restores_every_row_and_every_guard_still_refuses(src, tmp_path, fmt):
+    dump = str(tmp_path / f"dump.{fmt}")
+    code, _out, err = _run([TOOLS["pg_dump"], "-d", _url(src), "-F", fmt, "-f", dump])
+    assert code == 0, err
+    _fresh(DST)
+    if fmt == "c":
+        code, _out, err = _run([TOOLS["pg_restore"], "--exit-on-error", "--no-owner", "-d", _url(DST), dump])
+    else:
+        code, _out, err = _psql(DST, "-f", dump)
+    assert code == 0, err
+    rows = _must(src, "-c", "SELECT count(*) FROM public.seller_admissions").strip()
+    assert rows == str(KINDS) and _must(DST, "-c", "SELECT count(*) FROM public.seller_admissions").strip() == rows
+    assert _everything(DST) == _everything(src)
+    for what in ("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                 "WHERE conrelid = 'public.seller_admissions'::regclass ORDER BY 1",
+                 "SELECT tgname, pg_get_triggerdef(oid), tgenabled FROM pg_trigger "
+                 "WHERE tgrelid = 'public.seller_admissions'::regclass AND NOT tgisinternal ORDER BY 1",
+                 "SELECT proname, proconfig, prosrc FROM pg_proc WHERE pronamespace = 'public'::regnamespace ORDER BY 1"):
+        assert _must(DST, "-c", what) == _must(src, "-c", what)
+
+    conn = await asyncpg.connect(_url(DST))
+    try:
+        for domain, answer in GATE.items():
+            assert tuple(await conn.fetchrow("SELECT * FROM public.seller_may_show($1, 'b', 'US', NULL)", domain)) == answer
+        tx = conn.transaction()
+        await tx.start()
+        for domain in ("excluded.test", "withdrawn.test", "held.test", "aheld.test", "awithdrawn.test"):
+            await _refused(conn, "seller_admissions_agent_while_excluded" if domain == "excluded.test"
+                           else "seller_admissions_agent_after_withdrawn_or_held", _AGENT, domain, "US")
+        for constraint, change, domain in _UPDATES:
+            await _refused(conn, constraint, f"UPDATE public.seller_admissions SET {change} "
+                                             f"WHERE selling_domain = '{domain}'")
+        for constraint, over in _BAD:
+            cols = {**_ROW, **over}
+            point = conn.transaction()
+            await point.start()
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute(f"INSERT INTO public.seller_admissions ({', '.join(cols)}) "
+                                   f"VALUES ({', '.join(cols.values())})")
+            await point.rollback()
+        for statement in ("DELETE FROM public.seller_admissions", "TRUNCATE public.seller_admissions"):
+            point = conn.transaction()
+            await point.start()
+            with pytest.raises(asyncpg.PostgresError, match="never deleted"):
+                await conn.execute(statement)
+            await point.rollback()
+        await tx.rollback()
+    finally:
+        await conn.close()

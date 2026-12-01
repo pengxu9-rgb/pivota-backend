@@ -1,0 +1,158 @@
+"""Every name in migration 304 and its writer says which schema it lives in. No database needed.
+
+Why: a session's `pg_temp` is searched FIRST for tables and types unless the path names it, so an unqualified
+`seller_admissions` in a function body reads a TEMP TABLE of that name (the gate then finds no exclusion, hold or
+withdrawal), and pg_dump's restore runs with an empty search_path, where an unqualified name is not found at all. The
+Postgres half (what each gate, guard and CHECK answers under those paths, and the restore itself) is
+tests/test_seller_live_admission_search_path_postgres.py.
+
+Two independent rules, each with its own mutants below: names are qualified, and every function pins its search_path.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[1]
+_UP = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
+_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
+_M303 = _REPO / "db/migrations/303_seller_admissions.sql"
+_WRITER = _REPO / "services/seller_admission/agent_admission.py"
+
+PIN = "SET search_path = pg_catalog, public, pg_temp"
+FUNCTIONS = {"seller_admission_agent_evidence_ok", "seller_admission_withdrawal_stays_down",
+             "seller_admissions_guard_update", "seller_admissions_guard_insert", "seller_may_show_detail",
+             "seller_may_show"}
+#: The only unqualified things a FROM or JOIN in these files may name: set-returning functions of pg_catalog.
+_CATALOG_SOURCES = {"jsonb_array_elements", "jsonb_object_keys"}
+
+
+def _strip_comments(sql: str) -> str:
+    return re.sub(r"--[^\n]*", "", sql)
+
+
+def _strip_literals(sql: str) -> str:
+    return re.sub(r"'(?:[^']|'')*'", "''", sql)
+
+
+def _our_names(*texts: str) -> set:
+    """Every table, index and function 303 and 304 create."""
+    found = set()
+    for text in texts:
+        found |= {m.group(1) for m in re.finditer(
+            r"CREATE (?:OR REPLACE )?(?:TABLE|FUNCTION)(?: IF NOT EXISTS)? (?:public\.)?([a-z_0-9]+)",
+            _strip_comments(text))}
+    return found
+
+
+def unqualified(sql: str, names: set) -> list:
+    """Every mention of one of our names, or of any table, that does not say its schema."""
+    text = _strip_literals(_strip_comments(sql))
+    # A trigger's own name takes no schema (it lives on its table), though ours share their functions' names.
+    text = re.sub(r"\b(TRIGGER (?:IF EXISTS )?)seller_admissions_guard_(?:update|insert)\b", r"\1_", text)
+    out = []
+    for m in re.finditer(r"(?<![\w.])(%s)\b" % "|".join(sorted(names, key=len, reverse=True)), text):
+        out.append(m.group(0))
+    for m in re.finditer(r"\b(DISTINCT\s+)?(FROM|JOIN|UPDATE|INSERT\s+INTO|DELETE\s+FROM|TABLE(?:\s+IF\s+EXISTS)?)\s+"
+                         r"([a-z_][\w.]*)", text):
+        distinct, word, name = m.groups()
+        if distinct or (word == "UPDATE" and name in ("on", "public.seller_admissions")):
+            continue
+        if not name.startswith(("public.", "pg_catalog.", "information_schema.")) and name not in _CATALOG_SOURCES:
+            out.append(f"{word} {name}")
+    return out
+
+
+def functions(sql: str) -> dict:
+    """name -> (header, body) of every function the file creates."""
+    out = {}
+    for m in re.finditer(r"CREATE OR REPLACE FUNCTION (\S+?)\((.*?)AS \$fn\$(.*?)\$fn\$;", _strip_comments(sql), re.S):
+        out[m.group(1)] = (m.group(2), m.group(3))
+    return out
+
+
+def _names() -> set:
+    return _our_names(_M303.read_text("utf-8"), _UP.read_text("utf-8"))
+
+
+def _writer_statements() -> dict:
+    from services.seller_admission import agent_admission as aa
+
+    return {n: v for n, v in vars(aa).items() if n.endswith("_SQL") and isinstance(v, str)}
+
+
+def test_the_names_the_rule_knows_are_the_ones_the_migrations_create():
+    assert FUNCTIONS | {"seller_admissions", "seller_admission_settings", "seller_exclusion_for_row",
+                        "seller_registrable_domain", "seller_brand_key"} <= _names()
+
+
+def test_304_creates_exactly_these_functions_each_in_public_and_pinned():
+    found = functions(_UP.read_text("utf-8"))
+    assert set(found) == {f"public.{n}" for n in FUNCTIONS}
+    assert len(re.findall(r"CREATE\s+(?:OR REPLACE\s+)?FUNCTION", _strip_comments(_UP.read_text("utf-8")))) == len(FUNCTIONS)
+    for name, (header, _body) in found.items():
+        assert PIN in header, name
+
+
+@pytest.mark.parametrize("name", sorted(FUNCTIONS))
+def test_no_function_body_names_anything_unqualified(name):
+    _header, body = functions(_UP.read_text("utf-8"))[f"public.{name}"]
+    assert unqualified(body, _names()) == []
+
+
+@pytest.mark.parametrize("path", [_UP, _DOWN], ids=["up", "down"])
+def test_no_statement_of_the_migration_names_anything_unqualified(path):
+    assert unqualified(path.read_text("utf-8"), _names()) == []
+
+
+def test_the_down_files_guard_reads_public_by_name_and_never_the_current_schema():
+    text = _strip_comments(_DOWN.read_text("utf-8"))
+    assert "current_schema" not in text
+    assert "to_regclass('public.seller_admissions')" in text
+    assert text.count("table_schema = 'public'") == 2
+    assert "EXECUTE 'SELECT 1 FROM public.seller_admissions WHERE" in text
+
+
+def test_no_statement_of_the_writer_names_anything_unqualified():
+    statements = _writer_statements()
+    assert len(statements) == 13
+    for name, sql in statements.items():
+        assert unqualified(sql, _names()) == [], name
+
+
+# ── the rule itself: one broken line each ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT 1 FROM seller_admissions a",
+    "SELECT 1 FROM public.seller_admissions a JOIN seller_admission_settings s ON true",
+    "SELECT 1 FROM some_other_table",
+    "IF seller_exclusion_for_row(a, b, c, d) IS NOT NULL THEN",
+    "v text := seller_brand_key(p)",
+    "INSERT INTO seller_admissions (id) VALUES (1)",
+    "INSERT INTO some_other_table (id) VALUES (1)",
+    "UPDATE seller_admissions SET tier = 1",
+    "ALTER TABLE seller_admissions ADD COLUMN x int",
+    "ALTER TABLE IF EXISTS seller_admissions DROP COLUMN x",
+    "CREATE TRIGGER t BEFORE INSERT ON seller_admissions",
+    "FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_insert()",
+    "DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON seller_admissions",
+    "SELECT 1 FROM pg_temp.seller_admissions",
+])
+def test_the_rule_names_an_unqualified_mention(sql):
+    assert unqualified(sql, _names()) != []
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT 1 FROM public.seller_admissions a WHERE a.x IS DISTINCT FROM b",
+    "IF public.seller_exclusion_for_row(a, b, c, d) IS NOT NULL THEN",
+    "-- FROM seller_admissions",
+    "RAISE EXCEPTION 'seller_admissions.origin never changes'",
+    "CREATE TRIGGER seller_admissions_guard_insert BEFORE INSERT ON public.seller_admissions",
+    "FOR item IN SELECT value FROM jsonb_array_elements(p) LOOP",
+])
+def test_the_rule_passes_a_qualified_mention(sql):
+    assert unqualified(sql, _names()) == []

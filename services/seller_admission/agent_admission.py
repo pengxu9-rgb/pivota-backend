@@ -523,22 +523,22 @@ class LiveRow:
 
 _MAY_SHOW_SQL = """
 SELECT show, tier, reason, record_id, origin
-FROM seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
+FROM public.seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
 """
-_ADMISSION_MODE_SQL = "SELECT admission_mode FROM seller_admission_settings WHERE id"
+_ADMISSION_MODE_SQL = "SELECT admission_mode FROM public.seller_admission_settings WHERE id"
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
 _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'full', true)"
 _LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
        (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence, decision_token_sha256
-FROM seller_admissions
+FROM public.seller_admissions
 WHERE selling_domain = :d AND brand_key = :b AND market = :m AND withdrawn_at IS NULL
 FOR UPDATE
 """
 # decided_at and created_at are set by 304's insert trigger (the database's clock), whatever is sent.
 _INSERT_ADMIT_SQL = """
-INSERT INTO seller_admissions (
+INSERT INTO public.seller_admissions (
     selling_domain, brand_key, market, tier, origin, checks_stage, evidence, decided_at, expires_at,
     decision_token_sha256, created_at, updated_at
 ) VALUES (
@@ -548,7 +548,7 @@ INSERT INTO seller_admissions (
 RETURNING id
 """
 _INSERT_HELD_SQL = """
-INSERT INTO seller_admissions (
+INSERT INTO public.seller_admissions (
     selling_domain, brand_key, market, tier, origin, checks_stage, evidence, decided_at, expires_at,
     held_at, held_by, held_reason, created_at, updated_at
 ) VALUES (
@@ -559,7 +559,7 @@ INSERT INTO seller_admissions (
 RETURNING id
 """
 _EXPIRE_SQL = """
-UPDATE seller_admissions
+UPDATE public.seller_admissions
 SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'agent:expired', withdraw_reason = 'expired',
     updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL
@@ -567,21 +567,21 @@ WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NU
 RETURNING id
 """
 _HOLD_SQL = """
-UPDATE seller_admissions
+UPDATE public.seller_admissions
 SET held_at = CURRENT_TIMESTAMP, held_by = :by, held_reason = :reason, evidence = CAST(:evidence AS JSONB),
     updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL
 RETURNING id
 """
 _FULL_SQL = """
-UPDATE seller_admissions
+UPDATE public.seller_admissions
 SET checks_stage = 'full', evidence = CAST(:evidence AS JSONB),
     expires_at = decided_at + CAST(:ttl AS INTEGER) * INTERVAL '1 second', updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL AND checks_stage = 'live'
 RETURNING id
 """
 _WITHDRAW_SQL = """
-UPDATE seller_admissions
+UPDATE public.seller_admissions
 SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = :by, withdraw_reason = :reason,
     evidence = CAST(:evidence AS JSONB), updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL
@@ -589,7 +589,7 @@ RETURNING id
 """
 # services.test_merchant_policy's domain leg reads merchant_stores the same way; its excluded ids are its own.
 _STORE_MERCHANTS_SQL = """
-SELECT DISTINCT merchant_id FROM merchant_stores
+SELECT DISTINCT merchant_id FROM public.merchant_stores
 WHERE lower(coalesce(domain, '')) IN (:host, :domain, :www_domain)
 """
 

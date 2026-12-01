@@ -291,7 +291,7 @@ async def test_seller_may_show_calls_p1s_exclusion_lookup_with_the_trimmed_merch
     assert "tier <> 'excluded'" not in detail and "tier = 'excluded'" not in detail
     assert "seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)" in detail
     wrapper = await db.fetch_val("SELECT prosrc FROM pg_proc WHERE proname = 'seller_may_show'")
-    assert "FROM seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id)" in wrapper
+    assert "FROM public.seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id)" in wrapper
 
 
 # ── the CHECKs, one bad field each ───────────────────────────────────────────────────────────────────────
@@ -791,6 +791,34 @@ async def test_on_admits_with_a_24_hour_expiry_and_a_token_then_serves_it(writes
     assert (again["show"], again["reason"], again["written"]) == (True, "served_tier", False)
     assert "decision_token" not in again
     assert len(await _agent_rows(writes)) == 1
+
+
+@pytest.mark.parametrize("planted", [False, True], ids=["empty_shadow", "planted_shadow"])
+@pytest.mark.parametrize("kind,over", [
+    ("excluded", {"tier": "excluded", "market": "*"}),
+    ("withdrawn", {"withdrawn_at": datetime(2026, 11, 1, tzinfo=timezone.utc), "withdrawn_by": "p", "withdraw_reason": "r"}),
+    ("held", {"held_at": datetime(2026, 11, 1, tzinfo=timezone.utc), "held_by": "p", "held_reason": "r"}),
+])
+async def test_the_writer_never_shows_or_admits_a_stopped_seller_in_a_session_with_shadow_tables(writes, kind, over, planted):
+    """A TEMP TABLE named like the record is searched before it. An empty one used to read 'no_served_tier', which is
+    not a stop, so passing live checks admitted the seller (into the TEMP TABLE, past every guard) and showed it."""
+    await _insert(writes, _person_row(**over))
+    async with writes.connection():
+        try:
+            await writes.execute("CREATE TEMP TABLE seller_admissions (LIKE public.seller_admissions INCLUDING DEFAULTS)")
+            await writes.execute("CREATE TEMP TABLE seller_admission_settings (LIKE public.seller_admission_settings)")
+            await writes.execute("INSERT INTO pg_temp.seller_admission_settings SELECT * FROM public.seller_admission_settings")
+            if planted:
+                await writes.execute(
+                    "INSERT INTO pg_temp.seller_admissions (selling_domain, brand_key, market, tier, origin, decided_at) "
+                    f"VALUES ('{DOMAIN}', '*', '*', 'established', 'person', now())")
+            out = await live()
+            assert await writes.fetch_val("SELECT count(*) FROM pg_temp.seller_admissions") == int(planted)
+        finally:
+            await writes.execute("DROP TABLE IF EXISTS pg_temp.seller_admissions")
+            await writes.execute("DROP TABLE IF EXISTS pg_temp.seller_admission_settings")
+    assert (out["show"], out["reason"], out["written"]) == (False, kind, False)
+    assert await _agent_rows(writes) == []
 
 
 async def test_full_checks_move_it_to_30_days_from_the_decision(writes):
