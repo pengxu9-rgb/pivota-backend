@@ -22,10 +22,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "infra/gcp/restore_to_cloudsql.sh"
 TOOL = ROOT / "infra/gcp/_dsn_database.py"
-URI = "gs://example-dumps/prod-exampleQ.sql.gz"
+URI = "gs://pivota-staging-example/dump-exampleQ.sql.gz"
 PASSWORD = "pw-NEVER-shown"
 LIVE = "Garden_Live_7Qx"
 LIVE_TABLES, DUMP_TABLES = 99, 50
+OTHER = "Other_Db9"
+GO = "I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING"
 
 
 def dsn(database=LIVE, query="?sslmode=require", scheme="postgresql"):
@@ -115,6 +117,7 @@ class InvalidCatalogNameError(PostgresError): pass
 class Conn:
     def __init__(self, db, count): self.db, self.count = db, count
     async def fetchval(self, sql):
+        if os.environ.get("FAKE_QUERY_FAILS", "-") in sql: raise RuntimeError("near postgresql://keeper:@PW@ in " + sql)
         if sql == "select current_database()": return self.db
         assert "information_schema.tables" in sql
         return self.count
@@ -144,7 +147,7 @@ class Harness:
     def __init__(self, tmp_path):
         self.root = tmp_path
         (tmp_path / "fakelib").mkdir()
-        (tmp_path / "fakelib" / "asyncpg.py").write_text(FAKE_ASYNCPG)
+        (tmp_path / "fakelib" / "asyncpg.py").write_text(FAKE_ASYNCPG.replace("@PW@", PASSWORD))
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         _executable(self.bin / "gcloud", FAKE_GCLOUD.replace("@PYTHON@", sys.executable))
@@ -160,8 +163,8 @@ class Harness:
         env.update(extra)
         return env
 
-    def run(self, *argv, bash="/bin/bash", env_name="staging", script=SCRIPT, **extra):
-        done = subprocess.run([bash, str(script), env_name, URI, *argv], env=self.env(**extra),
+    def run(self, *argv, bash="/bin/bash", env_name="staging", script=SCRIPT, uri=URI, **extra):
+        done = subprocess.run([bash, str(script), env_name, uri, *argv], env=self.env(**extra),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         self.reload()
         return done
@@ -397,23 +400,113 @@ def test_a_session_this_role_may_not_end_does_not_block_the_wipe(h):
 
 
 def test_wipe_on_prod_still_needs_a_terminal(h):
-    done = h.run("--wipe", DB=LIVE, env_name="prod")
+    done = h.run("--wipe", DB=OTHER, env_name="prod")
     assert done.returncode == 1 and "requires an interactive terminal" in done.stderr
     assert not any(c[:2] == ["sql", "databases"] for c in h.calls())
 
 
-@pytest.mark.parametrize("answer, code", [("pivota-staging\n", 1), ("pivota-prod\n", 0)])
-def test_wipe_on_prod_with_a_terminal_asks_for_the_project(h, answer, code):
+def wipe_on_prod_at_a_terminal(h, answer, db=OTHER):
     master, slave = pty.openpty()
     try:
-        os.write(master, answer.encode())
-        done = subprocess.run(["/bin/bash", str(SCRIPT), "prod", URI, "--wipe"], env=h.env(DB=LIVE), stdin=slave,
+        os.write(master, (answer + "\n").encode())
+        return subprocess.run(["/bin/bash", str(SCRIPT), "prod", URI, "--wipe"], env=h.env(DB=db), stdin=slave,
                               capture_output=True, text=True, timeout=120)
     finally:
         os.close(slave)
         os.close(master)
+        h.reload()
+
+
+@pytest.mark.parametrize("answer, code", [(OTHER, 0), ("pivota-prod", 1), (OTHER.lower(), 1), (LIVE, 1), ("", 1), ("yes", 1)])
+def test_wipe_on_prod_asks_for_the_database_name(h, answer, code):
+    h.state["databases"][OTHER] = 5
+    done = wipe_on_prod_at_a_terminal(h, answer)
     assert done.returncode == code, done.stderr
-    assert any(c[:3] == ["sql", "databases", "delete"] for c in h.calls()) is (code == 0)
+    assert "Type the database name" in done.stderr
+    if code:
+        assert "did not match" in done.stderr
+        assert h.state["databases"] == {LIVE: LIVE_TABLES, OTHER: 5}
+        assert not any(c[:2] == ["run", "services"] for c in h.calls())
+    else:
+        assert h.state["databases"] == {LIVE: LIVE_TABLES, OTHER: DUMP_TABLES}
+
+
+@pytest.mark.parametrize("value", [dsn(), dsn(query=""), dsn("Garden%5FLive%5F7Qx"),
+                                   dsn(scheme="postgresql+asyncpg", query="?ssl=require")])
+def test_wipe_on_prod_refuses_the_database_the_dsn_names_whatever_is_typed(h, value):
+    h.state["versions"] = [value]
+    done = wipe_on_prod_at_a_terminal(h, LIVE, db=LIVE)
+    assert done.returncode == 1
+    assert "already names the target database" in done.stderr and "nothing was changed" in done.stderr
+    assert "Type the database name" not in done.stderr
+    assert h.mutations() == [] and h.state["databases"] == {LIVE: LIVE_TABLES}
+
+
+def test_a_plain_import_on_prod_is_unchanged(h):
+    h.state["databases"][LIVE] = 0
+    done = h.run(env_name="prod", DB=LIVE)
+    assert done.returncode == 0, done.stderr
+
+
+PROD_DATA = [
+    "gs://pivota-prod-migration/prod-x.sql.gz", "gs://pivota-prod-migration/other-x.sql.gz",
+    "gs://pivota-prod-archives/a/b.sql.gz", "gs://some-bucket/dump.sql.gz",
+    "gs://pivota-staging-example/prod-x.sql.gz", "gs://pivota-staging-example/a/PROD-x.sql.gz",
+    "gs://pivota-staging/x.sql.gz", "gs://xpivota-staging-example/x.sql.gz",
+]
+
+
+@pytest.mark.parametrize("flag", ["--new-db", "--wipe", ""])
+@pytest.mark.parametrize("uri", PROD_DATA)
+def test_production_data_into_staging_is_refused_without_the_owners_go(h, uri, flag):
+    done = h.run(*([flag] if flag else []), uri=uri, DB=LIVE)
+    assert done.returncode == 2 and "counts as PRODUCTION data" in done.stderr
+    assert "owner's go first" in done.stderr and GO + "=yes" in done.stderr
+    assert h.calls() == []
+
+
+@pytest.mark.parametrize("value", ["", "1", "true", "YES", "no", "yes "])
+def test_only_the_exact_flag_counts_as_the_owners_go(h, value):
+    done = h.run("--new-db", uri=PROD_DATA[0], **{GO: value})
+    assert done.returncode == 2 and h.calls() == []
+
+
+@pytest.mark.parametrize("uri", PROD_DATA)
+def test_with_the_owners_go_the_staging_import_runs(h, uri):
+    done = h.run("--new-db", uri=uri, **{GO: "yes"})
+    assert done.returncode == 0, done.stderr
+    assert [c[4] for c in h.calls() if c[:3] == ["sql", "import", "sql"]] == [uri]
+
+
+def test_the_staging_flag_is_not_asked_for_on_prod(h):
+    done = h.run("--new-db", env_name="prod", uri=PROD_DATA[0])
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("uri", ["pivota-staging-x/a.sql.gz", "gs://pivota-staging-x", "gs:///a", "gs://pivota-staging-x/", "GS://pivota-staging-x/a"])
+@pytest.mark.parametrize("env_name", ["staging", "prod"])
+def test_an_address_that_is_not_a_bucket_object_is_refused(h, uri, env_name):
+    done = h.run("--new-db", uri=uri, env_name=env_name, **{GO: "yes"})
+    assert done.returncode == 2 and "not a gs://bucket/object address" in done.stderr
+    assert h.calls() == []
+
+
+@pytest.mark.parametrize("query, reason", [
+    ("information_schema", "could not count the tables (RuntimeError)"),
+    ("current_database", "failed (RuntimeError)"),
+])
+def test_a_query_that_fails_is_a_reason_without_its_text(h, query, reason):
+    done = h.run("--new-db", FAKE_QUERY_FAILS=query)
+    assert done.returncode == 1 and "REFUSED: " + reason in done.stderr
+    log = "".join(p.read_text() for p in h.root.glob("verify-import-*.log"))
+    assert reason in log and "Traceback" not in log and PASSWORD not in log
+
+
+def test_an_admin_session_that_fails_to_start_leaves_no_traceback(h):
+    done = h.run("--wipe", DB=LIVE, FAKE_QUERY_FAILS="current_database")
+    assert done.returncode == 1 and "was NOT dropped" in done.stderr
+    log = "".join(p.read_text() for p in h.root.glob("killconns-*.log"))
+    assert "REFUSED: failed (RuntimeError)" in log and "Traceback" not in log and PASSWORD not in log
 
 
 SHELLS = [s for s in ("/bin/bash", "/opt/homebrew/bin/bash", "/bin/zsh") if os.path.exists(s)]
@@ -482,8 +575,10 @@ def test_a_new_db_that_is_already_the_dsns_database_is_refused(h, current):
     assert h.mutations() == []
 
 
-def test_the_gateways_separate_secret_is_named(h):
-    assert "DATABASE_URL_NOVERIFY" in h.run("--new-db").stdout
+def test_the_gateways_separate_secret_is_named_at_the_switch_and_the_rollback(h):
+    switch, rollback = h.run("--new-db").stdout.split("  Rollback:")
+    assert "NOTE" in switch and "DATABASE_URL_NOVERIFY" in switch
+    assert "NOTE" in rollback and "DATABASE_URL_NOVERIFY" in rollback
 
 
 @pytest.mark.parametrize("argv, extra", [(["--new-db"], {}), (["--wipe"], {"DB": LIVE}), ([], {"DB": LIVE})])

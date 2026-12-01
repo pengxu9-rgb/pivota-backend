@@ -4,12 +4,19 @@
 #   DB=<database> infra/gcp/restore_to_cloudsql.sh staging gs://.../prod-<stamp>.sql.gz [--wipe]
 #   (dumps live in the PROD bucket even when restoring INTO staging - the staging Cloud SQL service
 #    account is granted objectViewer on it. Prod data must not sit in a staging-project bucket.)
-# --wipe drops and recreates the database named by DB first (staging rehearsals; on prod it asks for
-# the project id at a terminal).
+#
+# THE OWNER'S GO COMES FIRST. No production data goes into staging, or any other test system, without
+# the owner's explicit go for that import. Only then set, for that one command,
+#   I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING=yes
+# A staging import is refused without it unless the dump is in a pivota-staging-* bucket and nothing
+# in its path says prod: a dump is taken to be production data until its place says otherwise.
+#
+# --wipe drops and recreates the database named by DB first. On prod it refuses outright when DB is the
+# database DATABASE_URL names, and otherwise asks for the database's name at a terminal.
 #
 # NO DATABASE NAME IS ASSUMED. The live database is whatever DATABASE_URL names, and that is NOT
 # always the name bootstrap_env.sh created: --new-db plus a switch changes it, and the old database
-# stays on the instance under the old name. Until 2026-12 this script assumed one name: the check
+# stays on the instance under the old name. This script used to assume one name: the check
 # after --new-db then counted the LIVE database, and the printed switch command stored the DSN
 # unchanged. Without --new-db, DB=<name> is required. _dsn_database.py replaces the database part of
 # the DSN and refuses when it cannot, and both jobs refuse unless current_database() is the one asked for.
@@ -56,7 +63,18 @@ DB="${DB:-}"
 # It goes into gcloud's comma-separated KEY=VALUE lists and into a DSN, so only plain characters.
 case "$DB" in *[!A-Za-z0-9_-]*|[!A-Za-z_]*) echo "REFUSED: not a usable database name: $DB" >&2; exit 2 ;; esac
 case "$DB" in postgres|template0|template1|cloudsqladmin) echo "REFUSED: $DB is a system database" >&2; exit 2 ;; esac
+case "$URI" in gs://?*/?*) ;; *) echo "REFUSED: not a gs://bucket/object address: $URI" >&2; exit 2 ;; esac
 BUCKET="${URI#gs://}"; BUCKET="${BUCKET%%/*}"
+if [ "$ENV" = staging ] && [ "${I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING:-}" != yes ]; then
+  case "$URI" in gs://pivota-staging-*) STAGING_DUMP=1 ;; *) STAGING_DUMP=0 ;; esac
+  case "$(printf '%s' "$URI" | tr '[:upper:]' '[:lower:]')" in *prod*) STAGING_DUMP=0 ;; esac
+  if [ "$STAGING_DUMP" = 0 ]; then
+    echo "REFUSED: $URI counts as PRODUCTION data, and this would put it in staging." >&2
+    echo "  That needs the owner's go first. With it, set for this one command:" >&2
+    echo "  I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING=yes" >&2
+    exit 2
+  fi
+fi
 
 DSN_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_dsn_database.py"
 DSN_PROGRAM=$(cat "$DSN_TOOL")
@@ -65,8 +83,11 @@ DSN_PROGRAM=$(cat "$DSN_TOOL")
 case "$DSN_PROGRAM" in *"|"*|*'$('*) echo "FATAL: $DSN_TOOL contains '|' or '\$(' and cannot be passed to a job" >&2; exit 1 ;; esac
 
 # Before anything is created, drained or dropped: can DATABASE_URL be pointed at $DB at all? With
-# --new-db it must also CHANGE, or "the fresh database" would be the live one.
-ALLOW_SAME=(--allow-same); [ "$NEW_DB_MODE" = 0 ] || ALLOW_SAME=()
+# --new-db it must also CHANGE, or "the fresh database" would be the live one; and on prod with --wipe
+# too, or the database dropped would be the live one.
+ALLOW_SAME=(--allow-same)
+[ "$NEW_DB_MODE" = 0 ] || ALLOW_SAME=()
+[ "$ENV:$WIPE" != prod:--wipe ] || ALLOW_SAME=()
 "$GCLOUD" secrets versions access latest --secret=DATABASE_URL --project "$PROJECT" \
   | python3 "$DSN_TOOL" check "$DB" ${ALLOW_SAME[@]+"${ALLOW_SAME[@]}"} \
   || { echo "FATAL: DATABASE_URL in $PROJECT cannot be pointed at $DB - nothing was changed" >&2; exit 1; }
@@ -138,12 +159,13 @@ trap 'restore_scale' EXIT INT TERM
 if [ "$WIPE" = "--wipe" ]; then
   if [ "$ENV" != staging ]; then
     # Do not push the operator off-script mid-cutover: a half-failed prod import needs a wipe, and
-    # improvising `gcloud sql databases delete` at 2am is worse than a guarded path. Require an
-    # interactive typed confirmation, which no automation will satisfy by accident.
+    # improvising `gcloud sql databases delete` at 2am is worse than a guarded path. The database
+    # DATABASE_URL names was already refused above; for any other, require its name typed at a
+    # terminal, which no automation will satisfy by accident.
     echo "About to DROP AND RECREATE database '$DB' on $INSTANCE in $PROJECT ($ENV)." >&2
     [ -t 0 ] || { echo "refusing: --wipe on $ENV requires an interactive terminal" >&2; exit 1; }
-    printf 'Type the project id to confirm: ' >&2; read -r CONFIRM
-    [ "$CONFIRM" = "$PROJECT" ] || { echo "confirmation did not match - aborting" >&2; exit 1; }
+    printf 'Type the database name to confirm: ' >&2; read -r CONFIRM
+    [ "$CONFIRM" = "$DB" ] || { echo "confirmation did not match - aborting" >&2; exit 1; }
   fi
   echo "draining Cloud Run services so the DROP can proceed"
   drain_services down
@@ -223,8 +245,9 @@ if [ "$NEW_DB_MODE" = 1 ]; then
   echo "  Switch when ready:"
   echo "    OLD_DSN=\$($GCLOUD secrets versions access latest $SECRET_ARGS) && NEW_DSN=\$(printf '%s' \"\$OLD_DSN\" | python3 $TOOL_Q rewrite $DB) && printf '%s' \"\$NEW_DSN\" | $ADD; unset OLD_DSN NEW_DSN"
   echo "    then redeploy the services so they pick up the new secret version"
+  echo "    NOTE: this changes DATABASE_URL only. The gateway reads DATABASE_URL_NOVERIFY, a separate secret."
   echo "  Rollback:"
   echo "    OLD_DSN=\$($GCLOUD secrets versions access \"\$PREV\" $SECRET_ARGS) && printf '%s' \"\$OLD_DSN\" | $ADD; unset OLD_DSN"
   echo "    then redeploy the services"
-  echo "  NOTE: this changes DATABASE_URL only. The gateway reads DATABASE_URL_NOVERIFY, a separate secret."
+  echo "    NOTE: this restores DATABASE_URL only. If DATABASE_URL_NOVERIFY was switched too, restore it as well."
 fi

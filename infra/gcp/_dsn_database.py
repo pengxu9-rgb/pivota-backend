@@ -88,7 +88,10 @@ async def connect(dsn, name):
 
 async def verify(dsn, target):
     conn = await connect(dsn, target)
-    count = await conn.fetchval(COUNT)
+    try:
+        count = await conn.fetchval(COUNT)
+    except Exception as exc:
+        raise Refused("could not count the tables (" + type(exc).__name__ + ")") from None
     print("VERIFIED database=%s tables=%d" % (target, count), flush=True)
     await conn.close()
 
@@ -124,4 +127,7 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except Refused as refused:
         print("REFUSED: " + str(refused), file=sys.stderr, flush=True)
+        sys.exit(3)
+    except Exception as exc:  # never a traceback: its text can carry the DSN
+        print("REFUSED: failed (" + type(exc).__name__ + ")", file=sys.stderr, flush=True)
         sys.exit(3)
