@@ -1927,6 +1927,17 @@ async def test_a_key_that_is_no_key_any_more_moves_nowhere_and_a_new_record_is_t
         await _insert(db, _agent_row())
 
 
+async def test_a_stale_record_that_is_already_held_stays_where_it_is_and_still_stops_the_seller(db):
+    """Its stop is the seller's: found by its domain, whatever its key says, and it can be cleared."""
+    row = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", held_at=_now(), held_by="p", held_reason="r"))
+    with pytest.raises(Exception, match="a held or withdrawn seller admission keeps its key and tier"):
+        await db.execute(_MOVE, {"i": row})
+    assert await _why_not(db, "brand beta") == "held" and await _standing(db) == [row]
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row())
+    assert (await _clear(db))["record_ids"] == [row]
+
+
 @pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
 async def test_a_stale_key_whose_form_another_live_record_has_is_not_moved_until_that_one_is_withdrawn(db, tier, market):
     """One live record per key: the other one decides. Where the stale one is the exclusion and the other one serves, a person
