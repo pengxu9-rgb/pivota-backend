@@ -4,6 +4,13 @@
 
 **Decision owner:** Founder. **Runtime owners:** the backend's `offers.resolve` code owner and the agent gateway's `get_offers` code owner, to be named at acceptance. Both are needed: the backend cuts the offer list before the gateway sees it, and the gateway reads merchants live after that cut.
 
+## Amendment 2 (owner, 2026-11-29): the admitted-sellers filter for offers found live
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2, ADR-033 Amendment 2.*
+
+1. **For a seller found live, the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on`**, not once ADR-033 is built. Such a seller is admitted as ADR-033 Amendment 2, item 1 says: a served tier, or the live checks passed in the same request.
+2. **Text this amendment overrides:** the admitted-sellers filter's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live only.
+
 ## Amendment 1 (owner, 2026-11-26): offers found live are labelled, and only confirmed ones compete
 
 *Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-031 Amendment 1, ADR-032 Amendment 1, ADR-033 Amendment 1.*
