@@ -1892,13 +1892,58 @@ async def test_no_persons_record_moves_to_another_domain(db, tier, market):
         await db.execute("UPDATE seller_admissions SET selling_domain = 'otherstore.test' WHERE id = :i", {"i": row})
 
 
+async def _insert_stale(db, columns):
+    """A record whose key the key function spelled this way when it was written, and no longer does."""
+    await db.execute("ALTER TABLE seller_admissions DROP CONSTRAINT ck_seller_admissions_brand_key_normal_form")
+    row = await _insert(db, columns)
+    await db.execute("ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form "
+                     "CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)) NOT VALID")
+    return row
+
+
+_MOVE = "UPDATE seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = :i"
+
+
+@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
+async def test_a_key_that_is_no_key_any_more_moves_nowhere_and_a_new_record_is_the_stop(db, tier, market):
+    """The function now gives nothing for it: the record can be neither corrected, held, withdrawn nor lifted. It is found by
+    no question either. The stop is a new record under the key the brand has now."""
+    assert await db.fetch_val("SELECT public.seller_brand_key('inc')") is None
+    row = await _insert_stale(db, _person_row(brand_key="inc", tier=tier, market=market))
+    for sql, why in ((_MOVE, "null value in column"), (_MOVE.replace("public.seller_brand_key(brand_key)", "'brand alpha'"), "keeps its key"),
+                     (_MOVE.replace("public.seller_brand_key(brand_key)", "'*'"), "keeps its key")):
+        with pytest.raises(Exception, match=why):
+            await db.execute(sql, {"i": row})
+    for stop in (_hold, _withdraw):
+        with pytest.raises(Exception, match="never held" if (tier, stop) == ("excluded", _hold)
+                           else "ck_seller_admissions_brand_key_normal_form"):
+            await stop(db, row)
+    assert await _why_not(db, "inc") == "empty_brand_key" and await _why_not(db, KEY) == "no_served_tier"
+    await _insert(db, _person_row(tier="excluded", market="*"))
+    assert await _why_not(db, KEY) == "excluded"
+    with pytest.raises(Exception, match="live exclusion"):
+        await _insert(db, _agent_row())
+
+
+@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
+async def test_a_stale_key_whose_form_another_live_record_has_is_not_moved_until_that_one_is_withdrawn(db, tier, market):
+    """One live record per key: the other one decides. Where the stale one is the exclusion and the other one serves, a person
+    withdraws the other first, and the exclusion can then take its key."""
+    stale = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", tier=tier, market=market))
+    other = await _insert(db, _person_row(tier="established", market=market))
+    with pytest.raises(Exception, match="ux_seller_admissions_live_key"):
+        await db.execute(_MOVE, {"i": stale})
+    assert (await _why_not(db, KEY), (await _row(db, stale))["brand_key"]) == ("served_tier", "Brand  Alpha")
+    await _withdraw(db, other)
+    assert await _why_not(db, KEY) == "withdrawn"
+    await db.execute(_MOVE, {"i": stale})
+    assert await _why_not(db, KEY) == ("excluded" if tier == "excluded" else "withdrawn")
+
+
 @pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
 async def test_a_stale_brand_key_moves_to_its_own_form_only_and_the_record_can_then_be_stopped(db, tier, market):
     """After a change of the key function, the CHECK refuses every update of a record whose key it now spells differently."""
-    await db.execute("ALTER TABLE seller_admissions DROP CONSTRAINT ck_seller_admissions_brand_key_normal_form")
-    row = await _insert(db, _person_row(brand_key="Brand  Alpha", tier=tier, market=market))
-    await db.execute("ALTER TABLE seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form "
-                     "CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)) NOT VALID")
+    row = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", tier=tier, market=market))
     with pytest.raises(Exception, match="ck_seller_admissions_brand_key_normal_form"):
         await _withdraw(db, row)
     for other in ("brand beta", "*"):

@@ -46,7 +46,16 @@ refused by `ck_seller_admissions_brand_key_normal_form`, the key function has ch
 key first, in its own UPDATE, then make the stop:
 `UPDATE public.seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = ...`. The database accepts that
 one form and no other, in an UPDATE that changes nothing else, and only on a person's record that is neither held nor
-withdrawn.
+withdrawn. Two cases where it cannot:
+
+- `seller_brand_key(brand_key)` is NULL (nothing is left of the key). That record can be neither moved, held, withdrawn nor
+  lifted, and no question finds it: an exclusion stops nothing and a served record serves nothing (one that is already held
+  still stops the seller's agents, found by its domain). Write the stop as a NEW record under the key the
+  brand has now (`SELECT public.seller_brand_key('the brand as the store writes it')`): an exclusion, or a person's record that is
+  held. Leave the old one; say its id in the new one's evidence.
+- `ux_seller_admissions_live_key`: another live record of the same seller and market has that key already, and it is the one that
+  decides. If the stale record is the exclusion and the other one serves, withdraw the other one first (that stops the
+  seller), then move the key: the exclusion is found again. Otherwise leave the stale record.
 
 If a hold or a withdrawal of an agent's record is refused by `ck_seller_admissions_origin_agent_evidence`, the record's
 evidence no longer passes the rule it was written under: send `evidence = '[]'` in the same UPDATE. The stop must not wait.
