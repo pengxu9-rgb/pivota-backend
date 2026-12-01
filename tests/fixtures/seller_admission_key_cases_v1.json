@@ -235,6 +235,336 @@
       "raw": "\u0411\u0440\u0435\u043d\u0434 \u0410\u043b\u044c\u0444\u0430 Inc",
       "key": "\u0431\u0440\u0435\u043d\u0434 \u0430\u043b\u044c\u0444\u0430",
       "note": "lower case and suffix stripping on a Cyrillic name"
+    },
+    {
+      "name": "comma_inc",
+      "raw": "Brand Alpha, Inc.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "comma_inc_comma_ltd",
+      "raw": "Brand Alpha, Inc., Ltd.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "space_comma_inc",
+      "raw": "Brand Alpha ,Inc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "space_comma_space_inc",
+      "raw": "Brand Alpha , Inc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "inc_space_comma",
+      "raw": "Brand Alpha Inc ,",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "trailing_commas",
+      "raw": "Brand Alpha,,, ,",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "comma_no_space_inc",
+      "raw": "Brand Alpha,Inc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "comma_co_dot_comma_ltd",
+      "raw": "Brand Alpha Co., Ltd.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "inner_comma_kept",
+      "raw": "Alpha, Beta & Co",
+      "key": "alpha, beta &",
+      "note": "key rule B1"
+    },
+    {
+      "name": "inner_comma_kept_with_suffix",
+      "raw": "Alpha, Beta, Inc.",
+      "key": "alpha, beta",
+      "note": "key rule B1"
+    },
+    {
+      "name": "only_commas",
+      "raw": ",,,",
+      "key": ",,,",
+      "note": "key rule B1"
+    },
+    {
+      "name": "only_punctuation",
+      "raw": "&!",
+      "key": "&!",
+      "note": "key rule B1"
+    },
+    {
+      "name": "only_dots",
+      "raw": "...",
+      "key": "...",
+      "note": "key rule B1"
+    },
+    {
+      "name": "comma_then_suffix_alone",
+      "raw": ", Inc",
+      "key": ",",
+      "note": "key rule B1"
+    },
+    {
+      "name": "suffix_then_comma_alone",
+      "raw": "Inc ,",
+      "key": null,
+      "note": "key rule B1"
+    },
+    {
+      "name": "zero_width_space_inside",
+      "raw": "Brand\u200bAlpha",
+      "key": "brandalpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "zero_width_joiner",
+      "raw": "Brand\u200d Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "zero_width_non_joiner",
+      "raw": "Bra\u200cnd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "byte_order_mark",
+      "raw": "\ufeffBrand Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "soft_hyphen",
+      "raw": "Bra\u00adnd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "word_joiner",
+      "raw": "Bra\u2060nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "direction_marks",
+      "raw": "\u2066Brand\u200e Alpha\u2069",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "variation_selector",
+      "raw": "Brand\ufe0f Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "combining_grapheme_joiner",
+      "raw": "Bra\u034fnd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "hangul_filler",
+      "raw": "Brand\u3164Alpha",
+      "key": "brandalpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "control_character",
+      "raw": "Bra\u0007nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "c1_control_character",
+      "raw": "Bra\u0080nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "newline_is_a_space",
+      "raw": "Brand\nAlpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "tab_is_a_space",
+      "raw": "Brand\tAlpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "next_line_is_a_space",
+      "raw": "Brand\u0085Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "invisible_then_suffix",
+      "raw": "Brand Alpha\u200b Inc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "invisible_only",
+      "raw": "\u200b\u200b",
+      "key": null,
+      "note": "key rule B1"
+    },
+    {
+      "name": "invisible_inside_the_suffix",
+      "raw": "Brand Alpha I\u200bnc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "ten_turns",
+      "raw": "Brand Alpha , Inc , Inc , Inc , Inc , Inc , Inc , Inc , Inc , Inc , Inc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "fifty_turns",
+      "raw": "Brand Alpha,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.,Ltd.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "a_thousand_turns",
+      "raw": "Brand Alpha, Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc., Inc.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "comma_no_space_chain",
+      "raw": "Brand Alpha,Co.,Ltd.",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "suffix_word_inside_kept",
+      "raw": "Alpha,Inc Beta",
+      "key": "alpha,inc beta",
+      "note": "key rule B1"
+    },
+    {
+      "name": "suffix_letters_inside_a_word_kept",
+      "raw": "Alpha,Zinc",
+      "key": "alpha,zinc",
+      "note": "key rule B1"
+    },
+    {
+      "name": "inner_comma_no_space_kept",
+      "raw": "Alpha,Beta",
+      "key": "alpha,beta",
+      "note": "key rule B1"
+    },
+    {
+      "name": "dots_between",
+      "raw": "Brand Alpha Inc., Ltd..",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "long_s",
+      "raw": "Brand Alpha \u017f",
+      "key": "brand alpha s",
+      "note": "NFKC folds the long s"
+    },
+    {
+      "name": "tag_inside",
+      "raw": "Bra\udb40\udc41nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "tag_at_end",
+      "raw": "Brand Alpha\udb40\udc7f",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "tag_first",
+      "raw": "\udb40\udc00Brand Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "variation_supplement_inside",
+      "raw": "Brand\udb40\udd00 Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "variation_supplement_at_end",
+      "raw": "Brand Alpha\udb40\uddef",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "between_the_ranges_kept",
+      "raw": "Brand Alpha\udb40\udc80",
+      "key": "brand alpha\udb40\udc80",
+      "note": "key rule B1"
+    },
+    {
+      "name": "tags_only",
+      "raw": "\udb40\udc41\udb40\udc7f",
+      "key": null,
+      "note": "key rule B1: nothing left, no key, as for an empty brand"
+    },
+    {
+      "name": "invisible_and_spaces_only",
+      "raw": "\u200b \ufeff",
+      "key": null,
+      "note": "key rule B1: nothing left, no key"
+    },
+    {
+      "name": "control_characters_only",
+      "raw": "\u0007\u0001",
+      "key": null,
+      "note": "key rule B1: nothing left, no key"
+    },
+    {
+      "name": "invisible_and_suffixes_only",
+      "raw": "\u200bInc\u200b Ltd",
+      "key": null,
+      "note": "key rule B1: a brand whose whole text is suffixes has no key"
+    },
+    {
+      "name": "suffixes_only",
+      "raw": "Inc Ltd",
+      "key": null,
+      "note": "no key before the rules either"
+    },
+    {
+      "name": "suffixes_only_with_commas",
+      "raw": "Inc, Ltd.",
+      "key": null,
+      "note": "no key before the rules either"
+    },
+    {
+      "name": "commas_and_invisible_only",
+      "raw": ",\u200b,",
+      "key": ",,",
+      "note": "punctuation is left alone"
     }
   ],
   "domains": [
@@ -535,23 +865,427 @@
     {
       "name": "international_unicode",
       "raw": "b\u00fccher-alpha.example",
-      "registrable": "b\u00fccher-alpha.example",
+      "registrable": null,
       "international": true,
-      "note": "kept in Unicode here; refused for an exclusion in phase 1"
+      "note": "a non-ASCII domain has no key; an exclusion for one is refused (Amendment 3 item 8)"
     },
     {
       "name": "international_upper_case",
       "raw": "B\u00dcCHER-ALPHA.example",
-      "registrable": "b\u00fccher-alpha.example",
+      "registrable": null,
       "international": true,
-      "note": "lower case with ICU in SQL: a C-locale lower() would keep the capital"
+      "note": "a non-ASCII domain has no key; an exclusion for one is refused (Amendment 3 item 8)"
     },
     {
       "name": "international_punycode",
-      "raw": "shop.xn--bcher-alpha-9ya.example",
-      "registrable": "xn--bcher-alpha-9ya.example",
+      "raw": "shop.xn--bcher-alpha-thb.example",
+      "registrable": "xn--bcher-alpha-thb.example",
       "international": true,
       "note": "an xn-- label"
+    },
+    {
+      "name": "backslash_path",
+      "raw": "https://examplestore.example\\p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "backslash_path_no_scheme",
+      "raw": "examplestore.example\\p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "backslash_authority",
+      "raw": "https:\\\\examplestore.example\\p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "backslash_then_userinfo",
+      "raw": "https://examplestore.example\\@evil.example/",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "slash_then_userinfo",
+      "raw": "https://examplestore.example/@evil.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "backslash_protocol_relative",
+      "raw": "//examplestore.example\\p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "double_backslash_start",
+      "raw": "\\\\examplestore.example\\p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "query_no_scheme",
+      "raw": "examplestore.example?x=1",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "fragment_no_scheme",
+      "raw": "shop.examplestore.example#f",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "query_then_userinfo",
+      "raw": "examplestore.example?@evil.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "protocol_relative",
+      "raw": "//www.examplestore.example/p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "three_slashes",
+      "raw": "///examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "one_slash",
+      "raw": "/examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "one_slash_scheme",
+      "raw": "https:/examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "no_slash_scheme",
+      "raw": "https:examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "dot_before_port",
+      "raw": "examplestore.example.:443",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "dot_before_path",
+      "raw": "https://examplestore.example./p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "dots_before_port",
+      "raw": "https://www.examplestore.example..:443/p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "space_in_host",
+      "raw": "example store.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "space_before_path",
+      "raw": "examplestore.example /p",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "comma_list",
+      "raw": "examplestore.example,other.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "percent_encoded",
+      "raw": "examplestore.example%20",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "quoted",
+      "raw": "\"examplestore.example\"",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "angle_brackets",
+      "raw": "<examplestore.example>",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "semicolon",
+      "raw": "examplestore.example;x",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "zero_width_in_host",
+      "raw": "example\u200bstore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "byte_order_mark",
+      "raw": "\ufeffexamplestore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "soft_hyphen_in_host",
+      "raw": "example\u00adstore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "fullwidth_letter",
+      "raw": "\uff45xamplestore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "fullwidth_dot",
+      "raw": "examplestore\uff0eexample",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "ideographic_full_stop",
+      "raw": "examplestore\u3002example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "circled_letter",
+      "raw": "\u24d4xamplestore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "dotted_capital_i",
+      "raw": "EXAMPLE\u0130.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "dotless_small_i",
+      "raw": "examplestor\u0131.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "kelvin_sign_lowers_to_k",
+      "raw": "\u212axamplestore.example",
+      "registrable": "kxamplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "non_ascii_subdomain_only",
+      "raw": "b\u00fccher.examplestore.example",
+      "registrable": "examplestore.example",
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "leading_control_character",
+      "raw": "\u0001https://examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "control_character_inside",
+      "raw": "example\u0001store.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "slash_lookalike_in_subdomain",
+      "raw": "https://a\uff0f.examplestore.example/",
+      "registrable": "examplestore.example",
+      "international": true,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "url_in_query_no_scheme",
+      "raw": "examplestore.example?next=https://other.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "underscore_kept",
+      "raw": "ex_ample.example",
+      "registrable": "ex_ample.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "long_s",
+      "raw": "example\u017ftore.example",
+      "registrable": null,
+      "international": true,
+      "note": "key rules D1 to D4: lower case leaves it, in every copy"
+    },
+    {
+      "name": "bracket_in_url_subdomain",
+      "raw": "https://a[b.examplestore.example/",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4: a bracket in a URL is an IPv6 address or broken, so no key"
+    },
+    {
+      "name": "closing_bracket_in_url_subdomain",
+      "raw": "https://a].examplestore.example/",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4: a bracket in a URL is an IPv6 address or broken, so no key"
+    },
+    {
+      "name": "bracket_in_protocol_relative_subdomain",
+      "raw": "//a[b.examplestore.example/p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4: a bracket in a URL is an IPv6 address or broken, so no key"
+    },
+    {
+      "name": "bracket_in_subdomain_no_scheme",
+      "raw": "a[b.examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4: a bracket in a URL is an IPv6 address or broken, so no key"
     }
+  ],
+  "invisible_code_points": [
+    [
+      "0001",
+      "0008"
+    ],
+    [
+      "000E",
+      "001B"
+    ],
+    [
+      "007F",
+      "0084"
+    ],
+    [
+      "0086",
+      "009F"
+    ],
+    [
+      "00AD",
+      "00AD"
+    ],
+    [
+      "034F",
+      "034F"
+    ],
+    [
+      "061C",
+      "061C"
+    ],
+    [
+      "115F",
+      "1160"
+    ],
+    [
+      "17B4",
+      "17B5"
+    ],
+    [
+      "180B",
+      "180F"
+    ],
+    [
+      "200B",
+      "200F"
+    ],
+    [
+      "202A",
+      "202E"
+    ],
+    [
+      "2060",
+      "206F"
+    ],
+    [
+      "3164",
+      "3164"
+    ],
+    [
+      "FE00",
+      "FE0F"
+    ],
+    [
+      "FEFF",
+      "FEFF"
+    ],
+    [
+      "FFA0",
+      "FFA0"
+    ],
+    [
+      "FFF9",
+      "FFFB"
+    ],
+    [
+      "E0000",
+      "E007F"
+    ],
+    [
+      "E0100",
+      "E01EF"
+    ]
   ]
 }

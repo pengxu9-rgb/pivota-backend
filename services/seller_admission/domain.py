@@ -6,8 +6,9 @@
 
 Step by step, as the database copy (migration 303's `seller_registrable_domain(text)`) does it:
 
-  * the host: `x.strip().rstrip(".")`, then `brand_claim_service.normalize_host` (scheme, user info, port and path
-    removed, lower case, one leading "www." removed);
+  * the host (`seller_host`): trimmed, lower case, every backslash read as a slash, cut at the first "/", "?" or "#" of
+    a URL, of a value starting "//", or of the value itself; user info and port off, trailing dots off, one leading
+    "www." off. Not `brand_claim_service.normalize_host`, which other code uses and which keeps its own rules;
   * etld1's rule: three or more labels whose last two are a suffix -> the last three labels; else the last two.
     The suffix set is SELLER_SUFFIXES: `brand_claim_service._PUBLIC_SUFFIXES` plus the shared hosting platforms of
     `deal_code_capture_writer.EXTRA_SHARED_HOSTS` (mybigcommerce.com, square.site, github.io, ...), so a tenant
@@ -17,8 +18,9 @@ Step by step, as the database copy (migration 303's `seller_registrable_domain(t
     so an uncurated country domain (`examplestore.com.pe` -> `com.pe`) yields None;
   * a suffix given alone (`myshopify.com`, `co.uk`, `mybigcommerce.com`) yields None: it is no seller;
   * a result whose last label is all digits yields None: an IPv4 address, or no domain (no top-level domain is
-    numeric). An IPv6 address never gets this far: bracketed, urllib refuses it or leaves "[" as the host; bare,
-    the text before its first ":" has no ".";
+    numeric). An IPv6 address never gets this far;
+  * a result with anything but a-z, 0-9, "-", "_" and "." yields None, every non-ASCII letter included: a WRONG key
+    would stop a row from falling to its next address and its merchant id, and no key does not;
   * the result must be its own key (`f(f(x)) == f(x)`), else None. This is what lets migration 303's CHECK
     (`selling_domain = seller_registrable_domain(selling_domain)`) accept every key the function returns: junk
     such as "./" (which reduces to ".") and "x.www.test" (whose "www.test" would lose its "www.") yields None.
@@ -30,8 +32,6 @@ from __future__ import annotations
 
 import re
 from typing import Any, FrozenSet, Optional
-
-from urllib.parse import urlparse
 
 from services.brand_claim_service import _PUBLIC_SUFFIXES, is_valid_public_hostname, normalize_host
 from services.deal_code_capture_writer import EXTRA_SHARED_HOSTS
@@ -54,22 +54,34 @@ MAX_EXTRACTED_HOST_CHARS = 1024
 MAX_HOST_CHARS = 253
 
 
+#: Python's whitespace (str.strip's set) and the other ASCII control characters: trimmed from both ends of a value.
+_C0 = "".join(chr(c) for c in (*range(1, 9), *range(14, 28)))
+_TRIM = "".join(chr(c) for c in (
+    *range(9, 14), *range(28, 33), 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+)) + _C0
+_URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:")
+_HOST_END = re.compile(r"[/?#]")
+_PLAIN = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_.")
+
+
 def seller_host(value: Any) -> Optional[str]:
-    """The host the key is taken from: brand_claim_service.normalize_host's steps over the value stripped and with a
-    trailing dot removed (lower case; the netloc of a URL, else the text before the first '/'; then user info and
-    port off, and one leading 'www.'), with the two length guards between them. None if there is no host."""
+    """The host the key is taken from, or None. Migration 303's step, step by step (its comment lists them). Not urllib:
+    its rules move with the Python version, and it refuses netlocs the database copy does not."""
     if not isinstance(value, str):
         return None
-    v = value.strip().rstrip(".").strip().lower()
-    if not v:
-        return None
-    try:
-        v = urlparse(v).netloc if "://" in v else v.split("/")[0]
-    except ValueError:  # urlparse refuses some netlocs (an unbalanced "[", for one)
-        return None
+    v = value.strip(_TRIM).rstrip(".").strip(_TRIM).lower().replace("\\", "/")
+    if "://" in v:
+        v = v.replace("\t", "").replace("\n", "").replace("\r", "")
+        scheme = _URL_SCHEME.match(v)
+        rest = v[scheme.end():] if scheme else v
+        v = _HOST_END.split(rest[2:], maxsplit=1)[0] if rest.startswith("//") else ""
+        if "[" in v or "]" in v:
+            return None
+    else:
+        v = _HOST_END.split(v[2:] if v.startswith("//") else v, maxsplit=1)[0]
     if len(v) > MAX_EXTRACTED_HOST_CHARS:
         return None
-    v = v.split("@")[-1].split(":")[0]
+    v = v.split("@")[-1].split(":")[0].rstrip(".")
     host = v[4:] if v.startswith("www.") else v
     if len(host) > MAX_HOST_CHARS:
         return None
@@ -88,6 +100,9 @@ def _registrable_step(value: Any) -> Optional[str]:
     if not _plausible_registrable(registrable):
         return None
     if registrable in SELLER_SUFFIXES or _NUMERIC_LABEL.fullmatch(registrable.rsplit(".", 1)[-1]):
+        return None
+    # A wrong key stops a row from falling to its next address and its merchant id; no key does not (migration 303).
+    if not _PLAIN.issuperset(registrable):
         return None
     return registrable
 

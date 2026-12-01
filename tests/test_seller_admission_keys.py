@@ -36,7 +36,7 @@ MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
 #: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "a15f5c821965b4b8021df4b96515754399f3e07b355e0d6fa124abe3f9d2dcfc"
+CASES_SHA256 = "5ba4c5dd3ff89d17c9091c419e17d0e8ff6884dd59724ca544a100dc49e140d0"
 
 #: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
@@ -52,6 +52,20 @@ REQUIRED_BRAND_CASES = {
     "german_sharp_s", "german_capital_sharp_s", "turkish_dotted_capital_i", "turkish_dotless_small_i",
     "greek_final_sigma", "greek_sigma_starting_a_word", "greek_final_sigma_two_words", "korean",
     "japanese_halfwidth_katakana", "chinese", "cyrillic_with_suffix",
+    # Key rule B1.
+    "ten_turns", "fifty_turns", "a_thousand_turns", "comma_no_space_chain", "suffix_word_inside_kept",
+    "suffix_letters_inside_a_word_kept", "inner_comma_no_space_kept", "dots_between", "long_s",
+    "tag_inside", "tag_at_end", "tag_first", "variation_supplement_inside", "variation_supplement_at_end",
+    "between_the_ranges_kept", "tags_only", "invisible_and_spaces_only", "control_characters_only",
+    "invisible_and_suffixes_only", "suffixes_only", "suffixes_only_with_commas", "commas_and_invisible_only",
+    "comma_inc", "comma_inc_comma_ltd", "space_comma_inc", "space_comma_space_inc", "inc_space_comma",
+    "trailing_commas", "comma_no_space_inc", "comma_co_dot_comma_ltd", "inner_comma_kept",
+    "inner_comma_kept_with_suffix", "only_commas", "only_punctuation", "only_dots", "comma_then_suffix_alone",
+    "suffix_then_comma_alone",
+    "zero_width_space_inside", "zero_width_joiner", "zero_width_non_joiner", "byte_order_mark", "soft_hyphen",
+    "word_joiner", "direction_marks", "variation_selector", "combining_grapheme_joiner", "hangul_filler",
+    "control_character", "c1_control_character", "newline_is_a_space", "tab_is_a_space", "next_line_is_a_space",
+    "invisible_then_suffix", "invisible_only", "invisible_inside_the_suffix",
 }
 REQUIRED_DOMAIN_CASES = {
     "bare", "upper_case", "trailing_dot", "www", "subdomain", "https_url_with_path_query_fragment",
@@ -67,6 +81,19 @@ REQUIRED_DOMAIN_CASES = {
     "shared_host_country_suffix", "shared_platform_tenant", "shared_platform_tenant_subdomain_url",
     "shared_platform_alone", "shared_platform_alone_www_url", "dot_slash_junk", "userinfo_then_whitespace_junk",
     "www_registrable_is_not_its_own_key",
+    # Key rules D1 to D4.
+    "bracket_in_url_subdomain", "closing_bracket_in_url_subdomain", "bracket_in_protocol_relative_subdomain",
+    "bracket_in_subdomain_no_scheme",
+    "long_s",
+    "backslash_path", "backslash_path_no_scheme", "backslash_authority", "backslash_then_userinfo",
+    "slash_then_userinfo", "backslash_protocol_relative", "double_backslash_start", "query_no_scheme",
+    "fragment_no_scheme", "query_then_userinfo", "protocol_relative", "three_slashes", "one_slash",
+    "one_slash_scheme", "no_slash_scheme", "dot_before_port", "dot_before_path", "dots_before_port", "space_in_host",
+    "space_before_path", "comma_list", "percent_encoded", "quoted", "angle_brackets", "semicolon",
+    "zero_width_in_host", "byte_order_mark", "soft_hyphen_in_host", "fullwidth_letter", "fullwidth_dot",
+    "ideographic_full_stop", "circled_letter", "dotted_capital_i", "dotless_small_i", "kelvin_sign_lowers_to_k",
+    "non_ascii_subdomain_only", "leading_control_character", "control_character_inside",
+    "slash_lookalike_in_subdomain", "url_in_query_no_scheme", "underscore_kept",
 }
 
 
@@ -219,15 +246,52 @@ def test_the_length_guards_match_the_migration():
     assert "length(p_value)" not in sql, "the input itself is not capped: a long URL keeps its key"
 
 
-def test_the_host_reduction_is_normalize_hosts_on_the_case_file():
-    """seller_host spells out brand_claim_service.normalize_host's steps (to place the guards between them): the same
-    host on every case-file input."""
-    from services.brand_claim_service import normalize_host
-    from services.seller_admission.domain import seller_host
+def test_the_invisible_characters_are_one_list_in_every_copy():
+    """Code points, not a Unicode category: the same list in Python, in the migration and in the shared case file."""
+    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS
 
-    for case in CASES["domains"]:
-        if isinstance(case["raw"], str):
-            assert seller_host(case["raw"]) == (normalize_host(case["raw"].strip().rstrip(".")) or None), case["name"]
+    assert [[f"{a:04X}", f"{b:04X}"] for a, b in INVISIBLE_CODE_POINTS] == CASES["invisible_code_points"]
+    members = {chr(cp) for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)}
+    assert _migration_set("invisible set") == {ch for ch in members if ord(ch) < 0x10000}
+    ranges = re.findall(r"chr\((\d+)\) \|\| '-' \|\| chr\((\d+)\)", MIGRATION.read_text(encoding="utf-8").split(
+        "invisible ranges:begin", 1)[1].split("invisible ranges:end", 1)[0])
+    assert {chr(cp) for a, b in ranges for cp in range(int(a), int(b) + 1)} == {ch for ch in members if ord(ch) >= 0x10000}
+    assert len(members) == 114 + 128 + 240
+    assert not any(ch.isspace() for ch in members), "whitespace separates words and is collapsed, never removed"
+    for ch in members:
+        assert seller_brand_key(f"Brand {ch}Alpha{ch}") == "brand alpha", hex(ord(ch))
+
+
+def test_the_tail_pattern_is_the_same_in_the_migration_and_names_the_companies_words():
+    from services.catalog_identity import _BRAND_SUFFIX_TOKENS
+    from services.seller_admission.brand_key import TAIL_REVERSED
+
+    assert MIGRATION.read_text(encoding="utf-8").count(f"regexp_replace(reverse(t), '{TAIL_REVERSED}', '')") == 1
+    words = re.search(r"\(([a-z|]+)\)", TAIL_REVERSED).group(1).split("|")
+    assert sorted(w[::-1] for w in words) == sorted({t.rstrip(".,") for t in _BRAND_SUFFIX_TOKENS if t.rstrip(".,").isalpha()})
+
+
+def test_every_ascii_character_that_is_not_a_host_character_gives_no_domain_key():
+    plain = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+    cut = set("/?#:@\\")  # they end or split a host
+    for code in range(1, 0x180):
+        ch = chr(code)
+        if ch in plain | cut:
+            continue
+        assert seller_registrable_domain(f"exa{ch}mple.example") is None, hex(code)
+
+
+def test_two_different_sellers_never_get_one_key_from_the_rules():
+    """The rules take text away. What they leave must still tell these apart."""
+    for a, b in [("examplestore.example", "examplestore2.example"), ("a.examplestore.example", "a-examplestore.example"),
+                 ("examplestore.example", "examplestore.co.uk"), ("x.myshopify.com", "y.myshopify.com"),
+                 ("https://good.example\\@evil.example/", "https://evil.example/"), ("ex_ample.example", "ex-ample.example")]:
+        assert seller_registrable_domain(a) and seller_registrable_domain(b)
+        assert seller_registrable_domain(a) != seller_registrable_domain(b), (a, b)
+    for a, b in [("Alpha", "Beta"), ("Alpha, Beta", "Alpha Beta"), ("Alpha Co Beta", "Alpha Beta"), ("Incase", "Case"),
+                 ("Alpha Company Store", "Alpha Store"), ("Alpha,Incase", "Alpha"), ("Coco", "Co"),
+                 ("Alpha,Beta", "Alpha Beta"), ("Alpha & Co Beta", "Alpha & Beta")]:
+        assert seller_brand_key(a) != seller_brand_key(b), (a, b)
 
 
 def test_the_length_guards_bound_the_work_and_keep_long_urls():
@@ -246,3 +310,7 @@ def test_the_length_guards_bound_the_work_and_keep_long_urls():
         assert seller_registrable_domain("a" * size + ".com") is None
         assert seller_registrable_domain("https://" + "a." * (size // 2) + "com/") is None
     assert time.perf_counter() - start < 5.0
+    start = time.perf_counter()
+    for text in ("," * 500_000, "Brand Alpha" + "," * 500_000, "Brand Alpha" + " ," * 250_000, "\u200b" * 500_000, "Brand Alpha" + "\U000E0041" * 500_000, ", inc" * 100_000):
+        seller_brand_key(text)
+    assert time.perf_counter() - start < 10.0

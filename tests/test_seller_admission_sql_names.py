@@ -23,9 +23,10 @@ _DOWN = (_REPO / "db/migrations/down/303_seller_admissions_down.sql").read_text(
 _FUNCTIONS = {"seller_registrable_domain", "seller_registrable_domain_step", "seller_brand_key",
               "seller_brand_key_step", "seller_exclusion_for_row", "refuse_seller_admission_delete"}
 # Words a body may write before '(' unqualified: SQL keywords, and the functions the pinned path finds in pg_catalog.
-_KEYWORDS = {"any", "in", "coalesce", "nullif", "normalize", "substring", "from", "and", "or", "select", "if"}
+_KEYWORDS = {"any", "in", "coalesce", "nullif", "normalize", "substring", "from", "and", "or", "not", "select", "if"}
 _BUILTINS = {"chr", "rtrim", "btrim", "lower", "upper", "strpos", "replace", "substr", "left", "split_part",
-             "regexp_replace", "regexp_split_to_array", "length", "array_length", "array_to_string"}
+             "regexp_replace", "regexp_split_to_array", "length", "array_length", "array_to_string",
+             "translate", "reverse"}
 _PIN = "SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off"
 _CREATE = re.compile(r"CREATE OR REPLACE FUNCTION\s+([\w.]+)\s*\(([^)]*)\)(.*?)AS \$fn\$(.*?)\$fn\$;", re.S)
 
@@ -103,6 +104,12 @@ def test_the_files_have_no_block_comments(sql):
     """This reader takes out line comments and literals. A block comment holding an apostrophe would make it read code
     as a literal."""
     assert "/*" not in sql and "*/" not in sql
+
+
+@pytest.mark.parametrize("sql", [_SQL, _DOWN], ids=["up", "down"])
+def test_no_colon_is_read_as_a_bind_parameter(sql):
+    """SQLAlchemy's text() and the databases library read ":name" as a parameter, in literals and comments too."""
+    assert re.findall(r"(?<![:\w\\]):[A-Za-z_]\w*(?!:)", sql) == []
 
 
 def test_nothing_is_granted_or_switched_off():

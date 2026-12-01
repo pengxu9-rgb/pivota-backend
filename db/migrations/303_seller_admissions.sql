@@ -89,6 +89,8 @@
 -- RESTORE THESE TABLES WITH A FULL pg_restore, never with --data-only. A data-only load fires the triggers a later
 -- migration puts here, which rewrite the record's own times, and the order of those times decides what is blocked. And
 -- the settings row 303 seeds is in its way, so the load fails on it or, going on past the error, loses the switch.
+-- THESE FUNCTIONS ARE NEVER REPLACED by a later migration. A re-run of this file would put the old ones back without
+-- an error, and an old key means "not excluded". A change to a key is a new function name and a new CHECK.
 -- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
 -- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
 --   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
@@ -100,18 +102,20 @@
 
 -- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
 -- services.seller_admission.domain.seller_registrable_domain. The step, as the Python does it:
---   x.strip().rstrip('.')                      (str.strip: Python's whitespace set, spelled out)
---   normalize_host: strip, lower, the netloc of a URL (urllib's rule: a scheme of letters, digits,
---                   '+', '-', '.', starting with a letter, then '//'; the netloc ends at '/', '?' or '#';
---                   a netloc with '[' or ']' never yields a registrable), else the text before the first
---                   '/'; then the text after the last '@', before the first ':'; one leading 'www.' off
+--   trimmed of Python's whitespace set and the other ASCII control characters, trailing dots off, trimmed, lower case
+--   every '\' becomes '/'
+--   the host: in a URL (a scheme of letters, digits, '+', '-', '.', starting with a letter, then '//') or after a leading
+--                   '//', the text up to the first '/', '?' or '#'; otherwise the same cut of the whole text. A value that
+--                   holds '://' without such a scheme has none, and nor has a URL whose host holds '[' or ']'
+--   longer than 1024 here: none. Then the text after the last '@', before the first ':', trailing dots off, one leading
+--                   'www.' off; longer than 253: none
 --   etld1's rule:   no '.' -> none; three or more labels whose last two are a suffix -> the last three
 --                   labels; else the last two. The suffixes are the public suffixes AND the shared hosting
 --                   platforms, so a platform's tenant is its own registrable domain
 --   plausible:      the first label of the result is not a generic second-level label
 --   not a suffix:   the result is not itself a suffix, and its last label is not all digits (so an IPv4
---                   address is refused; an IPv6 address never reaches here: bracketed, it is refused above,
---                   and bare, it has no '.' before its first ':')
+--                   address is refused; an IPv6 address never reaches here)
+--   plain:          the result holds only a-z, 0-9, '-', '_' and '.'
 CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
@@ -121,6 +125,11 @@ DECLARE
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
         || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
         || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
+    -- the other ASCII control characters, trimmed from the ends (a browser drops them there too)
+    c0 CONSTANT text :=
+        chr(1) || chr(2) || chr(3) || chr(4) || chr(5) || chr(6) || chr(7) || chr(8) || chr(14) || chr(15) ||
+        chr(16) || chr(17) || chr(18) || chr(19) || chr(20) || chr(21) || chr(22) || chr(23) || chr(24) ||
+        chr(25) || chr(26) || chr(27);
     suffixes CONSTANT text[] :=
         -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
         ARRAY[
@@ -148,8 +157,10 @@ DECLARE
     labels int;
     reg text;
 BEGIN
-    v := rtrim(btrim(p_value, ws), '.');
-    v := lower(btrim(v, ws) COLLATE pg_catalog."und-x-icu");
+    v := rtrim(btrim(p_value, ws || c0), '.');
+    v := lower(btrim(v, ws || c0) COLLATE pg_catalog."und-x-icu");
+    -- A backslash is a slash, as a browser reads it, before anything else is cut.
+    v := replace(v, chr(92), '/');
     IF strpos(v, '://') > 0 THEN
         -- urllib.parse.urlsplit removes tab, CR and LF anywhere before it parses.
         v := replace(replace(replace(v, chr(9), ''), chr(10), ''), chr(13), '');
@@ -166,15 +177,17 @@ BEGIN
         IF strpos(v, '[') > 0 OR strpos(v, ']') > 0 THEN
             RETURN NULL;
         END IF;
+    ELSIF left(v, 2) = '//' THEN
+        v := substring(substr(v, 3) from '^[^/?#]*');
     ELSE
-        v := split_part(v, '/', 1);
+        v := substring(v from '^[^/?#]*');
     END IF;
     -- The host as first cut, longer than 1024 characters: no key. The steps below are quadratic in its length.
     IF length(v) > 1024 THEN
         RETURN NULL;
     END IF;
     v := regexp_replace(v, '^.*@', '');
-    v := split_part(v, ':', 1);
+    v := rtrim(split_part(v, ':', 1), '.');
     IF left(v, 4) = 'www.' THEN
         v := substr(v, 5);
     END IF;
@@ -203,6 +216,12 @@ BEGIN
     IF reg = ANY (suffixes) OR reg ~ '[.][0-9]+$' THEN
         RETURN NULL;
     END IF;
+    -- Anything but plain host characters: no key, so the row falls to its next address and then its merchant id. A
+    -- wrong key would stop there. This includes every non-ASCII letter: an exclusion cannot be stored for one (Amendment
+    -- 3 item 8), and which of them fold to ASCII depends on a Unicode version that the three copies do not share.
+    IF translate(reg, 'abcdefghijklmnopqrstuvwxyz0123456789-_.', '') <> '' THEN
+        RETURN NULL;
+    END IF;
     RETURN reg;
 END;
 $fn$;
@@ -216,9 +235,11 @@ AS $fn$
 $fn$;
 
 -- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
--- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign removed, NFKC, then
+-- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign and the invisible characters
+-- below removed, NFKC, then
 -- services.catalog_identity.normalize_brand (strip, lower with ICU, ® and ™ removed, '(r)' and '(tm)'
--- removed, trailing company-suffix tokens popped, whitespace collapsed), then NFKC again; '' -> NULL.
+-- removed, trailing company-suffix tokens popped, whitespace collapsed), then the commas and suffixes
+-- still at the end taken off, then NFKC again; '' -> NULL.
 CREATE OR REPLACE FUNCTION public.seller_brand_key_step(p_raw pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
@@ -229,10 +250,32 @@ DECLARE
         || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
         || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
     t text;
+    -- invisible set:begin (services.seller_admission.brand_key.INVISIBLE_CODE_POINTS)
+    invisible CONSTANT text :=
+        chr(1) || chr(2) || chr(3) || chr(4) || chr(5) || chr(6) || chr(7) || chr(8) || chr(14) || chr(15) ||
+        chr(16) || chr(17) || chr(18) || chr(19) || chr(20) || chr(21) || chr(22) || chr(23) || chr(24) ||
+        chr(25) || chr(26) || chr(27) || chr(127) || chr(128) || chr(129) || chr(130) || chr(131) || chr(132) ||
+        chr(134) || chr(135) || chr(136) || chr(137) || chr(138) || chr(139) || chr(140) || chr(141) || chr(142) ||
+        chr(143) || chr(144) || chr(145) || chr(146) || chr(147) || chr(148) || chr(149) || chr(150) || chr(151) ||
+        chr(152) || chr(153) || chr(154) || chr(155) || chr(156) || chr(157) || chr(158) || chr(159) || chr(173) ||
+        chr(847) || chr(1564) || chr(4447) || chr(4448) || chr(6068) || chr(6069) || chr(6155) || chr(6156) ||
+        chr(6157) || chr(6158) || chr(6159) || chr(8203) || chr(8204) || chr(8205) || chr(8206) || chr(8207) ||
+        chr(8234) || chr(8235) || chr(8236) || chr(8237) || chr(8238) || chr(8288) || chr(8289) || chr(8290) ||
+        chr(8291) || chr(8292) || chr(8293) || chr(8294) || chr(8295) || chr(8296) || chr(8297) || chr(8298) ||
+        chr(8299) || chr(8300) || chr(8301) || chr(8302) || chr(8303) || chr(12644) || chr(65024) || chr(65025) ||
+        chr(65026) || chr(65027) || chr(65028) || chr(65029) || chr(65030) || chr(65031) || chr(65032) ||
+        chr(65033) || chr(65034) || chr(65035) || chr(65036) || chr(65037) || chr(65038) || chr(65039) ||
+        chr(65279) || chr(65440) || chr(65529) || chr(65530) || chr(65531);
+    -- invisible set:end
+    -- invisible ranges:begin (the same, outside the BMP: tags, and the variation selectors supplement)
+    invisible_class CONSTANT text := '[' || chr(917504) || '-' || chr(917631) || chr(917760) || '-' || chr(917999) || ']';
+    -- invisible ranges:end
     tokens text[];
     n int;
+    kept text;
 BEGIN
-    t := normalize(replace(p_raw, chr(8482), ''), NFKC);
+    t := translate(replace(p_raw, chr(8482), ''), invisible, '');
+    t := normalize(regexp_replace(t, invisible_class, '', 'g'), NFKC);
     t := btrim(t, ws);
     IF t = '' THEN
         RETURN NULL;
@@ -257,6 +300,13 @@ BEGIN
         RETURN NULL;
     END IF;
     t := btrim(regexp_replace(array_to_string(tokens[1:n], ' '), '[' || ws || ']+', ' ', 'g'), ws);
+    -- Commas and company suffixes left at the end: "Brand Alpha, Inc." leaves "brand alpha,", and "Brand Alpha,Inc" is
+    -- one word until here. Read backwards, so one pass from the end takes them all, however many. Nothing is taken off a
+    -- brand that would leave nothing. The pattern is services.seller_admission.brand_key.TAIL_REVERSED.
+    kept := reverse(regexp_replace(reverse(t), '^[ ,]*([.,]*(cni|cll|dtl|proc|oc|ynapmoc)[ ,]+)*', ''));
+    IF kept <> '' THEN
+        t := kept;
+    END IF;
     -- Lower case can leave text that is not NFKC ('Ϊ́' lower-cases to a decomposed 'ΐ').
     t := normalize(t, NFKC);
     RETURN nullif(t, '');

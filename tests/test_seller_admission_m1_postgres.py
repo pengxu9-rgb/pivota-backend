@@ -177,14 +177,14 @@ async def test_the_icu_collation_inside_does_the_lower_casing_even_on_c_collated
     from services.seller_admission.brand_key import seller_brand_key as py_brand_key
     from services.seller_admission.domain import seller_registrable_domain as py_domain
 
-    brand, host = "\u0391\u039b\u03a6\u0391\u03a3 \u0411\u0440\u0435\u043d\u0434", "B\u00dcCHER-ALPHA.example"
+    brand, host = "\u0391\u039b\u03a6\u0391\u03a3 \u0411\u0440\u0435\u043d\u0434", "EXAMPLE\u212aIT.example"  # the Kelvin sign lowers to k
     row = await m303.fetch_one(
         'SELECT seller_brand_key(CAST(:b AS TEXT) COLLATE "C") AS brand_key, '
         'seller_registrable_domain(CAST(:h AS TEXT) COLLATE "C") AS domain_key, '
         'lower(CAST(:b AS TEXT) COLLATE "C") = CAST(:b AS TEXT) AS c_leaves_it', {"b": brand, "h": host})
     assert row["c_leaves_it"] is True, "precondition: a C-collated lower() leaves these letters"
     assert row["brand_key"] == py_brand_key(brand) == "\u03b1\u03bb\u03c6\u03b1\u03c2 \u0431\u0440\u0435\u043d\u0434"
-    assert row["domain_key"] == py_domain(host) == "b\u00fccher-alpha.example"
+    assert row["domain_key"] == py_domain(host) == "examplekit.example"
 
 
 async def test_without_icu_no_table_is_made_even_by_a_caller_that_goes_on_past_the_error(m303):
@@ -1091,7 +1091,7 @@ INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, c
  ('allbrands.test', '*', 'US', 'established', '{}', '[]', NULL, NULL, NULL, now(), NULL, NULL, NULL, NULL),
  ('shop.myshopify.com', 'brand alpha', 'US', 'brand_own', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
  ('store.co.kr', 'brand alpha', 'KR', 'authorised', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
- ('bücher-alpha.test', 'brand alpha', 'DE', 'verified_retailer', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('xn--bcher-alpha-thb.test', 'brand alpha', 'DE', 'verified_retailer', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
  ('examplestore.test', 'бренд', 'US', 'unverified', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
  ('examplestore.test', 'αλφας', 'US', 'unverified', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
 """
@@ -1403,6 +1403,21 @@ async def test_sql_brand_key_agrees_with_the_case_file(m303, case):
     if case["key"] is not None:
         again = await m303.fetch_val("SELECT seller_brand_key(CAST(:raw AS TEXT))", {"raw": case["key"]})
         assert again == case["key"], "the CHECK on brand_key needs the function idempotent"
+
+
+async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303):
+    """Each listed code point inside and at the end of a brand, and the two just outside every range, as the Python copy
+    reads them. A class range outside the BMP is by code point in every locale (this module runs on a C one too)."""
+    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS, seller_brand_key as py_key
+
+    listed = [cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)]
+    beside = [cp for a, b in INVISIBLE_CODE_POINTS for cp in (a - 1, b + 1) if cp > 0 and not 0xD800 <= cp <= 0xDFFF]
+    texts = [f"Bra{chr(cp)}nd Alpha{chr(cp)}" for cp in [*listed, *beside]]
+    rows = await m303.fetch_all("SELECT seller_brand_key(x) AS k FROM unnest(CAST(:texts AS TEXT[])) WITH ORDINALITY u(x, i) "
+                                "ORDER BY i", {"texts": texts})
+    got = [r["k"] for r in rows]
+    assert got == [py_key(text) for text in texts]
+    assert set(got[:len(listed)]) == {"brand alpha"}
 
 
 async def test_no_public_suffix_is_a_registrable_domain_in_sql(m303):

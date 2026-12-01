@@ -1,6 +1,7 @@
 """The ADR-033 brand key (S1, as amended by Amendment 3 item 7).
 
-    step(raw)             = NFKC(services.catalog_identity.normalize_brand(NFKC(raw without ™))), '' read as None
+    step(raw)             = NFKC(tail(services.catalog_identity.normalize_brand(NFKC(raw without ™ and without the
+                            invisible characters)))), '' read as None; `tail` takes trailing commas and suffixes off
     seller_brand_key(raw) = step(raw), kept only when step(step(raw)) == step(raw); else None
 
 `normalize_brand` lower-cases with str.lower, removes the marks it knows (®, ™, "(r)", "(tm)"), strips trailing
@@ -30,6 +31,7 @@ An accented and an unaccented spelling stay two keys until ADR-032's alias table
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Any, Optional
 
@@ -43,13 +45,54 @@ PRE_NFKC_MARKS = ("™",)
 WILDCARD_BRAND = "*"
 
 
+#: Removed with them: characters a reader cannot see, as code points (first, last). Control characters that Python does
+#: not count as whitespace, soft hyphen, joiners, direction marks, fillers, variation selectors, tags. Python's whitespace is
+#: not among them: it separates words and is collapsed. The same list is in migration 303, in the gateway's twin and in
+#: the shared case file ("invisible_code_points"); no Unicode category, whose members move with the Unicode version.
+INVISIBLE_CODE_POINTS = (
+    (0x0001, 0x0008),
+    (0x000E, 0x001B),
+    (0x007F, 0x0084),
+    (0x0086, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF9, 0xFFFB),
+    (0xE0000, 0xE007F),
+    (0xE0100, 0xE01EF),
+)
+_INVISIBLE = {cp: None for first, last in INVISIBLE_CODE_POINTS for cp in range(first, last + 1)}
+#: The commas and company suffixes at the end of a normalised brand, read backwards so that one pass from the end takes
+#: them all, however many: "Brand Alpha, Inc." leaves "brand alpha,", and "Brand Alpha,Inc" is one word until here. A
+#: comma inside a name is not touched. The same text in migration 303 and in the gateway's twin.
+TAIL_REVERSED = "^[ ,]*([.,]*(cni|cll|dtl|proc|oc|ynapmoc)[ ,]+)*"
+_TAIL = re.compile(TAIL_REVERSED)
+
+
+def _without_tail(key: str) -> str:
+    """Nothing is taken off a brand that would leave nothing."""
+    kept = key[: len(key) - _TAIL.match(key[::-1]).end()]
+    return kept or key
+
+
 def _brand_key_step(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
         return None
     text = raw
     for mark in PRE_NFKC_MARKS:
         text = text.replace(mark, "")
-    key = unicodedata.normalize("NFKC", normalize_brand(unicodedata.normalize("NFKC", text)))
+    text = unicodedata.normalize("NFKC", text.translate(_INVISIBLE))
+    key = unicodedata.normalize("NFKC", _without_tail(normalize_brand(text)))
     return key or None
 
 
