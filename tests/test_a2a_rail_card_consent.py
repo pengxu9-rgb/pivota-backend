@@ -1167,19 +1167,111 @@ async def _nothing(parent):
     return "seen"
 
 
+def _with_the_wait(plain, now):
+    """What the other read must be, of the old one: its WHOLE page condition in parentheses of its own, the wait in others."""
+    opening = "AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (\n"
+    closing = "       ))\n       AND NOT EXISTS ("
+    assert plain.count(opening) == 1 == plain.count(closing) == plain.count("r.state AS rail_state\n")
+    head, rest = plain.split(opening)
+    page, tail = rest.split(closing)
+    lines = page.splitlines()
+    assert all(line.startswith(" " * 12) for line in lines)
+    page = ["            (" + lines[0].strip(), *(" " + line for line in lines[1:])]
+    page[-1] += ")"
+    wait = ["            OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL",
+            f"                AND r.buyer_action_expires_at > {now}",
+            "                AND (r.last_error_code IS NULL OR r.last_error_code NOT LIKE '%money_result_seen%'))"]
+    head = head.replace("r.state AS rail_state\n", "r.state AS rail_state,\n           (r.buyer_action_url IS NULL) AS no_page\n")
+    return head + opening + "\n".join([*page, *wait]) + "\n" + closing + tail
+
+
 def test_the_other_read_is_the_old_one_with_the_wait_s_rows_and_one_column():
     import db.agent_purchase_events as events_db
-    for plain, more, now in ((events_db._A2A_CANDIDATES_SQL, events_db._A2A_CANDIDATES_WITH_WAIT_SQL, "clock_timestamp()"),
-                             (events_db._A2A_CANDIDATES_SQL_SQLITE, events_db._A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE, "CURRENT_TIMESTAMP")):
-        added = [line.strip() for line in more.splitlines() if line not in plain.splitlines()]
-        assert added == ["p.routing_plan, p.created_at, r.state AS rail_state,",
-                         "(r.buyer_action_url IS NULL) AS no_page",
-                         "OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL",
-                         f"AND r.buyer_action_expires_at > {now}",
-                         "AND (r.last_error_code IS NULL OR r.last_error_code NOT LIKE '%money_result_seen%'))"]
-        assert [line for line in plain.splitlines() if line not in more.splitlines()] == [
-            "           p.routing_plan, p.created_at, r.state AS rail_state"]
-        assert plain.count("AND r.buyer_action_kind = 'approval'))\n") == 1 == plain.count("r.state AS rail_state\n")
+    assert events_db._A2A_CANDIDATES_WITH_WAIT_SQL == _with_the_wait(events_db._A2A_CANDIDATES_SQL, "clock_timestamp()")
+    assert events_db._A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE == _with_the_wait(
+        events_db._A2A_CANDIDATES_SQL_SQLITE, "CURRENT_TIMESTAMP")
+    # A condition the page rows gain later is theirs alone, wherever it is written: never the last word on the wait's.
+    for plain, now in ((events_db._A2A_CANDIDATES_SQL, "clock_timestamp()"), (events_db._A2A_CANDIDATES_SQL_SQLITE, "CURRENT_TIMESTAMP")):
+        anchor = "AND r.buyer_action_kind = 'approval'))\n"
+        later = _with_the_wait(plain.replace(anchor, anchor + "            AND r.payment_token_id IS NULL\n"), now)
+        assert f"{anchor}             AND r.payment_token_id IS NULL)\n            OR (r.state = 'needs_payment_method'" in later
+
+
+async def test_the_other_read_broken_silences_only_the_waits(monkeypatch, caplog):
+    """As the expiry sweep falls back: the purchases that ended or have a page are told of."""
+    import logging
+    import db.agent_purchase_events as events_db
+    import db.agent_purchase_ledger as parents
+    from services.payment_orchestration import purchase_events
+    waiting, ended = await _waiting(), await _waiting()
+    await _set(ended, state="expired", buyer_action_expires_at=None)
+    for pid in (waiting, ended):
+        await parents.ensure_a2a_parent(pid, basis="backfill")
+    name = "_A2A_CANDIDATES_WITH_WAIT_SQL" if IS_POSTGRES else "_A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE"
+    real = getattr(events_db, name)
+
+    async def told(pid):
+        parent = await parents.get_by_rail_id_for_agent("a2a", pid, AGENT)
+        return [dict(r)["event_type"] for r in await database.fetch_all(
+            "SELECT event_type FROM agent_purchase_events WHERE purchase_id = :p", {"p": parent["id"]})]
+    caplog.set_level(logging.WARNING, logger="services.payment_orchestration.purchase_events")
+    monkeypatch.setattr(events_db, name, real.replace("AS no_page", "AS no_page, r.no_such_column"))
+    counts = await purchase_events.detect()
+    assert (counts.get("recorded"), [k for k in counts if k.endswith("_read_failed")]) == (1, [])
+    assert (await told(ended), await told(waiting)) == (["purchase.failed"], [])
+    # The kind of error, never its text (a driver's says the statement and its values).
+    [line] = [r.getMessage() for r in caplog.records if "candidate read" in r.getMessage()]
+    assert re.fullmatch(r"agent_purchase_events: a2a candidate read without the consent waits error_type=[A-Za-z]+", line)
+    # Mended: the wait is told of at the next run. Both broken: it is a failed read, as it always was.
+    monkeypatch.setattr(events_db, name, real)
+    assert (await purchase_events.detect()).get("recorded") == 1 and await told(waiting) == ["purchase.action_required"]
+
+    async def broken(**kw):
+        raise RuntimeError("no read at all")
+    monkeypatch.setattr(events_db, "a2a_candidates", broken)
+    assert (await purchase_events.detect()).get("a2a_read_failed") == 1
+
+
+async def test_one_rail_s_broken_read_never_silences_the_other(monkeypatch):
+    import db.agent_purchase_events as events_db
+    from services.payment_orchestration import purchase_events
+    asked = []
+
+    async def broken(**kw):
+        raise RuntimeError("no read at all")
+
+    def good(rail):
+        async def read(**kw):
+            asked.append(rail)
+            return []
+        return read
+    for rail, other in (("reap", "a2a"), ("a2a", "reap")):
+        asked.clear()
+        with monkeypatch.context() as m:
+            m.setattr(events_db, f"{rail}_candidates", broken)
+            m.setattr(events_db, f"{other}_candidates", good(other))
+            counts = await purchase_events.detect()
+        assert asked == [other] and [k for k in counts if k.endswith("_read_failed")] == [f"{rail}_read_failed"]
+
+
+async def test_the_read_s_own_bounds_reach_both_reads(monkeypatch):
+    import db.agent_purchase_events as events_db
+    from services.payment_orchestration import purchase_events
+    seen = []
+
+    async def recorded(**kw):
+        seen.append(kw)
+        if kw.get("card_consent_wait"):
+            raise RuntimeError("broken")
+        return []
+    monkeypatch.setattr(events_db, "a2a_candidates", recorded)
+    bounds = {"lookback_hours": 7, "limit": 11}
+    await purchase_events.detect(**bounds)
+    assert seen == [{**bounds, "card_consent_wait": True}, bounds]
+    seen.clear()
+    monkeypatch.setenv(purchase_consent.GATE_ENV, "")
+    await purchase_events.detect(**bounds)
+    assert seen == [bounds]
 
 
 async def test_a_page_the_view_refuses_is_still_muted_for_a_while(monkeypatch):
