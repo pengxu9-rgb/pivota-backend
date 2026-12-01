@@ -1,6 +1,10 @@
 """Every name in a migration 303 function body is qualified (the file's header says why: pg_restore runs the CHECKs
 with an EMPTY search_path, and a session's TEMP tables come before every schema).
 
+A FIRST LINE ONLY. It is a reader of text, and text can be written past it (a later ALTER FUNCTION ... RESET, a quoted
+name, a comment between a name and its bracket, SECURITY DEFINER). What the database made of the file is asserted from
+its catalogue in tests/test_seller_admission_m1_postgres.py, which is the check that decides.
+
 This reads the file, so it runs in the SQLite suite. What it means on Postgres (an insert under an empty path, a
 temp table of the same name, a real pg_dump and pg_restore) is in tests/test_seller_admission_m1_postgres.py.
 """
@@ -22,13 +26,17 @@ _FUNCTIONS = {"seller_registrable_domain", "seller_registrable_domain_step", "se
 _KEYWORDS = {"any", "in", "coalesce", "nullif", "normalize", "substring", "from", "and", "or", "select", "if"}
 _BUILTINS = {"chr", "rtrim", "btrim", "lower", "upper", "strpos", "replace", "substr", "left", "split_part",
              "regexp_replace", "regexp_split_to_array", "length", "array_length", "array_to_string"}
-_PIN = "SET search_path = pg_catalog, public, pg_temp"
+_PIN = "SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off"
 _CREATE = re.compile(r"CREATE OR REPLACE FUNCTION\s+([\w.]+)\s*\(([^)]*)\)(.*?)AS \$fn\$(.*?)\$fn\$;", re.S)
 
 
 def _code(sql: str) -> str:
     """The SQL without line comments and without the insides of string literals."""
     return re.sub(r"'(?:[^']|'')*'|--[^\n]*", lambda m: "''" if m.group().startswith("'") else "", sql)
+
+
+def _code_with_strings(sql: str) -> str:
+    return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
 
 
 def body_problems(name: str, raw: str) -> list[str]:
@@ -90,6 +98,12 @@ def test_everything_but_the_functions_is_one_statement():
     assert len(split_statements(_DOWN)) == 1
 
 
+def test_no_pattern_has_a_backslash():
+    """Under standard_conforming_strings = off a backslash in a plain literal is taken away. The pin decides; this is
+    so that a body pasted elsewhere without it still means the same."""
+    assert "\\" not in _code_with_strings(_SQL)
+
+
 def test_the_functions_argument_and_return_types_are_written_out():
     for header in re.findall(r"CREATE OR REPLACE FUNCTION [^$]*?\bLANGUAGE", _SQL):
         types = re.findall(r"p_\w+ ([\w.]+)|RETURNS ([\w.]+)", header)
@@ -101,8 +115,12 @@ def test_the_one_block_sets_its_path_first_names_public_and_puts_the_path_back()
     raw = _block(_SQL, "tables")
     pin = "PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);"
     assert raw.split("BEGIN", 1)[1].lstrip().startswith(pin)
+    # Read into constants before any of them is changed, and put back last, the path after everything else.
+    declared = dict(re.findall(r"(session_\w+) CONSTANT pg_catalog\.text := pg_catalog\.current_setting\('(\w+)'\);", raw.split("BEGIN", 1)[0]))
+    assert declared == {"session_path": "search_path", "session_timeout": "lock_timeout"}
+    back = re.findall(r"PERFORM pg_catalog\.set_config\('(\w+)', (session_\w+), true\);", raw)
+    assert {v: k for k, v in back} == declared and back[-1] == ("search_path", "session_path")
     assert re.search(r"PERFORM pg_catalog\.set_config\('search_path', session_path, true\);\s*END\s*\$tables\$;$", raw)
-    assert "DECLARE\n    session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');\nBEGIN" in raw
     relations = re.findall(r"(?:CREATE TABLE IF NOT EXISTS|INSERT INTO|\bON|FROM)\s+(?!CONFLICT|UPDATE)([\w.]+)", block)
     assert relations and all(r.startswith(("public.", "pg_catalog.")) for r in relations if r != "public"), relations
 
@@ -138,8 +156,10 @@ def test_the_down_files_guards_write_out_every_name_type_and_operator():
     ("JOIN public.seller_admissions a", "JOIN pg_temp.seller_admissions a", "unqualified relation"),
     ("coalesce(public.seller_brand_key(", "coalesce(other.seller_brand_key(", "another schema"),
     ('t := lower(t COLLATE pg_catalog."und-x-icu")', 't := lower(t COLLATE "und-x-icu")', "unqualified collation"),
-    ("LANGUAGE sql STABLE PARALLEL SAFE\n" + _PIN + " ", "LANGUAGE sql STABLE PARALLEL SAFE\n", "not pinned"),
-    (_PIN + " AS", "SET search_path = pg_catalog, public AS", "not pinned"),
+    ("LANGUAGE sql STABLE PARALLEL SAFE\n" + _PIN + "\n", "LANGUAGE sql STABLE PARALLEL SAFE\n", "not pinned"),
+    (", pg_temp SET standard", " SET standard", "not pinned"),
+    (" SET standard_conforming_strings = on", "", "not pinned"),
+    (" SET row_security = off", "", "not pinned"),
     ("    RETURN nullif(t, '');", "    RETURN nullif(t::citext, '');", "does not read"),
     ("    RETURN nullif(t, '');", "    RETURN unaccent(t);", "unqualified call"),
     ("FUNCTION public.seller_brand_key(p_raw", "FUNCTION seller_brand_key(p_raw", "functions created"),

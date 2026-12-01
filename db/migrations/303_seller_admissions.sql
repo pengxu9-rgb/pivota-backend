@@ -73,7 +73,10 @@
 --     seller_admissions would have its rows judged against that one.
 -- So: user functions and tables are written `public.name`, and every function also has
 -- SET search_path = pg_catalog, public, pg_temp, for what cannot be written qualified (operators, types). pg_temp
--- is named LAST because unnamed it comes first. A SET stops Postgres inlining an SQL function; none of these was
+-- is named LAST because unnamed it comes first. Two more settings are pinned on each: standard_conforming_strings
+-- (plpgsql reads its literals under the session's: with it off, a pattern's backslash is gone and the keys come out
+-- wrong, and stay wrong on that connection; no pattern here has one, either) and row_security = off (a lookup under
+-- row security would see no record and answer "not excluded"; this way it is an error). A SET stops Postgres inlining an SQL function; none of these was
 -- inlined without it (EXPLAIN shows the call), because each body has a FROM.
 -- tests/test_seller_admission_sql_names.py holds this file to it.
 -- THE FILE READS THE SAME IN EVERY SESSION, whatever its search_path, temporary tables (a temp table named "text"
@@ -83,13 +86,20 @@
 -- all there or none is, under the startup runner (one transaction a file), a gated one-off, and plain `psql -f`
 -- without -1 or ON_ERROR_STOP alike. Where the ICU collation is missing that statement refuses, and a caller that goes
 -- on past an error is left with the key functions alone, which nothing calls and no row can be stored through.
+-- LOADING A DATA-ONLY DUMP into a database where 303 is already applied: the settings row 303 seeded is in the way, and
+-- pg_restore without -e would then keep the seeded one (marking off) and say so only in its output. With writers
+-- stopped, first
+--     psql -X -1 -v ON_ERROR_STOP=1 -d "$DB" -c "ALTER TABLE public.seller_admission_settings DISABLE TRIGGER seller_admission_settings_never_deleted" -c "DELETE FROM public.seller_admission_settings" -c "ALTER TABLE public.seller_admission_settings ENABLE TRIGGER seller_admission_settings_never_deleted"
+-- and then
+--     pg_restore --data-only --exit-on-error --single-transaction -d "$DB" <dump>
 -- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
 -- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
 --   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
 --   seller_brand_key, seller_brand_key_step                   : CHECK ck_seller_admissions_brand_key_normal_form
 --   refuse_seller_admission_delete                            : the two never-deleted triggers
 --   seller_exclusion_for_row                                  : nothing here (P3's triggers call it)
--- The four key functions are IMMUTABLE: their answer depends on the ICU collation's version, never on settings.
+-- The four key functions are IMMUTABLE: their answer depends on the ICU collation's version. Every setting
+-- they read through is pinned (above).
 
 -- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
 -- services.seller_admission.domain.seller_registrable_domain. The step, as the Python does it:
@@ -107,7 +117,8 @@
 --                   and bare, it has no '.' before its first ':')
 CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
@@ -161,19 +172,27 @@ BEGIN
     ELSE
         v := split_part(v, '/', 1);
     END IF;
+    -- The host as first cut, longer than 1024 characters: no key. The steps below are quadratic in its length.
+    IF length(v) > 1024 THEN
+        RETURN NULL;
+    END IF;
     v := regexp_replace(v, '^.*@', '');
     v := split_part(v, ':', 1);
     IF left(v, 4) = 'www.' THEN
         v := substr(v, 5);
     END IF;
+    -- Longer than a DNS name can be.
+    IF length(v) > 253 THEN
+        RETURN NULL;
+    END IF;
     IF v = '' OR strpos(v, '.') = 0 THEN
         RETURN NULL;
     END IF;
     labels := length(v) - length(replace(v, '.', '')) + 1;
-    IF labels >= 3 AND substring(v from '[^.]*\.[^.]*$') = ANY (suffixes) THEN
-        reg := substring(v from '[^.]*\.[^.]*\.[^.]*$');
+    IF labels >= 3 AND substring(v from '[^.]*[.][^.]*$') = ANY (suffixes) THEN
+        reg := substring(v from '[^.]*[.][^.]*[.][^.]*$');
     ELSE
-        reg := substring(v from '[^.]*\.[^.]*$');
+        reg := substring(v from '[^.]*[.][^.]*$');
     END IF;
     IF split_part(reg, '.', 1) = ANY (
         -- generic second-level labels set:begin (services.seller_identity._GENERIC_SECOND_LEVEL_LABELS)
@@ -184,7 +203,7 @@ BEGIN
     END IF;
     -- A suffix given alone is no seller (myshopify.com, co.uk, mybigcommerce.com), and a host whose last
     -- label is all digits is an IPv4 address or no domain at all: no top-level domain is numeric.
-    IF reg = ANY (suffixes) OR reg ~ '\.[0-9]+$' THEN
+    IF reg = ANY (suffixes) OR reg ~ '[.][0-9]+$' THEN
         RETURN NULL;
     END IF;
     RETURN reg;
@@ -193,7 +212,8 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION public.seller_registrable_domain(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
     SELECT CASE WHEN public.seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
     FROM (SELECT public.seller_registrable_domain_step(p_value) AS reg OFFSET 0) s  -- OFFSET 0: one call, not one for each time it is named
 $fn$;
@@ -204,7 +224,8 @@ $fn$;
 -- removed, trailing company-suffix tokens popped, whitespace collapsed), then NFKC again; '' -> NULL.
 CREATE OR REPLACE FUNCTION public.seller_brand_key_step(p_raw pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
@@ -221,7 +242,7 @@ BEGIN
     END IF;
     t := lower(t COLLATE pg_catalog."und-x-icu");
     t := replace(replace(t, chr(174), ''), chr(8482), '');
-    t := regexp_replace(t, '[' || ws || ']*\((r|tm)\)[' || ws || ']*', ' ', 'g');
+    t := regexp_replace(t, '[' || ws || ']*[(](r|tm)[)][' || ws || ']*', ' ', 'g');
     t := btrim(t, ws);
     IF t = '' THEN
         RETURN NULL;
@@ -247,7 +268,8 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION public.seller_brand_key(p_raw pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
     SELECT CASE WHEN public.seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
     FROM (SELECT public.seller_brand_key_step(p_raw) AS k OFFSET 0) s  -- OFFSET 0: one call, not one for each time it is named
 $fn$;
@@ -255,7 +277,8 @@ $fn$;
 -- ── never deleted ──────────────────────────────────────────────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION public.refuse_seller_admission_delete() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
 BEGIN
     RAISE EXCEPTION '% rows are never deleted (ADR-033): withdraw a record instead', TG_TABLE_NAME;
 END;
@@ -265,8 +288,10 @@ $fn$;
 DO $tables$
 DECLARE
     session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
+    session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
+    PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation WHERE collname = 'und-x-icu') THEN
         RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
     END IF;
@@ -275,9 +300,7 @@ BEGIN
     -- Postgres tests CHECKs in name order, so each name says which rule a refused row broke first.
     CREATE TABLE IF NOT EXISTS public.seller_admissions (
         id BIGSERIAL PRIMARY KEY,
-        selling_domain TEXT NOT NULL
-            CONSTRAINT ck_seller_admissions_domain_is_registrable
-            CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)),
+        selling_domain TEXT NOT NULL,
         brand_key TEXT NOT NULL
             CONSTRAINT ck_seller_admissions_brand_key_nonempty CHECK (brand_key <> ''),
         market TEXT NOT NULL
@@ -299,11 +322,6 @@ BEGIN
         withdraw_owner_go_ref TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        -- The brand key is the database copy's own form, so a key the two copies spell differently cannot be
-        -- stored (Amendment 3 item 7). seller_brand_key is idempotent on its own output. IS NOT DISTINCT FROM,
-        -- not '=': a value the function maps to NULL ('inc', '') must fail the CHECK, and '=' would pass it.
-        CONSTRAINT ck_seller_admissions_brand_key_normal_form
-            CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)),
         -- S1: only `excluded` and `established` may carry the wildcard brand.
         CONSTRAINT ck_seller_admissions_wildcard_brand_tier
             CHECK (brand_key <> '*' OR tier IN ('excluded', 'established')),
@@ -314,6 +332,56 @@ BEGIN
         CONSTRAINT ck_seller_admissions_withdrawal_complete
             CHECK (withdrawn_at IS NULL OR (withdrawn_by IS NOT NULL AND withdraw_reason IS NOT NULL))
     );
+
+    -- A table of this name that was already there is not this one unless it has 303's columns, its own CHECKs and both
+    -- keys' types; a later migration's extra columns are fine.
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            ('seller_admissions', 'id', 'bigint', true), ('seller_admissions', 'selling_domain', 'text', true),
+            ('seller_admissions', 'brand_key', 'text', true), ('seller_admissions', 'market', 'text', true),
+            ('seller_admissions', 'tier', 'text', true), ('seller_admissions', 'covered_merchant_ids', 'text[]', true),
+            ('seller_admissions', 'evidence', 'jsonb', true), ('seller_admissions', 'reviewer', 'text', false),
+            ('seller_admissions', 'owner_go_ref', 'text', false),
+            ('seller_admissions', 'decided_at', 'timestamp with time zone', false),
+            ('seller_admissions', 'expires_at', 'timestamp with time zone', false),
+            ('seller_admissions', 'withdrawn_at', 'timestamp with time zone', false),
+            ('seller_admissions', 'withdrawn_by', 'text', false), ('seller_admissions', 'withdraw_reason', 'text', false),
+            ('seller_admissions', 'withdraw_owner_go_ref', 'text', false),
+            ('seller_admissions', 'created_at', 'timestamp with time zone', true),
+            ('seller_admissions', 'updated_at', 'timestamp with time zone', true)
+        ) AS want (rel, col, typ, required)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = to_regclass('public.' || want.rel) AND a.attname = want.col AND NOT a.attisdropped
+              AND format_type(a.atttypid, a.atttypmod) = want.typ AND a.attnotnull = want.required)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.unnest(ARRAY['seller_admissions_pkey', 'ck_seller_admissions_brand_key_nonempty',
+            'ck_seller_admissions_market', 'ck_seller_admissions_tier', 'ck_seller_admissions_evidence_is_array',
+            'ck_seller_admissions_wildcard_brand_tier', 'ck_seller_admissions_excluded_every_market',
+            'ck_seller_admissions_withdrawal_complete']) AS want (con)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+                          WHERE c.conrelid = to_regclass('public.seller_admissions') AND c.conname = want.con)
+    ) THEN
+        RAISE EXCEPTION 'migration 303 found a seller_admissions that is not the one it makes; nothing was changed';
+    END IF;
+
+    -- THE TWO CHECKS THAT CALL A FUNCTION ARE `NOT VALID`, on purpose. Every insert and update is checked just the
+    -- same; what NOT VALID changes is a restore: pg_dump writes such a CHECK after the rows, so a record that a later
+    -- function or ICU version would refuse is restored with the others instead of failing the whole COPY. Never VALIDATE them.
+    --
+    -- The domain and the brand key are the database copy's own form, so a key the two copies spell differently cannot
+    -- be stored (Amendment 3 item 7). IS NOT DISTINCT FROM, not '=': a value the function maps to NULL ('inc', '')
+    -- must fail the CHECK, and '=' would pass it.
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = to_regclass('public.seller_admissions')
+                   AND conname = 'ck_seller_admissions_domain_is_registrable') THEN
+        ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_domain_is_registrable
+            CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = to_regclass('public.seller_admissions')
+                   AND conname = 'ck_seller_admissions_brand_key_normal_form') THEN
+        ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form
+            CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)) NOT VALID;
+    END IF;
 
     -- One live record per key.
     CREATE UNIQUE INDEX IF NOT EXISTS ux_seller_admissions_live_key
@@ -337,6 +405,22 @@ BEGIN
         updated_by TEXT,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    IF EXISTS (
+        SELECT 1 FROM (VALUES ('id', 'boolean', true), ('admission_mode', 'text', true),
+            ('cutoff_at', 'timestamp with time zone', false), ('marking', 'boolean', true), ('updated_by', 'text', false),
+            ('updated_at', 'timestamp with time zone', true)) AS want (col, typ, required)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = to_regclass('public.seller_admission_settings') AND a.attname = want.col
+              AND NOT a.attisdropped AND format_type(a.atttypid, a.atttypmod) = want.typ AND a.attnotnull = want.required)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.unnest(ARRAY['seller_admission_settings_pkey', 'ck_seller_admission_settings_one_row',
+            'ck_seller_admission_settings_mode']) AS want (con)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+                          WHERE c.conrelid = to_regclass('public.seller_admission_settings') AND c.conname = want.con)
+    ) THEN
+        RAISE EXCEPTION 'migration 303 found a seller_admission_settings that is not the one it makes; nothing was changed';
+    END IF;
 
     INSERT INTO public.seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
 
@@ -350,6 +434,7 @@ BEGIN
         BEFORE DELETE OR TRUNCATE ON public.seller_admission_settings
         FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
 
+    PERFORM pg_catalog.set_config('lock_timeout', session_timeout, true);
     PERFORM pg_catalog.set_config('search_path', session_path, true);
 END
 $tables$;
@@ -363,7 +448,8 @@ CREATE OR REPLACE FUNCTION public.seller_exclusion_for_row(
     p_domain pg_catalog.text, p_brand pg_catalog.text, p_market pg_catalog.text, p_merchant_id pg_catalog.text
 ) RETURNS pg_catalog.int8
 LANGUAGE sql STABLE PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
+AS $fn$
     SELECT a.id
     FROM (SELECT public.seller_registrable_domain(p_domain) AS domain_key,
                  coalesce(public.seller_brand_key(p_brand), '*') AS brand_key,

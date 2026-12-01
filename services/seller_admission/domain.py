@@ -31,6 +31,8 @@ from __future__ import annotations
 import re
 from typing import Any, FrozenSet, Optional
 
+from urllib.parse import urlparse
+
 from services.brand_claim_service import _PUBLIC_SUFFIXES, is_valid_public_hostname, normalize_host
 from services.deal_code_capture_writer import EXTRA_SHARED_HOSTS
 from services.seller_identity import _plausible_registrable
@@ -42,13 +44,34 @@ SELLER_SUFFIXES: FrozenSet[str] = frozenset(_PUBLIC_SUFFIXES) | frozenset(EXTRA_
 _NUMERIC_LABEL = re.compile(r"[0-9]+")
 
 
+#: Length guards (phase 1 P3 review): the reduction's later steps are quadratic in the length of what they read (64K
+#: characters took 6.4 s in the SQL copy). The host as first cut from the input (a URL's netloc, else the text before
+#: the first '/') longer than MAX_EXTRACTED_HOST_CHARS has no key, before the user-info step and everything after it;
+#: a reduced host longer than MAX_HOST_CHARS (DNS's limit) has none either. The input itself is not capped, so an
+#: offer whose only address is a long URL keeps its key; the steps before the cut are linear. The SQL copy (migration
+#: 303's seller_registrable_domain_step) holds the same two numbers at the same two points.
+MAX_EXTRACTED_HOST_CHARS = 1024
+MAX_HOST_CHARS = 253
+
+
 def seller_host(value: Any) -> Optional[str]:
-    """The host the key is taken from: stripped, a trailing dot removed, then normalize_host. None if none."""
+    """The host the key is taken from: brand_claim_service.normalize_host's steps over the value stripped and with a
+    trailing dot removed (lower case; the netloc of a URL, else the text before the first '/'; then user info and
+    port off, and one leading 'www.'), with the two length guards between them. None if there is no host."""
     if not isinstance(value, str):
         return None
+    v = value.strip().rstrip(".").strip().lower()
+    if not v:
+        return None
     try:
-        host = normalize_host(value.strip().rstrip("."))
+        v = urlparse(v).netloc if "://" in v else v.split("/")[0]
     except ValueError:  # urlparse refuses some netlocs (an unbalanced "[", for one)
+        return None
+    if len(v) > MAX_EXTRACTED_HOST_CHARS:
+        return None
+    v = v.split("@")[-1].split(":")[0]
+    host = v[4:] if v.startswith("www.") else v
+    if len(host) > MAX_HOST_CHARS:
         return None
     return host or None
 

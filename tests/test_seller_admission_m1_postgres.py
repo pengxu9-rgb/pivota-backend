@@ -229,19 +229,241 @@ async def test_the_down_file_reverts_it(m303):
 # ── the stored functions, as the database holds them ─────────────────────────────────────────────────────
 
 
+_PINS = ["search_path=pg_catalog, public, pg_temp", "standard_conforming_strings=on", "row_security=off"]
+
+
 @pytest.mark.parametrize("name", _FUNCTIONS)
-async def test_the_stored_function_is_pinned_and_names_nothing_unqualified(m303, name):
-    """The file check (tests/test_seller_admission_sql_names.py) reads the file; this reads what the database holds,
-    so a function replaced from anywhere else is seen too."""
+async def test_the_function_the_database_holds(m303, name):
+    """From the catalogue, whatever wrote it: one function of the name, in public, the file's body, pinned, invoker's
+    rights, the volatility the file says, the table's owner."""
     from test_seller_admission_sql_names import body_problems
 
     rows = await m303.fetch_all(
-        "SELECT p.proconfig, p.prosrc, pg_get_functiondef(p.oid) AS def, CAST(n.nspname AS TEXT) AS schema FROM pg_proc p "
-        "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = :name", {"name": name})
+        "SELECT p.proconfig, p.prosrc, p.prosecdef, CAST(p.provolatile AS TEXT) AS volatile, p.proisstrict AS strict, "
+        "CAST(p.proparallel AS TEXT) AS parallel, CAST(l.lanname AS TEXT) AS lang, p.proowner, CAST(n.nspname AS TEXT) AS schema, "
+        "(SELECT relowner FROM pg_class WHERE oid = CAST('public.seller_admissions' AS regclass)) AS table_owner "
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang "
+        "WHERE p.proname = :name", {"name": name})
     assert [r["schema"] for r in rows] == ["public"]
-    assert list(rows[0]["proconfig"] or []) == ["search_path=pg_catalog, public, pg_temp"]
-    assert rows[0]["prosrc"].strip() and rows[0]["prosrc"] in rows[0]["def"]
-    assert body_problems(name, rows[0]["prosrc"]) == []
+    row = rows[0]
+    assert list(row["proconfig"] or []) == _PINS
+    assert (row["prosecdef"], row["proowner"]) == (False, row["table_owner"])
+    assert (row["lang"], row["volatile"], row["strict"], row["parallel"]) == {
+        "seller_registrable_domain_step": ("plpgsql", "i", True, "s"), "seller_registrable_domain": ("sql", "i", True, "s"),
+        "seller_brand_key_step": ("plpgsql", "i", True, "s"), "seller_brand_key": ("sql", "i", True, "s"),
+        "seller_exclusion_for_row": ("sql", "s", False, "s"), "refuse_seller_admission_delete": ("plpgsql", "v", False, "u"),
+    }[name]
+    written = re.search(r"CREATE OR REPLACE FUNCTION public\.%s\(.*?AS \$fn\$(.*?)\$fn\$;" % name,
+                        _MIGRATION.read_text("utf-8"), re.S).group(1)
+    assert row["prosrc"] == written
+    assert body_problems(name, row["prosrc"]) == []
+
+
+async def test_every_expression_the_tables_store_is_written_out_under_an_empty_path(m303):
+    """Constraints, defaults, index keys and predicates, triggers: what Postgres prints when nothing is on the path is
+    what it resolved. Only the two CHECKs that call a function are NOT VALID."""
+    import asyncpg
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    tables = "('public.seller_admissions'::pg_catalog.regclass, 'public.seller_admission_settings'::pg_catalog.regclass)"
+    try:
+        await conn.execute("SET search_path = ''")
+        constraints = {r[0]: (r[1], r[2]) for r in await conn.fetch(
+            f"SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint WHERE conrelid IN {tables}")}
+        defaults = {r[0]: r[1] for r in await conn.fetch(
+            "SELECT c.relname || '.' || a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a "
+            f"ON a.attrelid = d.adrelid AND a.attnum = d.adnum JOIN pg_class c ON c.oid = d.adrelid WHERE c.oid IN {tables}")}
+        indexes = {r[0] for r in await conn.fetch(f"SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid IN {tables}")}
+        triggers = {r[0] for r in await conn.fetch(
+            f"SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN {tables}")}
+        strangers = await conn.fetch(f"""
+            SELECT DISTINCT d.refclassid::regclass::text, d.refobjid FROM pg_depend d
+            WHERE (d.classid, d.objid) IN (
+                SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE conrelid IN {tables}
+                UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_attrdef WHERE adrelid IN {tables}
+                UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid IN {tables}
+                UNION ALL SELECT 'pg_class'::regclass, c.oid FROM pg_class c WHERE c.oid IN {tables})
+              AND (   (d.refclassid = 'pg_operator'::regclass)
+                   OR (d.refclassid = 'pg_type'::regclass)
+                   OR (d.refclassid = 'pg_collation'::regclass AND d.refobjid <> 100)
+                   OR (d.refclassid = 'pg_proc'::regclass AND d.refobjid NOT IN (
+                        SELECT p.oid FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+                          AND p.proname IN ('seller_registrable_domain', 'seller_brand_key'))))""")
+    finally:
+        await conn.close()
+    assert constraints == {
+        "seller_admissions_pkey": ("PRIMARY KEY (id)", True),
+        "seller_admission_settings_pkey": ("PRIMARY KEY (id)", True),
+        "ck_seller_admission_settings_mode": ("CHECK ((admission_mode = ANY (ARRAY['off'::text, 'report'::text])))", True),
+        "ck_seller_admission_settings_one_row": ("CHECK (id)", True),
+        "ck_seller_admissions_brand_key_nonempty": ("CHECK ((brand_key <> ''::text))", True),
+        "ck_seller_admissions_brand_key_normal_form": (
+            "CHECK (((brand_key = '*'::text) OR (NOT (brand_key IS DISTINCT FROM public.seller_brand_key(brand_key))))) NOT VALID", False),
+        "ck_seller_admissions_domain_is_registrable": (
+            "CHECK ((NOT (selling_domain IS DISTINCT FROM public.seller_registrable_domain(selling_domain)))) NOT VALID", False),
+        "ck_seller_admissions_evidence_is_array": ("CHECK ((jsonb_typeof(evidence) = 'array'::text))", True),
+        "ck_seller_admissions_excluded_every_market": ("CHECK (((tier <> 'excluded'::text) OR (market = '*'::text)))", True),
+        "ck_seller_admissions_market": ("CHECK (((market = '*'::text) OR (market ~ '^[A-Z]{2}$'::text)))", True),
+        "ck_seller_admissions_tier": (
+            "CHECK ((tier = ANY (ARRAY['brand_own'::text, 'authorised'::text, 'verified_retailer'::text, "
+            "'established'::text, 'unverified'::text, 'excluded'::text])))", True),
+        "ck_seller_admissions_wildcard_brand_tier": (
+            "CHECK (((brand_key <> '*'::text) OR (tier = ANY (ARRAY['excluded'::text, 'established'::text]))))", True),
+        "ck_seller_admissions_withdrawal_complete": (
+            "CHECK (((withdrawn_at IS NULL) OR ((withdrawn_by IS NOT NULL) AND (withdraw_reason IS NOT NULL))))", True),
+    }
+    assert defaults == {
+        "seller_admissions.id": "nextval('public.seller_admissions_id_seq'::regclass)",
+        "seller_admissions.covered_merchant_ids": "'{}'::text[]", "seller_admissions.evidence": "'[]'::jsonb",
+        "seller_admissions.created_at": "CURRENT_TIMESTAMP", "seller_admissions.updated_at": "CURRENT_TIMESTAMP",
+        "seller_admission_settings.id": "true", "seller_admission_settings.admission_mode": "'off'::text",
+        "seller_admission_settings.marking": "false", "seller_admission_settings.updated_at": "CURRENT_TIMESTAMP"}
+    assert indexes == {
+        "CREATE UNIQUE INDEX seller_admissions_pkey ON public.seller_admissions USING btree (id)",
+        "CREATE UNIQUE INDEX seller_admission_settings_pkey ON public.seller_admission_settings USING btree (id)",
+        "CREATE UNIQUE INDEX ux_seller_admissions_live_key ON public.seller_admissions USING btree "
+        "(selling_domain, brand_key, market) WHERE (withdrawn_at IS NULL)",
+        "CREATE INDEX ix_seller_admissions_live_exclusions ON public.seller_admissions USING btree "
+        "(selling_domain, brand_key) WHERE ((tier = 'excluded'::text) AND (withdrawn_at IS NULL))"}
+    assert triggers == {
+        f"CREATE TRIGGER {t}_never_deleted BEFORE DELETE OR TRUNCATE ON public.{t} FOR EACH STATEMENT "
+        "EXECUTE FUNCTION public.refuse_seller_admission_delete()" for t in ("seller_admissions", "seller_admission_settings")}
+    # Dependencies on pg_catalog's own objects are not recorded, so any of these is somebody else's object.
+    assert strangers == []
+
+
+# ── settings that would change an answer ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("where", ["session", "database"])
+async def test_the_keys_do_not_follow_standard_conforming_strings(m303, where):
+    """plpgsql reads a body's literals under the session's setting, once per connection: off used to strip every 'r'
+    and 'tm', and to go on doing so on that connection after the setting was put back."""
+    import asyncpg
+
+    record = await _insert(m303, merchants=["m-1"])
+    admin, conn = await asyncpg.connect(DATABASE_URL), None
+    name = await admin.fetchval("SELECT current_database()")
+    try:
+        if where == "database":
+            await admin.execute(f'ALTER DATABASE "{name}" SET standard_conforming_strings = off')
+        conn = await asyncpg.connect(DATABASE_URL)
+        if where == "session":
+            await conn.execute("SET standard_conforming_strings = off")
+        assert await conn.fetchval("SHOW standard_conforming_strings") == "off", "precondition"
+        for _ in range(2):
+            answer = dict(await conn.fetchrow(_ANSWERS))
+            assert answer == {"domain_key": "examplestore.test", "brand_key": "brand alpha", "by_domain": record,
+                              "by_merchant": record, "none": None}
+            assert await conn.fetchval("SELECT public.seller_brand_key('Rtm (R) Tart (TM)')") == "rtm tart"
+            assert await conn.fetchval("SELECT public.seller_registrable_domain('a.b.co.uk')") == "b.co.uk"
+            await conn.execute("SET standard_conforming_strings = on")
+    finally:
+        await admin.execute(f'ALTER DATABASE "{name}" RESET standard_conforming_strings')
+        await admin.close()
+        if conn is not None:
+            await conn.close()
+
+
+async def test_the_migration_builds_the_same_thing_with_standard_conforming_strings_off(m303):
+    import asyncpg
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        before = await _contents(conn)
+        await _revert(m303)
+        await conn.execute("SET standard_conforming_strings = off")
+        await conn.execute("SET escape_string_warning = off")
+        await conn.execute(_MIGRATION.read_text("utf-8"))
+        await conn.execute("SET standard_conforming_strings = on")
+        after = await _contents(conn)
+        before.pop("settings"), after.pop("settings")
+        assert after == before
+    finally:
+        await conn.close()
+
+
+async def test_row_security_is_an_error_and_never_an_empty_answer(m303):
+    """FORCE ROW LEVEL SECURITY, no policy, and an owner who is not a superuser: every row is invisible to them. The
+    lookup would answer "not excluded" and the down file would see nothing to lose."""
+    import asyncpg
+
+    role = f"m303_owner_{os.getpid()}"
+    await _insert(m303, merchants=["m-1"])
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute(f"DROP ROLE IF EXISTS {role}")
+        await conn.execute(f"CREATE ROLE {role}; GRANT USAGE, CREATE ON SCHEMA public TO {role}")
+        for table in ("seller_admissions", "seller_admission_settings"):
+            await conn.execute(f"ALTER TABLE public.{table} OWNER TO {role}; ALTER TABLE public.{table} ENABLE ROW LEVEL "
+                               f"SECURITY; ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY")
+        await conn.execute(f"SET ROLE {role}")
+        assert await conn.fetchval("SELECT count(*) FROM public.seller_admissions") == 0, "precondition"
+        with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
+            await conn.fetchval("SELECT public.seller_exclusion_for_row('examplestore.test', 'Brand Alpha', 'US', NULL)")
+        with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
+            await conn.execute(_DOWN.read_text("utf-8"))
+        await conn.execute("RESET ROLE")
+        assert await conn.fetchval("SELECT count(*) FROM public.seller_admissions") == 1
+        assert await conn.fetchval("SHOW row_security") == "on"
+    finally:
+        await conn.execute("RESET ROLE")
+        for table in ("seller_admissions", "seller_admission_settings"):
+            await conn.execute(f"ALTER TABLE IF EXISTS public.{table} OWNER TO CURRENT_USER")
+        await conn.execute(f"DROP OWNED BY {role}; DROP ROLE {role}")
+        await conn.close()
+
+
+# ── the length guards (both copies) ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 249 + ".com", "x" * 250 + ".com", "https://www." + "x" * 249 + ".com/", "https://www." + "x" * 250 + ".com/",
+    "https://www.examplestore.test/products/" + "p" * 500_000 + "?q=" + "@" * 1000,
+    "https://" + "u" * 1100 + "@examplestore.test:443/", "https://" + "u" * 900 + "@examplestore.test:443/",
+    "u" * 1006 + "@examplestore.test", "u" * 1005 + "@examplestore.test", "u" * 1007 + "@examplestore.test",
+    "a" * 64_000 + ".com", "https://" + "a." * 32_000 + "com/", "@" * 64_000 + "examplestore.test",
+], ids=lambda v: f"{v[:12]}.. {len(v)}")
+async def test_the_length_guards_agree_with_the_python_copy_and_bound_the_work(m303, value):
+    import time
+
+    from services.seller_admission.domain import seller_registrable_domain as py_domain
+
+    start = time.perf_counter()
+    assert await m303.fetch_val("SELECT seller_registrable_domain(:v)", {"v": value}) == py_domain(value)
+    assert time.perf_counter() - start < 2.0
+
+
+# ── a table that is already there ────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("change", [
+    "ALTER TABLE public.seller_admissions DROP COLUMN reviewer",
+    "ALTER TABLE public.seller_admissions ALTER COLUMN market DROP NOT NULL",
+    "ALTER TABLE public.seller_admissions ALTER COLUMN reviewer TYPE varchar(9)",
+    "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_tier",
+    "ALTER TABLE public.seller_admissions DROP CONSTRAINT seller_admissions_pkey",
+    "ALTER TABLE public.seller_admission_settings DROP COLUMN cutoff_at",
+    "ALTER TABLE public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_mode",
+])
+async def test_303_refuses_a_table_of_its_name_that_is_not_the_one_it_makes(m303, change):
+    record = await _insert(m303)
+    await m303.execute(change)
+    with pytest.raises(Exception, match="is not the one it makes"):
+        await _apply(_MIGRATION)
+    assert await m303.fetch_val("SELECT id FROM public.seller_admissions") == record
+
+
+async def test_303_applies_again_over_its_own_table_records_and_a_later_column(m303):
+    record = await _insert(m303)
+    await m303.execute("ALTER TABLE public.seller_admissions ADD COLUMN later TEXT")
+    await m303.execute("UPDATE public.seller_admission_settings SET marking = TRUE")
+    try:
+        await _apply(_MIGRATION)
+        assert await m303.fetch_val("SELECT id FROM public.seller_admissions") == record
+        assert await m303.fetch_val("SELECT marking FROM public.seller_admission_settings") is True
+    finally:
+        await m303.execute("ALTER TABLE public.seller_admissions DROP COLUMN later")
 
 
 # ── the down file refuses ────────────────────────────────────────────────────────────────────────────────
@@ -252,6 +474,7 @@ _SESSIONS = {
     "another schema first": ["SET search_path = m303_shadow, public"],
     "another schema ahead of pg_catalog": ["SET search_path = m303_shadow, pg_catalog, public"],
     "empty path": ["SET search_path = ''"],
+    "a temp domain": ["CREATE DOMAIN pg_temp.text AS pg_catalog.int4", "CREATE DOMAIN pg_temp.jsonb AS pg_catalog.int4"],
     "temp tables": [f'CREATE TEMP TABLE "{t}" (a pg_catalog.int8)' for t in (
         "seller_admissions", "seller_admission_settings", "text", "name", "oid", "regclass", "bool", "pg_class",
         "pg_attribute", "jsonb", "timestamptz", "int8", "trigger", "_text", "pg_collation", "bigserial")],
@@ -284,12 +507,17 @@ async def _hostile_schema(conn) -> None:
      "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded')", "holds records", True),
     ("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, withdrawn_at, withdrawn_by, withdraw_reason) "
      "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded', now(), 'w', 'r')", "holds records", True),
-    ("UPDATE public.seller_admission_settings SET marking = TRUE", "marking is on", True),
+    ("UPDATE public.seller_admission_settings SET marking = TRUE", "settings are not the ones", True),
+    ("UPDATE public.seller_admission_settings SET admission_mode = 'report'", "settings are not the ones", True),
+    ("UPDATE public.seller_admission_settings SET cutoff_at = now()", "settings are not the ones", True),
+    ("UPDATE public.seller_admission_settings SET updated_by = 'someone'", "settings are not the ones", True),
     # 304 adds columns to the record, 307 to the settings: their down files come first, setting or no setting.
     ("ALTER TABLE public.seller_admissions ADD COLUMN origin TEXT", "a later migration", False),
     ("ALTER TABLE public.seller_admission_settings ADD COLUMN later_on_since TIMESTAMPTZ", "a later migration", False),
     ("CREATE TABLE public.m303_marked (excluded_by_admission_id BIGINT)", "a later migration", False),
-], ids=["live record", "withdrawn record", "marking", "record column", "settings column", "mark"])
+    ("CREATE TABLE public.seller_admission_seller_clears (d TEXT CHECK (d = public.seller_registrable_domain(d)))",
+     r"a later migration \(304\)", False),
+], ids=["live record", "withdrawn record", "marking", "mode", "cutoff", "updated_by", "record column", "settings column", "mark", "304's table"])
 async def test_the_down_file_refuses_and_changes_nothing(m303, session, holding, says, setting_helps):
     import asyncpg
 
@@ -331,7 +559,7 @@ async def test_the_down_file_refuses_and_changes_nothing(m303, session, holding,
             assert await standing() == 8
     finally:
         await conn.execute("SET search_path = public; DROP SCHEMA IF EXISTS m303_shadow CASCADE; "
-                           "DROP TABLE IF EXISTS public.m303_marked; "
+                           "DROP TABLE IF EXISTS public.m303_marked, public.seller_admission_seller_clears; "
                            "ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS origin; "
                            "ALTER TABLE IF EXISTS public.seller_admission_settings DROP COLUMN IF EXISTS later_on_since")
         await conn.close()
@@ -380,6 +608,31 @@ async def test_the_down_file_refuses_an_older_snapshot(m303, level):
             await conn.execute(_DOWN.read_text("utf-8"))
     finally:
         await conn.close()
+
+
+async def test_a_run_in_the_wrong_session_then_a_right_one_then_the_down_file_leaves_nothing(m303):
+    """Another schema first, then a correct run, then the down file: nothing in either schema. The same after a run
+    with a temp table named like the settings."""
+    import asyncpg
+
+    await _revert(m303)
+    for wrong in ("SET search_path = m303_other, public", "CREATE TEMP TABLE seller_admission_settings (a int)"):
+        first, second = await asyncpg.connect(DATABASE_URL), await asyncpg.connect(DATABASE_URL)
+        try:
+            await second.execute("DROP SCHEMA IF EXISTS m303_other CASCADE; CREATE SCHEMA m303_other")
+            await first.execute(wrong)
+            await first.execute(_MIGRATION.read_text("utf-8"))
+            await second.execute(_MIGRATION.read_text("utf-8"))
+            assert await second.fetchval("SELECT count(*) FROM public.seller_admission_settings") == 1
+            await second.execute(_DOWN.read_text("utf-8"))
+            assert await second.fetchval("SELECT count(*) FROM pg_class WHERE relname LIKE 'seller_admission%' "
+                                         "AND relpersistence = 'p'") == 0
+            assert await second.fetchval("SELECT count(*) FROM pg_proc WHERE proname = ANY($1::text[])", list(_FUNCTIONS)) == 0
+        finally:
+            await second.execute("DROP SCHEMA IF EXISTS m303_other CASCADE")
+            await first.close()
+            await second.close()
+    await _apply(_MIGRATION)
 
 
 @pytest.mark.parametrize("session", list(_SESSIONS))
@@ -438,15 +691,17 @@ async def test_the_down_file_gives_up_on_a_lock_and_changes_nothing(m303):
         await down.close()
 
 
-async def test_the_down_file_puts_the_sessions_lock_timeout_back(m303):
+@pytest.mark.parametrize("row_security", ["on", "off"])
+async def test_the_down_file_puts_the_sessions_settings_back(m303, row_security):
     import asyncpg
 
     conn = await asyncpg.connect(DATABASE_URL)
     try:
         async with conn.transaction():
-            await conn.execute("SET LOCAL lock_timeout = '7s'")
+            await conn.execute(f"SET LOCAL lock_timeout = '7s'; SET LOCAL row_security = {row_security}")
             await conn.execute(_DOWN.read_text("utf-8"))
             assert await conn.fetchval("SHOW lock_timeout") == "7s"
+            assert await conn.fetchval("SHOW row_security") == row_security
     finally:
         await conn.close()
 
@@ -518,7 +773,7 @@ async def test_a_clean_down_under_plain_psql_leaves_the_schema_it_found(m303):
     tools = _pg_bin(int(await m303.fetch_val("SHOW server_version_num")) // 10000)
     if tools is None:
         pytest.skip("needs pg_dump and psql of the server's major version (PG_BIN_DIR)")
-    name = "m303_clean_test"
+    name = f"m303_clean_{os.getpid()}_test"
     url = urlunsplit(urlsplit(DATABASE_URL)._replace(scheme="postgresql", path=f"/{name}"))
     admin = await asyncpg.connect(DATABASE_URL)
 
@@ -708,6 +963,134 @@ async def _contents(conn) -> dict:
     }
 
 
+class _Pair:
+    """Two throwaway databases of this process's own, and the server's own tools."""
+
+    def __init__(self, admin, tools):
+        from urllib.parse import urlsplit, urlunsplit
+
+        self.admin, self.tools = admin, tools
+        self.names = {k: f"m303_pair_{k}_{os.getpid()}_test" for k in ("src", "dst")}
+        self.dsn = {k: urlunsplit(urlsplit(DATABASE_URL)._replace(scheme="postgresql", path=f"/{n}")) for k, n in self.names.items()}
+
+    def run(self, tool: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([f"{self.tools}/{tool}", *args], capture_output=True, text=True, timeout=120)
+
+
+@pytest.fixture
+async def pair(m303):
+    import asyncpg
+
+    tools = _pg_bin(int(await m303.fetch_val("SHOW server_version_num")) // 10000)
+    if tools is None:
+        pytest.skip("needs pg_dump, pg_restore and psql of the server's major version (PG_BIN_DIR)")
+    admin = await asyncpg.connect(DATABASE_URL)
+    p = _Pair(admin, tools)
+    try:
+        for name in p.names.values():
+            await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+            await admin.execute(f"CREATE DATABASE {name} TEMPLATE template0")
+        src = await asyncpg.connect(p.dsn["src"])
+        try:
+            await src.execute(_MIGRATION.read_text("utf-8"))
+            await src.execute(_ROWS_OF_EVERY_KIND)
+        finally:
+            await src.close()
+        yield p
+    finally:
+        for name in p.names.values():
+            await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        await admin.close()
+
+
+@pytest.mark.parametrize("form", ["custom", "plain"])
+async def test_a_record_its_check_would_refuse_does_not_take_the_restore_down_with_it(pair, tmp_path, form):
+    """A function or ICU version that changed after the record was stored. NOT VALID is what makes pg_dump write the
+    CHECK after the rows. New values are still checked on both sides."""
+    import asyncpg
+
+    src = await asyncpg.connect(pair.dsn["src"])
+    try:
+        before = await _contents(src)
+        await src.execute("ALTER TABLE public.seller_admissions DISABLE TRIGGER ALL")
+        checks = [r[0] for r in await src.fetch("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE NOT convalidated ORDER BY conname")]
+        await src.execute("ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_brand_key_normal_form, "
+                          "DROP CONSTRAINT ck_seller_admissions_domain_is_registrable")
+        await src.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                          "VALUES ('www.was-fine-once.test', 'Was Fine Once', '*', 'excluded')")
+        await src.execute(f"ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form {checks[0]}, "
+                          f"ADD CONSTRAINT ck_seller_admissions_domain_is_registrable {checks[1]}")
+        await src.execute("ALTER TABLE public.seller_admissions ENABLE TRIGGER ALL")
+        records = await src.fetchval("SELECT count(*) FROM public.seller_admissions")
+    finally:
+        await src.close()
+    dump = str(tmp_path / "d")
+    assert pair.run("pg_dump", "-Fc" if form == "custom" else "-Fp", "-f", dump, pair.dsn["src"]).returncode == 0
+    done = (pair.run("pg_restore", "--exit-on-error", "-d", pair.dsn["dst"], dump) if form == "custom" else
+            pair.run("psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", pair.dsn["dst"], "-f", dump))
+    assert done.returncode == 0, done.stderr
+    dst = await asyncpg.connect(pair.dsn["dst"])
+    try:
+        after = await _contents(dst)
+        assert len(after["records"]) == records == len(before["records"]) + 1
+        for part in ("constraints", "indexes", "triggers", "functions", "settings"):
+            assert after[part] == before[part], part
+        with pytest.raises(asyncpg.CheckViolationError):
+            await dst.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                              "VALUES ('www.x.test', 'brand', '*', 'excluded')")
+    finally:
+        await dst.close()
+
+
+async def test_a_dump_of_a_database_set_to_standard_conforming_strings_off_restores_every_record(pair, tmp_path):
+    import asyncpg
+
+    await pair.admin.execute(f"ALTER DATABASE {pair.names['src']} SET standard_conforming_strings = off")
+    dump = str(tmp_path / "d")
+    assert pair.run("pg_dump", "-Fc", "-f", dump, pair.dsn["src"]).returncode == 0
+    done = pair.run("pg_restore", "--exit-on-error", "-d", pair.dsn["dst"], dump)
+    assert done.returncode == 0, done.stderr
+    dst = await asyncpg.connect(pair.dsn["dst"])
+    try:
+        assert await dst.fetchval("SELECT count(*) FROM public.seller_admissions") == 10
+    finally:
+        await dst.close()
+
+
+async def test_a_data_only_dump_loads_into_an_applied_database_the_way_the_header_says(pair, tmp_path):
+    """The header's two commands, as written there. And what it warns of: without them the seeded settings row fails
+    the load, and without --exit-on-error it would be kept, marking off, over the dump's."""
+    import asyncpg
+
+    src = await asyncpg.connect(pair.dsn["src"])
+    await src.execute("UPDATE public.seller_admission_settings SET marking = TRUE, admission_mode = 'report', updated_by = 'x'")
+    before = await _contents(src)
+    await src.close()
+    dump = str(tmp_path / "d")
+    assert pair.run("pg_dump", "-Fc", "--data-only", "-f", dump, pair.dsn["src"]).returncode == 0
+    header = _MIGRATION.read_text("utf-8").split("CREATE OR REPLACE", 1)[0]
+    psql = re.search(r'--     psql (.*)', header).group(1)
+    steps = re.findall(r'-c "([^"]+)"', psql)
+    flags = re.sub(r'-c "[^"]+"|-d "\$DB"', "", psql).split()
+    restore = re.search(r'--     pg_restore (.*) -d "\$DB" <dump>', header).group(1).split()
+    assert len(steps) == 3 and "--exit-on-error" in restore
+    dst = await asyncpg.connect(pair.dsn["dst"])
+    try:
+        await dst.execute(_MIGRATION.read_text("utf-8"))
+        bare = pair.run("pg_restore", *restore, "-d", pair.dsn["dst"], dump)
+        assert bare.returncode != 0 and "seller_admission_settings" in bare.stderr
+        assert await dst.fetchval("SELECT count(*) FROM public.seller_admissions") == 0
+        done = pair.run("psql", *flags, "-d", pair.dsn["dst"], *[x for st in steps for x in ("-c", st)])
+        assert done.returncode == 0, done.stderr
+        done = pair.run("pg_restore", *restore, "-d", pair.dsn["dst"], dump)
+        assert done.returncode == 0, done.stderr
+        assert await _contents(dst) == before
+        with pytest.raises(asyncpg.RaiseError, match="never deleted"):
+            await dst.execute("DELETE FROM public.seller_admission_settings")
+    finally:
+        await dst.close()
+
+
 @pytest.mark.parametrize("form", ["custom", "plain"])
 @pytest.mark.parametrize("state", ["applied", "reverted"])
 async def test_a_real_dump_restores_every_record_constraint_and_trigger(m303, tmp_path, form, state):
@@ -717,7 +1100,7 @@ async def test_a_real_dump_restores_every_record_constraint_and_trigger(m303, tm
     from urllib.parse import urlsplit, urlunsplit
 
     parts = urlsplit(DATABASE_URL)
-    names = {k: f"m303_{k}_test" for k in ("src", "dst")}
+    names = {k: f"m303_{k}_{os.getpid()}_test" for k in ("src", "dst")}
     dsn = {k: urlunsplit(parts._replace(scheme="postgresql", path=f"/{n}")) for k, n in names.items()}
     admin = await asyncpg.connect(DATABASE_URL)
     major = int(await admin.fetchval("SELECT current_setting('server_version_num')::int / 10000"))

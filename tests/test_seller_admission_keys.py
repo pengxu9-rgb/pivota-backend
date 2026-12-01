@@ -207,3 +207,42 @@ def test_the_backmark_cap_is_one_named_constant():
         if spellings.search(path.read_text(encoding="utf-8")):
             hits.append(path.name)
     assert hits == []
+
+
+def test_the_length_guards_match_the_migration():
+    from services.seller_admission import domain
+
+    sql = MIGRATION.read_text(encoding="utf-8")
+    assert (domain.MAX_EXTRACTED_HOST_CHARS, domain.MAX_HOST_CHARS) == (1024, 253)
+    assert sql.count("IF length(v) > 1024 THEN") == 1 and sql.count("IF length(v) > 253 THEN") == 1
+    assert sql.index("IF length(v) > 1024") < sql.index("v := regexp_replace(v, '^.*@', '')") < sql.index("IF length(v) > 253")
+    assert "length(p_value)" not in sql, "the input itself is not capped: a long URL keeps its key"
+
+
+def test_the_host_reduction_is_normalize_hosts_on_the_case_file():
+    """seller_host spells out brand_claim_service.normalize_host's steps (to place the guards between them): the same
+    host on every case-file input."""
+    from services.brand_claim_service import normalize_host
+    from services.seller_admission.domain import seller_host
+
+    for case in CASES["domains"]:
+        if isinstance(case["raw"], str):
+            assert seller_host(case["raw"]) == (normalize_host(case["raw"].strip().rstrip(".")) or None), case["name"]
+
+
+def test_the_length_guards_bound_the_work_and_keep_long_urls():
+    import time
+
+    host_253 = "x" * 249 + ".com"
+    assert len(host_253) == 253 and seller_registrable_domain(host_253) == host_253
+    assert seller_registrable_domain("x" * 250 + ".com") is None
+    assert seller_registrable_domain("https://www." + host_253 + "/") == host_253, "'www.' comes off before it is measured"
+    long_url = "https://www.examplestore.test/products/" + "p" * 500_000 + "?q=" + "@" * 1000
+    assert seller_registrable_domain(long_url) == "examplestore.test", "a long URL with a short host keeps its key"
+    assert seller_registrable_domain("https://" + "u" * 1100 + "@examplestore.test:443/") is None
+    assert seller_registrable_domain("https://" + "u" * 900 + "@examplestore.test:443/") == "examplestore.test"
+    start = time.perf_counter()
+    for size in (64_000, 500_000, 5_000_000):
+        assert seller_registrable_domain("a" * size + ".com") is None
+        assert seller_registrable_domain("https://" + "a." * (size // 2) + "com/") is None
+    assert time.perf_counter() - start < 5.0
