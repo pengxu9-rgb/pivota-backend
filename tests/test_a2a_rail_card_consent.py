@@ -862,7 +862,10 @@ async def test_another_crashed_write_is_held_too_and_keeps_its_contact(caplog):
 @pytest.mark.parametrize("when", ["park", "store", "refused"])
 async def test_an_answer_whose_handling_crashed_is_held_whatever_it_was(monkeypatch, when):
     """The answer arrived, and the write that should have recorded it raised. Nobody
-    can say afterwards whether it was a money result, so nothing ends the purchase, and nothing is sent or read for it."""
+    can say afterwards whether it was a money result, so nothing ends the purchase, and nothing is sent or read for it. One that
+    WAS a money result is parked as that by the tick's crash release; like any such park, its contact waits for the purge."""
+    code, held, outcome = (REQUIRED + ":1:worker_error", HELD, "pending_write_unreconcilable") if when != "park" else (
+        (REQUIRED + ":1:money_result_seen",) * 2 + ("money_result_parked",))
     from tests.test_a2a_rail_worker import MONEY
     pid = await _waiting()
     await _consent(pid)
@@ -884,17 +887,17 @@ async def test_an_answer_whose_handling_crashed_is_held_whatever_it_was(monkeypa
         m.setattr(ledger, "store_binding_page_as_holder" if when != "refused" else "release_refused_binding_as_holder", boom)
         await worker.run_tick(_client(Rail().on(VIEW, _methods()).on(ADD, answer)), W)
     row = await _row(pid)
-    assert (row["pending_write"], row["last_error_code"]) == (ADD, REQUIRED + ":1:worker_error")
+    assert (row["pending_write"], row["last_error_code"]) == (ADD, code)
     for age in (0, OLD, 40 * 3600):
         await _ago("pending_write_at", age, purchase_id=pid)
         await _ago("next_poll_at", 1, purchase_id=pid)
         rail = Rail()  # any call would fail
         counts = await worker.run_tick(_client(rail), W)
-        assert rail.actions() == [] and counts.get("pending_write_unreconcilable") == 1
+        assert rail.actions() == [] and counts.get(outcome) == 1
         row = await _row(pid)
         assert (row["state"], row["last_error_code"], row["pending_write"]) == (
-            "needs_payment_method", HELD, ADD)
-    assert row["buyer_email"] is None and row["shipping_address"] is None
+            "needs_payment_method", held, ADD)
+    assert (row["buyer_email"] is None and row["shipping_address"] is None) is (when != "park")
 
 
 @pytest.mark.parametrize("how", ["killed", "every write failed"])

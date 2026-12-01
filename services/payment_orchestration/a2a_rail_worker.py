@@ -245,7 +245,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import db.a2a_rail_ledger as ledger
 import db.partner_agent_merchant_blocks as agent_blocks
@@ -1331,21 +1331,54 @@ HELD_WAIT = "outcome_unknown:worker_error"
 
 async def _park_money_result(s: _Step) -> str:
     """Parked for good, with the line the hold alert counts: once (a parked row is never stepped again)."""
-    await _release_held(s, "money_result_seen")
-    return "money_result_seen"
+    await _release_held(s, MONEY_RESULT_SEEN)
+    return MONEY_RESULT_SEEN
+
+
+MONEY_RESULT_SEEN = "money_result_seen"
+#: How long a step that is CUT (its run's deadline, a shutdown) still waits for a hold it was writing. Inside the runner's grace
+#: after a cancel (scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS, 5 s), and with the shutdown's own drain before it (3 s)
+#: inside the platform's 10 s. The cancel goes on either way.
+HOLD_WRITE_SECONDS = 3.0
+#: The purchases whose hold is still being written when their step gave up waiting: `_release_all` leaves their claim alone, or
+#: it would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued (STALE_LEASE_SECONDS).
+_HOLDS_ON_THE_WAY: Set[str] = set()
+
+
+class HoldNotWritten(Exception):
+    """The write that parks a purchase on a money answer raised: the tick's crash release writes that park, not `worker_error`."""
 
 
 async def _release_held(s: _Step, code: str, *, said: bool = False) -> None:
-    """Write the hold, THEN the line the alert counts (unless it was `said`): the line stands for a row that is held. When the
-    write raised, was cut or found the claim gone, the line is written all the same and says `unconfirmed`: an answer nobody
-    recorded may be lost, and the purchase may go on. A process killed before the write leaves no line."""
+    """Write the hold, THEN the line the alert counts (unless it was `said`): the line stands for a row that is held. A cut step
+    waits for the write, a bounded while. When the write raised, did not land in time or found the claim gone, the line is
+    written all the same and says `unconfirmed`: an answer nobody recorded may be lost, and the purchase may go on. A process
+    killed before the write leaves no line."""
     written = False
+    write = asyncio.ensure_future(s.release(POLL_PARKED, code))
     try:
-        written = await s.release(POLL_PARKED, code)
+        try:
+            written = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            _HOLDS_ON_THE_WAY.add(s.id)
+            write.add_done_callback(lambda done: _hold_write_ended(s.id, done))
+            await asyncio.wait({write}, timeout=HOLD_WRITE_SECONDS)
+            written = write.done() and not write.cancelled() and write.exception() is None and write.result()
+            raise
+        except Exception as exc:
+            if code == MONEY_RESULT_SEEN:
+                raise HoldNotWritten(type(exc).__name__) from exc
+            raise
     finally:
         if not said:
             logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s%s", s.id, code,
                          "" if written else " unconfirmed")
+
+
+def _hold_write_ended(purchase_id: str, write: "asyncio.Future[bool]") -> None:
+    _HOLDS_ON_THE_WAY.discard(purchase_id)
+    if not write.cancelled():
+        write.exception()  # read, so that a write nobody waits for any more is not reported as never looked at
 
 
 async def _hold_crashed_write(s: _Step) -> str:
@@ -3345,7 +3378,9 @@ async def run_tick(
                     if ledger.card_consent_waits(row) or (current is not None and ledger.card_consent_waits(current)):
                         prefix = (_schedule_prefix(current) if current is not None
                                   else _card_consent_code(ledger.CARD_CONSENT_MAX_SENDS - 1))
-                    if _sticky(row) or (current is not None and _sticky(current)):
+                    if isinstance(exc, HoldNotWritten):
+                        crash_code = f"{prefix}:{MONEY_RESULT_SEEN}"[:64] if prefix else MONEY_RESULT_SEEN
+                    elif _sticky(row) or (current is not None and _sticky(current)):
                         crash_code = None
                     else:
                         crash_code = f"{prefix}:worker_error" if prefix else "worker_error"
@@ -3365,6 +3400,8 @@ async def run_tick(
 
 async def _release_all(rows: List[Mapping[str, Any]], worker: str) -> None:
     for row in rows:
+        if str(row["id"]) in _HOLDS_ON_THE_WAY:
+            continue
         try:
             await ledger.release_claim(row["id"], worker)
         except Exception:  # noqa: BLE001 - the stale-claim requeue frees it

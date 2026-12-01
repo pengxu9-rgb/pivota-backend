@@ -770,7 +770,9 @@ confirm (the same key with another body: our own bug) is held and never looked u
    ends `unconfirmed`: the write raised, was cut, or the claim was gone) and the worker may be going on with it. In `opened`
    or with a card request or a card read it then goes on towards a token: turn the token dial off first
    (`A2A_RAIL_TOKEN_STEP_ENABLED`), then look. Any other step's write stays pending or is held by its own rule.
-   A process killed between the answer and the write leaves no such line at all.
+   A step that is cut (its run's deadline, a shutdown) waits up to 3 seconds for the hold it is writing; a money answer's park whose
+   write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed between
+   the answer and the write leaves no such line: the client's own `a money-result card came back` ERROR is all there is.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job

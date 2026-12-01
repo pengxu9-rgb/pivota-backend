@@ -250,9 +250,9 @@ async def test_every_place_that_parks_on_money_writes_the_alert_s_line():
     """The code is written in one place only, beside the line; nobody parks without it."""
     import inspect
     source = inspect.getsource(worker)
-    assert len(re.findall(r'_release_held\(s, "money_result_seen"', source)) == 1
-    assert not re.search(r'\brelease\([^)]*"money_result_seen"', source)
-    assert '_release_held(s, "money_result_seen")' in inspect.getsource(worker._park_money_result)
+    assert source.count("_release_held(s, MONEY_RESULT_SEEN") == 1 and worker.MONEY_RESULT_SEEN == "money_result_seen"
+    assert not re.search(r'\brelease\([^)]*(?:"money_result_seen"|MONEY_RESULT_SEEN)', source)
+    assert "_release_held(s, MONEY_RESULT_SEEN)" in inspect.getsource(worker._park_money_result)
 
 
 # ── the line stands for a row that is held ───────────────────────────────────────────────────
@@ -304,11 +304,227 @@ async def test_a_hold_that_was_not_written_is_said_as_unconfirmed(monkeypatch, c
         if how == "finds the claim gone":
             assert await worker.step(_client(rail), row, W) in ("money_result_seen", "pending_write_unreconcilable")
         else:
-            with pytest.raises(RuntimeError if how == "raises" else asyncio.CancelledError):
+            raised = asyncio.CancelledError if how == "is cut" else worker.HoldNotWritten if kind == "money" else RuntimeError
+            with pytest.raises(raised):
                 await worker.step(_client(rail), row, W)
     code = "money_result_seen" if kind == "money" else HELD
     assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"]
     assert (await _row(pid))["last_error_code"] == before["last_error_code"]  # and so it is not in the list
+
+
+# ── a step that is cut while it writes the hold, and a write that raises ─────────────────────
+
+
+class _Slow:
+    """release_claim, held up until `go`; the claims given back (`next_poll_at` unset) are not."""
+
+    def __init__(self, monkeypatch):
+        import asyncio
+        self.go, self.begun, self.given_back = asyncio.Event(), asyncio.Event(), []
+        real = ledger.release_claim
+
+        async def release(purchase_id, worker_id, **kw):
+            if not kw:
+                self.given_back.append(purchase_id)
+                return await real(purchase_id, worker_id)
+            self.begun.set()
+            await self.go.wait()
+            return await real(purchase_id, worker_id, **kw)
+        monkeypatch.setattr(ledger, "release_claim", release)
+
+
+async def _a_hold(kind):
+    """A purchase whose next step writes a hold, and the rail that makes it: (id, rail, the code it ends with)."""
+    pid = (await _open())["id"] if kind == "money" else await _crashed("quoting", "payment.token-setup#submit", "worker_error")
+    await _ago("next_poll_at", 1, purchase_id=pid)
+    return pid, Rail().on("payment.method-view#submit", MONEY), "money_result_seen" if kind == "money" else HELD
+
+
+@pytest.mark.parametrize("kind", ["money", "crash"])
+async def test_a_tick_that_is_cut_waits_for_the_hold_it_was_writing(monkeypatch, caplog, kind):
+    import asyncio
+    pid, rail, code = await _a_hold(kind)
+    slow = _Slow(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+        await asyncio.wait_for(slow.begun.wait(), 5)
+        tick.cancel()
+        await asyncio.sleep(0.05)
+        assert not tick.done() and _lines(caplog) == []
+        slow.go.set()
+        with pytest.raises(asyncio.CancelledError):  # the cancel goes on
+            await asyncio.wait_for(tick, 5)
+    row = await _row(pid)
+    assert (row["last_error_code"], row["claimed_by"]) == (code, None)
+    assert _lines(caplog) == [LINE.format(pid, code)] and worker._HOLDS_ON_THE_WAY == set()
+
+
+@pytest.mark.parametrize("kind", ["money", "crash"])
+async def test_it_waits_a_bounded_while_and_never_takes_the_claim_from_under_the_write(monkeypatch, caplog, kind):
+    import asyncio
+    import time
+    pid, rail, code = await _a_hold(kind)
+    other = (await _open(agent_user_ref_hash="o" * 64))["id"]  # claimed by the same tick, not stepped yet
+    await _ago("next_poll_at", 0, purchase_id=other)
+    before = (await _row(pid))["last_error_code"]
+    slow = _Slow(monkeypatch)
+    monkeypatch.setattr(worker, "HOLD_WRITE_SECONDS", 0.2)
+    with caplog.at_level(logging.INFO):
+        tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+        await asyncio.wait_for(slow.begun.wait(), 5)
+        tick.cancel()
+        t0 = time.monotonic()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(tick, 5)
+        assert 0.15 <= time.monotonic() - t0 <= 2
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"] and (await _row(pid))["last_error_code"] == before
+    assert slow.given_back == [other] and (await _row(pid))["claimed_by"] == W and worker._HOLDS_ON_THE_WAY == {pid}
+    # And the write that was on its way still lands.
+    slow.go.set()
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if not worker._HOLDS_ON_THE_WAY:
+            break
+    row = await _row(pid)
+    assert (row["last_error_code"], row["claimed_by"], worker._HOLDS_ON_THE_WAY) == (code, None, set())
+
+
+async def test_a_second_cancel_does_not_wait(monkeypatch, caplog):
+    import asyncio
+    pid, rail, code = await _a_hold("money")
+    slow = _Slow(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+        await asyncio.wait_for(slow.begun.wait(), 5)
+        tick.cancel()
+        await asyncio.sleep(0.02)
+        tick.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(tick, 1)
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"]
+    slow.go.set()
+    await asyncio.sleep(0.1)
+    assert (await _row(pid))["last_error_code"] == code and worker._HOLDS_ON_THE_WAY == set()
+
+
+async def test_a_cut_hold_whose_write_fails_says_so_and_goes_on_with_the_cancel(monkeypatch, caplog):
+    import asyncio
+    pid, rail, code = await _a_hold("money")
+    begun, go = asyncio.Event(), asyncio.Event()
+    real = ledger.release_claim
+
+    async def release(purchase_id, worker_id, **kw):
+        if kw:
+            begun.set()
+            await go.wait()
+            raise RuntimeError("database blip")
+        return await real(purchase_id, worker_id)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    with caplog.at_level(logging.INFO):
+        tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+        await asyncio.wait_for(begun.wait(), 5)
+        tick.cancel()
+        await asyncio.sleep(0.02)
+        go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(tick, 5)
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"]
+    assert (await _row(pid))["claimed_by"] is None and worker._HOLDS_ON_THE_WAY == set()
+
+
+async def test_a_cut_hold_whose_claim_was_gone_is_not_confirmed(monkeypatch, caplog):
+    import asyncio
+    pid, rail, code = await _a_hold("money")
+    begun, go = asyncio.Event(), asyncio.Event()
+    real = ledger.release_claim
+
+    async def release(purchase_id, worker_id, **kw):
+        if not kw:
+            return await real(purchase_id, worker_id)
+        begun.set()
+        await go.wait()
+        return None
+    monkeypatch.setattr(ledger, "release_claim", release)
+    with caplog.at_level(logging.INFO):
+        tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+        await asyncio.wait_for(begun.wait(), 5)
+        tick.cancel()
+        await asyncio.sleep(0.02)
+        go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(tick, 5)
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"]
+
+
+def test_the_bound_fits_the_runner_s_grace_and_the_platform_s():
+    from services import audit_scheduler, scheduler_job_runner
+    assert worker.HOLD_WRITE_SECONDS + 1 <= scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS
+    assert audit_scheduler._DRAIN_DEFAULT_SECONDS + worker.HOLD_WRITE_SECONDS + 2 <= 10
+    assert worker.HOLD_WRITE_SECONDS == 3.0
+
+
+def _blip(monkeypatch, times):
+    """The first `times` writes that carry a code raise."""
+    real, left = ledger.release_claim, [times]
+
+    async def release(purchase_id, worker_id, **kw):
+        if kw and left[0] > 0:
+            left[0] -= 1
+            raise RuntimeError("database blip")
+        return await real(purchase_id, worker_id, **kw)
+    monkeypatch.setattr(ledger, "release_claim", release)
+
+
+@pytest.mark.parametrize("before,state,after", [
+    (None, "opened", "money_result_seen"), ("cards_read:timeout", "opened", "money_result_seen"),
+    ("bound_sent:2", "needs_payment_method", "bound_sent:2:money_result_seen")])
+async def test_a_money_park_whose_write_raised_is_written_by_the_crash_release(monkeypatch, caplog, before, state, after):
+    page = {"buyer_action_kind": "card_binding", "buyer_action_url": "https://rail-dev.test/b", "payment_method_id": "pm_x"}
+    pid = (await _open())["id"]
+    values = {"state": state, "last_error_code": before, **(page if state != "opened" else {})}
+    await database.execute(f"UPDATE a2a_rail_purchases SET {', '.join(f'{k} = :{k}' for k in values)} WHERE id = :i", {**values, "i": pid})
+    await _ago("next_poll_at", 1, purchase_id=pid)
+    _blip(monkeypatch, 1)
+    with caplog.at_level(logging.INFO):
+        assert (await worker.run_tick(_client(Rail().on("payment.method-view#submit", MONEY)), W)).get("error") == 1
+    row = await _row(pid)
+    assert (row["last_error_code"], row["claimed_by"]) == (after, None)
+    assert _lines(caplog) == [LINE.format(pid, "money_result_seen") + " unconfirmed"]
+    assert [r["id"] for r in await _list_held()] == [pid]
+    rail = Rail()
+    assert await _step(rail, pid) == "money_result_parked" and rail.sent == []
+    # The log says what failed, never the error's text.
+    assert [r.getMessage() for r in caplog.records if "step failed" in r.getMessage()] == [
+        f"a2a_rail_worker: step failed purchase={pid} error_type=HoldNotWritten"]
+
+
+async def test_a_money_park_over_a_sticky_code_is_written_by_the_crash_release_too(monkeypatch):
+    """A held checkout's lookup that reports money: its own park replaces the hold's code, and so does the crash release."""
+    monkeypatch.setenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
+    pid = await _crashed("paying", None, "checkout_confirm_unresolved", checkout_task_id="task_1",
+                         payment_token_id="ptk_1", order_id="ord_1", quoted_total_minor=5149, ceiling_source="allowance_v1")
+    await _ago("state_entered_at", worker.CHECKOUT_LOOKUP_FIRST_SECONDS + 5, purchase_id=pid)
+    await _ago("next_poll_at", 1, purchase_id=pid)
+    _blip(monkeypatch, 1)
+    assert (await worker.run_tick(_client(Rail().on("checkout.lookup#submit", MONEY)), W)).get("error") == 1
+    assert (await _row(pid))["last_error_code"] == "money_result_seen"
+
+
+async def test_both_writes_raising_leaves_the_line_and_nothing_else(monkeypatch, caplog):
+    pid, rail, code = await _a_hold("money")
+    _blip(monkeypatch, 2)
+    with caplog.at_level(logging.INFO):
+        assert (await worker.run_tick(_client(rail), W)).get("error") == 1
+    row = await _row(pid)
+    assert row["last_error_code"] is None and row["claimed_by"] == W  # its lease is given back by the requeue
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"] and await _list_held() == []
+
+
+async def test_a_crash_hold_whose_write_raised_keeps_what_the_crash_release_writes(monkeypatch):
+    pid, rail, _ = await _a_hold("crash")
+    _blip(monkeypatch, 1)
+    assert (await worker.run_tick(_client(rail), W)).get("error") == 1
+    assert (await _row(pid))["last_error_code"] == "worker_error"
 
 
 async def test_a_hold_already_said_says_nothing_however_its_release_ends(monkeypatch, caplog):
@@ -370,7 +586,7 @@ def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_co
     assert source.count("a2a_rail_worker: checkout held for a human purchase=") == 3
     for writer in (worker._hold_before_paying, worker._checkout_hold, worker._release_held):
         assert inspect.getsource(writer).count("checkout held for a human purchase=") == 1
-    assert sorted(re.findall(r"_release_held\(s, ([^,)]+)", source)) == ['"money_result_seen"', "HELD_WAIT"]
+    assert sorted(re.findall(r"_release_held\(s, ([^,)]+)", source)) == ["HELD_WAIT", "MONEY_RESULT_SEEN"]
     # The two that take a code are given a hold code only: a constant of the list, or the lookup of one.
     given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ")) else a for a in re.findall(
         r"return await _(?:checkout_hold|hold_before_paying)\(s, (.*)\)$", source, re.M)]
@@ -423,6 +639,38 @@ async def test_no_row_that_is_not_held_takes_a_place_in_the_list():
     crashed = await _crashed("quoting", "payment.token-setup#submit", "worker_error")
     assert [r["id"] for r in await _list_held("--limit", "3")] == [*held, crashed]
     assert [r["id"] for r in await _list_held("--limit", "1")] == [held[0], crashed]
+
+
+async def test_only_a_whole_hold_code_is_listed():
+    """Never a part of one, nor one with more before or after it. (The ledger stores no code with a comma in it.)"""
+    assert not any(ledger._CODE_RE.match(code) for code in ("a,b", ",", "checkout_x,"))
+    codes = sorted(worker.held_checkout_codes())
+    for code in {codes[0][:-1], codes[0][1:], codes[0][3:-3], codes[0] + "x", "x" + codes[0], "checkout"}:
+        await _crashed("paying", None, code, payment_token_id="ptk_1")
+    assert await _list_held() == []
+    ends = [await _crashed("paying", None, code, payment_token_id="ptk_1") for code in (codes[0], codes[-1])]
+    assert {r["id"] for r in await _list_held()} == set(ends)
+
+
+async def test_a_row_with_no_code_takes_a_card(monkeypatch):
+    """NULL is no park: each of the three statements on its own."""
+    from tests import test_a2a_rail_card_choice as choice
+    from services.payment_orchestration import purchase_consent
+    monkeypatch.setenv(ledger.CARD_PICKER_ENABLED_ENV, "1")
+    monkeypatch.setenv(purchase_consent.GATE_ENV, "1")
+    for take in ("confirm", "new", "bound"):
+        pid = await choice._waiting(choice.OLDER, choice.NEWEST)
+        text = (await choice._choice(pid))["options_text"]
+        if take == "bound":
+            assert await ledger.request_new_card(pid, choice.AGENT, choice.OWNER) is not None
+            await database.execute("UPDATE a2a_rail_purchases SET state = 'needs_payment_method', payment_method_id = 'pm_new', "
+                                   "claimed_by = :w, claimed_at = CURRENT_TIMESTAMP, last_error_code = NULL WHERE id = :i", {"w": W, "i": pid})
+            taken = await ledger.confirm_new_card_as_holder(pid, W, method_id="pm_new")
+        else:
+            await database.execute("UPDATE a2a_rail_purchases SET last_error_code = NULL WHERE id = :i", {"i": pid})
+            taken = await (ledger.confirm_card_choice(pid, choice.AGENT, choice.OWNER, method_id="pm_newest", options_text=text)
+                           if take == "confirm" else ledger.request_new_card(pid, choice.AGENT, choice.OWNER))
+        assert taken is not None, take
 
 
 @pytest.mark.parametrize("code", ["money_result_seen", "bound_sent:1:money_result_seen"])
