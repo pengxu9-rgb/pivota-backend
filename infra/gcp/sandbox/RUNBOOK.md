@@ -439,11 +439,39 @@ file, chat, log or terminal echo):
    read -rs DSN && printf %s "$DSN" | gcloud secrets versions add SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod --data-file=- ; unset DSN
    ```
 4. 10a-prod below (the job), then the human read (first run) and the checks;
-5. afterwards, always: `ALTER ROLE sandbox_schema_dump NOLOGIN PASSWORD NULL;`, disable that secret
-   version by its NUMBER, never `latest` (the number `versions add` printed in 3, or
+5. afterwards, ALWAYS (a failed run too), by the owner in an admin `psql` session, in this order. The
+   SQL below is what `tests/test_sandbox_runbook_dump_role_postgres.py` runs, read from this file.
+   `NOLOGIN` first, so nothing new can connect while the rest is done; if it fails, STOP there and
+   say so (the rest closes nothing while the role can log in).
+   ```sql
+   -- 5a. no new session
+   ALTER ROLE sandbox_schema_dump NOLOGIN PASSWORD NULL;
+   ```
+   5b. disable that secret version by its NUMBER, never `latest` (the number `versions add` printed in 3, or
    `gcloud secrets versions list SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod --filter=state=ENABLED --format='value(name.basename())'`):
-   `gcloud secrets versions disable <n> --secret SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod`,
-   and 10a-prod's script removes the job's grant on exit.
+   `gcloud secrets versions disable <n> --secret SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod`.
+   If it fails, go on with 5c to 5e and come back to it.
+   NOLOGIN ends no session that is already open, and a disabled secret takes nothing back from a job that
+   has read it. So end them:
+   ```sql
+   -- 5c. may this role end them? f: stop, and run 5c to 5e as a role for which it is t
+   SELECT pg_has_role('pg_signal_backend', 'USAGE') OR pg_has_role('sandbox_schema_dump', 'USAGE') AS may_signal;
+   -- 5d. end every session of the role, waiting up to 10 s for each
+   SELECT pid, pg_terminate_backend(pid, 10000) AS ended FROM pg_stat_activity WHERE usename = 'sandbox_schema_dump';
+   -- 5e. how many are left
+   SELECT count(*) AS sessions FROM pg_stat_activity WHERE usename = 'sandbox_schema_dump';
+   ```
+   Run each as its own statement, outside a transaction (inside one, `pg_stat_activity` is a snapshot).
+   Who may signal: a member of `pg_signal_backend`, or of the dump role itself, with inheritance. Having
+   created the role is not enough. 5c is the read;
+   run it every time. Never grant the dump role to another role for this.
+   Repeat 5d and 5e, at most 3 times, until 5e is 0 in TWO reads at least 10 seconds apart (a connection
+   accepted just before 5a can appear after the first). **Only then may anyone write that the role's access
+   has ended.** Not 0 after 3: STOP. Leave the role NOLOGIN and the version disabled, send the controller
+   `SELECT pid, state, backend_start, wait_event_type, wait_event FROM pg_stat_activity WHERE usename = 'sandbox_schema_dump'`
+   (never the query text), and run no dump until it is explained; restarting the instance is the owner's
+   decision, with its own go.
+   10a-prod's script removes the job's grant on exit.
 
 *10a-prod (**PROD**, own go: program and sha reviewed by the controller, outside blackout windows).*
 The export SA may read only that secret, and only while the step runs: `schema_dump_prod.sh` adds
@@ -474,8 +502,8 @@ dump carries their definitions only.
 **Rollback:** remove the secret grant (the same command as the last one above:
 `gcloud secrets remove-iam-policy-binding SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod
 --member=serviceAccount:sa-sandbox-export@pivota-prod.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor`),
-`ALTER ROLE sandbox_schema_dump NOLOGIN;`, disable the run's secret version, delete the job
-(`gcloud run jobs delete sandbox-schema-dump --project pivota-prod --region us-west1`), and delete
+ALL of step 5 above (NOLOGIN, disable the run's secret version, end the role's sessions, two reads
+of 0), delete the job (`gcloud run jobs delete sandbox-schema-dump --project pivota-prod --region us-west1`), and delete
 the `schema/<stamp>/` objects from the drop.
 
 *10a-sandbox, in three own-go parts.* The apply runs as a dedicated NON-superuser role,
