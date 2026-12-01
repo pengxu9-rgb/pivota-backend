@@ -43,7 +43,7 @@ def _our_names(*texts: str) -> set:
     found = set()
     for text in texts:
         found |= {m.group(1) for m in re.finditer(
-            r"CREATE (?:OR REPLACE )?(?:TABLE|FUNCTION)(?: IF NOT EXISTS)? (?:public\.)?([a-z_0-9]+)",
+            r"CREATE (?:OR REPLACE )?(?:UNIQUE )?(?:TABLE|FUNCTION|INDEX)(?: IF NOT EXISTS)? (?:public\.)?([a-z_0-9]+)",
             _strip_comments(text))}
     return found
 
@@ -54,15 +54,16 @@ def unqualified(sql: str, names: set) -> list:
     # A trigger's own name takes no schema (it lives on its table), though ours share their functions' names.
     text = re.sub(r"\b(TRIGGER (?:IF EXISTS )?)seller_admissions_guard_(?:update|insert)\b", r"\1_", text)
     out = []
-    for m in re.finditer(r"(?<![\w.])(%s)\b" % "|".join(sorted(names, key=len, reverse=True)), text):
+    text = re.sub(r"\b(CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?)\w+", r"\1_", text)  # nor does a new index's
+    for m in re.finditer(r"(?<![\w.])(%s)\b" % "|".join(sorted(names, key=len, reverse=True)), text, re.I):
         out.append(m.group(0))
     for m in re.finditer(r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?([\w.]+)", text):
         if not m.group(1).startswith("public."):
             out.append(m.group(0))
-    for m in re.finditer(r"\b(DISTINCT\s+)?(FROM|JOIN|UPDATE|INSERT\s+INTO|DELETE\s+FROM|TABLE(?:\s+IF\s+EXISTS)?)\s+"
-                         r"([a-z_][\w.]*)", text):
+    for m in re.finditer(r"\b(DISTINCT\s+)?(FROM|JOIN|UPDATE|INSERT\s+INTO|MERGE\s+INTO|DELETE\s+FROM|TRUNCATE|"
+                         r"TABLE(?:\s+IF\s+EXISTS)?)\s+(?:ONLY\s+)?([a-z_][\w.]*)", text, re.I):
         distinct, word, name = m.groups()
-        if distinct or (word == "UPDATE" and name in ("on", "public.seller_admissions")):
+        if distinct or (word.upper() == "UPDATE" and name.lower() == "on"):
             continue
         if not name.startswith(("public.", "pg_catalog.", "information_schema.")) and name not in _CATALOG_SOURCES:
             out.append(f"{word} {name}")
@@ -119,6 +120,22 @@ def test_the_down_files_guard_reads_public_by_name_and_never_the_current_schema(
     assert "EXECUTE 'SELECT 1 FROM public.seller_admissions WHERE" in text
 
 
+def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_before_it_drops():
+    from db.sql_migrations import split_statements
+
+    assert len([s for s in split_statements(_DOWN.read_text("utf-8")) if _strip_comments(s).strip(" ;\n")]) == 1
+    text = _strip_comments(_DOWN.read_text("utf-8"))
+    order = [text.index(w) for w in ("'search_path', 'pg_catalog, public, pg_temp', true", "'lock_timeout', '5s', true",
+                                     "LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE",
+                                     "EXECUTE 'SELECT 1 FROM", "RAISE EXCEPTION", "DROP ")]
+    assert order == sorted(order)
+
+
+def test_the_up_file_bounds_its_wait_for_the_tables_lock_first():
+    first = _strip_comments(_UP.read_text("utf-8")).strip().splitlines()[0]
+    assert first == "SET LOCAL lock_timeout = '5s';"
+
+
 def test_no_statement_of_the_writer_names_anything_unqualified():
     statements = _writer_statements()
     assert len(statements) == 15
@@ -147,6 +164,11 @@ def test_no_statement_of_the_writer_names_anything_unqualified():
     "SELECT 1 FROM pg_temp.seller_admissions",
     "DROP INDEX IF EXISTS ix_seller_admissions_key",
     "DROP INDEX ix_seller_admissions_key",
+    "SELECT 1 FROM Seller_Admissions",
+    "select 1 from some_other_table",
+    "SELECT 1 FROM ONLY some_other_table",
+    "MERGE INTO some_other_table t USING public.x ON true",
+    "TRUNCATE some_other_table",
 ])
 def test_the_rule_names_an_unqualified_mention(sql):
     assert unqualified(sql, _names()) != []

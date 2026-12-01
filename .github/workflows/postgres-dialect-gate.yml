@@ -146,6 +146,7 @@ on:
       # files through seller_may_show and seller_admission_agent_evidence_ok.
       - "tests/fixtures/seller_may_show_cases_v1.json"
       - "tests/seller_live_admission_cases.py"
+      - "tests/test_seller_live_admission_names.py"
       - "tests/integration/test_recovery_postgres.py"
       # The two files that can neuter this ENTIRE job, neither matched above.
       # tests/conftest.py pins DATABASE_URL — today conditionally, but making

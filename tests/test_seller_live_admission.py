@@ -345,7 +345,11 @@ class FakeStore:
         self.calls.append("keys")
         return self.disagree
 
-    async def standing(self, host, key):
+    async def excluded_merchant_ids(self):
+        self.calls.append("excluded_merchant_ids")
+        return frozenset()
+
+    async def standing(self, host, key, excluded):
         self.calls.append("standing")
         return self.standing_value
 
@@ -523,7 +527,7 @@ async def test_a_quarantined_or_test_seller_is_held(hold_mode):
 
 async def test_an_unreadable_standing_is_no_decision():
     class Broken(FakeStore):
-        async def standing(self, host, key):
+        async def standing(self, host, key, excluded):
             raise aa.NoDecision("standing_unreadable")
 
     with pytest.raises(aa.NoDecision):
@@ -662,7 +666,7 @@ async def test_a_refused_key_decides_nothing_and_reads_nothing(mode, host, brand
 async def test_a_key_the_database_spells_differently_decides_nothing():
     store = FakeStore(disagree=True, writes_forbidden=True)
     out = await live(store)
-    assert out["reason"] == "key_mismatch_database" and store.calls == ["attested", "transaction", "keys"]
+    assert out["reason"] == "key_mismatch_database" and store.calls == ["attested", "excluded_merchant_ids", "transaction", "keys"]
 
 
 async def test_the_writer_refuses_a_person_origin_and_off():

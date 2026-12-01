@@ -70,13 +70,14 @@
 -- an empty search_path, where an unqualified function in a CHECK is not found. Operators follow the path too, which
 -- only the pin covers (and the pin carries into 303's functions when 304's call them). Held by
 -- tests/test_seller_live_admission_names.py and tests/test_seller_live_admission_search_path_postgres.py.
--- A data-only restore runs the triggers (an agent row past `live` is refused, so the table's COPY fails): it needs
--- pg_restore --disable-triggers.
+-- A data-only restore runs the triggers: it either fails (an agent row past `live` is refused) or silently rewrites
+-- creation and withdrawal times. It needs pg_restore --disable-triggers.
 --
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
 -- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
 --
--- APPLY NOTES. SELLER_EXCLUSION_WRITE (P1's admin exclusion route) STAYS OFF across the whole deploy + 304 apply
+-- APPLY NOTES. In ONE transaction (the runner, or psql -1): alone, SET LOCAL does nothing and each trigger is absent
+-- between its DROP and its CREATE. SELLER_EXCLUSION_WRITE (P1's admin exclusion route) STAYS OFF across the whole deploy + 304 apply
 -- window: the exclusion INSERT breaks in either order. Code first, the INSERT names `origin`, which does not exist
 -- until 304 is applied; 304 first, the code still running names no origin, which 304 refuses (no default). Turn it
 -- on only once both the deploy and 304 are done. SELLER_ADMISSION_AGENT stays off until then too. Once any agent row

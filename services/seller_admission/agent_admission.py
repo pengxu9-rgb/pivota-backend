@@ -528,8 +528,7 @@ FROM public.seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m A
 """
 _ADMISSION_MODE_SQL = "SELECT admission_mode FROM public.seller_admission_settings WHERE id"
 # THE WRITER'S TRANSACTION PINS ITS PATH, which covers the reads it shares with the rest of the app (the key copies, the
-# quarantine, the test merchants) as well as its own. Known limit: test_merchant_policy caches the demo-domain set
-# process-wide, so a read another caller made is not covered.
+# quarantine) as well as its own. Known limit: test_merchant_policy's set is process-wide and read outside it.
 _PIN_PATH_SQL = "SELECT pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true)"
 # THE ATTESTATION. 'no_served_tier' means "nothing known", which is not a stop: the live checks then decide. A database
 # where the gate or a guard is missing, unpinned or off, or where row security hides rows, answers the same words. So the
@@ -691,7 +690,13 @@ class PostgresStore:
             seller_host, brand, exclusions.ExclusionKey(key.selling_domain, key.brand_key))
         return bool(mismatch)
 
-    async def standing(self, seller_host: str, key: SellerKey) -> Standing:
+    async def excluded_merchant_ids(self) -> frozenset:
+        """The test merchants. Read BEFORE the writer's transaction: the policy is process-wide and fail-soft (a failed
+        statement it swallowed would end the transaction), and a caller that joins its in-flight read waits seconds."""
+        self._require_postgres()
+        return frozenset(await test_merchant_policy.get_excluded_merchant_ids(database))
+
+    async def standing(self, seller_host: str, key: SellerKey, excluded: frozenset) -> Standing:
         """The quarantine and test-merchant checks, with the repo's own predicates. A read that fails is no decision
         (a transient fault must never become a hold)."""
         self._require_postgres()
@@ -705,7 +710,6 @@ class PostgresStore:
             rows = await database.fetch_all(_STORE_MERCHANTS_SQL, {
                 "host": host, "domain": key.selling_domain, "www_domain": f"www.{key.selling_domain}"})
             ids = {str(dict(r)["merchant_id"]).strip() for r in rows if dict(r).get("merchant_id")}
-            excluded = await test_merchant_policy.get_excluded_merchant_ids(database) if ids else set()
         except NoDecision:
             raise
         except Exception as exc:  # noqa: BLE001 - the type only; never a value
@@ -874,6 +878,7 @@ async def run_live_admission(
         decided = _answer(mode, False, "unverified", refused.reason, None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
     await store.attested()
+    excluded = await store.excluded_merchant_ids()
     decision = checks = None
     try:
         async with (store.agent_transaction() if mode == MODE_ON else store.report_transaction()):
@@ -881,7 +886,7 @@ async def run_live_admission(
                 _log("live", mode, "key_mismatch_database", ACTION_NONE, False, None)
                 decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
                 return _report_answer(decided) if mode == MODE_REPORT else decided
-            checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key))
+            checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key, excluded))
             marketplace = is_marketplace_stand_in(seller_host, key)
             widening_permitted = mode == MODE_ON and await _writes_permitted(store)
             may = await store.may_show(key)

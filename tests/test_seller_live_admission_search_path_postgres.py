@@ -478,16 +478,81 @@ async def test_every_function_of_304_pins_its_path_and_no_body_names_anything_un
 # ── the down file ────────────────────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("before", ["SELECT 1", "CREATE SCHEMA other; SET search_path = other, public",
-                                    "SET search_path = ''", _EMPTY.replace("; ", ";\n")])
-def test_the_down_file_refuses_while_agent_rows_exist_under_every_path(src, before):
-    _build(DOWN)
-    code, _out, err = _psql(DOWN, "-1", "-c", before, "-f", str(_M304_DOWN))
-    assert code != 0 and "migration 304 down refused" in err, err
-    assert _must(DOWN, "-c", "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' "
-                             "AND table_name = 'seller_admissions' AND column_name IN ('origin', 'held_at')").strip() == "2"
-    assert _must(DOWN, "-c", "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.seller_admissions'::regclass "
-                             "AND tgname LIKE '%guard%'").strip() == "2"
+_DOWN_PATHS = {"plain": "SELECT 1", "schema_first": "CREATE SCHEMA other; SET search_path = other, public",
+               "empty_path": "SET search_path = ''", "temp_shadow": _EMPTY}
+_ONE_ROW = {
+    "agent": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, expires_at) "
+             "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'lane_request', 'live', now() + interval '1 hour')",
+    "held_person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, "
+                   "held_reason) VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person', now(), 'p', 'r')",
+    "person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
+              "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person')",
+}
+
+
+def _build_bare(name: str) -> None:
+    _fresh(name)
+    for path in (_M303, _M304):
+        _must(name, "-1", "-f", str(path))
+
+
+def _columns_and_guards(name: str):
+    columns = _must(name, "-c", "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' "
+                                "AND table_name = 'seller_admissions' AND column_name IN ('origin', 'held_at')").strip()
+    guards = _must(name, "-c", "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.seller_admissions'::regclass "
+                               "AND tgname LIKE '%guard%'").strip()
+    return columns, guards
+
+
+@pytest.mark.parametrize("path", sorted(_DOWN_PATHS))
+@pytest.mark.parametrize("row", sorted(_ONE_ROW))
+def test_the_down_file_run_as_plain_psql_refuses_while_an_agent_or_held_row_exists(src, row, path):
+    """No -1 and no ON_ERROR_STOP: psql goes on to the next statement after an error, so a refusal in a statement of its
+    own would be printed and then passed. Run with -1, the rollback would hide that."""
+    _build_bare(DOWN)
+    _must(DOWN, "-c", _ONE_ROW[row])
+    _code, _out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-c", _DOWN_PATHS[path], "-f", str(_M304_DOWN)])
+    refused = row != "person"
+    assert ("migration 304 down refused" in err) is refused, err
+    assert _columns_and_guards(DOWN) == (("2", "2") if refused else ("0", "0"))
+    assert _must(DOWN, "-c", "SELECT count(*) FROM public.seller_admissions").strip() == "1"
+
+
+async def test_a_row_written_while_the_down_file_waits_is_never_dropped_into_a_persons(src):
+    import asyncio
+
+    _build_bare(DOWN)
+    writer, reverter = await asyncpg.connect(_url(DOWN)), await asyncpg.connect(_url(DOWN))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute(_ONE_ROW["agent"])
+        down = asyncio.ensure_future(reverter.execute(_M304_DOWN.read_text("utf-8")))
+        await asyncio.sleep(0.3)
+        assert not down.done()
+        await tx.commit()
+        with pytest.raises(asyncpg.PostgresError, match="migration 304 down refused"):
+            await down
+    finally:
+        await writer.close()
+        await reverter.close()
+    assert _columns_and_guards(DOWN) == ("2", "2")
+
+
+async def test_the_down_file_gives_up_on_a_table_it_cannot_lock(src):
+    _build_bare(DOWN)
+    writer, reverter = await asyncpg.connect(_url(DOWN)), await asyncpg.connect(_url(DOWN))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute("SELECT 1 FROM public.seller_admissions")
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            await reverter.execute(_M304_DOWN.read_text("utf-8"), timeout=20)
+        await tx.rollback()
+    finally:
+        await writer.close()
+        await reverter.close()
+    assert _columns_and_guards(DOWN) == ("2", "2")
 
 
 # ── dump and restore ─────────────────────────────────────────────────────────────────────────────────────
@@ -544,6 +609,8 @@ async def test_a_dump_restores_every_row_and_every_guard_still_refuses(src, tmp_
             with pytest.raises(asyncpg.PostgresError, match="never deleted"):
                 await conn.execute(statement)
             await point.rollback()
+        new = await conn.fetchval(_AGENT + " RETURNING id", "unknown.test", "US")  # the sequence came back too
+        assert new > await conn.fetchval("SELECT max(id) FROM public.seller_admissions WHERE id <> $1", new)
         await tx.rollback()
     finally:
         await conn.close()

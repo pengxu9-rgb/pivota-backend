@@ -852,25 +852,6 @@ async def test_the_shared_reads_see_the_real_tables_in_a_session_with_empty_shad
     assert await _agent_rows(writes) == []
 
 
-async def test_the_demo_domain_read_the_whole_process_caches_is_made_on_the_pinned_path(writes, monkeypatch):
-    from services import test_merchant_policy as tmp
-
-    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', 'm_rig_x', :d)",
-                         {"d": "pivota-review-demo-x.test"})
-    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s2', 'm_rig_x', :d)",
-                         {"d": DOMAIN})
-    for name, value in (("_cache_value", None), ("_cache_at", 0.0), ("_failed_at", None), ("_inflight", None)):
-        monkeypatch.setattr(tmp, name, value)
-    async with writes.connection():
-        try:
-            await writes.execute("CREATE TEMP TABLE merchant_stores (LIKE public.merchant_stores)")
-            out = await live()
-        finally:
-            await writes.execute("DROP TABLE IF EXISTS pg_temp.merchant_stores")
-    assert (out["show"], out["reason"]) == (False, "live_check_failed")
-    assert "m_rig_x" in tmp._cache_value
-
-
 async def test_the_pin_lasts_only_for_the_writers_transactions(writes):
     async with writes.connection():
         before = await writes.fetch_val("SHOW search_path")
@@ -990,25 +971,23 @@ async def test_an_attestation_that_could_not_be_read_is_no_decision_and_is_not_k
     assert (await live())["show"] is True
 
 
-async def test_a_failed_fail_soft_read_ends_the_transaction_with_no_decision_and_nothing_written(writes, monkeypatch):
-    """test_merchant_policy swallows its own read's failure; on the writer's connection that statement has ended the
-    transaction, so nothing after it answers."""
+@pytest.mark.parametrize("mode", ["on", "report"])
+async def test_the_fail_soft_test_merchant_read_is_made_before_the_transaction_and_its_failure_decides_nothing(
+        writes, monkeypatch, mode):
     from services import test_merchant_policy as tmp
 
-    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', 'm_x', :d)", {"d": DOMAIN})
     for name, value in (("_cache_value", None), ("_cache_at", 0.0), ("_failed_at", None), ("_inflight", None)):
         monkeypatch.setattr(tmp, name, value)
+    inside = []
 
     async def fails(database):
+        inside.append(database.connection()._transaction_stack != [])
         await database.fetch_all("SELECT 1 FROM no_such_table_here")
 
     monkeypatch.setattr(tmp, "_resolve_demo_domain_merchant_ids", fails)
-    for mode in ("on", "report"):
-        with pytest.raises(Exception):
-            await live(mode=mode)
-        monkeypatch.setattr(tmp, "_failed_at", None)
-    assert await _count(writes) == 0
-    assert await writes.fetch_val("SELECT 1") == 1
+    out = await live(mode=mode)
+    assert inside == [False]
+    assert (out["would"] if mode == "report" else out)["show"] is True
 
 
 @pytest.mark.parametrize("mode", ["on", "report"])
