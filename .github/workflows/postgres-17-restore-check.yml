@@ -1,0 +1,134 @@
+name: Postgres 17 Restore Check
+
+# WHY. The Postgres Dialect Gate runs on postgres:15; production, staging and the sandbox are
+# PostgreSQL 17 (infra/gcp/bootstrap_env.sh). A dump, a restore, a trigger or a down file can behave
+# differently between majors, so the modules where that matters also run here, on 17, with pg_dump,
+# pg_restore and psql 17. scripts/postgres_17_restore_check.py holds the list and says why each is on it;
+# an ADR-033 admission module, or any gate file that names pg_dump or pg_restore, joins by itself.
+#
+# THIS IS NOT A REQUIRED CHECK, AND THAT IS WIRED, NOT ASSUMED:
+#   * CI Entrypoint (the required check) expects the jobs of every workflow that has a `pull_request`
+#     trigger and treats their failure as its own. This file has no such trigger, so it is not expected.
+#     It runs on PUSH to every branch, which puts its result on the PR's head commit, where it is read
+#     but enforces nothing. A fork's PR therefore does not run it.
+#   * deploy-prod's test-gate waits for the RUN of "Postgres Dialect Gate", so a job added inside that
+#     file could block every deploy. This is its own workflow with its own name.
+#   * Branch protection names `CI Entrypoint` and `lint` only.
+# To make it required on purpose: add a `pull_request:` trigger here. tests/test_postgres_17_restore_check.py
+# pins the above, so that edit is a visible one.
+#
+# NO `paths:` FILTER. A push filter compares only that push, not the whole PR, so the head commit of a
+# PR could carry no result; and a narrow filter is how the Dialect Gate was skipped three times.
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A superseded push cancels the older run on a branch; on main every commit keeps its own.
+concurrency:
+  group: postgres-17-restore-check-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  restore-17:
+    # Unique across the workflows: CI Entrypoint looks checks up by name.
+    name: restore and migration modules on Postgres 17
+    runs-on: ubuntu-latest
+    # ~3 min of pytest measured on 15 (2026-11-29), plus ~2 min of setup.
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        # The major of `--database-version` in infra/gcp/bootstrap_env.sh (pinned by the test above).
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pivota_dialect_check
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Job level, so it is set before pytest imports anything (the Dialect Gate's ONE GOTCHA).
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/pivota_dialect_check
+      PYTHONDONTWRITEBYTECODE: "1"
+      # Must equal the service image's major. A module that finds no matching client skips itself, and
+      # a skip fails this job.
+      PG_CLIENT_MAJOR: "17"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Install pg_dump/pg_restore/psql of the service's major version
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="postgresql-client-${PG_CLIENT_MAJOR}"
+          candidate() { apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2}'; }
+          if [[ "$(candidate)" == "" || "$(candidate)" == "(none)" ]]; then
+            sudo apt-get update -q
+          fi
+          if [[ "$(candidate)" == "" || "$(candidate)" == "(none)" ]]; then
+            # apt.postgresql.org, via the script postgresql-common ships for exactly this.
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          fi
+          sudo apt-get install -y -q --no-install-recommends "$pkg"
+
+      - name: Prove the server and the client are that major
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/postgres_17_restore_check.py versions --major "${PG_CLIENT_MAJOR}" \
+            --bin "/usr/lib/postgresql/${PG_CLIENT_MAJOR}/bin"
+
+      - name: Run the modules on Postgres 17
+        id: run_modules
+        shell: bash
+        # One process, one database, in sorted order, as a Dialect Gate shard runs its files.
+        run: |
+          set -euo pipefail
+          python scripts/postgres_17_restore_check.py plan > restore-check-files.txt
+          cat restore-check-files.txt
+          mapfile -t files < restore-check-files.txt
+          pytest -q -p no:cacheprovider --durations=15 \
+            --junitxml=pytest-postgres-17.xml "${files[@]}"
+
+      # Also when pytest failed: it names every failure, error and skip, and every module's count.
+      - name: Assert every module ran and nothing was skipped
+        if: ${{ !cancelled() && steps.run_modules.conclusion != 'skipped' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/postgres_17_restore_check.py verify --junit pytest-postgres-17.xml
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-17-restore-check-${{ github.run_id }}
+          path: pytest-postgres-17.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
