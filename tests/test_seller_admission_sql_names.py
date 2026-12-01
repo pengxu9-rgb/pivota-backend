@@ -129,7 +129,8 @@ def test_the_one_block_sets_its_path_first_names_public_and_puts_the_path_back()
     assert raw.split("BEGIN", 1)[1].lstrip().startswith(pin)
     # Read into constants before any of them is changed, and put back last, the path after everything else.
     declared = dict(re.findall(r"(session_\w+) CONSTANT pg_catalog\.text := pg_catalog\.current_setting\('(\w+)'\);", raw.split("BEGIN", 1)[0]))
-    assert declared == {"session_path": "search_path", "session_timeout": "lock_timeout"}
+    assert declared == {"session_path": "search_path", "session_timeout": "lock_timeout",
+                        "session_quoting": "quote_all_identifiers"}
     back = re.findall(r"PERFORM pg_catalog\.set_config\('(\w+)', (session_\w+), true\);", raw)
     assert {v: k for k, v in back} == declared and back[-1] == ("search_path", "session_path")
     assert re.search(r"PERFORM pg_catalog\.set_config\('search_path', session_path, true\);\s*END\s*\$tables\$;$", raw)

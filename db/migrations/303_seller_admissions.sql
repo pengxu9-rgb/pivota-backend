@@ -286,11 +286,13 @@ DO $tables$
 DECLARE
     session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
     session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
+    session_quoting CONSTANT pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
     records_there pg_catalog.bool;
     settings_there pg_catalog.bool;
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+    PERFORM pg_catalog.set_config('quote_all_identifiers', 'off', true);  -- the definitions below are read as printed
     -- Two first runs at once: the second waits here and then finds the first one's tables.
     PERFORM pg_advisory_xact_lock(303, 1);
     records_there := to_regclass('public.seller_admissions') IS NOT NULL;
@@ -455,6 +457,7 @@ BEGIN
         BEFORE DELETE OR TRUNCATE ON public.seller_admission_settings
         FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
 
+    PERFORM pg_catalog.set_config('quote_all_identifiers', session_quoting, true);
     PERFORM pg_catalog.set_config('lock_timeout', session_timeout, true);
     PERFORM pg_catalog.set_config('search_path', session_path, true);
 END

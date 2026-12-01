@@ -494,6 +494,14 @@ _NOT_THE_ONE = {
     "settings: the mode CHECK gone": "ALTER TABLE public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_mode",
     "only the records there, and wrong": "DROP TABLE public.seller_admission_settings; ALTER TABLE public.seller_admissions "
                                         "DROP CONSTRAINT ck_seller_admissions_tier",
+    "only the records there, a column of another type": "DROP TABLE public.seller_admission_settings; ALTER TABLE "
+                                                        "public.seller_admissions ALTER COLUMN reviewer TYPE varchar(9)",
+    "only the records there, id with no default": "DROP TABLE public.seller_admission_settings; ALTER TABLE "
+                                                  "public.seller_admissions ALTER COLUMN id DROP DEFAULT",
+    "only the settings there, a column of another type": "DROP TABLE public.seller_admissions; ALTER TABLE "
+                                                         "public.seller_admission_settings ALTER COLUMN updated_by TYPE varchar(9)",
+    "only the settings there, the mode CHECK gone": "DROP TABLE public.seller_admissions; ALTER TABLE "
+                                                    "public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_mode",
     "only the records there, the live key not unique": "DROP TABLE public.seller_admission_settings; "
                                                        f"DROP INDEX public.{_LIVE_KEY}; CREATE INDEX {_LIVE_KEY} ON public.seller_admissions "
                                                        "(selling_domain, brand_key, market) WHERE withdrawn_at IS NULL",
@@ -512,18 +520,36 @@ async def test_303_refuses_a_table_of_its_name_that_is_not_the_one_it_makes(m303
     try:
         await conn.execute("DROP TABLE IF EXISTS public.m303_marked")
         await conn.execute(_NOT_THE_ONE[change])
-        before = await _contents(conn) if "only the records" not in change else None
+        before = await _contents(conn) if not change.startswith("only the ") else None
         with pytest.raises(asyncpg.RaiseError, match="is not the one it makes; the tables were not changed"):
             await conn.execute(_MIGRATION.read_text("utf-8"))
         if before is not None:
             assert await _contents(conn) == before
         else:
-            assert await conn.fetchval("SELECT to_regclass('public.seller_admission_settings') IS NULL")
-        assert await conn.fetchval("SELECT id FROM public.seller_admissions") == record
+            gone = "seller_admission_settings" if change.startswith("only the records") else "seller_admissions"
+            assert await conn.fetchval("SELECT to_regclass('public.' || $1::text) IS NULL", gone), "nor was the missing one made"
+        if not change.startswith("only the settings"):
+            assert await conn.fetchval("SELECT id FROM public.seller_admissions") == record
     finally:
         await conn.execute("DROP TABLE IF EXISTS public.m303_marked")
         await conn.execute("ALTER TABLE IF EXISTS public.seller_admission_settings NO FORCE ROW LEVEL SECURITY; "
-                           "ALTER TABLE public.seller_admissions DISABLE ROW LEVEL SECURITY")
+                           "ALTER TABLE IF EXISTS public.seller_admissions DISABLE ROW LEVEL SECURITY")
+        await conn.close()
+
+
+async def test_303_applies_again_in_a_session_that_quotes_every_identifier(m303):
+    """quote_all_identifiers changes how Postgres prints a definition, which is what the re-run compares."""
+    import asyncpg
+
+    record = await _insert(m303)
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("SET quote_all_identifiers = on")
+        async with conn.transaction():
+            await conn.execute(_MIGRATION.read_text("utf-8"))
+            assert await conn.fetchval("SHOW quote_all_identifiers") == "on"
+        assert await conn.fetchval("SELECT id FROM public.seller_admissions") == record
+    finally:
         await conn.close()
 
 
