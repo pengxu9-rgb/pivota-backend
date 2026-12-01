@@ -1596,6 +1596,9 @@ async def get_product_recommendations(
         target_group_id = target_meta.get("group_id")
         target_price: Optional[float] = None
 
+        # ADR-033 P4: the target, and below every candidate, of an excluded connected merchant is not served.
+        await _refuse_if_seller_excluded(merchant_id, product_data)
+
         # Build a unified target card for response and scoring.
         target_card = _extract_product_card(
             merchant_id=merchant_id,
@@ -1671,6 +1674,12 @@ async def get_product_recommendations(
                     "is_primary": is_primary,
                 }
 
+        from services.seller_admission.exclusion_check import drop_excluded_cache_rows
+
+        primary_rows = await drop_excluded_cache_rows(
+            primary_rows, surface="recommendations", merchant_id=merchant_id)
+        secondary_rows = await drop_excluded_cache_rows(
+            secondary_rows, surface="recommendations", merchant_id=merchant_id)
         _ingest_rows(primary_rows, source="primary_group", is_primary=True)
         _ingest_rows(secondary_rows, source="secondary_facets", is_primary=False)
 

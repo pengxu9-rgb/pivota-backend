@@ -41,10 +41,16 @@ def _refusal(answer):
 
 
 @pytest.mark.parametrize("route", ["v1", "v2"])
-async def test_an_excluded_sellers_new_order_is_refused_and_another_is_written(world: World, answer, route):  # noqa: F811
+async def test_an_excluded_sellers_new_order_is_refused_and_another_is_written(world: World, answer, monkeypatch, route):  # noqa: F811,E501
     quote = world.quotes.add()
     answer["value"] = EXCLUDED
+    refusing = []
+    count = sx._count
+    monkeypatch.setattr(sx, "_count", lambda name, *a, **k: (refusing.append(k.get("surface"))
+                                                             if name == "checkout_refused" else count(name, *a, **k)))
     refused = await world.create(route, quote)
+    # Each route by its own check: v2 refuses before it enters v1's create.
+    assert refusing == [{"v1": "agent_orders_create", "v2": "agent_v2_orders"}[route]]
     assert _refusal(refused) == (409, "seller_excluded", sx.REFUSAL_MESSAGES["seller_excluded"])
     assert await world.orders_for(quote) == []
     answer["value"] = None

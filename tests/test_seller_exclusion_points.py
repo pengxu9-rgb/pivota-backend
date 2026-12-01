@@ -1268,3 +1268,51 @@ async def test_choke8_a_cached_product_detail_of_an_excluded_merchant_is_not_ser
     assert nf.value.status_code == 404
     out = await ap.get_product_details(None, OTHER_MERCHANT, "p1", _Tasks(), context=_ctx())
     assert out["product"]["merchant_id"] == OTHER_MERCHANT
+
+
+async def test_recommendations_serve_no_excluded_connected_product(sx_db, monkeypatch):
+    from fastapi import HTTPException
+
+    import routes.agent_products as ap
+
+    await _exclude(brand="brand alpha")
+    await _store(MERCHANT, DOMAIN)
+    target = {"brand": OTHER_BRAND}
+
+    async def _row(merchant_id, platform, platform_product_id, include_expired):
+        return _cache_row(merchant_id, platform_product_id, target["brand"])
+
+    monkeypatch.setattr(ap, "get_product_cache_row", _row)
+    monkeypatch.setattr(ap, "_fetch_group_candidates", AsyncMock(
+        return_value=[_cache_row(MERCHANT, "bad", BRAND), _cache_row(MERCHANT, "good", OTHER_BRAND)]))
+    monkeypatch.setattr(ap, "_fetch_secondary_candidates", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ap, "get_merchant_onboarding", AsyncMock(return_value={"merchant_id": MERCHANT}))
+    kept = []
+    real = ap._extract_product_card
+
+    def _card(**kw):
+        kept.append(kw["platform_product_id"])
+        return real(**kw)
+
+    monkeypatch.setattr(ap, "_extract_product_card", _card)
+
+    async def _ask():
+        import inspect
+
+        params = inspect.signature(ap.get_product_recommendations).parameters
+        kw = {n: (p.default.default if hasattr(p.default, "default") else p.default) for n, p in params.items()
+              if p.default is not inspect.Parameter.empty}
+        kw.update({"merchant_id": MERCHANT, "platform": "shopify", "platform_product_id": "t", "limit": 4,
+                   "context": _ctx()})
+        kw.update({n: SimpleNamespace(add_task=lambda *a, **k: None) for n in params if n == "background_tasks"})
+        return await ap.get_product_recommendations(**{k: v for k, v in kw.items() if k in params})
+
+    try:
+        await _ask()
+    except HTTPException as exc:
+        assert exc.status_code == 500, exc.detail  # the scoring after the candidates is not this test's
+    assert "good" in kept and "bad" not in kept
+    target["brand"] = BRAND
+    with pytest.raises(HTTPException) as nf:
+        await _ask()
+    assert nf.value.status_code == 404
