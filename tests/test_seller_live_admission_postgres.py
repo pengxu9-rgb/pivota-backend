@@ -773,6 +773,18 @@ async def test_a_hold_that_began_before_a_clear_and_commits_after_it_still_stops
     assert await db.fetch_val("SELECT reason FROM public.seller_may_show(:d, 'brand gamma', 'US', NULL)", {"d": DOMAIN}) == "held"
 
 
+@pytest.mark.parametrize("row", ["person", "agent"])
+@pytest.mark.parametrize("sent", [datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2036, 1, 1, tzinfo=timezone.utc)])
+async def test_a_row_inserted_held_is_held_at_the_wall_clock_whatever_time_is_sent(db, row, sent):
+    """A hold written with an old time would be older than a clear and stop nothing; one written in the future would
+    outlive every clear."""
+    before = _now()
+    make = _person_row if row == "person" else _agent_row
+    rid = await _insert(db, make(held_at=sent, held_by="p", held_reason="r"))
+    held_at = (await _row(db, rid))["held_at"]
+    assert before - timedelta(seconds=5) <= held_at <= _now() + timedelta(seconds=5)
+
+
 async def test_a_clear_waits_for_a_hold_of_the_same_seller_and_does_not_undo_it(db):
     import asyncpg
 
