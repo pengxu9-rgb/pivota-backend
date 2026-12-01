@@ -36,7 +36,7 @@ MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
 #: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "5ba4c5dd3ff89d17c9091c419e17d0e8ff6884dd59724ca544a100dc49e140d0"
+CASES_SHA256 = "ad29c8eec87dc72b3ac8f9297e5554239d7f124b4b0d901b8b7b271fdac7cf00"
 
 #: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
@@ -53,10 +53,21 @@ REQUIRED_BRAND_CASES = {
     "greek_final_sigma", "greek_sigma_starting_a_word", "greek_final_sigma_two_words", "korean",
     "japanese_halfwidth_katakana", "chinese", "cyrillic_with_suffix",
     # Key rule B1.
+    "latin_upper", "whitespace_runs_and_edges", "no_break_space", "ideographic_space", "trade_mark_sign_mid_word",
+    "ligature", "suffix_company_llc_corp", "suffix_only_at_the_end", "greek_sigma_before_punctuation_and_a_letter",
+    "greek_dialytika_tonos_recomposes", "asterisk_with_suffix_keys_to_the_wildcard",
+    "fullwidth_asterisk_keys_to_the_wildcard", "greek_small_sigma_kept", "blank_braille_at_end",
+    "blank_braille_inside", "reserved_ignorable_fff0_at_end", "reserved_ignorable_fff0_inside",
+    "reserved_ignorable_fff8_at_end", "reserved_ignorable_fff8_inside", "object_replacement_at_end",
+    "object_replacement_inside", "shorthand_format_control_at_end", "shorthand_format_control_inside",
+    "musical_format_control_at_end", "musical_format_control_inside", "reserved_ignorable_e01f0_at_end",
+    "reserved_ignorable_e01f0_inside", "reserved_ignorable_e0fff_at_end", "reserved_ignorable_e0fff_inside",
+    "replacement_character_kept", "co_comma_inc", "visible_punctuation_beside_a_suffix_kept", "dotted_suffix_kept",
+    "many_inner_spaces",
     "ten_turns", "fifty_turns", "a_thousand_turns", "comma_no_space_chain", "suffix_word_inside_kept",
     "suffix_letters_inside_a_word_kept", "inner_comma_no_space_kept", "dots_between", "long_s",
     "tag_inside", "tag_at_end", "tag_first", "variation_supplement_inside", "variation_supplement_at_end",
-    "between_the_ranges_kept", "tags_only", "invisible_and_spaces_only", "control_characters_only",
+    "between_tags_and_selectors_removed", "tags_only", "invisible_and_spaces_only", "control_characters_only",
     "invisible_and_suffixes_only", "suffixes_only", "suffixes_only_with_commas", "commas_and_invisible_only",
     "comma_inc", "comma_inc_comma_ltd", "space_comma_inc", "space_comma_space_inc", "inc_space_comma",
     "trailing_commas", "comma_no_space_inc", "comma_co_dot_comma_ltd", "inner_comma_kept",
@@ -82,6 +93,19 @@ REQUIRED_DOMAIN_CASES = {
     "shared_platform_alone", "shared_platform_alone_www_url", "dot_slash_junk", "userinfo_then_whitespace_junk",
     "www_registrable_is_not_its_own_key",
     # Key rules D1 to D4.
+    "surrounding_space", "upper_case_url", "url_query_without_path", "scheme_without_slashes",
+    "alphanumeric_last_label_kept", "international_protocol_relative", "international_backslashes",
+    "international_backslash_scheme", "international_leading_control", "international_protocol_relative_subdomain",
+    "international_dot_before_port", "international_query", "international_no_host",
+    "not_international_inside_a_label", "hex_ipv4", "hex_ipv4_other", "hex_ipv4_short", "hex_ipv4_empty",
+    "hex_ipv4_upper", "octal_ipv4", "hex_like_label_kept", "not_hex_last_label", "empty_label", "empty_label_other",
+    "only_a_suffix_and_a_dot", "empty_label_after_www", "empty_label_before_a_country_suffix",
+    "empty_label_left_of_the_key", "leading_dot", "second_trim_takes_control_characters",
+    "second_trim_takes_whitespace", "escape_trimmed", "delete_not_trimmed", "protocol_relative_cut_at_query",
+    "protocol_relative_cut_at_fragment", "tilde_in_host", "scheme_with_digits_plus_dot_dash",
+    "scheme_starting_with_a_digit", "scheme_with_a_space", "no_scheme_before_the_slashes", "tab_inside_a_url",
+    "line_break_inside_a_url", "tab_inside_a_host", "last_at_sign_decides", "next_line_trimmed",
+    "ideographic_space_trimmed", "hair_space_trimmed",
     "bracket_in_url_subdomain", "closing_bracket_in_url_subdomain", "bracket_in_protocol_relative_subdomain",
     "bracket_in_subdomain_no_scheme",
     "long_s",
@@ -188,8 +212,9 @@ def test_case_file_holds_every_required_case_once():
 
 def test_shared_host_set_is_pinned_and_matches_the_migration():
     assert _digest(EXTRA_SHARED_HOSTS) == SHARED_HOSTS_SHA256, (
-        "deal_code_capture_writer.EXTRA_SHARED_HOSTS changed: update migration 303's shared-host set (by a new "
-        "migration that replaces seller_registrable_domain_step), the gateway twin, and this digest together"
+        "deal_code_capture_writer.EXTRA_SHARED_HOSTS changed. Migration 303's functions are never replaced: while 303 is "
+        "applied nowhere, change it, the gateway twin and this digest together; after that a key change is a new "
+        "function name and a new CHECK, with the stored records looked at first"
     )
     assert _migration_set("shared-host set") == set(EXTRA_SHARED_HOSTS)
     # etld1's rule takes the last three labels under a two-label suffix, so every suffix must have two labels.
@@ -206,8 +231,9 @@ def test_seller_ids_still_key_on_etld1_unchanged():
 
 def test_public_suffix_set_is_pinned_and_matches_the_migration():
     assert _digest(_PUBLIC_SUFFIXES) == PUBLIC_SUFFIXES_SHA256, (
-        "brand_claim_service._PUBLIC_SUFFIXES changed: update migration 303's copy (by a new migration that "
-        "replaces seller_registrable_domain), the gateway twin, and this digest together"
+        "brand_claim_service._PUBLIC_SUFFIXES changed. Migration 303's functions are never replaced: while 303 is "
+        "applied nowhere, change it, the gateway twin and this digest together; after that a key change is a new "
+        "function name and a new CHECK, with the stored records looked at first"
     )
     assert _migration_set("public-suffix set") == set(_PUBLIC_SUFFIXES)
 
@@ -256,7 +282,7 @@ def test_the_invisible_characters_are_one_list_in_every_copy():
     ranges = re.findall(r"chr\((\d+)\) \|\| '-' \|\| chr\((\d+)\)", MIGRATION.read_text(encoding="utf-8").split(
         "invisible ranges:begin", 1)[1].split("invisible ranges:end", 1)[0])
     assert {chr(cp) for a, b in ranges for cp in range(int(a), int(b) + 1)} == {ch for ch in members if ord(ch) >= 0x10000}
-    assert len(members) == 114 + 128 + 240
+    assert len(members) == 125 + 4108
     assert not any(ch.isspace() for ch in members), "whitespace separates words and is collapsed, never removed"
     for ch in members:
         assert seller_brand_key(f"Brand {ch}Alpha{ch}") == "brand alpha", hex(ord(ch))
@@ -269,6 +295,94 @@ def test_the_tail_pattern_is_the_same_in_the_migration_and_names_the_companies_w
     assert MIGRATION.read_text(encoding="utf-8").count(f"regexp_replace(reverse(t), '{TAIL_REVERSED}', '')") == 1
     words = re.search(r"\(([a-z|]+)\)", TAIL_REVERSED).group(1).split("|")
     assert sorted(w[::-1] for w in words) == sorted({t.rstrip(".,") for t in _BRAND_SUFFIX_TOKENS if t.rstrip(".,").isalpha()})
+
+
+def test_no_spelling_of_an_international_domain_gets_past_the_refusal():
+    """Amendment 3 item 8: an exclusion for one is refused. Whatever is written around the host, a key with a punycode
+    label never comes from a value the check calls ordinary (a stored half-exclusion would match one spelling only)."""
+    import itertools
+
+    prefixes = ("", "//", "\\\\", "https://", "https:\\\\", "https:/", "\x01", " ", "\x1b ", "///", "u@", "https://u:p@", "shop.", "www.", ".")
+    suffixes = ("", ".", "./p", ".:443", ":443", "\\p", "?x=1", "#f", "/", " ", "\x1b.", ".\x1b.", "@examplestore.example")
+    hosts = ("xn--bcher-alpha-thb.example", "shop.xn--bcher-alpha-thb.example", "XN--BCHER-ALPHA-THB.EXAMPLE", "xn--a.co.uk")
+    keys = 0
+    for a, b, host, c in itertools.product(prefixes, prefixes, hosts, suffixes):
+        value = a + b + host + c
+        key = seller_registrable_domain(value)
+        if key is not None and "xn--" in key:
+            keys += 1
+            assert is_international_domain(value), repr(value)
+    assert keys > 3_000
+
+
+def test_no_key_has_an_empty_label():
+    import itertools
+
+    for labels in itertools.product(("", "a", "www", "co", "uk", "com", "myshopify", "0"), repeat=5):
+        for value in (".".join(labels), "https://" + ".".join(labels) + "/p"):
+            key = seller_registrable_domain(value)
+            assert key is None or "" not in key.split("."), repr(value)
+
+
+def test_the_trimmed_control_characters_are_one_list_in_both_copies():
+    from services.seller_admission.domain import C0
+
+    assert _migration_set("c0 set") == set(C0) == {chr(c) for c in range(1, 32)} - {chr(c) for c in range(1, 32) if chr(c).isspace()}
+
+
+def test_every_default_ignorable_code_point_is_in_the_list():
+    """The Unicode property, as fixed ranges (DerivedCoreProperties.txt, Unicode 14, which newer versions keep: the
+    property is stable for the ranges reserved for it). Read here as numbers, so no property class decides at run time."""
+    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS
+
+    ours = {cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)}
+    default_ignorable = [(0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+                         (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F),
+                         (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+                         (0xE0000, 0xE0FFF)]
+    assert {cp for a, b in default_ignorable for cp in range(a, b + 1)} <= ours
+    assert {0x2800, 0xFFFC} <= ours
+
+
+_PIECES = ("alpha", "beta", "inc", "co", "company", "ltd", "corp", "llc", "zinc", "x", ",", ".", "&", "-", "", "inc.", "co.,", ",inc")
+
+
+def _model_tail(key: str) -> str:
+    """The tail rule written the slow way: take one thing off the end at a time, for as long as there is one."""
+    words = ("inc", "llc", "ltd", "corp", "co", "company")
+    start, key = key, key.rstrip(" ,")
+    while True:
+        bare = key.rstrip(".,")
+        word = next((w for w in words if bare.endswith(w)), None)
+        if word is None or not bare[: len(bare) - len(word)].endswith((" ", ",")):
+            break
+        key = bare[: len(bare) - len(word)].rstrip(" ,")
+    return key or start
+
+
+def test_the_tail_rule_is_taking_one_word_off_at_a_time():
+    """What the pattern does, whatever the pattern is written as."""
+    import itertools
+
+    from services.seller_admission.brand_key import _without_tail
+
+    seen = 0
+    for n in (1, 2, 3, 4):
+        for pieces in itertools.product(_PIECES, repeat=n):
+            for separator in (" ", ",", ", "):
+                text = separator.join(pieces)
+                assert _without_tail(text) == _model_tail(text), repr(text)
+                seen += 1
+    assert seen > 300_000
+
+
+def test_runs_of_spaces_cost_nothing_more():
+    import time
+
+    start = time.perf_counter()
+    for text in ("a" + " " * 200_000 + "b", "a" + "\u200b " * 100_000 + "b", "a" + " (r)" * 20_000):
+        seller_brand_key(text)
+    assert time.perf_counter() - start < 5.0
 
 
 def test_every_ascii_character_that_is_not_a_host_character_gives_no_domain_key():

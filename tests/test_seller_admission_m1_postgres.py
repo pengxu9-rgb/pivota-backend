@@ -1405,6 +1405,40 @@ async def test_sql_brand_key_agrees_with_the_case_file(m303, case):
         assert again == case["key"], "the CHECK on brand_key needs the function idempotent"
 
 
+async def test_sql_gives_the_python_key_for_every_character_in_a_host_and_at_its_ends(m303):
+    """Every code point to U+024F, and the letters that lower-case to ASCII, inside a host, before it and after it."""
+    from services.seller_admission.domain import seller_registrable_domain as py_key
+
+    points = [*range(1, 0x250), 0x1E9E, 0x2126, 0x212A, 0x212B, 0x3000, 0x200A, 0x2028, 0xFF0E, 0xFF21, 0x2800]
+    texts = [t.format(chr(cp)) for cp in points for t in ("exa{}mple.example", "{}examplestore.example",
+             "examplestore.example{}", "https://exa{}mple.example/p", "examplestore.example.{}.")]
+    rows = await m303.fetch_all("SELECT seller_registrable_domain(x) AS k FROM unnest(CAST(:texts AS TEXT[])) "
+                                "WITH ORDINALITY u(x, i) ORDER BY i", {"texts": texts})
+    assert [r["k"] for r in rows] == [py_key(t) for t in texts]
+    inside = dict(zip(texts, [r["k"] for r in rows]))
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") | set("/?#:@\\")
+    assert all(inside[f"exa{chr(cp)}mple.example"] is None for cp in range(1, 0x250) if chr(cp) not in allowed)
+
+
+async def test_sql_takes_the_tail_off_one_word_at_a_time(m303):
+    """What the pattern does, whatever it is written as: the slow model the Python copy is held to."""
+    import itertools
+
+    from test_seller_admission_keys import _PIECES, _model_tail
+
+    texts = [sep.join(p) for n in (1, 2, 3) for p in itertools.product(_PIECES, repeat=n) for sep in (" ", ",", ", ")]
+    # Through the whole function, beside a word that is never a suffix: the model on what the step before it leaves.
+    from services.catalog_identity import normalize_brand
+
+    texts = [f"brand {t}" for t in texts]
+    rows = await m303.fetch_all("SELECT seller_brand_key(x) AS k FROM unnest(CAST(:texts AS TEXT[])) WITH ORDINALITY u(x, i) "
+                                "ORDER BY i", {"texts": texts})
+    got = [r["k"] for r in rows]
+    assert len(got) > 15_000
+    for text, key in zip(texts, got):
+        assert key == _model_tail(normalize_brand(text)), repr(text)
+
+
 async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303):
     """Each listed code point inside and at the end of a brand, and the two just outside every range, as the Python copy
     reads them. A class range outside the BMP is by code point in every locale (this module runs on a C one too)."""

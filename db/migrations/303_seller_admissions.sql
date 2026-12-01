@@ -91,6 +91,12 @@
 -- the settings row 303 seeds is in its way, so the load fails on it or, going on past the error, loses the switch.
 -- THESE FUNCTIONS ARE NEVER REPLACED by a later migration. A re-run of this file would put the old ones back without
 -- an error, and an old key means "not excluded". A change to a key is a new function name and a new CHECK.
+-- WHAT THE KEYS DO NOT DO. They do not read through text a person can see: 'Alpha Inc .', 'I.N.C.', a suffix beside any
+-- other punctuation, an accent, another spelling. A seller who changes the visible text has another key.
+-- A BRAND KEY DEPENDS ON THE UNICODE VERSION of the ICU collation and of NFKC: for letters added or cased between two
+-- versions (55 differ today between Postgres 15 here and the backend's Python) the copies can give two keys. The admin
+-- write refuses a key on which they disagree; a record restored into a newer version keeps its key, and a row whose
+-- brand uses such a letter may not match it until the record is withdrawn and written again.
 -- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
 -- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
 --   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
@@ -113,9 +119,9 @@
 --                   labels; else the last two. The suffixes are the public suffixes AND the shared hosting
 --                   platforms, so a platform's tenant is its own registrable domain
 --   plausible:      the first label of the result is not a generic second-level label
---   not a suffix:   the result is not itself a suffix, and its last label is not all digits (so an IPv4
---                   address is refused; an IPv6 address never reaches here)
---   plain:          the result holds only a-z, 0-9, '-', '_' and '.'
+--   not a suffix:   the result is not itself a suffix, and its last label is not a number, decimal or 0x hexadecimal
+--                   (so an IPv4 address is refused, also as a browser's 1.2.3.0x4; an IPv6 address never reaches here)
+--   plain:          the result holds only a-z, 0-9, '-', '_' and '.', and no empty label
 CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off
@@ -126,10 +132,12 @@ DECLARE
         || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202)
         || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288);
     -- the other ASCII control characters, trimmed from the ends (a browser drops them there too)
+    -- c0 set:begin (services.seller_admission.domain.C0)
     c0 CONSTANT text :=
         chr(1) || chr(2) || chr(3) || chr(4) || chr(5) || chr(6) || chr(7) || chr(8) || chr(14) || chr(15) ||
         chr(16) || chr(17) || chr(18) || chr(19) || chr(20) || chr(21) || chr(22) || chr(23) || chr(24) ||
         chr(25) || chr(26) || chr(27);
+    -- c0 set:end
     suffixes CONSTANT text[] :=
         -- public-suffix set:begin (services.brand_claim_service._PUBLIC_SUFFIXES)
         ARRAY[
@@ -212,14 +220,19 @@ BEGIN
         RETURN NULL;
     END IF;
     -- A suffix given alone is no seller (myshopify.com, co.uk, mybigcommerce.com), and a host whose last
-    -- label is all digits is an IPv4 address or no domain at all: no top-level domain is numeric.
-    IF reg = ANY (suffixes) OR reg ~ '[.][0-9]+$' THEN
+    -- label is all digits, or hexadecimal (0x..), is an IPv4 address or no domain at all: no top-level domain is a number.
+    IF reg = ANY (suffixes) OR reg ~ '[.](0x[0-9a-f]*|[0-9]+)$' THEN
         RETURN NULL;
     END IF;
     -- Anything but plain host characters: no key, so the row falls to its next address and then its merchant id. A
     -- wrong key would stop there. This includes every non-ASCII letter: an exclusion cannot be stored for one (Amendment
     -- 3 item 8), and which of them fold to ASCII depends on a Unicode version that the three copies do not share.
     IF translate(reg, 'abcdefghijklmnopqrstuvwxyz0123456789-_.', '') <> '' THEN
+        RETURN NULL;
+    END IF;
+    -- An empty label: every "x..com" would have the one key ".com". It can only be the first one: an empty label further
+    -- in would be one of the last two, and those are never empty (trailing dots are off) or never a suffix.
+    IF left(reg, 1) = '.' THEN
         RETURN NULL;
     END IF;
     RETURN reg;
@@ -262,13 +275,15 @@ DECLARE
         chr(6157) || chr(6158) || chr(6159) || chr(8203) || chr(8204) || chr(8205) || chr(8206) || chr(8207) ||
         chr(8234) || chr(8235) || chr(8236) || chr(8237) || chr(8238) || chr(8288) || chr(8289) || chr(8290) ||
         chr(8291) || chr(8292) || chr(8293) || chr(8294) || chr(8295) || chr(8296) || chr(8297) || chr(8298) ||
-        chr(8299) || chr(8300) || chr(8301) || chr(8302) || chr(8303) || chr(12644) || chr(65024) || chr(65025) ||
-        chr(65026) || chr(65027) || chr(65028) || chr(65029) || chr(65030) || chr(65031) || chr(65032) ||
-        chr(65033) || chr(65034) || chr(65035) || chr(65036) || chr(65037) || chr(65038) || chr(65039) ||
-        chr(65279) || chr(65440) || chr(65529) || chr(65530) || chr(65531);
+        chr(8299) || chr(8300) || chr(8301) || chr(8302) || chr(8303) || chr(10240) || chr(12644) || chr(65024) ||
+        chr(65025) || chr(65026) || chr(65027) || chr(65028) || chr(65029) || chr(65030) || chr(65031) ||
+        chr(65032) || chr(65033) || chr(65034) || chr(65035) || chr(65036) || chr(65037) || chr(65038) ||
+        chr(65039) || chr(65279) || chr(65440) || chr(65520) || chr(65521) || chr(65522) || chr(65523) ||
+        chr(65524) || chr(65525) || chr(65526) || chr(65527) || chr(65528) || chr(65529) || chr(65530) ||
+        chr(65531) || chr(65532);
     -- invisible set:end
-    -- invisible ranges:begin (the same, outside the BMP: tags, and the variation selectors supplement)
-    invisible_class CONSTANT text := '[' || chr(917504) || '-' || chr(917631) || chr(917760) || '-' || chr(917999) || ']';
+    -- invisible ranges:begin (the same, outside the BMP)
+    invisible_class CONSTANT text := '[' || chr(113824) || '-' || chr(113827) || chr(119155) || '-' || chr(119162) || chr(917504) || '-' || chr(921599) || ']';
     -- invisible ranges:end
     tokens text[];
     n int;
@@ -301,8 +316,8 @@ BEGIN
     END IF;
     t := btrim(regexp_replace(array_to_string(tokens[1:n], ' '), '[' || ws || ']+', ' ', 'g'), ws);
     -- Commas and company suffixes left at the end: "Brand Alpha, Inc." leaves "brand alpha,", and "Brand Alpha,Inc" is
-    -- one word until here. Read backwards, so one pass from the end takes them all, however many. Nothing is taken off a
-    -- brand that would leave nothing. The pattern is services.seller_admission.brand_key.TAIL_REVERSED.
+    -- one word until here. Read backwards, so one pass from the end takes them all, however many. Where that would leave
+    -- nothing (",,,"), nothing is taken; a brand of company words only ("Inc Ltd", "Co,Inc") has no key. The pattern is services.seller_admission.brand_key.TAIL_REVERSED.
     kept := reverse(regexp_replace(reverse(t), '^[ ,]*([.,]*(cni|cll|dtl|proc|oc|ynapmoc)[ ,]+)*', ''));
     IF kept <> '' THEN
         t := kept;

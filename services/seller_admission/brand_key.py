@@ -46,7 +46,8 @@ WILDCARD_BRAND = "*"
 
 
 #: Removed with them: characters a reader cannot see, as code points (first, last). Control characters that Python does
-#: not count as whitespace, soft hyphen, joiners, direction marks, fillers, variation selectors, tags. Python's whitespace is
+#: not count as whitespace, every default-ignorable code point (joiners, direction marks, fillers, variation
+#: selectors, tags, and those reserved for more), the blank braille pattern and the object replacement character. Python's whitespace is
 #: not among them: it separates words and is collapsed. The same list is in migration 303, in the gateway's twin and in
 #: the shared case file ("invisible_code_points"); no Unicode category, whose members move with the Unicode version.
 INVISIBLE_CODE_POINTS = (
@@ -63,13 +64,15 @@ INVISIBLE_CODE_POINTS = (
     (0x200B, 0x200F),
     (0x202A, 0x202E),
     (0x2060, 0x206F),
+    (0x2800, 0x2800),
     (0x3164, 0x3164),
     (0xFE00, 0xFE0F),
     (0xFEFF, 0xFEFF),
     (0xFFA0, 0xFFA0),
-    (0xFFF9, 0xFFFB),
-    (0xE0000, 0xE007F),
-    (0xE0100, 0xE01EF),
+    (0xFFF0, 0xFFFC),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
 )
 _INVISIBLE = {cp: None for first, last in INVISIBLE_CODE_POINTS for cp in range(first, last + 1)}
 #: The commas and company suffixes at the end of a normalised brand, read backwards so that one pass from the end takes
@@ -80,7 +83,7 @@ _TAIL = re.compile(TAIL_REVERSED)
 
 
 def _without_tail(key: str) -> str:
-    """Nothing is taken off a brand that would leave nothing."""
+    """Where that would leave nothing (",,,"), nothing is taken. A brand of company words only has no key."""
     kept = key[: len(key) - _TAIL.match(key[::-1]).end()]
     return kept or key
 
@@ -92,7 +95,8 @@ def _brand_key_step(raw: Any) -> Optional[str]:
     for mark in PRE_NFKC_MARKS:
         text = text.replace(mark, "")
     text = unicodedata.normalize("NFKC", text.translate(_INVISIBLE))
-    key = unicodedata.normalize("NFKC", _without_tail(normalize_brand(text)))
+    # Runs of spaces first: normalize_brand's own pattern is quadratic in them, and removing characters can leave long ones.
+    key = unicodedata.normalize("NFKC", _without_tail(normalize_brand(" ".join(text.split()))))
     return key or None
 
 

@@ -519,9 +519,9 @@
       "note": "key rule B1"
     },
     {
-      "name": "between_the_ranges_kept",
+      "name": "between_tags_and_selectors_removed",
       "raw": "Brand Alpha\udb40\udc80",
-      "key": "brand alpha\udb40\udc80",
+      "key": "brand alpha",
       "note": "key rule B1"
     },
     {
@@ -565,6 +565,132 @@
       "raw": ",\u200b,",
       "key": ",,",
       "note": "punctuation is left alone"
+    },
+    {
+      "name": "blank_braille_at_end",
+      "raw": "Brand Alpha\u2800",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "blank_braille_inside",
+      "raw": "Bra\u2800nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_fff0_at_end",
+      "raw": "Brand Alpha\ufff0",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_fff0_inside",
+      "raw": "Bra\ufff0nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_fff8_at_end",
+      "raw": "Brand Alpha\ufff8",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_fff8_inside",
+      "raw": "Bra\ufff8nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "object_replacement_at_end",
+      "raw": "Brand Alpha\ufffc",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "object_replacement_inside",
+      "raw": "Bra\ufffcnd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "shorthand_format_control_at_end",
+      "raw": "Brand Alpha\ud82f\udca0",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "shorthand_format_control_inside",
+      "raw": "Bra\ud82f\udca0nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "musical_format_control_at_end",
+      "raw": "Brand Alpha\ud834\udd7a",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "musical_format_control_inside",
+      "raw": "Bra\ud834\udd7and Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_e01f0_at_end",
+      "raw": "Brand Alpha\udb40\uddf0",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_e01f0_inside",
+      "raw": "Bra\udb40\uddf0nd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_e0fff_at_end",
+      "raw": "Brand Alpha\udb43\udfff",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "reserved_ignorable_e0fff_inside",
+      "raw": "Bra\udb43\udfffnd Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
+    },
+    {
+      "name": "replacement_character_kept",
+      "raw": "Brand Alpha\ufffd",
+      "key": "brand alpha\ufffd",
+      "note": "a visible character"
+    },
+    {
+      "name": "co_comma_inc",
+      "raw": "Co,Inc",
+      "key": null,
+      "note": "company words only: no key"
+    },
+    {
+      "name": "visible_punctuation_beside_a_suffix_kept",
+      "raw": "Alpha Inc .",
+      "key": "alpha inc .",
+      "note": "not read through"
+    },
+    {
+      "name": "dotted_suffix_kept",
+      "raw": "Alpha I.N.C.",
+      "key": "alpha i.n.c.",
+      "note": "not read through"
+    },
+    {
+      "name": "many_inner_spaces",
+      "raw": "Brand                                                                                                                                                                                                                                                                                                                                                                                                                Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1"
     }
   ],
   "domains": [
@@ -1204,6 +1330,300 @@
       "registrable": "examplestore.example",
       "international": false,
       "note": "key rules D1 to D4: a bracket in a URL is an IPv6 address or broken, so no key"
+    },
+    {
+      "name": "international_protocol_relative",
+      "raw": "//xn--bcher-alpha-thb.example",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_backslashes",
+      "raw": "\\\\xn--bcher-alpha-thb.example",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_backslash_scheme",
+      "raw": "https:\\\\xn--bcher-alpha-thb.example",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_leading_control",
+      "raw": "\u0001xn--bcher-alpha-thb.example",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_protocol_relative_subdomain",
+      "raw": "//shop.xn--bcher-alpha-thb.example/p",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_dot_before_port",
+      "raw": "xn--bcher-alpha-thb.example.:443",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_query",
+      "raw": "xn--bcher-alpha-thb.example?x=1",
+      "registrable": "xn--bcher-alpha-thb.example",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "international_no_host",
+      "raw": "https:xn--bcher-alpha-thb.example",
+      "registrable": null,
+      "international": true,
+      "note": "no host, and still refused as international"
+    },
+    {
+      "name": "not_international_inside_a_label",
+      "raw": "axn--b.example",
+      "registrable": "axn--b.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_ipv4",
+      "raw": "https://1.2.3.0x4/",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_ipv4_other",
+      "raw": "https://9.9.3.0x4/",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_ipv4_short",
+      "raw": "127.0x1",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_ipv4_empty",
+      "raw": "1.2.3.0x",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_ipv4_upper",
+      "raw": "1.2.3.0XFF",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "octal_ipv4",
+      "raw": "1.2.3.010",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hex_like_label_kept",
+      "raw": "0x4.example",
+      "registrable": "0x4.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "not_hex_last_label",
+      "raw": "shop.0xg",
+      "registrable": "shop.0xg",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "empty_label",
+      "raw": "shop..com",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "empty_label_other",
+      "raw": "other..com",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "only_a_suffix_and_a_dot",
+      "raw": ".com",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "empty_label_after_www",
+      "raw": "www..com",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "empty_label_before_a_country_suffix",
+      "raw": "x..co.uk",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "empty_label_left_of_the_key",
+      "raw": "a..examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "leading_dot",
+      "raw": ".examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "second_trim_takes_control_characters",
+      "raw": "examplestore.example.\u001b.",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "second_trim_takes_whitespace",
+      "raw": "examplestore.example .",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "escape_trimmed",
+      "raw": "examplestore.example\u001b",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "delete_not_trimmed",
+      "raw": "examplestore.example\u007f",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "protocol_relative_cut_at_query",
+      "raw": "//examplestore.example?@evil.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "protocol_relative_cut_at_fragment",
+      "raw": "//examplestore.example#@evil.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "tilde_in_host",
+      "raw": "ex~ample.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "scheme_with_digits_plus_dot_dash",
+      "raw": "h2+a.b-c://examplestore.example/p",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "scheme_starting_with_a_digit",
+      "raw": "1http://examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "scheme_with_a_space",
+      "raw": "x y://examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "no_scheme_before_the_slashes",
+      "raw": "://examplestore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "tab_inside_a_url",
+      "raw": "https://example\tstore.example/",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "line_break_inside_a_url",
+      "raw": "https://example\r\nstore.example/",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "tab_inside_a_host",
+      "raw": "example\tstore.example",
+      "registrable": null,
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "last_at_sign_decides",
+      "raw": "u@.co.uk:@examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "next_line_trimmed",
+      "raw": "examplestore.example\u0085",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "ideographic_space_trimmed",
+      "raw": "\u3000examplestore.example",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
+    },
+    {
+      "name": "hair_space_trimmed",
+      "raw": "examplestore.example\u200a",
+      "registrable": "examplestore.example",
+      "international": false,
+      "note": "key rules D1 to D4"
     }
   ],
   "invisible_code_points": [
@@ -1260,6 +1680,10 @@
       "206F"
     ],
     [
+      "2800",
+      "2800"
+    ],
+    [
       "3164",
       "3164"
     ],
@@ -1276,16 +1700,20 @@
       "FFA0"
     ],
     [
-      "FFF9",
-      "FFFB"
+      "FFF0",
+      "FFFC"
+    ],
+    [
+      "1BCA0",
+      "1BCA3"
+    ],
+    [
+      "1D173",
+      "1D17A"
     ],
     [
       "E0000",
-      "E007F"
-    ],
-    [
-      "E0100",
-      "E01EF"
+      "E0FFF"
     ]
   ]
 }
