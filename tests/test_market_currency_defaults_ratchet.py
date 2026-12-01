@@ -127,6 +127,7 @@ ROUTE_SEED_FILES = (
     "routes/accounts_orders_api.py",
     "routes/attribution_conversions.py",
     "routes/card_rail_outcomes.py",
+    "routes/dark_prefix.py",
     "routes/employee_products.py",
     "routes/external_offers.py",
     "routes/internal_seller_admission.py",
