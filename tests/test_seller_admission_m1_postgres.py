@@ -48,9 +48,9 @@ pytestmark = pytest.mark.skipif(
 _REPO = Path(__file__).resolve().parents[1]
 _MIGRATION = _REPO / "db/migrations/303_seller_admissions.sql"
 _DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
-# Migration 304 alters this table and drops the default of its `origin` column, so the exclusion write's statements
-# (which name origin) run against 303 then 304, the schema production gets. 304's own rules are
-# tests/test_seller_live_admission_postgres.py's.
+# Migration 304 alters this table and drops the default of its `origin` column. The exclusion write's statements name
+# origin, so they run against 303 then 304 (fixture m304), the schema production gets; everything else here is 303's
+# own. 304's own rules are tests/test_seller_live_admission_postgres.py's.
 _M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
 _M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
 _CASES = json.loads((_REPO / "tests/fixtures/seller_admission_key_cases_v1.json").read_text(encoding="utf-8"))
@@ -84,19 +84,19 @@ async def _revert(db) -> None:
         await db.execute(_DOWN.read_text("utf-8"))
 
 
-async def _drop_all(database) -> None:
+async def _drop_all(db) -> None:
     """303's and 304's objects, whatever rows they hold (the down files refuse to lose records; this is a throwaway
     database), then both down files, 304's first."""
-    await database.execute("DROP TABLE IF EXISTS public.seller_admission_seller_clears, public.seller_admissions, "
-                           "public.seller_admission_settings CASCADE")
-    await _apply(_M304_DOWN)
-    await _revert(database)
+    await db.execute("DROP TABLE IF EXISTS public.seller_admission_seller_clears, public.seller_admissions, "
+                     "public.seller_admission_settings CASCADE")
+    await db.execute(_M304_DOWN.read_text("utf-8"))
+    await _revert(db)
 
 
 @pytest.fixture
 async def m303():
-    """Migrations 303 and 304, freshly applied on a database that holds neither (the never-deleted trigger refuses the
-    DELETE a fixture would otherwise use), and dropped again afterwards."""
+    """Migration 303, freshly applied on a database that holds neither it nor 304 (the never-deleted trigger refuses
+    the DELETE a fixture would otherwise use), and dropped again afterwards."""
     from db.database import database
 
     _assert_throwaway_database()
@@ -105,17 +105,23 @@ async def m303():
         await database.connect()
     await _drop_all(database)
     await _apply(_MIGRATION)
-    await _apply(_M304)
     yield database
     await _drop_all(database)
     if not was_connected and database.is_connected:
         await database.disconnect()
 
 
+@pytest.fixture
+async def m304(m303):
+    """Migration 304 on top, as production will have it."""
+    await _apply(_M304)
+    yield m303
+
+
 async def _insert(db, *, domain="examplestore.test", brand="brand alpha", market="*", tier="excluded",
                   merchants=None, evidence="[]", **extra) -> int:
     columns = {
-        "selling_domain": domain, "brand_key": brand, "market": market, "tier": tier, "origin": "person",
+        "selling_domain": domain, "brand_key": brand, "market": market, "tier": tier,
         "covered_merchant_ids": merchants or [], "evidence": evidence, **extra,
     }
     names = ", ".join(columns)
@@ -139,7 +145,6 @@ async def _refused_by(db, constraint: str, **fields) -> None:
 
 async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303):
     await _apply(_MIGRATION)  # a second apply is a no-op, not an error
-    await _apply(_M304)
     rows = await m303.fetch_all(
         "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
         "WHERE table_schema = current_schema() AND table_name = 'seller_admissions' ORDER BY ordinal_position")
@@ -161,13 +166,6 @@ async def test_the_migration_builds_the_declared_columns_and_applies_twice(m303)
         ("withdraw_owner_go_ref", "text", "YES"),
         ("created_at", "timestamp with time zone", "NO"),
         ("updated_at", "timestamp with time zone", "NO"),
-        # migration 304
-        ("origin", "text", "NO"),
-        ("checks_stage", "text", "YES"),
-        ("held_at", "timestamp with time zone", "YES"),
-        ("held_by", "text", "YES"),
-        ("held_reason", "text", "YES"),
-        ("decision_token_sha256", "text", "YES"),
     ]
     settings = await m303.fetch_all("SELECT id, admission_mode, cutoff_at, marking FROM seller_admission_settings")
     assert [dict(r) for r in settings] == [{"id": True, "admission_mode": "off", "cutoff_at": None, "marking": False}]
@@ -238,7 +236,6 @@ async def test_without_icu_no_table_is_made_even_by_a_caller_that_goes_on_past_t
 
 async def test_the_down_file_reverts_it(m303):
     await _insert(m303)
-    await _apply(_M304_DOWN)
     await _revert(m303)
     tables = await m303.fetch_all(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
@@ -248,7 +245,6 @@ async def test_the_down_file_reverts_it(m303):
         "SELECT proname FROM pg_proc WHERE proname = ANY(CAST(:names AS TEXT[]))", {"names": list(_FUNCTIONS)})
     assert functions == []
     await _apply(_MIGRATION)  # and it builds again from nothing
-    await _apply(_M304)
     assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
 
 
@@ -1582,7 +1578,7 @@ async def test_for_row_answers_the_lowest_id_when_several_match(m303):
 _BIND = re.compile(r"(?<![:\w]):([a-zA-Z_][a-zA-Z0-9_]*)")
 
 
-async def test_every_postgres_statement_of_the_exclusion_module_prepares(m303):
+async def test_every_postgres_statement_of_the_exclusion_module_prepares(m304):
     import asyncpg
 
     from services.seller_admission import exclusions
@@ -1690,7 +1686,7 @@ async def _with_private_sources(db, body):
         await transaction.rollback()
 
 
-async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key_check(m303):
+async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key_check(m304):
     from datetime import datetime, timezone
 
     from services.seller_admission import exclusions
@@ -1708,25 +1704,25 @@ async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key
             owner_go_ref="owner-go-2026-11-29-a", confirm_counts=dict(touched["counts"]), as_of=as_of,
             requested_by_brand=False, reviewer="reviewer-a@example.com",
         )
-        row = dict(await m303.fetch_one("SELECT * FROM seller_admissions WHERE id = :id", {"id": result["record_id"]}))
+        row = dict(await m304.fetch_one("SELECT * FROM seller_admissions WHERE id = :id", {"id": result["record_id"]}))
         assert (row["selling_domain"], row["brand_key"], row["market"], row["tier"]) == (
             "examplestore.test", "brand alpha", "*", "excluded")
         evidence = row["evidence"] if isinstance(row["evidence"], list) else json.loads(row["evidence"])
         assert evidence == [{"read_at": "2026-11-28", "source": "https://www.example.com/notice"}]
-        assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) == result["record_id"]
+        assert await _for_row(m304, "shop.examplestore.test", "Brand Alpha", "US", None) == result["record_id"]
         with pytest.raises(exclusions.ExclusionRefused) as caught:
             await exclusions.check_refusals("examplestore.test", "Brand Alpha")
         assert caught.value.code == "live_record_exists"
         lifted = await exclusions.lift_exclusion(
             record_id=result["record_id"], owner_go_ref="owner-go-lift", reason="lifted", actor="reviewer-a@example.com")
         assert lifted["withdraw_owner_go_ref"] == "owner-go-lift"
-        assert await _for_row(m303, "shop.examplestore.test", "Brand Alpha", "US", None) is None
+        assert await _for_row(m304, "shop.examplestore.test", "Brand Alpha", "US", None) is None
 
-    await _with_private_sources(m303, body)
-    assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0, "rolled back with the sources"
+    await _with_private_sources(m304, body)
+    assert int(await m304.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0, "rolled back with the sources"
 
 
-async def test_a_row_the_check_refuses_is_the_named_refusal_on_postgres(m303, monkeypatch):
+async def test_a_row_the_check_refuses_is_the_named_refusal_on_postgres(m304, monkeypatch):
     from datetime import datetime, timezone
 
     from services.seller_admission import exclusions
@@ -1747,23 +1743,23 @@ async def test_a_row_the_check_refuses_is_the_named_refusal_on_postgres(m303, mo
         assert caught.value.code == "record_refused_by_database"
         assert "ck_seller_admissions_domain_is_registrable" in caught.value.detail["rule"]
 
-    await _with_private_sources(m303, body)
+    await _with_private_sources(m304, body)
 
 
-async def test_a_key_the_database_spells_differently_is_refused(m303):
+async def test_a_key_the_database_spells_differently_is_refused(m304):
     """Amendment 3 item 7, with a real disagreement: the database copy is replaced, for this test only, by one
     that keeps a trailing company suffix. The real function is put back however the test ends."""
     from services.seller_admission import exclusions
 
     try:
-        await m303.execute(
+        await m304.execute(
             "CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS "
             "$fn$ SELECT nullif(lower(btrim(p_raw)), '') $fn$")
         with pytest.raises(exclusions.ExclusionRefused) as caught:
             await exclusions.check_refusals("examplestore.test", "Brand Alpha Inc")
         assert caught.value.code == "key_mismatch_database"
         assert caught.value.detail["mismatch"]["brand_key"] == {"code": "brand alpha", "database": "brand alpha inc"}
-        assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
+        assert int(await m304.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
     finally:
         await _apply(_MIGRATION)
-    assert await m303.fetch_val("SELECT seller_brand_key('Brand Alpha Inc')") == "brand alpha"
+    assert await m304.fetch_val("SELECT seller_brand_key('Brand Alpha Inc')") == "brand alpha"

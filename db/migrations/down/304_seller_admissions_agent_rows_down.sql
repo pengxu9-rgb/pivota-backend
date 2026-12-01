@@ -11,8 +11,7 @@
 -- the look would use a snapshot taken before the lock. psql prints the refusal but exits 0 unless ON_ERROR_STOP is set:
 -- AFTER RUNNING IT, look at the object, not the exit code: to_regprocedure('public.seller_may_show(text,text,text,text)')
 -- is null only if it ran.
--- ORDER: 307's down file first, then this one, then 303's. 303's drops the table, agent rows and all, and this file cannot
--- see that coming: run in the wrong order it finds no table and has nothing to refuse.
+-- ORDER: 307's down file first, then this one, then 303's, which refuses while 304's columns or its table are there.
 DO $down$
 DECLARE
     guard_rows integer := 0;

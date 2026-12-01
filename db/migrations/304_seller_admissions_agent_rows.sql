@@ -72,8 +72,7 @@
 -- an empty search_path, where an unqualified function in a CHECK is not found. Operators follow the path too, which
 -- only the pin covers (and the pin carries into 303's functions when 304's call them). Held by
 -- tests/test_seller_live_admission_names.py and tests/test_seller_live_admission_search_path_postgres.py.
--- A data-only restore runs the triggers: it either fails (an agent row past `live` is refused) or silently rewrites
--- creation and withdrawal times. It needs pg_restore --disable-triggers.
+-- RESTORE WITH A FULL pg_restore, as 303 says. A data-only load is not supported: the triggers below would run on it.
 --
 -- THE SELLER'S KEY is seller_registrable_domain(host): every subdomain of one store is one key. A store's myshopify name
 -- and its public domain are TWO keys, and nothing stored pairs them: a hold on one does not stop an agent row on the
@@ -94,8 +93,8 @@
 -- triggers). Once ADR-033 P3's 307 is applied, every catalog INSERT takes ROW SHARE on seller_admissions through
 -- its foreign key, so a DDL here queued behind a long writer would stall catalog writes behind it. The
 -- lock_timeout bounds that wait: the migration fails fast and is retried, instead of queueing writers. Apply
--- order: 303, then 304, then 307. Reverted in the opposite order: 303's down file would drop the table and every agent
--- row with it. After applying or reverting, check that the objects are there or gone, not the exit code.
+-- order: 303, then 304, then 307. Reverted in the opposite order: 303's down file refuses while 304's columns are
+-- there. After applying or reverting, check that the objects are there or gone, not the exit code.
 SET LOCAL lock_timeout = '5s';
 
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────

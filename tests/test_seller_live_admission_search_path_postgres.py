@@ -13,9 +13,10 @@ and psql of the service's major version).
   * pg_dump (custom and plain) restored into an empty database: every row of every kind is back, byte for byte, every
     guard is there and still refuses. pg_restore loads rows with search_path = '', so the CHECKs run there.
 
-Its own databases (created and dropped here) so nothing is shared with the gate's other files. It needs 303's own names
-qualified too for the restore and for search_path = '' (303's CHECKs call 303's functions). THIS MODULE MUST NOT IMPORT
-`main`.
+  * 303 applied again over 304 changes nothing (the same dump), and 303's down file refuses while 304 is applied.
+
+Its own databases (created and dropped here) so nothing is shared with the gate's other files. THIS MODULE MUST NOT
+IMPORT `main`.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("po
 _REPO = Path(__file__).resolve().parents[1]
 _M303 = _REPO / "db/migrations/303_seller_admissions.sql"
 _M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
+_M303_DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
 _M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
 _PIN = ["search_path=pg_catalog, public, pg_temp", "standard_conforming_strings=on", "row_security=off"]
 
@@ -687,6 +689,38 @@ async def test_the_down_file_gives_up_on_a_table_it_cannot_lock(src):
 
 def _everything(name: str) -> str:
     return "\n".join(_must(name, "-c", f"SELECT t::text FROM public.{t} t ORDER BY 1") for t in _SHADOWED_TABLES)
+
+
+def _dump(name: str) -> str:
+    code, out, err = _run([TOOLS["pg_dump"], "-d", _url(name)])
+    assert code == 0, err
+    assert "seller_admission_seller_clears" in out and "alive.test" in out
+    return re.sub(r"(?m)^\\(un)?restrict .*$", "", out)  # a random token in each dump
+
+
+@pytest.mark.parametrize("again", [(_M303,), (_M303, _M304), (_M304, _M303)], ids=["303", "303_304", "304_303"])
+@pytest.mark.parametrize("how", [("-1",), ()], ids=["one_transaction", "plain"])
+def test_applying_303_again_over_304_changes_nothing(src, again, how):
+    """303 compares its own objects with what it would make and refuses a difference; 304's columns, checks and triggers
+    are no difference, and nothing of 304's is undone."""
+    before = _dump(src)
+    for path in again:
+        _must(src, *how, "-f", str(path))
+    assert _dump(src) == before
+
+
+@pytest.mark.parametrize("row", [None, *sorted(_ONE_ROW)])
+def test_303s_down_file_refuses_while_304_is_applied_whatever_it_is_told(src, row):
+    """Run in the wrong order it would drop the table with every agent row and hold in it."""
+    _build_bare(DOWN)
+    if row:
+        _must(DOWN, "-c", _ONE_ROW[row])
+    rows = _everything(DOWN)
+    for told in ("SELECT 1", "SET pivota.destroy_seller_admissions = 'yes'"):
+        _code, _out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-c", told, "-f", str(_M303_DOWN)])
+        assert "303 down refused: a later migration" in err, err
+        assert _columns_and_guards(DOWN) == ("2", "2")
+        assert _everything(DOWN) == rows
 
 
 @pytest.mark.parametrize("fmt", ["c", "p"], ids=["custom", "plain"])

@@ -114,7 +114,9 @@ async def _drop_all(database) -> None:
     await database.execute("DROP TABLE IF EXISTS public.seller_admission_seller_clears, public.seller_admissions, "
                            "public.seller_admission_settings CASCADE")
     await _apply(_M304_DOWN)
-    await _apply(_M303_DOWN)
+    async with database.transaction():  # one connection: 303's down file refuses to lose settings unless it is told to
+        await database.execute("SET LOCAL pivota.destroy_seller_admissions = 'yes'")
+        await _apply(_M303_DOWN)
 
 
 @pytest.fixture
