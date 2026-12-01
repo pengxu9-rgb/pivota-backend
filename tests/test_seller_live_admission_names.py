@@ -107,17 +107,14 @@ def test_no_function_body_names_anything_unqualified(name):
     assert unqualified(body, _names()) == []
 
 
+def _executed(sql: str) -> str:
+    """The same text with each EXECUTE'd literal read as SQL: a name inside a literal is still a name."""
+    return re.sub(r"EXECUTE '((?:[^']|'')*)'", lambda m: m.group(1).replace("''", "'"), _strip_comments(sql))
+
+
 @pytest.mark.parametrize("path", [_UP, _DOWN], ids=["up", "down"])
 def test_no_statement_of_the_migration_names_anything_unqualified(path):
-    assert unqualified(path.read_text("utf-8"), _names()) == []
-
-
-def test_the_down_files_guard_reads_public_by_name_and_never_the_current_schema():
-    text = _strip_comments(_DOWN.read_text("utf-8"))
-    assert "current_schema" not in text
-    assert "to_regclass('public.seller_admissions')" in text
-    assert text.count("table_schema = 'public'") == 2
-    assert "EXECUTE 'SELECT 1 FROM public.seller_admissions WHERE" in text
+    assert unqualified(_executed(path.read_text("utf-8")), _names()) == []
 
 
 def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_before_it_drops():
@@ -125,10 +122,15 @@ def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_bef
 
     assert len([s for s in split_statements(_DOWN.read_text("utf-8")) if _strip_comments(s).strip(" ;\n")]) == 1
     text = _strip_comments(_DOWN.read_text("utf-8"))
-    order = [text.index(w) for w in ("'search_path', 'pg_catalog, public, pg_temp', true", "'lock_timeout', '5s', true",
-                                     "LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE",
-                                     "EXECUTE 'SELECT 1 FROM", "RAISE EXCEPTION", "DROP ")]
+    assert "current_schema" not in text
+    order = [text.index(w) for w in (
+        "'search_path', 'pg_catalog, public, pg_temp', true", "'lock_timeout', '5s', true", "'transaction_isolation'",
+        "LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE", "origin <> ''person''", "held_at IS NOT NULL",
+        "DROP ")]
     assert order == sorted(order)
+    # Every drop is an EXECUTE'd literal: no fragment a splitter makes is a drop that runs by itself.
+    assert not re.search(r"\b(DROP|ALTER|TRUNCATE|DELETE)\b", _strip_literals(text))
+    assert len(re.findall(r"EXECUTE '(?:DROP|ALTER)", text)) == 28
 
 
 def test_the_up_file_bounds_its_wait_for_the_tables_lock_first():

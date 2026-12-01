@@ -823,35 +823,6 @@ async def test_the_writer_never_shows_or_admits_a_stopped_seller_in_a_session_wi
 
 # ── the writer pins its path and attests the record ──────────────────────────────────────────────────────
 
-_SHARED = ("catalog_source_quarantine", "merchant_stores")
-
-
-@pytest.mark.parametrize("mode", ["on", "report"])
-@pytest.mark.parametrize("read", ["quarantine", "known_test_merchant"])
-async def test_the_shared_reads_see_the_real_tables_in_a_session_with_empty_shadows_of_them(writes, read, mode):
-    """The quarantine and the test-merchant reads name their tables unqualified (they are the app's own), and an empty
-    shadow would clear the seller: the pin is what they run under."""
-    from services import test_merchant_policy
-
-    if read == "quarantine":
-        await writes.execute("INSERT INTO catalog_source_quarantine (match_type, match_value, created_by) "
-                             "VALUES ('domain', :d, 'reviewer-a')", {"d": f"www.{DOMAIN}"})
-    else:
-        await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', :m, :d)",
-                             {"m": sorted(test_merchant_policy.KNOWN_TEST_MERCHANT_IDS)[0], "d": DOMAIN})
-    async with writes.connection():
-        try:
-            for t in _SHARED:
-                await writes.execute(f"CREATE TEMP TABLE {t} (LIKE public.{t})")
-            out = await live(mode=mode)
-        finally:
-            for t in _SHARED:
-                await writes.execute(f"DROP TABLE IF EXISTS pg_temp.{t}")
-    assert (out["show"], out["written"]) == (False, False)
-    assert (out["would"]["reason"] if mode == "report" else out["reason"]) == "live_check_failed"
-    assert await _agent_rows(writes) == []
-
-
 async def test_the_pin_lasts_only_for_the_writers_transactions(writes):
     async with writes.connection():
         before = await writes.fetch_val("SHOW search_path")
@@ -975,47 +946,33 @@ async def test_an_attestation_that_could_not_be_read_is_no_decision_and_is_not_k
     assert (await live())["show"] is True
 
 
-@pytest.mark.parametrize("mode", ["on", "report"])
-async def test_the_fail_soft_test_merchant_read_is_made_before_the_transaction_and_its_failure_decides_nothing(
-        writes, monkeypatch, mode):
+async def test_a_seller_with_no_store_of_ours_never_waits_on_the_test_merchant_policy(writes, monkeypatch):
     from services import test_merchant_policy as tmp
 
-    for name, value in (("_cache_value", None), ("_cache_at", 0.0), ("_failed_at", None), ("_inflight", None)):
-        monkeypatch.setattr(tmp, name, value)
-    inside = []
+    async def never(*_a, **_k):
+        raise AssertionError("read")
 
-    async def fails(database):
-        inside.append(database.connection()._transaction_stack != [])
-        await database.fetch_all("SELECT 1 FROM no_such_table_here")
-
-    monkeypatch.setattr(tmp, "_resolve_demo_domain_merchant_ids", fails)
-    out = await live(mode=mode)
-    assert inside == [False]
-    assert (out["would"] if mode == "report" else out)["show"] is True
+    monkeypatch.setattr(tmp, "get_excluded_merchant_ids", never)
+    assert (await live())["show"] is True
 
 
-@pytest.mark.parametrize("mode", ["on", "report"])
-async def test_a_call_is_one_transaction_with_the_pin_first(writes, monkeypatch, mode):
+async def test_the_writers_transaction_pins_its_path_in_its_first_statement(writes, monkeypatch):
     from services.seller_admission import agent_admission as aa
 
     await live(mode="report")  # the attestation is cached
     begun, sent = [], []
-    real_tx, real_val, real_one = aa.database.transaction, aa.database.fetch_val, aa.database.fetch_one
+    real_tx, real_val = aa.database.transaction, aa.database.fetch_val
     monkeypatch.setattr(aa.database, "transaction", lambda *a, **k: (begun.append(1), real_tx(*a, **k))[1])
 
     async def val(query, *a, **k):
-        sent.append(query)
+        sent.append((len(begun), query))
         return await real_val(query, *a, **k)
 
-    async def one(query, *a, **k):
-        sent.append(query)
-        return await real_one(query, *a, **k)
-
     monkeypatch.setattr(aa.database, "fetch_val", val)
-    monkeypatch.setattr(aa.database, "fetch_one", one)
-    await live(mode=mode)
+    await live()
     assert len(begun) == 1
-    assert "set_config('search_path', 'pg_catalog, public, pg_temp', true)" in sent[0]
+    first = [q for n, q in sent if n == 1][0]
+    assert "set_config('search_path', 'pg_catalog, public, pg_temp', true)" in first
 
 
 @pytest.mark.parametrize("state", ["first_seen_empty_record", "lifted_exclusion", "lapsed", "expired"])

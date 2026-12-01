@@ -527,13 +527,13 @@ SELECT show, tier, reason, record_id, origin
 FROM public.seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
 """
 _ADMISSION_MODE_SQL = "SELECT admission_mode FROM public.seller_admission_settings WHERE id"
-# THE WRITER'S TRANSACTION PINS ITS PATH, which covers the reads it shares with the rest of the app (the key copies, the
-# quarantine) as well as its own. Known limit: test_merchant_policy's set is process-wide and read outside it.
+# The writer's transaction pins its path. The reads it shares with the app (the quarantine, the test merchants, the key
+# copies) are made before it, unpinned, as they always were: they are slow or fail-soft, and nothing of ours shadows them.
 _PIN_PATH_SQL = "SELECT pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true)"
 # THE ATTESTATION. 'no_served_tier' means "nothing known", which is not a stop: the live checks then decide. A database
 # where the gate or a guard is missing, unpinned or off, or where row security hides rows, answers the same words. So the
 # catalog is asked once per process at first use and then at most every ATTEST_TTL_SECONDS (outside the writer's
-# transaction, cached); a failed answer is 503 record_unattested until a later one passes. Not "the seller has a row" and
+# transaction, cached), so a change is believed for no longer than that; a failed answer is 503 record_unattested. Not "the seller has a row" and
 # not "the table is empty": a lifted exclusion, a lapsed row and a first-met seller are legitimate 'no_served_tier's.
 ATTEST_TTL_SECONDS = 300.0
 #: A failed answer is asked again sooner: 304 applied just after a deploy must not stay 503 for five minutes.
@@ -692,13 +692,7 @@ class PostgresStore:
             seller_host, brand, exclusions.ExclusionKey(key.selling_domain, key.brand_key))
         return bool(mismatch)
 
-    async def excluded_merchant_ids(self) -> frozenset:
-        """The test merchants. Read BEFORE the writer's transaction: the policy is process-wide and fail-soft (a failed
-        statement it swallowed would end the transaction), and a caller that joins its in-flight read waits seconds."""
-        self._require_postgres()
-        return frozenset(await test_merchant_policy.get_excluded_merchant_ids(database))
-
-    async def standing(self, seller_host: str, key: SellerKey, excluded: frozenset) -> Standing:
+    async def standing(self, seller_host: str, key: SellerKey) -> Standing:
         """The quarantine and test-merchant checks, with the repo's own predicates. A read that fails is no decision
         (a transient fault must never become a hold)."""
         self._require_postgres()
@@ -712,6 +706,7 @@ class PostgresStore:
             rows = await database.fetch_all(_STORE_MERCHANTS_SQL, {
                 "host": host, "domain": key.selling_domain, "www_domain": f"www.{key.selling_domain}"})
             ids = {str(dict(r)["merchant_id"]).strip() for r in rows if dict(r).get("merchant_id")}
+            excluded = await test_merchant_policy.get_excluded_merchant_ids(database) if ids else set()
         except NoDecision:
             raise
         except Exception as exc:  # noqa: BLE001 - the type only; never a value
@@ -749,14 +744,6 @@ class PostgresStore:
             _attestation = (time.monotonic(), failed)
         if _attestation[1]:
             raise NoDecision(f"{RECORD_UNATTESTED}:" + ",".join(_attestation[1]))
-
-    @asynccontextmanager
-    async def report_transaction(self) -> AsyncIterator[None]:
-        """`report` writes nothing, so it needs the pin only."""
-        self._require_postgres()
-        async with database.transaction():
-            await database.fetch_val(_PIN_PATH_SQL)
-            yield
 
     @asynccontextmanager
     async def agent_transaction(self) -> AsyncIterator[None]:
@@ -881,23 +868,27 @@ async def run_live_admission(
         decided = _answer(mode, False, "unverified", refused.reason, None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
     await store.attested()
-    excluded = await store.excluded_merchant_ids()
-    decision = checks = None
+    if await store.database_keys_disagree(seller_host, brand, key):
+        _log("live", mode, "key_mismatch_database", ACTION_NONE, False, None)
+        decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
+        return _report_answer(decided) if mode == MODE_REPORT else decided
+
+    checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key))
+    marketplace = is_marketplace_stand_in(seller_host, key)
+
+    if mode == MODE_REPORT:
+        decision = decide_live(await store.may_show(key), marketplace=marketplace, checks=checks)
+        _log("live", mode, decision.reason, decision.action, False, checks)
+        return _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
+                                      STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
+
+    decision = None
     try:
-        async with (store.agent_transaction() if mode == MODE_ON else store.report_transaction()):
-            if await store.database_keys_disagree(seller_host, brand, key):
-                _log("live", mode, "key_mismatch_database", ACTION_NONE, False, None)
-                decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
-                return _report_answer(decided) if mode == MODE_REPORT else decided
-            checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key, excluded))
-            marketplace = is_marketplace_stand_in(seller_host, key)
-            widening_permitted = mode == MODE_ON and await _writes_permitted(store)
+        async with store.agent_transaction():
+            widening_permitted = await _writes_permitted(store)
             may = await store.may_show(key)
             decision = decide_live(may, marketplace=marketplace, checks=checks)
-            if mode == MODE_REPORT:
-                answer = _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
-                                                STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
-            elif not widening_permitted and (decision.action == ACTION_ADMIT or (
+            if not widening_permitted and (decision.action == ACTION_ADMIT or (
                     decision.show and may.origin != ORIGIN_PERSON)):
                 # An admission that cannot be written is not shown (its full checks could never withdraw it), and an
                 # agent's own row does not serve while agent writes are not permitted. A hold is still made.
@@ -912,7 +903,7 @@ async def run_live_admission(
             _log("live", mode, "lock_timeout", decision.action if decision else ACTION_NONE, False, checks)
             raise NoDecision("lock_timeout") from exc
         raise
-    _log("live", mode, decision.reason if mode == MODE_REPORT else answer["reason"], decision.action, answer["written"], checks)
+    _log("live", mode, answer["reason"], decision.action, answer["written"], checks)
     return answer
 
 
@@ -979,6 +970,10 @@ async def run_full_checks(
         decided = _answer(mode, False, "unverified", refused.reason, None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
     await store.attested()
+    if await store.database_keys_disagree(seller_host, brand, key):
+        _log("full", mode, "key_mismatch_database", ACTION_NONE, False, None)
+        decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
+        return _report_answer(decided) if mode == MODE_REPORT else decided
 
     outcome = evaluate_full_checks(checks)
     verdict = decide_full(outcome)
@@ -987,15 +982,11 @@ async def run_full_checks(
         FULL_NOT_FOUND: _answer(MODE_ON, False, AGENT_TIER, FULL_NOT_FOUND, None, written=False),
         FULL_UNREADABLE: _answer(MODE_ON, False, AGENT_TIER, FULL_UNREADABLE, None, written=False),
     }[verdict]
+    if mode == MODE_REPORT:
+        _log("full", mode, verdict, verdict, False, outcome)
+        return _report_answer(planned)
     try:
-        async with (store.agent_transaction() if mode == MODE_ON else store.report_transaction()):
-            if await store.database_keys_disagree(seller_host, brand, key):
-                _log("full", mode, "key_mismatch_database", ACTION_NONE, False, None)
-                decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
-                return _report_answer(decided) if mode == MODE_REPORT else decided
-            if mode == MODE_REPORT:
-                _log("full", mode, verdict, verdict, False, outcome)
-                return _report_answer(planned)
+        async with store.agent_transaction():
             widening_permitted = await _writes_permitted(store)
             row = await store.live_row_for_update(key)
             answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)

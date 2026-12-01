@@ -518,6 +518,53 @@ def test_the_down_file_run_as_plain_psql_refuses_while_an_agent_or_held_row_exis
     assert _must(DOWN, "-c", "SELECT count(*) FROM public.seller_admissions").strip() == "1"
 
 
+@pytest.mark.parametrize("level", ["read committed", "repeatable read", "serializable"])
+async def test_the_down_file_runs_at_read_committed_only(src, level):
+    """Above it, the look would use a snapshot taken before the lock and miss a row that committed during the wait."""
+    _build_bare(DOWN)
+    conn = await asyncpg.connect(_url(DOWN), server_settings={"default_transaction_isolation": level})
+    try:
+        if level == "read committed":
+            await conn.execute(_M304_DOWN.read_text("utf-8"))
+        else:
+            with pytest.raises(asyncpg.PostgresError, match="run it at READ COMMITTED"):
+                await conn.execute(_M304_DOWN.read_text("utf-8"))
+    finally:
+        await conn.close()
+    assert _columns_and_guards(DOWN) == (("0", "0") if level == "read committed" else ("2", "2"))
+
+
+@pytest.mark.parametrize("row,gone", [("agent", "held_at"), ("held_person", "origin")])
+def test_the_down_file_refuses_on_a_half_reverted_table(src, row, gone):
+    """Either column alone can still carry what must not read as a person's."""
+    _build_bare(DOWN)
+    _must(DOWN, "-c", _ONE_ROW[row])
+    for trigger in ("insert", "update"):
+        _must(DOWN, "-c", f"DROP TRIGGER seller_admissions_guard_{trigger} ON public.seller_admissions")
+    _must(DOWN, "-c", f"ALTER TABLE public.seller_admissions DROP COLUMN {gone} CASCADE")
+    _code, _out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-f", str(_M304_DOWN)])
+    assert "agent rows or held rows exist" in err, err
+    assert _columns_and_guards(DOWN)[0] == "1"
+
+
+async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
+    """A driver that splits on ';' and goes on past errors, with a commit after each piece."""
+    _build_bare(DOWN)
+    _must(DOWN, "-c", _ONE_ROW["agent"])
+    conn = await asyncpg.connect(_url(DOWN))
+    try:
+        for fragment in _M304_DOWN.read_text("utf-8").split(";"):
+            if not re.sub(r"--[^\n]*", "", fragment).strip():
+                continue  # asyncpg has no answer for a statement that is only a comment
+            try:
+                await conn.execute(fragment)
+            except asyncpg.PostgresError:
+                pass
+    finally:
+        await conn.close()
+    assert _columns_and_guards(DOWN) == ("2", "2")
+
+
 async def test_a_row_written_while_the_down_file_waits_is_never_dropped_into_a_persons(src):
     import asyncio
 

@@ -345,11 +345,7 @@ class FakeStore:
         self.calls.append("keys")
         return self.disagree
 
-    async def excluded_merchant_ids(self):
-        self.calls.append("excluded_merchant_ids")
-        return frozenset()
-
-    async def standing(self, host, key, excluded):
+    async def standing(self, host, key):
         self.calls.append("standing")
         return self.standing_value
 
@@ -363,11 +359,6 @@ class FakeStore:
 
     async def attested(self):
         self.calls.append("attested")
-
-    @asynccontextmanager
-    async def report_transaction(self):
-        self.calls.append("report_transaction")
-        yield
 
     @asynccontextmanager
     async def agent_transaction(self):
@@ -527,7 +518,7 @@ async def test_a_quarantined_or_test_seller_is_held(hold_mode):
 
 async def test_an_unreadable_standing_is_no_decision():
     class Broken(FakeStore):
-        async def standing(self, host, key, excluded):
+        async def standing(self, host, key):
             raise aa.NoDecision("standing_unreadable")
 
     with pytest.raises(aa.NoDecision):
@@ -663,21 +654,20 @@ async def test_a_refused_key_decides_nothing_and_reads_nothing(mode, host, brand
     assert store.calls == []
 
 
-@pytest.mark.parametrize("mode,opened,other", [("on", "transaction", "report_transaction"),
-                                               ("report", "report_transaction", "transaction")])
-async def test_only_on_opens_the_writers_transaction(mode, opened, other):
+async def test_the_shared_reads_are_made_before_the_transaction_and_report_opens_none():
     store = FakeStore()
-    await live(store, mode=mode)
-    assert store.calls.count(opened) == 1 and other not in store.calls
-    store = FakeStore(row=agent_row())
-    await full_run(store, mode=mode)
-    assert store.calls.count(opened) == 1 and other not in store.calls
+    await live(store)
+    assert store.calls[:4] == ["attested", "keys", "standing", "transaction"]
+    for run in (lambda st: live(st, mode="report"), lambda st: full_run(st, mode="report")):
+        store = FakeStore(row=agent_row(), writes_forbidden=True)
+        await run(store)
+        assert "transaction" not in store.calls and store.calls[:2] == ["attested", "keys"]
 
 
 async def test_a_key_the_database_spells_differently_decides_nothing():
     store = FakeStore(disagree=True, writes_forbidden=True)
     out = await live(store)
-    assert out["reason"] == "key_mismatch_database" and store.calls == ["attested", "excluded_merchant_ids", "transaction", "keys"]
+    assert out["reason"] == "key_mismatch_database" and store.calls == ["attested", "keys"]
 
 
 async def test_the_writer_refuses_a_person_origin_and_off():
@@ -764,7 +754,7 @@ async def test_full_checks_in_report_write_nothing(over):
     store = FakeStore(row=agent_row(), writes_forbidden=True)
     out = await full_run(store, mode="report", **over)
     assert (out["show"], out["reason"], out["mode"], out["written"]) == (False, "report_only", "report", False)
-    assert store.calls == ["attested", "report_transaction", "keys"]
+    assert store.calls == ["attested", "keys"]
 
 
 async def test_the_move_to_full_waits_for_p1s_mode_and_a_withdrawal_or_hold_does_not():
