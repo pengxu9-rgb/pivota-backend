@@ -19,6 +19,14 @@
          admitted the seller (409 {"error": "decision_token_mismatch"} without the matching one; nothing is written).
          All found: checks_stage 'full'. Any not found: withdrawn. Any unreadable (found null) and none not found: held.
 
+    GET /internal/sellers/v1/mode
+         -> {mode: 'report' | 'on', live_check_fail_action: 'refuse' | 'hold'}; 404 when off, like every path here. Reads
+         no table and counts nothing. A measuring pass asks it first and does not run unless it reads report and refuse.
+
+    Both POSTs take an optional `require_mode` ('report'): when the switch says anything else, 409 {"error":
+    "mode_mismatch"} before the body is used, so a caller that may only measure cannot be answered by a writer even if the
+    switch moves between its mode read and its call.
+
     services/seller_admission/agent_admission.py holds the rules, the order, and how SELLER_ADMISSION_AGENT and
     migration 303's admission_mode work together.
 
@@ -36,7 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -51,6 +59,7 @@ logger = logging.getLogger(__name__)
 PREFIX = "/internal/sellers/v1"
 LIVE_PATH = f"{PREFIX}/live-admission"
 FULL_PATH = f"{PREFIX}/full-checks"
+MODE_PATH = f"{PREFIX}/mode"
 FLAG = agent_admission.SWITCH
 
 #: A well-formed call is under 2 KB; anything near this is not one.
@@ -86,6 +95,8 @@ class _SellerBody(BaseModel):
     market: StrictStr = Field(..., min_length=2, max_length=8)
     seller_host: StrictStr = Field(..., min_length=1, max_length=253)
     brand: StrictStr = Field(..., min_length=1, max_length=200)
+    # Only 'report' can be required: nothing may ask to be answered by the writer.
+    require_mode: Optional[Literal["report"]] = None
 
 
 class LiveAdmissionBody(_SellerBody):
@@ -168,10 +179,12 @@ async def _guarded_body(request: Request, model: type) -> Any:
         return _answer(400, {"error": "invalid_body", "fields": _invalid_fields(error)})
 
 
-async def _decide(run) -> JSONResponse:
+async def _decide(body: _SellerBody, run) -> JSONResponse:
     mode = agent_admission.agent_mode()
     if mode == agent_admission.MODE_OFF:  # switched off since the dependency read it
         return _answer(404, {"detail": "Not Found"})
+    if body.require_mode is not None and body.require_mode != mode:  # the same read the decision runs under
+        return _answer(409, {"error": "mode_mismatch"})
     try:
         result = await run(mode)
     except agent_admission.TokenRefused:
@@ -187,6 +200,16 @@ async def _decide(run) -> JSONResponse:
     return _answer(200, result)
 
 
+@router.get("/mode")
+async def admission_mode(request: Request, caller: AgentContext = Depends(get_agent_context)):
+    if not await agent_auth._is_service_caller(agent_auth.request_api_key(request)):
+        return _answer(403, {"error": "service_caller_required"})
+    mode = agent_admission.agent_mode()
+    if mode == agent_admission.MODE_OFF:
+        return _answer(404, {"detail": "Not Found"})
+    return _answer(200, {"mode": mode, "live_check_fail_action": agent_admission.LIVE_CHECK_FAIL_ACTION})
+
+
 @router.post("/live-admission")
 async def live_admission(request: Request, caller: AgentContext = Depends(get_agent_context)):
     body = await _guarded_body(request, LiveAdmissionBody)
@@ -199,7 +222,7 @@ async def live_admission(request: Request, caller: AgentContext = Depends(get_ag
         brand_in_stock=body.door_facts.brand_in_stock,
         read_at=body.door_facts.read_at,
     )
-    return await _decide(lambda mode: agent_admission.run_live_admission(
+    return await _decide(body, lambda mode: agent_admission.run_live_admission(
         mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, facts=facts))
 
 
@@ -212,6 +235,6 @@ async def full_checks(request: Request, caller: AgentContext = Depends(get_agent
         name: agent_admission.FullCheckFact(found=item.found, source=item.source, read_at=item.read_at)
         for name, item in ((n, getattr(body.full_checks, n)) for n in agent_admission.FULL_CHECKS)
     }
-    return await _decide(lambda mode: agent_admission.run_full_checks(
+    return await _decide(body, lambda mode: agent_admission.run_full_checks(
         mode=mode, seller_host=body.seller_host, brand=body.brand, market=body.market, checks=checks,
         decision_token=body.decision_token))

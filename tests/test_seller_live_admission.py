@@ -1095,6 +1095,65 @@ async def test_no_decision_is_503_and_names_only_whether_the_record_was_attested
         assert (res.status_code, detail(res)) == (503, {"error": error})
 
 
+async def _get(c, path, *, key=GATEWAY_KEY):
+    return await c.get(path, headers={"X-API-Key": key} if key else {})
+
+
+@pytest.mark.parametrize("mode", ["report", "on"])
+@pytest.mark.parametrize("action", ["refuse", "hold"])
+async def test_the_mode_read_says_the_mode_and_the_fail_action_and_nothing_else(client, monkeypatch, mode, action):
+    _untouchable(monkeypatch)
+    monkeypatch.setenv(aa.SWITCH, mode)
+    monkeypatch.setattr(aa, "LIVE_CHECK_FAIL_ACTION", action)
+    res = await _get(client, route.MODE_PATH)
+    assert (res.status_code, res.json()) == (200, {"mode": mode, "live_check_fail_action": action})
+
+
+@pytest.mark.parametrize("value", [None, "", "off", "1", "true", "shadow"])
+async def test_the_mode_read_is_404_when_off(client, monkeypatch, value):
+    _untouchable(monkeypatch)
+    monkeypatch.delenv(aa.SWITCH, raising=False)
+    if value is not None:
+        monkeypatch.setenv(aa.SWITCH, value)
+    for key in (None, PARTNER_KEY, GATEWAY_KEY):
+        assert (await _get(client, route.MODE_PATH, key=key)).status_code == 404
+
+
+async def test_the_mode_read_is_for_the_service_key_only(client, monkeypatch):
+    monkeypatch.setenv(aa.SWITCH, "report")
+    for key, status in ((None, 401), (PARTNER_KEY, 403), (GATEWAY_KEY, 200)):
+        assert (await _get(client, route.MODE_PATH, key=key)).status_code == status, key
+
+
+@pytest.mark.parametrize("path,body", [(route.LIVE_PATH, live_body), (route.FULL_PATH, full_body)], ids=["live", "full"])
+async def test_a_caller_that_may_only_measure_is_never_answered_by_the_writer(client, monkeypatch, path, body):
+    store = _store(monkeypatch, FakeStore(row=agent_row()))
+    monkeypatch.setenv(aa.SWITCH, "on")
+    res = await post(client, path, {**body(), "require_mode": "report"})
+    assert (res.status_code, detail(res)) == (409, {"error": "mode_mismatch"})
+    assert store.calls == [] and store.writes == []
+    monkeypatch.setenv(aa.SWITCH, "report")
+    assert (await post(client, path, {**body(), "require_mode": "report"})).status_code == 200
+    assert store.writes == []
+
+
+async def test_the_mode_required_and_the_mode_run_under_are_one_read(client, monkeypatch):
+    """The switch moves to `on` after the dependency's read: the call is refused, never run as the writer."""
+    store = _store(monkeypatch, FakeStore())
+    answers = iter(["report", "on", "on", "on"])
+    monkeypatch.setattr(aa, "agent_mode", lambda env=None: next(answers))
+    res = await post(client, route.LIVE_PATH, {**live_body(), "require_mode": "report"})
+    assert (res.status_code, detail(res)) == (409, {"error": "mode_mismatch"}) and store.calls == []
+
+
+@pytest.mark.parametrize("value", ["on", "off", "", "Report", True, 1, ["report"]])
+async def test_only_report_can_be_required(client, monkeypatch, value):
+    _untouchable(monkeypatch)
+    monkeypatch.setenv(aa.SWITCH, "on")
+    res = await post(client, route.LIVE_PATH, {**live_body(), "require_mode": value})
+    assert res.status_code == 400
+
+
 BAD_FULL = [
     ("a_missing_check", _without(full_body(), "full_checks", "contact")),
     ("an_extra_check", _with(full_body(), {"found": True, "source": "x", "read_at": "2026-11-29T08:31:00Z"},
