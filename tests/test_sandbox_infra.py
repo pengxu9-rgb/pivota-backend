@@ -1360,9 +1360,11 @@ def test_t6_the_dump_role_is_made_in_sql_read_only_and_outside_cloudsqlsuperuser
                  # sandbox-backend d66c349c9: one allowed per-role setting, owns nothing at all, writes no LO
                  "setconfig <> ARRAY['default_transaction_read_only=on']",
                  "refobjid = 'sandbox_schema_dump'::regrole AND deptype = 'o'", "lomowner = 'sandbox_schema_dump'::regrole",
-                 "has_largeobject_privilege('sandbox_schema_dump', oid, 'UPDATE')", "current_setting('lo_compat_privileges')",
+                 "pg_has_role('sandbox_schema_dump', l.lomowner, 'MEMBER')", "aclexplode(l.lomacl)",
+                 "pg_has_role('sandbox_schema_dump', a.grantee, 'MEMBER')", "current_setting('lo_compat_privileges')",
                  "REVOKE EXECUTE ON FUNCTION lo_create(oid)", "accepted as documented (no prod change)"):
         assert must in role, must
+    assert "has_largeobject_privilege(" not in role  # Postgres 18's; prod is 17
     assert "Open, for the controller and the owner" not in role
     assert "REVOKE TEMPORARY ON DATABASE" not in role           # a no-op through PUBLIC; said so instead
     assert "no-op" in role

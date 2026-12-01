@@ -184,6 +184,9 @@ on:
       # tests/test_identity_lane_memberships_postgres.py star-imports every case from this file, which the
       # `_postgres` glob does not match; same reason as above.
       - "tests/test_identity_lane_memberships.py"
+      # tests/test_shopify_webhook_payload_rule_postgres.py builds every payload from this
+      # non-`test_` module, which the `_postgres` glob does not match; same reason as above.
+      - "tests/shopify_webhook_documented_payloads.py"
       - "requirements.txt"
       - "requirements-dev.txt"
       - ".github/workflows/postgres-dialect-gate.yml"

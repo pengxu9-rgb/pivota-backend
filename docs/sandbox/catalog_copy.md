@@ -226,7 +226,8 @@ Per run, in order, each a gated step through the PR controller:
 | R6, always | the owner, psql; then a one-off as the owner | `ALTER ROLE sandbox_catalog_export NOLOGIN PASSWORD NULL;` and `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sandbox_catalog_export';` (needs `pg_signal_backend`), then `python -m jobs.sandbox_catalog_export_role revoke`: REVOKE on each catalog table by name (by the same owner, or it does nothing), committed, then a hard re-read (nothing readable, no session, LOGIN off; else exit 3 and the next run is blocked); then `gcloud secrets versions disable <number> --secret CATALOG_EXPORT_DATABASE_URL --project pivota-prod` |
 
 Checks 4 (SECURITY DEFINER functions it can execute) and 5b (database-wide settings) are printed for a
-person to read. Checks 2, 7 and 8b use PostgreSQL 17 functions, and `grant` refuses an older server.
+person to read. Check 2 names MAINTAIN, which PostgreSQL 17 added, and `grant` refuses an older server; checks 7 and
+8b read each large object's owner and ACL, so they run on any version.
 Tests: `tests/test_sandbox_catalog_export_role_postgres.py` (each refusal on a real PostgreSQL) and the
 catalog-export section of `tests/test_sandbox_infra.py` (the script, against a fake gcloud).
 

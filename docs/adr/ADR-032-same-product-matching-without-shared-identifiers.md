@@ -4,6 +4,16 @@
 
 **Decision owner:** Founder. **Runtime owners:** the backend owner (identity engine, records, evaluation), the gateway owner (lane field mapping, request-time lookup).
 
+## Amendment 2 (owner, 2026-11-29): shadow first, and the two models
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*
+
+1. **Request-time judging runs in shadow before it serves.** This answers Amendment 1, item 10: shadow runs on a staging replay of the partner's initial list (a partner's 57 lines), rather than on live asks. Its verdicts and its latency are read before `IDENTITY_REQUEST_JUDGE` is set to `on`. Amendment 1 item 9 still holds: `on` needs `IDENTITY_LANE_INTAKE` on.
+2. **The models.** The matcher is gemini-4-hydrogen on prompt p1 and the sceptic gemini-3.8-flash on prompt p2, the prompt versions the offline judge records (`PROMPT_VERSIONS`) and the 28 November score used. That meets Amendment 1 item 1's "two different models".
+   - On 28 November, offline with vetoes on, this pair confirmed nothing wrongly and confirmed 42 of the 57 barcode-matched pairs in the truth set. Hydrogen in both roles confirmed 46, but is one model.
+   - With vetoes off, the flash sceptic let 10 of 230 different pairs through, against hydrogen's 20. That figure measures the sceptic alone: the vetoes of M5 and M6 are never off on the request path (Amendment 1, item 1).
+   - Both models are Gemini, so one vendor outage stops both. The answer then shows no live offer.
+
 ## Amendment 1 (owner, 2026-11-26): agents judge, inside the request
 
 *Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-031 Amendment 1, ADR-033 Amendment 1, ADR-034 Amendment 1.*
