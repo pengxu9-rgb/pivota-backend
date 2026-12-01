@@ -822,12 +822,13 @@ SETTINGS_CONSTRAINTS = (
     ("ck_seller_admission_settings_mode", "c", "CHECK ((admission_mode = ANY (ARRAY['off'::text, 'report'::text])))"),
     ("ck_seller_admission_settings_one_row", "c", "CHECK (id)"), ("seller_admission_settings_pkey", "p", "PRIMARY KEY (id)"))
 _SETTINGS_TABLE_SQL = """
-SELECT c.oid, c.relkind::pg_catalog.text AS relkind, c.relpersistence::pg_catalog.text AS persistence, c.relispartition,
+SELECT c.oid, c.relkind::pg_catalog.text AS relkind, c.relpersistence::pg_catalog.text AS persistence,
        c.relrowsecurity OR c.relforcerowsecurity AS row_security, c.reloftype <> 0 AS typed, am.amname::pg_catalog.text AS am,
        EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid) AS has_rule,
        EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid OR h.inhparent = c.oid) AS inherits,
        EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
                 WHERE t.tgrelid = c.oid AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert
+  -- a partition has its pg_inherits row; on 17 a partitioned table may have an access method, so relkind is asked too
   FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE c.oid = pg_catalog.to_regclass($1)
 """
 _SETTINGS_COLUMNS_SQL = """
@@ -845,7 +846,7 @@ SELECT k.conname::pg_catalog.text AS name, k.contype::pg_catalog.text AS type, p
   FROM pg_catalog.pg_constraint k WHERE k.conrelid = $1 ORDER BY 1
 """
 _SETTINGS_INDEXES_SQL = """
-SELECT i.indexprs IS NULL AND i.indpred IS NULL AND am.amname = 'btree' AND NOT i.indisexclusion
+SELECT i.indexprs IS NULL AND i.indpred IS NULL AND am.amname = 'btree'
        AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) u (oid)
                          JOIN pg_catalog.pg_opclass o ON o.oid = u.oid
                         WHERE o.opcnamespace <> 'pg_catalog'::pg_catalog.regnamespace) AS plain
@@ -861,7 +862,7 @@ SELECT pg_catalog.count(*) AS rows, pg_catalog.count(*) FILTER (WHERE id AND adm
 async def _settings_refusal(conn, table) -> Optional[str]:
     """Why an INSERT into the settings table would evaluate something 303's does not, or None. Read from pg_catalog
     in the INSERT's own transaction, in which nothing but the apply's own statements has run."""
-    if table["relkind"] != "r" or table["persistence"] != "p" or table["relispartition"] or table["inherits"] \
+    if table["relkind"] != "r" or table["persistence"] != "p" or table["inherits"] \
             or table["typed"] or table["am"] != "heap":
         return "it is not one ordinary table"
     if table["row_security"] or table["has_rule"] or table["on_insert"]:
