@@ -18,8 +18,10 @@
 --     replaced, and the expiry is moved with them so its TTL is kept), and neither ever changes afterwards;
 --     decided_at <= created_at + 1 minute. A PERSON row's created_at, and its decided_at when left NULL or the
 --     transaction's start, are the seller's ordering clock instead (seller_admission_clock: the wall clock, and later than
---     everything of the seller already there), as are every held_at, withdrawn_at and cleared_at. created_at never changes
---     on any row;
+--     everything of the seller already there), as are every held_at, withdrawn_at and cleared_at. created_at and
+--     selling_domain never change on any row;
+--   * an agent row whose decided_at is more than 5 minutes ahead of the wall clock (written while the server's clock was
+--     ahead) is not shown, is not moved to `full`, and lapses at once;
 --   * no covered merchant ids (an agent row names a selling domain only);
 --   * an expiry after decided_at and no later than decided_at + 24 hours while checks_stage = 'live', and no later
 --     than decided_at + 720 hours (30 days) once 'full'. The 720 hours is services.seller_admission.agent_admission
@@ -102,13 +104,13 @@
 SET LOCAL lock_timeout = '5s';
 
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person';
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS origin pg_catalog.text NOT NULL DEFAULT 'person';
 ALTER TABLE public.seller_admissions ALTER COLUMN origin DROP DEFAULT;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS checks_stage TEXT;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_by TEXT;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_reason TEXT;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 TEXT;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS checks_stage pg_catalog.text;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_at pg_catalog.timestamptz;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_by pg_catalog.text;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_reason pg_catalog.text;
+ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 pg_catalog.text;
 
 -- ── the evidence shape of an agent row ─────────────────────────────────────────────────────────────────
 -- An array of at most 16 objects, each with exactly the keys check, source, read_at and result:
@@ -118,7 +120,7 @@ ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha
 --   read_at  an ISO 8601 date or UTC time
 --   result   'pass', 'fail' or 'unreadable'
 -- and 4096 bytes at most as JSON text. The writer builds the items itself and checks the same shape first.
-CREATE OR REPLACE FUNCTION public.seller_admission_agent_evidence_ok(p_evidence jsonb) RETURNS boolean
+CREATE OR REPLACE FUNCTION public.seller_admission_agent_evidence_ok(p_evidence pg_catalog.jsonb) RETURNS pg_catalog.bool
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
@@ -165,7 +167,7 @@ $fn$;
 -- A withdrawn record keeps its seller down (Amendment 2 item 1) unless it is a lifted exclusion (a person allowing
 -- the seller again) or an agent row that only lapsed (withdrawn_by 'agent:expired', which the update trigger allows
 -- only on an expired, unheld agent row). One copy, used by the insert trigger and by seller_may_show_detail.
-CREATE OR REPLACE FUNCTION public.seller_admission_withdrawal_stays_down(p_tier text, p_withdrawn_by text) RETURNS boolean
+CREATE OR REPLACE FUNCTION public.seller_admission_withdrawal_stays_down(p_tier pg_catalog.text, p_withdrawn_by pg_catalog.text) RETURNS pg_catalog.bool
 LANGUAGE sql IMMUTABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT p_tier IS DISTINCT FROM 'excluded' AND p_withdrawn_by IS DISTINCT FROM 'agent:expired'
@@ -174,8 +176,8 @@ $fn$;
 -- ── when a record blocks, and the one way to clear a whole seller ─────────────────────────────────────────
 -- The moment since which a record blocks, or NULL when it does not: held, or withdrawn in a way that stays down. One copy.
 CREATE OR REPLACE FUNCTION public.seller_admission_blocked_at(
-    p_tier text, p_withdrawn_by text, p_withdrawn_at timestamptz, p_held_at timestamptz
-) RETURNS timestamptz
+    p_tier pg_catalog.text, p_withdrawn_by pg_catalog.text, p_withdrawn_at pg_catalog.timestamptz, p_held_at pg_catalog.timestamptz
+) RETURNS pg_catalog.timestamptz
 LANGUAGE sql IMMUTABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT CASE WHEN p_withdrawn_at IS NULL THEN p_held_at
@@ -189,49 +191,7 @@ $fn$;
 -- anything. Another spelling that gives another key is another key and comes back. A hold or withdrawal AFTER the clear stops the whole seller
 -- again, and replacing a person's record is a withdrawal too. Append only: a clear is never edited or deleted. cleared_at is the seller's clock under its lock, as
 -- held_at and withdrawn_at are, so the three are ordered.
-CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
-    id BIGSERIAL PRIMARY KEY,
-    selling_domain TEXT NOT NULL,
-    -- WHO: the sign-in token's subject (and the email it carries, for a reader).
-    cleared_by TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_by CHECK (cleared_by ~ '^[!-~]{1,200}$'),
-    cleared_by_email TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_email CHECK (cleared_by_email ~ '^[!-~]+@[!-~]+$'),
-    reason TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_reason CHECK (length(btrim(reason)) BETWEEN 20 AND 2000),
-    -- WHOSE GO: a message a person can look up, an https link to it or its UTC minute and where it is.
-    -- Printable ASCII only: what is a space or a control character otherwise depends on the server's locale.
-    owner_go_ref TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_go CHECK (
-        length(owner_go_ref) BETWEEN 18 AND 480 AND (
-            owner_go_ref ~ '^https://[!-~]+$'
-            OR owner_go_ref ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [!-~]{2}[ -~]*$')),
-    -- WHAT: the ids of every record that stood when it was cleared, in order. The trigger refuses any other list, so a
-    -- person clears the holds they read and never one that arrived since.
-    record_ids BIGINT[] NOT NULL CONSTRAINT ck_seller_admission_clears_records CHECK (cardinality(record_ids) > 0),
-    cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
--- A table of this name that was there already and is not this one: refused, not adopted. (CHECK texts are not compared:
--- they print with other parentheses after a restore.)
-DO $shape$
-BEGIN
-    IF (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
-                                                          a.attnotnull::pg_catalog.text), ', ' ORDER BY a.attnum)
-        FROM pg_catalog.pg_attribute a
-        WHERE a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admission_seller_clears')::pg_catalog.oid
-          AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped)
-       OPERATOR(pg_catalog.<>) 'id bigint true, selling_domain text true, cleared_by text true, cleared_by_email text true, reason text true, owner_go_ref text true, record_ids bigint[] true, cleared_at timestamp with time zone true'
-       OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c
-           WHERE c.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admission_seller_clears')::pg_catalog.oid
-             AND c.contype OPERATOR(pg_catalog.=) 'c' AND c.convalidated
-             AND c.conname OPERATOR(pg_catalog.=) ANY (ARRAY['ck_seller_admission_clears_by', 'ck_seller_admission_clears_email',
-                 'ck_seller_admission_clears_reason', 'ck_seller_admission_clears_go',
-                 'ck_seller_admission_clears_records']::pg_catalog.name[])) OPERATOR(pg_catalog.<>) 5 THEN
-        RAISE EXCEPTION 'migration 304: a table public.seller_admission_seller_clears that is not this one is already there';
-    END IF;
-END
-$shape$;
-ALTER TABLE public.seller_admission_seller_clears DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_domain;
-ALTER TABLE public.seller_admission_seller_clears ADD CONSTRAINT ck_seller_admission_clears_domain
-    CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
-CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
-    ON public.seller_admission_seller_clears (selling_domain, cleared_at);
+-- The table, its CHECKs and every trigger are made at the end of this file, in ONE statement.
 
 -- The time of a seller's next hold, withdrawal, person's record or clear, asked under the seller's lock: the wall clock, and
 -- always later than every record, hold, withdrawal and clear of the seller already there, so two of them are never at one
@@ -240,9 +200,11 @@ CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
 -- itself, or one time in the future would make a 24 hour row live until then. (At the last moments a timestamp can hold, one
 -- microsecond is not added: a tie still stops.) VOLATILE: it must see what was
 -- committed while the lock was waited for.
-CREATE OR REPLACE FUNCTION public.seller_admission_clock(p_selling_domain text) RETURNS timestamptz
-LANGUAGE sql VOLATILE
+CREATE OR REPLACE FUNCTION public.seller_admission_clock(p_selling_domain pg_catalog.text) RETURNS pg_catalog.timestamptz
+LANGUAGE plpgsql VOLATILE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+BEGIN
+    RETURN (
     SELECT greatest(clock_timestamp(),
                     CASE WHEN l.latest < '294276-01-01 00:00:00+00' THEN l.latest + interval '1 microsecond' ELSE l.latest END)
     FROM (SELECT greatest(
@@ -250,20 +212,26 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
          WHERE a.selling_domain = p_selling_domain),
         (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c
          WHERE c.selling_domain = p_selling_domain)) AS latest) l
+    );
+END;
 $fn$;
 
 -- The records of a seller that block it now and that no clear has cleared, lowest id first ('{}' when there is none).
-CREATE OR REPLACE FUNCTION public.seller_admission_standing_ids(p_selling_domain text) RETURNS bigint[]
-LANGUAGE sql VOLATILE
+CREATE OR REPLACE FUNCTION public.seller_admission_standing_ids(p_selling_domain pg_catalog.text) RETURNS pg_catalog.int8[]
+LANGUAGE plpgsql VOLATILE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+BEGIN
+    RETURN (
     SELECT coalesce(array_agg(a.id ORDER BY a.id), '{}'::bigint[]) FROM public.seller_admissions a
     WHERE a.selling_domain = p_selling_domain
       AND public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) >= coalesce(
           (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c
            WHERE c.selling_domain = p_selling_domain), '-infinity'::timestamptz)
+    );
+END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION public.seller_admission_clears_guard() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.seller_admission_clears_guard() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
@@ -288,14 +256,6 @@ BEGIN
     RETURN NEW;
 END;
 $fn$;
-DROP TRIGGER IF EXISTS seller_admission_clears_guard_row ON public.seller_admission_seller_clears;
-CREATE TRIGGER seller_admission_clears_guard_row
-    BEFORE INSERT OR UPDATE OR DELETE ON public.seller_admission_seller_clears
-    FOR EACH ROW EXECUTE FUNCTION public.seller_admission_clears_guard();
-DROP TRIGGER IF EXISTS seller_admission_clears_guard_truncate ON public.seller_admission_seller_clears;
-CREATE TRIGGER seller_admission_clears_guard_truncate
-    BEFORE TRUNCATE ON public.seller_admission_seller_clears
-    FOR EACH STATEMENT EXECUTE FUNCTION public.seller_admission_clears_guard();
 
 -- ── the CHECKs ─────────────────────────────────────────────────────────────────────────────────────────
 -- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
@@ -375,8 +335,8 @@ CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
 -- move to `full`. Takes the seller's lock first; READ COMMITTED only, because any other level reads a snapshot taken
 -- before the lock and would not see what was committed while it waited. VOLATILE for the same reason.
 CREATE OR REPLACE FUNCTION public.seller_admission_refuse_agent(
-    p_selling_domain text, p_brand_key text, p_market text
-) RETURNS void
+    p_selling_domain pg_catalog.text, p_brand_key pg_catalog.text, p_market pg_catalog.text
+) RETURNS pg_catalog.void
 LANGUAGE plpgsql VOLATILE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
@@ -403,7 +363,7 @@ $fn$;
 
 -- ── the triggers ───────────────────────────────────────────────────────────────────────────────────────
 -- BEFORE UPDATE.
-CREATE OR REPLACE FUNCTION public.seller_admissions_guard_update() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.seller_admissions_guard_update() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
@@ -439,6 +399,10 @@ BEGIN
         RAISE EXCEPTION 'a held or withdrawn seller admission keeps its key and tier: write a new record instead'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_stopped_key_kept';
     END IF;
+    IF OLD.origin = 'person' AND NEW.selling_domain IS DISTINCT FROM OLD.selling_domain THEN  -- an agent row's: below
+        RAISE EXCEPTION 'a seller admission never moves to another seller: write a new record instead'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_domain_kept';
+    END IF;
     IF NEW.created_at IS DISTINCT FROM OLD.created_at THEN
         RAISE EXCEPTION 'a seller admission''s creation time never changes: the order of a seller''s records rests on it'
             USING ERRCODE = 'check_violation', CONSTRAINT = CASE WHEN OLD.origin = 'person'
@@ -468,11 +432,16 @@ BEGIN
                 RAISE EXCEPTION 'an agent row''s stage and expiry move only from live to full, in the full checks'
                     USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_stage_once';
             END IF;
+            IF OLD.decided_at > CURRENT_TIMESTAMP + interval '5 minutes' THEN
+                RAISE EXCEPTION 'an agent row written while the server''s clock was ahead gets no longer life: it lapses'
+                    USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_decided_ahead';
+            END IF;
             -- The longer life is given only while the seller is not stopped, as the admission itself was.
             PERFORM public.seller_admission_refuse_agent(NEW.selling_domain, NEW.brand_key, NEW.market);
         END IF;
         IF NEW.withdrawn_by = 'agent:expired' AND OLD.withdrawn_at IS NULL
-                AND (OLD.held_at IS NOT NULL OR OLD.expires_at > CURRENT_TIMESTAMP) THEN
+                AND (OLD.held_at IS NOT NULL OR (OLD.expires_at > CURRENT_TIMESTAMP
+                     AND OLD.decided_at <= CURRENT_TIMESTAMP + interval '5 minutes')) THEN
             RAISE EXCEPTION 'only an expired, unheld agent row lapses'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
         END IF;
@@ -499,13 +468,9 @@ BEGIN
 END;
 $fn$;
 
-DROP TRIGGER IF EXISTS seller_admissions_guard_update ON public.seller_admissions;
-CREATE TRIGGER seller_admissions_guard_update
-    BEFORE UPDATE ON public.seller_admissions
-    FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_update();
 
 -- BEFORE INSERT.
-CREATE OR REPLACE FUNCTION public.seller_admissions_guard_insert() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.seller_admissions_guard_insert() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
@@ -564,10 +529,6 @@ BEGIN
 END;
 $fn$;
 
-DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON public.seller_admissions;
-CREATE TRIGGER seller_admissions_guard_insert
-    BEFORE INSERT ON public.seller_admissions
-    FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_insert();
 
 -- ── seller_may_show_detail / seller_may_show ─────────────────────────────────────────────────────────────
 -- May a stored admission let this seller be shown for this brand in this market? One row: (show, tier, reason),
@@ -599,8 +560,8 @@ CREATE TRIGGER seller_admissions_guard_insert
 -- not here: S5 keeps an established marketplace seller served from stored rows, and only the live lane refuses a
 -- marketplace host whatever its tier (Amendment 2 item 1), so the live lane's writer applies it.
 CREATE OR REPLACE FUNCTION public.seller_may_show_detail(
-    p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
-) RETURNS TABLE (show boolean, tier text, reason text, record_id bigint, origin text)
+    p_selling_domain pg_catalog.text, p_brand_key pg_catalog.text, p_market pg_catalog.text, p_merchant_id pg_catalog.text
+) RETURNS TABLE (show pg_catalog.bool, tier pg_catalog.text, reason pg_catalog.text, record_id pg_catalog.int8, origin pg_catalog.text)
 LANGUAGE plpgsql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
@@ -675,7 +636,9 @@ BEGIN
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
     FROM public.seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
-      AND (a.origin = 'person' OR (v_block_id IS NULL AND v_withdrawn IS NULL))
+      AND (a.origin = 'person' OR (v_block_id IS NULL AND v_withdrawn IS NULL
+           -- Written while the server's clock was ahead: its life is not real.
+           AND a.decided_at <= CURRENT_TIMESTAMP + interval '5 minutes'))
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
       AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
       AND (v_withdrawn IS NULL OR least(a.decided_at, a.created_at) > v_withdrawn)
@@ -701,9 +664,113 @@ END;
 $fn$;
 
 CREATE OR REPLACE FUNCTION public.seller_may_show(
-    p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
-) RETURNS TABLE (show boolean, tier text, reason text)
+    p_selling_domain pg_catalog.text, p_brand_key pg_catalog.text, p_market pg_catalog.text, p_merchant_id pg_catalog.text
+) RETURNS TABLE (show pg_catalog.bool, tier pg_catalog.text, reason pg_catalog.text)
 LANGUAGE sql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT d.show, d.tier, d.reason FROM public.seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id) d
 $fn$;
+
+-- ── the clears' table and every trigger, in one statement ────────────────────────────────────────────────
+-- All of it is there or none of it is, under the runner, a gated one-off and plain psql -f without -1 or ON_ERROR_STOP
+-- alike: a caller that goes on past the refusal has no trigger and no table of 304's, and the writer's attestation asks for
+-- them. A table of this name that was there already is compared with the one made here and refused when it is another:
+-- what it is, its columns, key, constraints, triggers and rules. Its CHECKs are dropped and made again, not compared: they
+-- print with other parentheses after a restore.
+DO $clears$
+DECLARE
+    session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
+    session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
+    session_quoting CONSTANT pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
+    was_there pg_catalog.bool;
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
+    PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+    PERFORM pg_catalog.set_config('quote_all_identifiers', 'off', true);  -- the types below are read as printed
+    PERFORM pg_advisory_xact_lock(304, 1);  -- two first runs at once
+    was_there := EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.relname = 'seller_admission_seller_clears'
+                         AND c.relnamespace = to_regnamespace('public'));
+    IF was_there AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        WHERE c.oid = to_regclass('public.seller_admission_seller_clears') AND c.relkind = 'r' AND c.relpersistence = 'p'
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relhasrules AND NOT c.relispartition
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
+          AND (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::text,
+                                           coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), a.attidentity::text,
+                                           a.attgenerated::text), ', ' ORDER BY a.attnum)
+               FROM pg_catalog.pg_attribute a
+               LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+               WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
+            = 'id bigint true nextval(''seller_admission_seller_clears_id_seq''::regclass)  , selling_domain text true -  , cleared_by text true -  , cleared_by_email text true -  , reason text true -  , owner_go_ref text true -  , record_ids bigint[] true -  , cleared_at timestamp with time zone true CURRENT_TIMESTAMP  '
+          AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p'
+                      AND k.conname = 'seller_admission_seller_clears_pkey' AND k.conkey = ARRAY[1::int2])
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype NOT IN ('p', 'n')
+                          AND NOT (k.contype = 'c' AND k.conname IN (
+                              'ck_seller_admission_clears_by', 'ck_seller_admission_clears_email',
+                              'ck_seller_admission_clears_reason', 'ck_seller_admission_clears_go',
+                              'ck_seller_admission_clears_records', 'ck_seller_admission_clears_domain')))
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
+                          AND t.tgname NOT IN ('seller_admission_clears_guard_row', 'seller_admission_clears_guard_truncate'))
+    ) THEN
+        RAISE EXCEPTION 'migration 304: a table public.seller_admission_seller_clears that is not this one is already there';
+    END IF;
+
+    CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
+        id BIGSERIAL PRIMARY KEY,
+        selling_domain TEXT NOT NULL,
+        -- WHO: the sign-in token's subject (and the email it carries, for a reader).
+        cleared_by TEXT NOT NULL,
+        cleared_by_email TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        -- WHOSE GO: a message a person can look up, an https link to it or its UTC minute and where it is.
+        owner_go_ref TEXT NOT NULL,
+        -- WHAT: the ids of every record that stood when it was cleared, in order. The trigger refuses any other list, so
+        -- a person clears the holds they read and never one that arrived since.
+        record_ids BIGINT[] NOT NULL,
+        cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    ALTER TABLE public.seller_admission_seller_clears
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_by,
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_email,
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_reason,
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_go,
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_records,
+        DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_domain;
+    ALTER TABLE public.seller_admission_seller_clears
+        ADD CONSTRAINT ck_seller_admission_clears_by CHECK (cleared_by ~ '^[!-~]{1,200}$'),
+        ADD CONSTRAINT ck_seller_admission_clears_email CHECK (cleared_by_email ~ '^[!-~]+@[!-~]+$'),
+        ADD CONSTRAINT ck_seller_admission_clears_reason CHECK (length(btrim(reason)) BETWEEN 20 AND 2000),
+        -- Printable ASCII only: what is a space or a control character otherwise depends on the server's locale.
+        ADD CONSTRAINT ck_seller_admission_clears_go CHECK (
+            length(owner_go_ref) BETWEEN 18 AND 480 AND (
+                owner_go_ref ~ '^https://[!-~]+$'
+                OR owner_go_ref ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [!-~]{2}[ -~]*$')),
+        ADD CONSTRAINT ck_seller_admission_clears_records CHECK (cardinality(record_ids) > 0),
+        -- NOT VALID because it calls a function (see the evidence CHECK).
+        ADD CONSTRAINT ck_seller_admission_clears_domain
+            CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
+    CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
+        ON public.seller_admission_seller_clears (selling_domain, cleared_at);
+
+    DROP TRIGGER IF EXISTS seller_admission_clears_guard_row ON public.seller_admission_seller_clears;
+    CREATE TRIGGER seller_admission_clears_guard_row
+        BEFORE INSERT OR UPDATE OR DELETE ON public.seller_admission_seller_clears
+        FOR EACH ROW EXECUTE FUNCTION public.seller_admission_clears_guard();
+    DROP TRIGGER IF EXISTS seller_admission_clears_guard_truncate ON public.seller_admission_seller_clears;
+    CREATE TRIGGER seller_admission_clears_guard_truncate
+        BEFORE TRUNCATE ON public.seller_admission_seller_clears
+        FOR EACH STATEMENT EXECUTE FUNCTION public.seller_admission_clears_guard();
+    DROP TRIGGER IF EXISTS seller_admissions_guard_update ON public.seller_admissions;
+    CREATE TRIGGER seller_admissions_guard_update
+        BEFORE UPDATE ON public.seller_admissions
+        FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_update();
+    DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON public.seller_admissions;
+    CREATE TRIGGER seller_admissions_guard_insert
+        BEFORE INSERT ON public.seller_admissions
+        FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_insert();
+
+    PERFORM pg_catalog.set_config('quote_all_identifiers', session_quoting, true);
+    PERFORM pg_catalog.set_config('lock_timeout', session_timeout, true);
+    PERFORM pg_catalog.set_config('search_path', session_path, true);
+END
+$clears$;

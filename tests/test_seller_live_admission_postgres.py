@@ -715,6 +715,7 @@ async def test_a_persons_clear_lets_agents_admit_the_other_brands_and_a_new_hold
     await stop(await _insert(db, _agent_row()))
     assert await reason("brand beta") == how
     out = await _clear(db)
+    assert datetime.fromisoformat(out["cleared_at"].replace("Z", "+00:00")) <= _now() + timedelta(seconds=5)
     assert (out["selling_domain"], out["held_records"], out["withdrawn_records"], out["cleared_by"]) == (
         DOMAIN, int(how == "held"), int(how == "withdrawn"), "person-1")
     assert await reason("brand beta") == "no_served_tier" and await reason("brand beta", "SG") == "no_served_tier"
@@ -1504,6 +1505,60 @@ async def test_a_record_that_stops_a_seller_keeps_its_key_and_tier(db, column, h
     assert await _standing(db) == ([row] if how == "held_before" else [])
 
 
+async def test_a_record_never_moves_to_another_seller(db):
+    row = await _insert(db, _person_row())
+    with pytest.raises(Exception, match="never moves to another seller"):
+        await db.execute("UPDATE seller_admissions SET selling_domain = 'otherstore.test' WHERE id = :i", {"i": row})
+
+
+@pytest.mark.parametrize("decided,created,serves", [
+    ("before", "before", False), ("before", "after", False), ("after", "before", False), ("after", "after", True)])
+async def test_only_a_record_both_decided_and_written_after_a_withdrawal_serves(db, decided, created, serves):
+    row = await _insert(db, _person_row())
+    await _withdraw(db, await _insert(db, _person_row(brand_key="*", tier="established")))
+    at = {"before": "- interval '1 day'", "after": "+ interval '1 second'"}
+    await _past_the_triggers(db, "UPDATE seller_admissions SET decided_at = w.t " + at[decided] + ", created_at = w.t " + at[created]
+                             + " FROM (SELECT max(withdrawn_at) AS t FROM seller_admissions) w WHERE id = :i", {"i": row})
+    assert await _why_not(db, KEY) == ("served_tier" if serves else "withdrawn")
+
+
+_AHEAD = ("UPDATE seller_admissions SET decided_at = decided_at + interval '{0}', created_at = created_at + interval '{0}', "
+          "expires_at = expires_at + interval '{0}'")
+
+
+@pytest.mark.parametrize("ahead,shown", [("4 minutes", True), ("6 minutes", False), ("1 year", False)])
+async def test_an_agent_row_written_while_the_servers_clock_was_ahead_is_not_shown(db, ahead, shown):
+    await _insert(db, _agent_row())
+    await _past_the_triggers(db, _AHEAD.format(ahead))
+    assert (await _why_not(db, KEY) == "served_tier") is shown
+
+
+async def test_such_a_row_gets_no_longer_life_and_lapses_at_once_and_the_next_call_admits_afresh(writes):
+    from services.seller_admission import agent_admission as aa
+
+    out = await live()
+    await _past_the_triggers(writes, _AHEAD.format("1 year"))
+    with pytest.raises(Exception, match="gets no longer life"):
+        async with writes.transaction():
+            await writes.fetch_val(aa._MARK_STAGE_SQL)
+            await writes.execute("UPDATE seller_admissions SET checks_stage = 'full', expires_at = decided_at + interval '700 hours'")
+    res = await full_run(token=out["decision_token"])
+    assert (res["show"], res["written"]) == (False, False)
+    again = await live()
+    assert (again["show"], again["written"], again["reason"]) == (True, True, "live_checks_passed")
+    rows = await _agent_rows(writes)
+    assert len(rows) == 2
+    old, new = sorted((dict(r) for r in rows), key=lambda r: r["id"])
+    assert old["withdrawn_by"] == "agent:expired" and new["withdrawn_at"] is None
+    assert timedelta(hours=23) < new["expires_at"] - _now() <= timedelta(hours=24)
+
+
+async def test_a_row_written_at_the_right_time_does_not_lapse_early(db):
+    row = await _insert(db, _agent_row())
+    with pytest.raises(Exception, match="only an expired, unheld"):
+        await _withdraw(db, row, by="agent:expired")
+
+
 async def test_a_live_unheld_persons_record_can_still_be_corrected(db):
     row = await _insert(db, _person_row())
     await db.execute("UPDATE seller_admissions SET market = 'SG', tier = 'established', covered_merchant_ids = '{m1}', "
@@ -1642,8 +1697,8 @@ async def test_a_reason_the_code_takes_is_one_the_table_takes(db):
 
     await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
     samples = ["\ufdfa ab cd", "\ufdfa" * 6 + " ab cd ef gh ij", "ab cd ef gh" + " " * 20, "store page read and fine",
-               "exactly twenty ab cd", "nineteen chars ab c", "word " * 10 + "x" * 1951, "ab cd ef gh " + "x" * 1988,
-               "ab cd ef gh " + "x" * 1989, "\u5546\u5e97 \u9000\u8d27 \u9875\u9762 \u5df2\u7ecf \u91cd\u65b0 \u9605\u8bfb \u786e\u8ba4"]
+               "exactly twenty ab cd", "nineteen chars ab c", "word " * 10 + "y" * 1951, "ab cd ef gh " + "y" * 1988,
+               "ab cd ef gh " + "y" * 1989, "\u5546\u5e97 \u9000\u8d27 \u9875\u9762 \u5df2\u7ecf \u91cd\u65b0 \u9605\u8bfb \u786e\u8ba4"]
     taken = 0
     for reason in samples:
         if not hold_clear.reason_is_typed(reason):
@@ -1660,7 +1715,7 @@ async def test_a_full_check_where_a_persons_record_serves_the_key_gives_no_longe
     await _insert(writes, _person_row(brand_key="*", market="*", tier="established"))
     await _insert(writes, _person_row(brand_key="brand beta", held_at=_now(), held_by="p", held_reason="r"))
     res = await full_run(token=out["decision_token"])
-    assert (res["reason"], res["written"]) == ("served_tier", False)
+    assert (res["show"], res["reason"], res["tier"], res["written"]) == (True, "person_record_serves", "established", False)
     assert (await _agent_rows(writes))[0]["checks_stage"] == "live"
 
 

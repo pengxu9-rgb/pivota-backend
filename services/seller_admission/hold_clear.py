@@ -41,7 +41,7 @@ FROM public.seller_admissions a WHERE a.id = ANY(CAST(:ids AS BIGINT[]))
 _CLEAR_SQL = """
 INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref, record_ids)
 VALUES (:d, :by, :email, :reason, :go, CAST(:ids AS BIGINT[]))
-RETURNING id, CAST(cleared_at AS TEXT) AS cleared_at
+RETURNING id, replace(CAST(cleared_at AT TIME ZONE 'UTC' AS TEXT), ' ', 'T') || 'Z' AS cleared_at
 """
 
 #: A message a person can look up: an https link to it, or its UTC minute and where it is. Printable ASCII only. The table's

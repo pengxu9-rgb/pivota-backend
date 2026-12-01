@@ -107,7 +107,7 @@ def test_the_item_patterns_are_the_migrations():
 
 
 def test_the_default_is_added_then_dropped_in_the_same_file():
-    add = _M304.index("ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'person'")
+    add = _M304.index("ADD COLUMN IF NOT EXISTS origin pg_catalog.text NOT NULL DEFAULT 'person'")
     drop = _M304.index("ALTER COLUMN origin DROP DEFAULT")
     assert add < drop
     assert "DROP TABLE" not in _M304 and "DROP COLUMN" not in _M304
@@ -796,6 +796,13 @@ async def test_a_seller_stopped_since_its_admission_is_not_moved_to_full(stop):
     store = FakeStore(row=agent_row(), may=aa.MayShow(False, "verified_retailer", stop, 9, "person"), writes_forbidden=True)
     out = await full_run(store)
     assert (out["show"], out["reason"], out["checks_stage"], out["written"]) == (False, stop, None, False)
+
+
+async def test_full_checks_say_nothing_of_the_agents_row_when_a_persons_record_serves_the_key():
+    store = FakeStore(row=agent_row(), may=SERVED, writes_forbidden=True)
+    out = await full_run(store)
+    assert (out["show"], out["reason"], out["tier"], out["checks_stage"], out["written"]) == (
+        True, "person_record_serves", "established", None, False)
 
 
 async def test_full_checks_on_a_full_row_pass_without_a_write_and_still_withdraw_on_a_failure():

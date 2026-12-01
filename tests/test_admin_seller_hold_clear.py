@@ -106,7 +106,8 @@ TYPED = [(REASON, True), ("Le magasin a été revu par une personne", True), (""
          ("store reviewed yesterday only", True), ("a b c d e f g h i j k l", False),
          ("The returns page\nwas read again and is fine", False), ("The returns page was read\x00 again and is fine", False),
          ("The returns page\u200b was read again and is fine", False), ("The returns\u202e page was read again and is fine", False),
-         ("\uff1creason\uff1e for clearing this store", False), ("your  reason for clearing this store", False)]
+         ("\uff1creason\uff1e for clearing this store", False), ("your  reason for clearing this store", False),
+         ("   ab cd ef gh ij   ", False), ("ab cd ef gh " + "y" * 1988, True), ("ab cd ef gh " + "y" * 1989, False)]
 
 
 @pytest.mark.parametrize("reason,typed", TYPED)
@@ -145,6 +146,7 @@ def test_the_minute_of_the_owners_go_is_a_real_one_that_has_passed(ref, ok):
 
 @pytest.mark.parametrize("over,code", [({"actor": "ADMIN_KEY"}, "not_a_person"), ({"actor_email": "Admin_Key@local"}, "not_a_person"),
                                        ({"host": "example\x00store.test"}, "unregistrable_domain"),
+                                       ({"host": "examplestore.test\u200b"}, "unregistrable_domain"),
                                        ({"owner_go_ref": "9999-99-99T99:99Z owner thread"}, "owner_go_not_a_message"),
                                        ({"actor": "admin_key"}, "not_a_person"), ({"actor_email": "x"}, "not_a_person"),
                                        ({"reason": "TODO"}, "reason_not_typed"), ({"owner_go_ref": "go-1"}, "owner_go_not_a_message")])

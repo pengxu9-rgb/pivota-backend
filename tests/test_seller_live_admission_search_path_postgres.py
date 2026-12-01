@@ -654,28 +654,106 @@ async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
     assert _columns_and_guards(DOWN) == ("2", "2")
 
 
-@pytest.mark.parametrize("ddl", [
-    "CREATE TABLE public.seller_admission_seller_clears (id bigint)",
-    "CREATE TABLE public.seller_admission_seller_clears (id bigserial primary key, selling_domain text not null, "
-    "cleared_by text not null, cleared_by_email text not null, reason text not null, owner_go_ref text not null, "
-    "record_ids bigint[] not null, cleared_at timestamptz not null)",
-    "ALTER_NULLABLE", "ALTER_TYPE", "ALTER_EXTRA", "ALTER_NO_CHECK", "ALTER_NOT_VALID"])
-def test_304_refuses_a_clears_table_that_is_not_the_one_it_makes(src, ddl):
+_CLEARS = "ALTER TABLE public.seller_admission_seller_clears "
+_OTHER = {
+    "another_table": "CREATE TABLE public.seller_admission_seller_clears (id bigint)",
+    "no_key_no_default": "CREATE TABLE public.seller_admission_seller_clears (id bigint not null, selling_domain text not null, "
+                         "cleared_by text not null, cleared_by_email text not null, reason text not null, owner_go_ref text not null, "
+                         "record_ids bigint[] not null, cleared_at timestamptz not null)",
+    "a_view": "CREATE VIEW public.seller_admission_seller_clears AS SELECT 1 AS id",
+}
+#: One thing at a time of the table 304 makes.
+_CHANGED = {
+    "nullable": _CLEARS + "ALTER COLUMN reason DROP NOT NULL",
+    "type": _CLEARS + "ALTER COLUMN owner_go_ref TYPE varchar(480)",
+    "extra_column": _CLEARS + "ADD COLUMN extra text",
+    "id_without_its_default": _CLEARS + "ALTER COLUMN id DROP DEFAULT",
+    "time_without_its_default": _CLEARS + "ALTER COLUMN cleared_at DROP DEFAULT",
+    "no_key": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey",
+    "extra_check": _CLEARS + "ADD CONSTRAINT other CHECK (reason <> '')",
+    "unique": _CLEARS + "ADD CONSTRAINT other UNIQUE (selling_domain)",
+    "unlogged": _CLEARS + "SET UNLOGGED",
+    "row_security": _CLEARS + "ENABLE ROW LEVEL SECURITY",
+    "forced_row_security": _CLEARS + "FORCE ROW LEVEL SECURITY",
+    "a_rule": "CREATE RULE other AS ON INSERT TO public.seller_admission_seller_clears DO INSTEAD NOTHING",
+    "a_trigger": "CREATE FUNCTION public.other() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; "
+                 "CREATE TRIGGER other BEFORE INSERT ON public.seller_admission_seller_clears FOR EACH ROW "
+                 "EXECUTE FUNCTION public.other()",
+    "a_child": "CREATE TABLE public.other () INHERITS (public.seller_admission_seller_clears)",
+}
+_TRIGGERS = ("SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal "
+             "AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update', 'seller_admission_clears_guard')")
+
+
+@pytest.mark.parametrize("how", ["one_transaction", "plain"])
+@pytest.mark.parametrize("what", sorted(_OTHER))
+def test_304_never_adopts_a_clears_table_that_is_not_the_one_it_makes(src, what, how):
+    """Under plain psql the file goes on past the refusal: no trigger of 304's is then on any table, so nothing is adopted
+    and the attestation refuses every decision."""
     _fresh(DOWN)
     _must(DOWN, "-1", "-f", str(_M303))
-    t = "ALTER TABLE public.seller_admission_seller_clears "
-    if ddl.startswith("ALTER_"):
-        _must(DOWN, "-1", "-f", str(_M304))
-        _must(DOWN, "-c", {"ALTER_NULLABLE": t + "ALTER COLUMN reason DROP NOT NULL",
-                           "ALTER_TYPE": t + "ALTER COLUMN owner_go_ref TYPE varchar(480)",
-                           "ALTER_EXTRA": t + "ADD COLUMN extra text",
-                           "ALTER_NO_CHECK": t + "DROP CONSTRAINT ck_seller_admission_clears_go",
-                           "ALTER_NOT_VALID": t + "DROP CONSTRAINT ck_seller_admission_clears_go, ADD CONSTRAINT "
-                                                  "ck_seller_admission_clears_go CHECK (true) NOT VALID"}[ddl])
+    _must(DOWN, "-c", _OTHER[what])
+    if how == "one_transaction":
+        code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
+        assert code != 0
     else:
-        _must(DOWN, "-c", ddl)
+        _code, _out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-f", str(_M304)])
+    assert "that is not this one is already there" in err, err
+    assert _must(DOWN, "-c", _TRIGGERS).strip() == "0"
+
+
+@pytest.mark.parametrize("what", sorted(_CHANGED))
+def test_304_applied_again_refuses_a_clears_table_that_was_changed(src, what):
+    _build_bare(DOWN)
+    _must(DOWN, "-c", _CHANGED[what])
+    before = _must(DOWN, "-c", _TRIGGERS).strip()
     code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
     assert code != 0 and "that is not this one is already there" in err, err
+    assert _must(DOWN, "-c", _TRIGGERS).strip() == before == "4"
+
+
+_CHECKS = ("SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint "
+           "WHERE conrelid = 'public.seller_admission_seller_clears'::regclass AND contype = 'c' ORDER BY 1")
+
+
+@pytest.mark.parametrize("change", ["DROP CONSTRAINT ck_seller_admission_clears_go",
+                                    "DROP CONSTRAINT ck_seller_admission_clears_go, ADD CONSTRAINT ck_seller_admission_clears_go "
+                                    "CHECK (true)",
+                                    "DROP CONSTRAINT ck_seller_admission_clears_by, ADD CONSTRAINT ck_seller_admission_clears_by "
+                                    "CHECK (true) NOT VALID"])
+def test_304_applied_again_makes_the_clears_checks_again(src, change):
+    """They print with other parentheses after a restore, so they are replaced, never compared."""
+    _build_bare(DOWN)
+    want = _must(DOWN, "-c", _CHECKS)
+    _must(DOWN, "-c", _CLEARS + change)
+    assert _must(DOWN, "-c", _CHECKS) != want
+    _must(DOWN, "-1", "-f", str(_M304))
+    assert _must(DOWN, "-c", _CHECKS) == want
+
+
+@pytest.mark.parametrize("session", [
+    "SET quote_all_identifiers = on", "SET search_path = ''", "SET standard_conforming_strings = on",
+    "CREATE TEMP TABLE text (x int); CREATE TEMP TABLE timestamptz (x int); CREATE TEMP TABLE jsonb (x int); "
+    "CREATE TEMP TABLE int8 (x int); CREATE TEMP TABLE bool (x int); CREATE TEMP TABLE name (x int)",
+    "CREATE TEMP TABLE seller_admission_seller_clears (x int); CREATE TEMP TABLE pg_class (x int); SET search_path = pg_temp, public"])
+def test_304_makes_the_same_thing_in_any_session_and_puts_its_settings_back(src, session):
+    _build_bare(DOWN)
+    want = _dump_schema(DOWN)
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    show = "SELECT current_setting('quote_all_identifiers'), current_setting('search_path'), current_setting('lock_timeout');"
+    sql = f"{session};\n{show}\n{_M304.read_text('utf-8')}\n{show}\n{_M304.read_text('utf-8')}"
+    code, out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-f", "-"], input=sql)
+    assert code == 0, err
+    lines = [x for x in out.split("\n") if "|" in x]
+    assert len(lines) == 2 and lines[0] == lines[1]
+    assert _dump_schema(DOWN) == want
+
+
+def _dump_schema(name: str) -> str:
+    code, out, err = _run([TOOLS["pg_dump"], "-s", "-d", _url(name)])
+    assert code == 0, err
+    return re.sub(r"(?m)^\\(un)?restrict .*$", "", out)
 
 
 @pytest.mark.parametrize("settings", [{}, {"search_path": "pg_catalog", "lock_timeout": "7s", "row_security": "off"}])

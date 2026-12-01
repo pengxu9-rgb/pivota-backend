@@ -10,6 +10,8 @@ What it does not do:
   spelling that gives another brand key is another brand here and comes back with the rest.
 - A record of every brand (`*`) stays down in its own market only.
 - A store's myshopify name and its public domain are two sellers here: clear both.
+- It does not undo a withdrawal. A person's record whose decision is brought up to date with an UPDATE does not serve over
+  a later withdrawal: withdraw it and write a new one (which is a withdrawal: see below).
 - It is not lasting. Any later hold or withdrawal stops the whole seller again, and replacing a person's record is a
   withdrawal (one live record per key), so it needs another clear.
 
@@ -26,7 +28,8 @@ What it does not do:
    characters and four different words, about this store, no template text), `owner_go_ref` and `record_ids`. The shared
    admin key is refused. `409 records_changed`: other records stand than were read; go back to step 3. `503`: nothing was
    cleared, or the answer was lost: look (step 6) before sending it again. The code checks that the token names someone,
-   not that it is the caller's own: use your own sign-in, never one made for this.
+   not that it is the caller's own: use your own sign-in, never one made for this. Everything goes in the body: the app's
+   request log keeps the path and the query string of every request.
 6. Check the record (read-only, gated): `SELECT * FROM public.seller_admission_seller_clears ORDER BY id DESC LIMIT 1`.
 7. The controller unsets `SELLER_HOLD_CLEAR_WRITE` the same day, whether or not step 5 worked, and checks that the route
    answers 404 again, to a GET as well as a POST. It is never left on between clears.

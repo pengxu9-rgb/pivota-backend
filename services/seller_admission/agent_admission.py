@@ -597,7 +597,8 @@ _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'ful
 _LOCK_TIMEOUT_SQL = _PIN_PATH_SQL + ", pg_catalog.set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
-       (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence, decision_token_sha256
+       ((expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+        AND (origin = 'person' OR decided_at <= CURRENT_TIMESTAMP + INTERVAL '5 minutes')) AS unexpired, evidence, decision_token_sha256
 FROM public.seller_admissions
 WHERE selling_domain = :d AND brand_key = :b AND market = :m AND withdrawn_at IS NULL
 FOR UPDATE
@@ -629,7 +630,7 @@ UPDATE public.seller_admissions
 SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'agent:expired', withdraw_reason = 'expired',
     updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL
-  AND expires_at <= CURRENT_TIMESTAMP
+  AND (expires_at <= CURRENT_TIMESTAMP OR decided_at > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
 RETURNING id
 """
 _HOLD_SQL = """
@@ -1047,9 +1048,11 @@ async def _apply_full(store: Any, key: SellerKey, row: Optional[LiveRow], verdic
         if not widening_permitted:
             return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
         now = await store.may_show(key)
-        if not now.show or now.origin == ORIGIN_PERSON:
+        if now.show and now.origin == ORIGIN_PERSON:
+            # A person's record is what serves the key; the agent's row says nothing, and the seller may be stopped.
+            return _answer(MODE_ON, True, now.tier, "person_record_serves", None, written=False)
+        if not now.show:
             # Stopped since it was admitted (another brand held, an exclusion): not given the longer life. 304 refuses it too.
-            # And when a person's record is what serves the key, the agent's row says nothing: the seller may be stopped.
             return _answer(MODE_ON, False, now.tier, now.reason, None, written=False)
         written = await store.set_full(row.id, evidence)
         return {**planned, "written": written} if written else _answer(
