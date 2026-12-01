@@ -640,6 +640,26 @@ def test_the_down_file_refuses_on_a_half_reverted_table(src, row, gone):
     assert _columns_and_guards(DOWN)[0] == "1"
 
 
+@pytest.mark.parametrize("gone", ["insert", "update", "both"])
+def test_the_down_file_finishes_a_half_reverted_table_that_holds_no_such_row(src, gone):
+    """Without its triggers the table is still 304's while the origin CHECK is on it."""
+    _build_bare(DOWN)
+    for trigger in ("insert", "update"):
+        if gone in (trigger, "both"):
+            _must(DOWN, "-c", f"DROP TRIGGER seller_admissions_guard_{trigger} ON public.seller_admissions")
+    _must(DOWN, "-f", str(_M304_DOWN))
+    assert _columns_and_guards(DOWN) == ("0", "0")
+
+
+def test_the_down_file_leaves_another_tables_index_by_304s_name(src):
+    _build_bare(DOWN)
+    _must(DOWN, "-c", "DROP INDEX public.ix_seller_admissions_key", "-c", "CREATE TABLE public.other (id bigint)",
+          "-c", "CREATE INDEX ix_seller_admissions_key ON public.other (id)")
+    _must(DOWN, "-f", str(_M304_DOWN))
+    assert _columns_and_guards(DOWN) == ("0", "0")
+    assert _must(DOWN, "-c", "SELECT indrelid::regclass FROM pg_index WHERE indexrelid = 'public.ix_seller_admissions_key'::regclass").strip() == "other"
+
+
 async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
     """A driver that splits on ';' and goes on past errors, with a commit after each piece."""
     _build_bare(DOWN)
@@ -673,7 +693,8 @@ _OTHER = {
     "a_sequence": "CREATE SEQUENCE public.seller_admission_seller_clears",
     "a_type": "CREATE TYPE public.seller_admission_seller_clears AS (id bigint)",
     "an_index": "CREATE TABLE public.other (id bigint); CREATE INDEX seller_admission_seller_clears ON public.other (id)",
-    "partitioned": _MADE.replace("PRIMARY KEY", "NOT NULL") + " PARTITION BY LIST (selling_domain)",
+    "partitioned": _MADE + " PARTITION BY RANGE (id)",
+    "partitioned_by_domain": _MADE.replace("PRIMARY KEY", "NOT NULL") + " PARTITION BY LIST (selling_domain)",
     "a_partition": "CREATE TABLE public.other (LIKE public.seller_admissions) ; DROP TABLE public.other; "
                    + _MADE.replace("seller_admission_seller_clears", "other").replace("BIGSERIAL PRIMARY KEY", "BIGINT NOT NULL")
                    + " PARTITION BY LIST (selling_domain); CREATE TABLE public.seller_admission_seller_clears PARTITION OF "
@@ -702,6 +723,10 @@ _CHANGED = {
                          "seller_admission_seller_clears_pkey PRIMARY KEY (id) INCLUDE (reason)",
     "unique_by_our_checks_name": _CLEARS + "DROP CONSTRAINT ck_seller_admission_clears_by, ADD CONSTRAINT "
                                  "ck_seller_admission_clears_by UNIQUE (selling_domain)",
+    "foreign_key_by_our_checks_name": "CREATE TABLE public.other (id bigint PRIMARY KEY); " + _CLEARS + "DROP CONSTRAINT "
+                                      "ck_seller_admission_clears_by, ADD CONSTRAINT ck_seller_admission_clears_by FOREIGN KEY (id) "
+                                      "REFERENCES public.other (id)",
+    "a_child_of_another": "CREATE TABLE public.other (LIKE public.seller_admission_seller_clears); " + _CLEARS + "INHERIT public.other",
     "unique_index": "CREATE UNIQUE INDEX other ON public.seller_admission_seller_clears (selling_domain)",
     "any_other_index": "CREATE INDEX other ON public.seller_admission_seller_clears (reason)",
     "its_index_unique": "DROP INDEX public.ix_seller_admission_clears_domain; CREATE UNIQUE INDEX ix_seller_admission_clears_domain "
@@ -771,6 +796,8 @@ _NAMED = {
     "column_type": "ALTER TABLE public.seller_admissions ADD COLUMN held_at date",
     "column_default": "ALTER TABLE public.seller_admissions ADD COLUMN held_by text DEFAULT 'x'",
     "column_not_null": "ALTER TABLE public.seller_admissions ADD COLUMN checks_stage text NOT NULL DEFAULT 'live'",
+    "column_not_null_alone": "ALTER TABLE public.seller_admissions ADD COLUMN checks_stage text NOT NULL",
+    "column_nullable": "ALTER TABLE public.seller_admissions ADD COLUMN origin text",
     "column_collation": 'ALTER TABLE public.seller_admissions ADD COLUMN held_reason text COLLATE "C"',
     "index_unique": "CREATE UNIQUE INDEX ix_seller_admissions_key ON public.seller_admissions (selling_domain, brand_key, market)",
     "index_on_another_column": "CREATE INDEX ix_seller_admissions_key ON public.seller_admissions (tier)",

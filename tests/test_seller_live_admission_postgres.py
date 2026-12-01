@@ -1717,6 +1717,8 @@ async def test_by_merchant_id_another_sellers_withdrawal_is_undone_by_no_record(
         await withdrawn()
     assert await _by_merchant(db) == "withdrawn"
     assert await _why_not(db, KEY) == "served_tier"
+    # Asked with both, the domain is the seller's key: the other one's withdrawal is not its own.
+    assert await db.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, 'US', 'm1')", {"d": DOMAIN, "b": KEY}) == "served_tier"
 
 
 @pytest.mark.parametrize("other,reason", [
