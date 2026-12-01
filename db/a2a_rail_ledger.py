@@ -2776,3 +2776,90 @@ async def close_declined(purchase_id: str, *, expected_code: str, fence: Mapping
         return False
     await database.execute(_INSERT_MANUAL_RESOLUTION_AUDIT_SQL_SQLITE, {f"a_{c}": record[c] for c in _AUDIT_INSERT_COLUMNS})
     return True
+
+
+# ── a human's close of a held consent wait ─────────────────────────────────────────────────────
+#
+# ONE caller: services/payment_orchestration/a2a_rail_held_wait_close.py (jobs/a2a_rail_operator.py `close-held-wait`). It ends
+# ONE row the worker holds because its card request's answer was never recorded, as `failed`, on the provider's written word.
+#: Set on none of the rows it may end: each means the purchase went further than one card request, or an answer was stored.
+HELD_WAIT_MUST_BE_EMPTY = (
+    "payment_method_id", "payment_token_id", "quote_id", "order_id", "quoted_total_minor", "final_total_minor",
+    "merchant_order_id", "checkout_task_id", "buyer_action_kind", "buyer_action_url", "card_new_requested_at",
+    "card_confirmed_at", "terminal_at",
+)
+_GET_HELD_WAIT_CANDIDATE_SQL = """
+    SELECT id, member_id, state, last_error_code, state_entered_at, pending_write, pending_write_at,
+           payment_method_id, payment_token_id, quote_id, order_id, quoted_total_minor, final_total_minor,
+           merchant_order_id, checkout_task_id, buyer_action_kind, buyer_action_url, card_new_requested_at,
+           card_confirmed_at, terminal_at
+      FROM a2a_rail_purchases WHERE id = :id
+"""
+#: NO `claimed_by` fence, as for a confirmed decline: the worker claims and releases a held row every POLL_PARKED, and each of
+#: its writes is fenced on the claim this clears. Everything that only a real step changes is in the WHERE.
+_CLOSE_HELD_WAIT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'failed',
+           last_error_code = :code,
+           pending_write = NULL,
+           pending_write_at = NULL,
+           buyer_action_expires_at = NULL,
+           buyer_email = NULL,
+           shipping_address = NULL,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           terminal_at = clock_timestamp(),
+           state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND state = 'needs_payment_method'
+       AND last_error_code = :expected_code
+       AND state_entered_at = CAST(:fence_state_entered_at AS TIMESTAMPTZ)
+       AND pending_write = :fence_pending_write
+       AND pending_write_at = CAST(:fence_pending_write_at AS TIMESTAMPTZ)
+       AND pending_write_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
+       AND payment_method_id IS NULL AND payment_token_id IS NULL AND quote_id IS NULL AND order_id IS NULL
+       AND quoted_total_minor IS NULL AND final_total_minor IS NULL AND merchant_order_id IS NULL
+       AND checkout_task_id IS NULL AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND card_new_requested_at IS NULL AND card_confirmed_at IS NULL AND terminal_at IS NULL
+    RETURNING id
+"""
+_CLOSE_HELD_WAIT_SQL_SQLITE = (
+    _CLOSE_HELD_WAIT_SQL
+    .replace("clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')", "datetime('now', '-' || :min_age_seconds || ' seconds')")
+    .replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+    .replace("CAST(:fence_state_entered_at AS TIMESTAMPTZ)", ":fence_state_entered_at")
+    .replace("CAST(:fence_pending_write_at AS TIMESTAMPTZ)", ":fence_pending_write_at")
+)
+
+
+async def get_held_wait_candidate(purchase_id: str) -> Optional[Dict[str, Any]]:
+    """The close's read of ONE row by id, decoded for the decision, plus `_raw_fence`: the STORED values the write fences on.
+    Carries the buyer reference for the CALLER'S comparison only; the caller never prints it."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    row = await database.fetch_one(_GET_HELD_WAIT_CANDIDATE_SQL, {"id": purchase_id})
+    if row is None:
+        return None
+    raw = dict(row)
+    out = _purchase(dict(raw))
+    out["_raw_fence"] = {k: raw[k] for k in ("state_entered_at", "pending_write", "pending_write_at")}
+    return out
+
+
+async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fence: Mapping[str, Any],
+                          min_age_seconds: int) -> bool:
+    """End ONE held wait, fenced on `fence` (get_held_wait_candidate's `_raw_fence`). False when the row moved (nothing
+    written). One caller: a2a_rail_held_wait_close.close, after its decision."""
+    if isinstance(min_age_seconds, bool) or not isinstance(min_age_seconds, int) or min_age_seconds < 1800:
+        raise ValueError("min_age_seconds must be at least 1800")
+    values: Dict[str, Any] = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "code": _require(_CODE_RE, code, "code"),
+        "expected_code": _require(_CODE_RE, expected_code, "expected_code"),
+        "min_age_seconds": min_age_seconds,
+        **{f"fence_{k}": fence[k] for k in ("state_entered_at", "pending_write", "pending_write_at")},
+    }
+    if IS_POSTGRES:
+        return await database.fetch_one(_CLOSE_HELD_WAIT_SQL, values) is not None
+    return await database.fetch_one(_CLOSE_HELD_WAIT_SQL_SQLITE, values) is not None
