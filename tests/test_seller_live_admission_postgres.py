@@ -1505,6 +1505,19 @@ async def test_a_record_that_stops_a_seller_keeps_its_key_and_tier(db, column, h
     assert await _standing(db) == ([row] if how == "held_before" else [])
 
 
+@pytest.mark.parametrize("market,tier", [("US", "established"), ("*", "excluded")])
+@pytest.mark.parametrize("how", ["held_before", "held_in_it", "withdrawn_in_it"])
+async def test_a_record_that_stops_a_seller_keeps_its_tier_when_nothing_else_changes(db, market, tier, how):
+    """The tier alone: a record of every market needs no other column to become an exclusion, whose withdrawal is a lift."""
+    held = {"held_at": _now(), "held_by": "p", "held_reason": "r"} if how == "held_before" else {}
+    row = await _insert(db, _person_row(market=market, **held))
+    sets = {"held_before": "", "held_in_it": ", held_at = now(), held_by = 'p', held_reason = 'r'",
+            "withdrawn_in_it": ", withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r'"}[how]
+    with pytest.raises(Exception, match="keeps its key and tier"):
+        await db.execute(f"UPDATE seller_admissions SET tier = '{tier}'{sets} WHERE id = :i", {"i": row})
+    assert await _standing(db) == ([row] if how == "held_before" else [])
+
+
 async def test_a_record_never_moves_to_another_seller(db):
     row = await _insert(db, _person_row())
     with pytest.raises(Exception, match="never moves to another seller"):
