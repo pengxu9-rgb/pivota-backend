@@ -259,6 +259,28 @@ async def test_the_function_the_database_holds(m303, name):
     assert body_problems(name, row["prosrc"]) == []
 
 
+async def test_nothing_is_granted_and_nothing_is_switched_off(m303):
+    """Tables: only the owner, and nothing to PUBLIC. Functions: Postgres's default (a trigger runs as the writing role,
+    so that role must be able to call them). Triggers enabled, plain logged tables, no row security."""
+    tables = await m303.fetch_all(
+        "SELECT CAST(relname AS TEXT) AS relname, CAST(relkind AS TEXT) AS kind, CAST(relpersistence AS TEXT) AS persistence, "
+        "relrowsecurity, relforcerowsecurity, CAST(relacl AS TEXT) AS acl FROM pg_class WHERE relnamespace = "
+        "CAST('public' AS regnamespace) AND relname LIKE 'seller_admission%' AND relkind IN ('r', 'S') ORDER BY 1")
+    assert [tuple(r.values()) if hasattr(r, "values") else tuple(r) for r in map(dict, tables)] == [
+        ("seller_admission_settings", "r", "p", False, False, None), ("seller_admissions", "r", "p", False, False, None),
+        ("seller_admissions_id_seq", "S", "p", False, False, None)]
+    functions = await m303.fetch_all("SELECT CAST(proacl AS TEXT) AS acl FROM pg_proc WHERE proname = ANY(CAST(:n AS TEXT[]))",
+                                     {"n": list(_FUNCTIONS)})
+    assert [r["acl"] for r in functions] == [None] * len(_FUNCTIONS)
+    columns = await m303.fetch_all("SELECT attname FROM pg_attribute WHERE attacl IS NOT NULL AND attrelid IN "
+                                   "(CAST('public.seller_admissions' AS regclass), CAST('public.seller_admission_settings' AS regclass))")
+    assert columns == []
+    enabled = await m303.fetch_all("SELECT CAST(tgenabled AS TEXT) AS e FROM pg_trigger WHERE tgname LIKE 'seller_admission%'")
+    assert [r["e"] for r in enabled] == ["O", "O"]
+    others = await m303.fetch_all("SELECT 1 FROM pg_default_acl")
+    assert others == []
+
+
 async def test_every_expression_the_tables_store_is_written_out_under_an_empty_path(m303):
     """Constraints, defaults, index keys and predicates, triggers: what Postgres prints when nothing is on the path is
     what it resolved. Only the two CHECKs that call a function are NOT VALID."""
@@ -437,21 +459,120 @@ async def test_the_length_guards_agree_with_the_python_copy_and_bound_the_work(m
 # ── a table that is already there ────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("change", [
-    "ALTER TABLE public.seller_admissions DROP COLUMN reviewer",
-    "ALTER TABLE public.seller_admissions ALTER COLUMN market DROP NOT NULL",
-    "ALTER TABLE public.seller_admissions ALTER COLUMN reviewer TYPE varchar(9)",
-    "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_tier",
-    "ALTER TABLE public.seller_admissions DROP CONSTRAINT seller_admissions_pkey",
-    "ALTER TABLE public.seller_admission_settings DROP COLUMN cutoff_at",
-    "ALTER TABLE public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_mode",
-])
+_LIVE_KEY = "ux_seller_admissions_live_key"
+_NOT_THE_ONE = {
+    "a column gone": "ALTER TABLE public.seller_admissions DROP COLUMN reviewer",
+    "a column nullable": "ALTER TABLE public.seller_admissions ALTER COLUMN market DROP NOT NULL",
+    "a column of another type": "ALTER TABLE public.seller_admissions ALTER COLUMN reviewer TYPE varchar(9)",
+    "id with no default": "ALTER TABLE public.seller_admissions ALTER COLUMN id DROP DEFAULT",
+    "evidence with another default": "ALTER TABLE public.seller_admissions ALTER COLUMN evidence SET DEFAULT '{}'",
+    "a CHECK gone": "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_tier",
+    "a CHECK that checks nothing": "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_tier, "
+                                   "ADD CONSTRAINT ck_seller_admissions_tier CHECK (true)",
+    "the domain CHECK (true)": "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_domain_is_registrable, "
+                               "ADD CONSTRAINT ck_seller_admissions_domain_is_registrable CHECK (true) NOT VALID",
+    "the brand CHECK gone": "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_brand_key_normal_form",
+    "the CHECKs validated": "ALTER TABLE public.seller_admissions VALIDATE CONSTRAINT ck_seller_admissions_domain_is_registrable",
+    "no primary key": "ALTER TABLE public.seller_admissions DROP CONSTRAINT seller_admissions_pkey",
+    "another primary key": "ALTER TABLE public.seller_admissions DROP CONSTRAINT seller_admissions_pkey, "
+                           "ADD CONSTRAINT seller_admissions_pkey PRIMARY KEY (id, tier)",
+    "unlogged": "ALTER TABLE public.seller_admissions SET UNLOGGED",
+    "row security": "ALTER TABLE public.seller_admissions ENABLE ROW LEVEL SECURITY",
+    "forced row security": "ALTER TABLE public.seller_admission_settings FORCE ROW LEVEL SECURITY",
+    "a live key that is not unique": f"DROP INDEX public.{_LIVE_KEY}; CREATE INDEX {_LIVE_KEY} ON public.seller_admissions "
+                                     "(selling_domain, brand_key, market) WHERE withdrawn_at IS NULL",
+    "a live key on fewer columns": f"DROP INDEX public.{_LIVE_KEY}; CREATE UNIQUE INDEX {_LIVE_KEY} ON public.seller_admissions "
+                                   "(id) WHERE withdrawn_at IS NULL",
+    "a live key on another table": f"DROP INDEX public.{_LIVE_KEY}; CREATE TABLE public.m303_marked (a text, b text, c text); "
+                                   f"CREATE UNIQUE INDEX {_LIVE_KEY} ON public.m303_marked (a, b, c)",
+    "no live key": f"DROP INDEX public.{_LIVE_KEY}; CREATE TABLE public.m303_marked (a text); "
+                   f"CREATE INDEX {_LIVE_KEY} ON public.m303_marked (a)",
+    "the exclusions index without its predicate": "DROP INDEX public.ix_seller_admissions_live_exclusions; CREATE INDEX "
+                   "ix_seller_admissions_live_exclusions ON public.seller_admissions (selling_domain, brand_key)",
+    "settings: a column gone": "ALTER TABLE public.seller_admission_settings DROP COLUMN cutoff_at",
+    "settings: marking defaults on": "ALTER TABLE public.seller_admission_settings ALTER COLUMN marking SET DEFAULT true",
+    "settings: the mode CHECK gone": "ALTER TABLE public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_mode",
+    "only the records there, and wrong": "DROP TABLE public.seller_admission_settings; ALTER TABLE public.seller_admissions "
+                                        "DROP CONSTRAINT ck_seller_admissions_tier",
+    "only the records there, the live key not unique": "DROP TABLE public.seller_admission_settings; "
+                                                       f"DROP INDEX public.{_LIVE_KEY}; CREATE INDEX {_LIVE_KEY} ON public.seller_admissions "
+                                                       "(selling_domain, brand_key, market) WHERE withdrawn_at IS NULL",
+    "settings: more than one row allowed": "ALTER TABLE public.seller_admission_settings DROP CONSTRAINT ck_seller_admission_settings_one_row, "
+                                           "ADD CONSTRAINT ck_seller_admission_settings_one_row CHECK (true)",
+}
+
+
+@pytest.mark.parametrize("change", list(_NOT_THE_ONE))
 async def test_303_refuses_a_table_of_its_name_that_is_not_the_one_it_makes(m303, change):
+    """And changes nothing in the tables. (The functions have been replaced by then: each is its own statement.)"""
+    import asyncpg
+
     record = await _insert(m303)
-    await m303.execute(change)
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("DROP TABLE IF EXISTS public.m303_marked")
+        await conn.execute(_NOT_THE_ONE[change])
+        before = await _contents(conn) if "only the records" not in change else None
+        with pytest.raises(asyncpg.RaiseError, match="is not the one it makes; the tables were not changed"):
+            await conn.execute(_MIGRATION.read_text("utf-8"))
+        if before is not None:
+            assert await _contents(conn) == before
+        else:
+            assert await conn.fetchval("SELECT to_regclass('public.seller_admission_settings') IS NULL")
+        assert await conn.fetchval("SELECT id FROM public.seller_admissions") == record
+    finally:
+        await conn.execute("DROP TABLE IF EXISTS public.m303_marked")
+        await conn.execute("ALTER TABLE IF EXISTS public.seller_admission_settings NO FORCE ROW LEVEL SECURITY; "
+                           "ALTER TABLE public.seller_admissions DISABLE ROW LEVEL SECURITY")
+        await conn.close()
+
+
+async def test_303_refuses_a_first_run_when_an_index_of_its_name_is_on_another_table(m303):
+    await _revert(m303)
+    await m303.execute("CREATE TABLE public.m303_marked (a text)")
+    await m303.execute(f"CREATE UNIQUE INDEX {_LIVE_KEY} ON public.m303_marked (a)")
+    try:
+        with pytest.raises(Exception, match="is not the one it makes"):
+            await _apply(_MIGRATION)
+        assert await m303.fetch_val("SELECT to_regclass('public.seller_admissions') IS NULL") is True
+    finally:
+        await m303.execute("DROP TABLE public.m303_marked")
+    await _apply(_MIGRATION)
+
+
+async def test_303_refuses_an_earlier_drafts_tables(m303):
+    """Neither draft was applied anywhere shared. Their CHECKs were validated, which is what this stands in for."""
+    await m303.execute("ALTER TABLE public.seller_admissions VALIDATE CONSTRAINT ck_seller_admissions_domain_is_registrable")
+    await m303.execute("ALTER TABLE public.seller_admissions VALIDATE CONSTRAINT ck_seller_admissions_brand_key_normal_form")
     with pytest.raises(Exception, match="is not the one it makes"):
         await _apply(_MIGRATION)
-    assert await m303.fetch_val("SELECT id FROM public.seller_admissions") == record
+
+
+async def test_six_first_runs_at_once_leave_one_of_everything(m303):
+    import asyncio
+
+    import asyncpg
+
+    expected = await asyncpg.connect(DATABASE_URL)
+    before = await _contents(expected)
+    await _revert(m303)
+    conns = [await asyncpg.connect(DATABASE_URL) for _ in range(6)]
+    try:
+        from db.sql_migrations import split_statements
+
+        block = split_statements(_MIGRATION.read_text("utf-8"))[-2]
+        assert "DO $tables$" in block
+        for statement in split_statements(_MIGRATION.read_text("utf-8"))[:-2]:
+            await expected.execute(statement)
+        await asyncio.gather(*(c.execute(block) for c in conns))
+        await expected.execute(split_statements(_MIGRATION.read_text("utf-8"))[-1])
+        after = await _contents(expected)
+        before.pop("settings"), after.pop("settings")
+        assert after == before
+        assert await expected.fetchval("SELECT count(*) FROM public.seller_admission_settings") == 1
+    finally:
+        for c in [*conns, expected]:
+            await c.close()
 
 
 async def test_303_applies_again_over_its_own_table_records_and_a_later_column(m303):
@@ -511,13 +632,19 @@ async def _hostile_schema(conn) -> None:
     ("UPDATE public.seller_admission_settings SET admission_mode = 'report'", "settings are not the ones", True),
     ("UPDATE public.seller_admission_settings SET cutoff_at = now()", "settings are not the ones", True),
     ("UPDATE public.seller_admission_settings SET updated_by = 'someone'", "settings are not the ones", True),
+    ("ALTER TABLE public.seller_admission_settings DROP CONSTRAINT seller_admission_settings_pkey; "
+     "INSERT INTO public.seller_admission_settings (id) VALUES (TRUE)", "settings are not the ones", True),
+    ("ALTER TABLE public.seller_admission_settings DISABLE TRIGGER USER; DELETE FROM public.seller_admission_settings",
+     "settings are not the ones", True),
+    ("ALTER TABLE public.seller_admission_settings ALTER COLUMN marking DROP NOT NULL, ALTER COLUMN admission_mode DROP NOT NULL; "
+     "UPDATE public.seller_admission_settings SET marking = NULL, admission_mode = NULL", "settings are not the ones", True),
     # 304 adds columns to the record, 307 to the settings: their down files come first, setting or no setting.
     ("ALTER TABLE public.seller_admissions ADD COLUMN origin TEXT", "a later migration", False),
     ("ALTER TABLE public.seller_admission_settings ADD COLUMN later_on_since TIMESTAMPTZ", "a later migration", False),
     ("CREATE TABLE public.m303_marked (excluded_by_admission_id BIGINT)", "a later migration", False),
     ("CREATE TABLE public.seller_admission_seller_clears (d TEXT CHECK (d = public.seller_registrable_domain(d)))",
      r"a later migration \(304\)", False),
-], ids=["live record", "withdrawn record", "marking", "mode", "cutoff", "updated_by", "record column", "settings column", "mark", "304's table"])
+], ids=["live record", "withdrawn record", "marking", "mode", "cutoff", "updated_by", "two settings rows", "no settings row", "null settings", "record column", "settings column", "mark", "304's table"])
 async def test_the_down_file_refuses_and_changes_nothing(m303, session, holding, says, setting_helps):
     import asyncpg
 
@@ -1053,40 +1180,6 @@ async def test_a_dump_of_a_database_set_to_standard_conforming_strings_off_resto
     dst = await asyncpg.connect(pair.dsn["dst"])
     try:
         assert await dst.fetchval("SELECT count(*) FROM public.seller_admissions") == 10
-    finally:
-        await dst.close()
-
-
-async def test_a_data_only_dump_loads_into_an_applied_database_the_way_the_header_says(pair, tmp_path):
-    """The header's two commands, as written there. And what it warns of: without them the seeded settings row fails
-    the load, and without --exit-on-error it would be kept, marking off, over the dump's."""
-    import asyncpg
-
-    src = await asyncpg.connect(pair.dsn["src"])
-    await src.execute("UPDATE public.seller_admission_settings SET marking = TRUE, admission_mode = 'report', updated_by = 'x'")
-    before = await _contents(src)
-    await src.close()
-    dump = str(tmp_path / "d")
-    assert pair.run("pg_dump", "-Fc", "--data-only", "-f", dump, pair.dsn["src"]).returncode == 0
-    header = _MIGRATION.read_text("utf-8").split("CREATE OR REPLACE", 1)[0]
-    psql = re.search(r'--     psql (.*)', header).group(1)
-    steps = re.findall(r'-c "([^"]+)"', psql)
-    flags = re.sub(r'-c "[^"]+"|-d "\$DB"', "", psql).split()
-    restore = re.search(r'--     pg_restore (.*) -d "\$DB" <dump>', header).group(1).split()
-    assert len(steps) == 3 and "--exit-on-error" in restore
-    dst = await asyncpg.connect(pair.dsn["dst"])
-    try:
-        await dst.execute(_MIGRATION.read_text("utf-8"))
-        bare = pair.run("pg_restore", *restore, "-d", pair.dsn["dst"], dump)
-        assert bare.returncode != 0 and "seller_admission_settings" in bare.stderr
-        assert await dst.fetchval("SELECT count(*) FROM public.seller_admissions") == 0
-        done = pair.run("psql", *flags, "-d", pair.dsn["dst"], *[x for st in steps for x in ("-c", st)])
-        assert done.returncode == 0, done.stderr
-        done = pair.run("pg_restore", *restore, "-d", pair.dsn["dst"], dump)
-        assert done.returncode == 0, done.stderr
-        assert await _contents(dst) == before
-        with pytest.raises(asyncpg.RaiseError, match="never deleted"):
-            await dst.execute("DELETE FROM public.seller_admission_settings")
     finally:
         await dst.close()
 

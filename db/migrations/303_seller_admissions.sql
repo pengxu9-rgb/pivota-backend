@@ -86,12 +86,9 @@
 -- all there or none is, under the startup runner (one transaction a file), a gated one-off, and plain `psql -f`
 -- without -1 or ON_ERROR_STOP alike. Where the ICU collation is missing that statement refuses, and a caller that goes
 -- on past an error is left with the key functions alone, which nothing calls and no row can be stored through.
--- LOADING A DATA-ONLY DUMP into a database where 303 is already applied: the settings row 303 seeded is in the way, and
--- pg_restore without -e would then keep the seeded one (marking off) and say so only in its output. With writers
--- stopped, first
---     psql -X -1 -v ON_ERROR_STOP=1 -d "$DB" -c "ALTER TABLE public.seller_admission_settings DISABLE TRIGGER seller_admission_settings_never_deleted" -c "DELETE FROM public.seller_admission_settings" -c "ALTER TABLE public.seller_admission_settings ENABLE TRIGGER seller_admission_settings_never_deleted"
--- and then
---     pg_restore --data-only --exit-on-error --single-transaction -d "$DB" <dump>
+-- RESTORE THESE TABLES WITH A FULL pg_restore, never with --data-only. A data-only load fires the triggers a later
+-- migration puts here, which rewrite the record's own times, and the order of those times decides what is blocked. And
+-- the settings row 303 seeds is in its way, so the load fails on it or, going on past the error, loses the switch.
 -- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
 -- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
 --   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
@@ -289,9 +286,15 @@ DO $tables$
 DECLARE
     session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
     session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
+    records_there pg_catalog.bool;
+    settings_there pg_catalog.bool;
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+    -- Two first runs at once: the second waits here and then finds the first one's tables.
+    PERFORM pg_advisory_xact_lock(303, 1);
+    records_there := to_regclass('public.seller_admissions') IS NOT NULL;
+    settings_there := to_regclass('public.seller_admission_settings') IS NOT NULL;
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation WHERE collname = 'und-x-icu') THEN
         RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
     END IF;
@@ -333,38 +336,6 @@ BEGIN
             CHECK (withdrawn_at IS NULL OR (withdrawn_by IS NOT NULL AND withdraw_reason IS NOT NULL))
     );
 
-    -- A table of this name that was already there is not this one unless it has 303's columns, its own CHECKs and both
-    -- keys' types; a later migration's extra columns are fine.
-    IF EXISTS (
-        SELECT 1 FROM (VALUES
-            ('seller_admissions', 'id', 'bigint', true), ('seller_admissions', 'selling_domain', 'text', true),
-            ('seller_admissions', 'brand_key', 'text', true), ('seller_admissions', 'market', 'text', true),
-            ('seller_admissions', 'tier', 'text', true), ('seller_admissions', 'covered_merchant_ids', 'text[]', true),
-            ('seller_admissions', 'evidence', 'jsonb', true), ('seller_admissions', 'reviewer', 'text', false),
-            ('seller_admissions', 'owner_go_ref', 'text', false),
-            ('seller_admissions', 'decided_at', 'timestamp with time zone', false),
-            ('seller_admissions', 'expires_at', 'timestamp with time zone', false),
-            ('seller_admissions', 'withdrawn_at', 'timestamp with time zone', false),
-            ('seller_admissions', 'withdrawn_by', 'text', false), ('seller_admissions', 'withdraw_reason', 'text', false),
-            ('seller_admissions', 'withdraw_owner_go_ref', 'text', false),
-            ('seller_admissions', 'created_at', 'timestamp with time zone', true),
-            ('seller_admissions', 'updated_at', 'timestamp with time zone', true)
-        ) AS want (rel, col, typ, required)
-        WHERE NOT EXISTS (
-            SELECT 1 FROM pg_catalog.pg_attribute a
-            WHERE a.attrelid = to_regclass('public.' || want.rel) AND a.attname = want.col AND NOT a.attisdropped
-              AND format_type(a.atttypid, a.atttypmod) = want.typ AND a.attnotnull = want.required)
-    ) OR EXISTS (
-        SELECT 1 FROM pg_catalog.unnest(ARRAY['seller_admissions_pkey', 'ck_seller_admissions_brand_key_nonempty',
-            'ck_seller_admissions_market', 'ck_seller_admissions_tier', 'ck_seller_admissions_evidence_is_array',
-            'ck_seller_admissions_wildcard_brand_tier', 'ck_seller_admissions_excluded_every_market',
-            'ck_seller_admissions_withdrawal_complete']) AS want (con)
-        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
-                          WHERE c.conrelid = to_regclass('public.seller_admissions') AND c.conname = want.con)
-    ) THEN
-        RAISE EXCEPTION 'migration 303 found a seller_admissions that is not the one it makes; nothing was changed';
-    END IF;
-
     -- THE TWO CHECKS THAT CALL A FUNCTION ARE `NOT VALID`, on purpose. Every insert and update is checked just the
     -- same; what NOT VALID changes is a restore: pg_dump writes such a CHECK after the rows, so a record that a later
     -- function or ICU version would refuse is restored with the others instead of failing the whole COPY. Never VALIDATE them.
@@ -372,13 +343,11 @@ BEGIN
     -- The domain and the brand key are the database copy's own form, so a key the two copies spell differently cannot
     -- be stored (Amendment 3 item 7). IS NOT DISTINCT FROM, not '=': a value the function maps to NULL ('inc', '')
     -- must fail the CHECK, and '=' would pass it.
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = to_regclass('public.seller_admissions')
-                   AND conname = 'ck_seller_admissions_domain_is_registrable') THEN
+    IF NOT records_there THEN
         ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_domain_is_registrable
             CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = to_regclass('public.seller_admissions')
-                   AND conname = 'ck_seller_admissions_brand_key_normal_form') THEN
+    IF NOT records_there THEN
         ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form
             CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)) NOT VALID;
     END IF;
@@ -405,21 +374,73 @@ BEGIN
         updated_by TEXT,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
-    IF EXISTS (
-        SELECT 1 FROM (VALUES ('id', 'boolean', true), ('admission_mode', 'text', true),
-            ('cutoff_at', 'timestamp with time zone', false), ('marking', 'boolean', true), ('updated_by', 'text', false),
-            ('updated_at', 'timestamp with time zone', true)) AS want (col, typ, required)
+    -- A TABLE OF EITHER NAME THAT WAS ALREADY THERE must be the one this file makes, read back the way Postgres prints
+    -- it: every column, default, constraint and index of 303's, an ordinary logged table with no row security. A later
+    -- migration's additions are fine. Nothing but the tables is judged: the functions above have been replaced by now.
+    -- (Not asked of tables this run made, so a Postgres that prints an expression differently cannot refuse itself.)
+    IF (records_there OR settings_there) AND EXISTS (
+        SELECT 1 FROM (VALUES
+            ('seller_admissions', 'id', 'bigint', true, 'nextval(''seller_admissions_id_seq''::regclass)'),
+            ('seller_admissions', 'selling_domain', 'text', true, ''), ('seller_admissions', 'brand_key', 'text', true, ''),
+            ('seller_admissions', 'market', 'text', true, ''), ('seller_admissions', 'tier', 'text', true, ''),
+            ('seller_admissions', 'covered_merchant_ids', 'text[]', true, '''{}''::text[]'),
+            ('seller_admissions', 'evidence', 'jsonb', true, '''[]''::jsonb'), ('seller_admissions', 'reviewer', 'text', false, ''),
+            ('seller_admissions', 'owner_go_ref', 'text', false, ''),
+            ('seller_admissions', 'decided_at', 'timestamp with time zone', false, ''),
+            ('seller_admissions', 'expires_at', 'timestamp with time zone', false, ''),
+            ('seller_admissions', 'withdrawn_at', 'timestamp with time zone', false, ''),
+            ('seller_admissions', 'withdrawn_by', 'text', false, ''), ('seller_admissions', 'withdraw_reason', 'text', false, ''),
+            ('seller_admissions', 'withdraw_owner_go_ref', 'text', false, ''),
+            ('seller_admissions', 'created_at', 'timestamp with time zone', true, 'CURRENT_TIMESTAMP'),
+            ('seller_admissions', 'updated_at', 'timestamp with time zone', true, 'CURRENT_TIMESTAMP'),
+            ('seller_admission_settings', 'id', 'boolean', true, 'true'),
+            ('seller_admission_settings', 'admission_mode', 'text', true, '''off''::text'),
+            ('seller_admission_settings', 'cutoff_at', 'timestamp with time zone', false, ''),
+            ('seller_admission_settings', 'marking', 'boolean', true, 'false'),
+            ('seller_admission_settings', 'updated_by', 'text', false, ''),
+            ('seller_admission_settings', 'updated_at', 'timestamp with time zone', true, 'CURRENT_TIMESTAMP')
+        ) AS want (rel, col, typ, required, deflt)
         WHERE NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_attribute a
-            WHERE a.attrelid = to_regclass('public.seller_admission_settings') AND a.attname = want.col
-              AND NOT a.attisdropped AND format_type(a.atttypid, a.atttypmod) = want.typ AND a.attnotnull = want.required)
+            LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+            WHERE a.attrelid = to_regclass('public.' || want.rel) AND a.attname = want.col AND NOT a.attisdropped
+              AND format_type(a.atttypid, a.atttypmod) = want.typ AND a.attnotnull = want.required
+              AND coalesce(pg_get_expr(d.adbin, d.adrelid), '') = want.deflt AND a.attgenerated = '' AND a.attidentity = '')
+    ) OR (records_there OR settings_there) AND EXISTS (
+        SELECT 1 FROM (VALUES
+            ('seller_admissions', 'seller_admissions_pkey', 'PRIMARY KEY (id)'),
+            ('seller_admissions', 'ck_seller_admissions_brand_key_nonempty', 'CHECK ((brand_key <> ''''::text))'),
+            ('seller_admissions', 'ck_seller_admissions_brand_key_normal_form', 'CHECK (((brand_key = ''*''::text) OR (NOT (brand_key IS DISTINCT FROM seller_brand_key(brand_key))))) NOT VALID'),
+            ('seller_admissions', 'ck_seller_admissions_domain_is_registrable', 'CHECK ((NOT (selling_domain IS DISTINCT FROM seller_registrable_domain(selling_domain)))) NOT VALID'),
+            ('seller_admissions', 'ck_seller_admissions_evidence_is_array', 'CHECK ((jsonb_typeof(evidence) = ''array''::text))'),
+            ('seller_admissions', 'ck_seller_admissions_excluded_every_market', 'CHECK (((tier <> ''excluded''::text) OR (market = ''*''::text)))'),
+            ('seller_admissions', 'ck_seller_admissions_market', 'CHECK (((market = ''*''::text) OR (market ~ ''^[A-Z]{2}$''::text)))'),
+            ('seller_admissions', 'ck_seller_admissions_tier', 'CHECK ((tier = ANY (ARRAY[''brand_own''::text, ''authorised''::text, ''verified_retailer''::text, ''established''::text, ''unverified''::text, ''excluded''::text])))'),
+            ('seller_admissions', 'ck_seller_admissions_wildcard_brand_tier', 'CHECK (((brand_key <> ''*''::text) OR (tier = ANY (ARRAY[''excluded''::text, ''established''::text]))))'),
+            ('seller_admissions', 'ck_seller_admissions_withdrawal_complete', 'CHECK (((withdrawn_at IS NULL) OR ((withdrawn_by IS NOT NULL) AND (withdraw_reason IS NOT NULL))))'),
+            ('seller_admission_settings', 'seller_admission_settings_pkey', 'PRIMARY KEY (id)'),
+            ('seller_admission_settings', 'ck_seller_admission_settings_one_row', 'CHECK (id)'),
+            ('seller_admission_settings', 'ck_seller_admission_settings_mode', 'CHECK ((admission_mode = ANY (ARRAY[''off''::text, ''report''::text])))')
+        ) AS want (rel, con, def)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_constraint c
+            WHERE c.conrelid = to_regclass('public.' || want.rel) AND c.conname = want.con AND pg_get_constraintdef(c.oid) = want.def)
     ) OR EXISTS (
-        SELECT 1 FROM pg_catalog.unnest(ARRAY['seller_admission_settings_pkey', 'ck_seller_admission_settings_one_row',
-            'ck_seller_admission_settings_mode']) AS want (con)
-        WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
-                          WHERE c.conrelid = to_regclass('public.seller_admission_settings') AND c.conname = want.con)
+        SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid IN (to_regclass('public.seller_admissions'), to_regclass('public.seller_admission_settings'))
+          AND (c.relkind <> 'r' OR c.relpersistence <> 'p' OR c.relrowsecurity OR c.relforcerowsecurity)
+    ) OR EXISTS (
+        -- Always asked: an index of either name on another table would have kept 303's from being made.
+        SELECT 1 FROM (VALUES
+            ('ux_seller_admissions_live_key', true, 'CREATE UNIQUE INDEX ux_seller_admissions_live_key ON public.seller_admissions USING btree (selling_domain, brand_key, market) WHERE (withdrawn_at IS NULL)'),
+            ('ix_seller_admissions_live_exclusions', false, 'CREATE INDEX ix_seller_admissions_live_exclusions ON public.seller_admissions USING btree (selling_domain, brand_key) WHERE ((tier = ''excluded''::text) AND (withdrawn_at IS NULL))')
+        ) AS want (idx, uniq, def)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_index x
+            WHERE x.indexrelid = to_regclass('public.' || want.idx) AND x.indrelid = to_regclass('public.seller_admissions')
+              AND x.indisunique = want.uniq AND x.indisvalid AND x.indisready
+              AND (NOT records_there OR pg_get_indexdef(x.indexrelid) = want.def))
     ) THEN
-        RAISE EXCEPTION 'migration 303 found a seller_admission_settings that is not the one it makes; nothing was changed';
+        RAISE EXCEPTION 'migration 303 found a seller_admissions, seller_admission_settings or one of their indexes that is not the one it makes; the tables were not changed';
     END IF;
 
     INSERT INTO public.seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;

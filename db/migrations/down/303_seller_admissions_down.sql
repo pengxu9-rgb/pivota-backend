@@ -65,9 +65,10 @@ BEGIN
             END IF;
         END IF;
         IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
-            IF EXISTS (SELECT 1 FROM public.seller_admission_settings s
-                       WHERE s.marking OR s.admission_mode OPERATOR(pg_catalog.<>) 'off' OR s.cutoff_at IS NOT NULL
-                          OR s.updated_by IS NOT NULL) THEN
+            IF (SELECT pg_catalog.count(*) FROM public.seller_admission_settings) OPERATOR(pg_catalog.<>) 1 OR NOT EXISTS (
+                SELECT 1 FROM public.seller_admission_settings s
+                WHERE s.id AND NOT s.marking AND s.admission_mode OPERATOR(pg_catalog.=) 'off' AND s.cutoff_at IS NULL
+                  AND s.updated_by IS NULL) THEN
                 RAISE EXCEPTION '303 down refused: the settings are not the ones 303 made, and this would lose them; SET pivota.destroy_seller_admissions = ''yes'' to do it anyway';
             END IF;
         END IF;

@@ -98,6 +98,18 @@ def test_everything_but_the_functions_is_one_statement():
     assert len(split_statements(_DOWN)) == 1
 
 
+@pytest.mark.parametrize("sql", [_SQL, _DOWN], ids=["up", "down"])
+def test_the_files_have_no_block_comments(sql):
+    """This reader takes out line comments and literals. A block comment holding an apostrophe would make it read code
+    as a literal."""
+    assert "/*" not in sql and "*/" not in sql
+
+
+def test_nothing_is_granted_or_switched_off():
+    code = _code(_SQL).upper()
+    assert not re.search(r"\b(GRANT|REVOKE|SECURITY DEFINER|DISABLE|RESET|OWNER TO|ALTER FUNCTION|ALTER DEFAULT)\b", code)
+
+
 def test_no_pattern_has_a_backslash():
     """Under standard_conforming_strings = off a backslash in a plain literal is taken away. The pin decides; this is
     so that a body pasted elsewhere without it still means the same."""
@@ -122,7 +134,8 @@ def test_the_one_block_sets_its_path_first_names_public_and_puts_the_path_back()
     assert {v: k for k, v in back} == declared and back[-1] == ("search_path", "session_path")
     assert re.search(r"PERFORM pg_catalog\.set_config\('search_path', session_path, true\);\s*END\s*\$tables\$;$", raw)
     relations = re.findall(r"(?:CREATE TABLE IF NOT EXISTS|INSERT INTO|\bON|FROM)\s+(?!CONFLICT|UPDATE)([\w.]+)", block)
-    assert relations and all(r.startswith(("public.", "pg_catalog.")) for r in relations if r != "public"), relations
+    assert relations and all(r.startswith(("public.", "pg_catalog.")) for r in relations
+                              if not re.match(r"[a-z]\.", r)), relations  # "ON d.x = ..." is a join on an alias
 
 
 def test_the_down_file_drops_by_qualified_name_and_only_in_execute_strings():
