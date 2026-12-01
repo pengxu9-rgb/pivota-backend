@@ -122,8 +122,9 @@ INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, o
 VALUES ('alapsed.test', 'b', 'US', 'verified_retailer', 'coverage_gap_check', 'live', now() - interval '3 days',
         now() - interval '3 days', now() - interval '50 hours', now() - interval '1 day', 'agent:expired', 'expired');
 RESET session_replication_role;
-INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref)
-VALUES ('cleared.test', 'p', 'reviewed', 'go-1');
+INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref)
+VALUES ('cleared.test', 'person-1', 'p@example.test', 'The returns page was read again and is fine',
+        '2026-12-01T02:40Z owner message in the thread');
 """
 KINDS = 12
 #: domain -> (show, tier, reason) for brand 'b' in US: the answer whatever the session's path.
@@ -317,8 +318,8 @@ async def test_a_clear_is_never_edited_or_deleted_under_every_path(session, chan
 async def test_an_agents_transaction_never_clears_a_seller_under_every_path(session):
     await session.execute("SELECT set_config('pivota.seller_admission_actor', 'agent', true)")
     await _refused(session, "seller_admission_clears_person_only",
-                   "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
-                   "VALUES ('held.test', 'p', 'why', 'go')")
+                   "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, "
+                   "owner_go_ref) VALUES ('held.test', 'p', 'p@e.test', 'why', 'go')")
 
 
 @pytest.mark.parametrize("quotes", ["on", "off"])
@@ -561,8 +562,9 @@ _ONE_ROW = {
              "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'lane_request', 'live', now() + interval '1 hour')",
     "held_person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, "
                    "held_reason) VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person', now(), 'p', 'r')",
-    "clear": "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
-             "VALUES ('a.test', 'p', 'why', 'go')",
+    "clear": "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, "
+             "owner_go_ref) VALUES ('a.test', 'person-1', 'p@example.test', 'The returns page was read again and is fine', "
+             "'2026-12-01T02:40Z owner message in the thread')",
     "person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
               "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person')",
 }

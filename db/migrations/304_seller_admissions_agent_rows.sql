@@ -187,9 +187,15 @@ $fn$;
 CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
     id BIGSERIAL PRIMARY KEY,
     selling_domain TEXT NOT NULL,
+    -- WHO: the sign-in token's subject (and the email it carries, for a reader).
     cleared_by TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_by CHECK (btrim(cleared_by) <> ''),
-    reason TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_reason CHECK (length(btrim(reason)) BETWEEN 3 AND 2000),
-    owner_go_ref TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_go CHECK (btrim(owner_go_ref) <> ''),
+    cleared_by_email TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_email CHECK (cleared_by_email LIKE '%_@_%'),
+    reason TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_reason CHECK (length(btrim(reason)) BETWEEN 20 AND 2000),
+    -- WHOSE GO: a message a person can look up, an https link to it or its UTC minute and where it is.
+    owner_go_ref TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_go CHECK (
+        length(owner_go_ref) BETWEEN 18 AND 480 AND owner_go_ref !~ '[[:cntrl:]]' AND (
+            owner_go_ref ~ '^https://[^[:space:]]+$'
+            OR owner_go_ref ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [^[:space:]]{2}')),
     cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE public.seller_admission_seller_clears DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_domain;

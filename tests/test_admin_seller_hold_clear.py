@@ -16,11 +16,13 @@ from routes import admin_seller_hold_clear as route  # noqa: E402
 from services.seller_admission import hold_clear  # noqa: E402
 from utils.auth import require_admin  # noqa: E402
 
-BODY = {"domain": "www.examplestore.test", "reason": "reviewed the store", "owner_go_ref": "go-1"}
+GO = "2026-12-01T02:40Z owner message in the seller admission thread"
+REASON = "The returns page was read again and the store now names its company"
+BODY = {"domain": "www.examplestore.test", "reason": REASON, "owner_go_ref": GO}
 PATH = route.PREFIX + "/clear"
 
 
-async def _post(body, *, user={"email": "p@example.test"}, flag="true", monkeypatch=None, outcome=None):  # noqa: B006
+async def _post(body, *, user={"sub": "person-1", "email": "p@example.test"}, flag="true", monkeypatch=None, outcome=None):  # noqa: B006
     calls = []
 
     async def clear(**kw):
@@ -45,7 +47,7 @@ async def _post(body, *, user={"email": "p@example.test"}, flag="true", monkeypa
 @pytest.mark.parametrize("flag", [None, "", "false", "0", "shadow"])
 @pytest.mark.parametrize("body", [BODY, {}, {"x": 1}])
 async def test_off_is_a_404_whatever_is_sent_and_whoever_asks(monkeypatch, flag, body):
-    for user in (None, {"email": "p@example.test"}):
+    for user in (None, {"sub": "person-1", "email": "p@example.test"}):
         res, calls = await _post(body, flag=flag, user=user, monkeypatch=monkeypatch)
         assert (res.status_code, res.json(), calls) == (404, {"detail": "Not Found"}, [])
 
@@ -73,12 +75,50 @@ async def test_a_bad_body_is_422_and_clears_nothing(monkeypatch, over):
 
 
 async def test_the_person_is_the_tokens_and_the_reason_is_theirs(monkeypatch):
-    res, calls = await _post({**BODY, "reason": "  reviewed the store "}, monkeypatch=monkeypatch)
+    res, calls = await _post({**BODY, "reason": f"  {REASON} "}, monkeypatch=monkeypatch)
     assert res.status_code == 200 and res.json()["clear_id"] == 7
-    assert calls == [{"host": "www.examplestore.test", "reason": "reviewed the store", "owner_go_ref": "go-1",
-                      "actor": "p@example.test"}]
-    res, calls = await _post(BODY, user={"email": " "}, monkeypatch=monkeypatch)
+    assert calls == [{"host": "www.examplestore.test", "reason": REASON, "owner_go_ref": GO,
+                      "actor": "person-1", "actor_email": "p@example.test"}]
+
+
+@pytest.mark.parametrize("user", [{"sub": " ", "email": "p@example.test"}, {"email": "p@example.test"}, {"sub": "person-1"},
+                                  {"sub": "admin_key", "email": "admin_key@local"},
+                                  {"sub": "test-user", "email": "test@example.com"}, {"sub": "person-1", "email": "person-1"}])
+async def test_a_token_that_names_no_person_is_403(monkeypatch, user):
+    res, calls = await _post(BODY, user=user, monkeypatch=monkeypatch)
     assert res.status_code == 403 and calls == []
+
+
+TYPED = [(REASON, True), ("Le magasin a été revu par une personne", True), ("", False), ("ok", False), ("x" * 40, False),
+         ("cleared cleared cleared cleared", False), ("TODO write the reason for this store", False),
+         ("<reason for clearing this store>", False), ("{{reason}} for the store we reviewed", False),
+         ("placeholder text for this store here", False), ("n/a this store was reviewed today", False),
+         ("1234567890 1234567890 1234", False)]
+
+
+@pytest.mark.parametrize("reason,typed", TYPED)
+def test_a_blank_or_templated_reason_is_not_a_reason(reason, typed):
+    assert hold_clear.reason_is_typed(reason) is typed
+
+
+GOES = [(GO, True), ("https://claude.ai/artifact/abcdef#message-1", True), ("go-1", False), ("yes", False), ("", False),
+        ("http://example.test/message/123456", False), ("https://x", False), ("https://example.test/a b c d e f", False),
+        ("2026-12-01 owner said yes", False), ("2026-12-01T02:40Z", False), (GO + "\nmore", False), ("2026-12-01T02:40Z  two spaces", False),
+        ("https://example.test/" + "m" * 459, True), ("https://example.test/" + "m" * 460, False)]
+
+
+@pytest.mark.parametrize("ref,ok", GOES)
+def test_the_owners_go_is_a_message_a_person_can_look_up(ref, ok):
+    assert bool(hold_clear.OWNER_GO_REF.fullmatch(ref)) is ok
+
+
+@pytest.mark.parametrize("over,code", [({"actor": "admin_key"}, "not_a_person"), ({"actor_email": "x"}, "not_a_person"),
+                                       ({"reason": "TODO"}, "reason_not_typed"), ({"owner_go_ref": "go-1"}, "owner_go_not_a_message")])
+async def test_the_service_refuses_each_before_it_looks_at_anything(monkeypatch, over, code):
+    with pytest.raises(hold_clear.ClearRefused) as caught:
+        await hold_clear.clear_seller(**{"host": "examplestore.test", "reason": REASON, "owner_go_ref": GO, "actor": "person-1",
+                                         "actor_email": "p@example.test", **over})
+    assert caught.value.code == code
 
 
 @pytest.mark.parametrize("outcome,status", [(hold_clear.ClearRefused("nothing_to_clear"), 409),

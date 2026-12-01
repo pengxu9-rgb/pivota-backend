@@ -653,10 +653,16 @@ async def test_a_hold_of_one_brand_and_an_agent_insert_of_another_are_ordered_by
         await b.close()
 
 
-async def _clear(db, domain=DOMAIN, reason="reviewed the whole store"):
+_WHY = "The returns page was read again and the store now names its company"
+_GO = "2026-12-01T02:40Z owner message in the seller admission thread"
+
+
+async def _clear(db, domain=DOMAIN):
     from services.seller_admission import hold_clear
 
-    return await hold_clear.clear_seller(host=f"www.{domain}", reason=reason, owner_go_ref="go-1", actor="p@example.test")
+    host = domain if domain == "co.uk" else f"www.{domain}"
+    return await hold_clear.clear_seller(host=host, reason=_WHY, owner_go_ref=_GO, actor="person-1",
+                                         actor_email="p@example.test")
 
 
 @pytest.mark.parametrize("how", ["held", "withdrawn"])
@@ -674,7 +680,7 @@ async def test_a_persons_clear_lets_agents_admit_the_other_brands_and_a_new_hold
     assert await reason("brand beta") == how
     out = await _clear(db)
     assert (out["selling_domain"], out["held_records"], out["withdrawn_records"], out["cleared_by"]) == (
-        DOMAIN, int(how == "held"), int(how == "withdrawn"), "p@example.test")
+        DOMAIN, int(how == "held"), int(how == "withdrawn"), "person-1")
     assert await reason("brand beta") == "no_served_tier" and await reason(KEY, "SG") == "no_served_tier"
     assert await reason(KEY) == how  # the brand itself stays down until a person decides it
     with pytest.raises(Exception, match="withdrawn or is held"):
@@ -692,9 +698,7 @@ async def test_a_clear_needs_something_to_clear_and_a_real_seller(db):
 
     for domain, code in ((DOMAIN, "nothing_to_clear"), ("co.uk", "unregistrable_domain")):
         with pytest.raises(ClearRefused) as caught:
-            await _clear(db, domain) if domain == DOMAIN else await __import__(
-                "services.seller_admission.hold_clear", fromlist=["x"]).clear_seller(
-                    host=domain, reason="why", owner_go_ref="go", actor="p")
+            await _clear(db, domain)
         assert caught.value.code == code
     await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
     await _clear(db)
@@ -703,13 +707,35 @@ async def test_a_clear_needs_something_to_clear_and_a_real_seller(db):
     assert await db.fetch_val("SELECT count(*) FROM seller_admission_seller_clears") == 1
 
 
-@pytest.mark.parametrize("column,value", [("cleared_by", " "), ("reason", "ab"), ("reason", "x" * 2001),
-                                          ("owner_go_ref", ""), ("selling_domain", "www.examplestore.test")])
+@pytest.mark.parametrize("column,value", [
+    ("cleared_by", " "), ("cleared_by_email", "x"), ("reason", "too short"), ("reason", "x" * 2001), ("owner_go_ref", ""),
+    ("owner_go_ref", "go-1"), ("owner_go_ref", "http://example.test/message/1"), ("owner_go_ref", "https://example.test/a b"),
+    ("selling_domain", "www.examplestore.test")])
 async def test_a_clear_names_a_person_a_reason_a_go_and_the_sellers_key(db, column, value):
-    row = {"selling_domain": DOMAIN, "cleared_by": "p", "reason": "why", "owner_go_ref": "go", column: value}
+    row = {"selling_domain": DOMAIN, "cleared_by": "person-1", "cleared_by_email": "p@example.test", "reason": _WHY,
+           "owner_go_ref": _GO, column: value}
     with pytest.raises(Exception, match="ck_seller_admission_clears_"):
-        await db.execute("INSERT INTO seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
-                         "VALUES (:selling_domain, :cleared_by, :reason, :owner_go_ref)", row)
+        await db.execute("INSERT INTO seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, "
+                         "owner_go_ref) VALUES (:selling_domain, :cleared_by, :cleared_by_email, :reason, :owner_go_ref)", row)
+
+
+async def test_the_go_rule_of_the_code_and_of_the_table_are_the_same(db):
+    from services.seller_admission import hold_clear
+    from tests.test_admin_seller_hold_clear import GOES
+
+    for ref, ok in GOES:
+        assert bool(hold_clear.OWNER_GO_REF.fullmatch(ref)) is ok
+        async with db.transaction(force_rollback=True):
+            try:
+                async with db.transaction():
+                    await db.execute("INSERT INTO seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, "
+                                     "reason, owner_go_ref) VALUES (:d, 'person-1', 'p@example.test', :r, :g)",
+                                     {"d": DOMAIN, "r": _WHY, "g": ref})
+                stored = True
+            except Exception as exc:  # noqa: BLE001
+                assert "ck_seller_admission_clears_go" in str(exc), str(exc)
+                stored = False
+        assert stored is ok, ref
 
 
 async def test_a_hold_that_began_before_a_clear_and_commits_after_it_still_stops_the_seller(db):
