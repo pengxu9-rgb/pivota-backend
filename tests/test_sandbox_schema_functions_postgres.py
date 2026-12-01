@@ -11,8 +11,10 @@ tests/fixtures/sandbox_schema (be#2980 at dbc8835af, which this list was written
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -274,11 +276,13 @@ REFUSED = {
                                         "    SET row_security TO 'off'\n    SET standard_conforming_strings TO 'on'\n"), DEF),
     "the_search_path_in_one_string": (_edit(KEY, "'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public, pg_temp'"), DEF),
     "the_search_path_in_two_strings": (_edit(KEY, "'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public', 'pg_temp'"), DEF),
+    "another_setting_with_the_same_values": (_edit(KEY, "SET row_security TO 'off'", "SET enable_seqscan TO 'off'"), DEF),
     "a_setting_to_default": (_edit(KEY, "    SET row_security TO 'off'\n", "    SET row_security TO 'off'\n    SET work_mem TO DEFAULT\n"), DEF),
     "a_setting_to_a_number": (_edit(KEY, "    SET row_security TO 'off'\n", "    SET row_security TO 'off'\n    SET work_mem TO 64\n"), DEF),
     "volatility_twice": (_edit(KEY, "IMMUTABLE", "IMMUTABLE IMMUTABLE"), DEF),
     "strict_twice": (_edit(KEY, "STRICT", "STRICT STRICT"), DEF),
     "a_two_part_body": (_edit(KEY, "    AS $$", "    AS 'x', $$"), DEF),
+    "a_body_then_a_second_part": (lambda t: _sub(t, _function(t, KEY), _function(t, KEY).rstrip(";\n") + ", 'x';\n"), DEF),
     "a_second_body_first": (_edit(KEY, "LANGUAGE sql", "LANGUAGE sql AS 'SELECT 1'"), DEF),
     "a_percent_type_argument": (_edit(KEY, "(p_raw text)", "(p_raw public.seller_admissions.brand_key%TYPE)"), DEF),
     "a_percent_type_that_reads_as_text": (_edit(KEY, "(p_raw text)", "(p_raw pg_catalog.text%TYPE)"), DEF),
@@ -436,6 +440,10 @@ CATALOG = {
         "CREATE CAST (public.ze AS text) WITH FUNCTION public.zce(public.ze) AS IMPLICIT"], "instead of pg_catalog's \\(cast public.ze\\)"),
     "a_shadow_of_a_builtin": (dict(), ["CREATE FUNCTION public.array_length(text[], integer) RETURNS integer LANGUAGE sql IMMUTABLE "
                                        "AS 'SELECT 1'"], "instead of pg_catalog's \\(function array_length\\)"),
+    # an owner can do this, and it writes a pg_depend row on an extension (deptype x): not the one that makes a member
+    "a_shadow_that_depends_on_an_extension": (dict(), [
+        "CREATE FUNCTION public.array_length(text[], integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1'",
+        "ALTER FUNCTION public.array_length(text[], integer) DEPENDS ON EXTENSION plpgsql"], "instead of pg_catalog's \\(function array_length\\)"),
     "one_not_in_the_plan": (dict(plan=F.Plan()), [], "not the ones the dump defines"),
     "a_check_not_in_the_plan": (dict(checks=frozenset({("seller_admissions", DOMAIN)})), [], DEPENDS),
 }
@@ -461,7 +469,8 @@ FIELDS = {
     "argument_mode": ("(p_raw text)", "(INOUT p_raw text)"), "variadic": ("(p_raw text)", "(VARIADIC p_raw text[])"),
     "return_type": ("RETURNS text", "RETURNS character varying"), "set": ("RETURNS text", "RETURNS SETOF text"),
     "rows": ("RETURNS text", "RETURNS SETOF text ROWS 5"), "language": ("LANGUAGE sql", "LANGUAGE plpgsql"),
-    "cost": (" STRICT", " STRICT COST 7"),
+    "cost": (" STRICT", " STRICT COST 7"), "kind": (" STRICT", " STRICT WINDOW"),
+    "setting_name": ("SET row_security TO 'off'", "SET enable_seqscan TO 'off'"),
     "settings_one_string": ("'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public, pg_temp'"),
 }
 
@@ -487,12 +496,14 @@ O_CHECK = ("CREATE SCHEMA o; CREATE TABLE o.seller_admissions (selling_domain te
     ('ALTER FUNCTION public.seller_brand_key(text) OWNER TO "%s"' % DUMP_ROLE, "not its reviewed definition"),
     ("ALTER FUNCTION public.seller_brand_key(text) SUPPORT pg_catalog.text_starts_with_support", "not its reviewed definition"),
     (O_CHECK, DEPENDS),
+    # an aggregate is a pg_proc row too, with no SQL body and no defaults; the parser refuses every CREATE AGGREGATE
+    ("CREATE AGGREGATE public.za(*) (SFUNC = public.seller_brand_key, STYPE = text, INITCOND = '')", DEPENDS),
     ("CREATE SCHEMA o; CREATE FUNCTION o.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'", r"\(function upper\)"),
     ("CREATE FUNCTION public.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; "
      'ALTER FUNCTION public.upper(text) OWNER TO "%s"' % DUMP_ROLE, r"\(function upper\)"),
     ("CREATE TYPE public.ze AS ENUM ('a'); CREATE CAST (public.ze AS integer) WITH INOUT AS IMPLICIT", r"\(cast public.ze\)"),
     ("SELECT 1", None),
-], ids=["leakproof", "owner", "support", "another_schemas_check", "another_schemas_function", "another_owners_function", "an_io_cast",
+], ids=["leakproof", "owner", "support", "another_schemas_check", "an_aggregate", "another_schemas_function", "another_owners_function", "an_io_cast",
         "the_control"])
 async def test_the_catalog_layer_as_a_superuser_sees_it(dbs, dump303, statement, match):
     """What the apply role cannot even do, asked of the catalog check itself. The last one is the control."""
@@ -570,6 +581,7 @@ async def test_an_extensions_own_functions_operators_and_casts_are_the_admins(db
 #: The cold review's F3: accepted by the parser; autovacuum then evaluated it on the row, after the commit.
 STATISTICS = "a statistics object with an expression|ANALYZE would evaluate"
 OPTIONS = "autovacuum settings of its own"
+PARENT = "a parent or a child table"
 ANALYZED = {
     "settings_nextval": ("CREATE STATISTICS public.zs ON (nextval('public.seller_admissions_id_seq'::regclass)) FROM "
                          "public.seller_admission_settings", STATISTICS),
@@ -581,6 +593,9 @@ ANALYZED = {
     "ledger_nextval": ("CREATE STATISTICS public.zs ON (nextval('public.offer_audit_id_seq'::regclass)) FROM "
                        "public.startup_sql_migrations", STATISTICS),
     "other_ledger_mixed": ("CREATE STATISTICS public.zs ON lower(id), applied_at FROM public.schema_migrations", STATISTICS),
+    "ledger_under_a_parent": ("CREATE TABLE public.zp (id text NOT NULL);\nCREATE STATISTICS public.zs ON (nextval("
+                              "'public.offer_audit_id_seq'::regclass)) FROM public.zp;\nALTER TABLE ONLY public.schema_migrations INHERIT public.zp", PARENT),
+    "ledger_with_a_child": ("CREATE TABLE public.zc () INHERITS (public.startup_sql_migrations)", PARENT),
     "ledger_autovacuum": ("ALTER TABLE ONLY public.startup_sql_migrations SET (autovacuum_analyze_scale_factor=0)", OPTIONS),
     "other_ledger_toast_autovacuum": ("ALTER TABLE ONLY public.schema_migrations SET (toast.autovacuum_enabled=false)", OPTIONS),
 }
@@ -592,6 +607,37 @@ async def test_nothing_is_left_for_analyze_to_run_on_a_row_the_job_inserts(dbs, 
     text = _plus(dump303, statement)
     A.validate_schema_sql(text)
     await _refused(tmp_path, text, match)
+
+
+@pytest.mark.parametrize("statement,found", [
+    (None, ""), ("CREATE FUNCTION public.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'", "function upper"),
+], ids=["an_empty_database", "a_leftover"])
+async def test_the_runbooks_stand_in_query_as_it_is_written_there(dbs, tmp_path, statement, found):
+    """The block of 10a-sandbox, run whole: gcloud is a fake that runs the container's command here."""
+    import asyncpg
+
+    text = (ROOT / "infra/gcp/sandbox/RUNBOOK.md").read_text()
+    block = re.search(r"```bash\n(STAND_INS=.*?)```", text, re.S).group(1)
+    (tmp_path / "gcloud").write_text('#!/bin/bash\nfor a in "$@"; do case "$a" in --args=^@@^*) cmd="${a#--args=^@@^}"; args=(); '
+                                     'while [[ "$cmd" == *@@* ]]; do args+=("${cmd%%@@*}"); cmd="${cmd#*@@}"; done; args+=("$cmd"); '
+                                     'bash "${args[@]}"; exit ;; esac; done\necho "gcloud $4 $5 $6"\n')
+    (tmp_path / "psql").write_text('#!/bin/bash\nprintf "%%s" "$PGOPTIONS" > "%s/options"\nexec "%s" "$@"\n' % (tmp_path, PSQL))
+    (tmp_path / "gcloud").chmod(0o755)
+    (tmp_path / "psql").chmod(0o755)
+    admin = await asyncpg.connect(DST)
+    try:
+        for name in ("citext", "pg_trgm"):
+            await admin.execute("CREATE EXTENSION %s WITH SCHEMA public" % name)
+        if statement:
+            await admin.execute(statement)
+    finally:
+        await admin.close()
+    done = subprocess.run(["bash", "-e", "-c", block], cwd=ROOT, capture_output=True, text=True, env={
+        "PATH": "%s:%s:/usr/bin:/bin" % (tmp_path, os.path.dirname(sys.executable)), "DATABASE_URL": DST, "SANDBOX_PROJECT": "p",
+        "PG_IMG": "i", "VPC_FLAGS": ""})
+    assert (tmp_path / "options").read_text() == "-c default_transaction_read_only=on -c search_path=pg_catalog,pg_temp"
+    assert "STAND_INS [%s]\n" % found in done.stdout, done.stdout + done.stderr
+    assert (done.returncode == 0) is (found == "") and ("execute sandbox-stand-ins" in done.stdout) is (found == "")
 
 
 # ------------------------------------------------------------------ why: what the server does (measured per major)

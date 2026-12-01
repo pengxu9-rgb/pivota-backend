@@ -386,5 +386,5 @@ async def catalog_refusal(conn, plan: Plan, *, timeout: float) -> Optional[str]:
         return "a listed CHECK the dump adds is not in the catalog"
     found = [r["what"] for r in await conn.fetch(_STAND_INS_SQL, timeout=timeout)]
     if found:
-        return "the dump made something a listed body could pick instead of pg_catalog's (%s)" % ", ".join(found[:5])
+        return "the database holds something a listed body could pick instead of pg_catalog's (%s)" % ", ".join(found[:5])
     return None

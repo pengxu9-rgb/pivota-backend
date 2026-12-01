@@ -697,6 +697,7 @@ SELECT c.relname, c.relkind::pg_catalog.text AS relkind, c.relrowsecurity,
               WHERE d.adrelid = c.oid) AS defaults,
        EXISTS (SELECT 1 FROM pg_catalog.pg_statistic_ext x WHERE x.stxrelid = c.oid AND x.stxexprs IS NOT NULL)
          AS has_statistics_expression,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid OR h.inhparent = c.oid) AS has_inheritance,
        EXISTS (SELECT 1 FROM pg_catalog.pg_class o, pg_catalog.unnest(o.reloptions) u (v)
                 WHERE o.oid IN (c.oid, c.reltoastrelid) AND u.v LIKE 'autovacuum%') AS has_autovacuum_options
   FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -720,6 +721,8 @@ async def _ledger_tables_refusal(conn) -> Optional[str]:
                              # ANALYZE evaluates a statistics object's expression on every row, after the commit and
                              # outside the audit; the table's own autovacuum settings decide how soon
                              ("has_statistics_expression", "a statistics object with an expression"),
+                             # ANALYZE of a parent evaluates the parent's on its children's rows too
+                             ("has_inheritance", "a parent or a child table"),
                              ("has_autovacuum_options", "autovacuum settings of its own")):
             if row[column]:
                 return "ledger table %s has %s" % (name, what)
