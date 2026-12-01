@@ -4,6 +4,25 @@
 
 **Decision owner:** Founder. **Runtime owners:** the backend's `offers.resolve` code owner and the agent gateway's `get_offers` code owner, to be named at acceptance. Both are needed: the backend cuts the offer list before the gateway sees it, and the gateway reads merchants live after that cut.
 
+## Amendment 3 (owner, 2026-12-01): offers found through a granted feed
+
+*Decided by the owner on 2026-12-01; this ADR stays Proposed. Where it conflicts with the amendments or the text below, this amendment governs. ADR-031 Amendment 3 lists which points are the owner's; the rest carries them out. Companions: ADR-031 Amendment 3, ADR-032 Amendment 3, ADR-033 Amendment 4.*
+
+1. **Match values.** A feed match that passed its check in the request takes what a live one takes: `confirmed` is `exact`, `likely` is `loose`. Only a `confirmed` match at variant grain is `comparable`.
+2. **Every fact other than the match is the door's or a stored seller fact.** The price and stock have `live_read` as their source. The match keeps `match` as its source, and `match.basis` may name a feed as the kind of source of a field, never which feed, and only where `show` allows.
+3. **`found_via`** gains the value `feed`, with the snapshot's time, beside the time the door answered. It names no platform and no seller.
+4. **What was asked.** The answer says whether granted feeds were consulted for the product. It claims nothing about their answering in time, because none is read in the request.
+5. **The order and its version do not change.** Finding an offer through a feed is not a rule.
+6. **The admitted-sellers filter** applies to it from the moment `FEED_RECALL` is `on`, as Amendment 2 does for a seller found live.
+7. **Text this amendment overrides:** Amendment 1 items 2 and 3, whose live match values and `found_via` gain the feed case; item 4's "kinds of source that were asked" and "whether each answered", for feeds; and the admitted-sellers filter's "once ADR-033 is built", for a seller found through a feed. Amendment 1 item 7's switches are unchanged and bind it (ADR-031 Amendment 3, item 17).
+
+## Amendment 2 (owner, 2026-11-29): the admitted-sellers filter for offers found live
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2, ADR-033 Amendment 2.*
+
+1. **For a seller found live, the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on`**, not once ADR-033 is built. Such a seller is admitted as ADR-033 Amendment 2, item 1 says: a served tier, or the live checks passed in the same request.
+2. **Text this amendment overrides:** the admitted-sellers filter's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live only.
+
 ## Amendment 1 (owner, 2026-11-26): offers found live are labelled, and only confirmed ones compete
 
 *Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-031 Amendment 1, ADR-032 Amendment 1, ADR-033 Amendment 1.*

@@ -310,12 +310,12 @@ mappings, servers, roles, grants, or row data in the schema file.
 *10a-image (pivota-shared, own go).* The dump needs `pg_dump` 17 and `curl`, which the backend
 image lacks. Build only from a release whose `scripts/sandbox/dump_prod_schema.sh` is
 sandbox-backend's manifest-format-2 version (DSN off argv, lock wait, deadline, explicit-column
-ledgers). **Do not build yet:** the controller did not approve 77a881c7f (its apply gate had
-bypasses), so the format-2 script will come from a later, fixed sandbox-backend commit, and this
-step waits for it: the sandbox apply accepts only format 2, and the Dockerfile refuses to
-build from an older script. The script's only subcommand, `check <schema.sql> <ledgers.sql>`, runs
-just its refusals and serves the human read below. From a pivota-backend checkout at
-`$BACKEND_SHA` (the release commit):
+ledgers). That version is on main since be#2933 (merged as 9481578ec, the approved successor of
+77a881c7f, whose apply gate had bypasses), so any release cut after it qualifies: the sandbox apply
+accepts only format 2, and the Dockerfile refuses to build from an older script. The build is still
+its own go, after step 9, with `COMMIT_SHA` = the release commit. The script's only subcommand,
+`check <schema.sql> <ledgers.sql>`, runs just its refusals and serves the human read below. From a
+pivota-backend checkout at `$BACKEND_SHA` (the release commit):
 ```bash
 gcloud builds submit --config infra/gcp/sandbox/cloudbuild.schema-dump.yaml --project pivota-shared \
   --substitutions=COMMIT_SHA=$BACKEND_SHA .
@@ -403,15 +403,20 @@ UNION ALL SELECT 'pg_namespace'::regclass, oid FROM pg_namespace WHERE nspowner 
 UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc WHERE proowner = 'sandbox_schema_dump'::regrole
 UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type WHERE typowner = 'sandbox_schema_dump'::regrole
 UNION ALL SELECT 'pg_largeobject_metadata'::regclass, oid FROM pg_largeobject_metadata WHERE lomowner = 'sandbox_schema_dump'::regrole;
--- 7. may write no large object (Postgres 17: has_largeobject_privilege), and the compat switch that
---    would skip large-object ACLs is off
-SELECT 'large object ' || oid FROM pg_largeobject_metadata
- WHERE has_largeobject_privilege('sandbox_schema_dump', oid, 'UPDATE')
+-- 7. may write no large object, and the compat switch that would skip large-object ACLs is off. Read
+--    from the owner and the ACL: Postgres has has_largeobject_privilege only from 18 and prod is 17, so
+--    the call that stood here before 2026-12-01 could not run there
+SELECT 'large object ' || l.oid FROM pg_largeobject_metadata l
+ WHERE pg_has_role('sandbox_schema_dump', l.lomowner, 'MEMBER')
+    OR EXISTS (SELECT 1 FROM aclexplode(l.lomacl) a WHERE a.privilege_type = 'UPDATE'
+               AND (a.grantee = 0 OR pg_has_role('sandbox_schema_dump', a.grantee, 'MEMBER')))
 UNION ALL SELECT 'lo_compat_privileges=on' WHERE current_setting('lo_compat_privileges')::boolean;
 ```
 **Decided 2026-11-26 by the owner: accepted as documented (no prod change).** PUBLIC may EXECUTE
-`lo_create` on prod, and a READ ONLY transaction does not stop it (measured on Postgres 15 by
-sandbox-backend). The dump script never calls it, so the checks accept it. The prod-wide
+`lo_create` on prod, and a READ ONLY transaction does not stop it on Postgres 15 (measured by
+sandbox-backend); `test_lo_create_in_the_dumps_session` (tests/test_sandbox_schema_apply_postgres.py)
+pins what each major does. Whatever the major, the credential can `BEGIN READ WRITE` and then create
+one. The dump script never calls it, so the checks accept it. The prod-wide
 `REVOKE EXECUTE ON FUNCTION lo_create(oid), lo_creat(integer), lo_from_bytea(oid, bytea) FROM PUBLIC`
 is NOT run, by that decision; revisiting it would be its own gated prod change.
 
