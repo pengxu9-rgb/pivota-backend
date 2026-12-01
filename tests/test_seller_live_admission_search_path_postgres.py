@@ -654,6 +654,40 @@ async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
     assert _columns_and_guards(DOWN) == ("2", "2")
 
 
+async def _wait_until(conn, what: str) -> None:
+    import asyncio
+
+    for _ in range(100):
+        if await conn.fetchval("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                               "AND wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%' AND pid <> pg_backend_pid()", what):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("it never waited for a lock")
+
+
+async def test_a_clear_written_while_the_down_file_waits_is_never_dropped(src):
+    """Written past the triggers (a restore, a data fix), so it holds no lock on the admissions' table: the down file must
+    lock the clears' own table before it looks."""
+    import asyncio
+
+    _build_bare(DOWN)
+    writer, reverter = await asyncpg.connect(_url(DOWN)), await asyncpg.connect(_url(DOWN))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute(_ONE_ROW["clear"])
+        down = asyncio.ensure_future(reverter.execute(_M304_DOWN.read_text("utf-8")))
+        await _wait_until(writer, "304")
+        await tx.commit()
+        with pytest.raises(asyncpg.PostgresError, match="a person has cleared a seller"):
+            await down
+    finally:
+        await writer.close()
+        await reverter.close()
+    assert _columns_and_guards(DOWN) == ("2", "2")
+    assert _must(DOWN, "-c", "SELECT count(*) FROM public.seller_admission_seller_clears").strip() == "1"
+
+
 async def test_a_row_written_while_the_down_file_waits_is_never_dropped_into_a_persons(src):
     import asyncio
 

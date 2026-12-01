@@ -1064,6 +1064,17 @@ async def test_a_clear_never_revives_a_persons_record_over_its_own_withdrawal(db
     assert await _why_not(db, KEY) == "withdrawn"
 
 
+async def test_a_clear_never_revives_a_persons_record_over_a_later_withdrawal_of_every_brand(db):
+    """The withdrawn record is of every brand, so the brand's own rule does not hide this one: only the order does."""
+    await _insert(db, _person_row())
+    await _withdraw(db, await _insert(db, _person_row(brand_key="*", tier="established")))
+    assert await _why_not(db, KEY) == "withdrawn"
+    await _clear(db)
+    assert await _why_not(db, KEY) == "withdrawn"
+    await _insert(db, _person_row(market="*", tier="established"))  # decided after it, by a person
+    assert await _why_not(db, KEY) == "served_tier"
+
+
 async def test_the_latest_of_two_clears_is_the_one_that_counts(db):
     for brand in (KEY, "brand beta"):
         await _insert(db, _agent_row(brand_key=brand))
@@ -1101,9 +1112,11 @@ async def test_a_stop_names_the_record_that_stops_and_its_origin(db, row):
     assert (got["record_id"], got["origin"]) == (rid, "person" if row == "person" else "lane_request")
 
 
-async def test_an_agents_record_never_serves_over_a_covering_withdrawal_however_it_got_there(db):
-    """304 refuses to write one; a restored or planted one is not shown either."""
-    await _withdraw(db, await _insert(db, _agent_row()))
+@pytest.mark.parametrize("brand", [KEY, "*"])
+async def test_an_agents_record_never_serves_over_a_covering_withdrawal_however_it_got_there(db, brand):
+    """304 refuses to write one; a restored or planted one is not shown either. ('*': once cleared, the whole-seller stop no
+    longer hides it, and only the covering withdrawal does.)"""
+    await _withdraw(db, await _insert(db, _person_row(brand_key="*", tier="established") if brand == "*" else _agent_row()))
     await _clear(db)
     async with db.connection():
         await db.execute("SET session_replication_role = replica")
@@ -1158,6 +1171,9 @@ async def test_a_server_clock_that_steps_back_puts_nothing_in_the_wrong_order(db
         assert await _why_not(db, KEY) == "served_tier"
         return
     assert await _why_not(db, "brand gamma") == ("withdrawn" if what == "withdraw" else "held")
+    # Strictly later, not merely not earlier: no two of one seller's times are ever the same moment.
+    assert await db.fetch_val("SELECT (SELECT max(greatest(held_at, withdrawn_at)) FROM seller_admissions) > "
+                              "(SELECT max(cleared_at) FROM seller_admission_seller_clears)")
 
 
 @pytest.mark.parametrize("level", ["repeatable_read", "serializable"])
