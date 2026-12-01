@@ -15,13 +15,13 @@ lane's own, in the order Amendment 1 and 2 give:
     5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written (but an
                                                    agent's row is not shown while agent writes are not permitted, and
                                                    nobody's is when a live check of THIS call fails; when one
-                                                   cannot be read an agent's row is not shown and a person's is)
+                                                   cannot be read an agent's row is not shown (owner, 2026-12-01)
+                                                   and a person's is)
     6    this request's live checks                all pass: admitted, a `verified_retailer` row written at once
                                                    (checks_stage 'live', expires decided_at + LIVE_STAGE_TTL);
                                                    one FAILS or cannot be read: LIVE_CHECK_FAIL_ACTION decides.
-                                                   'refuse' (the owner's decision of 2026-11-29 for a check that
-                                                   FAILS; one that cannot be read is treated the same here, which the
-                                                   owner has not decided yet; and the default):
+                                                   'refuse' (the owner's decisions of 2026-11-29 for a check that
+                                                   FAILS and of 2026-12-01 for one that cannot be read; the default):
                                                    refused in the answer, NO row written, like a marketplace host.
                                                    'hold' (kept so the constant can be switched in code): a held row
                                                    naming the failing or unreadable checks. Not shown either way.

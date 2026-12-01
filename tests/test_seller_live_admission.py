@@ -284,8 +284,8 @@ def test_a_served_tier_is_not_shown_when_a_live_check_of_this_call_fails_and_not
 
 
 def test_first_seen_runs_the_live_checks():
-    """A failed live check is refused and nothing is written (owner, 2026-11-29); an unreadable one is treated the same
-    here, which the owner has not decided yet."""
+    """A failed live check (owner, 2026-11-29) and one that cannot be read (owner, 2026-12-01) are refused and nothing is
+    written."""
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=PASS) == aa.Decision(
         "admit", True, "verified_retailer", "live_checks_passed")
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL) == aa.Decision(

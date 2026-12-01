@@ -950,6 +950,15 @@ async def test_after_a_clear_the_brand_stays_down_for_agents_in_every_market_and
     assert (await _row(db, sg))["withdrawn_at"] is None and (await _row(db, ca))["withdrawn_at"] is None
 
 
+@pytest.mark.parametrize("spelling", ["Brand Alpha", "BRAND ALPHA", "Brand Alpha Inc.", "  brand   alpha "])
+async def test_after_a_clear_the_brand_is_down_in_every_market_however_the_gate_is_asked_for_it(db, spelling):
+    """The gate reads the brand's key, not the caller's text."""
+    await _insert(db, _agent_row(held_at=_now(), held_by="p", held_reason="r"))
+    await _clear(db)
+    assert await _why_not(db, spelling, "SG") == "held"
+    assert await _why_not(db, "Brand Beta", "SG") == "no_served_tier"
+
+
 async def test_after_a_clear_a_persons_record_serves_the_brand_market_by_market(db):
     await _insert(db, _agent_row(held_at=_now(), held_by="p", held_reason="r"))
     await _clear(db)
@@ -1310,6 +1319,35 @@ async def test_full_checks_do_not_lengthen_a_record_of_a_seller_stopped_since(wr
             await writes.fetch_val(aa._MARK_STAGE_SQL)
             await writes.execute("UPDATE seller_admissions SET checks_stage = 'full', expires_at = decided_at + interval '700 hours' "
                                  "WHERE id = :i", {"i": row["id"]})
+
+
+async def test_a_move_to_full_waits_for_a_hold_of_the_same_seller_and_is_then_refused(db):
+    """Its only lock is the one the rule itself takes: without it, it would read the seller before the hold committed."""
+    import asyncpg
+
+    row = await _insert(db, _agent_row())
+    beta = await _insert(db, _person_row(brand_key="brand beta"))
+    holder, mover = await _pg(), await _pg()
+    try:
+        tx = holder.transaction()
+        await tx.start()
+        await holder.execute("UPDATE public.seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = $1", beta)
+        moving = mover.transaction()
+        await moving.start()
+        await mover.execute("SELECT set_config('pivota.seller_admission_stage_write', 'full', true)")
+        move = asyncio.ensure_future(mover.execute(
+            "UPDATE public.seller_admissions SET checks_stage = 'full', expires_at = decided_at + interval '700 hours' "
+            "WHERE id = $1", row))
+        await asyncio.sleep(0.3)
+        waited = not move.done()
+        await tx.commit()
+        with pytest.raises(asyncpg.PostgresError) as caught:
+            await move
+        assert waited and caught.value.constraint_name == "seller_admissions_agent_after_withdrawn_or_held"
+    finally:
+        await holder.close()
+        await mover.close()
+    assert (await _row(db, row))["checks_stage"] == "live"
 
 
 async def test_a_seller_stopped_between_the_decision_and_the_row_lock_is_not_shown(writes, monkeypatch):
