@@ -73,6 +73,7 @@ async def db():
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateTable
 
+    import db.accounts as accounts_db
     import db.agents as agents_db
     import db.auth_identity as ident
     import db.merchant_onboarding as mo
@@ -85,10 +86,12 @@ async def db():
     if not was_connected:
         await database.connect()
     for table in (agents_db.agents, mo.merchant_onboarding, ident.auth_identities,
-                  ident.auth_credentials, ident.auth_memberships, ident.auth_identity_events):
+                  ident.auth_credentials, ident.auth_memberships, ident.auth_identity_events,
+                  accounts_db.shop_login_otps):  # where sign-in attempts are counted
         await database.execute(str(CreateTable(table, if_not_exists=True).compile(dialect=postgresql.dialect())))
     await database.execute(USERS_DDL)
     await database.execute(EMPLOYEES_DDL)
+    await database.execute("DELETE FROM shop_login_otps WHERE channel IN ('password', 'pwset')")
     yield database
     if not was_connected and database.is_connected:
         await database.disconnect()
