@@ -788,6 +788,16 @@ def card_consent_sends(code: Any) -> Optional[int]:
 _CARD_CONSENT_REASON_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
 
 
+def unread_hold(row: Mapping[str, Any]) -> bool:
+    """Nobody reads or moves this row again without a person: an answer reported money moving, or a step crashed with its write
+    pending (from the crash on, before the worker's next look says so in the code). The buyer has no step on it. Not a VIC
+    order: its step has its own holds. Pure."""
+    code, write = str(row.get("last_error_code") or ""), str(row.get("pending_write") or "")
+    if write.startswith("vic.") or str(row.get("order_id") or "").startswith("vic:"):
+        return False
+    return "money_result_seen" in code.split(":") or (bool(write) and code.split(":")[-1] == "worker_error")
+
+
 def card_consent_waits(row: Mapping[str, Any]) -> bool:
     """The row waits for the card step's consent: no page was ever stored for it. THE rule the view, the worker and
     the consent write share. By shape, not by the code: a page is written with its kind and url, or not at all, so a
@@ -1740,6 +1750,16 @@ _LIST_PAYING_CHECKOUTS_SQL = """
      ORDER BY updated_at, id
      LIMIT :limit
 """
+#: The other rows a person has to look at, in every live state, a VIC order's included: a checkout hold is in the list above.
+_LIST_UNREAD_HOLDS_SQL = """
+    SELECT id, state, last_error_code, pending_write, claimed_by,
+           CASE WHEN checkout_task_id IS NULL THEN 0 ELSE 1 END AS has_task, state_entered_at, updated_at
+      FROM a2a_rail_purchases
+     WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+       AND (last_error_code LIKE '%money_result_seen%' OR (pending_write IS NOT NULL AND last_error_code LIKE '%worker_error'))
+     ORDER BY updated_at, id
+     LIMIT :limit
+"""
 #: The preview's read of ONE row, by id (the same columns as the list).
 _GET_PAYING_CHECKOUT_SQL = """
     SELECT id, state, last_error_code, pending_write, claimed_by,
@@ -1929,8 +1949,17 @@ async def get_paying_checkout(purchase_id: str) -> Optional[Dict[str, Any]]:
     return item
 
 
+async def list_unread_holds(*, limit: int = 50) -> List[Dict[str, Any]]:
+    """A crashed step's pending write and a money park, as `list_paying_checkouts` shows its own rows: no rail id, contact or URL."""
+    return await _listed(_LIST_UNREAD_HOLDS_SQL, limit)
+
+
 async def list_paying_checkouts(*, limit: int = 50) -> List[Dict[str, Any]]:
-    rows = await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL, {"limit": _limit(limit, 500)})
+    return await _listed(_LIST_PAYING_CHECKOUTS_SQL, limit)
+
+
+async def _listed(sql: str, limit: int) -> List[Dict[str, Any]]:
+    rows = await database.fetch_all(sql, {"limit": _limit(limit, 500)})
     out = []
     for row in rows:
         item = dict(row)

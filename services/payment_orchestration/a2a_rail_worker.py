@@ -228,7 +228,8 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
      payment conversation (`<id>_p`) only ever hosts the token flow, because the client's allowlist has
      no action that starts a money flow; the money-result park is the backstop if that ever changes.
      A write left pending by a step that CRASHED (`worker_error`) is never cleared unread: its answer may
-     have been a money result whose park never landed, so it waits for a human. A token whose answer nobody saw is left
+     have been a money result whose park never landed, so it waits for a human, with a code the buyer's
+     page reads as "checking" and the line the hold alert counts. A token whose answer nobody saw is left
      unused on the rail: it is bound to this order and was never approved. Every other pending write
      is never resent by this module: it is reported (`pending_write_unreconcilable`) and stays pending
      for a human or a later reconciler.
@@ -609,8 +610,7 @@ async def _read_failed(s: _Step, read: Any, prefix: str) -> str:
     write: it means a money flow ran in a conversation this client touched. Anything else retries."""
     if getattr(read, "kind", None) == "money_result":
         logger.error("a2a_rail_worker: money-result card on a card read purchase=%s; parked for a human", s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     await s.release(POLL_RETRY, _code(prefix, read))
     return "rail_read_failed"
 
@@ -1314,8 +1314,7 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
     (the `bound` schedule keeps its count that way)."""
     if getattr(result, "kind", None) == "money_result":
         logger.error("a2a_rail_worker: money-result card on %s purchase=%s; parked for a human", action, s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     if result.resend_safe:
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(POLL_RETRY, code or _code("rail_refused", result))
@@ -1324,8 +1323,25 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
     return "outcome_unknown"
 
 
-#: A consent wait held for a human (`<prefix>:<this>`). `worker_error` last: every worker, this one and older, leaves it.
+#: A write left pending by a step that crashed, held for a human (`<prefix>:<this>`), and the consent wait's unrecorded answer.
+#: `worker_error` last: every worker, this one and older, leaves it. `outcome_unknown`: the buyer's page says "we're checking".
 HELD_WAIT = "outcome_unknown:worker_error"
+
+
+async def _park_money_result(s: _Step) -> str:
+    """Parked for good, with the line the hold alert counts: at least once (a parked row is never stepped again)."""
+    logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, "money_result_seen")
+    await s.release(POLL_PARKED, "money_result_seen")
+    return "money_result_seen"
+
+
+async def _hold_crashed_write(s: _Step) -> str:
+    """A write whose answer nobody recorded stays pending, unread, for a human. The code says so for the buyer's page, and the
+    line the hold alert counts is written when the code does not say it yet: at least once."""
+    if not str(s.row.get("last_error_code") or "").endswith(HELD_WAIT):
+        logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, HELD_WAIT)
+    await s.release(POLL_PARKED, HELD_WAIT)
+    return "pending_write_unreconcilable"
 
 
 def _wait_answer_unrecorded(row: Mapping[str, Any], action: str) -> bool:
@@ -1349,17 +1365,11 @@ async def _reconcile(s: _Step) -> str:
         await ledger.clear_held_wait_contact_as_holder(s.id, s.worker, action)
     if str(s.row.get("last_error_code") or "").split(":")[-1] == "worker_error" or _wait_answer_unrecorded(s.row, action):
         if waits:
-            # Says so in the code, for the buyer's page ("we're checking"), the scorecard (held) and any older worker (a crash's
-            # row is never read by it). The line the hold alert counts is written when the code is not this one yet: at least once.
-            if not str(s.row.get("last_error_code") or "").endswith(HELD_WAIT):
-                logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, HELD_WAIT)
-            await s.release(POLL_PARKED, HELD_WAIT)
-            return "pending_write_unreconcilable"
+            return await _hold_crashed_write(s)
         # The step that recorded this write crashed after sending it: its answer may have been a
         # money result whose park never landed. Nobody may clear it unread: a human decides.
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
-        await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED))
-        return "pending_write_unreconcilable"
+        return await _hold_crashed_write(s)
     if action in _TOKEN_WRITES:
         return await _reconcile_token(s, action)
     if action not in _CARD_BINDING_WRITES:
@@ -2625,8 +2635,7 @@ async def _checkout_pending(s: _Step) -> str:
     action = str(row["pending_write"])
     if _last_code(row) == "worker_error":
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
-        await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED))
-        return "pending_write_unreconcilable"
+        return await _hold_crashed_write(s)
     if action in (CHECKOUT_SETUP_ACTION, CHECKOUT_RELAY_PAID_ACTION) and row.get("state") == "awaiting_authorization":
         # A relay whose step ended unseen (cut by the scheduler's deadline, an instance kill, a lost lease):
         # the setup carrying the token may have gone out, and the provider may have checked out. Held,
@@ -2723,8 +2732,7 @@ async def _checkout_lookup(s: _Step) -> str:
         # The provider reported money moving in the lookup conversation: parked for good, like every other
         # read on this rail. The operator can never end it as not charged.
         logger.error("a2a_rail_worker: money-result card on a checkout lookup purchase=%s; parked for a human", s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     if _card_code_echoed(result):
         return await _checkout_hold(s, CHECKOUT_ANSWER_SCRUBBED)
     final = result.card("checkout.result") if getattr(result, "ok", False) else None

@@ -755,7 +755,12 @@ hold written after payment was reported. A 409 on the
 confirm (the same key with another body: our own bug) is held and never looked up. Otherwise a human does:
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
-   its id, its hold code, whether a write is pending, whether a checkout task id is recorded.
+   its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
+   a row NO command ends, in any state: a write a crashed step left pending (the code ends `worker_error`; before `paying` our
+   confirm never went out) or an answer that reported money moving (`money_result_seen`). Nothing below applies to it: nobody
+   edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
+   Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read and an event's body carry none.
+   (An event stored before the crash is sent as it was stored.)
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job
@@ -892,7 +897,10 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
 **Being told, and how soon.**
 - **The alert:** "prod: A2A checkout held for a human" (infra/gcp/setup_monitoring.sh, log metric
   `a2a_rail_checkout_held`). It fires on the worker's `a2a_rail_worker: checkout held for a human` line, which the
-  worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). The policy's
+  worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
+  line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
+  buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
+  lists both, with `ended_by`: no command ends them. The policy's
   text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
   `list-held` is the check that the alert works.
 - **The target:** the owner asks the provider for the written statement the same day the alert fires, and the close

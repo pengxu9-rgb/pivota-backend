@@ -348,8 +348,9 @@ upsert_log_metric reap_agentic_poll_contact \
 # (services/payment_orchestration/a2a_rail_worker: _hold_before_paying and _checkout_hold). It writes
 # `a2a_rail_worker: checkout held for a human purchase=<id> code=<code>` ONCE, when the hold is written;
 # every later tick parks the row unread and writes nothing like it. So one line = one new hold.
-# The card consent wait logs the same line when its card request's answer was never recorded (`_reconcile`): at least once
-# (again only if the row could not be written).
+# The same line, at least once (again only if the row could not be written), for a write left pending by a step that crashed
+# (`_hold_crashed_write`, the card consent wait's unrecorded answer included) and for an answer that reported money moving
+# (`_park_money_result`).
 # The purchase id stays in the log line only; neither the metric nor the policy carries it.
 A2A_CHECKOUT_HELD_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"a2a_rail_worker: checkout held for a human "'
 upsert_log_metric a2a_rail_checkout_held \

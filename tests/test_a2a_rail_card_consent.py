@@ -844,15 +844,19 @@ async def test_a_held_purchase_stays_said_held_when_a_look_at_it_crashes(monkeyp
     assert (await _row(pid))["last_error_code"] == HELD
 
 
-async def test_another_crashed_write_keeps_its_code_and_logs_no_hold(caplog):
+async def test_another_crashed_write_is_held_too_and_keeps_its_contact(caplog):
+    """Not the wait's own request: held all the same (tests/test_a2a_rail_crash_hold.py), and its contact is the purge's."""
     pid = await _waiting()
     await _consent(pid)
     for columns in (dict(pending_write="payment.token-setup#submit"), dict(pending_write=ADD, buyer_action_kind="card_binding",
                                                                           buyer_action_url="https://x.example/p")):
         await _set(pid, pending_write_at=_now_utc(), last_error_code="worker_error", **columns)
         assert await _step(Rail(), pid) == "pending_write_unreconcilable"
-        assert (await _row(pid))["last_error_code"] == "worker_error"
-    assert not [r for r in caplog.records if "held for a human" in r.getMessage()]
+        await _ago("pending_write_at", OLD, purchase_id=pid)
+        assert await _step(Rail(), pid) == "pending_write_unreconcilable"
+        row = await _row(pid)
+        assert row["last_error_code"] == "outcome_unknown:worker_error" and row["buyer_email"] == EMAIL
+    assert len([r for r in caplog.records if "held for a human" in r.getMessage()]) == 2
 
 
 @pytest.mark.parametrize("when", ["park", "store", "refused"])

@@ -58,6 +58,9 @@ is configured and refuses on an answer that reports payment (with no client, or 
 The write is a compare-and-swap on `--expected-code` (the hold code the operator read): a row that moved
 since, or that a worker holds right now, is not touched.
 
+THE LIST SHOWS EVERY ROW THE HOLD ALERT FIRES ON: the held checkouts, and (with `ended_by`) a write a crashed step left pending
+and an answer that reported money moving, in any state, which no command ends.
+
 THE LIST IS READ-ONLY AND PII-FREE: ids, states, codes, whether a task id is recorded, times. Never the
 buyer's email, address, member id, token id or any URL.
 
@@ -131,13 +134,19 @@ def _apply_guard_problem(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+#: On a listed row that resolve-held and close-declined refuse: the operator is told, not left to try.
+NO_COMMAND = "no command ends this row: a person decides (docs/agent_purchases_routes.md, Held A2A checkouts)"
+
+
 async def _held(limit: int) -> List[Dict[str, Any]]:
     import db.a2a_rail_ledger as ledger
     from services.payment_orchestration import a2a_rail_worker as worker
 
     codes = worker.held_checkout_codes()
     rows = await ledger.list_paying_checkouts(limit=limit)
-    return [row for row in rows if str(row.get("last_error_code") or "") in codes]
+    held = [row for row in rows if str(row.get("last_error_code") or "") in codes]
+    unread = await ledger.list_unread_holds(limit=limit)
+    return held + [{**row, "ended_by": NO_COMMAND} for row in unread]
 
 
 #: `run(client=...)` default: the configured rail client (a2a_rail.from_env). A caller passing None means none.
