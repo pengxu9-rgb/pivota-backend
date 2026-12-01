@@ -107,7 +107,9 @@ TYPED = [(REASON, True), ("Le magasin a été revu par une personne", True), (""
          ("The returns page\nwas read again and is fine", False), ("The returns page was read\x00 again and is fine", False),
          ("The returns page\u200b was read again and is fine", False), ("The returns\u202e page was read again and is fine", False),
          ("\uff1creason\uff1e for clearing this store", False), ("your  reason for clearing this store", False),
-         ("   ab cd ef gh ij   ", False), ("ab cd ef gh " + "y" * 1988, True), ("ab cd ef gh " + "y" * 1989, False)]
+         ("   ab cd ef gh ij   ", False), ("ab cd ef gh " + "y" * 1988, True), ("ab cd ef gh " + "y" * 1989, False),
+         # What was typed is measured as the table's CHECK measures it, without the spaces around it.
+         ("ab cd ef gh " + "y" * 1988 + "  ", True), (" \ufb01ne \ufb01rst store ok x", False)]
 
 
 @pytest.mark.parametrize("reason,typed", TYPED)

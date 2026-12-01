@@ -750,6 +750,24 @@ def test_304_makes_the_same_thing_in_any_session_and_puts_its_settings_back(src,
     assert _dump_schema(DOWN) == want
 
 
+@pytest.mark.parametrize("name,value", [("search_path", "pg_temp, public"), ("quote_all_identifiers", "on"), ("lock_timeout", "7s")])
+@pytest.mark.parametrize("what", ["file", "statement"])
+async def test_304_puts_the_callers_settings_back_inside_the_callers_transaction(src, name, value, what):
+    """Outside a transaction they end with the statement by themselves. The whole file sets lock_timeout for its own
+    transaction (SET LOCAL, first line): its last statement alone puts back what it found."""
+    _build_bare(DOWN)
+    sql = _M304.read_text("utf-8")
+    conn = await asyncpg.connect(_url(DOWN))
+    try:
+        async with conn.transaction():
+            await conn.execute("SELECT set_config($1, $2, true)", name, value)
+            await conn.execute(sql if what == "file" else sql[sql.index("DO $clears$"):])
+            after = await conn.fetchval("SELECT current_setting($1)", name)
+            assert after == ("5s" if (name, what) == ("lock_timeout", "file") else value)
+    finally:
+        await conn.close()
+
+
 def _dump_schema(name: str) -> str:
     code, out, err = _run([TOOLS["pg_dump"], "-s", "-d", _url(name)])
     assert code == 0, err
