@@ -215,7 +215,7 @@ CREATE OR REPLACE FUNCTION public.seller_registrable_domain(p_value text) RETURN
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT CASE WHEN public.seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
-    FROM (SELECT public.seller_registrable_domain_step(p_value) AS reg) s
+    FROM (SELECT public.seller_registrable_domain_step(p_value) AS reg OFFSET 0) s  -- OFFSET 0: one call, not one for each time it is named
 $fn$;
 
 -- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
@@ -269,7 +269,7 @@ CREATE OR REPLACE FUNCTION public.seller_brand_key(p_raw text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT CASE WHEN public.seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
-    FROM (SELECT public.seller_brand_key_step(p_raw) AS k) s
+    FROM (SELECT public.seller_brand_key_step(p_raw) AS k OFFSET 0) s  -- OFFSET 0: one call, not one for each time it is named
 $fn$;
 
 -- ── the record ─────────────────────────────────────────────────────────────────────────────────────────
@@ -371,16 +371,19 @@ CREATE OR REPLACE FUNCTION public.seller_exclusion_for_row(
 LANGUAGE sql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT a.id
-    FROM public.seller_admissions a
+    FROM (SELECT public.seller_registrable_domain(p_domain) AS domain_key,
+                 coalesce(public.seller_brand_key(p_brand), '*') AS brand_key,
+                 coalesce(upper(btrim(p_market)), '*') AS market
+          OFFSET 0) k  -- OFFSET 0: the keys are worked out once, not again for every record
+    CROSS JOIN public.seller_admissions a
     WHERE a.tier = 'excluded'
       AND a.withdrawn_at IS NULL
       AND CASE
-            WHEN public.seller_registrable_domain(p_domain) IS NOT NULL
-                THEN a.selling_domain = public.seller_registrable_domain(p_domain)
+            WHEN k.domain_key IS NOT NULL THEN a.selling_domain = k.domain_key
             ELSE p_merchant_id IS NOT NULL AND p_merchant_id = ANY (a.covered_merchant_ids)
           END
-      AND a.brand_key IN (coalesce(public.seller_brand_key(p_brand), '*'), '*')
-      AND a.market IN (coalesce(upper(btrim(p_market)), '*'), '*')
+      AND a.brand_key IN (k.brand_key, '*')
+      AND a.market IN (k.market, '*')
     ORDER BY a.id
     LIMIT 1
 $fn$;

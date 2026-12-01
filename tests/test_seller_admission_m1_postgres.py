@@ -819,6 +819,25 @@ async def test_for_row_falls_back_to_the_merchant_id_when_the_row_has_no_registr
     assert await _for_row(m303, "otherstore.test", "Brand Alpha", "US", "merch_a") is None
 
 
+@pytest.mark.parametrize("records", [1, 40])
+async def test_for_row_works_out_a_rows_keys_once_however_many_exclusions_are_live(m303, records):
+    """The lookup runs on every marked write. Asked again for each record it was ~5.5 ms a row at 200 live exclusions.
+    Each key's wrapper calls its step twice, so two step calls is one key."""
+    import asyncpg
+
+    for n in range(records):
+        await _insert(m303, domain=f"store{n}.test", brand=f"brand {n}")
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("SET track_functions = 'all'")
+        async with conn.transaction():
+            assert await conn.fetchval("SELECT public.seller_exclusion_for_row('www.nowhere.test', 'Brand 0', 'US', 'm')") is None
+            for step in ("seller_registrable_domain_step", "seller_brand_key_step"):
+                assert await conn.fetchval("SELECT pg_stat_get_xact_function_calls($1::text::regproc)", f"public.{step}") == 2, step
+    finally:
+        await conn.close()
+
+
 async def test_for_row_ignores_withdrawn_records_and_other_tiers(m303):
     rid = await _insert(m303)
     await _insert(m303, domain="examplestore.test", brand="brand alpha", tier="established", market="US")
