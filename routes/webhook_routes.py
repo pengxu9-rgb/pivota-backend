@@ -3013,7 +3013,8 @@ async def _process_shopify_webhook_event(
                 connector="shopify",
                 event_type="inventory_webhook" if topic == "inventory_levels/update" else "product_webhook",
                 topic=topic,
-                payload_json=data if isinstance(data, dict) else {"raw": data},
+                # Reduced like the stored event: no code reads this copy, the job re-pulls.
+                payload_json=minimize_webhook_payload(topic, data),
                 source_ref=x_shopify_webhook_id or f"{merchant_id}:{topic}",
                 occurred_at=occurred_at,
             )

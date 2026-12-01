@@ -37,7 +37,10 @@ async def db():
     if not was_connected:
         await database.connect()
     merchant = f"merch_{uuid.uuid4().hex[:16]}"
+    created = []  # the gate's database is shared: leave it with the tables it had
     for name, table in TABLES:
+        if not await database.fetch_val("SELECT to_regclass(:t) IS NOT NULL", {"t": f"public.{table}"}):
+            created.append(table)
         ddl = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", (MIGRATIONS / name).read_text(), re.S)
         await database.execute(ddl.group(0).rstrip(";"))
     try:
@@ -45,6 +48,8 @@ async def db():
     finally:
         for _, table in TABLES:
             await database.execute(f"DELETE FROM {table} WHERE merchant_id = :m", {"m": merchant})
+        for table in created:
+            await database.execute(f"DROP TABLE {table}")
         if not was_connected:
             await database.disconnect()
 
@@ -72,7 +77,7 @@ def _load(value):
 @pytest.mark.parametrize("topic", sorted(DOCUMENTED))
 async def test_stored_row_is_the_reduced_copy(db, topic):
     from services.pcs_hash import sha256_hex
-    from services.shopify_webhook_payload_rule import CATALOG_TOPICS, minimize_webhook_payload
+    from services.shopify_webhook_payload_rule import minimize_webhook_payload
 
     database, merchant = db
     body = json.dumps(_payload(topic)).encode()
@@ -83,8 +88,7 @@ async def test_stored_row_is_the_reduced_copy(db, topic):
     )
     assert _load(row["payload_json"]) == minimize_webhook_payload(topic, _payload(topic))
     assert row["payload_sha256"] == sha256_hex(body)
-    if topic not in CATALOG_TOPICS:
-        assert "jane" not in str(row["payload_json"])
+    assert "jane" not in str(row["payload_json"])
 
 
 async def test_the_fact_copy_carries_no_personal_data(db):
@@ -92,7 +96,7 @@ async def test_the_fact_copy_carries_no_personal_data(db):
     from services.pcs_fact_ingest import backfill_shopify_webhook_events_to_facts
 
     database, merchant = db
-    topics = [t for t in DOCUMENTED if not t.startswith(("products/", "inventory_levels/"))]
+    topics = list(DOCUMENTED)
     for topic in topics:
         await _ingest(merchant, topic, json.dumps(_payload(topic)).encode())
     result = await backfill_shopify_webhook_events_to_facts(merchant_id=merchant)
@@ -120,29 +124,79 @@ async def test_sync_audit_still_finds_the_order(db, topic):
     assert [r["topic"] for r in rows] == [topic]
 
 
-async def test_gdpr_scrub_reduces_an_old_row_to_the_same_rule(db):
-    """A row written before the rule, holding the fields the old strip left behind."""
+OLD_ROWS = {
+    "whole": _payload("orders/paid"),
+    "already marked": {**_payload("orders/paid"), "pii_stripped": True},
+    "unparsed": {"_raw": "contact jane@example.com"},
+    "upper case": {"id": 5, "email": "JANE@Example.COM"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(OLD_ROWS))
+@pytest.mark.parametrize("by", ["email", "shop"])
+async def test_gdpr_scrub_reduces_an_old_row_to_the_same_rule(db, name, by):
     import routes.webhook_routes as wr
     from services.shopify_webhook_payload_rule import minimize_webhook_payload
 
     database, merchant = db
     shop = f"{merchant.replace('_', '-')}.myshopify.com"
-    old = _payload("orders/paid")
-    for scrub in (
-        lambda: wr._scrub_webhook_events_for_email(shop_domain=shop, customer_email="jane@example.com"),
-        lambda: wr._scrub_webhook_events_for_shop(shop_domain=shop),
-    ):
-        await database.execute("DELETE FROM pcs_shopify_webhook_events WHERE merchant_id = :m", {"m": merchant})
-        await database.execute(
-            """
-            INSERT INTO pcs_shopify_webhook_events
-              (merchant_id, shop_domain, topic, idempotency_key, payload_json, payload_sha256, chain_hash)
-            VALUES (:m, :s, 'orders/paid', 'k', CAST(:p AS jsonb), repeat('a', 64), repeat('b', 64))
-            """,
-            {"m": merchant, "s": shop, "p": json.dumps(old)},
+    await database.execute(
+        """
+        INSERT INTO pcs_shopify_webhook_events
+          (merchant_id, shop_domain, topic, idempotency_key, payload_json, payload_sha256, chain_hash)
+        VALUES (:m, :s, 'orders/paid', 'k', CAST(:p AS jsonb), repeat('a', 64), repeat('b', 64))
+        """,
+        {"m": merchant, "s": shop, "p": json.dumps(OLD_ROWS[name])},
+    )
+    if by == "email":
+        count = await wr._scrub_webhook_events_for_email(shop_domain=shop, customer_email="Jane@example.com")
+    else:
+        count = await wr._scrub_webhook_events_for_shop(shop_domain=shop)
+    assert count == 1
+    row = await database.fetch_one(
+        "SELECT payload_json, payload_sha256, chain_hash FROM pcs_shopify_webhook_events WHERE merchant_id = :m",
+        {"m": merchant},
+    )
+    assert _load(row["payload_json"]) == minimize_webhook_payload("orders/paid", OLD_ROWS[name])
+    assert "jane" not in str(row["payload_json"]).lower()
+    assert (row["payload_sha256"], row["chain_hash"]) == ("a" * 64, "b" * 64)
+
+
+async def test_each_stored_row_links_to_the_one_before(db):
+    database, merchant = db
+    for topic in ("orders/paid", "products/update", "orders/cancelled"):
+        await _ingest(merchant, topic, json.dumps(_payload(topic)).encode())
+    rows = await database.fetch_all(
+        "SELECT prev_chain_hash, chain_hash FROM pcs_shopify_webhook_events WHERE merchant_id = :m ORDER BY id",
+        {"m": merchant},
+    )
+    assert [r["prev_chain_hash"] for r in rows] == [None, rows[0]["chain_hash"], rows[1]["chain_hash"]]
+    assert len({r["chain_hash"] for r in rows}) == 3
+
+
+async def test_the_catalog_sync_copy_is_reduced(db):
+    """The second copy of a catalog body, written through the real recorder."""
+    from db.catalog import catalog_sync_events
+    from services.catalog_sync_service import record_catalog_sync_event
+    from services.shopify_webhook_payload_rule import minimize_webhook_payload
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateTable
+
+    database, merchant = db
+    ddl = str(CreateTable(catalog_sync_events, if_not_exists=True).compile(dialect=postgresql.dialect()))
+    existed = await database.fetch_val("SELECT to_regclass('public.catalog_sync_events') IS NOT NULL")
+    await database.execute(ddl)
+    body = {**_payload("products/update"), "id": 788032119674292922}
+    try:
+        await record_catalog_sync_event(
+            merchant_id=merchant, connector="shopify", event_type="product_webhook", topic="products/update",
+            payload_json=minimize_webhook_payload("products/update", body), source_ref=uuid.uuid4().hex,
         )
-        assert await scrub() == 1
         row = await database.fetch_one(
-            "SELECT payload_json FROM pcs_shopify_webhook_events WHERE merchant_id = :m", {"m": merchant}
+            "SELECT payload_json FROM catalog_sync_events WHERE merchant_id = :m", {"m": merchant}
         )
-        assert _load(row["payload_json"]) == minimize_webhook_payload("orders/paid", old)
+        assert _load(row["payload_json"]) == {"id": 788032119674292922, "pii_stripped": True, "pii_rule": 2}
+    finally:
+        await database.execute("DELETE FROM catalog_sync_events WHERE merchant_id = :m", {"m": merchant})
+        if not existed:
+            await database.execute("DROP TABLE catalog_sync_events")

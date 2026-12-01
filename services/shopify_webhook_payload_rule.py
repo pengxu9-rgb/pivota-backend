@@ -16,20 +16,43 @@ services read the LIVE request body, never this copy.
 So each topic has an ALLOWLIST: a tree of the fields that may be stored. Everything else
 is dropped, at any depth. A key list to REMOVE cannot be complete: it lets through every
 field Shopify adds, every topic nobody listed, and every personal value nested below the
-keys it names. Here an unknown field, an unknown topic, or an object where a plain value
-belongs is dropped. Free text (notes, messages, line-item properties), contact and
-address fields, device and network data, tokens, order-status and tracking links, payment
-details and staff ids are therefore never listed.
+keys it names. Here an unknown field, an object where a plain value belongs, and a text
+longer than MAX_TEXT are dropped. Free text (notes, messages, titles, line-item
+properties, cart attributes other than ours), contact and address fields, device and
+network data, tokens, order-status and tracking links, payment details and staff ids are
+therefore never listed.
+
+The topic is a header, and Shopify's signature covers the body alone: a signed body can
+arrive under any topic. So no topic stores a body whole, catalog topics included, and the
+topics outside the order family keep ids only in the shape of an id.
+
+catalog_sync_events.payload_json (routes/webhook_routes.py) is a second copy of a product
+or inventory body. No code reads it; the sync job re-pulls from Shopify. Same rule.
+
+What free-text-like values remain, and why. Each is a label the store or Shopify sets,
+none is typed by the buyer, and all are kept to make a stored row readable to a person
+working on an order; no reader needs them:
+  * order `name`, fulfillment and return `name`   the order number in the store's format
+  * payment_gateway_names, transaction gateway, payment_method   the payment provider
+  * tracking_company, service, fulfillment_service, carrier_identifier   the carrier
+  * error_code, source_name, cancel_reason, return_reason, dispute reason, status fields
+  * sku, plan_name, discount types, myshopify_domain and domain (the shop's own)
+A plain value is not checked against a list of known words, so a body sent under another
+topic's name can put up to MAX_TEXT characters in one of these.
 
 `payload_sha256` and the hash chain are computed on the RAW bytes and are unaffected.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Mapping, Optional
 
 # Stamped into each stored copy so rows written under an older rule can be counted.
 RULE_VERSION = 2
+
+# Longest text a stored value may have. Longer is dropped, not cut.
+MAX_TEXT = 256
 
 
 class _Leaf:
@@ -40,17 +63,62 @@ class _LeafList:
     """A list of plain values. Objects inside it are dropped."""
 
 
+class _Shape:
+    """A text of one fixed shape, or null."""
+
+    def __init__(self, pattern: str) -> None:
+        self.pattern = re.compile(pattern)
+
+
+class _Number:
+    """A whole number, its digits as text, or null."""
+
+
+class _NumberList:
+    """A list of whole numbers or their digits. Anything else inside it is dropped."""
+
+
 class _PivotaNoteAttributes:
-    """note_attributes, reduced to the entries Pivota itself writes. The rest is the
-    merchant's own cart form: gift messages, delivery instructions, birth dates."""
+    """note_attributes, reduced to the names Pivota writes, each with a value of the shape
+    Pivota writes. The rest is the merchant's own cart form (gift messages, delivery
+    instructions, birth dates), and a buyer can put any text under any name."""
 
 
 _LEAF = _Leaf()
 _LEAF_LIST = _LeafList()
+_ID = _Number()
+_ID_LIST = _NumberList()
+_GID = _Shape(
+    r"gid://shopify/(Product|InventoryLevel)/[0-9]{1,32}(\?inventory_item_id=[0-9]{1,32})?"
+)
+_WORD = _Shape(r"[a-z_]{1,32}")
+_DATE = _Shape(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{5,16}(Z|[+-][0-9]{2}:?[0-9]{2})")
 _NOTE_ATTRIBUTES = _PivotaNoteAttributes()
 
-# Every attribute Pivota writes is spelled with this prefix.
-_PIVOTA_NOTE_PREFIX = "pivota_"
+# The closed set of attribute names Pivota writes: the cart permalink
+# (services/outbound_links_service.py) and the order writeback (routes/order_routes.py,
+# services/shopify_transactions_service.py). pivota_orphan_reason is an error text and is
+# left out on purpose.
+NOTE_ATTRIBUTE_NAMES = frozenset(
+    {
+        "pivota_click_id",
+        "pivota_recovery_key",
+        "pivota_order_id",
+        "pivota_quote_id",
+        "pivota_psp",
+        "pivota_psp_payment_ref",
+        "pivota_psp_refund_ref",
+        "pivota_refund_amount",
+        "pivota_refund_currency",
+        "pivota_discount_evidence_hash",
+        "pivota_discount_pricing_confidence",
+        "pivota_payment_offer_evidence_hash",
+        "pivota_recovery_required",
+    }
+)
+# Same shape as outbound_links_service._REDACTION_KEEP_VALUES; a test holds them equal.
+NOTE_ATTRIBUTE_VALUE = re.compile(r"[A-Za-z0-9_.\-]{1,128}")
+_DIGITS = re.compile(r"[0-9]{1,32}")
 
 
 def _fields(names: str, **nested: Any) -> Dict[str, Any]:
@@ -67,7 +135,7 @@ def _money_sets(names: str) -> Dict[str, Any]:
     return {name: _MONEY_SET for name in names.split()}
 
 
-_TAX_LINE = _fields("price rate title channel_liable", price_set=_MONEY_SET)
+_TAX_LINE = _fields("price rate channel_liable", price_set=_MONEY_SET)
 _DISCOUNT_ALLOCATION = _fields("amount discount_application_index", amount_set=_MONEY_SET)
 _DUTY = _fields(
     "id harmonized_system_code country_code_of_origin admin_graphql_api_id",
@@ -76,9 +144,11 @@ _DUTY = _fields(
     tax_lines=_TAX_LINE,
 )
 
-# No `properties` (free text the buyer types), no origin or destination location.
+# No `properties` (text the buyer types), no title, name, variant_title or vendor (a custom
+# listing can be named after its buyer), no origin or destination location. The sku and the
+# ids say what was sold.
 _LINE_ITEM = _fields(
-    "id admin_graphql_api_id variant_id product_id sku title name variant_title vendor quantity "
+    "id admin_graphql_api_id variant_id product_id sku quantity "
     "current_quantity fulfillable_quantity fulfillment_service fulfillment_status gift_card grams "
     "price product_exists requires_shipping sales_line_item_group_id selling_plan_id taxable "
     "total_discount variant_inventory_management fulfillment_line_item_id",
@@ -105,8 +175,9 @@ _TRANSACTION = _fields(
     total_unsettled_set=_MONEY_SET,
 )
 
+# No title, code or source: a pickup or delivery option can name a place.
 _SHIPPING_LINE = _fields(
-    "id carrier_identifier code price discounted_price source title is_removed "
+    "id carrier_identifier price discounted_price is_removed "
     "requested_fulfillment_service_id",
     tax_lines=_TAX_LINE,
     discount_allocations=_DISCOUNT_ALLOCATION,
@@ -171,7 +242,7 @@ _RETURN = _fields(
     order=_fields("id admin_graphql_api_id"),
     # A list in returns/request and returns/approve, an object of changes in returns/update.
     return_line_items=dict(_RETURN_LINE, removals=_fields("admin_graphql_api_id delta")),
-    return_shipping_fees=dict(_RETURN_FEE, removals=_fields("id")),
+    return_shipping_fees=dict(_RETURN_FEE, updates=_fields("id"), removals=_fields("id")),
     restocking_fees=_fields("", updates=_fields("id"), removals=_fields("id")),
     exchange_line_items=_fields("id admin_graphql_api_id"),
     decline=_fields("reason"),
@@ -187,13 +258,35 @@ _TENDER = _fields("id order_id amount currency test processed_at payment_method"
 _UNINSTALLED = _fields("id domain myshopify_domain created_at updated_at currency country_code plan_name")
 # The customer object is the point of the request; it lives in the request's own audit row.
 _COMPLIANCE = _fields(
-    "shop_id shop_domain",
-    orders_requested=_LEAF_LIST,
-    orders_to_redact=_LEAF_LIST,
-    data_request=_fields("id"),
+    "shop_domain",
+    shop_id=_ID,
+    orders_requested=_ID_LIST,
+    orders_to_redact=_ID_LIST,
+    data_request=_fields("", id=_ID),
 )
-# A topic nobody listed keeps only what the readers look rows up by.
-_UNKNOWN = _fields("id order_id shopify_order_id status")
+# Titles, descriptions, tags, vendor, option values and image texts are the merchant's own
+# words: they can name the buyer of a custom listing, or a sole trader.
+_PRODUCT = _fields(
+    "",
+    id=_ID,
+    admin_graphql_api_id=_GID,
+    status=_WORD,
+    created_at=_DATE,
+    updated_at=_DATE,
+    published_at=_DATE,
+)
+_INVENTORY = _fields(
+    "",
+    inventory_item_id=_ID,
+    location_id=_ID,
+    available=_ID,
+    updated_at=_DATE,
+    admin_graphql_api_id=_GID,
+)
+# A topic nobody listed keeps only what rows are looked up by.
+_UNKNOWN = _fields("", id=_ID, order_id=_ID, shopify_order_id=_ID)
+# A cart's or checkout's id IS its token, and a customer's id names the person.
+_NOTHING: Dict[str, Any] = {}
 
 _RULES_BY_PREFIX = (
     ("orders/", _ORDER),
@@ -202,15 +295,19 @@ _RULES_BY_PREFIX = (
     ("returns/", _RETURN),
     ("disputes/", _DISPUTE),
     ("tender_transactions/", _TENDER),
+    ("products/", _PRODUCT),
+    ("inventory_levels/", _INVENTORY),
+    ("carts/", _NOTHING),
+    ("checkouts/", _NOTHING),
+    ("customers/", _NOTHING),
 )
+# Exact topics win over prefixes.
 _RULES_BY_TOPIC = {
     "app/uninstalled": _UNINSTALLED,
     "customers/data_request": _COMPLIANCE,
     "customers/redact": _COMPLIANCE,
     "shop/redact": _COMPLIANCE,
 }
-# Catalog and stock data. No documented field describes a buyer; stored as sent.
-CATALOG_TOPICS = frozenset({"products/create", "products/update", "products/delete", "inventory_levels/update"})
 
 
 def _normalize(topic: Optional[str]) -> str:
@@ -231,7 +328,25 @@ _DROP = object()
 
 
 def _is_plain(value: Any) -> bool:
-    return value is None or isinstance(value, (str, int, float, bool))
+    if isinstance(value, str):
+        return len(value) <= MAX_TEXT
+    return value is None or isinstance(value, (int, float, bool))
+
+
+def _is_id(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(_DIGITS.fullmatch(value))
+    return isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10**32
+
+
+def _note_attribute(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and entry["name"].strip() in NOTE_ATTRIBUTE_NAMES
+        and isinstance(entry.get("value"), str)
+        and bool(NOTE_ATTRIBUTE_VALUE.fullmatch(entry["value"]))
+    )
 
 
 def _project(value: Any, spec: Any) -> Any:
@@ -239,20 +354,20 @@ def _project(value: Any, spec: Any) -> Any:
         return value if _is_plain(value) else _DROP
     if spec is _LEAF_LIST:
         return [v for v in value if _is_plain(v)] if isinstance(value, list) else _DROP
+    if spec is _ID:
+        return value if value is None or _is_id(value) else _DROP
+    if spec is _ID_LIST:
+        return [v for v in value if _is_id(v)] if isinstance(value, list) else _DROP
+    if isinstance(spec, _Shape):
+        keep = value is None or (isinstance(value, str) and spec.pattern.fullmatch(value))
+        return value if keep else _DROP
     if spec is _NOTE_ATTRIBUTES:
         # Shopify sends a list of {name, value}; some connectors flatten it to an object.
         if isinstance(value, dict):
             value = [{"name": k, "value": v} for k, v in value.items()]
         if not isinstance(value, list):
             return _DROP
-        return [
-            {"name": entry["name"].strip(), "value": entry.get("value")}
-            for entry in value
-            if isinstance(entry, dict)
-            and isinstance(entry.get("name"), str)
-            and entry["name"].strip().startswith(_PIVOTA_NOTE_PREFIX)
-            and _is_plain(entry.get("value"))
-        ]
+        return [{"name": e["name"].strip(), "value": e["value"]} for e in value if _note_attribute(e)]
     if value is None:
         return None
     if isinstance(value, list):
@@ -275,8 +390,6 @@ def minimize_webhook_payload(topic: Optional[str], payload: Any) -> Dict[str, An
     """
     if not isinstance(payload, dict):
         kept: Dict[str, Any] = {"body_dropped": "not_a_json_object"}
-    elif _normalize(topic) in CATALOG_TOPICS:
-        return payload
     else:
         kept = _project(payload, rule_for_topic(topic))
     kept["pii_stripped"] = True

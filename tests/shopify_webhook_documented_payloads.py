@@ -1,10 +1,12 @@
 """Shopify's documented webhook payload shapes, as field paths.
 
 Transcribed 2026-12-01 from the sample payloads on shopify.dev/docs/api/webhooks (the
-"latest" page, API 2026-10; the 2025-10 page no longer loads). Every documented field is
-listed, whether or not it may be stored. A field the samples leave empty or null is
-filled in with the shape of its REST resource (line-item properties, receipt,
-payment_details, client_details, the nested fulfillments and refunds of an order).
+"latest" page, API 2026-10; the 2025-10 page, the version we pin, did not load, so it is
+not compared). Every field of the samples of the topics below is listed, whether or not
+it may be stored. A field the samples leave empty or null is filled in, where it has one,
+with the shape of its REST resource (line-item properties, receipt, payment_details,
+client_details, the nested fulfillments and refunds of an order); those added fields are
+from the resource pages and are not a complete list of what they can hold.
 
 `returns/create` is in our registration lists but is not a topic Shopify documents.
 
@@ -100,7 +102,10 @@ ORDER = (
     "payment_details.credit_card_number payment_details.credit_card_name payment_details.credit_card_bin "
     "company.id company.location_id payment_terms.payment_terms_name payment_terms.amount "
     "customer.id customer.email customer.first_name customer.last_name customer.phone customer.note "
-    "customer.tags customer.default_address.address1 customer.default_address.zip "
+    "customer.tags customer.created_at customer.updated_at customer.state customer.verified_email "
+    "customer.multipass_identifier customer.tax_exempt customer.tax_exemptions[] customer.currency "
+    "customer.admin_graphql_api_id customer.default_address.id customer.default_address.customer_id "
+    "customer.default_address.country_name customer.default_address.default "
     "discount_codes[].code discount_codes[].amount discount_codes[].type "
     "discount_applications[].code discount_applications[].title discount_applications[].description "
     "discount_applications[].type discount_applications[].value discount_applications[].value_type "
@@ -110,6 +115,7 @@ ORDER = (
     "returns[].id returns[].note line_item_groups[].id line_item_groups[].title "
     "line_items[].attributed_staffs[].id line_items[].attributed_staffs[].quantity "
     "line_items[].current_quantity line_items[].sales_line_item_group_id line_items[].selling_plan_id".split()
+    + _under("customer.default_address", [n for n in ADDRESS if n not in ("latitude", "longitude")])
     + _under("billing_address", ADDRESS)
     + _under("shipping_address", ADDRESS)
     + _under("line_items[]", LINE_ITEM)
@@ -124,7 +130,7 @@ RETURN_REQUESTED = (
     "id admin_graphql_api_id status order.id order.admin_graphql_api_id total_return_line_items name "
     "total_exchange_line_items requested_at "
     "return_shipping_fees[].id return_shipping_fees[].admin_graphql_api_id return_shipping_fees[].price$ "
-    "exchange_line_items[].id exchange_line_items[].admin_graphql_api_id "
+    "exchange_line_items[].id exchange_line_items[].admin_graphql_api_id exchange_line_items[].line_item "
     # The samples show an empty list here; these are the fields of the ReturnLineItem object.
     "return_line_items[].id return_line_items[].admin_graphql_api_id return_line_items[].quantity "
     "return_line_items[].customer_note return_line_items[].return_reason "
@@ -134,14 +140,26 @@ RETURN_REQUESTED = (
 UNINSTALLED = (
     "id name email domain province country address1 zip city source phone latitude longitude primary_locale "
     "address2 created_at updated_at country_code country_name currency customer_email timezone iana_timezone "
-    "shop_owner money_format weight_unit province_code plan_display_name plan_name myshopify_domain "
-    "google_apps_domain finances primary_location_id"
+    "shop_owner money_format money_with_currency_format weight_unit province_code taxes_included "
+    "auto_configure_tax_inclusivity tax_shipping county_taxes plan_display_name plan_name has_discounts "
+    "has_gift_cards myshopify_domain google_apps_domain google_apps_login_enabled money_in_emails_format "
+    "money_with_currency_in_emails_format eligible_for_payments requires_extra_payments_agreement "
+    "password_enabled has_storefront finances primary_location_id checkout_api_supported "
+    "multi_location_enabled setup_required pre_launch_enabled enabled_presentment_currencies[] "
+    "marketing_sms_consent_enabled_at_checkout marketing_email_consent_enabled_at_checkout "
+    "transactional_sms_disabled"
 ).split()
 
 PRODUCT = (
     "admin_graphql_api_id body_html created_at handle id product_type published_at template_suffix title "
-    "updated_at vendor status published_scope tags variants[].id variants[].sku variants[].price "
-    "variants[].title variants[].inventory_quantity options[].name images[].src"
+    "updated_at vendor status published_scope tags has_variants_that_requires_components category image.src "
+    "image.alt images[].src images[].alt media[].alt options[].name options[].values[] "
+    "variant_gids[].admin_graphql_api_id variant_gids[].updated_at "
+    "variants[].admin_graphql_api_id variants[].barcode variants[].barcodes[] variants[].compare_at_price "
+    "variants[].created_at variants[].id variants[].inventory_policy variants[].position variants[].price "
+    "variants[].product_id variants[].sku variants[].taxable variants[].title variants[].updated_at "
+    "variants[].option1 variants[].option2 variants[].option3 variants[].image_id "
+    "variants[].inventory_item_id variants[].inventory_quantity variants[].old_inventory_quantity"
 ).split()
 
 _RETURN_STATE = "id admin_graphql_api_id order_id status".split()
@@ -163,7 +181,7 @@ DOCUMENTED: Dict[str, List[str]] = {
     "returns/update": (
         "admin_graphql_api_id return_line_items.removals[].admin_graphql_api_id "
         "return_line_items.removals[].delta restocking_fees.updates[].id restocking_fees.removals[].id "
-        "return_shipping_fees.removals[].id".split()
+        "return_shipping_fees.updates[].id return_shipping_fees.removals[].id".split()
     ),
     "returns/cancel": _RETURN_STATE,
     "returns/close": _RETURN_STATE,
