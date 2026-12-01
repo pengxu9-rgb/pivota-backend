@@ -474,13 +474,14 @@ class _Step:
             component=pair[0], action=pair[1], payload=dict(payload or {}),
         )
 
-    async def release(self, seconds: int, code: Optional[str] = None) -> None:
+    async def release(self, seconds: int, code: Optional[str] = None) -> bool:
         # A schedule's count (`bound` or `paid`) rides in last_error_code; a later reason is appended to
         # it, never written over it, or one failed read would reset the schedule to its first slot.
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        await ledger.release_claim(self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code)
+        return await ledger.release_claim(
+            self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code) is not None
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
         """The buyer's cards on the rail (a read), or (None, result) when the read failed."""
@@ -1329,18 +1330,28 @@ HELD_WAIT = "outcome_unknown:worker_error"
 
 
 async def _park_money_result(s: _Step) -> str:
-    """Parked for good, with the line the hold alert counts: at least once (a parked row is never stepped again)."""
-    logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, "money_result_seen")
-    await s.release(POLL_PARKED, "money_result_seen")
+    """Parked for good, with the line the hold alert counts: once (a parked row is never stepped again)."""
+    await _release_held(s, "money_result_seen")
     return "money_result_seen"
+
+
+async def _release_held(s: _Step, code: str, *, said: bool = False) -> None:
+    """Write the hold, THEN the line the alert counts (unless it was `said`): the line stands for a row that is held. When the
+    write raised, was cut or found the claim gone, the line is written all the same and says `unconfirmed`: an answer nobody
+    recorded may be lost, and the purchase may go on. A process killed before the write leaves no line."""
+    written = False
+    try:
+        written = await s.release(POLL_PARKED, code)
+    finally:
+        if not said:
+            logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s%s", s.id, code,
+                         "" if written else " unconfirmed")
 
 
 async def _hold_crashed_write(s: _Step) -> str:
     """A write whose answer nobody recorded stays pending, unread, for a human. The code says so for the buyer's page, and the
     line the hold alert counts is written when the code does not say it yet: at least once."""
-    if not str(s.row.get("last_error_code") or "").endswith(HELD_WAIT):
-        logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, HELD_WAIT)
-    await s.release(POLL_PARKED, HELD_WAIT)
+    await _release_held(s, HELD_WAIT, said=str(s.row.get("last_error_code") or "").endswith(HELD_WAIT))
     return "pending_write_unreconcilable"
 
 

@@ -756,11 +756,21 @@ confirm (the same key with another body: our own bug) is held and never looked u
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
    its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
-   a row NO command ends, in any state: a write a crashed step left pending (the code ends `worker_error`; before `paying` our
-   confirm never went out) or an answer that reported money moving (`money_result_seen`). Nothing below applies to it: nobody
+   a row NO command ends, in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
+   reported money moving (`money_result_seen`). Nothing below applies to it: nobody
    edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
-   Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read and an event's body carry none.
-   (An event stored before the crash is sent as it was stored.)
+   **That it is not in `paying` does not say that there is no order:** our confirm never went out, but a relay's setup may have
+   carried the token and the contact to the provider, which may have checked out; and a buyer who approves at the provider after the
+   crash leaves an ACTIVE token there that nobody reads. Ask the provider, whatever the state.
+   Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read (the card choice too, which then
+   takes no card) and an event's body carry none. (An event stored before the crash is sent as it was stored; a page or a partner
+   window that was already open stays open.) A VIC order's row says so in `ended_by`: its step has its own holds, and one whose
+   authorization's step crashed is not listed (the worker goes on reading it).
+   **The alert fired and the purchase is NOT in the list: look at it at once.** The hold may never have been written (the line then
+   ends `unconfirmed`: the write raised, was cut, or the claim was gone) and the worker may be going on with it. In `opened`
+   or with a card request or a card read it then goes on towards a token: turn the token dial off first
+   (`A2A_RAIL_TOKEN_STEP_ENABLED`), then look. Any other step's write stays pending or is held by its own rule.
+   A process killed between the answer and the write leaves no such line at all.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job
@@ -900,7 +910,8 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
   worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
   line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
   buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
-  lists both, with `ended_by`: no command ends them. The policy's
+  lists both, with `ended_by`: no command ends them. The line is written after the hold; one that ends `unconfirmed`, or whose
+  purchase the list does not show, is looked at at once (step 1 of the operator path). The policy's
   text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
   `list-held` is the check that the alert works.
 - **The target:** the owner asks the provider for the written statement the same day the alert fires, and the close

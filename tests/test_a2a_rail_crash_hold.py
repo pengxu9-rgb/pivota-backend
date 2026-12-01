@@ -201,7 +201,8 @@ async def test_a_hold_that_could_not_be_written_is_said_again_and_stays_pending(
     assert (await _row(pid))["last_error_code"] == "worker_error"
     for _ in range(2):
         assert await _step(Rail(), pid) == "pending_write_unreconcilable"
-    assert _lines(caplog) == [LINE.format(pid, HELD)] * 2 and (await _row(pid))["last_error_code"] == HELD
+    assert _lines(caplog) == [LINE.format(pid, HELD) + " unconfirmed", LINE.format(pid, HELD)]
+    assert (await _row(pid))["last_error_code"] == HELD
 
 
 # ── an answer that reported money moving ─────────────────────────────────────────────────────
@@ -249,9 +250,77 @@ async def test_every_place_that_parks_on_money_writes_the_alert_s_line():
     """The code is written in one place only, beside the line; nobody parks without it."""
     import inspect
     source = inspect.getsource(worker)
-    assert len(re.findall(r'release\([^)]*"money_result_seen"', source)) == 1
-    body = inspect.getsource(worker._park_money_result)
-    assert 'release(POLL_PARKED, "money_result_seen")' in body and "checkout held for a human purchase=%s code=%s" in body
+    assert len(re.findall(r'_release_held\(s, "money_result_seen"', source)) == 1
+    assert not re.search(r'\brelease\([^)]*"money_result_seen"', source)
+    assert '_release_held(s, "money_result_seen")' in inspect.getsource(worker._park_money_result)
+
+
+# ── the line stands for a row that is held ───────────────────────────────────────────────────
+
+
+async def _money(pid):
+    return await worker.step(_client(Rail().on("payment.method-view#submit", MONEY)), await _claimed(pid), W)
+
+
+async def _claimed(pid):
+    await _ago("next_poll_at", 1, purchase_id=pid)
+    [row] = [r for r in await ledger.claim_due_purchases(W) if r["id"] == pid]
+    return row
+
+
+async def test_the_line_is_written_after_the_hold(monkeypatch, caplog):
+    real, seen = ledger.release_claim, []
+
+    async def release(*a, **k):
+        seen.append(len(_lines(caplog)))
+        return await real(*a, **k)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    pid = (await _open())["id"]
+    with caplog.at_level(logging.INFO):
+        assert await _money(pid) == "money_result_seen"
+        crashed = await _crashed("quoting", "payment.token-setup#submit", "worker_error")
+        assert await worker.step(_client(Rail()), await _claimed(crashed), W) == "pending_write_unreconcilable"
+    assert seen == [0, 1]
+    assert _lines(caplog) == [LINE.format(pid, "money_result_seen"), LINE.format(crashed, HELD)]
+
+
+@pytest.mark.parametrize("how", ["raises", "is cut", "finds the claim gone"])
+@pytest.mark.parametrize("kind", ["money", "crash"])
+async def test_a_hold_that_was_not_written_is_said_as_unconfirmed(monkeypatch, caplog, kind, how):
+    import asyncio
+    pid = (await _open())["id"] if kind == "money" else await _crashed("quoting", "payment.token-setup#submit", "worker_error")
+    before = await _row(pid)
+
+    async def release(*a, **k):
+        if how == "raises":
+            raise RuntimeError("database blip")
+        if how == "is cut":
+            raise asyncio.CancelledError()
+        return None
+    row = await _claimed(pid)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    rail = Rail().on("payment.method-view#submit", MONEY)
+    with caplog.at_level(logging.INFO):
+        if how == "finds the claim gone":
+            assert await worker.step(_client(rail), row, W) in ("money_result_seen", "pending_write_unreconcilable")
+        else:
+            with pytest.raises(RuntimeError if how == "raises" else asyncio.CancelledError):
+                await worker.step(_client(rail), row, W)
+    code = "money_result_seen" if kind == "money" else HELD
+    assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"]
+    assert (await _row(pid))["last_error_code"] == before["last_error_code"]  # and so it is not in the list
+
+
+async def test_a_hold_already_said_says_nothing_however_its_release_ends(monkeypatch, caplog):
+    pid = await _crashed("quoting", "payment.token-setup#submit", HELD)
+    row = await _claimed(pid)
+
+    async def release(*a, **k):
+        return None
+    monkeypatch.setattr(ledger, "release_claim", release)
+    with caplog.at_level(logging.INFO):
+        assert await worker.step(_client(Rail()), row, W) == "pending_write_unreconcilable"
+    assert _lines(caplog) == []
 
 
 # ── list-held shows every row the alert fires on ─────────────────────────────────────────────
@@ -295,12 +364,13 @@ async def test_list_held_lists_every_checkout_hold_code_the_alert_fires_on():
     assert {r["id"]: r["last_error_code"] for r in listed} == want and not any("ended_by" in r for r in listed)
 
 
-def test_the_alert_s_line_is_written_in_four_places_and_each_writes_a_listed_code():
+def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_code():
     import inspect
     source = inspect.getsource(worker)
-    assert source.count("a2a_rail_worker: checkout held for a human purchase=") == 4
-    for writer in (worker._hold_before_paying, worker._checkout_hold, worker._hold_crashed_write, worker._park_money_result):
+    assert source.count("a2a_rail_worker: checkout held for a human purchase=") == 3
+    for writer in (worker._hold_before_paying, worker._checkout_hold, worker._release_held):
         assert inspect.getsource(writer).count("checkout held for a human purchase=") == 1
+    assert sorted(re.findall(r"_release_held\(s, ([^,)]+)", source)) == ['"money_result_seen"', "HELD_WAIT"]
     # The two that take a code are given a hold code only: a constant of the list, or the lookup of one.
     given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ")) else a for a in re.findall(
         r"return await _(?:checkout_hold|hold_before_paying)\(s, (.*)\)$", source, re.M)]
@@ -311,9 +381,92 @@ def test_the_alert_s_line_is_written_in_four_places_and_each_writes_a_listed_cod
     assert set(worker._CHECKOUT_UNKNOWN.values()) <= worker.held_checkout_codes()
 
 
-async def test_a_money_park_on_a_vic_order_is_listed_too():
-    pid = await _crashed("paying", None, "money_result_seen", order_id="vic:ord_1")
-    assert [r["id"] for r in await _list_held()] == [pid]
+@pytest.mark.parametrize("state,write,code,order_id", [
+    ("paying", None, "money_result_seen", "vic:ord_1"), ("awaiting_authorization", None, "money_result_seen", "vic:ord_1"),
+    ("awaiting_authorization", worker.VIC_AUTHORIZATION, "money_result_seen", None),
+    ("quoting", worker.VIC_SUBMIT, "worker_error", None), ("quoting", worker.VIC_SUBMIT, "worker_error", "vic:ord_1")])
+async def test_a_vic_order_is_told_apart(state, write, code, order_id):
+    """Its step has its own holds: the list never says of one what it says of a row of ours."""
+    import jobs.a2a_rail_operator as operator
+    pid = await _crashed(state, write, code, order_id=order_id)
+    [row] = await _list_held()
+    assert row["id"] == pid and row["ended_by"] == operator.VIC_ORDER != operator.NO_COMMAND and "vic" not in row
+
+
+@pytest.mark.parametrize("order_id", [None, "vic:ord_1"])
+@pytest.mark.parametrize("state", ["awaiting_authorization", "paying"])
+async def test_a_vic_authorization_whose_step_crashed_is_not_listed_the_worker_goes_on_with_it(state, order_id):
+    await _crashed(state, worker.VIC_AUTHORIZATION, "worker_error", order_id=order_id)
+    assert await _list_held() == []
+
+
+@pytest.mark.parametrize("order_id", [None, "ord_1", "pvt_vic:1", "victory"])
+async def test_any_other_order_is_not_a_vic_one(order_id):
+    import jobs.a2a_rail_operator as operator
+    await _crashed("awaiting_authorization", worker.CHECKOUT_RELAY_PAID_ACTION, "paid_sent:1:visa:" + HELD, order_id=order_id)
+    [row] = await _list_held()
+    assert row["ended_by"] == operator.NO_COMMAND
+
+
+async def test_no_row_that_is_not_held_takes_a_place_in_the_list():
+    """The limit counts held rows only, in both halves; the oldest first."""
+    for code in ("checkout_placing", "checkout_confirm_unresolved_not", "checkout_read:http_500", None):
+        for _ in range(2):
+            pid = await _crashed("paying", None, code, payment_token_id="ptk_1")
+            await _ago("updated_at", 9000, purchase_id=pid)
+    held = []
+    for i, code in enumerate(sorted(worker.held_checkout_codes())[:3]):
+        held.append(await _crashed("paying", None, code, payment_token_id="ptk_1"))
+        await _ago("updated_at", 5000 - i, purchase_id=held[-1])
+    for _ in range(3):
+        await _crashed("awaiting_authorization", worker.VIC_AUTHORIZATION, "worker_error")
+    crashed = await _crashed("quoting", "payment.token-setup#submit", "worker_error")
+    assert [r["id"] for r in await _list_held("--limit", "3")] == [*held, crashed]
+    assert [r["id"] for r in await _list_held("--limit", "1")] == [held[0], crashed]
+
+
+@pytest.mark.parametrize("code", ["money_result_seen", "bound_sent:1:money_result_seen"])
+async def test_a_held_row_takes_no_card(monkeypatch, code):
+    """The card choice is neither offered nor taken, saved or new, by the read and by each statement on its own."""
+    from tests import test_a2a_rail_card_choice as choice
+    from services.payment_orchestration import purchase_consent
+    monkeypatch.setenv(ledger.CARD_PICKER_ENABLED_ENV, "1")
+    monkeypatch.setenv(purchase_consent.GATE_ENV, "1")
+    for order_id in (None, "vic:ord_1"):
+        pid = await choice._waiting(choice.OLDER, choice.NEWEST)
+        text = (await choice._choice(pid))["options_text"]
+        await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c, order_id = :o WHERE id = :i",
+                               {"c": code, "o": order_id, "i": pid})
+        before = await _row(pid)
+        assert await choice._choice(pid) is None
+        assert await ledger.confirm_card_choice(pid, choice.AGENT, choice.OWNER, method_id="pm_newest", options_text=text) is None
+        assert await ledger.request_new_card(pid, choice.AGENT, choice.OWNER) is None
+        assert await _row(pid) == before
+        # The same row without the park is taken: nothing else refused it.
+        await database.execute("UPDATE a2a_rail_purchases SET last_error_code = 'card_choice_required' WHERE id = :i", {"i": pid})
+        assert await choice._choice(pid) is not None
+        assert await ledger.confirm_card_choice(pid, choice.AGENT, choice.OWNER, method_id="pm_newest", options_text=text) is not None
+
+
+async def test_a_crashed_write_offers_no_card_and_a_row_parked_on_money_confirms_no_new_one(monkeypatch):
+    from tests import test_a2a_rail_card_choice as choice
+    from services.payment_orchestration import purchase_consent
+    monkeypatch.setenv(ledger.CARD_PICKER_ENABLED_ENV, "1")
+    monkeypatch.setenv(purchase_consent.GATE_ENV, "1")
+    pid = await choice._waiting(choice.OLDER, choice.NEWEST)
+    for code in ("worker_error", HELD):
+        await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, last_error_code = :c WHERE id = :i",
+                               {"w": ADD, "c": code, "i": pid})
+        assert await choice._choice(pid) is None, code
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = NULL, last_error_code = 'worker_error' WHERE id = :i", {"i": pid})
+    assert await choice._choice(pid) is not None  # a crash that left no write is retried: still the buyer's
+    asked = await ledger.request_new_card(pid, choice.AGENT, choice.OWNER)
+    assert asked is not None
+    sets = ("state = 'needs_payment_method', payment_method_id = 'pm_new', claimed_by = :w, claimed_at = CURRENT_TIMESTAMP, "
+            "last_error_code = :c")
+    for code, taken in (("bound_sent:1:money_result_seen", False), ("money_result_seen", False), ("bound_sent:1", True)):
+        await database.execute(f"UPDATE a2a_rail_purchases SET {sets} WHERE id = :i", {"w": W, "c": code, "i": pid})
+        assert (await ledger.confirm_new_card_as_holder(pid, W, method_id="pm_new") is not None) is taken, code
 
 
 @pytest.mark.parametrize("state,write,code", [
