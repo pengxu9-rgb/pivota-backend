@@ -11,6 +11,8 @@ Postgres can show:
     the Python copies are held to by tests/test_seller_admission_keys.py.
   * seller_exclusion_for_row: domain, merchant-id fallback, brand wildcard, market wildcard, withdrawn records
     ignored, lowest id first.
+  * A writer's search_path and temp tables do not change the answers, and a real pg_dump and pg_restore bring
+    every record, constraint and trigger back.
   * The exclusion write's own statements, and its key check against the SQL copies (Amendment 3 item 7).
 
 This suite drops and rebuilds migration 303's objects, so it runs only against a throwaway database:
@@ -26,6 +28,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -194,6 +198,226 @@ async def test_the_down_file_reverts_it(m303):
     assert functions == []
     await _apply(_MIGRATION)  # and it builds again from nothing
     assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
+
+
+async def test_the_migration_refuses_a_search_path_that_does_not_start_in_public(m303):
+    import asyncpg
+
+    from db.sql_migrations import split_statements
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere; CREATE SCHEMA m303_elsewhere; "
+                           "SET search_path = m303_elsewhere, public")
+        with pytest.raises(asyncpg.RaiseError, match="schema public first"):
+            for statement in split_statements(_MIGRATION.read_text("utf-8")):
+                await conn.execute(statement)
+        assert await conn.fetchval("SELECT count(*) FROM pg_class WHERE relnamespace = 'm303_elsewhere'::regnamespace") == 0
+    finally:
+        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere")
+        await conn.close()
+
+
+# ── a caller's search_path and temp tables change nothing ────────────────────────────────────────────────
+
+#: Every key function's answer, and the lookup's, in one row. `record` is the id of a live exclusion.
+_ANSWERS = """SELECT public.seller_registrable_domain('https://www.Examplestore.TEST/x') AS domain_key,
+    public.seller_brand_key(' Brand  Alpha™ Inc.') AS brand_key,
+    public.seller_exclusion_for_row('shop.examplestore.test', 'Brand Alpha', 'US', NULL) AS by_domain,
+    public.seller_exclusion_for_row(NULL, 'Brand Alpha', 'US', 'm-1') AS by_merchant,
+    public.seller_exclusion_for_row('otherstore.test', 'Brand Alpha', 'US', NULL) AS none"""
+
+
+@pytest.mark.parametrize("setting", [
+    "SET search_path = ''",
+    "SET search_path = pg_temp",
+    "SET search_path = m303_shadow, public",
+    "SET search_path = m303_shadow, pg_catalog, public",
+])
+async def test_the_answers_and_the_checks_do_not_follow_the_callers_search_path(m303, setting):
+    """An empty path is what pg_restore loads data under. `m303_shadow` holds a table, every key function and an
+    operator of the same names, all answering wrongly; pg_catalog named after it makes its operator the caller's."""
+    import asyncpg
+
+    record = await _insert(m303, merchants=["m-1"])
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("""
+            DROP SCHEMA IF EXISTS m303_shadow CASCADE;
+            CREATE SCHEMA m303_shadow;
+            CREATE TABLE m303_shadow.seller_admissions (LIKE public.seller_admissions);
+            CREATE TABLE m303_shadow.seller_admission_settings (LIKE public.seller_admission_settings);
+            CREATE FUNCTION m303_shadow.seller_registrable_domain_step(text) RETURNS text LANGUAGE sql AS $$SELECT 'wrong'::text$$;
+            CREATE FUNCTION m303_shadow.seller_registrable_domain(text) RETURNS text LANGUAGE sql AS $$SELECT 'wrong'::text$$;
+            CREATE FUNCTION m303_shadow.seller_brand_key_step(text) RETURNS text LANGUAGE sql AS $$SELECT 'wrong'::text$$;
+            CREATE FUNCTION m303_shadow.seller_brand_key(text) RETURNS text LANGUAGE sql AS $$SELECT 'wrong'::text$$;
+            CREATE FUNCTION m303_shadow.never(text, text) RETURNS boolean LANGUAGE sql AS $$SELECT false$$;
+            CREATE OPERATOR m303_shadow.= (LEFTARG = text, RIGHTARG = text, FUNCTION = m303_shadow.never);
+        """)
+        await conn.execute(setting)
+        if "shadow, pg_catalog" in setting:
+            assert await conn.fetchval("SELECT 'a'::pg_catalog.text = 'a'::pg_catalog.text") is False, "precondition"
+        assert dict(await conn.fetchrow(_ANSWERS)) == {
+            "domain_key": "examplestore.test", "brand_key": "brand alpha",
+            "by_domain": record, "by_merchant": record, "none": None}
+        await conn.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                           "VALUES ('secondstore.test', 'brand beta', '*', 'excluded')")
+        for domain, brand, constraint in (("www.secondstore.test", "brand beta", "domain_is_registrable"),
+                                          ("thirdstore.test", "Brand Beta", "brand_key_normal_form")):
+            with pytest.raises(asyncpg.CheckViolationError, match=constraint):
+                await conn.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                                   "VALUES ($1, $2, '*', 'excluded')", domain, brand)
+        with pytest.raises(asyncpg.RaiseError, match="never deleted"):
+            await conn.execute("DELETE FROM public.seller_admissions")
+    finally:
+        await conn.execute("SET search_path = public; DROP SCHEMA IF EXISTS m303_shadow CASCADE")
+        await conn.close()
+
+
+async def test_a_writers_temp_tables_do_not_shadow_the_records(m303):
+    """Every table migration 303 names is shadowed by an empty temp table in the calling session, under the
+    default search_path, where a temp table comes first."""
+    import asyncpg
+
+    tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (?:public\.)?(\w+)", _MIGRATION.read_text("utf-8")))
+    assert tables == {"seller_admissions", "seller_admission_settings"}
+    record = await _insert(m303, merchants=["m-1"])
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        for table in sorted(tables):
+            await conn.execute(f"CREATE TEMP TABLE {table} (LIKE public.{table})")
+        assert await conn.fetchval("SELECT count(*) FROM seller_admissions") == 0, "precondition: the temp table answers"
+        assert dict(await conn.fetchrow(_ANSWERS)) == {
+            "domain_key": "examplestore.test", "brand_key": "brand alpha",
+            "by_domain": record, "by_merchant": record, "none": None}
+        with pytest.raises(asyncpg.RaiseError, match="never deleted"):
+            await conn.execute("DELETE FROM public.seller_admissions")
+    finally:
+        await conn.close()
+
+
+# ── a real pg_dump and pg_restore ────────────────────────────────────────────────────────────────────────
+
+
+def _pg_bin(major: int) -> str | None:
+    """The directory holding pg_dump, pg_restore and psql of the SERVER's major version. The gate installs that
+    client and pins it (tests/test_dialect_gate_pg_client_matches_service.py), so this never skips there."""
+    which = shutil.which("pg_dump")
+    for d in ([os.environ["PG_BIN_DIR"]] if os.environ.get("PG_BIN_DIR") else []) + [
+            f"/usr/lib/postgresql/{major}/bin", f"/opt/homebrew/opt/postgresql@{major}/bin",
+            f"/usr/local/opt/postgresql@{major}/bin"] + ([os.path.dirname(which)] if which else []):
+        tools = [os.path.join(d, t) for t in ("pg_dump", "pg_restore", "psql")]
+        if all(os.path.exists(t) for t in tools) and f"(PostgreSQL) {major}." in subprocess.run(
+                [tools[0], "--version"], capture_output=True, text=True, timeout=10).stdout:
+            return d
+    return None
+
+
+#: One row of every kind the CHECKs admit, with the values a dump could spell differently.
+_ROWS_OF_EVERY_KIND = """
+INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, covered_merchant_ids, evidence, reviewer,
+    owner_go_ref, decided_at, expires_at, withdrawn_at, withdrawn_by, withdraw_reason, withdraw_owner_go_ref) VALUES
+ ('examplestore.test', 'brand alpha', '*', 'excluded', '{m-1,"m, 2"}', '[{"source": "t", "read_at": "2026-12-01"}]', 'r', 'g', now(), NULL, NULL, NULL, NULL, NULL),
+ ('examplestore.test', 'brand beta', '*', 'excluded', '{}', '[]', 'r', 'g', now(), NULL, now(), 'w', 'lifted', 'g2'),
+ ('examplestore.test', 'brand beta', '*', 'excluded', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('allbrands.test', '*', '*', 'excluded', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('allbrands.test', '*', 'US', 'established', '{}', '[]', NULL, NULL, NULL, now(), NULL, NULL, NULL, NULL),
+ ('shop.myshopify.com', 'brand alpha', 'US', 'brand_own', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('store.co.kr', 'brand alpha', 'KR', 'authorised', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('bücher-alpha.test', 'brand alpha', 'DE', 'verified_retailer', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('examplestore.test', 'бренд', 'US', 'unverified', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+ ('examplestore.test', 'αλφας', 'US', 'unverified', '{}', '[]', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+"""
+
+
+async def _contents(conn) -> dict:
+    """Everything migration 303 makes, as the catalogue and the rows tell it."""
+    return {
+        "records": [tuple(r) for r in await conn.fetch("SELECT * FROM public.seller_admissions ORDER BY id")],
+        "settings": [tuple(r) for r in await conn.fetch("SELECT * FROM public.seller_admission_settings")],
+        "constraints": [tuple(r) for r in await conn.fetch(
+            "SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint "
+            "WHERE conrelid = ANY(ARRAY['public.seller_admissions', 'public.seller_admission_settings']::regclass[]) "
+            "ORDER BY conname")],
+        "indexes": [tuple(r) for r in await conn.fetch(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE tablename LIKE 'seller_admission%' ORDER BY 1")],
+        "triggers": [tuple(r) for r in await conn.fetch(
+            "SELECT tgname, pg_get_triggerdef(oid), tgenabled FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1")],
+        "functions": [tuple(r) for r in await conn.fetch(
+            "SELECT proname, pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace = 'public'::regnamespace "
+            "AND proname = ANY($1::text[]) ORDER BY 1", list(_FUNCTIONS))],
+    }
+
+
+@pytest.mark.parametrize("form", ["custom", "plain"])
+@pytest.mark.parametrize("state", ["applied", "reverted"])
+async def test_a_real_dump_restores_every_record_constraint_and_trigger(m303, tmp_path, form, state):
+    """`applied`: every row, constraint, index, trigger and function is back, and the restored tables still refuse.
+    `reverted`: after the down file, a dump restores cleanly and holds nothing of 303."""
+    import asyncpg
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(DATABASE_URL)
+    names = {k: f"m303_{k}_test" for k in ("src", "dst")}
+    dsn = {k: urlunsplit(parts._replace(scheme="postgresql", path=f"/{n}")) for k, n in names.items()}
+    admin = await asyncpg.connect(DATABASE_URL)
+    major = int(await admin.fetchval("SELECT current_setting('server_version_num')::int / 10000"))
+    tools = _pg_bin(major)
+    try:
+        if tools is None:
+            pytest.skip(f"needs pg_dump, pg_restore and psql {major} (PG_BIN_DIR)")
+        for name in names.values():
+            await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+            await admin.execute(f"CREATE DATABASE {name} TEMPLATE template0")
+        src = await asyncpg.connect(dsn["src"])
+        try:
+            await src.execute(_MIGRATION.read_text("utf-8"))
+            await src.execute(_ROWS_OF_EVERY_KIND)
+            if state == "reverted":
+                await src.execute(_DOWN.read_text("utf-8"))
+            else:
+                before = await _contents(src)
+                assert len(before["records"]) == 10 and len(before["settings"]) == 1
+                assert len(before["functions"]) == len(_FUNCTIONS) and len(before["triggers"]) == 2
+        finally:
+            await src.close()
+
+        dump = str(tmp_path / "m303.dump")
+        commands = [[f"{tools}/pg_dump", "-Fc" if form == "custom" else "-Fp", "-f", dump, dsn["src"]],
+                    [f"{tools}/pg_restore", "--exit-on-error", "-d", dsn["dst"], dump] if form == "custom" else
+                    [f"{tools}/psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", dsn["dst"], "-f", dump]]
+        for command in commands:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+            assert done.returncode == 0, f"{os.path.basename(command[0])}: {done.stderr}"
+
+        dst = await asyncpg.connect(dsn["dst"])
+        try:
+            if state == "reverted":
+                assert await dst.fetchval("SELECT count(*) FROM pg_class WHERE relname LIKE '%seller_admission%'") == 0
+                assert await dst.fetchval("SELECT count(*) FROM pg_proc WHERE proname = ANY($1::text[])", list(_FUNCTIONS)) == 0
+                await dst.execute(_MIGRATION.read_text("utf-8"))  # and 303 builds on the restored database
+                return
+            assert await _contents(dst) == before
+            for statement in ("DELETE FROM public.seller_admissions", "TRUNCATE public.seller_admissions",
+                              "DELETE FROM public.seller_admission_settings"):
+                with pytest.raises(asyncpg.RaiseError, match="never deleted"):
+                    await dst.execute(statement)
+            insert = ("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                      "VALUES ($1, $2, '*', 'excluded') RETURNING id")
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await dst.fetchval(insert, "examplestore.test", "brand alpha")
+            with pytest.raises(asyncpg.CheckViolationError, match="domain_is_registrable"):
+                await dst.fetchval(insert, "www.examplestore.test", "brand alpha")
+            with pytest.raises(asyncpg.CheckViolationError, match="brand_key_normal_form"):
+                await dst.fetchval(insert, "examplestore.test", "Brand Alpha")
+            # the id sequence carries on where it was (the two refused rows took ids too)
+            assert await dst.fetchval(insert, "newstore.test", "brand alpha") > len(before["records"])
+        finally:
+            await dst.close()
+    finally:
+        for name in names.values():
+            await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        await admin.close()
 
 
 # ── the CHECKs, one bad field each ───────────────────────────────────────────────────────────────────────

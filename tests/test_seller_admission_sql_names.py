@@ -1,0 +1,105 @@
+"""Every name in a migration 303 function body is qualified (the file's header says why: pg_restore runs the CHECKs
+with an EMPTY search_path, and a session's TEMP tables come before every schema).
+
+This reads the file, so it runs in the SQLite suite. What it means on Postgres (an insert under an empty path, a
+temp table of the same name, a real pg_dump and pg_restore) is in tests/test_seller_admission_m1_postgres.py.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[1]
+_SQL = (_REPO / "db/migrations/303_seller_admissions.sql").read_text("utf-8")
+_DOWN = (_REPO / "db/migrations/down/303_seller_admissions_down.sql").read_text("utf-8")
+
+_FUNCTIONS = {"seller_registrable_domain", "seller_registrable_domain_step", "seller_brand_key",
+              "seller_brand_key_step", "seller_exclusion_for_row", "refuse_seller_admission_delete"}
+# Words a body may write before '(' unqualified: SQL keywords, and the functions the pinned path finds in pg_catalog.
+_KEYWORDS = {"any", "in", "coalesce", "nullif", "normalize", "substring", "from", "and", "or", "select", "if"}
+_BUILTINS = {"chr", "rtrim", "btrim", "lower", "upper", "strpos", "replace", "substr", "left", "split_part",
+             "regexp_replace", "regexp_split_to_array", "length", "array_length", "array_to_string"}
+_PIN = "SET search_path = pg_catalog, public, pg_temp"
+_CREATE = re.compile(r"CREATE OR REPLACE FUNCTION\s+([\w.]+)\s*\(([^)]*)\)(.*?)AS \$fn\$(.*?)\$fn\$;", re.S)
+
+
+def _code(sql: str) -> str:
+    """The SQL without line comments and without the insides of string literals."""
+    return re.sub(r"'(?:[^']|'')*'|--[^\n]*", lambda m: "''" if m.group().startswith("'") else "", sql)
+
+
+def _problems(sql: str) -> list[str]:
+    out: list[str] = []
+    found = _CREATE.findall(sql)
+    if len(found) != len(re.findall(r"CREATE (?:OR REPLACE )?FUNCTION", _code(sql))):
+        out.append("a CREATE FUNCTION this test cannot read")
+    if {name for name, *_ in found} != {f"public.{f}" for f in _FUNCTIONS}:
+        out.append(f"functions created: {sorted(name for name, *_ in found)}")
+    for name, _args, options, raw in found:
+        if " ".join(options.split()).count(_PIN + " ") + " ".join(options.split()).endswith(_PIN) != 1:
+            out.append(f"{name}: not pinned with {_PIN}")
+        body = _code(raw)
+        for m in re.finditer(r'(?<![\w."])([a-z_]\w*)\s*\(', body, re.I):
+            if m.group(1).lower() not in _KEYWORDS | _BUILTINS:
+                out.append(f"{name}: unqualified call {m.group(1)}(")
+        for m in re.finditer(r'(?<![\w"])([a-z_]\w*)\.([a-z_]\w*)\s*\(', body, re.I):
+            if m.group(1).lower() not in ("public", "pg_catalog"):
+                out.append(f"{name}: call into another schema {m.group(0)}")
+        for m in re.finditer(r"(?<!DISTINCT )\b(?:FROM|JOIN|INTO|UPDATE|TABLE|ONLY)\s+([\w.\"]+)", body, re.I):
+            if not m.group(1).startswith(("public.", "pg_catalog.")):
+                out.append(f"{name}: unqualified relation {m.group(1)}")
+        for m in re.finditer(r"\bCOLLATE\s+(\S+)", body, re.I):
+            if not m.group(1).startswith('pg_catalog."'):
+                out.append(f"{name}: unqualified collation {m.group(1)}")
+        if "::" in body or re.search(r"\bCAST\b|\bEXECUTE\b|%(?:ROW)?TYPE\b", body, re.I):
+            out.append(f"{name}: a cast, dynamic SQL or a row type, which this test does not read")
+    rest = _code(_CREATE.sub("", sql))
+    for f in _FUNCTIONS:
+        for m in re.finditer(r"([\w.]*)\b%s\b" % f, rest):
+            if m.group(1) != "public.":
+                out.append(f"outside the bodies: {f} written without public.")
+    return out
+
+
+def test_every_name_in_a_function_body_is_qualified_and_every_function_is_pinned():
+    assert _problems(_SQL) == []
+
+
+def test_the_file_refuses_to_apply_into_another_schema_before_it_creates_anything():
+    guard = _SQL.index("current_schema() IS DISTINCT FROM 'public'")
+    assert guard < _SQL.index("\nCREATE ")
+
+
+def test_the_down_file_drops_by_qualified_name():
+    drops = re.findall(r"^DROP \w+ IF EXISTS ([\w.]+)", _DOWN, re.M)
+    assert len(drops) == len(_FUNCTIONS) + 2 and all(d.startswith("public.") for d in drops)
+
+
+@pytest.mark.parametrize("good, bad, says", [
+    ("CASE WHEN public.seller_brand_key_step(s.k)", "CASE WHEN seller_brand_key_step(s.k)", "unqualified call"),
+    ("(SELECT public.seller_registrable_domain_step(p_value)", "(SELECT seller_registrable_domain_step(p_value)",
+     "unqualified call"),
+    ("FROM public.seller_admissions a", "FROM seller_admissions a", "unqualified relation"),
+    ("FROM public.seller_admissions a", "FROM pg_temp.seller_admissions a", "unqualified relation"),
+    ("coalesce(public.seller_brand_key(", "coalesce(other.seller_brand_key(", "another schema"),
+    ('t := lower(t COLLATE pg_catalog."und-x-icu")', 't := lower(t COLLATE "und-x-icu")', "unqualified collation"),
+    ("LANGUAGE sql STABLE PARALLEL SAFE\n" + _PIN + " ", "LANGUAGE sql STABLE PARALLEL SAFE\n", "not pinned"),
+    (_PIN + " AS", "SET search_path = pg_catalog, public AS", "not pinned"),
+    ("    RETURN nullif(t, '');", "    RETURN nullif(t::citext, '');", "does not read"),
+    ("    RETURN nullif(t, '');", "    RETURN unaccent(t);", "unqualified call"),
+    ("FUNCTION public.seller_brand_key(p_raw", "FUNCTION seller_brand_key(p_raw", "functions created"),
+    ("DISTINCT FROM public.seller_brand_key(brand_key)", "DISTINCT FROM seller_brand_key(brand_key)", "outside the"),
+    ("EXECUTE FUNCTION public.refuse", "EXECUTE FUNCTION refuse", "outside the"),
+])
+def test_the_check_sees_each_kind_of_unqualified_name(good, bad, says):
+    assert good in _SQL
+    assert any(says in p for p in _problems(_SQL.replace(good, bad, 1)))
+
+
+def test_the_check_reads_code_only():
+    """An unqualified name in a comment, or inside a literal, is not a problem."""
+    body = "    RETURN nullif(t, '');"
+    assert _problems(_SQL.replace(body, "    -- FROM seller_admissions a, seller_brand_key(x)\n" + body, 1)) == []

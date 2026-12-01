@@ -65,6 +65,26 @@
 -- The down file (db/migrations/down/303_seller_admissions_down.sql) runs after P3's down file, whose
 -- triggers will call these functions.
 
+--
+-- EVERY NAME IN A FUNCTION BODY IS QUALIFIED, because a body is resolved by the CALLER's search_path each time
+-- it runs, and two callers break an unqualified one:
+--   * pg_restore loads data with an EMPTY search_path. The CHECKs below call the key functions, so an
+--     unqualified call inside them fails the COPY and the restore loses every record.
+--   * A session's TEMPORARY tables come before every schema. A writer holding a temp table named
+--     seller_admissions would have its rows judged against that one.
+-- So: user functions and tables are written `public.name`, and every function also has
+-- SET search_path = pg_catalog, public, pg_temp, for what cannot be written qualified (operators, types). pg_temp
+-- is named LAST because unnamed it comes first. A SET stops Postgres inlining an SQL function; none of these was
+-- inlined without it (EXPLAIN shows the call), because each body has a FROM.
+-- tests/test_seller_admission_sql_names.py holds this file to it.
+-- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
+-- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
+--   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
+--   seller_brand_key, seller_brand_key_step                   : CHECK ck_seller_admissions_brand_key_normal_form
+--   refuse_seller_admission_delete                            : the two never-deleted triggers
+--   seller_exclusion_for_row                                  : nothing here (P3's triggers call it)
+-- The four key functions are IMMUTABLE: their answer depends on the ICU collation's version, never on settings.
+
 DO $icu$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'und-x-icu') THEN
@@ -72,6 +92,14 @@ BEGIN
     END IF;
 END
 $icu$;
+
+DO $schema$
+BEGIN
+    IF current_schema() IS DISTINCT FROM 'public' THEN
+        RAISE EXCEPTION 'migration 303 must be applied with schema public first on the search_path (it is %): its functions name public.*', current_schema();
+    END IF;
+END
+$schema$;
 
 -- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
 -- services.seller_admission.domain.seller_registrable_domain. The step, as the Python does it:
@@ -87,8 +115,9 @@ $icu$;
 --   not a suffix:   the result is not itself a suffix, and its last label is not all digits (so an IPv4
 --                   address is refused; an IPv6 address never reaches here: bracketed, it is refused above,
 --                   and bare, it has no '.' before its first ':')
-CREATE OR REPLACE FUNCTION seller_registrable_domain_step(p_value text) RETURNS text
-LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
@@ -122,7 +151,7 @@ DECLARE
     reg text;
 BEGIN
     v := rtrim(btrim(p_value, ws), '.');
-    v := lower(btrim(v, ws) COLLATE "und-x-icu");
+    v := lower(btrim(v, ws) COLLATE pg_catalog."und-x-icu");
     IF strpos(v, '://') > 0 THEN
         -- urllib.parse.urlsplit removes tab, CR and LF anywhere before it parses.
         v := replace(replace(replace(v, chr(9), ''), chr(10), ''), chr(13), '');
@@ -172,18 +201,20 @@ BEGIN
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_registrable_domain(p_value text) RETURNS text
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
-    SELECT CASE WHEN seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
-    FROM (SELECT seller_registrable_domain_step(p_value) AS reg) s
+CREATE OR REPLACE FUNCTION public.seller_registrable_domain(p_value text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
+    SELECT CASE WHEN public.seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
+    FROM (SELECT public.seller_registrable_domain_step(p_value) AS reg) s
 $fn$;
 
 -- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
 -- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign removed, NFKC, then
 -- services.catalog_identity.normalize_brand (strip, lower with ICU, ® and ™ removed, '(r)' and '(tm)'
 -- removed, trailing company-suffix tokens popped, whitespace collapsed), then NFKC again; '' -> NULL.
-CREATE OR REPLACE FUNCTION seller_brand_key_step(p_raw text) RETURNS text
-LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_brand_key_step(p_raw text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
     ws CONSTANT text := chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(28) || chr(29) || chr(30)
         || chr(31) || chr(32) || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194)
@@ -198,7 +229,7 @@ BEGIN
     IF t = '' THEN
         RETURN NULL;
     END IF;
-    t := lower(t COLLATE "und-x-icu");
+    t := lower(t COLLATE pg_catalog."und-x-icu");
     t := replace(replace(t, chr(174), ''), chr(8482), '');
     t := regexp_replace(t, '[' || ws || ']*\((r|tm)\)[' || ws || ']*', ' ', 'g');
     t := btrim(t, ws);
@@ -224,10 +255,11 @@ BEGIN
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_brand_key(p_raw text) RETURNS text
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
-    SELECT CASE WHEN seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
-    FROM (SELECT seller_brand_key_step(p_raw) AS k) s
+CREATE OR REPLACE FUNCTION public.seller_brand_key(p_raw text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
+    SELECT CASE WHEN public.seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
+    FROM (SELECT public.seller_brand_key_step(p_raw) AS k) s
 $fn$;
 
 -- ── the record ─────────────────────────────────────────────────────────────────────────────────────────
@@ -236,7 +268,7 @@ CREATE TABLE IF NOT EXISTS seller_admissions (
     id BIGSERIAL PRIMARY KEY,
     selling_domain TEXT NOT NULL
         CONSTRAINT ck_seller_admissions_domain_is_registrable
-        CHECK (selling_domain IS NOT DISTINCT FROM seller_registrable_domain(selling_domain)),
+        CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)),
     brand_key TEXT NOT NULL
         CONSTRAINT ck_seller_admissions_brand_key_nonempty CHECK (brand_key <> ''),
     market TEXT NOT NULL
@@ -262,7 +294,7 @@ CREATE TABLE IF NOT EXISTS seller_admissions (
     -- stored (Amendment 3 item 7). seller_brand_key is idempotent on its own output. IS NOT DISTINCT FROM,
     -- not '=': a value the function maps to NULL ('inc', '') must fail the CHECK, and '=' would pass it.
     CONSTRAINT ck_seller_admissions_brand_key_normal_form
-        CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM seller_brand_key(brand_key)),
+        CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)),
     -- S1: only `excluded` and `established` may carry the wildcard brand.
     CONSTRAINT ck_seller_admissions_wildcard_brand_tier
         CHECK (brand_key <> '*' OR tier IN ('excluded', 'established')),
@@ -300,8 +332,9 @@ CREATE TABLE IF NOT EXISTS seller_admission_settings (
 INSERT INTO seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
 
 -- ── never deleted ──────────────────────────────────────────────────────────────────────────────────────
-CREATE OR REPLACE FUNCTION refuse_seller_admission_delete() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.refuse_seller_admission_delete() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $fn$
 BEGIN
     RAISE EXCEPTION '% rows are never deleted (ADR-033): withdraw a record instead', TG_TABLE_NAME;
 END;
@@ -310,32 +343,33 @@ $fn$;
 DROP TRIGGER IF EXISTS seller_admissions_never_deleted ON seller_admissions;
 CREATE TRIGGER seller_admissions_never_deleted
     BEFORE DELETE OR TRUNCATE ON seller_admissions
-    FOR EACH STATEMENT EXECUTE FUNCTION refuse_seller_admission_delete();
+    FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
 
 DROP TRIGGER IF EXISTS seller_admission_settings_never_deleted ON seller_admission_settings;
 CREATE TRIGGER seller_admission_settings_never_deleted
     BEFORE DELETE OR TRUNCATE ON seller_admission_settings
-    FOR EACH STATEMENT EXECUTE FUNCTION refuse_seller_admission_delete();
+    FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
 
 -- ── seller_exclusion_for_row(domain, brand, market, merchant_id) ─────────────────────────────────────────
 -- The id of the live `excluded` record covering a stored row, or NULL. The row's domain decides when it
 -- has a registrable domain; a row whose domain is missing or yields none is looked up by its merchant id
 -- among the ids a record covers (S6). Brand: the row's key or the wildcard. Market: the row's market or
 -- the wildcard. Several matches: the lowest id, so the answer never depends on a plan.
-CREATE OR REPLACE FUNCTION seller_exclusion_for_row(
+CREATE OR REPLACE FUNCTION public.seller_exclusion_for_row(
     p_domain text, p_brand text, p_market text, p_merchant_id text
 ) RETURNS bigint
-LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
+LANGUAGE sql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT a.id
-    FROM seller_admissions a
+    FROM public.seller_admissions a
     WHERE a.tier = 'excluded'
       AND a.withdrawn_at IS NULL
       AND CASE
-            WHEN seller_registrable_domain(p_domain) IS NOT NULL
-                THEN a.selling_domain = seller_registrable_domain(p_domain)
+            WHEN public.seller_registrable_domain(p_domain) IS NOT NULL
+                THEN a.selling_domain = public.seller_registrable_domain(p_domain)
             ELSE p_merchant_id IS NOT NULL AND p_merchant_id = ANY (a.covered_merchant_ids)
           END
-      AND a.brand_key IN (coalesce(seller_brand_key(p_brand), '*'), '*')
+      AND a.brand_key IN (coalesce(public.seller_brand_key(p_brand), '*'), '*')
       AND a.market IN (coalesce(upper(btrim(p_market)), '*'), '*')
     ORDER BY a.id
     LIMIT 1
