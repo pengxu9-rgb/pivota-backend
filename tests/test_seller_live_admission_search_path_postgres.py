@@ -101,10 +101,12 @@ VALUES ('served.test', 'b', 'US', 'established', 'person', now(), '{}'),
        ('withdrawn.test', 'b', 'US', 'verified_retailer', 'person', now(), '{}'),
        ('held.test', 'b', 'US', 'verified_retailer', 'person', now(), '{}'),
        ('merchant.test', 'b', 'US', 'established', 'person', now(), '{m1,m2}'),
+       ('cleared.test', 'b', 'US', 'verified_retailer', 'person', now(), '{}'),
        ('wide.test', '*', '*', 'established', 'person', now(), '{}');
 UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r'
 WHERE selling_domain IN ('lifted.test', 'withdrawn.test');
-UPDATE public.seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE selling_domain = 'held.test';
+UPDATE public.seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r'
+WHERE selling_domain IN ('held.test', 'cleared.test');
 INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence, expires_at,
                                       decision_token_sha256)
 SELECT d, 'b', 'US', 'verified_retailer', 'lane_request', 'live',
@@ -124,11 +126,12 @@ INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, o
 VALUES ('alapsed.test', 'b', 'US', 'verified_retailer', 'coverage_gap_check', 'live', now() - interval '3 days',
         now() - interval '3 days', now() - interval '50 hours', now() - interval '1 day', 'agent:expired', 'expired');
 RESET session_replication_role;
-INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref)
+INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref,
+                                                   record_ids)
 VALUES ('cleared.test', 'person-1', 'p@example.test', 'The returns page was read again and is fine',
-        '2026-12-01T02:40Z owner message in the thread');
+        '2026-12-01T02:40Z owner message in the thread', public.seller_admission_standing_ids('cleared.test'));
 """
-KINDS = 12
+KINDS = 13
 #: domain -> (show, tier, reason) for brand 'b' in US: the answer whatever the session's path.
 GATE = {
     "served.test": (True, "established", "served_tier"), "excluded.test": (False, "excluded", "excluded"),
@@ -321,7 +324,8 @@ async def test_an_agents_transaction_never_clears_a_seller_under_every_path(sess
     await session.execute("SELECT set_config('pivota.seller_admission_actor', 'agent', true)")
     await _refused(session, "seller_admission_clears_person_only",
                    "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, "
-                   "owner_go_ref) VALUES ('held.test', 'p', 'p@e.test', 'why', 'go')")
+                   "owner_go_ref, record_ids) VALUES ('held.test', 'p', 'p@e.test', 'why', 'go', "
+                   "public.seller_admission_standing_ids('held.test'))")
 
 
 @pytest.mark.parametrize("quotes", ["on", "off"])
@@ -542,7 +546,8 @@ async def test_every_function_of_304_pins_its_path_and_no_body_names_anything_un
     assert {n: r["v"] for n, r in rows.items()} == {
         "seller_admission_agent_evidence_ok": "i", "seller_admission_withdrawal_stays_down": "i",
         "seller_admission_blocked_at": "i", "seller_may_show": "s", "seller_may_show_detail": "s",
-        "seller_admissions_guard_update": "v", "seller_admissions_guard_insert": "v", "seller_admission_clears_guard": "v"}
+        "seller_admissions_guard_update": "v", "seller_admissions_guard_insert": "v", "seller_admission_clears_guard": "v",
+        "seller_admission_clock": "v", "seller_admission_standing_ids": "v", "seller_admission_refuse_agent": "v"}
     assert len(expressions) > 30
     for e in expressions:  # printed with an empty path, a name outside pg_catalog is printed with its schema
         assert "OPERATOR(" not in e, e
@@ -564,9 +569,11 @@ _ONE_ROW = {
              "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'lane_request', 'live', now() + interval '1 hour')",
     "held_person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, "
                    "held_reason) VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person', now(), 'p', 'r')",
-    "clear": "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, "
-             "owner_go_ref) VALUES ('a.test', 'person-1', 'p@example.test', 'The returns page was read again and is fine', "
-             "'2026-12-01T02:40Z owner message in the thread')",
+    # Without its record (the trigger would refuse it), so that the clear alone is what the down file must see.
+    "clear": "SET session_replication_role = replica; INSERT INTO public.seller_admission_seller_clears (selling_domain, "
+             "cleared_by, cleared_by_email, reason, owner_go_ref, record_ids) VALUES ('a.test', 'person-1', "
+             "'p@example.test', 'The returns page was read again and is fine', "
+             "'2026-12-01T02:40Z owner message in the thread', '{1}')",
     "person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
               "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person')",
 }

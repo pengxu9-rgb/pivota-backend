@@ -178,6 +178,29 @@ def test_one_check_at_a_time(field, value, failed, unreadable):
     assert out.result == ("fail" if failed else "unreadable")
 
 
+_served_by = lambda origin: aa.MayShow(True, "verified_retailer", "served_tier", 7, origin)  # noqa: E731
+
+
+@pytest.mark.parametrize("origin", ["person", *aa.AGENT_ORIGINS])
+@pytest.mark.parametrize("facts_over,standing", [({"store_answered": False}, None), ({"currency": "EUR"}, None),
+                                                 ({"brand_listed": False}, None), ({"brand_in_stock": False}, None),
+                                                 ({}, aa.Standing(True, False)), ({}, aa.Standing(False, True))])
+def test_every_failed_check_hides_a_served_seller_in_this_answer_whoever_admitted_it(origin, facts_over, standing):
+    checks = aa.evaluate_live_checks("US", facts(**facts_over), standing or CLEAN)
+    assert checks.result == "fail"
+    assert aa.decide_live(_served_by(origin), marketplace=False, checks=checks) == aa.Decision(
+        "none", False, "verified_retailer", "live_check_failed")
+
+
+@pytest.mark.parametrize("name", ["currency", "brand_listed", "brand_in_stock"])
+@pytest.mark.parametrize("origin,shown", [("person", True), *[(o, False) for o in aa.AGENT_ORIGINS]])
+def test_every_unreadable_check_hides_every_agents_row_and_no_persons(name, origin, shown):
+    checks = live_checks("US", facts(**{name: None}))
+    got = aa.decide_live(_served_by(origin), marketplace=False, checks=checks)
+    assert (got.show, got.action) == (shown, "none")
+    assert got.reason == ("served_tier" if shown else "live_check_unreadable")
+
+
 def test_a_failure_outranks_an_unreadable_check():
     out = live_checks("US", facts(brand_listed=False, brand_in_stock=None))
     assert out.result == "fail"
@@ -240,7 +263,8 @@ def test_a_marketplace_host_is_refused_whatever_its_tier_and_nothing_is_written(
 
 def test_an_agents_served_row_is_not_shown_when_a_check_cannot_be_read_and_a_persons_is():
     """An agent's row stands on checks and nothing else: when this call cannot repeat them there is nothing left to show it
-    on. A person's row stands on a person's decision, which a store that does not answer does not undo."""
+    on. A person's row stands on a person's decision, which a check that cannot be read does not undo (one that
+    fails, a store that does not answer among them, hides it in this answer)."""
     assert aa.decide_live(SERVED_AGENT, marketplace=False, checks=UNREADABLE) == aa.Decision(
         "none", False, "verified_retailer", "live_check_unreadable")
     assert aa.decide_live(aa.MayShow(True, "verified_retailer", "served_tier", 2, None), marketplace=False,
@@ -371,6 +395,8 @@ class FakeStore:
 
     async def may_show(self, key):
         self.calls.append(("may_show", key))
+        if isinstance(self.may, list):  # one answer a call, the last one from then on
+            return self.may.pop(0) if len(self.may) > 1 else self.may[0]
         return self.may
 
     async def attested(self):
@@ -633,9 +659,17 @@ async def test_an_expired_agent_row_lapses_and_a_fresh_one_is_admitted():
 
 
 async def test_an_unexpired_agent_row_found_under_the_lock_is_served():
-    store = FakeStore(row=agent_row(), writes_forbidden=True)
+    store = FakeStore(row=agent_row(), may=[NOT_SERVED, SERVED_AGENT], writes_forbidden=True)
     out = await live(store)
-    assert (out["show"], out["reason"], out["written"]) == (True, "served_tier", False)
+    assert (out["show"], out["reason"], out["checks_stage"], out["written"]) == (True, "served_tier", "live", False)
+
+
+@pytest.mark.parametrize("stop", ["held", "withdrawn", "excluded"])
+async def test_an_unexpired_agent_row_found_under_the_lock_is_not_shown_when_the_seller_was_stopped_since(stop):
+    store = FakeStore(row=agent_row(), may=[NOT_SERVED, aa.MayShow(False, "verified_retailer", stop, 9, "person")],
+                      writes_forbidden=True)
+    out = await live(store)
+    assert (out["show"], out["reason"], out["checks_stage"], out["written"]) == (False, stop, None, False)
 
 
 async def test_an_unreadable_check_holds_an_existing_agent_row(hold_mode):
@@ -751,10 +785,17 @@ async def test_an_expired_row_is_not_moved_to_full_but_is_still_narrowed():
 
 
 async def test_the_full_checks_answer_is_what_seller_may_show_says_after_the_write():
-    store = FakeStore(row=agent_row(), may=NOT_SERVED)
+    store = FakeStore(row=agent_row(), may=[SERVED_AGENT, NOT_SERVED])
     out = await full_run(store)
     assert (out["reason"], out["written"], out["show"]) == ("full_checks_passed", True, False)
     assert ("may_show", aa.SellerKey(DOMAIN, "brand alpha", "US")) in store.calls
+
+
+@pytest.mark.parametrize("stop", ["held", "withdrawn", "excluded", "no_served_tier"])
+async def test_a_seller_stopped_since_its_admission_is_not_moved_to_full(stop):
+    store = FakeStore(row=agent_row(), may=aa.MayShow(False, "verified_retailer", stop, 9, "person"), writes_forbidden=True)
+    out = await full_run(store)
+    assert (out["show"], out["reason"], out["checks_stage"], out["written"]) == (False, stop, None, False)
 
 
 async def test_full_checks_on_a_full_row_pass_without_a_write_and_still_withdraw_on_a_failure():
@@ -1140,10 +1181,38 @@ async def test_a_caller_that_may_only_measure_is_never_answered_by_the_writer(cl
 async def test_the_mode_required_and_the_mode_run_under_are_one_read(client, monkeypatch):
     """The switch moves to `on` after the dependency's read: the call is refused, never run as the writer."""
     store = _store(monkeypatch, FakeStore())
-    answers = iter(["report", "on", "on", "on"])
+    answers = iter(["report", "report", "on", "on", "on"])  # the middleware's, the dependency's, the decision's
     monkeypatch.setattr(aa, "agent_mode", lambda env=None: next(answers))
     res = await post(client, route.LIVE_PATH, {**live_body(), "require_mode": "report"})
     assert (res.status_code, detail(res)) == (409, {"error": "mode_mismatch"}) and store.calls == []
+
+
+@pytest.mark.parametrize("path,body", [(route.LIVE_PATH, live_body), (route.FULL_PATH, full_body)], ids=["live", "full"])
+@pytest.mark.parametrize("required", [True, False])
+async def test_the_switch_moving_to_on_after_the_decisions_read_never_makes_it_the_writer(client, monkeypatch, path, body, required):
+    """Read by the middleware, the dependency and the decision as `report`, and `on` from then on: no later read decides."""
+    store = _store(monkeypatch, FakeStore(row=agent_row(), writes_forbidden=True))
+    reads = ["report"] * 3
+    monkeypatch.setattr(aa, "agent_mode", lambda env=None: reads.pop(0) if reads else "on")
+    res = await post(client, path, {**body(), **({"require_mode": "report"} if required else {})})
+    assert res.status_code == 200 and res.json()["mode"] == "report" and res.json()["show"] is False
+    assert store.writes == [] and reads == []
+
+
+async def test_the_mode_read_says_404_when_the_switch_goes_off_after_the_dependency_read_it(client, monkeypatch):
+    reads = ["report", "report"]  # the middleware's and the dependency's
+    monkeypatch.setattr(aa, "agent_mode", lambda env=None: reads.pop(0) if reads else "off")
+    assert (await _get(client, route.MODE_PATH)).status_code == 404
+
+
+@pytest.mark.parametrize("path,body", [(route.LIVE_PATH, live_body), (route.FULL_PATH, full_body)], ids=["live", "full"])
+async def test_an_explicit_null_is_not_the_same_as_requiring_nothing(client, monkeypatch, path, body):
+    _untouchable(monkeypatch)
+    monkeypatch.setenv(aa.SWITCH, "on")
+    assert (await post(client, path, {**body(), "require_mode": None})).status_code == 400
+    raw = json.dumps(body())[:-1] + ', "require_mode": "report", "require_mode": null}'
+    res = await client.post(path, content=raw, headers={"X-API-Key": GATEWAY_KEY, "content-type": "application/json"})
+    assert res.status_code == 400
 
 
 @pytest.mark.parametrize("value", ["on", "off", "", "Report", True, 1, ["report"]])

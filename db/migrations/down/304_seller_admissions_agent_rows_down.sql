@@ -72,6 +72,9 @@ BEGIN
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin';
     EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_agent_evidence_ok(jsonb)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_refuse_agent(text, text, text)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_standing_ids(text)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_clock(text)';
     EXECUTE 'DROP TABLE IF EXISTS public.seller_admission_seller_clears';
     EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_clears_guard()';
     EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_blocked_at(text, text, timestamptz, timestamptz)';

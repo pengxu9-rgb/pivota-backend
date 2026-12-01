@@ -41,7 +41,8 @@ lane's own, in the order Amendment 1 and 2 give:
 
   A held or withdrawn row is never shown, even when the live checks pass again (Amendment 2 item 1): the writer never
   gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one of the same seller, of any
-  brand and market, stands (owner, 2026-12-01: the whole seller, so a brand's spelling is no way round it).
+  brand and market, stands (owner, 2026-12-01: the whole seller, so a brand's spelling is no way round it). After a
+  person's clear only the exact brand key and market that were held or withdrawn stay down.
 
 THE FULL CHECKS (S3's published legal identity, contact details, shipping and returns policies) are reported by the
 gateway after the answer, with the DECISION TOKEN the admission answered (only its sha256 is stored; a call without
@@ -569,11 +570,12 @@ SELECT (
     WHERE row_security_active(c.oid)
 ) AS no_row_is_hidden,
 (
-    SELECT count(*) = 8 FROM pg_catalog.pg_proc p
+    SELECT count(*) = 11 FROM pg_catalog.pg_proc p
     WHERE p.pronamespace = to_regnamespace('public')
       AND p.proname IN ('seller_may_show', 'seller_may_show_detail', 'seller_admission_withdrawal_stays_down',
           'seller_admission_agent_evidence_ok', 'seller_admissions_guard_insert', 'seller_admissions_guard_update',
-          'seller_admission_blocked_at', 'seller_admission_clears_guard')
+          'seller_admission_blocked_at', 'seller_admission_clears_guard', 'seller_admission_clock',
+          'seller_admission_standing_ids', 'seller_admission_refuse_agent')
       AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
                               'row_security=off']
 ) AS functions_are_pinned,
@@ -582,6 +584,10 @@ SELECT (
     WHERE t.tgrelid = to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
       AND p.pronamespace = to_regnamespace('public')
       AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
+) AND (
+    SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    WHERE t.tgrelid = to_regclass('public.seller_admission_seller_clears') AND t.tgenabled IN ('O', 'A')
+      AND p.pronamespace = to_regnamespace('public') AND p.proname = 'seller_admission_clears_guard'
 ) AND current_setting('session_replication_role') <> 'replica' AS guards_are_on
 """
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
@@ -944,8 +950,10 @@ async def _apply_live(store: Any, key: SellerKey, origin: str, decision: Decisio
 
     # ACTION_ADMIT
     if row is not None and row.unexpired:
-        # Another request admitted it between seller_may_show and this lock: it is served.
-        return _answer(MODE_ON, True, row.tier, "served_tier", row.checks_stage, written=False)
+        # Another request admitted it between seller_may_show and this lock. The gate is asked again: the seller may have
+        # been stopped since.
+        now = await store.may_show(key)
+        return _answer(MODE_ON, now.show, now.tier, now.reason, row.checks_stage if now.show else None, written=False)
     if row is not None and not await store.expire(row.id):
         return _answer(MODE_ON, False, "unverified", "not_written", None, written=False)
     evidence = list(checks.evidence) + [
@@ -1004,7 +1012,7 @@ async def run_full_checks(
         async with store.agent_transaction():
             widening_permitted = await _writes_permitted(store)
             row = await store.live_row_for_update(key)
-            answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)
+            answer = await _apply_full(store, key, row, verdict, outcome, planned, decision_token, widening_permitted)
             if answer["reason"] in (FULL_PASSED, FULL_NOT_FOUND, FULL_UNREADABLE, "already_full"):
                 # What a reader sees now is seller_may_show's answer, not this call's verdict.
                 may = await store.may_show(key)
@@ -1019,7 +1027,7 @@ async def run_full_checks(
     return answer
 
 
-async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome: CheckOutcome,
+async def _apply_full(store: Any, key: SellerKey, row: Optional[LiveRow], verdict: str, outcome: CheckOutcome,
                       planned: Dict[str, Any], decision_token: Any, widening_permitted: bool) -> Dict[str, Any]:
     if row is None:
         return _answer(MODE_ON, False, "unverified", "no_agent_record", None, written=False)
@@ -1037,6 +1045,10 @@ async def _apply_full(store: Any, row: Optional[LiveRow], verdict: str, outcome:
             return _answer(MODE_ON, True, row.tier, "already_full", STAGE_FULL, written=False)
         if not widening_permitted:
             return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
+        now = await store.may_show(key)
+        if not now.show:
+            # Stopped since it was admitted (another brand held, an exclusion): not given the longer life. 304 refuses it too.
+            return _answer(MODE_ON, False, now.tier, now.reason, None, written=False)
         written = await store.set_full(row.id, evidence)
         return {**planned, "written": written} if written else _answer(
             MODE_ON, False, "unverified", "not_written", None, written=False)

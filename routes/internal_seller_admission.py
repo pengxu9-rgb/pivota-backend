@@ -20,8 +20,9 @@
          All found: checks_stage 'full'. Any not found: withdrawn. Any unreadable (found null) and none not found: held.
 
     GET /internal/sellers/v1/mode
-         -> {mode: 'report' | 'on', live_check_fail_action: 'refuse' | 'hold'}; 404 when off, like every path here. Reads
-         no table and counts nothing. A measuring pass asks it first and does not run unless it reads report and refuse.
+         -> {mode: 'report' | 'on', live_check_fail_action: 'refuse' | 'hold'}; 404 when off, like every path and method here
+         (SellerLiveAdmissionDarkMiddleware, main.py). Reads no admission table (the caller's key is looked up and counted
+         as on any call). A measuring pass asks it first and does not run unless it reads report and refuse.
 
     Both POSTs take an optional `require_mode` ('report'): when the switch says anything else, 409 {"error":
     "mode_mismatch"} before the body is used, so a caller that may only measure cannot be answered by a writer even if the
@@ -52,6 +53,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, St
 
 from routes import agent_auth
 from routes.agent_auth import AgentContext, get_agent_context
+from routes.dark_prefix import DarkPrefixMiddleware
 from services.seller_admission import agent_admission
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,11 @@ _REQUEST_ID = r"^[A-Za-z0-9_.:-]{1,128}$"
 def _require_enabled() -> None:
     if agent_admission.agent_mode() == agent_admission.MODE_OFF:
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+class SellerLiveAdmissionDarkMiddleware(DarkPrefixMiddleware):
+    prefix = PREFIX
+    enabled = staticmethod(lambda: agent_admission.agent_mode() != agent_admission.MODE_OFF)
 
 
 # The switch comes FIRST, on the router, so with it off an anonymous caller gets the same 404 as the gateway and
@@ -95,8 +102,9 @@ class _SellerBody(BaseModel):
     market: StrictStr = Field(..., min_length=2, max_length=8)
     seller_host: StrictStr = Field(..., min_length=1, max_length=253)
     brand: StrictStr = Field(..., min_length=1, max_length=200)
-    # Only 'report' can be required: nothing may ask to be answered by the writer.
-    require_mode: Optional[Literal["report"]] = None
+    # Only 'report' can be required: nothing may ask to be answered by the writer. Left out, nothing is required; an
+    # explicit null is malformed, so a caller that meant to require a mode is never answered without one.
+    require_mode: Literal["report"] = None  # type: ignore[assignment]
 
 
 class LiveAdmissionBody(_SellerBody):

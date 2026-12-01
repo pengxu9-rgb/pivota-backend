@@ -25,7 +25,8 @@ _WRITER = _REPO / "services/seller_admission/agent_admission.py"
 PIN = "SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off"
 FUNCTIONS = {"seller_admission_agent_evidence_ok", "seller_admission_withdrawal_stays_down",
              "seller_admissions_guard_update", "seller_admissions_guard_insert", "seller_may_show_detail",
-             "seller_may_show", "seller_admission_blocked_at", "seller_admission_clears_guard"}
+             "seller_may_show", "seller_admission_blocked_at", "seller_admission_clears_guard", "seller_admission_clock",
+             "seller_admission_standing_ids", "seller_admission_refuse_agent"}
 #: The only unqualified things a FROM or JOIN in these files may name: set-returning functions of pg_catalog.
 _CATALOG_SOURCES = {"jsonb_array_elements", "jsonb_object_keys", "unnest"}
 
@@ -130,7 +131,7 @@ def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_bef
     assert order == sorted(order)
     # Every drop is an EXECUTE'd literal: no fragment a splitter makes is a drop that runs by itself.
     assert not re.search(r"\b(DROP|ALTER|TRUNCATE|DELETE)\b", _strip_literals(text))
-    assert len(re.findall(r"EXECUTE '(?:DROP|ALTER)", text)) == 31
+    assert len(re.findall(r"EXECUTE '(?:DROP|ALTER)", text)) == 34
 
 
 def test_no_body_of_304_holds_a_backslash():
