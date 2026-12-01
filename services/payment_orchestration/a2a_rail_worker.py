@@ -240,6 +240,7 @@ Nothing here logs the buyer's email or address, the member id, or a rail URL.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
@@ -1340,9 +1341,10 @@ MONEY_RESULT_SEEN = "money_result_seen"
 #: after a cancel (scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS, 5 s), and with the shutdown's own drain before it (3 s)
 #: inside the platform's 10 s. The cancel goes on either way.
 HOLD_WRITE_SECONDS = 3.0
-#: The purchases whose hold is still being written when their step gave up waiting: `_release_all` leaves their claim alone, or
-#: it would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued (STALE_LEASE_SECONDS).
-_HOLDS_ON_THE_WAY: Set[str] = set()
+#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_release_all` leaves them
+#: alone, or they would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued
+#: (STALE_LEASE_SECONDS). A worker id is one tick's: a write that never ends touches no later tick's claim on the same purchase.
+_HOLDS_ON_THE_WAY: Set[Tuple[str, str]] = set()
 
 
 class HoldNotWritten(Exception):
@@ -1353,15 +1355,18 @@ async def _release_held(s: _Step, code: str, *, said: bool = False) -> None:
     """Write the hold, THEN the line the alert counts (unless it was `said`): the line stands for a row that is held. A cut step
     waits for the write, a bounded while. When the write raised, did not land in time or found the claim gone, the line is
     written all the same and says `unconfirmed`: an answer nobody recorded may be lost, and the purchase may go on. A process
-    killed before the write leaves no line."""
+    killed before the line leaves none, whether the write landed (the list shows the row) or not.
+
+    The write runs in a context, so on a connection, of its own (`databases` keeps one per context): one that waits for a lock
+    must not make the tick's other claims wait behind it."""
     written = False
-    write = asyncio.ensure_future(s.release(POLL_PARKED, code))
+    write = asyncio.get_running_loop().create_task(s.release(POLL_PARKED, code), context=contextvars.Context())
     try:
         try:
             written = await asyncio.shield(write)
         except asyncio.CancelledError:
-            _HOLDS_ON_THE_WAY.add(s.id)
-            write.add_done_callback(lambda done: _hold_write_ended(s.id, done))
+            _HOLDS_ON_THE_WAY.add((s.id, s.worker))
+            write.add_done_callback(lambda done: _hold_write_ended((s.id, s.worker), done))
             await asyncio.wait({write}, timeout=HOLD_WRITE_SECONDS)
             written = write.done() and not write.cancelled() and write.exception() is None and write.result()
             raise
@@ -1375,8 +1380,8 @@ async def _release_held(s: _Step, code: str, *, said: bool = False) -> None:
                          "" if written else " unconfirmed")
 
 
-def _hold_write_ended(purchase_id: str, write: "asyncio.Future[bool]") -> None:
-    _HOLDS_ON_THE_WAY.discard(purchase_id)
+def _hold_write_ended(claim: Tuple[str, str], write: "asyncio.Future[bool]") -> None:
+    _HOLDS_ON_THE_WAY.discard(claim)
     if not write.cancelled():
         write.exception()  # read, so that a write nobody waits for any more is not reported as never looked at
 
@@ -3400,7 +3405,7 @@ async def run_tick(
 
 async def _release_all(rows: List[Mapping[str, Any]], worker: str) -> None:
     for row in rows:
-        if str(row["id"]) in _HOLDS_ON_THE_WAY:
+        if (str(row["id"]), worker) in _HOLDS_ON_THE_WAY:
             continue
         try:
             await ledger.release_claim(row["id"], worker)

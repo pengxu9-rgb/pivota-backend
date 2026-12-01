@@ -763,7 +763,7 @@ confirm (the same key with another body: our own bug) is held and never looked u
    carried the token and the contact to the provider, which may have checked out; and a buyer who approves at the provider after the
    crash leaves an ACTIVE token there that nobody reads. Ask the provider, whatever the state.
    Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read (the card choice too, which then
-   takes no card) and an event's body carry none. (An event stored before the crash is sent as it was stored; a page or a partner
+   takes no card; and one parked on a money answer takes no address) and an event's body carry none. (An event stored before the crash is sent as it was stored; a page or a partner
    window that was already open stays open.) A VIC order's row says so in `ended_by`: its step has its own holds, and one whose
    authorization's step crashed is not listed (the worker goes on reading it).
    **The alert fired and the purchase is NOT in the list: look at it at once.** The hold may never have been written (the line then
@@ -771,8 +771,9 @@ confirm (the same key with another body: our own bug) is held and never looked u
    or with a card request or a card read it then goes on towards a token: turn the token dial off first
    (`A2A_RAIL_TOKEN_STEP_ENABLED`), then look. Any other step's write stays pending or is held by its own rule.
    A step that is cut (its run's deadline, a shutdown) waits up to 3 seconds for the hold it is writing; a money answer's park whose
-   write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed between
-   the answer and the write leaves no such line: the client's own `a money-result card came back` ERROR is all there is.
+   write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed
+   before the line leaves none, and no later look writes it: killed before the write, the client's own `a money-result card came
+   back` ERROR is all there is; killed between the write and the line, `list-held` shows the row.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job

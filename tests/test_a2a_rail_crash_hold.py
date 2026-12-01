@@ -378,7 +378,7 @@ async def test_it_waits_a_bounded_while_and_never_takes_the_claim_from_under_the
             await asyncio.wait_for(tick, 5)
         assert 0.15 <= time.monotonic() - t0 <= 2
     assert _lines(caplog) == [LINE.format(pid, code) + " unconfirmed"] and (await _row(pid))["last_error_code"] == before
-    assert slow.given_back == [other] and (await _row(pid))["claimed_by"] == W and worker._HOLDS_ON_THE_WAY == {pid}
+    assert slow.given_back == [other] and (await _row(pid))["claimed_by"] == W and worker._HOLDS_ON_THE_WAY == {(pid, W)}
     # And the write that was on its way still lands.
     slow.go.set()
     for _ in range(50):
@@ -387,6 +387,72 @@ async def test_it_waits_a_bounded_while_and_never_takes_the_claim_from_under_the
             break
     row = await _row(pid)
     assert (row["last_error_code"], row["claimed_by"], worker._HOLDS_ON_THE_WAY) == (code, None, set())
+
+
+async def test_a_write_that_never_ends_keeps_no_later_tick_s_claim(monkeypatch):
+    """Its claim was requeued, and another tick (another worker id) holds the purchase: cut, that one gives it back."""
+    import asyncio
+    pid, rail, _ = await _a_hold("money")
+    slow = _Slow(monkeypatch)
+    monkeypatch.setattr(worker, "HOLD_WRITE_SECONDS", 0.05)
+    tick = asyncio.ensure_future(worker.run_tick(_client(rail), W))
+    await asyncio.wait_for(slow.begun.wait(), 5)
+    tick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(tick, 5)
+    assert worker._HOLDS_ON_THE_WAY == {(pid, W)} and (await _row(pid))["claimed_by"] == W
+    await _ago("claimed_at", worker.STALE_LEASE_SECONDS + 5, purchase_id=pid)
+    assert await ledger.requeue_stale_claims(lease_seconds=worker.STALE_LEASE_SECONDS) == 1
+    hanging = asyncio.Event()
+
+    async def hang(client, row, w, **kw):
+        hanging.set()
+        await asyncio.sleep(60)
+    with monkeypatch.context() as m:
+        m.setattr(worker, "step", hang)
+        later = asyncio.ensure_future(worker.run_tick(_client(rail), "a2aw_later"))
+        await asyncio.wait_for(hanging.wait(), 5)
+        assert (await _row(pid))["claimed_by"] == "a2aw_later"
+        later.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(later, 5)
+    assert (await _row(pid))["claimed_by"] is None and slow.given_back == [pid]
+    slow.go.set()  # the late write: its claim is gone, it changes nothing
+    await asyncio.sleep(0.1)
+    assert (await _row(pid))["last_error_code"] is None and worker._HOLDS_ON_THE_WAY == set()
+
+
+async def test_the_hold_is_written_on_a_connection_of_its_own(monkeypatch):
+    """Not the context the tick runs in: what is kept in it (its connection) is another's."""
+    import contextvars
+    mark = contextvars.ContextVar("a2a_crash_hold_test", default=None)
+    real, seen = ledger.release_claim, []
+
+    async def release(*a, **kw):
+        seen.append(mark.get())
+        return await real(*a, **kw)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    pid = (await _open())["id"]
+    row = await _claimed(pid)
+    mark.set("the tick's")
+    assert await worker.step(_client(Rail().on("payment.method-view#submit", MONEY)), row, W) == "money_result_seen"
+    assert seen == [None]
+
+
+@pytest.mark.parametrize("code, taken", [
+    ("money_result_seen", False), ("cards_read:money_result_seen", False), (None, True), ("shipping_address_required", True),
+    ("cards_read:timeout", True)])
+async def test_a_row_parked_on_a_money_answer_takes_no_address(code, taken):
+    pid = (await _open())["id"]
+    await database.execute("UPDATE a2a_rail_purchases SET buyer_email = NULL, shipping_address = NULL, last_error_code = :c WHERE id = :i",
+                           {"c": code, "i": pid})
+    before = await _row(pid)
+    address = {"firstName": "Zq", "lastName": "Zq", "addressLine1": "1 Zq", "city": "Zq", "country": "US"}
+    out = await ledger.submit_shipping_address(pid, before["agent_id"], before["agent_user_ref_hash"], buyer_email="zq@example.test",
+                                               shipping_address=address)
+    assert (out is not None) is taken
+    row = await _row(pid)
+    assert (row["buyer_email"], bool(row["shipping_address"])) == (("zq@example.test", True) if taken else (None, False))
 
 
 async def test_a_second_cancel_does_not_wait(monkeypatch, caplog):

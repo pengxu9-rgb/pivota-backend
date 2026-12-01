@@ -1882,6 +1882,7 @@ _SUBMIT_SHIPPING_ADDRESS_SQL = """
            updated_at = clock_timestamp()
      WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
        AND state = 'opened' AND pending_write IS NULL AND contact_purged_at IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
        AND (buyer_email IS NULL OR shipping_address IS NULL OR shipping_address = CAST(:replaces_address AS JSONB))
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (buyer_email IS NOT NULL OR CAST(:email_sent AS TEXT) IS NOT NULL)
