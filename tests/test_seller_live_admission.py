@@ -663,6 +663,17 @@ async def test_a_refused_key_decides_nothing_and_reads_nothing(mode, host, brand
     assert store.calls == []
 
 
+@pytest.mark.parametrize("mode,opened,other", [("on", "transaction", "report_transaction"),
+                                               ("report", "report_transaction", "transaction")])
+async def test_only_on_opens_the_writers_transaction(mode, opened, other):
+    store = FakeStore()
+    await live(store, mode=mode)
+    assert store.calls.count(opened) == 1 and other not in store.calls
+    store = FakeStore(row=agent_row())
+    await full_run(store, mode=mode)
+    assert store.calls.count(opened) == 1 and other not in store.calls
+
+
 async def test_a_key_the_database_spells_differently_decides_nothing():
     store = FakeStore(disagree=True, writes_forbidden=True)
     out = await live(store)
