@@ -61,7 +61,7 @@ def fake_db(monkeypatch):
             }
         ],
         event_rows=[
-            {"id": 1, "payload_json": {"id": 555, "email": "jane@example.com", "total_price": "49.99"}},
+            {"id": 1, "topic": "orders/paid", "payload_json": {"id": 555, "email": "jane@example.com", "total_price": "49.99"}},
         ],
     )
     monkeypatch.setattr(db_database, "database", db, raising=False)
@@ -133,15 +133,19 @@ def test_scrub_webhook_event_payload_removes_pii():
     p = {
         "id": 1,
         "email": "x@y.com",
+        "note": "leave with x@y.com",
+        "client_details": {"browser_ip": "203.0.113.5"},
         "customer": {"email": "x@y.com"},
         "shipping_address": {"zip": "00000"},
         "total_price": "10.00",
         "line_items": [{"sku": "S1", "destination_location": {"zip": "1"}}],
     }
-    out = wr._scrub_webhook_event_payload(p)
+    out = wr._scrub_webhook_event_payload(p, "orders/paid")
     assert "email" not in out
     assert "customer" not in out
     assert "shipping_address" not in out
+    assert "note" not in out
+    assert "client_details" not in out
     assert out["total_price"] == "10.00"
     assert "destination_location" not in out["line_items"][0]
     assert out["pii_stripped"] is True
