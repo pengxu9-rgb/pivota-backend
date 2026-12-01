@@ -1144,6 +1144,7 @@ async def test_the_gate_off_reads_the_candidates_as_it_always_did(monkeypatch):
     monkeypatch.setattr(events_db.database, "fetch_all", recording)
     plain, more = ((events_db._A2A_CANDIDATES_SQL, events_db._A2A_CANDIDATES_WITH_WAIT_SQL) if IS_POSTGRES
                    else (events_db._A2A_CANDIDATES_SQL_SQLITE, events_db._A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE))
+    reap = events_db._REAP_CANDIDATES_SQL if IS_POSTGRES else events_db._REAP_CANDIDATES_SQL_SQLITE
     off = await events_db.a2a_candidates()
     on = await events_db.a2a_candidates(card_consent_wait=True)
     assert read == [plain, more]
@@ -1156,8 +1157,10 @@ async def test_the_gate_off_reads_the_candidates_as_it_always_did(monkeypatch):
         read.clear()
         monkeypatch.setenv(purchase_consent.GATE_ENV, gate)
         monkeypatch.setattr(purchase_events, "_detect_one", _nothing)
-        await purchase_events.detect()
+        counts = await purchase_events.detect()
         assert [q for q in read if q in (plain, more)] == [want]
+        # The other rail's read is asked as it always was: a read that fails is only counted, and its events would be silent.
+        assert reap in read and [k for k in counts if k.endswith("_read_failed")] == []
 
 
 async def _nothing(parent):

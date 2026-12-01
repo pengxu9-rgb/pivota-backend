@@ -204,6 +204,12 @@ async def test_the_limit_is_the_transactions_own(route):
     before = (await database.fetch_one("SELECT current_setting('lock_timeout') AS t"))["t"]
     assert (await _post(await _waiting())).status_code == 201
     assert seen == ["2s"] and (await database.fetch_one("SELECT current_setting('lock_timeout') AS t"))["t"] == before != "2s"
+    # On one connection, held: the pool resets one it takes back, which would hide a limit that outlives the transaction.
+    async with database.connection():
+        async with database.transaction():
+            await ledger.bound_lock_waits(2000)
+            assert (await database.fetch_one("SELECT current_setting('lock_timeout') AS t"))["t"] == "2s"
+        assert (await database.fetch_one("SELECT current_setting('lock_timeout') AS t"))["t"] == before
     for bad in (0, -1, 60001, True, "2000", None, 1.5):
         with pytest.raises(ValueError):
             await ledger.bound_lock_waits(bad)
