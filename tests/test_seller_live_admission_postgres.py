@@ -821,6 +821,240 @@ async def test_the_writer_never_shows_or_admits_a_stopped_seller_in_a_session_wi
     assert await _agent_rows(writes) == []
 
 
+# ── the writer pins its path and attests the record ──────────────────────────────────────────────────────
+
+_SHARED = ("catalog_source_quarantine", "merchant_stores")
+
+
+@pytest.mark.parametrize("mode", ["on", "report"])
+@pytest.mark.parametrize("read", ["quarantine", "known_test_merchant"])
+async def test_the_shared_reads_see_the_real_tables_in_a_session_with_empty_shadows_of_them(writes, read, mode):
+    """The quarantine and the test-merchant reads name their tables unqualified (they are the app's own), and an empty
+    shadow would clear the seller: the pin is what they run under."""
+    from services import test_merchant_policy
+
+    if read == "quarantine":
+        await writes.execute("INSERT INTO catalog_source_quarantine (match_type, match_value, created_by) "
+                             "VALUES ('domain', :d, 'reviewer-a')", {"d": f"www.{DOMAIN}"})
+    else:
+        await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', :m, :d)",
+                             {"m": sorted(test_merchant_policy.KNOWN_TEST_MERCHANT_IDS)[0], "d": DOMAIN})
+    async with writes.connection():
+        try:
+            for t in _SHARED:
+                await writes.execute(f"CREATE TEMP TABLE {t} (LIKE public.{t})")
+            out = await live(mode=mode)
+        finally:
+            for t in _SHARED:
+                await writes.execute(f"DROP TABLE IF EXISTS pg_temp.{t}")
+    assert (out["show"], out["written"]) == (False, False)
+    assert (out["would"]["reason"] if mode == "report" else out["reason"]) == "live_check_failed"
+    assert await _agent_rows(writes) == []
+
+
+async def test_the_demo_domain_read_the_whole_process_caches_is_made_on_the_pinned_path(writes, monkeypatch):
+    from services import test_merchant_policy as tmp
+
+    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', 'm_rig_x', :d)",
+                         {"d": "pivota-review-demo-x.test"})
+    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s2', 'm_rig_x', :d)",
+                         {"d": DOMAIN})
+    for name, value in (("_cache_value", None), ("_cache_at", 0.0), ("_failed_at", None), ("_inflight", None)):
+        monkeypatch.setattr(tmp, name, value)
+    async with writes.connection():
+        try:
+            await writes.execute("CREATE TEMP TABLE merchant_stores (LIKE public.merchant_stores)")
+            out = await live()
+        finally:
+            await writes.execute("DROP TABLE IF EXISTS pg_temp.merchant_stores")
+    assert (out["show"], out["reason"]) == (False, "live_check_failed")
+    assert "m_rig_x" in tmp._cache_value
+
+
+async def test_the_pin_lasts_only_for_the_writers_transactions(writes):
+    async with writes.connection():
+        before = await writes.fetch_val("SHOW search_path")
+        await live()
+        assert await writes.fetch_val("SHOW search_path") == before
+
+
+@pytest.fixture(autouse=True)
+def _attest_afresh(monkeypatch):
+    """The attestation is cached per process: each test starts before the first use."""
+    from services.seller_admission import agent_admission as aa
+
+    monkeypatch.setattr(aa, "_attestation", None)
+
+
+async def _unattested(clause, call=live, **kw):
+    from services.seller_admission import agent_admission as aa
+
+    with pytest.raises(aa.NoDecision) as caught:
+        await call(**kw)
+    assert caught.value.reason == f"record_unattested:{clause}"
+
+
+_T = "ALTER TABLE public.seller_admissions"
+_PINNED = "SET search_path = pg_catalog, public, pg_temp"
+_BROKEN = [
+    ("guards_are_on", f"{_T} DISABLE TRIGGER seller_admissions_guard_insert",
+     f"{_T} ENABLE TRIGGER seller_admissions_guard_insert"),
+    ("guards_are_on", f"{_T} ENABLE REPLICA TRIGGER seller_admissions_guard_update",
+     f"{_T} ENABLE TRIGGER seller_admissions_guard_update"),
+    ("guards_are_on", "SET session_replication_role = replica", "RESET session_replication_role"),
+    ("functions_are_pinned", "ALTER FUNCTION public.seller_may_show_detail(text,text,text,text) RESET ALL",
+     f"ALTER FUNCTION public.seller_may_show_detail(text,text,text,text) {_PINNED}"),
+    ("functions_are_pinned", "ALTER FUNCTION public.seller_admissions_guard_insert() SET search_path = public",
+     f"ALTER FUNCTION public.seller_admissions_guard_insert() {_PINNED}"),
+    ("the_tables", "ALTER TABLE public.seller_admission_settings RENAME TO seller_admission_settings_real",
+     "ALTER TABLE public.seller_admission_settings_real RENAME TO seller_admission_settings"),
+]
+
+
+@pytest.mark.parametrize("mode", ["on", "report"])
+@pytest.mark.parametrize("clause,break_it,mend_it", _BROKEN, ids=[f"{c}-{i}" for i, (c, _b, _m) in enumerate(_BROKEN)])
+async def test_no_decision_is_made_on_a_record_that_is_not_attested(writes, clause, break_it, mend_it, mode):
+    async with writes.connection():
+        await writes.execute(break_it)
+        try:
+            await _unattested(clause, mode=mode)
+            await _unattested(clause, call=full_run, token="x" * 43, mode=mode)
+        finally:
+            await writes.execute(mend_it)
+    assert await _count(writes) == 0
+
+
+async def test_row_security_that_hides_the_record_is_not_attested(writes):
+    """With row security on and no policy the real record reads as empty: the gate answers no_served_tier for an
+    excluded seller, and no name or path changes that."""
+    role = f"seller_304_rls_{os.getpid()}"
+    await _insert(writes, _person_row(tier="excluded", market="*"))
+    async with writes.connection():
+        await writes.execute(f"CREATE ROLE {role}")
+        try:
+            await writes.execute(f"GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {role}")
+            await writes.execute(f"{_T} ENABLE ROW LEVEL SECURITY")
+            await writes.execute(f"SET ROLE {role}")
+            assert await writes.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, 'US', NULL)",
+                                          {"d": DOMAIN, "b": KEY}) == "no_served_tier"
+            await _unattested("no_row_is_hidden")
+        finally:
+            await writes.execute("RESET ROLE")
+            await writes.execute(f"{_T} DISABLE ROW LEVEL SECURITY")
+            await writes.execute(f"DROP OWNED BY {role}")
+            await writes.execute(f"DROP ROLE {role}")
+
+
+async def test_the_attestation_is_asked_at_first_use_and_then_only_when_it_is_five_minutes_old(writes, monkeypatch):
+    from services.seller_admission import agent_admission as aa
+
+    clock = [1000.0]
+    monkeypatch.setattr(aa.time, "monotonic", lambda: clock[0])
+    asked = []
+    real = aa.database.fetch_one
+
+    async def counting(query, *a, **k):
+        asked.append(query == aa._ATTEST_SQL)
+        return await real(query, *a, **k)
+
+    monkeypatch.setattr(aa.database, "fetch_one", counting)
+    assert aa.attestation_payload() == {"attested": None, "failed": [], "age_seconds": None}
+    for at, times in ((1000.0, 1), (1000.0, 1), (1299.9, 1), (1300.0, 2), (1300.1, 2)):
+        clock[0] = at
+        await live(mode="report")
+        assert sum(asked) == times, at
+    clock[0] = 1310.0
+    assert aa.attestation_payload() == {"attested": True, "failed": [], "age_seconds": 10}
+    # A failed answer is cached for as long, and one that passes later ends it.
+    await writes.execute(f"{_T} DISABLE TRIGGER seller_admissions_guard_insert")
+    clock[0] = 1600.0
+    await _unattested("guards_are_on")
+    await writes.execute(f"{_T} ENABLE TRIGGER seller_admissions_guard_insert")
+    await _unattested("guards_are_on")
+    assert sum(asked) == 3
+    assert aa.attestation_payload() == {"attested": False, "failed": ["guards_are_on"], "age_seconds": 0}
+    clock[0] = 1900.0
+    await live(mode="report")
+    assert sum(asked) == 4 and aa.attestation_payload()["attested"] is True
+
+
+async def test_an_attestation_that_could_not_be_read_is_no_decision_and_is_not_kept(writes, monkeypatch):
+    from services.seller_admission import agent_admission as aa
+
+    with monkeypatch.context() as broken:
+        broken.setattr(aa, "_ATTEST_SQL", "SELECT x FROM no_such_table_here")
+        with pytest.raises(aa.NoDecision) as caught:
+            await live()
+        assert caught.value.reason.startswith("record_unattested:unreadable:")
+        assert aa.attestation_payload()["attested"] is None
+    assert (await live())["show"] is True
+
+
+async def test_a_failed_fail_soft_read_ends_the_transaction_with_no_decision_and_nothing_written(writes, monkeypatch):
+    """test_merchant_policy swallows its own read's failure; on the writer's connection that statement has ended the
+    transaction, so nothing after it answers."""
+    from services import test_merchant_policy as tmp
+
+    await writes.execute("INSERT INTO merchant_stores (store_id, merchant_id, domain) VALUES ('s1', 'm_x', :d)", {"d": DOMAIN})
+    for name, value in (("_cache_value", None), ("_cache_at", 0.0), ("_failed_at", None), ("_inflight", None)):
+        monkeypatch.setattr(tmp, name, value)
+
+    async def fails(database):
+        await database.fetch_all("SELECT 1 FROM no_such_table_here")
+
+    monkeypatch.setattr(tmp, "_resolve_demo_domain_merchant_ids", fails)
+    for mode in ("on", "report"):
+        with pytest.raises(Exception):
+            await live(mode=mode)
+        monkeypatch.setattr(tmp, "_failed_at", None)
+    assert await _count(writes) == 0
+    assert await writes.fetch_val("SELECT 1") == 1
+
+
+@pytest.mark.parametrize("mode", ["on", "report"])
+async def test_a_call_is_one_transaction_with_the_pin_first(writes, monkeypatch, mode):
+    from services.seller_admission import agent_admission as aa
+
+    await live(mode="report")  # the attestation is cached
+    begun, sent = [], []
+    real_tx, real_val, real_one = aa.database.transaction, aa.database.fetch_val, aa.database.fetch_one
+    monkeypatch.setattr(aa.database, "transaction", lambda *a, **k: (begun.append(1), real_tx(*a, **k))[1])
+
+    async def val(query, *a, **k):
+        sent.append(query)
+        return await real_val(query, *a, **k)
+
+    async def one(query, *a, **k):
+        sent.append(query)
+        return await real_one(query, *a, **k)
+
+    monkeypatch.setattr(aa.database, "fetch_val", val)
+    monkeypatch.setattr(aa.database, "fetch_one", one)
+    await live(mode=mode)
+    assert len(begun) == 1
+    assert "set_config('search_path', 'pg_catalog, public, pg_temp', true)" in sent[0]
+
+
+@pytest.mark.parametrize("state", ["first_seen_empty_record", "lifted_exclusion", "lapsed", "expired"])
+async def test_a_seller_the_gate_legitimately_knows_nothing_of_is_still_admitted(writes, state):
+    """Why neither 'it has a row' nor 'the table is empty' may stop a no_served_tier: each of these is a seller an agent
+    may admit."""
+    past = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    if state == "lifted_exclusion":
+        await _insert(writes, _person_row(tier="excluded", market="*", withdrawn_at=past, withdrawn_by="p",
+                                          withdraw_reason="lifted"))
+    elif state == "lapsed":
+        await _plant_expired_agent(writes, withdrawn_at=past, withdrawn_by="agent:expired", withdraw_reason="expired")
+    elif state == "expired":
+        await _plant_expired_agent(writes)
+    visible = await _count(writes)
+    assert visible == (0 if state == "first_seen_empty_record" else 1)
+    assert await writes.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, 'US', NULL)",
+                                  {"d": DOMAIN, "b": KEY}) == "no_served_tier"
+    out = await live()
+    assert (out["show"], out["reason"], out["written"]) == (True, "live_checks_passed", True)
+
+
 async def test_full_checks_move_it_to_30_days_from_the_decision(writes):
     token = (await live())["decision_token"]
     out = await full_run(token)
@@ -1283,7 +1517,8 @@ async def test_every_statement_of_the_writer_prepares(db):
     statements = {n: v for n, v in vars(aa).items() if n.endswith("_SQL") and isinstance(v, str)}
     assert set(statements) == {"_MAY_SHOW_SQL", "_ADMISSION_MODE_SQL", "_MARK_AGENT_SQL", "_MARK_STAGE_SQL", "_LOCK_TIMEOUT_SQL",
                                "_LIVE_ROW_FOR_UPDATE_SQL", "_INSERT_ADMIT_SQL", "_INSERT_HELD_SQL", "_EXPIRE_SQL",
-                               "_HOLD_SQL", "_FULL_SQL", "_WITHDRAW_SQL", "_STORE_MERCHANTS_SQL"}
+                               "_HOLD_SQL", "_FULL_SQL", "_WITHDRAW_SQL", "_STORE_MERCHANTS_SQL", "_PIN_PATH_SQL",
+                               "_ATTEST_SQL"}
     bind = re.compile(r"(?<![:\w]):([a-zA-Z_][a-zA-Z0-9_]*)")
     conn = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
     failures = []

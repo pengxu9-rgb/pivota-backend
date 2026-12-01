@@ -179,7 +179,8 @@ async def _decide(run) -> JSONResponse:
         return _answer(409, {"error": "decision_token_mismatch"})
     except agent_admission.NoDecision as nothing:
         logger.warning("seller_agent_admission: no decision (%s)", nothing.reason)
-        return _answer(503, {"error": "no_decision"})
+        unattested = nothing.reason.startswith(agent_admission.RECORD_UNATTESTED)
+        return _answer(503, {"error": agent_admission.RECORD_UNATTESTED if unattested else "no_decision"})
     except Exception as exc:  # noqa: BLE001 - never a value in the log: the exception's type only
         logger.error("seller_agent_admission: no decision (%s)", type(exc).__name__)
         return _answer(503, {"error": "no_decision"})

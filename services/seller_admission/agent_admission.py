@@ -79,6 +79,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -526,9 +527,51 @@ SELECT show, tier, reason, record_id, origin
 FROM public.seller_may_show_detail(CAST(:d AS TEXT), CAST(:b AS TEXT), CAST(:m AS TEXT), CAST(:mid AS TEXT))
 """
 _ADMISSION_MODE_SQL = "SELECT admission_mode FROM public.seller_admission_settings WHERE id"
+# THE WRITER'S TRANSACTION PINS ITS PATH, which covers the reads it shares with the rest of the app (the key copies, the
+# quarantine, the test merchants) as well as its own. Known limit: test_merchant_policy caches the demo-domain set
+# process-wide, so a read another caller made is not covered.
+_PIN_PATH_SQL = "SELECT pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true)"
+# THE ATTESTATION. 'no_served_tier' means "nothing known", which is not a stop: the live checks then decide. A database
+# where the gate or a guard is missing, unpinned or off, or where row security hides rows, answers the same words. So the
+# catalog is asked once per process at first use and then at most every ATTEST_TTL_SECONDS (outside the writer's
+# transaction, cached); a failed answer is 503 record_unattested until a later one passes. Not "the seller has a row" and
+# not "the table is empty": a lifted exclusion, a lapsed row and a first-met seller are legitimate 'no_served_tier's.
+ATTEST_TTL_SECONDS = 300.0
+_ATTEST_SQL = """
+SELECT (
+    SELECT count(*) = 2 FROM pg_catalog.pg_class c
+    WHERE c.oid IN (to_regclass('public.seller_admissions'), to_regclass('public.seller_admission_settings'))
+      AND c.relkind = 'r'
+) AS the_tables,
+(
+    SELECT count(*) = 0 FROM unnest(ARRAY['seller_admissions', 'seller_admission_settings',
+        'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
+    WHERE to_regclass(t.name) IS DISTINCT FROM to_regclass('public.' || t.name)
+) AS names_are_public,
+(
+    SELECT count(*) = 0 FROM unnest(ARRAY['seller_admissions', 'seller_admission_settings',
+        'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
+    JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.' || t.name)
+    WHERE row_security_active(c.oid)
+) AS no_row_is_hidden,
+(
+    SELECT count(*) = 6 FROM pg_catalog.pg_proc p
+    WHERE p.pronamespace = to_regnamespace('public')
+      AND p.proname IN ('seller_may_show', 'seller_may_show_detail', 'seller_admission_withdrawal_stays_down',
+          'seller_admission_agent_evidence_ok', 'seller_admissions_guard_insert', 'seller_admissions_guard_update')
+      AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp']
+) AS functions_are_pinned,
+(
+    SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    WHERE t.tgrelid = to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
+      AND p.pronamespace = to_regnamespace('public')
+      AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
+) AND current_setting('session_replication_role') <> 'replica' AS guards_are_on
+"""
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
 _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'full', true)"
-_LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
+# The writer's first statement: the pin rides with the lock wait, so it costs no round trip.
+_LOCK_TIMEOUT_SQL = _PIN_PATH_SQL + ", pg_catalog.set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
        (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) AS unexpired, evidence, decision_token_sha256
@@ -617,6 +660,19 @@ def _is_unique_violation(exc: Exception) -> bool:
     return "ux_seller_admissions_live_key" in text or "uniqueviolation" in text or "duplicate key" in text
 
 
+RECORD_UNATTESTED = "record_unattested"
+#: (time.monotonic() of the answer, the clauses that failed), or None before the first use.
+_attestation: Optional[Tuple[float, Tuple[str, ...]]] = None
+
+
+def attestation_payload() -> Dict[str, Any]:
+    """For the admin half of /health: the cached answer only, never a database read. `attested` is null before first use."""
+    if _attestation is None:
+        return {"attested": None, "failed": [], "age_seconds": None}
+    at, failed = _attestation
+    return {"attested": not failed, "failed": list(failed), "age_seconds": int(time.monotonic() - at)}
+
+
 class _Concurrent(Exception):
     """Another writer took the key between the read and the insert."""
 
@@ -670,6 +726,30 @@ class PostgresStore:
         r = dict(row)
         return MayShow(bool(r["show"]), str(r["tier"]), str(r["reason"]),
                        int(r["record_id"]) if r["record_id"] is not None else None, r["origin"])
+
+    async def attested(self) -> None:
+        """The cached attestation, asked again when it is ATTEST_TTL_SECONDS old. An unreadable one is not cached."""
+        global _attestation
+        self._require_postgres()
+        if _attestation is None or time.monotonic() - _attestation[0] >= ATTEST_TTL_SECONDS:
+            try:
+                async with database.transaction():
+                    await database.fetch_val(_PIN_PATH_SQL)
+                    row = await database.fetch_one(_ATTEST_SQL)
+            except Exception as exc:  # noqa: BLE001 - the type only; never a value
+                raise NoDecision(f"{RECORD_UNATTESTED}:unreadable:{type(exc).__name__}") from exc
+            failed = tuple(sorted(k for k, v in dict(row).items() if v is not True)) if row else ("no_answer",)
+            _attestation = (time.monotonic(), failed)
+        if _attestation[1]:
+            raise NoDecision(f"{RECORD_UNATTESTED}:" + ",".join(_attestation[1]))
+
+    @asynccontextmanager
+    async def report_transaction(self) -> AsyncIterator[None]:
+        """`report` writes nothing, so it needs the pin only."""
+        self._require_postgres()
+        async with database.transaction():
+            await database.fetch_val(_PIN_PATH_SQL)
+            yield
 
     @asynccontextmanager
     async def agent_transaction(self) -> AsyncIterator[None]:
@@ -793,27 +873,23 @@ async def run_live_admission(
         _log("live", mode, refused.reason, ACTION_NONE, False, None)
         decided = _answer(mode, False, "unverified", refused.reason, None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
-    if await store.database_keys_disagree(seller_host, brand, key):
-        _log("live", mode, "key_mismatch_database", ACTION_NONE, False, None)
-        decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
-        return _report_answer(decided) if mode == MODE_REPORT else decided
-
-    checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key))
-    marketplace = is_marketplace_stand_in(seller_host, key)
-
-    if mode == MODE_REPORT:
-        decision = decide_live(await store.may_show(key), marketplace=marketplace, checks=checks)
-        _log("live", mode, decision.reason, decision.action, False, checks)
-        return _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
-                                      STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
-
-    decision = None
+    await store.attested()
+    decision = checks = None
     try:
-        async with store.agent_transaction():
-            widening_permitted = await _writes_permitted(store)
+        async with (store.agent_transaction() if mode == MODE_ON else store.report_transaction()):
+            if await store.database_keys_disagree(seller_host, brand, key):
+                _log("live", mode, "key_mismatch_database", ACTION_NONE, False, None)
+                decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
+                return _report_answer(decided) if mode == MODE_REPORT else decided
+            checks = evaluate_live_checks(key.market, facts, await store.standing(seller_host, key))
+            marketplace = is_marketplace_stand_in(seller_host, key)
+            widening_permitted = mode == MODE_ON and await _writes_permitted(store)
             may = await store.may_show(key)
             decision = decide_live(may, marketplace=marketplace, checks=checks)
-            if not widening_permitted and (decision.action == ACTION_ADMIT or (
+            if mode == MODE_REPORT:
+                answer = _report_answer(_answer(MODE_ON, decision.show, decision.tier, decision.reason,
+                                                STAGE_LIVE if decision.action == ACTION_ADMIT else None, written=False))
+            elif not widening_permitted and (decision.action == ACTION_ADMIT or (
                     decision.show and may.origin != ORIGIN_PERSON)):
                 # An admission that cannot be written is not shown (its full checks could never withdraw it), and an
                 # agent's own row does not serve while agent writes are not permitted. A hold is still made.
@@ -828,7 +904,7 @@ async def run_live_admission(
             _log("live", mode, "lock_timeout", decision.action if decision else ACTION_NONE, False, checks)
             raise NoDecision("lock_timeout") from exc
         raise
-    _log("live", mode, answer["reason"], decision.action, answer["written"], checks)
+    _log("live", mode, decision.reason if mode == MODE_REPORT else answer["reason"], decision.action, answer["written"], checks)
     return answer
 
 
@@ -894,10 +970,7 @@ async def run_full_checks(
         _log("full", mode, refused.reason, ACTION_NONE, False, None)
         decided = _answer(mode, False, "unverified", refused.reason, None, written=False)
         return _report_answer(decided) if mode == MODE_REPORT else decided
-    if await store.database_keys_disagree(seller_host, brand, key):
-        _log("full", mode, "key_mismatch_database", ACTION_NONE, False, None)
-        decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
-        return _report_answer(decided) if mode == MODE_REPORT else decided
+    await store.attested()
 
     outcome = evaluate_full_checks(checks)
     verdict = decide_full(outcome)
@@ -906,11 +979,15 @@ async def run_full_checks(
         FULL_NOT_FOUND: _answer(MODE_ON, False, AGENT_TIER, FULL_NOT_FOUND, None, written=False),
         FULL_UNREADABLE: _answer(MODE_ON, False, AGENT_TIER, FULL_UNREADABLE, None, written=False),
     }[verdict]
-    if mode == MODE_REPORT:
-        _log("full", mode, verdict, verdict, False, outcome)
-        return _report_answer(planned)
     try:
-        async with store.agent_transaction():
+        async with (store.agent_transaction() if mode == MODE_ON else store.report_transaction()):
+            if await store.database_keys_disagree(seller_host, brand, key):
+                _log("full", mode, "key_mismatch_database", ACTION_NONE, False, None)
+                decided = _answer(mode, False, "unverified", "key_mismatch_database", None, written=False)
+                return _report_answer(decided) if mode == MODE_REPORT else decided
+            if mode == MODE_REPORT:
+                _log("full", mode, verdict, verdict, False, outcome)
+                return _report_answer(planned)
             widening_permitted = await _writes_permitted(store)
             row = await store.live_row_for_update(key)
             answer = await _apply_full(store, row, verdict, outcome, planned, decision_token, widening_permitted)

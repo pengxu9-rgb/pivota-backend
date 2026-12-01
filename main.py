@@ -279,6 +279,7 @@ from routes.admin_merchant_reset import router as admin_merchant_reset_router
 from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
 from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
 from routes.internal_seller_admission import router as internal_seller_admission_router
+from services.seller_admission.agent_admission import attestation_payload as seller_admission_attestation_payload
 from routes.admin_shopify_health import router as admin_shopify_health_router
 from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
 from routes.admin_amazon_orders import router as admin_amazon_orders_router
@@ -724,6 +725,7 @@ def _settings_contract_payload() -> dict:
 def _runtime_contracts_payload() -> dict:
     return {
         "agent_governance": governance_runtime_contract(agent_governance),
+        "seller_admission_record": seller_admission_attestation_payload(),
         "canonical_mutating_routes": {
             "agent_v1_orders_create": {
                 "path": "/agent/v1/orders/create",

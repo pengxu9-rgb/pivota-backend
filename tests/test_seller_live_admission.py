@@ -357,6 +357,14 @@ class FakeStore:
         self.calls.append(("may_show", key))
         return self.may
 
+    async def attested(self):
+        self.calls.append("attested")
+
+    @asynccontextmanager
+    async def report_transaction(self):
+        self.calls.append("report_transaction")
+        yield
+
     @asynccontextmanager
     async def agent_transaction(self):
         self.calls.append("transaction")
@@ -654,7 +662,7 @@ async def test_a_refused_key_decides_nothing_and_reads_nothing(mode, host, brand
 async def test_a_key_the_database_spells_differently_decides_nothing():
     store = FakeStore(disagree=True, writes_forbidden=True)
     out = await live(store)
-    assert out["reason"] == "key_mismatch_database" and store.calls == ["keys"]
+    assert out["reason"] == "key_mismatch_database" and store.calls == ["attested", "transaction", "keys"]
 
 
 async def test_the_writer_refuses_a_person_origin_and_off():
@@ -741,7 +749,7 @@ async def test_full_checks_in_report_write_nothing(over):
     store = FakeStore(row=agent_row(), writes_forbidden=True)
     out = await full_run(store, mode="report", **over)
     assert (out["show"], out["reason"], out["mode"], out["written"]) == (False, "report_only", "report", False)
-    assert store.calls == ["keys"]
+    assert store.calls == ["attested", "report_transaction", "keys"]
 
 
 async def test_the_move_to_full_waits_for_p1s_mode_and_a_withdrawal_or_hold_does_not():
@@ -1050,6 +1058,20 @@ async def test_a_malformed_live_body_is_400_naming_only_the_member(client, monke
     out = detail(res)
     assert out["error"] == "invalid_body"
     assert BRAND not in res.text and DOMAIN not in res.text
+
+
+@pytest.mark.parametrize("reason,error", [("record_unattested:guards_are_on", "record_unattested"),
+                                          ("record_unattested:unreadable:OSError", "record_unattested"),
+                                          ("lock_timeout", "no_decision")])
+async def test_no_decision_is_503_and_names_only_whether_the_record_was_attested(client, monkeypatch, reason, error):
+    async def none(**_kw):
+        raise aa.NoDecision(reason)
+
+    monkeypatch.setattr(aa, "run_live_admission", none)
+    monkeypatch.setattr(aa, "run_full_checks", none)
+    for path, body in ((route.LIVE_PATH, live_body()), (route.FULL_PATH, full_body())):
+        res = await post(client, path, body)
+        assert (res.status_code, detail(res)) == (503, {"error": error})
 
 
 BAD_FULL = [

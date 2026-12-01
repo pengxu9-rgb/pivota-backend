@@ -70,7 +70,7 @@
 -- an empty search_path, where an unqualified function in a CHECK is not found. Operators follow the path too, which
 -- only the pin covers (and the pin carries into 303's functions when 304's call them). Held by
 -- tests/test_seller_live_admission_names.py and tests/test_seller_live_admission_search_path_postgres.py.
--- A data-only restore is NOT a full restore: the triggers exist by then and would re-stamp times, so it needs
+-- A data-only restore runs the triggers (an agent row past `live` is refused, so the table's COPY fails): it needs
 -- pg_restore --disable-triggers.
 --
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off

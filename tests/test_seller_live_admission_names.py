@@ -27,7 +27,7 @@ FUNCTIONS = {"seller_admission_agent_evidence_ok", "seller_admission_withdrawal_
              "seller_admissions_guard_update", "seller_admissions_guard_insert", "seller_may_show_detail",
              "seller_may_show"}
 #: The only unqualified things a FROM or JOIN in these files may name: set-returning functions of pg_catalog.
-_CATALOG_SOURCES = {"jsonb_array_elements", "jsonb_object_keys"}
+_CATALOG_SOURCES = {"jsonb_array_elements", "jsonb_object_keys", "unnest"}
 
 
 def _strip_comments(sql: str) -> str:
@@ -56,6 +56,9 @@ def unqualified(sql: str, names: set) -> list:
     out = []
     for m in re.finditer(r"(?<![\w.])(%s)\b" % "|".join(sorted(names, key=len, reverse=True)), text):
         out.append(m.group(0))
+    for m in re.finditer(r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?([\w.]+)", text):
+        if not m.group(1).startswith("public."):
+            out.append(m.group(0))
     for m in re.finditer(r"\b(DISTINCT\s+)?(FROM|JOIN|UPDATE|INSERT\s+INTO|DELETE\s+FROM|TABLE(?:\s+IF\s+EXISTS)?)\s+"
                          r"([a-z_][\w.]*)", text):
         distinct, word, name = m.groups()
@@ -118,7 +121,8 @@ def test_the_down_files_guard_reads_public_by_name_and_never_the_current_schema(
 
 def test_no_statement_of_the_writer_names_anything_unqualified():
     statements = _writer_statements()
-    assert len(statements) == 13
+    assert len(statements) == 15
+    assert all(q in statements["_LOCK_TIMEOUT_SQL"] for q in ("pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true)",))
     for name, sql in statements.items():
         assert unqualified(sql, _names()) == [], name
 
@@ -141,6 +145,8 @@ def test_no_statement_of_the_writer_names_anything_unqualified():
     "FOR EACH ROW EXECUTE FUNCTION seller_admissions_guard_insert()",
     "DROP TRIGGER IF EXISTS seller_admissions_guard_insert ON seller_admissions",
     "SELECT 1 FROM pg_temp.seller_admissions",
+    "DROP INDEX IF EXISTS ix_seller_admissions_key",
+    "DROP INDEX ix_seller_admissions_key",
 ])
 def test_the_rule_names_an_unqualified_mention(sql):
     assert unqualified(sql, _names()) != []
