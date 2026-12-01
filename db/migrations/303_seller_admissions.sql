@@ -62,9 +62,8 @@
 -- one-off after its PR has merged. Nothing in db/schema_guard creates these tables or functions, so a deploy
 -- never builds them ahead of that run. Until it has run, the admin exclusion route
 -- (routes/admin_seller_exclusions.py, dark behind SELLER_EXCLUSION_WRITE) cannot write. New, empty tables.
--- The down file (db/migrations/down/303_seller_admissions_down.sql) runs after P3's down file, whose
--- triggers will call these functions.
-
+-- The down file (db/migrations/down/303_seller_admissions_down.sql) refuses while a later migration's columns
+-- are there, and while any record exists unless the operator says so.
 --
 -- EVERY NAME IN A FUNCTION BODY IS QUALIFIED, because a body is resolved by the CALLER's search_path each time
 -- it runs, and two callers break an unqualified one:
@@ -87,16 +86,27 @@
 
 DO $icu$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'und-x-icu') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation c WHERE c.collname OPERATOR(pg_catalog.=) 'und-x-icu') THEN
         RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
     END IF;
 END
 $icu$;
 
+-- The statements below are not pinned: they run on the applying session's own path. So that session must have
+-- public first, pg_catalog ahead of it, and no temporary table (a temp table named "text" would be the TYPE of
+-- every column below). Operators here are written out, because the path is what is being judged.
 DO $schema$
 BEGIN
-    IF current_schema() IS DISTINCT FROM 'public' THEN
-        RAISE EXCEPTION 'migration 303 must be applied with schema public first on the search_path (it is %): its functions name public.*', current_schema();
+    IF pg_catalog.current_schema() IS NULL OR pg_catalog.current_schema() OPERATOR(pg_catalog.<>) 'public' THEN
+        RAISE EXCEPTION 'migration 303 must be applied with schema public first on the search_path (it is %): its functions name public.*', pg_catalog.current_schema();
+    END IF;
+    IF pg_catalog.array_position(pg_catalog.current_schemas(true), 'pg_catalog'::pg_catalog.name)
+        OPERATOR(pg_catalog.>) pg_catalog.array_position(pg_catalog.current_schemas(true), 'public'::pg_catalog.name) THEN
+        RAISE EXCEPTION 'migration 303 must be applied with pg_catalog ahead of public on the search_path (leave it unnamed)';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+               WHERE c.relnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()) THEN
+        RAISE EXCEPTION 'migration 303 must be applied in a session with no temporary tables';
     END IF;
 END
 $schema$;

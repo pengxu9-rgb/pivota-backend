@@ -68,6 +68,17 @@ async def _apply(path: Path) -> None:
         await database.execute(statement)
 
 
+#: What the down file needs to be told before it destroys records.
+_DESTROY = "SET LOCAL pivota.destroy_seller_admissions = 'yes'"
+
+
+async def _revert(db) -> None:
+    """The down file, told to destroy the records. One transaction, so both statements share a connection."""
+    async with db.transaction():
+        await db.execute(_DESTROY)
+        await db.execute(_DOWN.read_text("utf-8"))
+
+
 @pytest.fixture
 async def m303():
     """Migration 303, freshly applied: the down file first, so every test starts from empty tables (the
@@ -78,7 +89,7 @@ async def m303():
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
-    await _apply(_DOWN)
+    await _revert(database)
     await _apply(_MIGRATION)
     yield database
     if not was_connected and database.is_connected:
@@ -188,7 +199,7 @@ def test_the_migration_refuses_to_apply_without_icu_before_it_creates_anything()
 
 async def test_the_down_file_reverts_it(m303):
     await _insert(m303)
-    await _apply(_DOWN)
+    await _revert(m303)
     tables = await m303.fetch_all(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
         "AND table_name IN ('seller_admissions', 'seller_admission_settings')")
@@ -200,22 +211,198 @@ async def test_the_down_file_reverts_it(m303):
     assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
 
 
-async def test_the_migration_refuses_a_search_path_that_does_not_start_in_public(m303):
+@pytest.mark.parametrize("setting, says", [
+    ("SET search_path = m303_elsewhere, public", "schema public first"),
+    ("SET search_path = ''", "schema public first"),
+    ("SET search_path = pg_temp", "schema public first"),
+    ("SET search_path = public, pg_catalog", "pg_catalog ahead of public"),
+    ('CREATE TEMP TABLE "text" (a pg_catalog.int8)', "no temporary tables"),
+    ('CREATE TEMP TABLE "timestamptz" (a pg_catalog.int8)', "no temporary tables"),
+    ('CREATE TEMP TABLE "jsonb" (a pg_catalog.int8)', "no temporary tables"),
+    ('CREATE TEMP TABLE "trigger" (a pg_catalog.int8)', "no temporary tables"),
+    ("CREATE TEMP TABLE seller_admissions (a pg_catalog.int8)", "no temporary tables"),
+    ("CREATE TEMP TABLE elsewhere (a pg_catalog.int8)", "no temporary tables"),
+])
+async def test_the_migration_refuses_a_session_that_could_change_what_its_names_mean(m303, setting, says):
     import asyncpg
 
-    from db.sql_migrations import split_statements
-
+    await _revert(m303)
     conn = await asyncpg.connect(DATABASE_URL)
     try:
-        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere; CREATE SCHEMA m303_elsewhere; "
-                           "SET search_path = m303_elsewhere, public")
-        with pytest.raises(asyncpg.RaiseError, match="schema public first"):
-            for statement in split_statements(_MIGRATION.read_text("utf-8")):
-                await conn.execute(statement)
-        assert await conn.fetchval("SELECT count(*) FROM pg_class WHERE relnamespace = 'm303_elsewhere'::regnamespace") == 0
+        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere; CREATE SCHEMA m303_elsewhere")
+        await conn.execute(setting)
+        with pytest.raises(asyncpg.RaiseError, match=says):
+            await conn.execute(_MIGRATION.read_text("utf-8"))
+        assert await conn.fetchval("SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                                   "ON n.oid = c.relnamespace WHERE c.relname = 'seller_admissions' AND n.nspname !~ '^pg_temp'") == 0
+        assert await conn.fetchval("SELECT count(*) FROM pg_catalog.pg_proc WHERE proname = ANY($1::pg_catalog.text[])",
+                                   list(_FUNCTIONS)) == 0
     finally:
         await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere")
         await conn.close()
+    await _apply(_MIGRATION)
+
+
+# ── the stored functions, as the database holds them ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", _FUNCTIONS)
+async def test_the_stored_function_is_pinned_and_names_nothing_unqualified(m303, name):
+    """The file check (tests/test_seller_admission_sql_names.py) reads the file; this reads what the database holds,
+    so a function replaced from anywhere else is seen too."""
+    from test_seller_admission_sql_names import body_problems
+
+    rows = await m303.fetch_all(
+        "SELECT p.proconfig, p.prosrc, pg_get_functiondef(p.oid) AS def, CAST(n.nspname AS TEXT) AS schema FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = :name", {"name": name})
+    assert [r["schema"] for r in rows] == ["public"]
+    assert list(rows[0]["proconfig"] or []) == ["search_path=pg_catalog, public, pg_temp"]
+    assert rows[0]["prosrc"].strip() and rows[0]["prosrc"] in rows[0]["def"]
+    assert body_problems(name, rows[0]["prosrc"]) == []
+
+
+# ── the down file refuses ────────────────────────────────────────────────────────────────────────────────
+
+#: Sessions in which a name written short would mean something else. {t}: every table and type the file names.
+_SESSIONS = {
+    "plain": [],
+    "another schema first": ["SET search_path = m303_shadow, public"],
+    "another schema ahead of pg_catalog": ["SET search_path = m303_shadow, pg_catalog, public"],
+    "empty path": ["SET search_path = ''"],
+    "temp tables": [f'CREATE TEMP TABLE "{t}" (a pg_catalog.int8)' for t in (
+        "seller_admissions", "seller_admission_settings", "text", "name", "oid", "regclass", "bool", "pg_class",
+        "pg_attribute")],
+}
+
+
+async def _hostile_schema(conn) -> None:
+    """Tables, key functions, catalogue functions and operators of the same names, all answering wrongly."""
+    await conn.execute("""
+        DROP SCHEMA IF EXISTS m303_shadow CASCADE;
+        CREATE SCHEMA m303_shadow;
+        CREATE TABLE m303_shadow.seller_admissions (LIKE public.seller_admissions);
+        CREATE TABLE m303_shadow.seller_admission_settings (LIKE public.seller_admission_settings);
+        CREATE FUNCTION m303_shadow.no(text, text) RETURNS boolean LANGUAGE sql AS $$SELECT false$$;
+        CREATE FUNCTION m303_shadow.no(name, name) RETURNS boolean LANGUAGE sql AS $$SELECT false$$;
+        CREATE FUNCTION m303_shadow.no(oid, oid) RETURNS boolean LANGUAGE sql AS $$SELECT false$$;
+        CREATE OPERATOR m303_shadow.= (LEFTARG = text, RIGHTARG = text, FUNCTION = m303_shadow.no);
+        CREATE OPERATOR m303_shadow.= (LEFTARG = name, RIGHTARG = name, FUNCTION = m303_shadow.no);
+        CREATE OPERATOR m303_shadow.= (LEFTARG = oid, RIGHTARG = oid, FUNCTION = m303_shadow.no);
+        CREATE OPERATOR m303_shadow.<> (LEFTARG = text, RIGHTARG = text, FUNCTION = m303_shadow.no);
+        CREATE OPERATOR m303_shadow.<> (LEFTARG = name, RIGHTARG = name, FUNCTION = m303_shadow.no);
+        CREATE FUNCTION m303_shadow.to_regclass(text) RETURNS regclass LANGUAGE sql AS $$SELECT NULL::regclass$$;
+        CREATE FUNCTION m303_shadow.current_setting(text, boolean) RETURNS text LANGUAGE sql AS $$SELECT 'yes'::text$$;
+    """)
+
+
+@pytest.mark.parametrize("session", list(_SESSIONS))
+@pytest.mark.parametrize("holding, says, setting_helps", [
+    ("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+     "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded')", "holds records", True),
+    ("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, withdrawn_at, withdrawn_by, withdraw_reason) "
+     "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded', now(), 'w', 'r')", "holds records", True),
+    ("UPDATE public.seller_admission_settings SET marking = TRUE", "marking is on", True),
+    # 304 adds columns to the record, 307 to the settings: their down files come first, setting or no setting.
+    ("ALTER TABLE public.seller_admissions ADD COLUMN origin TEXT", "a later migration", False),
+    ("ALTER TABLE public.seller_admission_settings ADD COLUMN later_on_since TIMESTAMPTZ", "a later migration", False),
+    ("CREATE TABLE public.m303_marked (excluded_by_admission_id BIGINT)", "a later migration", False),
+], ids=["live record", "withdrawn record", "marking", "record column", "settings column", "mark"])
+async def test_the_down_file_refuses_and_changes_nothing(m303, session, holding, says, setting_helps):
+    import asyncpg
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    look = await asyncpg.connect(DATABASE_URL)  # asyncpg's own lookups follow the path too, so a clean session looks
+    down = _DOWN.read_text("utf-8")
+
+    async def standing() -> int:
+        return await look.fetchval(
+            "SELECT (SELECT count(*) FROM pg_proc WHERE proname = ANY($1::text[])) + (SELECT count(*) FROM pg_class "
+            "WHERE relnamespace = 'public'::regnamespace AND relname IN ('seller_admissions', 'seller_admission_settings'))",
+            list(_FUNCTIONS))
+
+    try:
+        await conn.execute("DROP TABLE IF EXISTS public.m303_marked")
+        await conn.execute(holding)
+        await _hostile_schema(conn)
+        for statement in _SESSIONS[session]:
+            await conn.execute(statement)
+        with pytest.raises(asyncpg.RaiseError, match=says):
+            await conn.execute(down)
+        assert await standing() == 8
+        with pytest.raises(asyncpg.RaiseError, match=says):  # any other value is not the word
+            async with conn.transaction():
+                await conn.execute("SET LOCAL pivota.destroy_seller_admissions = 'no'")
+                await conn.execute(down)
+        assert await standing() == 8
+        if setting_helps:
+            async with conn.transaction():
+                await conn.execute(_DESTROY)
+                await conn.execute(down)
+            assert await standing() == 0
+            await conn.execute(down)  # and again, on nothing, without being told to
+        else:
+            with pytest.raises(asyncpg.RaiseError, match=says):
+                async with conn.transaction():
+                    await conn.execute(_DESTROY)
+                    await conn.execute(down)
+            assert await standing() == 8
+    finally:
+        await conn.execute("SET search_path = public; DROP SCHEMA IF EXISTS m303_shadow CASCADE; "
+                           "DROP TABLE IF EXISTS public.m303_marked; "
+                           "ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS origin; "
+                           "ALTER TABLE IF EXISTS public.seller_admission_settings DROP COLUMN IF EXISTS later_on_since")
+        await conn.close()
+        await look.close()
+
+
+@pytest.mark.parametrize("write", [
+    "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+    "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded')",
+    "UPDATE public.seller_admission_settings SET marking = TRUE",
+])
+async def test_the_down_file_sees_what_a_writer_commits_while_it_waits(m303, write):
+    """A record written but not committed when the down file starts. Without the lock first, the check would see no
+    record, the DROP would wait for the writer, and then drop what it had just committed."""
+    import asyncio
+
+    import asyncpg
+
+    writer, down = await asyncpg.connect(DATABASE_URL), await asyncpg.connect(DATABASE_URL)
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute(write)
+        running = asyncio.create_task(down.execute(_DOWN.read_text("utf-8")))
+        while not await m303.fetch_val("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = :pid",
+                                       {"pid": down.get_server_pid()}):
+            assert not running.done(), running.exception()
+            await asyncio.sleep(0.01)
+        await tx.commit()
+        with pytest.raises(asyncpg.RaiseError, match="303 down refused"):
+            await running
+        assert await m303.fetch_val("SELECT to_regclass('public.seller_admissions') IS NOT NULL") is True
+    finally:
+        await writer.close()
+        await down.close()
+
+
+@pytest.mark.parametrize("level", ["repeatable read", "serializable"])
+async def test_the_down_file_refuses_an_older_snapshot(m303, level):
+    import asyncpg
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute(f"SET default_transaction_isolation = '{level}'")
+        with pytest.raises(asyncpg.RaiseError, match="READ COMMITTED"):
+            await conn.execute(_DOWN.read_text("utf-8"))
+    finally:
+        await conn.close()
+
+
+async def test_the_down_file_runs_untold_when_there_is_nothing_to_lose(m303):
+    """No record, marking off, no later column: no setting is needed, in a plain session."""
+    await _apply(_DOWN)
+    assert await m303.fetch_val("SELECT to_regclass('public.seller_admissions') IS NULL") is True
 
 
 # ── a caller's search_path and temp tables change nothing ────────────────────────────────────────────────
@@ -292,6 +479,37 @@ async def test_a_writers_temp_tables_do_not_shadow_the_records(m303):
             "by_domain": record, "by_merchant": record, "none": None}
         with pytest.raises(asyncpg.RaiseError, match="never deleted"):
             await conn.execute("DELETE FROM public.seller_admissions")
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("shadow", ["text", "timestamptz", "jsonb", "int8", "int4", "bool", "_text", "name", "trigger",
+                                    "bpchar", "record"])
+async def test_a_writers_temp_table_named_like_a_type_changes_nothing(m303, shadow):
+    """A session's temp schema comes first for TYPES too, and a temp table named "text" is also a type of that name.
+    Every entry point: the direct calls, an insert and an update through the CHECKs, a refused value, the triggers.
+    ("bigint", "integer" and "boolean" are grammar words, which no path can change; int8, int4 and bool are what
+    they mean.)"""
+    import asyncpg
+
+    record = await _insert(m303, merchants=["m-1"])
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute(f'CREATE TEMP TABLE "{shadow}" (a pg_catalog.int8)')
+        assert dict(await conn.fetchrow(_ANSWERS)) == {
+            "domain_key": "examplestore.test", "brand_key": "brand alpha",
+            "by_domain": record, "by_merchant": record, "none": None}
+        new = await conn.fetchval("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier) "
+                                  "VALUES ('secondstore.test', 'brand beta', '*', 'excluded') RETURNING id")
+        await conn.execute("UPDATE public.seller_admissions SET selling_domain = 'thirdstore.test', brand_key = 'brand gamma' "
+                           "WHERE id = $1", new)
+        for column, value in (("selling_domain", "www.thirdstore.test"), ("brand_key", "Brand Gamma")):
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute(f"UPDATE public.seller_admissions SET {column} = '{value}' WHERE id = {new}")
+        for statement in ("DELETE FROM public.seller_admissions", "TRUNCATE public.seller_admissions",
+                          "DELETE FROM public.seller_admission_settings"):
+            with pytest.raises(asyncpg.RaiseError, match="never deleted"):
+                await conn.execute(statement)
     finally:
         await conn.close()
 
@@ -373,10 +591,15 @@ async def test_a_real_dump_restores_every_record_constraint_and_trigger(m303, tm
         try:
             await src.execute(_MIGRATION.read_text("utf-8"))
             await src.execute(_ROWS_OF_EVERY_KIND)
+            before = await _contents(src)
             if state == "reverted":
-                await src.execute(_DOWN.read_text("utf-8"))
+                with pytest.raises(asyncpg.RaiseError, match="holds records"):
+                    await src.execute(_DOWN.read_text("utf-8"))
+                assert await _contents(src) == before
+                async with src.transaction():
+                    await src.execute(_DESTROY)
+                    await src.execute(_DOWN.read_text("utf-8"))
             else:
-                before = await _contents(src)
                 assert len(before["records"]) == 10 and len(before["settings"]) == 1
                 assert len(before["functions"]) == len(_FUNCTIONS) and len(before["triggers"]) == 2
         finally:

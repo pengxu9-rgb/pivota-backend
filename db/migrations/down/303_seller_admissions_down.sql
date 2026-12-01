@@ -1,14 +1,67 @@
 -- Reverses 303. DESTROYS every seller admission record, live and withdrawn, and the SELLER_ADMISSION
 -- setting. Nothing recreates them at the next start (no startup heal): after this the admin exclusion route
--- cannot write until 303 is applied again. Nothing serves from these tables in phase 1, so serving is
--- unchanged. DROP TABLE is not refused by the never-deleted trigger (it guards DELETE and TRUNCATE only).
--- The tables go first: their CHECKs depend on the key functions. Run it AFTER phase 1 P3's down file: P3's
--- triggers call these functions and read these tables.
-DROP FUNCTION IF EXISTS public.seller_exclusion_for_row(text, text, text, text);
-DROP TABLE IF EXISTS public.seller_admission_settings;
-DROP TABLE IF EXISTS public.seller_admissions;
-DROP FUNCTION IF EXISTS public.refuse_seller_admission_delete();
-DROP FUNCTION IF EXISTS public.seller_brand_key(text);
-DROP FUNCTION IF EXISTS public.seller_brand_key_step(text);
-DROP FUNCTION IF EXISTS public.seller_registrable_domain(text);
-DROP FUNCTION IF EXISTS public.seller_registrable_domain_step(text);
+-- cannot write until 303 is applied again.
+--
+-- IT REFUSES, and then changes nothing (one statement, under the tables' exclusive lock):
+--   * while a later migration is still applied, whatever the operator says: a column 303 did not create on either
+--     table (304, 307), or P3's exclusion mark on any table. Run those down files first: P3's triggers call these
+--     functions, and 304's columns hold agents' live holds;
+--   * while any record exists, or marking is on, unless the operator has said so in this session or transaction:
+--         SET pivota.destroy_seller_admissions = 'yes';
+-- DROP TABLE is not refused by the never-deleted trigger (it guards DELETE and TRUNCATE only), so this is what
+-- stands between a down file and a live exclusion.
+--
+-- Every name, type and operator is written out, so the answer does not follow this session's search_path or its
+-- temporary tables. The tables go before the key functions: their CHECKs depend on them.
+DO $down$
+BEGIN
+    -- The checks below must see what a writer committed while this waited for the lock; an older snapshot would not.
+    IF pg_catalog.current_setting('transaction_isolation') OPERATOR(pg_catalog.<>) 'read committed' THEN
+        RAISE EXCEPTION '303 down refused: run it at READ COMMITTED';
+    END IF;
+    IF pg_catalog.to_regclass('public.seller_admissions') IS NOT NULL THEN
+        LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE;
+    END IF;
+    IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
+        LOCK TABLE public.seller_admission_settings IN ACCESS EXCLUSIVE MODE;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+        WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND (
+            (a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admissions')::pg_catalog.oid
+             AND a.attname OPERATOR(pg_catalog.<>) ALL (ARRAY[
+                'id', 'selling_domain', 'brand_key', 'market', 'tier', 'covered_merchant_ids', 'evidence', 'reviewer',
+                'owner_go_ref', 'decided_at', 'expires_at', 'withdrawn_at', 'withdrawn_by', 'withdraw_reason',
+                'withdraw_owner_go_ref', 'created_at', 'updated_at']::pg_catalog.name[]))
+            OR (a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admission_settings')::pg_catalog.oid
+             AND a.attname OPERATOR(pg_catalog.<>) ALL (ARRAY[
+                'id', 'admission_mode', 'cutoff_at', 'marking', 'updated_by', 'updated_at']::pg_catalog.name[]))
+            OR a.attname OPERATOR(pg_catalog.=) 'excluded_by_admission_id'::pg_catalog.name)
+    ) THEN
+        RAISE EXCEPTION '303 down refused: a later migration still has a column here; run its down file first';
+    END IF;
+
+    IF coalesce(pg_catalog.current_setting('pivota.destroy_seller_admissions', true), '') OPERATOR(pg_catalog.<>) 'yes' THEN
+        IF pg_catalog.to_regclass('public.seller_admissions') IS NOT NULL THEN
+            IF EXISTS (SELECT 1 FROM public.seller_admissions) THEN
+                RAISE EXCEPTION '303 down refused: seller_admissions holds records, which this would destroy; SET pivota.destroy_seller_admissions = ''yes'' to destroy them';
+            END IF;
+        END IF;
+        IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
+            IF EXISTS (SELECT 1 FROM public.seller_admission_settings s WHERE s.marking) THEN
+                RAISE EXCEPTION '303 down refused: marking is on; turn it off, or SET pivota.destroy_seller_admissions = ''yes''';
+            END IF;
+        END IF;
+    END IF;
+
+    DROP FUNCTION IF EXISTS public.seller_exclusion_for_row(pg_catalog.text, pg_catalog.text, pg_catalog.text, pg_catalog.text);
+    DROP TABLE IF EXISTS public.seller_admission_settings;
+    DROP TABLE IF EXISTS public.seller_admissions;
+    DROP FUNCTION IF EXISTS public.refuse_seller_admission_delete();
+    DROP FUNCTION IF EXISTS public.seller_brand_key(pg_catalog.text);
+    DROP FUNCTION IF EXISTS public.seller_brand_key_step(pg_catalog.text);
+    DROP FUNCTION IF EXISTS public.seller_registrable_domain(pg_catalog.text);
+    DROP FUNCTION IF EXISTS public.seller_registrable_domain_step(pg_catalog.text);
+END
+$down$;

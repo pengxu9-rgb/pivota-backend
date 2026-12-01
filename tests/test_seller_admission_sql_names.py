@@ -31,6 +31,27 @@ def _code(sql: str) -> str:
     return re.sub(r"'(?:[^']|'')*'|--[^\n]*", lambda m: "''" if m.group().startswith("'") else "", sql)
 
 
+def body_problems(name: str, raw: str) -> list[str]:
+    """What one function body names unqualified. The Postgres module runs it on the stored functions too."""
+    out: list[str] = []
+    body = _code(raw)
+    for m in re.finditer(r'(?<![\w."])([a-z_]\w*)\s*\(', body, re.I):
+        if m.group(1).lower() not in _KEYWORDS | _BUILTINS:
+            out.append(f"{name}: unqualified call {m.group(1)}(")
+    for m in re.finditer(r'(?<![\w"])([a-z_]\w*)\.([a-z_]\w*)\s*\(', body, re.I):
+        if m.group(1).lower() not in ("public", "pg_catalog"):
+            out.append(f"{name}: call into another schema {m.group(0)}")
+    for m in re.finditer(r"(?<!DISTINCT )\b(?:FROM|JOIN|INTO|UPDATE|TABLE|ONLY)\s+([\w.\"]+)", body, re.I):
+        if not m.group(1).startswith(("public.", "pg_catalog.")):
+            out.append(f"{name}: unqualified relation {m.group(1)}")
+    for m in re.finditer(r"\bCOLLATE\s+(\S+)", body, re.I):
+        if not m.group(1).startswith('pg_catalog."'):
+            out.append(f"{name}: unqualified collation {m.group(1)}")
+    if "::" in body or re.search(r"\bCAST\b|\bEXECUTE\b|%(?:ROW)?TYPE\b", body, re.I):
+        out.append(f"{name}: a cast, dynamic SQL or a row type, which this test does not read")
+    return out
+
+
 def _problems(sql: str) -> list[str]:
     out: list[str] = []
     found = _CREATE.findall(sql)
@@ -41,21 +62,7 @@ def _problems(sql: str) -> list[str]:
     for name, _args, options, raw in found:
         if " ".join(options.split()).count(_PIN + " ") + " ".join(options.split()).endswith(_PIN) != 1:
             out.append(f"{name}: not pinned with {_PIN}")
-        body = _code(raw)
-        for m in re.finditer(r'(?<![\w."])([a-z_]\w*)\s*\(', body, re.I):
-            if m.group(1).lower() not in _KEYWORDS | _BUILTINS:
-                out.append(f"{name}: unqualified call {m.group(1)}(")
-        for m in re.finditer(r'(?<![\w"])([a-z_]\w*)\.([a-z_]\w*)\s*\(', body, re.I):
-            if m.group(1).lower() not in ("public", "pg_catalog"):
-                out.append(f"{name}: call into another schema {m.group(0)}")
-        for m in re.finditer(r"(?<!DISTINCT )\b(?:FROM|JOIN|INTO|UPDATE|TABLE|ONLY)\s+([\w.\"]+)", body, re.I):
-            if not m.group(1).startswith(("public.", "pg_catalog.")):
-                out.append(f"{name}: unqualified relation {m.group(1)}")
-        for m in re.finditer(r"\bCOLLATE\s+(\S+)", body, re.I):
-            if not m.group(1).startswith('pg_catalog."'):
-                out.append(f"{name}: unqualified collation {m.group(1)}")
-        if "::" in body or re.search(r"\bCAST\b|\bEXECUTE\b|%(?:ROW)?TYPE\b", body, re.I):
-            out.append(f"{name}: a cast, dynamic SQL or a row type, which this test does not read")
+        out += body_problems(name, raw)
     rest = _code(_CREATE.sub("", sql))
     for f in _FUNCTIONS:
         for m in re.finditer(r"([\w.]*)\b%s\b" % f, rest):
@@ -69,13 +76,29 @@ def test_every_name_in_a_function_body_is_qualified_and_every_function_is_pinned
 
 
 def test_the_file_refuses_to_apply_into_another_schema_before_it_creates_anything():
-    guard = _SQL.index("current_schema() IS DISTINCT FROM 'public'")
+    guard = _SQL.index("current_schema() OPERATOR(pg_catalog.<>) 'public'")
     assert guard < _SQL.index("\nCREATE ")
 
 
 def test_the_down_file_drops_by_qualified_name():
-    drops = re.findall(r"^DROP \w+ IF EXISTS ([\w.]+)", _DOWN, re.M)
-    assert len(drops) == len(_FUNCTIONS) + 2 and all(d.startswith("public.") for d in drops)
+    code = _code(_DOWN)
+    drops = re.findall(r"^ *DROP \w+ IF EXISTS ([\w.]+)(?:\(([^)]*)\))?;", code, re.M)
+    assert len(drops) == len(_FUNCTIONS) + 2 == code.count("DROP ") and all(d.startswith("public.") for d, _ in drops)
+    assert all(a == "pg_catalog.text" for _, args in drops for a in args.split(", ") if a)
+
+
+@pytest.mark.parametrize("sql", [_DOWN, _SQL[:_SQL.index("\nCREATE ")]], ids=["down file", "the up file's guards"])
+def test_the_guards_write_out_every_name_type_and_operator(sql):
+    """These blocks judge a session's path, so nothing in them may follow it. (IS DISTINCT FROM and IN look up '='.)"""
+    code = _code(sql)
+    problems = [m.group() for m in re.finditer(
+        r"(?<![\w.(\[])(?!(?:EXISTS|IF|WHERE|AND|OR|ALL|coalesce|NOT)\b)[A-Za-z_]\w*\s*\((?=[^)])", code)
+        if not m.group().startswith("OPERATOR")]
+    problems += [m.group() for m in re.finditer(r"::(?!pg_catalog\.)\w+", code)]
+    problems += re.findall(r"\bDISTINCT FROM\b|\bIN \(|\bBETWEEN\b|\bLIKE\b", code)
+    problems += re.findall(r"[^\s]*\s(?:=|<>|<|>|!=|~|\|\|)\s", re.sub(r"OPERATOR\(pg_catalog\.[^)]+\)", "", code))
+    problems += [m.group() for m in re.finditer(r"\b(?:FROM|TABLE IF EXISTS|LOCK TABLE)\s+(?!public\.|pg_catalog\.)\w+", code)]
+    assert problems == []
 
 
 @pytest.mark.parametrize("good, bad, says", [
