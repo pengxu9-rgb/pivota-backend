@@ -606,7 +606,7 @@ def _with_seller_ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
     """ADR-033 P4: a NEW link carries its seller, so `/r` can find it even when the destination is an affiliate
     tracking host. A ctx that names no seller domain gets the destination's registrable domain (never an
     affiliate host's); the merchant id and the brand ride in the ctx where the minter knows them (`merchant_id`,
-    `seller_brand`). Whatever SELLER_EXCLUSION says: a link issued before it is turned on must be traceable after.
+    `seller_brand`). The payload is returned untouched with SELLER_EXCLUSION and SELLER_LINK_FIELDS both off.
     Old tokens keep working: `/r` falls back to the merchant id, seller_ref and the destination host."""
     from services.seller_admission.exclusion_check import TOKEN_SELLER_DOMAIN_KEY, token_seller_ctx
 

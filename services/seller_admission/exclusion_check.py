@@ -110,6 +110,9 @@ from services.seller_admission.domain import seller_registrable_domain
 logger = logging.getLogger(__name__)
 
 FLAG_ENV = "SELLER_EXCLUSION"
+#: New links carry their seller with SELLER_EXCLUSION on, or with this alone: a stage to turn on a link's lifetime
+#: (seven days) before it, so that at the flip no live link is untraceable. Off by default; stops nothing by itself.
+LINK_FIELDS_ENV = "SELLER_LINK_FIELDS"
 _ON = frozenset({"on", "true", "1", "yes"})
 
 #: The mark column migration 307 adds to the three stored-row tables.
@@ -145,6 +148,10 @@ COUNTS: "Counter[str]" = Counter()
 def seller_exclusion_enabled() -> bool:
     """SELLER_EXCLUSION, read now (never cached: a flip takes effect on the next request)."""
     return (os.getenv(FLAG_ENV) or "").strip().lower() in _ON
+
+
+def link_fields_enabled() -> bool:
+    return seller_exclusion_enabled() or (os.getenv(LINK_FIELDS_ENV) or "").strip().lower() in _ON
 
 
 def _count(name: str, n: int = 1, **fields: Any) -> None:
@@ -863,16 +870,18 @@ def http_exception(exc: SellerRefused):
 # ── use: link redemption (fail open) ────────────────────────────────────────────────────────────────────────────
 
 
-#: The keys a redirect token's ctx carries the seller under (P4 stamps the first two; merchant_id predates it).
+#: The keys a redirect token's ctx carries the seller under (merchant_id predates them).
 TOKEN_SELLER_DOMAIN_KEY = "seller_domain"
 TOKEN_SELLER_BRAND_KEY = "seller_brand"
 
 
 def token_seller_ctx(*, destination_url: Optional[str] = None, domain: Optional[str] = None,
                      brand: Optional[str] = None) -> Dict[str, str]:
-    """The seller fields a NEW redirect token's ctx carries, where known, whatever the switch says, so a link issued
-    before the switch is turned on can still be traced to its seller after: the registrable domain (never an
-    affiliate tracking host's) and the brand. The merchant id rides as before (`merchant_id`)."""
+    """The seller fields a NEW redirect token's ctx carries, where known: the registrable domain (never an affiliate
+    tracking host's) and the brand. The merchant id rides as before (`merchant_id`). {} with both SELLER_EXCLUSION
+    and SELLER_LINK_FIELDS off, so a token, and the click context it writes, is byte for byte what it was."""
+    if not link_fields_enabled():
+        return {}
     out: Dict[str, str] = {}
     key = row_keys.row_domain_key((domain, destination_url))
     if key:

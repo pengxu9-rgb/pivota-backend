@@ -1003,13 +1003,19 @@ async def test_choke6_a_token_with_no_seller_is_counted_and_redirected(sx_db, qu
     assert sx.COUNTS["redirect_unresolved"] == 1
 
 
-@pytest.mark.parametrize("switch", ["on", "off"])
-async def test_choke6_new_links_carry_the_seller_whatever_the_switch(sx_db, monkeypatch, switch):
+@pytest.mark.parametrize("switch", ["SELLER_EXCLUSION", "SELLER_LINK_FIELDS", None])
+async def test_choke6_new_links_carry_the_seller(sx_db, monkeypatch, switch):
     import routes.agent_shop_gateway as gw
     from services.outbound_links_service import parse_and_verify_redirect_token
     from services.outbound_warm_handoff import AFFILIATE_HOST_SUFFIXES
 
-    monkeypatch.setenv("SELLER_EXCLUSION", switch)
+    for name in ("SELLER_EXCLUSION", "SELLER_LINK_FIELDS"):
+        monkeypatch.delenv(name, raising=False)
+    if switch is None:
+        ctx = {"merchant_id": MERCHANT}
+        assert parse_and_verify_redirect_token(_token(f"https://www.{DOMAIN}/p", ctx))["ctx"] == ctx
+        return
+    monkeypatch.setenv(switch, "on")
     payload = parse_and_verify_redirect_token(_token(f"https://www.{DOMAIN}/products/a", {"merchant_id": MERCHANT}))
     assert payload["ctx"] == {"merchant_id": MERCHANT, "seller_domain": DOMAIN}
     host = sorted(AFFILIATE_HOST_SUFFIXES)[0]
