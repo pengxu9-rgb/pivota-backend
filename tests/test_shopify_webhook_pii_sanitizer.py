@@ -25,7 +25,7 @@ import services.shopify_webhook_ingest as ingest
 import services.shopify_webhook_payload_rule as rule
 from services.pcs_fact_ingest import _extract_order_id_from_shopify_payload, _topic_to_fact_type
 from services.pcs_reducer import reduce_order_facts
-from tests.shopify_webhook_documented_payloads import DOCUMENTED, UNINSTALLED, build, expand, leaf_paths, marker, put
+from tests.shopify_webhook_documented_payloads import DOCUMENTED, ID_NAMES, UNINSTALLED, build, expand, leaf_paths, marker, put
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKS = {"pii_stripped", "pii_rule"}
@@ -56,7 +56,7 @@ SHAPED = {
 # Every field name that must never be stored, wherever it appears in a payload.
 DROPPED_NAMES = set(
     """
-    title variant_title vendor body_html handle product_type
+    title variant_title vendor body_html handle product_type merchant_business_entity_id
     browser_ip buyer_accepts_marketing cart_token checkout_token checkout_id confirmation_number contact_email
     customer_locale customer_url device_id email landing_site landing_site_ref location_id note order_status_url
     phone po_number reference referring_site source_identifier source_url tags tax_exempt token user_id
@@ -300,6 +300,8 @@ def test_the_attribute_value_shape_is_the_one_the_links_service_uses():
     ("gift message", "SECRET"),
     ("not_pivota_click_id", "SECRET"),
     ("pivota_gift for SECRET", "x"),
+    ("pivota_click_id SECRET", "x"),
+    ("SECRET pivota_click_id", "x"),
     ("pivota_orphan_reason", "SECRET"),
     ("pivota_anything", "SECRET"),
     ("PIVOTA_CLICK_ID", "SECRET"),
@@ -377,13 +379,23 @@ def test_cart_checkout_and_customer_topics_keep_nothing(topic):
     assert _stored(topic, payload) == {"pii_stripped": True, "pii_rule": 2}
 
 
-@pytest.mark.parametrize("value", ["SECRET", "12a", "", True, 1.5, {"id": 1}, [1], "1" * 33, 10**32])
+NOT_A_NUMBER = [
+    "SECRET", "12a", "a12", "12 SECRET", "12\n", "", True, 1.5, {"id": 1}, [1], "1" * 33, 10**32,
+    "\u0661\u0662\u0663",  # Arabic-Indic digits
+    "\uff11\uff12",  # full-width digits
+    "\u00b2",  # superscript two: str.isdigit() is true
+]
+
+
+@pytest.mark.parametrize("value", NOT_A_NUMBER + ["gid://shopify/Order/1"])
 def test_an_id_slot_takes_whole_numbers_and_digits_only(value):
     assert "id" not in _stored("draft_orders/create", {"id": value})
     lists = _stored("customers/redact", {"orders_to_redact": [value, 7, "8"], "orders_requested": [value]})
     assert lists["orders_to_redact"] == [7, "8"] and lists["orders_requested"] == []
     for key in ("orders_to_redact", "orders_requested"):
         assert key not in _stored("customers/redact", {key: "SECRET"})
+    redact = _stored("customers/data_request", {"shop_id": value, "data_request": {"id": value}})
+    assert "shop_id" not in redact and redact["data_request"] == {}
 
 
 @pytest.mark.parametrize("topic", ["draft_orders/create", "unknown", "orders", "customer/create", "", None])
@@ -403,6 +415,58 @@ def test_topic_case_and_spaces_do_not_change_the_rule():
 @pytest.mark.parametrize("topic", ["orders/paid", "products/update", "unknown"])
 def test_a_body_that_is_not_an_object_is_not_stored(topic, body):
     assert _stored(topic, body) == {"body_dropped": "not_a_json_object", "pii_stripped": True, "pii_rule": 2}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("status", "active SECRET"),
+    ("status", "SECRET active"),
+    ("status", "active\n"),
+    ("updated_at", "2026-01-15T07:00:00Z SECRET"),
+    ("updated_at", "SECRET 2026-01-15T07:00:00Z"),
+    ("created_at", "2026-01-15T07:00:00Z\nSECRET"),
+    ("admin_graphql_api_id", "gid://shopify/Product/788032119674292922 SECRET"),
+    ("admin_graphql_api_id", "gid://shopify/Product/788032119674292922?inventory_item_id=1SECRET"),
+    ("admin_graphql_api_id", "SECRET gid://shopify/Product/788032119674292922"),
+    ("id", "788032119674292922 SECRET"),
+])
+def test_a_shaped_catalog_value_must_match_to_its_last_character(key, value):
+    assert _stored("products/update", {key: value}) == {"pii_stripped": True, "pii_rule": 2}
+
+
+# Every id slot of every rule, by its documented path.
+ID_SLOTS = [
+    (topic, path)
+    for topic in ("orders/paid", "fulfillments/create", "refunds/create", "returns/approve", "disputes/create",
+                  "tender_transactions/create", "app/uninstalled")
+    for path in expand(DOCUMENTED[topic])
+    if path in _expected(topic) and path.split(".")[-1] in ID_NAMES | {"admin_graphql_api_id"}
+] + [(t, k) for t, k in (("orders/paid", "order_id"), ("orders/paid", "shopify_order_id"),
+                         ("returns/approve", "order_id"), ("returns/approve", "shopify_order_id"),
+                         ("disputes/create", "shopify_order_id"))]
+
+
+@pytest.mark.parametrize("topic,path", ID_SLOTS)
+def test_an_id_slot_never_stores_a_token(topic, path):
+    """A cart's id is its token, and a signed cart body can come under any topic."""
+    is_gid = path.endswith("admin_graphql_api_id")
+    for bad in [v for v in NOT_A_NUMBER if v != ""] + [
+        "c1-7a37d5f4bd9c6a2e8f0011223344", "gid://shopify/Cart/7a37d5f4", "gid://shopify/SECRET/1",
+        "gid://shopify/Order/1 SECRET", "gid://shopify/Order/SECRET", "gid://shopify/Order/\u0661",
+    ]:
+        payload: Dict[str, Any] = {}
+        put(payload, path, bad)
+        assert path not in leaf_paths(_stored(topic, payload)), bad
+    good = ["gid://shopify/Order/1", None] + ([] if is_gid else [7, "8"])
+    for value in good:
+        payload = {}
+        put(payload, path, value)
+        assert path in leaf_paths(_stored(topic, payload)), value
+
+
+def test_the_id_slots_cover_every_rule():
+    assert len(ID_SLOTS) > 60 and {t.split("/")[0] for t, _ in ID_SLOTS} == {
+        "orders", "fulfillments", "refunds", "returns", "disputes", "tender_transactions", "app"}
+    assert rule._ID_NAMES == ID_NAMES
 
 
 @pytest.mark.parametrize("key,bad", [
@@ -543,6 +607,28 @@ async def test_ingest_writes_the_reduced_copy_and_the_hash_of_the_raw_body(monke
     row = await _ingest(monkeypatch, topic, body)
     assert json.loads(row["payload_json"]) == _stored(topic, payload)
     assert row["payload_sha256"] == ingest.sha256_hex(body)
+
+
+@pytest.mark.parametrize("topic", ["Orders/Paid", "ORDERS/PAID", " orders/paid "])
+async def test_ingest_reduces_a_mixed_case_topic_by_its_own_rule(monkeypatch, topic):
+    payload = _payload("orders/paid")
+    row = await _ingest(monkeypatch, topic, json.dumps(payload).encode())
+    assert json.loads(row["payload_json"]) == _stored("orders/paid", payload)
+    assert row["topic"] == topic
+
+
+async def test_two_bodies_without_a_webhook_id_are_two_rows_even_if_reduced_alike(monkeypatch):
+    """The key is the hash of the RAW body: the same reduced copy must not merge two deliveries."""
+    db = _CapturingDB()
+    monkeypatch.setattr(ingest, "database", db)
+    for note in ("first", "second"):
+        await ingest.ingest_shopify_webhook(
+            merchant_id="m", topic="orders/paid", payload=json.dumps({"id": 1, "note": note}).encode(),
+            shop_domain="s", webhook_id=None, occurred_at=AT, signature_verified=True,
+        )
+    first, second = db.inserts
+    assert first["payload_json"] == second["payload_json"]
+    assert first["idempotency_key"] != second["idempotency_key"]
 
 
 async def test_the_chain_hash_covers_the_previous_row_and_the_raw_body(monkeypatch):

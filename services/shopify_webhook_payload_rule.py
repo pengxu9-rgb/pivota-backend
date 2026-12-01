@@ -10,8 +10,11 @@ need a handful of fields, all listed here:
                                    totals keys read by `_extract_shopify_totals` and
                                    `reduce_order_facts`
 
-Attribution, GDPR handling, fulfilment convergence and the dispute, return and refund
-services read the LIVE request body, never this copy.
+  * routes/webhook_routes.py       the two GDPR scrubs: they search the stored text for the
+                                   customer's email and write the reduced copy back
+
+Attribution, fulfilment convergence, the dispute, return and refund services and the rest
+of GDPR handling read the LIVE request body, never this copy.
 
 So each topic has an ALLOWLIST: a tree of the fields that may be stored. Everything else
 is dropped, at any depth. A key list to REMOVE cannot be complete: it lets through every
@@ -23,22 +26,32 @@ network data, tokens, order-status and tracking links, payment details and staff
 therefore never listed.
 
 The topic is a header, and Shopify's signature covers the body alone: a signed body can
-arrive under any topic. So no topic stores a body whole, catalog topics included, and the
-topics outside the order family keep ids only in the shape of an id.
+arrive under any topic. So no topic stores a body whole, catalog topics included, and
+every id slot of every rule takes only digits or a gid://shopify/<known type>/<digits>: a
+cart's id is its token. Dates and statuses are held to a shape in the catalog rules only.
 
 catalog_sync_events.payload_json (routes/webhook_routes.py) is a second copy of a product
 or inventory body. No code reads it; the sync job re-pulls from Shopify. Same rule.
 
-What free-text-like values remain, and why. Each is a label the store or Shopify sets,
-none is typed by the buyer, and all are kept to make a stored row readable to a person
-working on an order; no reader needs them:
+What free-text-like values remain, and why. They are labels that the store, Shopify, a
+payment provider or a carrier sets, kept so that a person working on an order can read
+the stored row. Only the status fields are needed by a reader.
   * order `name`, fulfillment and return `name`   the order number in the store's format
   * payment_gateway_names, transaction gateway, payment_method   the payment provider
   * tracking_company, service, fulfillment_service, carrier_identifier   the carrier
   * error_code, source_name, cancel_reason, return_reason, dispute reason, status fields
   * sku, plan_name, discount types, myshopify_domain and domain (the shop's own)
-A plain value is not checked against a list of known words, so a body sent under another
-topic's name can put up to MAX_TEXT characters in one of these.
+
+KNOWN LIMITS
+  * A body sent under a wrong topic stores whatever that topic's fields allow. A plain text
+    slot (the labels above, and outside the catalog rules also dates, amounts and
+    currencies) is not checked against known values, so it can hold any text up to
+    MAX_TEXT characters. Numbers are not bounded.
+  * A note attribute under one of our names can hold a bare word or a run of digits (a
+    first name, a phone number): that is also the shape of the values we write.
+  * Rows already stored are untouched. They are the ones without `pii_rule` at
+    RULE_VERSION, in the events table, in pcs_order_facts (inside the text of `raw`) and in
+    catalog_sync_events.
 
 `payload_sha256` and the hash chain are computed on the RAW bytes and are unaffected.
 """
@@ -74,6 +87,10 @@ class _Number:
     """A whole number, its digits as text, or null."""
 
 
+class _Id:
+    """A Shopify id: a whole number, its digits as text, a gid://shopify/..., or null."""
+
+
 class _NumberList:
     """A list of whole numbers or their digits. Anything else inside it is dropped."""
 
@@ -86,10 +103,13 @@ class _PivotaNoteAttributes:
 
 _LEAF = _Leaf()
 _LEAF_LIST = _LeafList()
-_ID = _Number()
-_ID_LIST = _NumberList()
+_NUMBER = _Number()
+_NUMBER_LIST = _NumberList()
+_ID = _Id()
 _GID = _Shape(
-    r"gid://shopify/(Product|InventoryLevel)/[0-9]{1,32}(\?inventory_item_id=[0-9]{1,32})?"
+    r"gid://shopify/(Duty|ExchangeLineItem|Fulfillment|InventoryLevel|LineItem|Order|OrderTransaction|Product"
+    r"|Refund|RestockingFee|Return|ReturnLineItem|ReturnShippingFee|ShippingLine|ShopifyPaymentsDispute"
+    r"|TenderTransaction)/[0-9]{1,32}(\?inventory_item_id=[0-9]{1,32})?"
 )
 _WORD = _Shape(r"[a-z_]{1,32}")
 _DATE = _Shape(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{5,16}(Z|[+-][0-9]{2}:?[0-9]{2})")
@@ -121,8 +141,22 @@ NOTE_ATTRIBUTE_VALUE = re.compile(r"[A-Za-z0-9_.\-]{1,128}")
 _DIGITS = re.compile(r"[0-9]{1,32}")
 
 
+# Held to the shape of an id wherever a rule lists them.
+_ID_NAMES = frozenset(
+    "id order_id shopify_order_id app_id variant_id product_id line_item_id parent_id refund_id duty_id "
+    "shipping_line_id selling_plan_id sales_line_item_group_id fulfillment_line_item_id "
+    "requested_fulfillment_service_id merchant_of_record_app_id".split()
+)
+
+
+def _spec_for(name: str) -> Any:
+    if name == "admin_graphql_api_id":
+        return _GID
+    return _ID if name in _ID_NAMES else _LEAF
+
+
 def _fields(names: str, **nested: Any) -> Dict[str, Any]:
-    tree: Dict[str, Any] = {name: _LEAF for name in names.split()}
+    tree: Dict[str, Any] = {name: _spec_for(name) for name in names.split()}
     tree.update(nested)
     return tree
 
@@ -209,7 +243,7 @@ _ORDER = _fields(
     "id shopify_order_id order_id admin_graphql_api_id app_id name number order_number status order_status "
     "cancel_reason cancelled_at closed_at confirmed created_at processed_at updated_at currency "
     "presentment_currency financial_status fulfillment_status duties_included estimated_taxes "
-    "merchant_business_entity_id merchant_of_record_app_id source_name taxes_included test "
+    "merchant_of_record_app_id source_name taxes_included test "
     "subtotal_price total_price total_tax total_discounts total_line_items_price total_outstanding "
     "total_tip_received total_weight current_subtotal_price current_total_price current_total_tax "
     "current_total_discounts",
@@ -259,16 +293,16 @@ _UNINSTALLED = _fields("id domain myshopify_domain created_at updated_at currenc
 # The customer object is the point of the request; it lives in the request's own audit row.
 _COMPLIANCE = _fields(
     "shop_domain",
-    shop_id=_ID,
-    orders_requested=_ID_LIST,
-    orders_to_redact=_ID_LIST,
-    data_request=_fields("", id=_ID),
+    shop_id=_NUMBER,
+    orders_requested=_NUMBER_LIST,
+    orders_to_redact=_NUMBER_LIST,
+    data_request=_fields("", id=_NUMBER),
 )
 # Titles, descriptions, tags, vendor, option values and image texts are the merchant's own
 # words: they can name the buyer of a custom listing, or a sole trader.
 _PRODUCT = _fields(
     "",
-    id=_ID,
+    id=_NUMBER,
     admin_graphql_api_id=_GID,
     status=_WORD,
     created_at=_DATE,
@@ -277,14 +311,14 @@ _PRODUCT = _fields(
 )
 _INVENTORY = _fields(
     "",
-    inventory_item_id=_ID,
-    location_id=_ID,
-    available=_ID,
+    inventory_item_id=_NUMBER,
+    location_id=_NUMBER,
+    available=_NUMBER,
     updated_at=_DATE,
     admin_graphql_api_id=_GID,
 )
 # A topic nobody listed keeps only what rows are looked up by.
-_UNKNOWN = _fields("", id=_ID, order_id=_ID, shopify_order_id=_ID)
+_UNKNOWN = _fields("", id=_NUMBER, order_id=_NUMBER, shopify_order_id=_NUMBER)
 # A cart's or checkout's id IS its token, and a customer's id names the person.
 _NOTHING: Dict[str, Any] = {}
 
@@ -333,10 +367,14 @@ def _is_plain(value: Any) -> bool:
     return value is None or isinstance(value, (int, float, bool))
 
 
-def _is_id(value: Any) -> bool:
+def _is_number(value: Any) -> bool:
     if isinstance(value, str):
         return bool(_DIGITS.fullmatch(value))
     return isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10**32
+
+
+def _is_gid(value: Any) -> bool:
+    return isinstance(value, str) and bool(_GID.pattern.fullmatch(value))
 
 
 def _note_attribute(entry: Any) -> bool:
@@ -354,10 +392,12 @@ def _project(value: Any, spec: Any) -> Any:
         return value if _is_plain(value) else _DROP
     if spec is _LEAF_LIST:
         return [v for v in value if _is_plain(v)] if isinstance(value, list) else _DROP
+    if spec is _NUMBER:
+        return value if value is None or _is_number(value) else _DROP
+    if spec is _NUMBER_LIST:
+        return [v for v in value if _is_number(v)] if isinstance(value, list) else _DROP
     if spec is _ID:
-        return value if value is None or _is_id(value) else _DROP
-    if spec is _ID_LIST:
-        return [v for v in value if _is_id(v)] if isinstance(value, list) else _DROP
+        return value if value is None or _is_number(value) or _is_gid(value) else _DROP
     if isinstance(spec, _Shape):
         keep = value is None or (isinstance(value, str) and spec.pattern.fullmatch(value))
         return value if keep else _DROP

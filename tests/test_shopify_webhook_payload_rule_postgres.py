@@ -162,6 +162,36 @@ async def test_gdpr_scrub_reduces_an_old_row_to_the_same_rule(db, name, by):
     assert (row["payload_sha256"], row["chain_hash"]) == ("a" * 64, "b" * 64)
 
 
+async def test_two_bodies_without_a_webhook_id_are_two_rows(db):
+    from services.shopify_webhook_ingest import ingest_shopify_webhook
+
+    database, merchant = db
+    duplicates = []
+    for note in ("first", "second", "second"):
+        is_dup, _ = await ingest_shopify_webhook(
+            merchant_id=merchant, topic="orders/paid", payload=json.dumps({"id": 1, "note": note}).encode(),
+            shop_domain=SHOP, webhook_id=None, occurred_at=None, signature_verified=True,
+        )
+        duplicates.append(is_dup)
+    assert duplicates == [False, False, True]
+    rows = await database.fetch_all(
+        "SELECT payload_json FROM pcs_shopify_webhook_events WHERE merchant_id = :m", {"m": merchant}
+    )
+    assert [_load(r["payload_json"]) for r in rows] == [{"id": 1, "pii_stripped": True, "pii_rule": 2}] * 2
+
+
+async def test_a_mixed_case_topic_is_reduced_by_its_own_rule(db):
+    from services.shopify_webhook_payload_rule import minimize_webhook_payload
+
+    database, merchant = db
+    await _ingest(merchant, "Orders/Paid", json.dumps(_payload("orders/paid")).encode())
+    row = await database.fetch_one(
+        "SELECT topic, payload_json FROM pcs_shopify_webhook_events WHERE merchant_id = :m", {"m": merchant}
+    )
+    assert row["topic"] == "Orders/Paid"
+    assert _load(row["payload_json"]) == minimize_webhook_payload("orders/paid", _payload("orders/paid"))
+
+
 async def test_each_stored_row_links_to_the_one_before(db):
     database, merchant = db
     for topic in ("orders/paid", "products/update", "orders/cancelled"):
@@ -195,7 +225,10 @@ async def test_the_catalog_sync_copy_is_reduced(db):
         row = await database.fetch_one(
             "SELECT payload_json FROM catalog_sync_events WHERE merchant_id = :m", {"m": merchant}
         )
-        assert _load(row["payload_json"]) == {"id": 788032119674292922, "pii_stripped": True, "pii_rule": 2}
+        assert _load(row["payload_json"]) == {
+            "id": 788032119674292922, "admin_graphql_api_id": body["admin_graphql_api_id"],
+            "pii_stripped": True, "pii_rule": 2,
+        }
     finally:
         await database.execute("DELETE FROM catalog_sync_events WHERE merchant_id = :m", {"m": merchant})
         if not existed:

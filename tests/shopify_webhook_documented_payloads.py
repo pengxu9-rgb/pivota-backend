@@ -11,12 +11,13 @@ from the resource pages and are not a complete list of what they can hold.
 `returns/create` is in our registration lists but is not a topic Shopify documents.
 
 Notation: `a.b` object, `a[].b` list of objects, `a[]` list of values, `a$` a money set.
-`build(paths)` fills every value with a string naming its own path, so a stored value can
-be traced to the field it came from.
+`build(paths)` fills every value with a string that is its path's own (ids get digits), so
+a stored value can be traced to the field it came from.
 """
 
 from __future__ import annotations
 
+import zlib
 from typing import Any, Dict, Iterable, List
 
 ADDRESS = (
@@ -218,8 +219,20 @@ def expand(paths: Iterable[str]) -> List[str]:
     return out
 
 
+ID_NAMES = set(
+    "id order_id shopify_order_id app_id variant_id product_id line_item_id parent_id refund_id duty_id "
+    "shipping_line_id selling_plan_id sales_line_item_group_id fulfillment_line_item_id "
+    "requested_fulfillment_service_id merchant_of_record_app_id".split()
+)
+
+
 def marker(path: str) -> str:
-    return f"<{path}>"
+    """A value naming its path; an id is digits or a gid derived from the path."""
+    name = path.split(".")[-1]
+    digits = str(zlib.crc32(path.encode()) + 10**10)
+    if name == "admin_graphql_api_id":
+        return f"gid://shopify/Order/{digits}"
+    return digits if name in ID_NAMES else f"<{path}>"
 
 
 def put(payload: Dict[str, Any], path: str, value: Any) -> None:
