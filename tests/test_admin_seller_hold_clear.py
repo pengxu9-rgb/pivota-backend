@@ -147,6 +147,9 @@ def test_the_minute_of_the_owners_go_is_a_real_one_that_has_passed(ref, ok):
 @pytest.mark.parametrize("over,code", [({"actor": "ADMIN_KEY"}, "not_a_person"), ({"actor_email": "Admin_Key@local"}, "not_a_person"),
                                        ({"host": "example\x00store.test"}, "unregistrable_domain"),
                                        ({"host": "examplestore.test\u200b"}, "unregistrable_domain"),
+                                       # The domain function alone trims these: only the printable check refuses them.
+                                       ({"host": "\x01examplestore.test"}, "unregistrable_domain"),
+                                       ({"host": "examplestore.test\n"}, "unregistrable_domain"),
                                        ({"owner_go_ref": "9999-99-99T99:99Z owner thread"}, "owner_go_not_a_message"),
                                        ({"actor": "admin_key"}, "not_a_person"), ({"actor_email": "x"}, "not_a_person"),
                                        ({"reason": "TODO"}, "reason_not_typed"), ({"owner_go_ref": "go-1"}, "owner_go_not_a_message")])
