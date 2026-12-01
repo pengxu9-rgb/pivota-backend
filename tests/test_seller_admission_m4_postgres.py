@@ -223,6 +223,33 @@ async def test_checkout_live_read_covers_a_connected_merchants_store_domain(pg):
     assert MERCHANT in snap.merchant_records and OTHER_MERCHANT not in snap.merchant_records
 
 
+async def test_a_check_cut_short_inside_a_transaction_leaves_the_transaction_usable(pg, monkeypatch):
+    """Prepare checks inside a REPEATABLE READ READ ONLY transaction. A read cancelled on that connection would abort
+    it, so the check's read has its own; so does the refresh behind it."""
+    import time
+
+    from services.seller_admission import exclusion_check as sx
+
+    async def _slow(ref, brands, db):
+        await db.fetch_val("SELECT pg_sleep(5)")
+
+    async def _slow_load(db=None):
+        await db.fetch_val("SELECT pg_sleep(1)")
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(sx, "_checkout_live_record", _slow)
+    monkeypatch.setattr(sx, "load_snapshot", _slow_load)
+    async with pg.transaction():
+        await pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        started = time.perf_counter()
+        with pytest.raises(sx.SellerRefused) as refused:
+            await sx.require_seller_not_excluded(domain=OTHER, surface="t", db=pg)
+        assert refused.value.code == "seller_check_unavailable"
+        assert await pg.fetch_val("SELECT 1") == 1
+        assert time.perf_counter() - started < 0.9, "nothing of the check's holds the request's connection"
+    await sx._STATE.refresh
+
+
 # ── seeds ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 

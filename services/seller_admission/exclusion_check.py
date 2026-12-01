@@ -94,6 +94,7 @@ checkout_unavailable.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import time
@@ -349,6 +350,13 @@ def cached_snapshot() -> Optional[ExclusionSnapshot]:
     return _STATE.snapshot
 
 
+def _own_task(coro: Any) -> "asyncio.Task":
+    """`coro` as a task in an EMPTY context, so it takes its own pooled connection. `databases` keeps a request's
+    connection in a context variable, which a plain task inherits: a bounded read cut short on that connection would
+    abort the transaction the request may be in (prepare's is one), and a refresh would hold it past the request."""
+    return asyncio.get_running_loop().create_task(coro, context=contextvars.Context())
+
+
 async def _refresh(state: _State, db: Any) -> None:
     started = time.monotonic()
     try:
@@ -372,7 +380,7 @@ def _start_refresh(db: Any) -> Optional["asyncio.Task"]:
         return task
     if state.last_failed_at is not None and time.monotonic() - state.last_failed_at < SNAPSHOT_RETRY_SECONDS:
         return None
-    state.refresh = loop.create_task(_refresh(state, db))
+    state.refresh = _own_task(_refresh(state, db))
     return state.refresh
 
 
@@ -484,7 +492,7 @@ async def excluded_verdicts(refs: Sequence[SellerRef], *, surface: str, db: Any 
             missing.append(key)
     if missing:
         try:
-            ids = await asyncio.wait_for(_live_record_ids(missing, db), timeout=timeout)
+            ids = await asyncio.wait_for(_own_task(_live_record_ids(missing, db)), timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - display fails open (Amendment 3 item 6)
             _count("display_unreadable", len(missing), surface=surface, error=type(exc).__name__)
             for key in missing:
@@ -772,7 +780,7 @@ async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[Bra
     if snap is None or snap.age() >= SNAPSHOT_REFRESH_AHEAD_SECONDS:
         _start_refresh(db)
     try:
-        rid = await asyncio.wait_for(_checkout_live_record(ref, brands, db), timeout=timeout)
+        rid = await asyncio.wait_for(_own_task(_checkout_live_record(ref, brands, db)), timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - the snapshot decides, else this one request is refused
         snap = _STATE.snapshot
         if _usable(snap):
