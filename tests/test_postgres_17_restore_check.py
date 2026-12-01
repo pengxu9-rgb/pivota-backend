@@ -138,6 +138,18 @@ def test_every_listed_module_is_a_gate_file_of_this_checkout_listed_once_with_a_
     assert set(files) <= set(check.plan(ROOT))
 
 
+def test_the_list_reads_every_line_and_skips_only_comments_and_blanks():
+    text = "# a | b\n\n  # c | d\ntests/test_a_postgres.py | why | more\n tests/test_b_postgres.py  |  x \n"
+    assert check.read_list(text) == (("tests/test_a_postgres.py", "why | more"), ("tests/test_b_postgres.py", "x"))
+
+
+@pytest.mark.parametrize("bad", ["tests/test_a_postgres.py", "tests/test_a_postgres.py |", "| why", "a | b\na | c", "", "# a | b",
+                                 "a | b\ntests/test_c_postgres.py\nd | e", "a | b\nc |", "a | b\n| why"])
+def test_a_list_that_could_drop_a_module_is_an_error(bad):
+    with pytest.raises(ValueError):
+        check.read_list(bad)
+
+
 def test_a_listed_module_that_is_gone_is_an_error_by_name(tmp_path, capsys):
     repo = _repo(tmp_path)
     gone = check.LISTED[3][0]

@@ -4,9 +4,10 @@ The Postgres Dialect Gate runs every tests/test_*_postgres.py on postgres:15; pr
 the sandbox are PostgreSQL 17. This runs the modules where the server's major version decides the
 answer (dump and restore, the migration runner and boot DDL, triggers, down files) on 17.
 
-    plan      the files to run: LISTED below, every gate file that names pg_dump or pg_restore, and
-              every ADR-033 admission module (ADMISSION_GLOB; none is on main yet). A LISTED file that
-              is gone is an error, so a rename cannot drop a module silently.
+    plan      the files to run: those listed in postgres_17_restore_modules.txt, every gate file that
+              names pg_dump or pg_restore, and every ADR-033 admission module (ADMISSION_GLOB; none is
+              on main yet). A listed file that is gone is an error, so a rename cannot drop a module
+              silently.
     versions  the server, pg_dump, pg_restore and psql must all be the wanted major; prints each.
     verify    the JUnit of the run: no failure, no error, no skip, and at least one executed test in
               every planned module; prints the count of each.
@@ -31,32 +32,27 @@ ADMISSION_GLOB = "tests/test_seller_*admission*_postgres.py"
 DUMP_WORDS = re.compile(r"\bpg_(?:dump|restore)\b")
 TOOLS = ("pg_dump", "pg_restore", "psql")
 
-#: (file, why it is here). Keep it short: a module earns a line when a server major could change its answer.
-LISTED: Tuple[Tuple[str, str], ...] = (
-    # dump, restore, copy
-    ("tests/test_sandbox_schema_apply_postgres.py", "real pg_dump of one database restored into another, dumps compared"),
-    ("tests/test_sandbox_catalog_copy_postgres.py", "rows, sequences and locks of an export and its import"),
-    ("tests/test_sandbox_catalog_export_role_postgres.py", "the export role's grants; its large-object checks exist on 17 only"),
-    # the migration runner and the boot's DDL
-    ("tests/test_sql_migrations_runner_postgres.py", "the db/migrations runner: transactions, CONCURRENTLY, ledger"),
-    ("tests/test_startup_ddl_race_postgres.py", "first boot on an empty database; the race was seen on 17"),
-    ("tests/test_schema_guard_boot_ddl_lock_postgres.py", "boot DDL: guards read the catalog, heals rebuild what the bare DDL built"),
-    ("tests/test_schema_guard_boot_lock_postgres.py", "boot column heals and their lock_timeout"),
-    ("tests/test_schema_guard_reap_audit_tables_postgres.py", "self-heal of the audit tables when a neighbouring statement fails"),
-    # triggers
-    ("tests/test_a2a_rail_decline_close_postgres.py", "296 up and down; pg_trigger state, append-only audit"),
-    ("tests/test_offer_price_checked_at_postgres.py", "246's trigger, and the boot heal that installs the same one"),
-    ("tests/test_catalog_products_own_name_norm_postgres.py", "260's trigger and its pg_trgm index"),
-    ("tests/test_drain_structured_image_gallery_postgres.py", "138's content-change trigger under the real upserts"),
-    ("tests/test_gmv_rollup_stale_day_sweep_postgres.py", "the production updated_at trigger; 237 up and down"),
-    # up and down files
-    ("tests/test_deal_lane_storage_postgres.py", "275 and 276 up and down, against create_all"),
-    ("tests/test_shop_account_links_storage_postgres.py", "277 up and down, against create_all"),
-    ("tests/test_admin_merchant_is_test_postgres.py", "282 up and down, and the boot heal"),
-    ("tests/test_agent_pdp_view_market_prices_postgres.py", "the market price columns' down file"),
-    ("tests/test_catalog_products_category_path_index_postgres.py", "243 up, down and again; the planner serves its index"),
-    ("tests/test_intake_identity_barcode_lookup_postgres.py", "262's partial index up, down and again"),
-)
+LIST_FILE = Path(__file__).resolve().with_name("postgres_17_restore_modules.txt")
+
+
+def read_list(text: str) -> Tuple[Tuple[str, str], ...]:
+    """(file, why it is here) of every line that is not blank or a comment. A line that is not
+    `<file> | <why>`, a file listed twice and an empty list are errors: none may drop a module silently."""
+    listed = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        file, sep, why = (part.strip() for part in line.partition("|"))
+        if not (file and sep and why):
+            raise ValueError(f"line {n} is not `<file> | <why>`: {line!r}")
+        listed.append((file, why))
+    files = [f for f, _ in listed]
+    if not files or len(set(files)) != len(files):
+        raise ValueError("the list is empty or names a file twice")
+    return tuple(listed)
+
+
+LISTED = read_list(LIST_FILE.read_text(encoding="utf-8"))
 
 
 def plan(root: Path) -> List[str]:

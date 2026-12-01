@@ -3,7 +3,7 @@ name: Postgres 17 Restore Check
 # WHY. The Postgres Dialect Gate runs on postgres:15; production, staging and the sandbox are
 # PostgreSQL 17 (infra/gcp/bootstrap_env.sh). A dump, a restore, a trigger or a down file can behave
 # differently between majors, so the modules where that matters also run here, on 17, with pg_dump,
-# pg_restore and psql 17. scripts/postgres_17_restore_check.py holds the list and says why each is on it;
+# pg_restore and psql 17. scripts/postgres_17_restore_modules.txt lists them and says why each is there;
 # an ADR-033 admission module, or any gate file that names pg_dump or pg_restore, joins by itself.
 #
 # THIS IS NOT A REQUIRED CHECK, AND THAT IS WIRED, NOT ASSUMED:
