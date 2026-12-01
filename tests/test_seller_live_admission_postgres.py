@@ -785,6 +785,21 @@ async def test_a_row_inserted_held_is_held_at_the_wall_clock_whatever_time_is_se
     assert before - timedelta(seconds=5) <= held_at <= _now() + timedelta(seconds=5)
 
 
+@pytest.mark.parametrize("sent", [datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2036, 1, 1, tzinfo=timezone.utc), None])
+async def test_a_clear_is_timed_by_the_wall_clock_whatever_time_is_sent(db, sent):
+    """A clear written with a future time would clear holds that do not exist yet; one timed by its transaction's start
+    would miss a hold committed while it waited for the seller's lock."""
+    async with db.transaction():
+        started = await db.fetch_val("SELECT now()")
+        await asyncio.sleep(0.05)
+        cols, vals = ("", "") if sent is None else (", cleared_at", ", :at")
+        cleared = await db.fetch_val(
+            f"INSERT INTO seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref{cols}) "
+            f"VALUES (:d, 'person-1', 'p@example.test', :r, :g{vals}) RETURNING cleared_at",
+            {"d": DOMAIN, "r": _WHY, "g": _GO, **({} if sent is None else {"at": sent})})
+        assert started < cleared <= await db.fetch_val("SELECT clock_timestamp()")
+
+
 async def test_a_clear_waits_for_a_hold_of_the_same_seller_and_does_not_undo_it(db):
     import asyncpg
 
