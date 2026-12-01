@@ -117,7 +117,8 @@ def test_the_model_and_migration_declare_the_same_tables():
 
 def test_ttl_is_capped_at_ninety_days_and_the_token_carries_jti_and_generation():
     assert collector.MAX_TOKEN_TTL_DAYS == 90
-    now = datetime(2026, 9, 4, tzinfo=timezone.utc)
+    # Issued now (whole seconds, as `exp` is): the verify below reads the real clock, so a fixed date would expire.
+    now = datetime.now(timezone.utc).replace(microsecond=0)
     issued = _issue(ttl_days=400, now=now, store_token_version=3)
     claims = collector.verify_web_collector_token(issued["token"], request_origin=ORIGIN)
     assert claims["exp"] == int((now + timedelta(days=90)).timestamp())

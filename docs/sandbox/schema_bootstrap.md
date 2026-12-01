@@ -65,8 +65,9 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   above refuses a session where `transaction_read_only` is not on. That stops the dump's OWN sessions from
   writing rows, CREATE or ALTER. It is not a property of the credential: a client that connects with it
   can `BEGIN READ WRITE`, which is why the check refuses every privilege that could change state.
-  **Accepted trade-off: `lo_create`.** A READ ONLY transaction still allows it (measured on PG15; not yet
-  measured on 17), and PUBLIC may EXECUTE it, so any prod role can create a large object. The dump's SQL is
+  **Accepted trade-off: `lo_create`.** A READ ONLY transaction still allows it on PG15 (measured;
+  `test_lo_create_in_the_dumps_session` pins what each major does), a credential can BEGIN READ WRITE on
+  any, and PUBLIC may EXECUTE it, so any prod role can create a large object. The dump's SQL is
   fixed and never calls it. Closing it is a prod-wide `REVOKE EXECUTE ON FUNCTION lo_create(oid),
   lo_creat(integer), lo_from_bytea(oid, bytea) FROM PUBLIC`, a prod change with its own gate and go,
   not part of this job. The sandbox side counts large objects in its audit (any owner: must be 0).
