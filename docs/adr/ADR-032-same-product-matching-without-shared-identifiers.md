@@ -4,6 +4,35 @@
 
 **Decision owner:** Founder. **Runtime owners:** the backend owner (identity engine, records, evaluation), the gateway owner (lane field mapping, request-time lookup).
 
+## Amendment 3 (owner, 2026-12-01): matching a granted feed in advance
+
+*Decided by the owner on 2026-12-01; this ADR stays Proposed. Where it conflicts with the amendments or the text below, this amendment governs. ADR-031 Amendment 3 lists which points are the owner's; the rest carries them out. Companions: ADR-031 Amendment 3, ADR-033 Amendment 4, ADR-034 Amendment 3.*
+
+1. **A granted feed counts as a source Pivota may store,** for M3, M4, M7 and M9, only as far as its terms record says (ADR-031 Amendment 3, item 4). Without `derive` the listing is matched in memory, as a door's is.
+2. **The same cascade, with no buyer waiting:** the exact tiers, typed agreement, and stage D's two models with the image gate (Amendment 1, items 1 and 2; Amendment 2, item 2 for the models). Every veto that needs no price runs before every stage. Nothing is loosened because the source is a feed. Each stage's `auto` opens only by an owner decision.
+3. **Who filled a field (M3).**
+   - In a seller's own feed, a title, a structured option and a validated identifier are the seller's and strong, unless the manifest, an extension or the terms record says one was inferred, added or translated. In a platform-wide feed they are weak unless its record says the seller entered them.
+   - **Brand** is not a field of the record the specification defines today. It is read from a brand field where an extension gives one the seller filled; else from the title, through the alias table, when it holds exactly one brand name as whole tokens; else, when the title names no brand and the seller is admitted as `brand_own` for one brand only, it is that brand. Otherwise it is unknown, and the record is not kept.
+4. **Result.** `confirmed` and `likely` are as Amendment 1 item 1 defines them, both images included. A pair the exact tiers or typed agreement accept is `confirmed` on the same conditions and `likely` otherwise. Every result made in advance is **price pending**, because the copy holds no price: it serves nothing until item 7 has run the price veto on the door's answer.
+5. **Hubs (M2).** A granted feed is not a hub and not a provisional anchor. Its listings attach to a hub from another storable source.
+6. **The membership** is recorded as M7 says, with the source, the feed, the snapshot time and the fingerprint. It attaches to an identity that exists and mints none (ADR-011 R1).
+   - A listing held through a feed and through a door is **one pointer with one decision per source.** Withdrawing a source removes only its own decision. A veto or a cannot-link from either binds both. Where both are in force, the weaker label is served.
+   - A changed input fingerprint moves the feed's decision to `needs_recheck`, and it finds nothing until it is judged again. A record that leaves the feed keeps its decision, unused, while `after` and the grant allow.
+   - A pointer its door fails to resolve three times running (a starting value) goes to `needs_recheck`. It is not withdrawn: a stable id does not promise availability.
+7. **Checked again in the request.** Before a feed-matched offer is shown, the gateway passes the door's answer to the backend, which compares it in memory with what was judged. No model is called. A request can keep a result or lower it, never raise it.
+   - The price veto runs on the door's price, against the same-size price M5 uses, with the size the judgement recorded for that variant where the door gives none. Passing it settles "price pending". A price or a currency that cannot be compared, or no recorded size either: not shown.
+   - The other vetoes of M5 and M6 run again on the door's values.
+   - A filled conflict on the variant id, the brand (read as item 3 says), the normalised title core, or a variant field the judgement relied on: not shown, and `needs_recheck`.
+   - A required variant field (M3) that the door does not give, or a main image other than the judged one: `likely` at most. An identifier the door does not show lowers nothing.
+   - A comparison that cannot run: not shown.
+8. **Safeguards.** Amendment 1 item 3 applies, with each feed source counted as its own lane: one confirmed wrong item drops that source's `confirmed` to `likely`.
+9. **What the pointer record needs when this is built.** Built for a store's door, it allows one source, one stage, one decision per pair, digits-only 20-character store ids, and a fingerprint of the door's inputs. A feed needs its own values, one row per source, opaque ids of any form, `needs_recheck`, the snapshot time, and a fingerprint marked as the feed's, so that a door read does not make it stale.
+10. **Switch.** `IDENTITY_FEED_MATCH` (off, shadow, propose, auto), in the backend. `shadow` judges and records only counts. It is above `off` only while ADR-031's `FEED_LANE` is `on` and M11's five items have landed.
+11. **Text this amendment overrides,** for a granted feed only:
+    - M3's and M4's "listings Pivota may store", read through item 1;
+    - M2's "a feed" among the sources of a hub (item 5);
+    - for the price checks alone, which run before the offer is shown instead (item 7): M5's "vetoes run before every stage and again before a write"; stage A's "every veto and hold of `cmss.v4`", for its price, unpinned-offer and price-currency holds; Amendment 1 item 1's "every veto of M5 and M6" and "a veto that cannot run means the candidate is not shown"; and Amendment 1 item 2's "vetoes still run before every acceptance". An accepted match serves nothing until they have run.
+
 ## Amendment 2 (owner, 2026-11-29): shadow first, and the two models
 
 *Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*
