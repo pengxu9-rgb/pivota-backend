@@ -4,6 +4,19 @@
 
 **Decision owner:** Founder. **Runtime owners:** the gateway owner (request-time lanes, the price cache), the backend owner (identity, seller facts, records, scheduled lanes).
 
+## Amendment 2 (owner, 2026-11-29): the switch condition and the first sources
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-032 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*
+
+1. **When `LIVE_LANE_SERVE` may be `on`.** Only while ADR-032's `IDENTITY_REQUEST_JUDGE` is on (which needs `IDENTITY_LANE_INTAKE` on, ADR-032 Amendment 1 item 9), and ADR-033's `SELLER_ADMISSION_AGENT` and `SELLER_EXCLUSION` are on.
+   - This replaces Amendment 1 item 2's condition that `SELLER_ADMISSION` be at `enforce_new` or above (ADR-033 Amendment 2).
+   - Amendment 1 item 1's second condition now reads: its seller has a served tier, or passes the admission checks in the request (ADR-033 Amendment 2, item 1).
+2. **The first sources are Shopify's:** the Global Catalog, and Shopify stores' own doors.
+   - A listing a lane returns goes to a model vendor only where its source's terms allow it. Today only Shopify's do, by its written answer to the owner of 26 November; no other platform's terms have been read for this.
+   - A lane listing from another platform, or from a non-Shopify door, therefore cannot be judged in the request, and is not shown live. Stored offers are not affected.
+   - Each further source is added when its terms allow it.
+3. **Unchanged from Amendment 1:** reads ship only after lane reads have their own egress; the 5-second budget; D5's caps; the storage rule; and a seller the Global Catalog returns is used only through its own door, with nothing from the catalog kept until open dependency 1 is answered (item 8).
+
 ## Amendment 1 (owner, 2026-11-26): live search serves in the same answer
 
 *Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-030 Amendment 2, ADR-032 Amendment 1, ADR-033 Amendment 1, ADR-034 Amendment 1.*
