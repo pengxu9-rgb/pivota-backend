@@ -239,13 +239,19 @@ def test_a_marketplace_host_is_refused_whatever_its_tier_and_nothing_is_written(
 
 
 def test_a_served_tier_is_shown_and_writes_nothing():
-    for checks in (PASS, FAIL, UNREADABLE):
+    for checks in (PASS, UNREADABLE):
         assert aa.decide_live(SERVED, marketplace=False, checks=checks) == aa.Decision(
             "none", True, "established", "served_tier")
 
 
+@pytest.mark.parametrize("may", [SERVED, SERVED_AGENT], ids=["person", "agent"])
+def test_a_served_tier_is_not_shown_when_a_live_check_of_this_call_fails_and_nothing_is_written(may):
+    assert aa.decide_live(may, marketplace=False, checks=FAIL) == aa.Decision("none", False, may.tier, "live_check_failed")
+
+
 def test_first_seen_runs_the_live_checks():
-    """The owner's decision (2026-11-29): a failed or unreadable live check is refused and nothing is written."""
+    """A failed live check is refused and nothing is written (owner, 2026-11-29); an unreadable one is treated the same
+    here, which the owner has not decided yet."""
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=PASS) == aa.Decision(
         "admit", True, "verified_retailer", "live_checks_passed")
     assert aa.decide_live(NOT_SERVED, marketplace=False, checks=FAIL) == aa.Decision(

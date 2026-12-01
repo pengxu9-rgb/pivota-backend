@@ -555,7 +555,11 @@ async def test_an_agent_row_is_refused_while_a_withdrawn_or_held_row_of_its_key_
     with pytest.raises(Exception) as caught:
         await _insert(db, _agent_row(origin="coverage_gap_check") if state == "withdrawn" else _agent_row())
     assert "withdrawn or is held" in str(caught.value)
-    await _insert(db, _agent_row(market="SG"))  # another key is free
+    for other in ({"market": "SG"}, {"brand_key": "brand beta"}):  # the whole seller (owner, 2026-12-01)
+        with pytest.raises(Exception) as caught:
+            await _insert(db, _agent_row(**other))
+        assert "withdrawn or is held" in str(caught.value)
+    await _insert(db, _agent_row(selling_domain="otherstore.test"))  # another seller is free
     if state == "withdrawn":
         await _insert(db, _person_row())  # a person can still insert
 
@@ -564,8 +568,10 @@ async def test_an_agent_row_is_refused_while_a_withdrawn_or_held_row_of_its_key_
     ({"brand_key": "*", "market": "*", "tier": "established"}, True),
     ({"brand_key": KEY, "market": "*", "tier": "established"}, True),
     ({"brand_key": "*", "market": "US", "tier": "established"}, True),
-    ({"brand_key": "brand beta", "market": "US"}, False),
-    ({"brand_key": KEY, "market": "SG"}, False),
+    ({"brand_key": "brand beta", "market": "US"}, True),
+    ({"brand_key": KEY, "market": "SG"}, True),
+    ({"brand_key": "brand beta", "market": "SG"}, True),
+    ({"selling_domain": "otherstore.test"}, False),
     ({"brand_key": "*", "market": "*", "tier": "excluded"}, False),  # a lifted exclusion lets the seller back
 ])
 async def test_a_covering_withdrawn_row_stops_an_agent_and_a_lifted_exclusion_does_not(db, covering, blocks):
@@ -585,6 +591,58 @@ async def test_a_covering_held_row_stops_an_agent(db):
     with pytest.raises(Exception) as caught:
         await _insert(db, _agent_row())
     assert "withdrawn or is held" in str(caught.value)
+
+
+@pytest.mark.parametrize("how", ["held", "withdrawn"])
+async def test_a_hold_or_withdrawal_of_one_brand_stops_the_whole_seller_for_agents_and_not_a_person(db, how):
+    """The owner, 2026-12-01: "Hold whole seller". An agent row of another brand stays in the table and is not shown; a
+    person lifts brand by brand."""
+    other = await _insert(db, _agent_row(brand_key="brand beta", market="SG"))
+    ask = "SELECT show, reason FROM public.seller_may_show(:d, :b, :m, NULL)"
+
+    async def show(b, m):
+        row = dict(await db.fetch_one(ask, {"d": DOMAIN, "b": b, "m": m}))
+        return row["show"], row["reason"]
+
+    assert await show("brand beta", "SG") == (True, "served_tier")
+    down = await _insert(db, _agent_row())
+    if how == "held":
+        await db.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'agent', held_reason = 'r' WHERE id = :i", {"i": down})
+    else:
+        await db.execute("UPDATE seller_admissions SET withdrawn_at = now(), withdrawn_by = 'agent:full_checks', "
+                         "withdraw_reason = 'r' WHERE id = :i", {"i": down})
+    assert await show("brand beta", "SG") == (False, how)  # the agent's row of another brand and market
+    assert await show("brand gamma", "US") == (False, how)  # a brand nobody has a row for: a stop, not a first seen
+    await _insert(db, _person_row(brand_key="brand gamma"))
+    assert await show("brand gamma", "US") == (True, "served_tier")  # a person, for that brand
+    assert await show("brand beta", "SG") == (False, how)  # and for no other
+    assert (await _row(db, other))["withdrawn_at"] is None
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row(brand_key="brand gamma", market="SG"))
+
+
+async def test_a_hold_of_one_brand_and_an_agent_insert_of_another_are_ordered_by_the_sellers_lock(db):
+    """A holds brand alpha and has not committed; B's agent insert of brand beta waits for it and is then refused."""
+    import asyncpg
+
+    row = await _insert(db, _agent_row())
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    a, b = await asyncpg.connect(url), await asyncpg.connect(url)
+    try:
+        tx = a.transaction()
+        await tx.start()
+        await a.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = $1", row)
+        insert = asyncio.ensure_future(b.execute(
+            "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, expires_at) "
+            "VALUES ($1, 'brand beta', 'SG', 'verified_retailer', 'lane_request', 'live', now() + interval '1 hour')", DOMAIN))
+        await asyncio.sleep(0.2)
+        assert not insert.done()
+        await tx.commit()
+        with pytest.raises(asyncpg.PostgresError, match="withdrawn or is held"):
+            await insert
+    finally:
+        await a.close()
+        await b.close()
 
 
 async def test_a_lapsed_agent_row_does_not_keep_the_seller_down(db):
@@ -787,7 +845,9 @@ async def test_on_admits_with_a_24_hour_expiry_and_a_token_then_serves_it(writes
         "store_answered", "currency", "brand_listed", "brand_in_stock", "not_quarantined", "not_test_merchant",
         "brand_list", "not_excluded"]
     assert {e["check"]: e["source"] for e in _evidence(row)}["brand_list"] == "brand_list.not_published"
-    again = await live(currency="EUR")  # served now: this request's checks no longer decide
+    again = await live(currency="EUR")  # served now, and a live check of THIS call fails: not shown, the row stands
+    assert (again["show"], again["reason"], again["written"]) == (False, "live_check_failed", False)
+    again = await live()
     assert (again["show"], again["reason"], again["written"]) == (True, "served_tier", False)
     assert "decision_token" not in again
     assert len(await _agent_rows(writes)) == 1
@@ -993,6 +1053,31 @@ async def test_a_seller_the_gate_legitimately_knows_nothing_of_is_still_admitted
                                   {"d": DOMAIN, "b": KEY}) == "no_served_tier"
     out = await live()
     assert (out["show"], out["reason"], out["written"]) == (True, "live_checks_passed", True)
+
+
+@pytest.mark.parametrize("spelling", ["Brand Alpha.", "Brand Alpha!", "Brand-Alpha", "Brand Alpha Official", "Brand Beta"])
+@pytest.mark.parametrize("mode", ["on", "report"])
+async def test_a_held_seller_is_not_shown_under_another_spelling_of_the_brand(writes, spelling, mode):
+    await _insert(writes, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    from services.seller_admission import agent_admission as aa
+
+    out = await aa.run_live_admission(mode=mode, seller_host=HOST, brand=spelling, market="US", facts=facts())
+    answer = out["would"] if mode == "report" else out
+    assert (answer["show"], answer["reason"], out["written"]) == (False, "held", False)
+    assert await _count(writes) == 1
+
+
+@pytest.mark.parametrize("row", ["person", "agent"])
+async def test_a_served_seller_is_not_shown_when_a_live_check_of_this_call_fails_and_its_record_stands(writes, row):
+    rid = await _insert(writes, _person_row() if row == "person" else _agent_row())
+    before = await _row(writes, rid)
+    for over in ({"currency": "SGD"}, {"brand_in_stock": False}, {"store_answered": False}):
+        out = await live(**over)
+        assert (out["show"], out["reason"], out["written"]) == (False, "live_check_failed", False), over
+    out = await live(currency=None)  # unreadable: unchanged
+    assert (out["show"], out["reason"]) == (True, "served_tier")
+    assert await _row(writes, rid) == before
+    assert (await live())["show"] is True
 
 
 async def test_full_checks_move_it_to_30_days_from_the_decision(writes):
@@ -1344,7 +1429,7 @@ async def test_the_writers_transaction_carries_the_agent_mark(writes):
 
 async def test_a_served_person_tier_is_shown_and_nothing_is_written(writes):
     await _insert(writes, _person_row(tier="established", brand_key="*", market="*"))
-    out = await live(currency="EUR")
+    out = await live()
     assert (out["show"], out["tier"], out["reason"], out["written"]) == (True, "established", "served_tier", False)
     assert await _agent_rows(writes) == []
 

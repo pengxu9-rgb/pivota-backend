@@ -288,7 +288,7 @@ async def test_an_agent_row_is_refused_under_every_path(session, domain, constra
 
 
 @pytest.mark.parametrize("domain,market", [("unknown.test", "US"), ("lifted.test", "US"), ("alapsed.test", "US"),
-                                           ("withdrawn.test", "CA")])
+                                           ("alive.test", "CA")])
 async def test_an_agent_row_that_may_be_stored_is_stored_in_the_real_table_under_every_path(session, domain, market):
     before = await session.fetchval("SELECT count(*) FROM public.seller_admissions")
     point = session.transaction()
@@ -296,6 +296,11 @@ async def test_an_agent_row_that_may_be_stored_is_stored_in_the_real_table_under
     await session.execute(_AGENT, domain, market)
     assert await session.fetchval("SELECT count(*) FROM public.seller_admissions") == before + 1
     await point.rollback()
+
+
+@pytest.mark.parametrize("domain", ["withdrawn.test", "held.test", "aheld.test", "awithdrawn.test"])
+async def test_an_agent_row_of_another_market_of_a_stopped_seller_is_refused_under_every_path(session, domain):
+    await _refused(session, "seller_admissions_agent_after_withdrawn_or_held", _AGENT, domain, "CA")
 
 
 async def test_an_agent_row_at_full_is_refused_under_every_path(session):

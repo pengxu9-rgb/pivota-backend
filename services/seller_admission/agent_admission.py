@@ -13,11 +13,14 @@ lane's own, in the order Amendment 1 and 2 give:
                                                    write already refuses those hosts): never shown live, whatever its
                                                    tier, while a person's own record of it keeps serving elsewhere
     5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written (but an
-                                                   agent's row is not shown while agent writes are not permitted)
+                                                   agent's row is not shown while agent writes are not permitted, and
+                                                   nobody's is when a live check of THIS call fails)
     6    this request's live checks                all pass: admitted, a `verified_retailer` row written at once
                                                    (checks_stage 'live', expires decided_at + LIVE_STAGE_TTL);
                                                    one FAILS or cannot be read: LIVE_CHECK_FAIL_ACTION decides.
-                                                   'refuse' (the owner's decision, 2026-11-29, and the default):
+                                                   'refuse' (the owner's decision of 2026-11-29 for a check that
+                                                   FAILS; one that cannot be read is treated the same here, which the
+                                                   owner has not decided yet; and the default):
                                                    refused in the answer, NO row written, like a marketplace host.
                                                    'hold' (kept so the constant can be switched in code): a held row
                                                    naming the failing or unreadable checks. Not shown either way.
@@ -36,7 +39,8 @@ lane's own, in the order Amendment 1 and 2 give:
   where a brand publishes no list. When a store of brand lists exists, this check must read it.
 
   A held or withdrawn row is never shown, even when the live checks pass again (Amendment 2 item 1): the writer never
-  gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one covering it stands.
+  gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one of the same seller, of any
+  brand and market, stands (owner, 2026-12-01: the whole seller, so a brand's spelling is no way round it).
 
 THE FULL CHECKS (S3's published legal identity, contact details, shipping and returns policies) are reported by the
 gateway after the answer, with the DECISION TOKEN the admission answered (only its sha256 is stored; a call without
@@ -469,6 +473,10 @@ def decide_live(may: MayShow, *, marketplace: bool, checks: CheckOutcome) -> Dec
         # Refused in the answer only: a held row would hide a person's own record of the seller everywhere.
         return Decision(ACTION_NONE, False, "unverified", "marketplace_host")
     if may.reason == "served_tier":
+        if checks.result == RESULT_FAIL:
+            # A live fact given in THIS call failed: not shown in this answer, whoever admitted the seller. The record
+            # stands and nothing is written.
+            return Decision(ACTION_NONE, False, may.tier, "live_check_failed")
         if may.show and may.tier in SERVED_TIERS:
             return Decision(ACTION_NONE, True, may.tier, "served_tier")
         return Decision(ACTION_NONE, False, "unverified", "unknown_decision")

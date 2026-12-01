@@ -41,8 +41,9 @@
 -- covered merchant ids (the key of a seller with no domain),
 -- so moving a withdrawn row's key cannot let a refused agent insert through.
 --
--- WITHDRAWN OR HELD STAYS DOWN (Amendment 2 item 1): an agent row is refused while any row COVERING its key (the
--- same selling domain; its brand key or '*'; its market or '*') is held, or withdrawn in a way that stays down
+-- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
+-- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
+-- and market, is held, or withdrawn in a way that stays down
 -- (seller_admission_withdrawal_stays_down: not a lifted exclusion, and not an agent row that only lapsed,
 -- withdrawn_by 'agent:expired'), or while a live exclusion covers it (303's seller_exclusion_for_row). A person can
 -- still insert. The insert takes a transaction advisory lock on the selling domain, and so does an update that sets
@@ -342,8 +343,6 @@ BEGIN
         IF EXISTS (
             SELECT 1 FROM public.seller_admissions a
             WHERE a.selling_domain = NEW.selling_domain
-              AND a.brand_key IN (NEW.brand_key, '*')
-              AND a.market IN (NEW.market, '*')
               AND ((a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by))
                    OR (a.withdrawn_at IS NULL AND a.held_at IS NOT NULL))
         ) THEN
@@ -379,7 +378,11 @@ CREATE TRIGGER seller_admissions_guard_insert
 --                     older served row does not)                                     (true,  its tier, 'served_tier')
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
 --                                                                                     (false, the withdrawn record's tier, 'withdrawn')
---   8 otherwise                                                                       (false, 'unverified', 'no_served_tier')
+--   8 whole seller    a record of another brand or market of the same domain is held, or withdrawn in a way that
+--                     stays down: no agent may admit the seller, and an AGENT's served row (6) does not count while it
+--                     stands. A PERSON's served row still does: a person lifts it brand by brand
+--                                                                                     (false, that record's tier, 'held' or 'withdrawn')
+--   9 otherwise                                                                       (false, 'unverified', 'no_served_tier')
 -- "Covering": the same seller (domain, else merchant id), the brand key or the wildcard, the market or the
 -- wildcard. Several records: the lowest id, so the answer never depends on a plan. The S5 marketplace rule is
 -- not here: S5 keeps an established marketplace seller served from stored rows, and only the live lane refuses a
@@ -401,6 +404,10 @@ DECLARE
     v_wtier text;
     v_worigin text;
     v_withdrawn timestamptz;
+    v_block_id bigint;
+    v_block_tier text;
+    v_block_reason text;
+    v_block_origin text;
 BEGIN
     v_id := public.seller_exclusion_for_row(p_selling_domain, p_brand_key, p_market, v_merchant);
     IF v_id IS NOT NULL THEN
@@ -441,9 +448,19 @@ BEGIN
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
     ORDER BY a.withdrawn_at DESC, a.id DESC LIMIT 1;
 
+    -- The whole seller: a hold or a withdrawal that stays down, of any brand and market of this domain, held first.
+    SELECT a.id, a.tier, CASE WHEN a.withdrawn_at IS NULL THEN 'held' ELSE 'withdrawn' END, a.origin
+    INTO v_block_id, v_block_tier, v_block_reason, v_block_origin
+    FROM public.seller_admissions a
+    WHERE a.selling_domain = v_domain
+      AND ((a.withdrawn_at IS NULL AND a.held_at IS NOT NULL)
+           OR (a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)))
+    ORDER BY a.withdrawn_at IS NOT NULL, a.id LIMIT 1;
+
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
     FROM public.seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
+      AND (a.origin = 'person' OR v_block_id IS NULL)
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
       AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
       AND (v_withdrawn IS NULL OR coalesce(a.decided_at, a.created_at) > v_withdrawn)
@@ -457,6 +474,10 @@ BEGIN
     END IF;
     IF v_withdrawn IS NOT NULL THEN
         RETURN QUERY SELECT false, v_wtier, 'withdrawn'::text, v_wid, v_worigin;
+        RETURN;
+    END IF;
+    IF v_block_id IS NOT NULL THEN
+        RETURN QUERY SELECT false, v_block_tier, v_block_reason, v_block_id, v_block_origin;
         RETURN;
     END IF;
 
