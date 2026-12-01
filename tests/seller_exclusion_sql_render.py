@@ -5,14 +5,14 @@ Two kinds of statement:
   LITERAL  a string literal (plain or f-string) in a module, found by AST. Rendered as its constant text, with the
            P4 exclusion fragments (FRAGMENT_NAMES) rendered as "" (what each returns with SELLER_EXCLUSION off: the
            test holds that too), and every other embedded expression as `{<its source>}`, so the rendering is a
-           deterministic picture of the statement's template. A literal counts when it reads one of the three
-           marked tables (TABLES) and names SELECT; its id is its ordinal among those in the file.
+           deterministic picture of the statement's template. A literal counts when it names SELECT and one of the
+           three marked tables or products_cache (TABLES).
   DRIVEN   a statement only a call builds (a composition of fragments): rendered by calling the real code with
            SELLER_EXCLUSION off (`driven_statements`).
 
-tests/fixtures/seller_exclusion_flag_off_sql_v1.json was written by running `python tests/seller_exclusion_sql_render.py
---write <fixture>` against the tree P4 started from (claude/adr033-p3-exclusion-mark, f51f18019), with the site list
-the P4 tree gives (`--sites`). The test renders the same statements in this tree with the switch off and compares.
+tests/fixtures/seller_exclusion_flag_off_sql_v1.json was written from the tree P4 started from (`--dump` run in
+claude/adr033-p3-exclusion-mark, f51f18019): the driven statements are that tree's, and every literal P4 changed was
+found, rendered with the switch off, among that tree's own. The test renders this tree and compares.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Any, Dict, List
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-TABLES = ("external_product_seeds", "catalog_offers", "catalog_products")
+TABLES = ("external_product_seeds", "catalog_offers", "catalog_products", "products_cache")
 FILES = (
     "routes/agent_shop_gateway.py",
     "routes/agent_api.py",
@@ -42,6 +42,7 @@ FRAGMENT_NAMES = (
     "product_exclusion_clause",
     "mark_clause",
     "_offer_exclusion",
+    "_sx_sql",
 )
 
 
@@ -101,13 +102,15 @@ def fragment_sites() -> Dict[str, List[int]]:
     return out
 
 
-def render_sites(sites: Dict[str, List[int]]) -> Dict[str, str]:
-    out = {}
-    for relpath, ordinals in sites.items():
-        lits = _literals(relpath)
-        for i in ordinals:
-            out[f"{relpath}#{i}"] = render_literal(lits[i])
-    return out
+def fragment_texts() -> Dict[str, List[str]]:
+    """Per file, those literals rendered with the switch off, sorted."""
+    return {relpath: sorted(render_literal(_literals(relpath)[i]) for i in ordinals)
+            for relpath, ordinals in fragment_sites().items()}
+
+
+def all_texts() -> Dict[str, List[str]]:
+    """Per file, EVERY such literal rendered (what the base tree holds)."""
+    return {relpath: [render_literal(n) for n in _literals(relpath)] for relpath in FILES}
 
 
 def render_seed_sites(relpath: str):
@@ -209,6 +212,10 @@ async def _driven() -> Dict[str, str]:
 
     out["_truth_cte"] = rc._truth_cte()
 
+    from services import exact_retailer_shades as ers
+
+    out["exact_retailer_shades._SELECT"] = getattr(ers, "_serving_select", lambda: ers._SELECT)()
+
     from services import canonical_sitemap_candidates as csc
 
     for widen in (False, True):
@@ -240,17 +247,20 @@ async def _driven() -> Dict[str, str]:
     return out
 
 
-def render_all(sites: Dict[str, List[int]]) -> Dict[str, str]:
-    return {**render_sites(sites), **driven_statements()}
-
-
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--sites"]:
-        print(json.dumps(fragment_sites(), indent=1, sort_keys=True))
+    # `--dump <file>` in the BASE tree, then `--write <fixture> <that file>` in the P4 tree: every statement P4
+    # changed must be, with the switch off, one of the base tree's own (as many times as it occurs there).
+    if sys.argv[1:2] == ["--dump"]:
+        pathlib.Path(sys.argv[2]).write_text(json.dumps({"literals": all_texts(), "driven": driven_statements()}))
     elif sys.argv[1:2] == ["--write"]:
-        target = pathlib.Path(sys.argv[2])
-        sites = json.loads(pathlib.Path(sys.argv[3]).read_text("utf-8"))
-        target.write_text(json.dumps({"sites": sites, "statements": render_all(sites)}, indent=1, sort_keys=True)
-                          + "\n", "utf-8")
+        base = json.loads(pathlib.Path(sys.argv[3]).read_text("utf-8"))
+        literals: Dict[str, List[str]] = {}
+        for rel, texts in fragment_texts().items():
+            left = list(base["literals"][rel])
+            for text in texts:
+                left.remove(text)  # ValueError: not a statement of the base tree
+            literals[rel] = texts
+        pathlib.Path(sys.argv[2]).write_text(
+            json.dumps({"literals": literals, "driven": base["driven"]}, indent=1, sort_keys=True) + "\n", "utf-8")
     else:
-        raise SystemExit("usage: --sites | --write <fixture> <sites.json>")
+        raise SystemExit("usage: --dump <file> | --write <fixture> <dump>")

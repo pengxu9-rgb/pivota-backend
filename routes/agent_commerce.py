@@ -228,7 +228,10 @@ async def create_commerce_checkout(
     from services.seller_admission import exclusion_check as _sx
 
     try:
-        await _sx.require_seller_not_excluded(merchant_id=body.merchant_id, surface="agent_commerce_checkouts")
+        await _sx.require_seller_not_excluded(
+            merchant_id=body.merchant_id, surface="agent_commerce_checkouts",
+            brands=_sx.connected_item_brands(body.merchant_id, body.items),
+        )
     except _sx.SellerRefused as exc:
         raise _sx.http_exception(exc) from None
 

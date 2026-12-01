@@ -780,47 +780,27 @@ class _Eligibility:
         self.also_accept_domains = also_accept_domains
 
 
-_PRODUCT_BRAND_SQL = "SELECT brand FROM catalog_products WHERE product_key = :product_key"
-
-
 async def _refuse_if_seller_excluded(
     *, merchant_domain: str, market_country: str, product_key: Optional[str] = None,
 ) -> None:
     """ADR-033 P4 (S6 "Exclusion, at use": checkout creation re-checks a person's exclusion on every path):
     `seller_excluded` (409) when a live `excluded` record covers this seller, `seller_check_unavailable` (503) when
-    the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: a bounded live
-    read, then the last-known-good snapshot). Folded into `_refuse_if_merchant_disabled` and `_eligibility`, so
-    every lane that calls either is covered: the A2A purchase (agent_commerce_purchases), the Reap cart-link lane,
-    prepare, resume and the variant lane. Nothing is read with SELLER_EXCLUSION off.
+    the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: one bounded live
+    read, then the last-known-good snapshot). Nothing is read with SELLER_EXCLUSION off.
 
-    The brand: the product's catalog brand, read only when the snapshot holds a brand-scoped record for this
-    domain (so the common case costs no extra read); otherwise none, which matches a wildcard-brand record only."""
+    TWICE ON A LANE. At the merchant gate (folded into `_refuse_if_merchant_disabled` and `_eligibility`, so the A2A
+    purchase, the cart-link lane, prepare, resume and the variant lane all pass it), where only a record for every
+    brand can refuse; and again with the `product_key` once it is known, where the product's catalog brand is loaded
+    when a brand-scoped record covers this seller."""
     from services.seller_admission import exclusion_check as sx
 
-    if not sx.seller_exclusion_enabled():
-        return
-    brand: Optional[str] = None
-    snap = sx.cached_snapshot()
-    domain_key = sx.SellerRef(domain=merchant_domain).domain_key()
-    if (
-        product_key and product_key != _MERCHANT_ROW and snap is not None and domain_key
-        and any(r["selling_domain"] == domain_key and r["brand_key"] != "*" for r in snap.records)
-    ):
-        try:
-            brand = await asyncio.wait_for(
-                database.fetch_val(_PRODUCT_BRAND_SQL, {"product_key": product_key}),
-                timeout=sx.LIVE_READ_TIMEOUT_SECONDS,
-            )
-        except Exception:  # noqa: BLE001 - no brand: the wildcard records still decide
-            brand = None
     try:
         await sx.require_seller_not_excluded(
-            domain=merchant_domain, brand=brand if isinstance(brand, str) else None, market=market_country,
-            surface="reap_checkout",
+            domain=merchant_domain, market=market_country, surface="reap_checkout",
+            brands=sx.catalog_product_brand(product_key),
         )
     except sx.SellerRefused as exc:
-        raise svc.PurchaseRefused(exc.code, "a person excluded this seller" if exc.code == sx.SELLER_EXCLUDED
-                                  else "the seller exclusion check could not be read") from None
+        raise svc.PurchaseRefused(exc.code) from None
 
 
 async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: str) -> None:
@@ -3171,6 +3151,9 @@ async def prepare_reap_purchase_selection(
                     agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
                     product_key=product_key, quantity=req.quantity, resolved=False,
                 )
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market, product_key=product_key,
+            )
             product = await database.fetch_one(
                 _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host}
             )
@@ -3515,6 +3498,9 @@ async def start_reap_purchase(
                     market_country=str(shipping_address.get("country") or ""),
                     product_key=product_key, quantity=req.quantity, resolved=False,
                 )
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+            )
             if req.variant_id is not None:
                 variant_key = await _resolve_selected_variant_key(
                     merchant_domain=merchant_host, product_key=product_key,
@@ -3716,6 +3702,7 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
             raise svc.PurchaseRefused("merchant_not_eligible")
         if product is None:
             product = await _resolved_product_key(None, product_url, market)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
         if req.variant_id is not None:
             variant = await _resolve_selected_variant_key(
                 merchant_domain=host, product_key=product, variant_id=req.variant_id, market_country=market)

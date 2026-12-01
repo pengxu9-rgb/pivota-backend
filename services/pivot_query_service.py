@@ -29,7 +29,7 @@ from models.catalog import (
     ProductNode,
     SkuNode,
 )
-from services.seller_admission.exclusion_check import offer_exclusion_clause
+from services.seller_admission.exclusion_check import offer_exclusion_clause, sku_has_unmarked_offer_clause
 from services.catalog_sync_service import store_catalog_quote_snapshot
 from services.claim_safety import (
     CATEGORY_HAIRCARE,
@@ -1060,12 +1060,15 @@ async def _fetch_canonical_search_rows(
             AND EXISTS (
                 SELECT 1 FROM catalog_offers qo
                 LEFT JOIN catalog_merchants qm ON qm.merchant_id = qo.merchant_id
-                WHERE qo.sku_key = s.sku_key AND qo.suppressed_at IS NULL
+                WHERE qo.sku_key = s.sku_key AND qo.suppressed_at IS NULL{offer_exclusion_clause("qo", prefix=" ")}
                   AND lower(COALESCE(qm.status, 'active')) <> 'inactive'
                   AND COALESCE(qm.indexable, TRUE) IS TRUE
                   AND {eligible_offer}
             )
         """
+    else:
+        # ADR-033 P4: a SKU whose only offers are an excluded seller's must not take a candidate slot ("" off).
+        offer_eligibility_clause = sku_has_unmarked_offer_clause("s")
     merchant_clause = ""
     if merchant_id:
         merchant_clause = "AND p.merchant_id = :merchant_id"

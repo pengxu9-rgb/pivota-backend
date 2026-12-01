@@ -1035,14 +1035,17 @@ async def get_quote_v2(
     }
 
 
-async def _refuse_excluded_seller(merchant_id: Any, *, surface: str) -> None:
+async def _refuse_excluded_seller(merchant_id: Any, *, surface: str, items: Any = None) -> None:
     """ADR-033 P4: checkout creation refuses a seller a person excluded. HTTPException 409
     {"error": "seller_excluded", "message": ...}; 503 {"error": "seller_check_unavailable", ...} when the check
     cannot be read and no snapshot can decide (fail closed). A no-op with SELLER_EXCLUSION off."""
     from services.seller_admission import exclusion_check as _sx
 
     try:
-        await _sx.require_seller_not_excluded(merchant_id=str(merchant_id or "").strip() or None, surface=surface)
+        mid = str(merchant_id or "").strip() or None
+        await _sx.require_seller_not_excluded(
+            merchant_id=mid, surface=surface, brands=_sx.connected_item_brands(mid, items),
+        )
     except _sx.SellerRefused as exc:
         raise _sx.http_exception(exc) from None
 
@@ -1084,11 +1087,6 @@ async def create_order_v2(
     if held is not None:
         return await _order_created_answer(held, body)
 
-    # ADR-033 P4: no new order for a seller a person excluded (409 seller_excluded), nor while that cannot be
-    # checked and no snapshot can decide (503 seller_check_unavailable). After the replay above: an order that
-    # already exists is answered as before. Nothing is read with SELLER_EXCLUSION off.
-    await _refuse_excluded_seller(quote.merchant_id, surface="agent_v2_orders")
-
     request_json = quote.request_json if isinstance(quote.request_json, dict) else {}
     items = _order_items_from_quote_request(request_json)
     if not items:
@@ -1096,6 +1094,10 @@ async def create_order_v2(
             status_code=400,
             detail={"error": "INVALID_QUOTE", "message": "quote snapshot does not contain orderable items"},
         )
+    # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). After the replay above: an order that
+    # already exists is answered as before. Nothing is read with SELLER_EXCLUSION off.
+    await _refuse_excluded_seller(quote.merchant_id, surface="agent_v2_orders", items=items)
 
     customer_email = str(body.buyer_context.customer_email or request_json.get("customer_email") or "").strip()
     if not customer_email:
@@ -1265,7 +1267,7 @@ async def create_checkout_session_v2(
             },
         )
     # ADR-033 P4: an order placed before its seller was excluded opens no payment session after it.
-    await _refuse_excluded_seller(order.get("merchant_id"), surface="agent_v2_checkout_sessions")
+    await _refuse_excluded_seller(order.get("merchant_id"), surface="agent_v2_checkout_sessions", items=order.get("items"))
 
     raw_items = order.get("items") or []
     items: List[CheckoutIntentItem] = []

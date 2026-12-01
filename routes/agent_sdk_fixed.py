@@ -337,6 +337,9 @@ async def _build_external_seed_product(
         _redirect_ctx["seller_ref"] = _seller_ref
     if _seed_kind:
         _redirect_ctx["seed_kind"] = _seed_kind
+    from services.seller_admission.exclusion_check import seed_token_ctx
+
+    _redirect_ctx.update(seed_token_ctx({**seed_row, "seed_data": seed_data}))  # ADR-033 P4: the link's seller
 
     token = make_redirect_token(
         {

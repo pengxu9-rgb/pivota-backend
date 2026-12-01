@@ -30,23 +30,33 @@ THREE WAYS A SELLER IS FOUND, one per kind of point:
                       seller_registrable_domain, to an excluded domain. A brand-scoped record also compares the
                       product's brand (product_data brand, else vendor) by seller_brand_key.
 
-THE SNAPSHOT. The live records and that merchant map, held in process and refreshed at most every
-SNAPSHOT_REFRESH_SECONDS (60 s): an exclusion reaches a connected merchant's cards within a minute. While the
-snapshot is fresh and holds no record, a display check reads nothing more (the common case: no exclusion exists).
-It is also the last-known-good copy a check falls back to when a live read fails, for SNAPSHOT_FALLBACK_SECONDS
-(15 minutes).
+THE SNAPSHOT. The live records and that merchant map, held in process. ONE refresh runs at a time, as its own task
+bounded by SNAPSHOT_LOAD_TIMEOUT_SECONDS; a caller that needs it waits at most LIVE_READ_TIMEOUT_SECONDS for it and
+never cancels it. It is started once the copy is SNAPSHOT_REFRESH_AHEAD_SECONDS old, so a busy process never serves
+from a copy older than SNAPSHOT_MAX_AGE_SECONDS (60 s): an exclusion reaches a connected merchant's cards within a
+minute. While the copy is that fresh and holds no record, a display check reads nothing more (the common case: no
+exclusion exists). Checkout also keeps it as its last-known-good copy, for SNAPSHOT_FALLBACK_SECONDS (15 minutes).
 
 FAILURE POLICY (decision D5; Amendment 3 item 6; the controller's 2026-11-29 rules for checkout):
 
-  display points and link redemption   a live read that fails or takes longer than LIVE_READ_TIMEOUT_SECONDS
-                                       decides from a snapshot younger than 15 minutes (counted
-                                       `snapshot_fallback`); with none, it serves as today and counts the miss
-                                       (`display_unreadable`, `redirect_unreadable`). Fail OPEN.
-  checkout creation                    the live read has the same bound (300 ms). On a failure or a timeout, a
-                                       snapshot younger than 15 minutes decides: it refuses only a seller it holds,
-                                       and the fallback is counted (`checkout_snapshot_fallback`). Only with NO usable
-                                       snapshot (a cold start with the database unreachable) is the request refused
-                                       as unavailable, and only that request (`checkout_unavailable`). Fail CLOSED.
+  display points and link redemption   fail OPEN: a live read that fails or takes longer than
+                                       LIVE_READ_TIMEOUT_SECONDS, or a connected-merchant snapshot older than 60 s
+                                       that could not be refreshed, serves as today and is counted
+                                       (`display_unreadable`, `redirect_unreadable`). The old snapshot decides
+                                       nothing here.
+  checkout creation                    fail CLOSED, without breaking checkout for every seller: the live read has
+                                       the same 300 ms bound. On a failure or a timeout, a snapshot younger than 15
+                                       minutes decides: it refuses only a seller it holds, and the fallback is
+                                       counted (`checkout_snapshot_fallback`). With NO usable snapshot (a cold
+                                       start with the database unreachable) that request, and only that request, is
+                                       refused as unavailable (`checkout_unavailable`).
+
+THE BRAND AT CHECKOUT. A brand-scoped record needs the item's brand. A lane that knows its items hands a loader for
+it (`brands`), which is called inside the same bound and only when a live brand-scoped record covers the seller. A
+loader that FAILS is a check that could not be read, so the snapshot decides, and there a seller with any live record
+is refused: its brand cannot be ruled out. An item with genuinely no brand matches only a wildcard-brand record, as
+a stored row does (row_keys). A lane that knows no item (the storefront hand-off and referral) checks the seller's
+wildcard records only.
 
 WHAT A BUYER OR AN AGENT SEES. The two refusal texts (REFUSAL_MESSAGES):
 
@@ -65,7 +75,10 @@ status; `error.code` is CONFLICT for 409 and EXTERNAL_SERVICE_ERROR for 503):
   storefront hand-off record and cart referral   409 / 503 {"error": <code>, "message": <text>}
   /agent/v1/orders/create, /checkout/acp-session,  409 / 503 HTTPException detail {"error": <code>, "message": <text>}
     /agent/v2/orders, /payments/checkout-sessions,
-    /agent/v1/commerce /checkouts
+    /agent/v1/commerce /checkouts, /agent/v1/
+    checkout /intents, /external-platform, /acp
+  ACP session complete                           502 acp_order_create_failed, naming the refusal (that service
+                                                   wraps every order-create refusal)
   checkout, the check unreadable, a snapshot     as if the check had been read: 409 for a seller the snapshot
     younger than 15 minutes                      holds; any other seller checks out
   a display point, excluded                      the seller is absent (no card, no offer, no link); a by-id
@@ -73,7 +86,7 @@ status; `error.code` is CONFLICT for 409 and EXTERNAL_SERVICE_ERROR for 503):
   a display point, the check unreadable          served as today (counted)
 
 COUNTERS. `COUNTS` (a collections.Counter, per process) and one log line per event, `seller_exclusion.<name>`:
-hidden (rows or candidates a check removed), snapshot_refresh_failed, snapshot_fallback, display_unreadable,
+hidden (rows or candidates a check removed), snapshot_refresh_failed, display_unreadable,
 redirect_refused, redirect_unreadable, redirect_unresolved, checkout_refused, checkout_snapshot_fallback,
 checkout_unavailable.
 """
@@ -86,7 +99,7 @@ import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import db.database as _db_core
 from services.seller_admission import row_keys
@@ -101,7 +114,9 @@ _ON = frozenset({"on", "true", "1", "yes"})
 #: The mark column migration 307 adds to the three stored-row tables.
 MARK_COLUMN = "excluded_by_admission_id"
 
-SNAPSHOT_REFRESH_SECONDS = 60.0
+SNAPSHOT_MAX_AGE_SECONDS = 60.0
+SNAPSHOT_REFRESH_AHEAD_SECONDS = 45.0
+SNAPSHOT_LOAD_TIMEOUT_SECONDS = 5.0
 SNAPSHOT_FALLBACK_SECONDS = 15 * 60.0
 #: A failed snapshot refresh is not retried for this long, so a database outage costs one bounded read per window,
 #: not one per request.
@@ -161,6 +176,14 @@ def offer_exclusion_clause(alias: str = "o", *, prefix: str = "\n          ") ->
     return mark_clause(alias, prefix=prefix)
 
 
+def sku_has_unmarked_offer_clause(sku_alias: str) -> str:
+    """`AND EXISTS (an unsuppressed, unmarked offer of the SKU)`, for a candidate list cut before its offers are
+    joined; "" off."""
+    mark = mark_clause("qo")
+    return (f"AND EXISTS (SELECT 1 FROM catalog_offers qo WHERE qo.sku_key = {sku_alias}.sku_key "
+            f"AND qo.suppressed_at IS NULL{mark})") if mark else ""
+
+
 def product_exclusion_clause(alias: str = "cp", *, prefix: str = "\n        ") -> str:
     return mark_clause(alias, prefix=prefix)
 
@@ -196,11 +219,6 @@ class SellerRef:
         mid = (str(self.merchant_id).strip() or None) if self.merchant_id is not None else None
         return (self.domain_key(), mid, self.brand if isinstance(self.brand, str) else None,
                 self.market if isinstance(self.market, str) else None)
-
-
-def seed_brand(seed_data: Any) -> Optional[str]:
-    """A seed's brand as migration 307 reads it (row_keys.SEED_BRAND_PATHS), for a token's `seller_brand`."""
-    return row_keys.seed_row_brand(seed_data)
 
 
 def seed_row_ref(row: Mapping[str, Any]) -> SellerRef:
@@ -313,7 +331,7 @@ async def load_snapshot(db: Any = None) -> ExclusionSnapshot:
 class _State:
     snapshot: Optional[ExclusionSnapshot] = None
     last_failed_at: Optional[float] = None
-    refreshing: bool = False
+    refresh: Optional["asyncio.Task"] = None
     verdicts: Dict[Tuple[Any, ...], Tuple[float, Optional[int]]] = field(default_factory=dict)
 
 
@@ -331,34 +349,55 @@ def cached_snapshot() -> Optional[ExclusionSnapshot]:
     return _STATE.snapshot
 
 
-async def current_snapshot(*, db: Any = None, timeout: float = LIVE_READ_TIMEOUT_SECONDS,
-                           now: Optional[float] = None) -> Optional[ExclusionSnapshot]:
-    """The snapshot, refreshed when it is older than SNAPSHOT_REFRESH_SECONDS (one bounded read; a failure keeps the
-    old one, which may then be stale: callers check its age). None when there has never been one."""
-    state = _STATE
-    ts = time.monotonic() if now is None else now
-    snap = state.snapshot
-    if snap is not None and snap.age(ts) < SNAPSHOT_REFRESH_SECONDS:
-        return snap
-    if state.refreshing or (state.last_failed_at is not None and ts - state.last_failed_at < SNAPSHOT_RETRY_SECONDS):
-        return snap
-    state.refreshing = True
+async def _refresh(state: _State, db: Any) -> None:
+    started = time.monotonic()
     try:
-        fresh = await asyncio.wait_for(load_snapshot(db), timeout=timeout)
+        fresh = await asyncio.wait_for(load_snapshot(db), timeout=SNAPSHOT_LOAD_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001 - a refresh that fails keeps the last-known-good copy
-        state.last_failed_at = time.monotonic() if now is None else now
+        state.last_failed_at = time.monotonic()
         _count("snapshot_refresh_failed", error=type(exc).__name__)
-        return snap
-    finally:
-        state.refreshing = False
-    state.snapshot = fresh
+        return
+    # Aged from when its read STARTED: what it cannot have seen is anything written after that.
+    state.snapshot = ExclusionSnapshot(fresh.records, fresh.merchant_records, started)
     state.last_failed_at = None
     state.verdicts.clear()
-    return fresh
 
 
-def _usable(snap: Optional[ExclusionSnapshot], now: Optional[float] = None) -> bool:
-    return snap is not None and snap.age(now) < SNAPSHOT_FALLBACK_SECONDS
+def _start_refresh(db: Any) -> Optional["asyncio.Task"]:
+    """The one refresh task: the running one, a new one, or None within SNAPSHOT_RETRY_SECONDS of a failure."""
+    state = _STATE
+    loop = asyncio.get_running_loop()
+    task = state.refresh
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return task
+    if state.last_failed_at is not None and time.monotonic() - state.last_failed_at < SNAPSHOT_RETRY_SECONDS:
+        return None
+    state.refresh = loop.create_task(_refresh(state, db))
+    return state.refresh
+
+
+async def current_snapshot(*, db: Any = None,
+                           timeout: float = LIVE_READ_TIMEOUT_SECONDS) -> Optional[ExclusionSnapshot]:
+    """The snapshot: as it is while younger than SNAPSHOT_REFRESH_AHEAD_SECONDS; with a refresh started behind it
+    until SNAPSHOT_MAX_AGE_SECONDS; after that (or with none) the refresh is waited for, at most `timeout`, and what
+    is there then is returned, however old: callers check its age. None when there has never been one."""
+    snap = _STATE.snapshot
+    if snap is not None and snap.age() < SNAPSHOT_REFRESH_AHEAD_SECONDS:
+        return snap
+    task = _start_refresh(db)
+    if snap is not None and snap.age() < SNAPSHOT_MAX_AGE_SECONDS:
+        return snap
+    if task is not None:
+        await asyncio.wait({task}, timeout=timeout)  # never cancels it: every waiter shares it
+    return _STATE.snapshot
+
+
+def _fresh(snap: Optional[ExclusionSnapshot]) -> bool:
+    return snap is not None and snap.age() < SNAPSHOT_MAX_AGE_SECONDS
+
+
+def _usable(snap: Optional[ExclusionSnapshot]) -> bool:
+    return snap is not None and snap.age() < SNAPSHOT_FALLBACK_SECONDS
 
 
 def _brand_covers(record_brand: str, brand: Optional[str]) -> bool:
@@ -414,7 +453,7 @@ async def _live_record_ids(keys: Sequence[Tuple[Optional[str], ...]], db: Any) -
 class SellerVerdict:
     excluded: bool
     record_id: Optional[int]
-    #: flag_off | no_exclusions | live | cached | snapshot_fallback | unavailable
+    #: flag_off | no_exclusions | live | cached | snapshot | snapshot_fallback | unresolved | unavailable
     source: str
 
 
@@ -431,7 +470,7 @@ async def excluded_verdicts(refs: Sequence[SellerRef], *, surface: str, db: Any 
         return [_NOT_EXCLUDED_OFF] * len(refs)
     db = _db(db)
     snap = await current_snapshot(db=db, timeout=timeout)
-    if snap is not None and snap.empty and snap.age() < SNAPSHOT_REFRESH_SECONDS:
+    if _fresh(snap) and snap.empty:  # type: ignore[union-attr]
         return [SellerVerdict(False, None, "no_exclusions")] * len(refs)
     keys = [ref.key() for ref in refs]
     now = time.monotonic()
@@ -446,16 +485,10 @@ async def excluded_verdicts(refs: Sequence[SellerRef], *, surface: str, db: Any 
     if missing:
         try:
             ids = await asyncio.wait_for(_live_record_ids(missing, db), timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - display fails open, from the snapshot when there is one
-            if _usable(snap):
-                _count("snapshot_fallback", len(missing), surface=surface, error=type(exc).__name__)
-                for key, ref in zip(keys, refs):
-                    if key in missing and key not in answers:
-                        answers[key] = (snapshot_record_for(snap, ref), "snapshot_fallback")
-            else:
-                _count("display_unreadable", len(missing), surface=surface, error=type(exc).__name__)
-                for key in missing:
-                    answers[key] = (None, "unavailable")
+        except Exception as exc:  # noqa: BLE001 - display fails open (Amendment 3 item 6)
+            _count("display_unreadable", len(missing), surface=surface, error=type(exc).__name__)
+            for key in missing:
+                answers[key] = (None, "unavailable")
         else:
             if len(_STATE.verdicts) > _VERDICT_CACHE_MAX:
                 _STATE.verdicts.clear()
@@ -516,13 +549,11 @@ async def connected_filter(*, surface: str, db: Any = None) -> Optional[Connecte
     if not seller_exclusion_enabled():
         return None
     snap = await current_snapshot(db=db)
-    if not _usable(snap):
+    if not _fresh(snap):
         _count("display_unreadable", surface=surface, error="no_snapshot")
         return None
     assert snap is not None
-    if snap.age() >= SNAPSHOT_REFRESH_SECONDS:
-        _count("snapshot_fallback", surface=surface)
-    if snap.empty:
+    if not snap.merchant_records:
         return None
 
     def _excluded(merchant_id: Optional[str], brand: Optional[str]) -> bool:
@@ -532,6 +563,46 @@ async def connected_filter(*, surface: str, db: Any = None) -> Optional[Connecte
         return snapshot_record_for(snap, SellerRef(merchant_id=mid, brand=brand), include_connected=True) is not None
 
     return _excluded
+
+
+#: A products_cache row's brand in SQL, as `product_brand` reads it.
+_CACHE_BRAND_SQL = "coalesce(nullif(btrim({a}product_data->>'brand'), ''), {a}product_data->>'vendor')"
+
+
+async def connected_sql(*, surface: str, alias: str = "", db: Any = None) -> Tuple[str, Dict[str, Any]]:
+    """(SQL, binds) that drops an excluded connected merchant's products_cache rows INSIDE a Postgres statement, so
+    before its LIMIT: ("", {}) with the switch off, no connected merchant excluded, or no fresh snapshot (counted),
+    so the statement is then byte for byte what it was. `drop_excluded_cache_rows` still runs after the read."""
+    if not seller_exclusion_enabled():
+        return "", {}
+    snap = await current_snapshot(db=db)
+    if not _fresh(snap):
+        _count("display_unreadable", surface=surface, error="no_snapshot")
+        return "", {}
+    assert snap is not None
+    every: Set[str] = set()
+    by_brand: Set[Tuple[str, str]] = set()
+    for mid, entries in snap.merchant_records.items():
+        for _record_id, brand_key, market in entries:
+            if market != "*":
+                continue
+            if brand_key == WILDCARD_BRAND:
+                every.add(mid)
+            else:
+                by_brand.add((mid, brand_key))
+    a = f"{alias}." if alias else ""
+    clause, binds = "", {}
+    if every:
+        clause += f" AND NOT ({a}merchant_id = ANY(CAST(:sx_merchants AS TEXT[])))"
+        binds["sx_merchants"] = sorted(every)
+    if by_brand:
+        brand = _CACHE_BRAND_SQL.format(a=a)
+        clause += (f" AND NOT ({a}merchant_id = ANY(CAST(:sx_brand_merchants AS TEXT[])) AND "
+                   f"({a}merchant_id || chr(31) || coalesce(seller_brand_key({brand}), '')) "
+                   "= ANY(CAST(:sx_brand_pairs AS TEXT[])))")
+        binds["sx_brand_merchants"] = sorted({mid for mid, _ in by_brand})
+        binds["sx_brand_pairs"] = sorted(f"{mid}\x1f{brand_key}" for mid, brand_key in by_brand)
+    return clause, binds
 
 
 def _cache_row_parts(row: Any, default_merchant_id: Optional[str] = None) -> Tuple[Optional[str], Any]:
@@ -571,7 +642,8 @@ async def drop_excluded_cache_rows(rows: Sequence[Any], *, surface: str,
     return kept
 
 
-async def drop_excluded_products(products: Sequence[Any], *, surface: str) -> List[Any]:
+async def drop_excluded_products(products: Sequence[Any], *, surface: str,
+                                 merchant_id: Optional[str] = None) -> List[Any]:
     """Connected product dicts / StandardProducts (merchant_id + brand) without an excluded merchant's."""
     if not products:
         return products  # type: ignore[return-value]
@@ -581,7 +653,8 @@ async def drop_excluded_products(products: Sequence[Any], *, surface: str) -> Li
     kept = []
     for product in products:
         mid = product.get("merchant_id") if isinstance(product, Mapping) else getattr(product, "merchant_id", None)
-        if not predicate(mid, product_brand(product)):
+        # Either id: a cached payload may carry an older merchant id than the merchant it was read for.
+        if not any(predicate(m, product_brand(product)) for m in (mid, merchant_id) if m):
             kept.append(product)
     if len(kept) != len(products):
         _count("hidden", len(products) - len(kept), surface=surface)
@@ -590,12 +663,12 @@ async def drop_excluded_products(products: Sequence[Any], *, surface: str) -> Li
 
 def snapshot_excludes_card(card: Any, hosts: Sequence[str], *, surface: str) -> bool:
     """SYNC, from the snapshot only (a backstop inside a synchronous filter): does a live record cover this card,
-    by any of its storefront hosts or its merchant? False with the switch off, no snapshot, or one older than
-    SNAPSHOT_FALLBACK_SECONDS (counted: fail open)."""
+    by any of its storefront hosts or its merchant? False with the switch off; with no snapshot younger than
+    SNAPSHOT_MAX_AGE_SECONDS it is False and counted (fail open)."""
     if not seller_exclusion_enabled():
         return False
     snap = _STATE.snapshot
-    if not _usable(snap):
+    if not _fresh(snap):
         _count("display_unreadable", surface=surface, error="no_snapshot")
         return False
     assert snap is not None
@@ -634,62 +707,133 @@ async def _merchant_store_domains(merchant_id: str, db: Any) -> List[str]:
     return out
 
 
-async def _checkout_live_record(ref: SellerRef, db: Any) -> Optional[int]:
+#: Loads the brands of the items a checkout names; raising means the check could not be read.
+BrandLoader = Callable[[], Awaitable[Sequence[Optional[str]]]]
+
+
+def _records_covering(records: Sequence[Mapping[str, Any]], domains: Set[str], mid: Optional[str]) -> bool:
+    """Whether any brand-scoped record covers this seller, by domain or covered merchant id, whatever the brand."""
+    return any(
+        r["brand_key"] != WILDCARD_BRAND
+        and (r["selling_domain"] in domains or (mid is not None and mid in r["covered_merchant_ids"]))
+        for r in records
+    )
+
+
+async def _checkout_live_record(ref: SellerRef, brands: Optional[BrandLoader], db: Any) -> Optional[int]:
+    """The lowest live record covering this seller: its domain, its merchant id among the covered ids (its own key:
+    the row function reads a merchant id only where there is no domain), and a connected merchant's store domains."""
     domain_key, mid, brand, market = ref.key()
-    keys = [(domain_key, mid, brand, market)]
+    domains: Set[str] = {domain_key} if domain_key else set()
     if mid is not None:
         for value in await _merchant_store_domains(mid, db):
             key = row_keys.row_domain_key((value,))
-            if key is not None and key != domain_key:
-                keys.append((key, mid, brand, market))
+            if key is not None:
+                domains.add(key)
+    wanted: List[Optional[str]] = [brand]
+    if brands is not None:
+        records = [_record_view(r) for r in await db.fetch_all(_LIVE_RECORDS_SQL)]
+        if _records_covering(records, domains, mid):
+            wanted = [brand, *(b if isinstance(b, str) else None for b in await brands())]
+    keys: List[Tuple[Optional[str], ...]] = []
+    for item_brand in dict.fromkeys(wanted):
+        keys.extend((d, None, item_brand, market) for d in sorted(domains))
+        if mid is not None:
+            keys.append((None, mid, item_brand, market))
     ids = [rid for rid in await _live_record_ids(keys, db) if rid is not None]
     return min(ids) if ids else None
 
 
-async def checkout_verdict(ref: SellerRef, *, surface: str, db: Any = None,
+def _snapshot_checkout_record(snap: ExclusionSnapshot, ref: SellerRef, brand_unknown: bool) -> Optional[int]:
+    """The fallback's answer. With the brand unreadable, any live record covering the seller refuses it."""
+    domain_key, mid, brand, _market = ref.key()
+    if brand_unknown:
+        ids = [r["id"] for r in snap.records if domain_key is not None and r["selling_domain"] == domain_key]
+        ids += [entry[0] for entry in snap.merchant_records.get(mid or "", ())]
+        return min(ids) if ids else None
+    candidates = [snapshot_record_for(snap, SellerRef(domain=domain_key, brand=brand), include_connected=False)
+                  if domain_key else None,
+                  snapshot_record_for(snap, SellerRef(merchant_id=mid, brand=brand), include_connected=True)
+                  if mid else None]
+    ids = [rid for rid in candidates if rid is not None]
+    return min(ids) if ids else None
+
+
+async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[BrandLoader] = None, db: Any = None,
                            timeout: float = LIVE_READ_TIMEOUT_SECONDS) -> SellerVerdict:
-    """Checkout creation's check: always a live read (bounded by `timeout`), of the seller's domain and of a
-    connected merchant's store domains and covered ids. Raises SellerRefused(SELLER_CHECK_UNAVAILABLE) only when the
-    read fails and no usable snapshot exists; see the module docstring."""
+    """Checkout creation's check: always a live read, bounded by `timeout` with everything it needs inside. Raises
+    SellerRefused(SELLER_CHECK_UNAVAILABLE) only when that fails and no usable snapshot exists."""
     if not seller_exclusion_enabled():
         return _NOT_EXCLUDED_OFF
     db = _db(db)
+    # Keep the last-known-good copy warm behind the request (never waited for): a process that only checks out
+    # has one to fall back to.
+    snap = _STATE.snapshot
+    if snap is None or snap.age() >= SNAPSHOT_REFRESH_AHEAD_SECONDS:
+        _start_refresh(db)
     try:
-        rid = await asyncio.wait_for(_checkout_live_record(ref, db), timeout=timeout)
+        rid = await asyncio.wait_for(_checkout_live_record(ref, brands, db), timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - the snapshot decides, else this one request is refused
         snap = _STATE.snapshot
         if _usable(snap):
             assert snap is not None
             _count("checkout_snapshot_fallback", surface=surface, error=type(exc).__name__)
-            rid = snapshot_record_for(snap, ref, include_connected=True)
+            rid = _snapshot_checkout_record(snap, ref, brand_unknown=brands is not None)
             return SellerVerdict(rid is not None, rid, "snapshot_fallback")
         _count("checkout_unavailable", surface=surface, error=type(exc).__name__)
         raise SellerRefused(SELLER_CHECK_UNAVAILABLE) from exc
-    snap = _STATE.snapshot
-    if snap is None or snap.age() >= SNAPSHOT_REFRESH_SECONDS:
-        _refresh_in_background(db)
     return SellerVerdict(rid is not None, rid, "live")
 
 
-def _refresh_in_background(db: Any) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(current_snapshot(db=db))
-    _BACKGROUND.add(task)
-    task.add_done_callback(_BACKGROUND.discard)
+_CATALOG_PRODUCT_BRAND_SQL = "SELECT brand FROM catalog_products WHERE product_key = :product_key"
+_CACHE_PRODUCT_SQL = (
+    "SELECT product_data FROM products_cache WHERE merchant_id = :mid AND platform_product_id = :pid"
+)
 
 
-_BACKGROUND: set = set()
+def catalog_product_brand(product_key: Optional[str], *, db: Any = None) -> Optional[BrandLoader]:
+    """The loader of one catalog product's brand, or None when there is no product yet."""
+    if not product_key:
+        return None
+
+    async def _load() -> Sequence[Optional[str]]:
+        return [await _db(db).fetch_val(_CATALOG_PRODUCT_BRAND_SQL, {"product_key": product_key})]
+
+    return _load
+
+
+def _item_product_id(item: Any) -> Optional[str]:
+    value = item.get("product_id") or item.get("id") if isinstance(item, Mapping) else (
+        getattr(item, "product_id", None) or getattr(item, "id", None))
+    text = str(value or "").strip()
+    return text or None
+
+
+def connected_item_brands(merchant_id: Optional[str], items: Any, *, db: Any = None) -> Optional[BrandLoader]:
+    """The loader of a connected merchant's items' brands, from products_cache (an expired row's brand too); None
+    when no item names a product."""
+    pids = sorted({pid for pid in (_item_product_id(i) for i in (items or ())) if pid})
+    if not merchant_id or not pids:
+        return None
+
+    async def _load() -> Sequence[Optional[str]]:
+        out: List[Optional[str]] = []
+        for pid in pids:
+            for row in await _db(db).fetch_all(_CACHE_PRODUCT_SQL, {"mid": merchant_id, "pid": pid}):
+                out.append(product_brand(_cache_row_parts(row)[1]))
+        return out
+
+    return _load
 
 
 async def require_seller_not_excluded(*, domain: Optional[str] = None, merchant_id: Optional[str] = None,
                                       brand: Optional[str] = None, market: Optional[str] = None,
+                                      brands: Optional[BrandLoader] = None,
                                       surface: str, db: Any = None) -> SellerVerdict:
     """Checkout creation: returns the verdict when the seller may be bought from, raises SellerRefused otherwise
     (SELLER_EXCLUDED, 409; SELLER_CHECK_UNAVAILABLE, 503). A no-op with the switch off."""
-    verdict = await checkout_verdict(SellerRef(domain, merchant_id, brand, market), surface=surface, db=db)
+    verdict = await checkout_verdict(SellerRef(domain, merchant_id, brand, market), surface=surface, brands=brands,
+                                     db=db)
     if verdict.excluded:
         _count("checkout_refused", surface=surface, record=verdict.record_id)
         raise SellerRefused(SELLER_EXCLUDED, verdict.record_id)
@@ -716,15 +860,13 @@ TOKEN_SELLER_DOMAIN_KEY = "seller_domain"
 TOKEN_SELLER_BRAND_KEY = "seller_brand"
 
 
-def token_seller_ctx(*, destination_url: Optional[str] = None, shop_domain: Optional[str] = None,
+def token_seller_ctx(*, destination_url: Optional[str] = None, domain: Optional[str] = None,
                      brand: Optional[str] = None) -> Dict[str, str]:
-    """The seller fields a NEW redirect token's ctx carries, where known, with the switch on ({} off, so a token
-    minted off is byte for byte what it was): the seller's registrable domain (never an affiliate tracking host)
-    and its brand. The merchant id rides as before (`merchant_id`)."""
-    if not seller_exclusion_enabled():
-        return {}
+    """The seller fields a NEW redirect token's ctx carries, where known, whatever the switch says, so a link issued
+    before the switch is turned on can still be traced to its seller after: the registrable domain (never an
+    affiliate tracking host's) and the brand. The merchant id rides as before (`merchant_id`)."""
     out: Dict[str, str] = {}
-    key = row_keys.row_domain_key((shop_domain, destination_url))
+    key = row_keys.row_domain_key((domain, destination_url))
     if key:
         out[TOKEN_SELLER_DOMAIN_KEY] = key
     if isinstance(brand, str) and brand.strip():
@@ -732,9 +874,16 @@ def token_seller_ctx(*, destination_url: Optional[str] = None, shop_domain: Opti
     return out
 
 
+def seed_token_ctx(row: Mapping[str, Any]) -> Dict[str, str]:
+    """token_seller_ctx for a seed row (or a seed-shaped candidate): the domain and brand its mark is keyed on."""
+    domain = row_keys.seed_row_domain_key(row.get("domain"), row.get("canonical_url"), row.get("destination_url"))
+    return token_seller_ctx(domain=domain, destination_url=row.get("url"),
+                            brand=row_keys.seed_row_brand(row.get("seed_data")))
+
+
 def redirect_refs(payload: Mapping[str, Any]) -> List[SellerRef]:
     """The sellers a redirect token can be resolved to, in order: the ctx merchant id (covered ids and the
-    connected-merchant map), then seller_ref, then the seller's domain (the ctx's own, else the destination host
+    connected-merchant map), then seller_ref, then the seller's domain (the ctx's own, and the destination host
     unless it is an affiliate tracking host). Brand from the ctx; none matches only a wildcard-brand record."""
     ctx = payload.get("ctx") if isinstance(payload.get("ctx"), Mapping) else {}
     brand = ctx.get(TOKEN_SELLER_BRAND_KEY) or ctx.get("brand")
@@ -748,10 +897,8 @@ def redirect_refs(payload: Mapping[str, Any]) -> List[SellerRef]:
     seller_ref = ctx.get("seller_ref")
     if isinstance(seller_ref, str) and seller_ref.strip():
         refs.append(SellerRef(merchant_id=seller_ref.strip(), brand=brand))
-    domain = ctx.get(TOKEN_SELLER_DOMAIN_KEY)
-    domain_key = row_keys.row_domain_key((domain, payload.get("dest")))
-    if domain_key:
-        refs.append(SellerRef(domain=domain_key, brand=brand))
+    domains = [row_keys.row_domain_key((value,)) for value in (ctx.get(TOKEN_SELLER_DOMAIN_KEY), payload.get("dest"))]
+    refs.extend(SellerRef(domain=key, brand=brand) for key in dict.fromkeys(domains) if key)
     return refs
 
 
@@ -765,15 +912,21 @@ async def redirect_verdict(payload: Mapping[str, Any], *, db: Any = None) -> Sel
         _count("redirect_unresolved")
         return SellerVerdict(False, None, "unresolved")
     verdicts = await excluded_verdicts(refs, surface="redirect", db=db)
-    connected = await connected_filter(surface="redirect", db=db)
-    for ref, verdict in zip(refs, verdicts):
+    for verdict in verdicts:
         if verdict.excluded:
             return verdict
-        if connected is not None and ref.merchant_id and connected(ref.merchant_id, ref.brand):
-            snap = _STATE.snapshot
-            rid = snapshot_record_for(snap, ref, include_connected=True) if snap is not None else None
-            return SellerVerdict(True, rid, "snapshot")
-    if any(v.source == "unavailable" for v in verdicts):
+    unreadable = any(v.source == "unavailable" for v in verdicts)
+    if any(ref.merchant_id for ref in refs):  # a connected merchant is also found by its store domain
+        snap = await current_snapshot(db=db)
+        if _fresh(snap):
+            assert snap is not None
+            for ref in refs:
+                rid = snapshot_record_for(snap, ref, include_connected=True) if ref.merchant_id else None
+                if rid is not None:
+                    return SellerVerdict(True, rid, "snapshot")
+        else:
+            unreadable = True
+    if unreadable:
         _count("redirect_unreadable")
         return SellerVerdict(False, None, "unavailable")
-    return SellerVerdict(False, None, verdicts[0].source if verdicts else "live")
+    return SellerVerdict(False, None, "live")

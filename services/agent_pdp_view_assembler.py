@@ -161,7 +161,7 @@ async def fetch_products_for_key(content_key: str, *, db: Any = None) -> List[Di
           -- pick_canonical's brand-store rule: the ingest pipeline's own seller verdict for this row
           EXISTS (
             SELECT 1 FROM catalog_offers o
-            WHERE o.product_key = cp.product_key AND o.suppressed_at IS NULL
+            WHERE o.product_key = cp.product_key AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
               AND o.offer_type = 'brand_direct'
           ) AS has_brand_direct_offer,
           pgm.product_group_id,

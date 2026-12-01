@@ -11,7 +11,9 @@ one unmarked advertised row still serves.
                             mark. Works with the switch off: that is when it is asked. Needs migration 307 applied.
   submit_flip_removals()    the removal pings, through services.indexnow.submit_urls_batched: at most
                             EXCLUSION_REMOVALS_PER_RUN per run, in batches, in signature order after `after_sig`.
-                            The queue is the set itself; the result names where the next run starts.
+                            The queue is the dry run's own list (`sigs`), taken BEFORE the flip: once serving
+                            eligibility catches up, the feed's candidate set no longer holds these URLs. The result
+                            names where the next run starts.
 
 scripts/ops/seller_exclusion_public_surfaces.py is the command line for both (a dry run by default).
 """
@@ -54,25 +56,29 @@ async def removed_signatures(*, db: Any = None, widen: Optional[bool] = None) ->
     return sorted(sig for sig, unmarked in any_unmarked.items() if not unmarked)
 
 
-async def count_flip_removals(*, db: Any = None, widen: Optional[bool] = None, sample: int = 20) -> Dict[str, Any]:
+def flip_summary(sigs: List[str], *, sample: int = 20) -> Dict[str, Any]:
     from services.catalog_sync_service import pivota_canonical_pdp_url
     from services.indexnow import EXCLUSION_REMOVALS_PER_RUN
 
-    sigs = await removed_signatures(db=db, widen=widen)
     return {
         "canonical_urls_removed": len(sigs),
-        "runs_needed": -(-len(sigs) // EXCLUSION_REMOVALS_PER_RUN) if sigs else 0,
+        "runs_needed": -(-len(sigs) // EXCLUSION_REMOVALS_PER_RUN),
         "per_run_cap": EXCLUSION_REMOVALS_PER_RUN,
         "sample": [pivota_canonical_pdp_url(s) for s in sigs[:sample]],
     }
 
 
-async def submit_flip_removals(*, after_sig: Optional[str] = None, db: Any = None, widen: Optional[bool] = None,
+async def count_flip_removals(*, db: Any = None, widen: Optional[bool] = None) -> Dict[str, Any]:
+    return flip_summary(await removed_signatures(db=db, widen=widen))
+
+
+async def submit_flip_removals(*, sigs: Optional[List[str]] = None, after_sig: Optional[str] = None, db: Any = None, widen: Optional[bool] = None,
                                max_urls: Optional[int] = None, submit=None, sleep=None) -> Dict[str, Any]:
     from services.catalog_sync_service import pivota_canonical_pdp_url
     from services import indexnow
 
-    sigs = [s for s in await removed_signatures(db=db, widen=widen) if after_sig is None or s > after_sig]
+    queue = sorted(set(sigs)) if sigs is not None else await removed_signatures(db=db, widen=widen)
+    sigs = [s for s in queue if after_sig is None or s > after_sig]
     kwargs: Dict[str, Any] = {}
     if max_urls is not None:
         kwargs["max_urls"] = max_urls

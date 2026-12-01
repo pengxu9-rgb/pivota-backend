@@ -3757,6 +3757,9 @@ async def _search_products_fast_mode(
             )
         where_clauses.append("(" + " OR ".join(cache_where_parts) + ")")
 
+    # ADR-033 P4: an excluded connected merchant's rows, dropped before the LIMIT ("" with nothing excluded).
+    _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_fast_mode", alias="pc")
+    params.update(_sx_binds)
     if AGENT_SEARCH_FAST_MODE_SKIP_MERCHANT_JOIN:
         rows = await database.fetch_all(
             f"""
@@ -3766,7 +3769,7 @@ async def _search_products_fast_mode(
                    pc.cached_at,
                    pc.expires_at
             FROM products_cache pc
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -3784,7 +3787,7 @@ async def _search_products_fast_mode(
             FROM products_cache pc
             JOIN merchant_onboarding mo
               ON mo.merchant_id = pc.merchant_id
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -4197,6 +4200,7 @@ async def _build_external_seed_product(
         _redirect_ctx["seller_ref"] = _seller_ref
     if _seed_kind:
         _redirect_ctx["seed_kind"] = _seed_kind
+    _redirect_ctx.update(_seller_exclusion.seed_token_ctx({**seed_row, "seed_data": seed_data}))  # ADR-033 P4
 
     token = make_redirect_token(
         {
@@ -5010,13 +5014,16 @@ async def verify_merchant_active(merchant_id: str) -> Dict[str, Any]:
     
     return merchant
 
-async def _refuse_excluded_merchant(merchant_id: Optional[str], *, surface: str) -> None:
+async def _refuse_excluded_merchant(merchant_id: Optional[str], *, surface: str, items: Any = None) -> None:
     """ADR-033 P4 (S6 "Exclusion, at use"): checkout creation refuses a connected merchant a person excluded,
-    by its covered merchant id or its store domain: HTTPException 409 {"error": "seller_excluded", "message": ...},
+    by its covered merchant id or its store domain (for every brand, or for an item's brand): HTTPException 409 {"error": "seller_excluded", "message": ...},
     or 503 {"error": "seller_check_unavailable", ...} when the check cannot be read and no snapshot can decide
     (fail closed). A no-op with SELLER_EXCLUSION off."""
     try:
-        await _seller_exclusion.require_seller_not_excluded(merchant_id=merchant_id or None, surface=surface)
+        await _seller_exclusion.require_seller_not_excluded(
+            merchant_id=merchant_id or None, surface=surface,
+            brands=_seller_exclusion.connected_item_brands(merchant_id, items),
+        )
     except _seller_exclusion.SellerRefused as exc:
         raise _seller_exclusion.http_exception(exc) from None
 
@@ -5225,12 +5232,11 @@ async def agent_create_acp_checkout_session(
         raise HTTPException(status_code=400, detail="merchant_id is required")
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
-    # ADR-033 P4: as the order create.
-    await _refuse_excluded_merchant(merchant_id, surface="agent_acp_session")
-
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="items[] is required")
+    # ADR-033 P4: as the order create.
+    await _refuse_excluded_merchant(merchant_id, surface="agent_acp_session", items=items)
 
     # Determine platform for ACP routing.
     stores = await get_merchant_active_stores(merchant_id)
@@ -5918,6 +5924,10 @@ async def agent_search_products(
                 if allowed:
                     subquery_where_allowed = "AND merchant_id = ANY(:allowed_merchants)"
                     params["allowed_merchants"] = allowed
+                # ADR-033 P4: dropped inside the subquery, before its LIMIT ("" with nothing excluded).
+                _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_browse")
+                subquery_where_allowed += _sx_sql
+                params.update(_sx_binds)
 
                 rows = await database.fetch_all(
                     """
@@ -9110,9 +9120,6 @@ async def agent_create_order(
     _agent_order_id_for_perf = None
     if order_request.merchant_id == EXTERNAL_SEED_MERCHANT_ID:
         raise HTTPException(status_code=400, detail="EXTERNAL_PRODUCT_CHECKOUT_DISABLED")
-    # ADR-033 P4: no order for a seller a person excluded (409 seller_excluded), nor while that cannot be checked
-    # and no snapshot can decide (503 seller_check_unavailable). Nothing is read with SELLER_EXCLUSION off.
-    await _refuse_excluded_merchant(order_request.merchant_id, surface="agent_orders_create")
 
     # STEP 1: Governance validation (before main logic), once per create: POST /agent/v2/orders
     # runs it itself before it answers anything (validate_order_create_governance).
@@ -9366,6 +9373,14 @@ async def agent_create_order(
         if held_quote_response is not None:
             _agent_order_id_for_perf = held_quote_response.get("order_id") if isinstance(held_quote_response, dict) else None
             return held_quote_response
+
+        # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+        # checked and no snapshot can decide (503 seller_check_unavailable). Here and no earlier: governance and
+        # the quote's owner come first, and an order this create already made is answered before any refusal that
+        # says nothing was ordered. Neither code is a listed refusal. Nothing is read with SELLER_EXCLUSION off.
+        await _refuse_excluded_merchant(
+            order_request.merchant_id, surface="agent_orders_create", items=order_request.items,
+        )
 
         if isinstance(store_info_for_policy, BaseException):
             raise store_info_for_policy

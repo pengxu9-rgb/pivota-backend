@@ -35,19 +35,23 @@ def _flag_off(monkeypatch):
     monkeypatch.delenv("SELLER_EXCLUSION", raising=False)
 
 
-def test_the_pinned_sites_are_exactly_the_literals_that_carry_a_fragment():
-    assert render.fragment_sites() == GOLDEN["sites"]
+@pytest.mark.parametrize("relpath", sorted(GOLDEN["literals"]))
+def test_flag_off_each_changed_literal_is_the_pre_p4_text(relpath):
+    """Both ways: a changed literal that is not the base tree's text, and a pinned one that lost its fragment."""
+    assert render.fragment_texts()[relpath] == GOLDEN["literals"][relpath]
+    assert not any(MARK in text or "sx_" in text for text in GOLDEN["literals"][relpath])
 
 
-@pytest.mark.parametrize("key", sorted(GOLDEN["statements"]))
-def test_flag_off_each_changed_statement_is_the_pre_p4_text(key):
-    now = render.render_all(GOLDEN["sites"])
-    assert now[key] == GOLDEN["statements"][key]
-    assert MARK not in now[key]
+def test_the_pin_holds_every_changed_literal():
+    assert {k: len(v) for k, v in GOLDEN["literals"].items()} == {
+        "routes/agent_shop_gateway.py": 14, "routes/agent_api.py": 4, "services/agent_pdp_view_assembler.py": 3,
+        "services/pivot_query_service.py": 7}
 
 
-def test_every_statement_was_rendered():
-    assert set(render.render_all(GOLDEN["sites"])) == set(GOLDEN["statements"])
+def test_flag_off_each_driven_statement_is_the_pre_p4_text():
+    now = render.driven_statements()
+    assert now == GOLDEN["driven"]
+    assert not any(MARK in text for text in now.values())
 
 
 @pytest.mark.parametrize("value", ["", "off", "false", "0", "no", "enforce"])
@@ -60,7 +64,22 @@ def test_each_fragment_is_empty_with_the_switch_off(monkeypatch, value):
     assert sx.offer_exclusion_clause("o") == ""
     assert sx.product_exclusion_clause("cp") == ""
     assert sx.mark_clause("seed") == ""
-    assert sx.token_seller_ctx(destination_url="https://www.examplestore.test/p") == {}
+    assert sx.sku_has_unmarked_offer_clause("s") == ""
+
+
+async def test_the_products_cache_clause_is_empty_off_and_with_nothing_excluded(monkeypatch):
+    from services.seller_admission import exclusion_check as sx
+
+    sx.reset_state()
+    try:
+        assert await sx.connected_sql(surface="t") == ("", {})
+        monkeypatch.setenv("SELLER_EXCLUSION", "on")
+        import time
+
+        sx._STATE.snapshot = sx.ExclusionSnapshot((), {}, time.monotonic())
+        assert await sx.connected_sql(surface="t") == ("", {})
+    finally:
+        sx.reset_state()
 
 
 @pytest.mark.parametrize("value", ["on", "true", "1", "yes", " ON "])
@@ -86,6 +105,7 @@ def test_flag_on_the_driven_statements_add_the_mark_and_nothing_else(monkeypatch
         stripped = (on[key]
                     .replace("\n                  AND external_product_seeds.excluded_by_admission_id IS NULL", "")
                     .replace("\n                       AND o.excluded_by_admission_id IS NULL", "")
+                    .replace(" AND o.excluded_by_admission_id IS NULL", "")
                     .replace("\n        AND cp.excluded_by_admission_id IS NULL", "")
                     .replace(" AND catalog_products.excluded_by_admission_id IS NULL", ""))
         assert stripped == off[key], key
