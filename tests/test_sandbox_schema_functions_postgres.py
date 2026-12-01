@@ -551,30 +551,66 @@ async def test_the_row_the_migration_inserts_is_the_row_the_job_inserts(dbs):
 
 SET = "public.seller_admission_settings"
 FN = "CREATE FUNCTION public.zt() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE WARNING 'SEED RAN'; RETURN NEW; END$$"
-SHAPE = "not migration 303's shape, or an INSERT on it could run code"
+SHAPE = "the settings table is not migration 303's: "
+ONE, RUN, COLS = SHAPE + "it is not one ordinary table", SHAPE + "a trigger, a rule or row security", SHAPE + "its columns are not 303's"
+PLAIN, EXTRA = SHAPE + "column .* is generated", SHAPE + "column z is not 303's and has a default or is NOT NULL"
+CONS, INDEX = SHAPE + "its constraints are not 303's", SHAPE + "an index on it evaluates"
+
+
+def _add(column):
+    return ["ALTER TABLE %s ADD COLUMN %s" % (SET, column)]
+
+
 SEED = {
-    "before_insert_trigger": ([FN, "CREATE TRIGGER z BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION public.zt()" % SET], SHAPE),
-    "after_insert_statement_trigger": ([FN, "CREATE TRIGGER z AFTER UPDATE OR INSERT ON %s EXECUTE FUNCTION public.zt()" % SET], SHAPE),
-    "row_security": (["ALTER TABLE %s ENABLE ROW LEVEL SECURITY" % SET], SHAPE),
-    "a_rule": ([FN, "CREATE RULE z AS ON INSERT TO %s DO ALSO NOTHING" % SET], SHAPE),
+    "before_insert_trigger": ([FN, "CREATE TRIGGER z BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION public.zt()" % SET], RUN),
+    "after_insert_statement_trigger": ([FN, "CREATE TRIGGER z AFTER UPDATE OR INSERT ON %s EXECUTE FUNCTION public.zt()" % SET], RUN),
+    "row_security": (["ALTER TABLE %s ENABLE ROW LEVEL SECURITY" % SET], RUN),
+    "forced_row_security": (["ALTER TABLE %s FORCE ROW LEVEL SECURITY" % SET], RUN),
+    "a_rule": ([FN, "CREATE RULE z AS ON INSERT TO %s DO ALSO NOTHING" % SET], RUN),
     "a_view": (["DROP TABLE " + SET, "CREATE VIEW %s AS SELECT true AS id, 'off'::text AS admission_mode, false AS marking, "
-                "NULL::timestamptz AS cutoff_at, NULL::text AS updated_by" % SET], SHAPE),
+                "NULL::timestamptz AS cutoff_at, NULL::text AS updated_by" % SET], ONE),
     # the INSERT is routed to a partition, whose own trigger would run
     "a_partitioned_table": ([FN, "DROP TABLE " + SET, "CREATE TABLE %s (id boolean, admission_mode text, marking boolean, cutoff_at "
                              "timestamptz, updated_by text) PARTITION BY LIST (id)" % SET, "CREATE TABLE public.zp PARTITION OF %s "
                              "FOR VALUES IN (true)" % SET, "CREATE TRIGGER z BEFORE INSERT ON public.zp FOR EACH ROW EXECUTE FUNCTION "
-                             "public.zt()"], SHAPE),
-    "a_missing_column": (["ALTER TABLE %s DROP COLUMN cutoff_at" % SET], SHAPE),
-    "a_column_of_another_type": (["ALTER TABLE %s ALTER COLUMN updated_by TYPE varchar" % SET], SHAPE),
-    "a_domain_column": (["CREATE DOMAIN public.zd AS text", "ALTER TABLE %s ALTER COLUMN updated_by TYPE public.zd" % SET], SHAPE),
-    "a_generated_column": (["ALTER TABLE %s DROP COLUMN updated_by" % SET,
-                            "ALTER TABLE %s ADD COLUMN updated_by text GENERATED ALWAYS AS ('x') STORED" % SET], SHAPE),
-    "a_default_on_a_column_we_leave_out": (["ALTER TABLE %s ALTER COLUMN updated_by SET DEFAULT 'x'" % SET], "not the one row"),
-    "a_default_cutoff": (["ALTER TABLE %s ALTER COLUMN cutoff_at SET DEFAULT now()" % SET], "not the one row"),
-    "a_check_that_refuses_the_row": (["ALTER TABLE %s ADD CONSTRAINT z CHECK (marking) NOT VALID" % SET], "could not be inserted"),
-    "a_new_required_column": (["ALTER TABLE %s ADD COLUMN z text NOT NULL" % SET], "could not be inserted"),
-    "a_default_that_moves_a_sequence": (["CREATE SEQUENCE public.zs", "ALTER TABLE %s ADD COLUMN z bigint DEFAULT "
-                                         "nextval('public.zs'::regclass)" % SET], "a sequence that was advanced"),
+                             "public.zt()"], ONE),
+    "a_parent": (["CREATE TABLE public.zp ()", "ALTER TABLE %s INHERIT public.zp" % SET], ONE),
+    "a_child": (["CREATE TABLE public.zc () INHERITS (%s)" % SET], ONE),
+    "unlogged": (["ALTER TABLE %s SET UNLOGGED" % SET], ONE),
+    "a_typed_table": (["DROP TABLE " + SET, "CREATE TYPE public.zt2 AS (id boolean)", "CREATE TABLE %s OF public.zt2" % SET], ONE),
+    "a_missing_column": (["ALTER TABLE %s DROP COLUMN cutoff_at" % SET], COLS),
+    "a_column_of_another_type": (["ALTER TABLE %s ALTER COLUMN updated_by TYPE varchar" % SET], COLS),
+    "a_column_with_a_length": (["ALTER TABLE %s ALTER COLUMN cutoff_at TYPE timestamptz(3)" % SET], COLS),
+    "a_column_now_required": (["ALTER TABLE %s ALTER COLUMN updated_by SET NOT NULL" % SET], COLS),
+    "a_column_no_longer_required": (["ALTER TABLE %s ALTER COLUMN marking DROP NOT NULL" % SET], COLS),
+    "a_default_dropped": (["ALTER TABLE %s ALTER COLUMN marking DROP DEFAULT" % SET], COLS),
+    "a_default_on_a_column_without_one": (["ALTER TABLE %s ALTER COLUMN updated_by SET DEFAULT 'x'" % SET], COLS),
+    "a_default_cutoff": (["ALTER TABLE %s ALTER COLUMN cutoff_at SET DEFAULT now()" % SET], COLS),
+    "a_volatile_default_on_a_named_column": (["ALTER TABLE %s ALTER COLUMN updated_at SET DEFAULT clock_timestamp()" % SET], COLS),
+    "a_domain_on_a_named_column": (["CREATE DOMAIN public.zd AS text", "ALTER TABLE %s ALTER COLUMN updated_by TYPE public.zd" % SET], PLAIN),
+    "a_generated_named_column": (["ALTER TABLE %s DROP COLUMN updated_by" % SET,
+                                  "ALTER TABLE %s ADD COLUMN updated_by text GENERATED ALWAYS AS ('x') STORED" % SET], PLAIN),
+    "a_collation_of_its_own": (["ALTER TABLE %s ALTER COLUMN updated_by TYPE text COLLATE \"C\"" % SET], PLAIN),
+    "a_check_that_refuses_the_row": (["ALTER TABLE %s ADD CONSTRAINT z CHECK (marking) NOT VALID" % SET], CONS),
+    "a_foreign_key": (["CREATE TABLE public.zk (a text PRIMARY KEY)",
+                       "ALTER TABLE %s ADD CONSTRAINT z FOREIGN KEY (updated_by) REFERENCES public.zk NOT VALID" % SET], RUN),
+    "a_unique_constraint": (["ALTER TABLE %s ADD CONSTRAINT z UNIQUE (updated_by)" % SET], CONS),
+    "an_exclusion_constraint": (["ALTER TABLE %s ADD CONSTRAINT z EXCLUDE USING btree (updated_by WITH =)" % SET], CONS),
+    "the_mode_check_widened": (["ALTER TABLE %s DROP CONSTRAINT ck_seller_admission_settings_mode" % SET, "ALTER TABLE %s ADD CONSTRAINT "
+                                "ck_seller_admission_settings_mode CHECK (admission_mode IN ('off', 'report', 'enforce'))" % SET], CONS),
+    "the_mode_check_not_valid": (["ALTER TABLE %s DROP CONSTRAINT ck_seller_admission_settings_mode" % SET, "ALTER TABLE %s ADD CONSTRAINT "
+                                  "ck_seller_admission_settings_mode CHECK (admission_mode IN ('off', 'report')) NOT VALID" % SET], CONS),
+    "the_primary_key_dropped": (["ALTER TABLE %s DROP CONSTRAINT seller_admission_settings_pkey" % SET], CONS),
+    "an_expression_index": (["CREATE INDEX z ON %s (lower(updated_by))" % SET], INDEX),
+    "a_partial_index": (["CREATE INDEX z ON %s (updated_by) WHERE (updated_by > 'a')" % SET], INDEX),
+    "an_index_of_another_kind": (["CREATE INDEX z ON %s USING hash (updated_by)" % SET], INDEX),
+    "a_new_required_column": (_add("z text NOT NULL"), EXTRA),
+    "a_default_that_moves_a_sequence": (["CREATE SEQUENCE public.zs"] + _add("z bigint DEFAULT nextval('public.zs'::regclass)"), EXTRA),
+    "a_constant_default": (_add("z text DEFAULT 'x'"), EXTRA),
+    "an_identity": (_add("z bigint GENERATED BY DEFAULT AS IDENTITY"), PLAIN),
+    "an_enum_column": (["CREATE TYPE public.ze AS ENUM ('a')"] + _add("z public.ze"), PLAIN),
+    "a_composite_column": (["CREATE TYPE public.zc2 AS (a text)"] + _add("z public.zc2"), PLAIN),
+    "an_array_of_a_domain": (["CREATE DOMAIN public.zd AS text"] + _add("z public.zd[]"), PLAIN),
     "a_row_already_there": (["INSERT INTO %s (id, marking) VALUES (true, true)" % SET], "rows in a table that is not a ledger"),
     "our_row_already_there": ([A.SETTINGS_INSERT], "rows in a table that is not a ledger"),
 }
@@ -585,10 +621,8 @@ async def test_the_row_is_not_inserted_where_it_could_run_code_or_would_not_be_t
     statements, match = SEED[name]
     plan = _plan_of(dump303, *statements)
     kinds = dict(plan.kinds, CreateTrigStmt=plan.count("CreateTrigStmt") + sum("CREATE TRIGGER" in s for s in statements))
-    secured = frozenset({SET}) if name == "row_security" else frozenset()
-    if name == "a_view":
-        monkeypatch.setattr(A, "_audit_refusal", None)  # refused before it
-    plan = replace(plan, kinds=tuple(sorted(kinds.items())), row_security=secured)
+    plan = replace(plan, kinds=tuple(sorted(kinds.items())),
+                   row_security=frozenset({SET}) if name == "row_security" else frozenset())
     monkeypatch.setattr(A, "validate_schema_sql", lambda text: plan)
     dst = await _as_apply_role()
     try:
@@ -600,6 +634,81 @@ async def test_the_row_is_not_inserted_where_it_could_run_code_or_would_not_be_t
         assert await A._user_table_count(dst) == 0  # rolled back
     finally:
         await dst.close()
+
+
+#: The review's probe on 6263fca26: the parser ACCEPTS each of these, and the apply committed all six. No function of the
+#: dump's ran; a volatile built-in did (the lock was still held after the commit, the WAL message outlives a rollback).
+MEASURED = {
+    "advisory_lock": ("z boolean DEFAULT (pg_catalog.pg_advisory_lock(4242) IS NULL)", EXTRA),
+    "wal_message": ("z pg_catalog.pg_lsn DEFAULT pg_catalog.pg_logical_emit_message(false, 'p'::text, 'x'::text)", EXTRA),
+    "notify": ("z boolean DEFAULT (pg_catalog.pg_notify('c'::text, 'x'::text) IS NULL)", EXTRA),
+    "sleep": ("z boolean DEFAULT (pg_catalog.pg_sleep(0.2) IS NULL)", EXTRA),
+    "generated": ("z text GENERATED ALWAYS AS (pg_catalog.upper(admission_mode)) STORED", PLAIN),
+    "domain": ("z public.currency_code", PLAIN),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MEASURED))
+async def test_what_the_parser_accepts_on_the_settings_table_never_reaches_the_insert(dbs, tmp_path, dump303, name):
+    import asyncpg
+
+    column, match = MEASURED[name]
+    mark = "    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,\n    CONSTRAINT ck_seller_admission_settings_mode"
+    text = _sub(dump303, mark, mark.replace("NOT NULL,\n", "NOT NULL,\n    %s,\n" % column, 1))
+    A.validate_schema_sql(text)  # the parser's rule is about the dump's code, not about built-ins
+    dst = await _as_apply_role()
+    try:
+        with pytest.raises(A.SchemaRefused, match=match):
+            await A.apply_schema(dst, _drop(tmp_path, text, await _server_major(dst)))
+        assert await dst.fetchval("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242") == 0
+        assert await A._user_table_count(dst) == 0
+    finally:
+        await dst.close()
+
+
+@pytest.mark.parametrize("statements", [
+    ["ALTER TABLE %s ADD COLUMN z text" % SET], ["ALTER TABLE %s ADD COLUMN z timestamptz, ADD COLUMN y jsonb" % SET],
+    ["ALTER TABLE %s ADD COLUMN z text[]" % SET], ["CREATE INDEX z ON %s (updated_at)" % SET],
+    ["CREATE UNIQUE INDEX z ON %s (updated_by, id)" % SET],
+    ["ALTER TABLE %s ADD COLUMN z text" % SET, "ALTER TABLE %s DROP COLUMN z" % SET],
+])
+async def test_what_a_later_migration_may_add_is_accepted(dbs, tmp_path, dump303, monkeypatch, statements):
+    plan = _plan_of(dump303, *statements)
+    monkeypatch.setattr(A, "validate_schema_sql", lambda text: plan)
+    dst = await _as_apply_role()
+    try:
+        report = await A.apply_schema(dst, _drop(tmp_path, dump303, await _server_major(dst)))
+        assert report["seeded"] == ["public.seller_admission_settings"]
+    finally:
+        await dst.close()
+
+
+async def test_the_insert_names_every_column_of_303s(dbs):
+    import asyncpg
+
+    named = re.search(r"\((.*?)\) VALUES", A.SETTINGS_INSERT).group(1).split(", ")
+    assert named == [n for n, _, _, _ in A.SETTINGS_COLUMNS]
+    _psql(SRC, REVIEWED)
+    src = await asyncpg.connect(SRC)
+    try:
+        await src.execute("SET search_path = pg_catalog, pg_temp")
+        table = await src.fetchrow(A._SETTINGS_TABLE_SQL, A.SETTINGS_TABLE)
+        assert await A._settings_refusal(src, table) is None  # the migration's own table, read the same way
+        assert [r["name"] for r in await src.fetch(A._SETTINGS_COLUMNS_SQL + " ORDER BY a.attnum", table["oid"])] == named
+    finally:
+        await src.close()
+
+
+@pytest.mark.parametrize("insert,match", [
+    (A.SETTINGS_INSERT.replace("NULL, FALSE, NULL", "NULL, TRUE, NULL"), "not the one row"),
+    (A.SETTINGS_INSERT.replace("NULL, FALSE, NULL", "NULL, FALSE, 'x'"), "not the one row"),
+    (A.SETTINGS_INSERT.replace("NULL, FALSE, NULL", "pg_catalog.now(), FALSE, NULL"), "not the one row"),
+    (A.SETTINGS_INSERT.replace("'off'", "'enforce'"), "could not be inserted"),
+])
+async def test_a_row_that_is_not_ours_is_not_committed(dbs, tmp_path, dump303, monkeypatch, insert, match):
+    assert insert != A.SETTINGS_INSERT
+    monkeypatch.setattr(A, "SETTINGS_INSERT", insert)
+    await _refused(tmp_path, dump303, match)
 
 
 @pytest.mark.parametrize("statement,match", [

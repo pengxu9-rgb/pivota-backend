@@ -804,20 +804,53 @@ async def _has_rows(conn, name: str, forced: bool) -> bool:
 
 #: Migration 303's own row (its INSERT, spelled out). The dump carries no rows, and 307's triggers treat a missing
 #: settings row as an error, so the sandbox gets the migration's default: CONSTANTS, never a row read from prod.
+#: EVERY column of 303's is named, because an INSERT evaluates the default of each column it does not name.
 SETTINGS_TABLE = "public.seller_admission_settings"
-SETTINGS_INSERT = "INSERT INTO public.seller_admission_settings (id, admission_mode, marking) VALUES (TRUE, 'off', FALSE)"
-_SETTINGS_SHAPE_SQL = """
-SELECT c.relkind::pg_catalog.text AS relkind, c.relrowsecurity,
+SETTINGS_INSERT = ("INSERT INTO public.seller_admission_settings (id, admission_mode, cutoff_at, marking, updated_by, updated_at) "
+                   "VALUES (TRUE, 'off', NULL, FALSE, NULL, pg_catalog.now())")
+#: What an INSERT evaluates, beside the columns' defaults: generated columns, domains' CHECKs, the table's CHECKs, the
+#: expressions, predicates and operator classes of its indexes, its triggers, rules, policies and foreign keys. The
+#: parser lets all of those call pg_catalog's functions, and at INSERT time that includes VOLATILE ones (a session
+#: lock, a WAL message, a NOTIFY), which no DDL of the dump would run. So the table must BE 303's, as the catalogs
+#: spell it, before the one INSERT: (name, type, required, default). A later migration may add a column that nothing
+#: is evaluated for, or a plain index; anything else is refused until this list is reviewed (303 says phase 3 widens
+#: the mode CHECK).
+SETTINGS_COLUMNS = (("id", "boolean", True, "true"), ("admission_mode", "text", True, "'off'::text"),
+                    ("cutoff_at", "timestamp with time zone", False, None), ("marking", "boolean", True, "false"),
+                    ("updated_by", "text", False, None), ("updated_at", "timestamp with time zone", True, "CURRENT_TIMESTAMP"))
+SETTINGS_CONSTRAINTS = (
+    ("ck_seller_admission_settings_mode", "c", "CHECK ((admission_mode = ANY (ARRAY['off'::text, 'report'::text])))"),
+    ("ck_seller_admission_settings_one_row", "c", "CHECK (id)"), ("seller_admission_settings_pkey", "p", "PRIMARY KEY (id)"))
+_SETTINGS_TABLE_SQL = """
+SELECT c.oid, c.relkind::pg_catalog.text AS relkind, c.relpersistence::pg_catalog.text AS persistence, c.relispartition,
+       c.relrowsecurity OR c.relforcerowsecurity AS row_security, c.reloftype <> 0 AS typed, am.amname::pg_catalog.text AS am,
        EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid) AS has_rule,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid OR h.inhparent = c.oid) AS inherits,
        EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
-                WHERE t.tgrelid = c.oid AND NOT t.tgisinternal AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert,
-       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0
-           AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity = ''
-           AND (a.attname, a.atttypid) IN (('id', 'pg_catalog.bool'::pg_catalog.regtype),
-                ('admission_mode', 'pg_catalog.text'::pg_catalog.regtype), ('marking', 'pg_catalog.bool'::pg_catalog.regtype),
-                ('cutoff_at', 'pg_catalog.timestamptz'::pg_catalog.regtype), ('updated_by', 'pg_catalog.text'::pg_catalog.regtype)))
-         AS columns
-  FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1)
+                WHERE t.tgrelid = c.oid AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert
+  FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE c.oid = pg_catalog.to_regclass($1)
+"""
+_SETTINGS_COLUMNS_SQL = """
+SELECT a.attname::pg_catalog.text AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS required,
+       pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default, a.atthasdef AS has_default,
+       a.attgenerated <> '' OR a.attidentity <> '' AS computed,
+       t.typtype = 'b' AND t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace AS plain,
+       a.attcollation IN (0, 'pg_catalog."default"'::pg_catalog.regcollation) AS usual_collation
+  FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+ WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+"""
+_SETTINGS_CONSTRAINTS_SQL = """
+SELECT k.conname::pg_catalog.text AS name, k.contype::pg_catalog.text AS type, pg_catalog.pg_get_constraintdef(k.oid) AS def
+  FROM pg_catalog.pg_constraint k WHERE k.conrelid = $1 ORDER BY 1
+"""
+_SETTINGS_INDEXES_SQL = """
+SELECT i.indexprs IS NULL AND i.indpred IS NULL AND am.amname = 'btree' AND NOT i.indisexclusion
+       AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) u (oid)
+                         JOIN pg_catalog.pg_opclass o ON o.oid = u.oid
+                        WHERE o.opcnamespace <> 'pg_catalog'::pg_catalog.regnamespace) AS plain
+  FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid JOIN pg_catalog.pg_am am ON am.oid = c.relam
+ WHERE i.indrelid = $1
 """
 _SETTINGS_ROW_SQL = """
 SELECT pg_catalog.count(*) AS rows, pg_catalog.count(*) FILTER (WHERE id AND admission_mode = 'off' AND NOT marking
@@ -825,17 +858,45 @@ SELECT pg_catalog.count(*) AS rows, pg_catalog.count(*) FILTER (WHERE id AND adm
 """
 
 
+async def _settings_refusal(conn, table) -> Optional[str]:
+    """Why an INSERT into the settings table would evaluate something 303's does not, or None. Read from pg_catalog
+    in the INSERT's own transaction, in which nothing but the apply's own statements has run."""
+    if table["relkind"] != "r" or table["persistence"] != "p" or table["relispartition"] or table["inherits"] \
+            or table["typed"] or table["am"] != "heap":
+        return "it is not one ordinary table"
+    if table["row_security"] or table["has_rule"] or table["on_insert"]:
+        return "a trigger, a rule or row security could run on an INSERT"
+    wanted = {name: (type_, required, default) for name, type_, required, default in SETTINGS_COLUMNS}
+    found = {}
+    for c in await conn.fetch(_SETTINGS_COLUMNS_SQL, table["oid"], timeout=APPLY_STATEMENT_SECONDS):
+        if c["computed"] or not c["plain"] or not c["usual_collation"]:
+            return "column %s is generated, an identity, not a pg_catalog base type or has its own collation" % c["name"]
+        if c["name"] in wanted:
+            found[c["name"]] = (c["type"], c["required"], c["default"])
+        elif c["has_default"] or c["required"]:
+            return "column %s is not 303's and has a default or is NOT NULL" % c["name"]
+    if found != wanted:
+        return "its columns are not 303's"
+    constraints = tuple((k["name"], k["type"], k["def"]) for k in await conn.fetch(
+        _SETTINGS_CONSTRAINTS_SQL, table["oid"], timeout=APPLY_STATEMENT_SECONDS))
+    if constraints != SETTINGS_CONSTRAINTS:
+        return "its constraints are not 303's"
+    if not all(i["plain"] for i in await conn.fetch(_SETTINGS_INDEXES_SQL, table["oid"], timeout=APPLY_STATEMENT_SECONDS)):
+        return "an index on it evaluates an expression, a predicate or an operator class that is not pg_catalog's"
+    return None
+
+
 async def _seed_settings(conn) -> bool:
     """Insert 303's settings row where its table is there and empty (a table with a row is the audit's to refuse).
-    True = inserted. A CHECK or default on it runs pg_catalog's functions only (the parser's rule); what could run the
-    dump's code on an INSERT, a trigger, a rule or row security, is refused first, like a ledger table's."""
+    True = inserted."""
     import asyncpg
 
-    shape = await conn.fetchrow(_SETTINGS_SHAPE_SQL, SETTINGS_TABLE, timeout=APPLY_STATEMENT_SECONDS)
-    if shape is None:
+    table = await conn.fetchrow(_SETTINGS_TABLE_SQL, SETTINGS_TABLE, timeout=APPLY_STATEMENT_SECONDS)
+    if table is None:
         return False
-    if shape["relkind"] != "r" or shape["relrowsecurity"] or shape["has_rule"] or shape["on_insert"] or shape["columns"] != 5:
-        raise SchemaRefused("the settings table is not migration 303's shape, or an INSERT on it could run code")
+    why = await _settings_refusal(conn, table)
+    if why:
+        raise SchemaRefused("the settings table is not migration 303's: %s" % why)
     try:
         if (await conn.fetchrow(_SETTINGS_ROW_SQL, timeout=APPLY_STATEMENT_SECONDS))["rows"]:
             return False

@@ -172,8 +172,10 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   security, a default other than now()); `standard_conforming_strings` re-asserted; the
   ledger rows; then, where `seller_admission_settings` is there and empty, migration 303's own default row
   (id TRUE, `admission_mode` off, `marking` FALSE, nothing else) from constants in this job, never read from
-  prod (307's triggers treat no settings row as an error; refused if a trigger, a rule or row security could
-  run code on that INSERT); then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
+  prod (307's triggers treat no settings row as an error. An INSERT evaluates the default of every column it does
+  not name, generated columns, domains, CHECKs, index expressions and triggers, and there VOLATILE built-ins
+  would run; so it names every column, and the table must be 303's exactly as the catalogs spell it, plus at
+  most nullable plain columns without a default and plain indexes); then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
   ledgers and exactly that row in that one (read with row security off, and past a declared FORCE inside a rolled-back savepoint, so a
   policy can neither hide a row nor run); no GRANT on any table, column, function, type or schema the role
   owns; no default privileges; no SECURITY DEFINER function; no large object at all; no per-role setting
