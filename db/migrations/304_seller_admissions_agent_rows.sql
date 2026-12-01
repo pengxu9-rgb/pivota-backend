@@ -87,7 +87,8 @@
 -- triggers). Once ADR-033 P3's 307 is applied, every catalog INSERT takes ROW SHARE on seller_admissions through
 -- its foreign key, so a DDL here queued behind a long writer would stall catalog writes behind it. The
 -- lock_timeout bounds that wait: the migration fails fast and is retried, instead of queueing writers. Apply
--- order: 303, then 304, then 307.
+-- order: 303, then 304, then 307. Reverted in the opposite order: 303's down file would drop the table and every agent
+-- row with it. After applying or reverting, check that the objects are there or gone, not the exit code.
 SET LOCAL lock_timeout = '5s';
 
 -- ── the columns ────────────────────────────────────────────────────────────────────────────────────────

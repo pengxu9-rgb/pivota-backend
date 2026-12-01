@@ -8,7 +8,11 @@
 -- -1 or ON_ERROR_STOP does not go on past the refusal, and the table's lock is taken before the rows are looked at, so
 -- no row can arrive between the look and the drops. The lock_timeout bounds the wait for that lock, as in 304 itself.
 -- Each drop is an EXECUTE, so a driver that splits on ';' cannot run one by itself. It refuses outside READ COMMITTED: there
--- the look would use a snapshot taken before the lock. psql prints the refusal but exits 0 unless ON_ERROR_STOP is set.
+-- the look would use a snapshot taken before the lock. psql prints the refusal but exits 0 unless ON_ERROR_STOP is set:
+-- AFTER RUNNING IT, look at the object, not the exit code: to_regprocedure('public.seller_may_show(text,text,text,text)')
+-- is null only if it ran.
+-- ORDER: 307's down file first, then this one, then 303's. 303's drops the table, agent rows and all, and this file cannot
+-- see that coming: run in the wrong order it finds no table and has nothing to refuse.
 DO $down$
 DECLARE
     guard_rows integer := 0;
