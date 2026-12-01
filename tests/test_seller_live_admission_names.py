@@ -22,10 +22,10 @@ _DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
 _M303 = _REPO / "db/migrations/303_seller_admissions.sql"
 _WRITER = _REPO / "services/seller_admission/agent_admission.py"
 
-PIN = "SET search_path = pg_catalog, public, pg_temp"
+PIN = "SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off"
 FUNCTIONS = {"seller_admission_agent_evidence_ok", "seller_admission_withdrawal_stays_down",
              "seller_admissions_guard_update", "seller_admissions_guard_insert", "seller_may_show_detail",
-             "seller_may_show"}
+             "seller_may_show", "seller_admission_blocked_at", "seller_admission_clears_guard"}
 #: The only unqualified things a FROM or JOIN in these files may name: set-returning functions of pg_catalog.
 _CATALOG_SOURCES = {"jsonb_array_elements", "jsonb_object_keys", "unnest"}
 
@@ -52,7 +52,7 @@ def unqualified(sql: str, names: set) -> list:
     """Every mention of one of our names, or of any table, that does not say its schema."""
     text = _strip_literals(_strip_comments(sql))
     # A trigger's own name takes no schema (it lives on its table), though ours share their functions' names.
-    text = re.sub(r"\b(TRIGGER (?:IF EXISTS )?)seller_admissions_guard_(?:update|insert)\b", r"\1_", text)
+    text = re.sub(r"\b(TRIGGER (?:IF EXISTS )?)seller_admission(?:s_guard_(?:update|insert)|_clears_guard_\w+)\b", r"\1_", text)
     out = []
     text = re.sub(r"\b(CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?)\w+", r"\1_", text)  # nor does a new index's
     for m in re.finditer(r"(?<![\w.])(%s)\b" % "|".join(sorted(names, key=len, reverse=True)), text, re.I):
@@ -61,9 +61,9 @@ def unqualified(sql: str, names: set) -> list:
         if not m.group(1).startswith("public."):
             out.append(m.group(0))
     for m in re.finditer(r"\b(DISTINCT\s+)?(FROM|JOIN|UPDATE|INSERT\s+INTO|MERGE\s+INTO|DELETE\s+FROM|TRUNCATE|"
-                         r"TABLE(?:\s+IF\s+EXISTS)?)\s+(?:ONLY\s+)?([a-z_][\w.]*)", text, re.I):
+                         r"TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?)\s+(?:ONLY\s+)?([a-z_][\w.]*)", text, re.I):
         distinct, word, name = m.groups()
-        if distinct or (word.upper() == "UPDATE" and name.lower() == "on"):
+        if distinct or (word.upper() in ("UPDATE", "TRUNCATE") and name.lower() in ("on", "or")):
             continue
         if not name.startswith(("public.", "pg_catalog.", "information_schema.")) and name not in _CATALOG_SOURCES:
             out.append(f"{word} {name}")
@@ -126,11 +126,30 @@ def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_bef
     order = [text.index(w) for w in (
         "'search_path', 'pg_catalog, public, pg_temp', true", "'lock_timeout', '5s', true", "'transaction_isolation'",
         "LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE", "origin <> ''person''", "held_at IS NOT NULL",
-        "DROP ")]
+        "SELECT 1 FROM public.seller_admission_seller_clears", "DROP ")]
     assert order == sorted(order)
     # Every drop is an EXECUTE'd literal: no fragment a splitter makes is a drop that runs by itself.
     assert not re.search(r"\b(DROP|ALTER|TRUNCATE|DELETE)\b", _strip_literals(text))
-    assert len(re.findall(r"EXECUTE '(?:DROP|ALTER)", text)) == 28
+    assert len(re.findall(r"EXECUTE '(?:DROP|ALTER)", text)) == 31
+
+
+def test_no_body_of_304_holds_a_backslash():
+    """A body's '\\.' is read under the SESSION's standard_conforming_strings when the function is first compiled."""
+    for name, (_header, body) in functions(_UP.read_text("utf-8")).items():
+        assert "\\" not in body, name
+
+
+def test_304_replaces_no_function_of_303():
+    made = lambda p: {m.group(1) for m in re.finditer(r"FUNCTION (?:public\.)?(\w+)\(", "\n".join(  # noqa: E731
+        l for l in _strip_comments(p.read_text("utf-8")).splitlines() if l.startswith("CREATE")))}
+    assert made(_UP) == FUNCTIONS and not (made(_UP) & made(_M303))
+
+
+def test_no_statement_of_the_clear_names_anything_unqualified():
+    from services.seller_admission import hold_clear
+
+    for sql in (hold_clear._STANDING_SQL, hold_clear._CLEAR_SQL):
+        assert unqualified(sql, _names()) == []
 
 
 def test_the_up_file_bounds_its_wait_for_the_tables_lock_first():

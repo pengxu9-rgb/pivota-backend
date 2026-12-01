@@ -84,21 +84,30 @@ async def _revert(db) -> None:
         await db.execute(_DOWN.read_text("utf-8"))
 
 
+async def _drop_all(database) -> None:
+    """303's and 304's objects, whatever rows they hold (the down files refuse to lose records; this is a throwaway
+    database), then both down files, 304's first."""
+    await database.execute("DROP TABLE IF EXISTS public.seller_admission_seller_clears, public.seller_admissions, "
+                           "public.seller_admission_settings CASCADE")
+    await _apply(_M304_DOWN)
+    await _revert(database)
+
+
 @pytest.fixture
 async def m303():
-    """Migration 303, freshly applied: the down file first, so every test starts from empty tables (the
-    never-deleted trigger refuses the DELETE a fixture would otherwise use). Left applied afterwards."""
+    """Migrations 303 and 304, freshly applied on a database that holds neither (the never-deleted trigger refuses the
+    DELETE a fixture would otherwise use), and dropped again afterwards."""
     from db.database import database
 
     _assert_throwaway_database()
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
-    await _apply(_M304_DOWN)
-    await _revert(database)
+    await _drop_all(database)
     await _apply(_MIGRATION)
     await _apply(_M304)
     yield database
+    await _drop_all(database)
     if not was_connected and database.is_connected:
         await database.disconnect()
 

@@ -278,6 +278,7 @@ from routes.admin_merchant_canonicalize import router as admin_merchant_canonica
 from routes.admin_merchant_reset import router as admin_merchant_reset_router
 from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
 from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
+from routes.admin_seller_hold_clear import router as admin_seller_hold_clear_router
 from routes.internal_seller_admission import router as internal_seller_admission_router
 from services.seller_admission.agent_admission import attestation_payload as seller_admission_attestation_payload
 from routes.admin_shopify_health import router as admin_shopify_health_router
@@ -1245,6 +1246,7 @@ app.include_router(admin_merchant_canonicalize_router)  # Admin merchant canonic
 app.include_router(admin_merchant_reset_router)  # Admin merchant reset
 app.include_router(admin_merchant_is_test_router)  # Admin merchant is_test fact (staff set/clear + audit)
 app.include_router(admin_seller_exclusions_router)  # ADR-033 seller exclusions (dark: SELLER_EXCLUSION_WRITE)
+app.include_router(admin_seller_hold_clear_router)  # ADR-033: a person clears a whole seller (dark: SELLER_HOLD_CLEAR_WRITE)
 app.include_router(internal_seller_admission_router)  # ADR-033 Am1 agent admission, service caller only (dark: SELLER_ADMISSION_AGENT)
 app.include_router(admin_shopify_health_router)  # Admin Shopify health check
 if settings.enable_amazon_sp_api:

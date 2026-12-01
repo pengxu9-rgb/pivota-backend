@@ -36,7 +36,7 @@ _REPO = Path(__file__).resolve().parents[1]
 _M303 = _REPO / "db/migrations/303_seller_admissions.sql"
 _M304 = _REPO / "db/migrations/304_seller_admissions_agent_rows.sql"
 _M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
-_PIN = "search_path=pg_catalog, public, pg_temp"
+_PIN = ["search_path=pg_catalog, public, pg_temp", "standard_conforming_strings=on", "row_security=off"]
 
 
 def _split_url(url: str):
@@ -122,6 +122,8 @@ INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, o
 VALUES ('alapsed.test', 'b', 'US', 'verified_retailer', 'coverage_gap_check', 'live', now() - interval '3 days',
         now() - interval '3 days', now() - interval '50 hours', now() - interval '1 day', 'agent:expired', 'expired');
 RESET session_replication_role;
+INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref)
+VALUES ('cleared.test', 'p', 'reviewed', 'go-1');
 """
 KINDS = 12
 #: domain -> (show, tier, reason) for brand 'b' in US: the answer whatever the session's path.
@@ -135,7 +137,7 @@ GATE = {
     "alapsed.test": (False, "unverified", "no_served_tier"), "unknown.test": (False, "unverified", "no_served_tier"),
 }
 
-_SHADOWED_TABLES = ("seller_admissions", "seller_admission_settings")
+_SHADOWED_TABLES = ("seller_admissions", "seller_admission_settings", "seller_admission_seller_clears")
 _EMPTY = "; ".join(f"CREATE TEMP TABLE {t} (LIKE public.{t})" for t in _SHADOWED_TABLES)
 _PLANT = """
 INSERT INTO pg_temp.seller_admissions (id, selling_domain, brand_key, market, tier, origin, decided_at, created_at,
@@ -151,6 +153,8 @@ CREATE SCHEMA hostile;
 CREATE TABLE hostile.seller_admissions (LIKE public.seller_admissions);
 CREATE TABLE hostile.seller_admission_settings (LIKE public.seller_admission_settings);
 CREATE FUNCTION hostile.seller_exclusion_for_row(text, text, text, text) RETURNS bigint LANGUAGE sql AS 'SELECT NULL::bigint';
+CREATE TABLE hostile.seller_admission_seller_clears (LIKE public.seller_admission_seller_clears);
+CREATE FUNCTION hostile.seller_admission_blocked_at(text, text, timestamptz, timestamptz) RETURNS timestamptz LANGUAGE sql AS 'SELECT NULL::timestamptz';
 CREATE FUNCTION hostile.seller_admission_withdrawal_stays_down(text, text) RETURNS boolean LANGUAGE sql AS 'SELECT false';
 CREATE FUNCTION hostile.seller_admission_agent_evidence_ok(jsonb) RETURNS boolean LANGUAGE sql AS 'SELECT true';
 CREATE FUNCTION hostile.seller_registrable_domain(text) RETURNS text LANGUAGE sql AS $$SELECT 'served.test'::text$$;
@@ -301,6 +305,45 @@ async def test_an_agent_row_that_may_be_stored_is_stored_in_the_real_table_under
 @pytest.mark.parametrize("domain", ["withdrawn.test", "held.test", "aheld.test", "awithdrawn.test"])
 async def test_an_agent_row_of_another_market_of_a_stopped_seller_is_refused_under_every_path(session, domain):
     await _refused(session, "seller_admissions_agent_after_withdrawn_or_held", _AGENT, domain, "CA")
+
+
+@pytest.mark.parametrize("change", ["UPDATE public.seller_admission_seller_clears SET reason = 'other'",
+                                    "DELETE FROM public.seller_admission_seller_clears",
+                                    "TRUNCATE public.seller_admission_seller_clears"])
+async def test_a_clear_is_never_edited_or_deleted_under_every_path(session, change):
+    await _refused(session, "seller_admission_clears_append_only", change)
+
+
+async def test_an_agents_transaction_never_clears_a_seller_under_every_path(session):
+    await session.execute("SELECT set_config('pivota.seller_admission_actor', 'agent', true)")
+    await _refused(session, "seller_admission_clears_person_only",
+                   "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
+                   "VALUES ('held.test', 'p', 'why', 'go')")
+
+
+@pytest.mark.parametrize("quotes", ["on", "off"])
+def test_the_evidence_check_reads_its_patterns_the_same_with_standard_conforming_strings(src, quotes):
+    """A fresh connection, so the body is compiled under the session's own setting."""
+    sql = ("SELECT public.seller_admission_agent_evidence_ok('[{\"check\":\"c\",\"source\":\"s.x\",\"read_at\":"
+           "\"2026-11-29T01:02:03%s5Z\",\"result\":\"pass\"}]'::jsonb)")
+    got = [_must(src, "-c", f"SET standard_conforming_strings = {quotes}", "-c", sql % c).strip().splitlines()[-1] for c in (".", "x")]
+    assert got == ["t", "f"]
+
+
+def test_a_reader_under_forced_row_security_gets_an_error_and_never_an_empty_record(src):
+    role = f"seller_304_path_{os.getpid()}"
+    _build(DOWN)
+    try:
+        for sql in (f"CREATE ROLE {role}", f"GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {role}",
+                    "ALTER TABLE public.seller_admissions ENABLE ROW LEVEL SECURITY"):
+            _must(DOWN, "-c", sql)
+        code, _out, err = _psql(DOWN, "-c", f"SET ROLE {role}", "-c",
+                                "SELECT reason FROM public.seller_may_show('held.test', 'b', 'US', NULL)")
+        assert code != 0 and "row-level security" in err, err
+        code, _out, err = _psql(DOWN, "-c", f"SET ROLE {role}", "-c", _AGENT.replace("$1", "'excluded.test'").replace("$2", "'US'"))
+        assert code != 0 and ("row-level security" in err or "permission denied" in err), err
+    finally:
+        _must(DOWN, "-c", f"DROP OWNED BY {role}", "-c", f"DROP ROLE {role}")
 
 
 async def test_an_agent_row_at_full_is_refused_under_every_path(session):
@@ -473,8 +516,36 @@ async def test_every_function_of_304_pins_its_path_and_no_body_names_anything_un
         await conn.close()
     assert {r["proname"] for r in rows} == FUNCTIONS
     for r in rows:
-        assert r["proconfig"] == [_PIN], r["proname"]
+        assert r["proconfig"] == _PIN, r["proname"]
         assert unqualified(r["prosrc"], _names()) == [], r["proname"]
+    conn = await asyncpg.connect(_url(src))
+    try:
+        rows = {r["proname"]: r for r in await conn.fetch(
+            "SELECT proname, prosecdef, CAST(provolatile AS text) AS v FROM pg_proc "
+            "WHERE pronamespace = 'public'::regnamespace AND proname = ANY ($1)", sorted(FUNCTIONS))}
+        await conn.execute("SET search_path = ''")
+        expressions = [r[0] for r in await conn.fetch(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text LIKE 'public.seller_admission%' "
+            "UNION ALL SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid::regclass::text LIKE 'public.seller_admission%' "
+            "UNION ALL SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid::regclass::text LIKE 'public.seller_admission%' "
+            "UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal "
+            "AND tgrelid::regclass::text LIKE 'public.seller_admission%'")]
+        unchecked = {r[0] for r in await conn.fetch(
+            "SELECT conname FROM pg_constraint WHERE NOT convalidated AND conname LIKE 'ck_seller_admission%agent_evidence' "
+            "OR NOT convalidated AND conname = 'ck_seller_admission_clears_domain'")}
+    finally:
+        await conn.close()
+    assert not any(r["prosecdef"] for r in rows.values())
+    assert {n: r["v"] for n, r in rows.items()} == {
+        "seller_admission_agent_evidence_ok": "i", "seller_admission_withdrawal_stays_down": "i",
+        "seller_admission_blocked_at": "i", "seller_may_show": "s", "seller_may_show_detail": "s",
+        "seller_admissions_guard_update": "v", "seller_admissions_guard_insert": "v", "seller_admission_clears_guard": "v"}
+    assert len(expressions) > 30
+    for e in expressions:  # printed with an empty path, a name outside pg_catalog is printed with its schema
+        assert "OPERATOR(" not in e, e
+        for name in _names():
+            assert not re.search(rf"(?<![\w.]){name}\(", e) and not re.search(rf"\bON {name}\b", e), e
+    assert unchecked == {"ck_seller_admissions_origin_agent_evidence", "ck_seller_admission_clears_domain"}
     # Every trigger on the table is 304's two, or 303's delete refusal: a new one must join this file's questions.
     assert triggers == {"seller_admissions_guard_update", "seller_admissions_guard_insert",
                         "refuse_seller_admission_delete"}
@@ -490,6 +561,8 @@ _ONE_ROW = {
              "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'lane_request', 'live', now() + interval '1 hour')",
     "held_person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, "
                    "held_reason) VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person', now(), 'p', 'r')",
+    "clear": "INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
+             "VALUES ('a.test', 'p', 'why', 'go')",
     "person": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
               "VALUES ('a.test', 'b', 'US', 'verified_retailer', 'person')",
 }
@@ -520,7 +593,7 @@ def test_the_down_file_run_as_plain_psql_refuses_while_an_agent_or_held_row_exis
     refused = row != "person"
     assert ("migration 304 down refused" in err) is refused, err
     assert _columns_and_guards(DOWN) == (("2", "2") if refused else ("0", "0"))
-    assert _must(DOWN, "-c", "SELECT count(*) FROM public.seller_admissions").strip() == "1"
+    assert _must(DOWN, "-c", "SELECT count(*) FROM public.seller_admissions").strip() == ("0" if row == "clear" else "1")
 
 
 @pytest.mark.parametrize("level", ["read committed", "repeatable read", "serializable"])

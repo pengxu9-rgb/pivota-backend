@@ -19,6 +19,7 @@ DECLARE
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+    PERFORM pg_catalog.set_config('row_security', 'off', true);
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'migration 304 down refused: run it at READ COMMITTED';
     END IF;
@@ -39,6 +40,15 @@ BEGIN
             IF guard_rows > 0 THEN
                 RAISE EXCEPTION 'migration 304 down refused: agent rows or held rows exist (they would read as a person''s)';
             END IF;
+        END IF;
+    END IF;
+
+    IF to_regclass('public.seller_admission_seller_clears') IS NOT NULL THEN
+        EXECUTE 'LOCK TABLE public.seller_admission_seller_clears IN ACCESS EXCLUSIVE MODE';
+        EXECUTE 'SELECT 1 FROM public.seller_admission_seller_clears LIMIT 1';
+        GET DIAGNOSTICS guard_rows = ROW_COUNT;
+        IF guard_rows > 0 THEN
+            RAISE EXCEPTION 'migration 304 down refused: a person has cleared a seller (the record would be lost)';
         END IF;
     END IF;
 
@@ -63,6 +73,9 @@ BEGIN
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin';
     EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_agent_evidence_ok(jsonb)';
+    EXECUTE 'DROP TABLE IF EXISTS public.seller_admission_seller_clears';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_clears_guard()';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_blocked_at(text, text, timestamptz, timestamptz)';
     EXECUTE 'DROP FUNCTION IF EXISTS public.seller_admission_withdrawal_stays_down(text, text)';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS decision_token_sha256';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS held_reason';

@@ -108,10 +108,18 @@ async def _clean_side_tables(database) -> None:
         await database.execute("DELETE FROM merchant_stores WHERE lower(coalesce(domain, '')) LIKE :d", {"d": f"%{d}"})
 
 
+async def _drop_all(database) -> None:
+    """Both migrations' objects, whatever rows they hold: the down files refuse to lose records, and this is a throwaway
+    database."""
+    await database.execute("DROP TABLE IF EXISTS public.seller_admission_seller_clears, public.seller_admissions, "
+                           "public.seller_admission_settings CASCADE")
+    await _apply(_M304_DOWN)
+    await _apply(_M303_DOWN)
+
+
 @pytest.fixture
 async def db():
-    """Migrations 303 then 304, freshly applied: 303's down first (it drops the table, so 304's down guard has no rows
-    to refuse on), then 304's (its functions), then both up. The quarantine table (migration 134) and merchant_stores
+    """Migrations 303 then 304, freshly applied on a database that holds neither, and dropped again afterwards. The quarantine table (migration 134) and merchant_stores
     are built when missing and our rows removed. Left applied afterwards."""
     from db.database import database
 
@@ -119,8 +127,7 @@ async def db():
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
-    await _apply(_M303_DOWN)
-    await _apply(_M304_DOWN)
+    await _drop_all(database)
     await _apply(_M303)
     await _apply(_M304)
     await _apply(_M134)
@@ -129,6 +136,7 @@ async def db():
     await _clean_side_tables(database)
     yield database
     await _clean_side_tables(database)
+    await _drop_all(database)  # a sibling gate file that runs 303's down file must not meet 304's objects
     if not was_connected and database.is_connected:
         await database.disconnect()
 
@@ -645,6 +653,131 @@ async def test_a_hold_of_one_brand_and_an_agent_insert_of_another_are_ordered_by
         await b.close()
 
 
+async def _clear(db, domain=DOMAIN, reason="reviewed the whole store"):
+    from services.seller_admission import hold_clear
+
+    return await hold_clear.clear_seller(host=f"www.{domain}", reason=reason, owner_go_ref="go-1", actor="p@example.test")
+
+
+@pytest.mark.parametrize("how", ["held", "withdrawn"])
+async def test_a_persons_clear_lets_agents_admit_the_other_brands_and_a_new_hold_stops_them_again(db, how):
+    async def stop(row):
+        sets = ("held_at = now(), held_by = 'p', held_reason = 'r'" if how == "held" else
+                "withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r'")
+        await db.execute(f"UPDATE seller_admissions SET {sets} WHERE id = :i", {"i": row})
+
+    async def reason(brand, market="US"):
+        return await db.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, :m, NULL)",
+                                  {"d": DOMAIN, "b": brand, "m": market})
+
+    await stop(await _insert(db, _agent_row()))
+    assert await reason("brand beta") == how
+    out = await _clear(db)
+    assert (out["selling_domain"], out["held_records"], out["withdrawn_records"], out["cleared_by"]) == (
+        DOMAIN, int(how == "held"), int(how == "withdrawn"), "p@example.test")
+    assert await reason("brand beta") == "no_served_tier" and await reason(KEY, "SG") == "no_served_tier"
+    assert await reason(KEY) == how  # the brand itself stays down until a person decides it
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row())
+    beta = await _insert(db, _agent_row(brand_key="brand beta"))
+    assert await reason("brand beta") == "served_tier"
+    await stop(beta)
+    assert await reason("brand gamma") == how
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row(brand_key="brand gamma"))
+
+
+async def test_a_clear_needs_something_to_clear_and_a_real_seller(db):
+    from services.seller_admission.hold_clear import ClearRefused
+
+    for domain, code in ((DOMAIN, "nothing_to_clear"), ("co.uk", "unregistrable_domain")):
+        with pytest.raises(ClearRefused) as caught:
+            await _clear(db, domain) if domain == DOMAIN else await __import__(
+                "services.seller_admission.hold_clear", fromlist=["x"]).clear_seller(
+                    host=domain, reason="why", owner_go_ref="go", actor="p")
+        assert caught.value.code == code
+    await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    await _clear(db)
+    with pytest.raises(ClearRefused):
+        await _clear(db)  # once cleared, there is nothing left to clear
+    assert await db.fetch_val("SELECT count(*) FROM seller_admission_seller_clears") == 1
+
+
+@pytest.mark.parametrize("column,value", [("cleared_by", " "), ("reason", "ab"), ("reason", "x" * 2001),
+                                          ("owner_go_ref", ""), ("selling_domain", "www.examplestore.test")])
+async def test_a_clear_names_a_person_a_reason_a_go_and_the_sellers_key(db, column, value):
+    row = {"selling_domain": DOMAIN, "cleared_by": "p", "reason": "why", "owner_go_ref": "go", column: value}
+    with pytest.raises(Exception, match="ck_seller_admission_clears_"):
+        await db.execute("INSERT INTO seller_admission_seller_clears (selling_domain, cleared_by, reason, owner_go_ref) "
+                         "VALUES (:selling_domain, :cleared_by, :reason, :owner_go_ref)", row)
+
+
+async def test_a_hold_that_began_before_a_clear_and_commits_after_it_still_stops_the_seller(db):
+    """held_at is the wall clock under the seller's lock, not the holder's transaction start."""
+    import asyncpg
+
+    first = await _insert(db, _agent_row())
+    second = await _insert(db, _agent_row(brand_key="brand beta"))
+    await db.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = :i", {"i": first})
+    holder = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = holder.transaction()
+        await tx.start()
+        await holder.fetchval("SELECT now()")
+        await asyncio.sleep(0.05)
+        await _clear(db)
+        await holder.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = $1", second)
+        await tx.commit()
+    finally:
+        await holder.close()
+    assert await db.fetch_val("SELECT reason FROM public.seller_may_show(:d, 'brand gamma', 'US', NULL)", {"d": DOMAIN}) == "held"
+
+
+async def test_a_clear_waits_for_a_hold_of_the_same_seller_and_does_not_undo_it(db):
+    import asyncpg
+
+    first = await _insert(db, _agent_row())
+    second = await _insert(db, _agent_row(brand_key="brand beta"))
+    await db.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = :i", {"i": first})
+    holder = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = holder.transaction()
+        await tx.start()
+        await holder.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = $1", second)
+        clear = asyncio.ensure_future(_clear(db))
+        await asyncio.sleep(0.2)
+        assert not clear.done()
+        await tx.commit()
+        await clear  # it saw one hold; the second committed first, so it is before the clear by the clock and cleared too
+    finally:
+        await holder.close()
+    stamps = dict(await db.fetch_one("SELECT (SELECT held_at FROM seller_admissions WHERE id = :i) AS h, "
+                                     "(SELECT max(cleared_at) FROM seller_admission_seller_clears) AS c", {"i": second}))
+    assert stamps["h"] < stamps["c"]
+
+
+@pytest.mark.parametrize("host", ["www.examplestore.test", "shop.examplestore.test", "EXAMPLESTORE.TEST", "a.b.examplestore.test"])
+async def test_every_subdomain_of_a_held_store_is_the_same_seller(writes, host):
+    await _insert(writes, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    from services.seller_admission import agent_admission as aa
+
+    out = await aa.run_live_admission(mode="on", seller_host=host, brand="Brand Beta", market="SG", facts=facts(currency="SGD"))
+    assert (out["show"], out["reason"], out["written"]) == (False, "held", False)
+
+
+async def test_a_stores_myshopify_name_and_its_public_domain_are_two_keys_which_nothing_stored_pairs(writes):
+    """A KNOWN GAP, pinned so that closing it is seen: a hold under one name does not stop the other. The two-key gate of
+    part 2 asks with both; LIVE_LANE_SERVE=on stays refused until it exists."""
+    from services.seller_admission import agent_admission as aa
+
+    await _insert(writes, _person_row(selling_domain="examplestore.myshopify.com", held_at=_now(), held_by="p", held_reason="r"))
+    out = await aa.run_live_admission(mode="report", seller_host="www.examplestore.myshopify.com", brand=BRAND, market="US",
+                                      facts=facts())
+    assert out["would"]["reason"] == "held"
+    out = await aa.run_live_admission(mode="report", seller_host=HOST, brand=BRAND, market="US", facts=facts())
+    assert out["would"]["reason"] == "live_checks_passed"
+
+
 async def test_a_lapsed_agent_row_does_not_keep_the_seller_down(db):
     expired = await _plant_expired_agent(db)
     await db.execute("UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'agent:expired', "
@@ -908,6 +1041,7 @@ async def _unattested(clause, call=live, **kw):
 
 _T = "ALTER TABLE public.seller_admissions"
 _PINNED = "SET search_path = pg_catalog, public, pg_temp"
+_REST = "SET standard_conforming_strings = on SET row_security = off"
 _BROKEN = [
     ("guards_are_on", f"{_T} DISABLE TRIGGER seller_admissions_guard_insert",
      f"{_T} ENABLE TRIGGER seller_admissions_guard_insert"),
@@ -915,7 +1049,7 @@ _BROKEN = [
      f"{_T} ENABLE TRIGGER seller_admissions_guard_update"),
     ("guards_are_on", "SET session_replication_role = replica", "RESET session_replication_role"),
     ("functions_are_pinned", "ALTER FUNCTION public.seller_may_show_detail(text,text,text,text) RESET ALL",
-     f"ALTER FUNCTION public.seller_may_show_detail(text,text,text,text) {_PINNED}"),
+     f"ALTER FUNCTION public.seller_may_show_detail(text,text,text,text) {_PINNED} {_REST}"),
     ("functions_are_pinned", "ALTER FUNCTION public.seller_admissions_guard_insert() SET search_path = public",
      f"ALTER FUNCTION public.seller_admissions_guard_insert() {_PINNED}"),
     ("the_tables", "ALTER TABLE public.seller_admission_settings RENAME TO seller_admission_settings_real",
@@ -937,8 +1071,8 @@ async def test_no_decision_is_made_on_a_record_that_is_not_attested(writes, clau
 
 
 async def test_row_security_that_hides_the_record_is_not_attested(writes):
-    """With row security on and no policy the real record reads as empty: the gate answers no_served_tier for an
-    excluded seller, and no name or path changes that."""
+    """With row security on and no policy the real record reads as empty to this role. 304's functions pin row_security =
+    off, which errors instead of hiding, and the attestation refuses before they are asked."""
     role = f"seller_304_rls_{os.getpid()}"
     await _insert(writes, _person_row(tier="excluded", market="*"))
     async with writes.connection():
@@ -947,8 +1081,8 @@ async def test_row_security_that_hides_the_record_is_not_attested(writes):
             await writes.execute(f"GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO {role}")
             await writes.execute(f"{_T} ENABLE ROW LEVEL SECURITY")
             await writes.execute(f"SET ROLE {role}")
-            assert await writes.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, 'US', NULL)",
-                                          {"d": DOMAIN, "b": KEY}) == "no_served_tier"
+            with pytest.raises(Exception, match="row-level security"):  # 304's functions refuse to read past it
+                await writes.fetch_val("SELECT reason FROM public.seller_may_show(:d, :b, 'US', NULL)", {"d": DOMAIN, "b": KEY})
             await _unattested("no_row_is_hidden")
         finally:
             await writes.execute("RESET ROLE")
@@ -1074,8 +1208,8 @@ async def test_a_served_seller_is_not_shown_when_a_live_check_of_this_call_fails
     for over in ({"currency": "SGD"}, {"brand_in_stock": False}, {"store_answered": False}):
         out = await live(**over)
         assert (out["show"], out["reason"], out["written"]) == (False, "live_check_failed", False), over
-    out = await live(currency=None)  # unreadable: unchanged
-    assert (out["show"], out["reason"]) == (True, "served_tier")
+    out = await live(currency=None)  # unreadable: a person's decision stands, an agent's row has nothing left to stand on
+    assert (out["show"], out["reason"]) == ((True, "served_tier") if row == "person" else (False, "live_check_unreadable"))
     assert await _row(writes, rid) == before
     assert (await live())["show"] is True
 

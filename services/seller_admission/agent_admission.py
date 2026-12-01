@@ -14,7 +14,8 @@ lane's own, in the order Amendment 1 and 2 give:
                                                    tier, while a person's own record of it keeps serving elsewhere
     5    a served tier already covers it           seller_may_show's `served_tier`: shown, nothing written (but an
                                                    agent's row is not shown while agent writes are not permitted, and
-                                                   nobody's is when a live check of THIS call fails)
+                                                   nobody's is when a live check of THIS call fails; when one
+                                                   cannot be read an agent's row is not shown and a person's is)
     6    this request's live checks                all pass: admitted, a `verified_retailer` row written at once
                                                    (checks_stage 'live', expires decided_at + LIVE_STAGE_TTL);
                                                    one FAILS or cannot be read: LIVE_CHECK_FAIL_ACTION decides.
@@ -199,7 +200,7 @@ _CHECK_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _SOURCE_TOKEN_RE = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _SOURCE_LINK_RE = re.compile(r"https?://[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?")
 _SOURCE_LINK_MAX = 512
-_READ_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z)?")
+_READ_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z)?")
 _EVIDENCE_KEYS = ("check", "read_at", "result", "source")
 _RESULTS = (RESULT_PASS, RESULT_FAIL, RESULT_UNREADABLE)
 
@@ -477,6 +478,9 @@ def decide_live(may: MayShow, *, marketplace: bool, checks: CheckOutcome) -> Dec
             # A live fact given in THIS call failed: not shown in this answer, whoever admitted the seller. The record
             # stands and nothing is written.
             return Decision(ACTION_NONE, False, may.tier, "live_check_failed")
+        if checks.result == RESULT_UNREADABLE and may.origin != ORIGIN_PERSON:
+            # An agent's row stands on checks; when they cannot be read now, nothing is shown and nothing is written.
+            return Decision(ACTION_NONE, False, may.tier, "live_check_unreadable")
         if may.show and may.tier in SERVED_TIERS:
             return Decision(ACTION_NONE, True, may.tier, "served_tier")
         return Decision(ACTION_NONE, False, "unverified", "unknown_decision")
@@ -548,27 +552,30 @@ ATTEST_TTL_SECONDS = 300.0
 ATTEST_FAILED_TTL_SECONDS = 30.0
 _ATTEST_SQL = """
 SELECT (
-    SELECT count(*) = 2 FROM pg_catalog.pg_class c
-    WHERE c.oid IN (to_regclass('public.seller_admissions'), to_regclass('public.seller_admission_settings'))
+    SELECT count(*) = 3 FROM pg_catalog.pg_class c
+    WHERE c.oid IN (to_regclass('public.seller_admissions'), to_regclass('public.seller_admission_settings'),
+                    to_regclass('public.seller_admission_seller_clears'))
       AND c.relkind = 'r'
 ) AS the_tables,
 (
     SELECT count(*) = 0 FROM unnest(ARRAY['seller_admissions', 'seller_admission_settings',
-        'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
+        'seller_admission_seller_clears', 'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
     WHERE to_regclass(t.name) IS DISTINCT FROM to_regclass('public.' || t.name)
 ) AS names_are_public,
 (
     SELECT count(*) = 0 FROM unnest(ARRAY['seller_admissions', 'seller_admission_settings',
-        'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
+        'seller_admission_seller_clears', 'catalog_source_quarantine', 'merchant_stores', 'merchant_onboarding']) AS t(name)
     JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.' || t.name)
     WHERE row_security_active(c.oid)
 ) AS no_row_is_hidden,
 (
-    SELECT count(*) = 6 FROM pg_catalog.pg_proc p
+    SELECT count(*) = 8 FROM pg_catalog.pg_proc p
     WHERE p.pronamespace = to_regnamespace('public')
       AND p.proname IN ('seller_may_show', 'seller_may_show_detail', 'seller_admission_withdrawal_stays_down',
-          'seller_admission_agent_evidence_ok', 'seller_admissions_guard_insert', 'seller_admissions_guard_update')
-      AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp']
+          'seller_admission_agent_evidence_ok', 'seller_admissions_guard_insert', 'seller_admissions_guard_update',
+          'seller_admission_blocked_at', 'seller_admission_clears_guard')
+      AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
+                              'row_security=off']
 ) AS functions_are_pinned,
 (
     SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid

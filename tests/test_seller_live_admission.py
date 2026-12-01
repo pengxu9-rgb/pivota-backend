@@ -238,6 +238,16 @@ def test_a_marketplace_host_is_refused_whatever_its_tier_and_nothing_is_written(
                 "none", False, "unverified", "marketplace_host")
 
 
+def test_an_agents_served_row_is_not_shown_when_a_check_cannot_be_read_and_a_persons_is():
+    """An agent's row stands on checks and nothing else: when this call cannot repeat them there is nothing left to show it
+    on. A person's row stands on a person's decision, which a store that does not answer does not undo."""
+    assert aa.decide_live(SERVED_AGENT, marketplace=False, checks=UNREADABLE) == aa.Decision(
+        "none", False, "verified_retailer", "live_check_unreadable")
+    assert aa.decide_live(aa.MayShow(True, "verified_retailer", "served_tier", 2, None), marketplace=False,
+                          checks=UNREADABLE).show is False  # an unknown origin is not a person
+    assert aa.decide_live(SERVED, marketplace=False, checks=UNREADABLE).show is True
+
+
 def test_a_served_tier_is_shown_and_writes_nothing():
     for checks in (PASS, UNREADABLE):
         assert aa.decide_live(SERVED, marketplace=False, checks=checks) == aa.Decision(

@@ -39,7 +39,8 @@
 -- and writing a new person row, so the history stays. A WITHDRAWAL IS FINAL TOO: once withdrawn_at is set, none of
 -- the withdrawn_* columns changes again, and neither does the row's key (selling_domain, brand_key, market), tier or
 -- covered merchant ids (the key of a seller with no domain),
--- so moving a withdrawn row's key cannot let a refused agent insert through.
+-- so moving a withdrawn row's key cannot let a refused agent insert through. A hold's held_at is the wall clock under the
+-- lock too, so a hold that began before a person's clear and commits after it still stops the seller.
 --
 -- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
 -- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
@@ -73,6 +74,11 @@
 -- tests/test_seller_live_admission_names.py and tests/test_seller_live_admission_search_path_postgres.py.
 -- A data-only restore runs the triggers: it either fails (an agent row past `live` is refused) or silently rewrites
 -- creation and withdrawal times. It needs pg_restore --disable-triggers.
+--
+-- THE SELLER'S KEY is seller_registrable_domain(host): every subdomain of one store is one key. A store's myshopify name
+-- and its public domain are TWO keys, and nothing stored pairs them: a hold on one does not stop an agent row on the
+-- other. The caller must ask with both (ADR-031 live get_offers part 2, the two-key gate); until then no such seller is
+-- served, because LIVE_LANE_SERVE=on is refused.
 --
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
 -- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
@@ -111,7 +117,7 @@ ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha
 -- and 4096 bytes at most as JSON text. The writer builds the items itself and checks the same shape first.
 CREATE OR REPLACE FUNCTION public.seller_admission_agent_evidence_ok(p_evidence jsonb) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     item jsonb;
 BEGIN
@@ -141,7 +147,7 @@ BEGIN
                     AND length(item ->> 'source') <= 512)) THEN
             RETURN false;
         END IF;
-        IF (item ->> 'read_at') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z)?$' THEN
+        IF (item ->> 'read_at') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z)?$' THEN
             RETURN false;
         END IF;
         IF (item ->> 'result') NOT IN ('pass', 'fail', 'unreadable') THEN
@@ -158,9 +164,65 @@ $fn$;
 -- only on an expired, unheld agent row). One copy, used by the insert trigger and by seller_may_show_detail.
 CREATE OR REPLACE FUNCTION public.seller_admission_withdrawal_stays_down(p_tier text, p_withdrawn_by text) RETURNS boolean
 LANGUAGE sql IMMUTABLE PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT p_tier IS DISTINCT FROM 'excluded' AND p_withdrawn_by IS DISTINCT FROM 'agent:expired'
 $fn$;
+
+-- ── when a record blocks, and the one way to clear a whole seller ─────────────────────────────────────────
+-- The moment since which a record blocks, or NULL when it does not: held, or withdrawn in a way that stays down. One copy.
+CREATE OR REPLACE FUNCTION public.seller_admission_blocked_at(
+    p_tier text, p_withdrawn_by text, p_withdrawn_at timestamptz, p_held_at timestamptz
+) RETURNS timestamptz
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT CASE WHEN p_withdrawn_at IS NULL THEN p_held_at
+                WHEN public.seller_admission_withdrawal_stays_down(p_tier, p_withdrawn_by) THEN p_withdrawn_at END
+$fn$;
+
+-- A PERSON CLEARS A WHOLE SELLER in one action (POST /admin/seller-holds/clear, an admin sign-in, SELLER_HOLD_CLEAR_WRITE):
+-- holds and withdrawals that stand BEFORE it no longer stop the seller's OTHER brands and markets. The held or withdrawn
+-- brand itself stays down until a person decides it, and a hold or withdrawal AFTER the clear stops the whole seller
+-- again. Append only: a clear is never edited or deleted. cleared_at is the wall clock under the seller's lock, as
+-- held_at and withdrawn_at are, so the three are ordered.
+CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
+    id BIGSERIAL PRIMARY KEY,
+    selling_domain TEXT NOT NULL,
+    cleared_by TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_by CHECK (btrim(cleared_by) <> ''),
+    reason TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_reason CHECK (length(btrim(reason)) BETWEEN 3 AND 2000),
+    owner_go_ref TEXT NOT NULL CONSTRAINT ck_seller_admission_clears_go CHECK (btrim(owner_go_ref) <> ''),
+    cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE public.seller_admission_seller_clears DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_domain;
+ALTER TABLE public.seller_admission_seller_clears ADD CONSTRAINT ck_seller_admission_clears_domain
+    CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
+CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
+    ON public.seller_admission_seller_clears (selling_domain, cleared_at);
+
+CREATE OR REPLACE FUNCTION public.seller_admission_clears_guard() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'a seller clear is never edited or deleted'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admission_clears_append_only';
+    END IF;
+    IF current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
+        RAISE EXCEPTION 'an agent writer never clears a seller'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admission_clears_person_only';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('seller_admission:' || NEW.selling_domain, 0));
+    NEW.cleared_at := clock_timestamp();
+    RETURN NEW;
+END;
+$fn$;
+DROP TRIGGER IF EXISTS seller_admission_clears_guard_row ON public.seller_admission_seller_clears;
+CREATE TRIGGER seller_admission_clears_guard_row
+    BEFORE INSERT OR UPDATE OR DELETE ON public.seller_admission_seller_clears
+    FOR EACH ROW EXECUTE FUNCTION public.seller_admission_clears_guard();
+DROP TRIGGER IF EXISTS seller_admission_clears_guard_truncate ON public.seller_admission_seller_clears;
+CREATE TRIGGER seller_admission_clears_guard_truncate
+    BEFORE TRUNCATE ON public.seller_admission_seller_clears
+    FOR EACH STATEMENT EXECUTE FUNCTION public.seller_admission_clears_guard();
 
 -- ── the CHECKs ─────────────────────────────────────────────────────────────────────────────────────────
 -- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
@@ -221,7 +283,9 @@ ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_
 
 ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
 ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
-    CHECK (origin = 'person' OR public.seller_admission_agent_evidence_ok(evidence));
+    CHECK (origin = 'person' OR public.seller_admission_agent_evidence_ok(evidence)) NOT VALID;
+-- NOT VALID because it calls a function: every write is still checked, and a restore loads the rows first and adds it
+-- after, so one row a later function change would refuse never costs the whole table.
 
 ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
 ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
@@ -236,7 +300,7 @@ CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
 -- BEFORE UPDATE.
 CREATE OR REPLACE FUNCTION public.seller_admissions_guard_update() RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
     IF NEW.origin IS DISTINCT FROM OLD.origin THEN
         RAISE EXCEPTION 'seller_admissions.origin never changes (ADR-033 Amendment 1)'
@@ -294,6 +358,9 @@ BEGIN
         IF OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL THEN
             NEW.withdrawn_at := clock_timestamp();
         END IF;
+        IF OLD.held_at IS NULL AND NEW.held_at IS NOT NULL THEN
+            NEW.held_at := clock_timestamp();
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -307,7 +374,7 @@ CREATE TRIGGER seller_admissions_guard_update
 -- BEFORE INSERT.
 CREATE OR REPLACE FUNCTION public.seller_admissions_guard_insert() RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_now timestamptz;
 BEGIN
@@ -315,6 +382,9 @@ BEGIN
     v_now := clock_timestamp();
     IF NEW.withdrawn_at IS NOT NULL THEN
         NEW.withdrawn_at := v_now;
+    END IF;
+    IF NEW.held_at IS NOT NULL THEN
+        NEW.held_at := v_now;
     END IF;
     -- Every row's creation time, and a decision time left to the database (NULL, or the transaction's start), is the
     -- wall clock under the lock, person rows included: a person who resolves a hold in ONE transaction (withdraw the
@@ -343,8 +413,11 @@ BEGIN
         IF EXISTS (
             SELECT 1 FROM public.seller_admissions a
             WHERE a.selling_domain = NEW.selling_domain
-              AND ((a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by))
-                   OR (a.withdrawn_at IS NULL AND a.held_at IS NOT NULL))
+              AND public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) IS NOT NULL
+              AND ((a.brand_key IN (NEW.brand_key, '*') AND a.market IN (NEW.market, '*'))
+                   OR public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) > coalesce(
+                       (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c
+                        WHERE c.selling_domain = NEW.selling_domain), '-infinity'::timestamptz))
         ) THEN
             RAISE EXCEPTION 'an agent may not admit a seller whose admission was withdrawn or is held (ADR-033 Amendment 2)'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_after_withdrawn_or_held';
@@ -379,7 +452,7 @@ CREATE TRIGGER seller_admissions_guard_insert
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
 --                                                                                     (false, the withdrawn record's tier, 'withdrawn')
 --   8 whole seller    a record of another brand or market of the same domain is held, or withdrawn in a way that
---                     stays down: no agent may admit the seller, and an AGENT's served row (6) does not count while it
+--                     stays down, later than the seller's latest clear (seller_admission_seller_clears): no agent may admit the seller, and an AGENT's served row (6) does not count while it
 --                     stands. A PERSON's served row still does: a person lifts it brand by brand
 --                                                                                     (false, that record's tier, 'held' or 'withdrawn')
 --   9 otherwise                                                                       (false, 'unverified', 'no_served_tier')
@@ -391,7 +464,7 @@ CREATE OR REPLACE FUNCTION public.seller_may_show_detail(
     p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
 ) RETURNS TABLE (show boolean, tier text, reason text, record_id bigint, origin text)
 LANGUAGE plpgsql STABLE PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_domain text := public.seller_registrable_domain(p_selling_domain);
     v_brand text := public.seller_brand_key(p_brand_key);
@@ -453,8 +526,9 @@ BEGIN
     INTO v_block_id, v_block_tier, v_block_reason, v_block_origin
     FROM public.seller_admissions a
     WHERE a.selling_domain = v_domain
-      AND ((a.withdrawn_at IS NULL AND a.held_at IS NOT NULL)
-           OR (a.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(a.tier, a.withdrawn_by)))
+      AND public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) > coalesce(
+          (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c WHERE c.selling_domain = v_domain),
+          '-infinity'::timestamptz)
     ORDER BY a.withdrawn_at IS NOT NULL, a.id LIMIT 1;
 
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
@@ -489,6 +563,6 @@ CREATE OR REPLACE FUNCTION public.seller_may_show(
     p_selling_domain text, p_brand_key text, p_market text, p_merchant_id text
 ) RETURNS TABLE (show boolean, tier text, reason text)
 LANGUAGE sql STABLE PARALLEL SAFE
-SET search_path = pg_catalog, public, pg_temp AS $fn$
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT d.show, d.tier, d.reason FROM public.seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id) d
 $fn$;
