@@ -4,7 +4,8 @@ The case file (tests/fixtures/seller_admission_key_cases_v1.json) is shared by t
 Python functions here (services/seller_admission), their database copies in migration 303 (run over the same
 file by tests/test_seller_admission_m1_postgres.py), and the gateway twin. A change to a key is a change to the
 file, so its digest is pinned below: editing the file without updating CASES_SHA256 fails here, and the
-gateway's copy of the digest fails there.
+gateway's test pins its OWN copy of the file, so a difference between the two repositories shows only when the
+new file is copied over.
 
 The public-suffix set, the generic second-level labels and the brand suffix tokens are each spelled twice in
 this repository (the Python constant and migration 303's SQL), and once more in the gateway. Each is pinned
@@ -35,10 +36,10 @@ CASES_PATH = _REPO / "tests" / "fixtures" / "seller_admission_key_cases_v1.json"
 MIGRATION = _REPO / "db" / "migrations" / "303_seller_admissions.sql"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 
-#: The file's digest. Change the file, read the diff, update this AND the gateway's copy, land them together.
-CASES_SHA256 = "ad29c8eec87dc72b3ac8f9297e5554239d7f124b4b0d901b8b7b271fdac7cf00"
+#: The file's digest. Change the file, read the diff, update this, then copy the file and the digest to the gateway.
+CASES_SHA256 = "2165914ccadb231dccc30494ca963d5bc3b18fc741b28665cd8346b78a7e26fa"
 
-#: sha256 of the sorted members joined by "\n". The same three digests are held by the gateway's twin.
+#: sha256 of the sorted members joined by "\n". The gateway's twin holds the same four.
 PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23da2649ef4d"
 SHARED_HOSTS_SHA256 = "73618533add1935d92ab76287090d905da81a17fac0009bef4dc2ceba02cd916"
 GENERIC_SECOND_LEVEL_LABELS_SHA256 = "e93422572646acd5b31a34d11dcc2651073cee821990d7bbfa95110d52afc623"
@@ -57,7 +58,11 @@ REQUIRED_BRAND_CASES = {
     "ligature", "suffix_company_llc_corp", "suffix_only_at_the_end", "greek_sigma_before_punctuation_and_a_letter",
     "greek_dialytika_tonos_recomposes", "asterisk_with_suffix_keys_to_the_wildcard",
     "fullwidth_asterisk_keys_to_the_wildcard", "greek_small_sigma_kept", "blank_braille_at_end",
-    "blank_braille_inside", "reserved_ignorable_fff0_at_end", "reserved_ignorable_fff0_inside",
+    "blank_braille_inside", "blank_braille_both_ends", "blank_braille_first", "hangul_filler_both_ends",
+    "hangul_filler_first", "halfwidth_filler_inside", "halfwidth_filler_both_ends", "halfwidth_filler_first",
+    "blanks_only", "blank_before_a_suffix", "hangul_filler_between_jamo", "registered_sign_between_spaces",
+    "registered_sign_after_a_capital_sigma", "registered_sign_before_a_capital_sigma",
+    "registered_sign_before_a_combining_mark", "reserved_ignorable_fff0_at_end", "reserved_ignorable_fff0_inside",
     "reserved_ignorable_fff8_at_end", "reserved_ignorable_fff8_inside", "object_replacement_at_end",
     "object_replacement_inside", "shorthand_format_control_at_end", "shorthand_format_control_inside",
     "musical_format_control_at_end", "musical_format_control_inside", "reserved_ignorable_e01f0_at_end",
@@ -108,6 +113,8 @@ REQUIRED_DOMAIN_CASES = {
     "ideographic_space_trimmed", "hair_space_trimmed",
     "bracket_in_url_subdomain", "closing_bracket_in_url_subdomain", "bracket_in_protocol_relative_subdomain",
     "bracket_in_subdomain_no_scheme",
+    "scheme_with_a_question_mark_then_userinfo", "scheme_starting_with_a_digit_then_userinfo",
+    "international_tab_inside", "not_international_in_the_query",
     "long_s",
     "backslash_path", "backslash_path_no_scheme", "backslash_authority", "backslash_then_userinfo",
     "slash_then_userinfo", "backslash_protocol_relative", "double_backslash_start", "query_no_scheme",
@@ -282,10 +289,34 @@ def test_the_invisible_characters_are_one_list_in_every_copy():
     ranges = re.findall(r"chr\((\d+)\) \|\| '-' \|\| chr\((\d+)\)", MIGRATION.read_text(encoding="utf-8").split(
         "invisible ranges:begin", 1)[1].split("invisible ranges:end", 1)[0])
     assert {chr(cp) for a, b in ranges for cp in range(int(a), int(b) + 1)} == {ch for ch in members if ord(ch) >= 0x10000}
-    assert len(members) == 125 + 4108
+    assert len(members) == 122 + 4108
     assert not any(ch.isspace() for ch in members), "whitespace separates words and is collapsed, never removed"
     for ch in members:
         assert seller_brand_key(f"Brand {ch}Alpha{ch}") == "brand alpha", hex(ord(ch))
+
+
+def test_the_blank_characters_are_one_list_in_every_copy_and_read_as_a_space():
+    from services.seller_admission.brand_key import BLANK_CODE_POINTS, INVISIBLE_CODE_POINTS
+
+    assert [f"{cp:04X}" for cp in BLANK_CODE_POINTS] == CASES["blank_code_points"]
+    assert _migration_set("blank set") == {chr(cp) for cp in BLANK_CODE_POINTS}
+    assert not any(a <= cp <= b for cp in BLANK_CODE_POINTS for a, b in INVISIBLE_CODE_POINTS)
+    for cp in BLANK_CODE_POINTS:
+        for template in ("Brand{}Alpha", "{}Brand{}{}Alpha{}", "Brand{} Alpha", "Brand{}Alpha{}Inc"):
+            assert seller_brand_key(template.replace("{}", chr(cp))) == seller_brand_key(template.replace("{}", " "))
+            assert seller_brand_key(template.replace("{}", chr(cp))) == "brand alpha"
+
+
+def test_a_mark_changes_no_key():
+    """® and ™ are removed first: wherever they stand, the key is that of the text without them."""
+    import itertools
+
+    letters = ("a", "Σ", "ς", "I", "İ", "é", "\u0301", "\u0307", "\u0345", "ㄱ", "ㅏ", "가", "ᆨ", "ｶ", "ﾞ", "ﬁ", " ", ",", "(", "r", ")", "\u3164")
+    for a, b, c in itertools.product(letters, repeat=3):
+        want = seller_brand_key(a + b + c)
+        for mark in ("®", "™"):
+            assert seller_brand_key(a + mark + b + c) == want, ascii((a, mark, b, c))
+            assert seller_brand_key(mark + a + b + mark + c + mark) == want, ascii((a, b, mark, c))
 
 
 def test_the_tail_pattern_is_the_same_in_the_migration_and_names_the_companies_words():
@@ -333,9 +364,9 @@ def test_the_trimmed_control_characters_are_one_list_in_both_copies():
 def test_every_default_ignorable_code_point_is_in_the_list():
     """The Unicode property, as fixed ranges (DerivedCoreProperties.txt, Unicode 14, which newer versions keep: the
     property is stable for the ranges reserved for it). Read here as numbers, so no property class decides at run time."""
-    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS
+    from services.seller_admission.brand_key import BLANK_CODE_POINTS, INVISIBLE_CODE_POINTS
 
-    ours = {cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)}
+    ours = {cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)} | set(BLANK_CODE_POINTS)
     default_ignorable = [(0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
                          (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F),
                          (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
@@ -380,7 +411,8 @@ def test_runs_of_spaces_cost_nothing_more():
     import time
 
     start = time.perf_counter()
-    for text in ("a" + " " * 200_000 + "b", "a" + "\u200b " * 100_000 + "b", "a" + " (r)" * 20_000):
+    for text in ("a" + " " * 200_000 + "b", "a" + "\u200b " * 100_000 + "b", "a" + " (r)" * 20_000,
+                 "a" + " \u00ae" * 100_000 + "b", "a" + " \u2122" * 100_000 + "b", "a" + "\u3164" * 200_000 + "b"):
         seller_brand_key(text)
     assert time.perf_counter() - start < 5.0
 

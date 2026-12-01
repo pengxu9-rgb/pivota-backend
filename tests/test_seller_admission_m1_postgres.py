@@ -1440,9 +1440,9 @@ async def test_sql_takes_the_tail_off_one_word_at_a_time(m303):
 
 
 async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303):
-    """Each listed code point inside and at the end of a brand, and the two just outside every range, as the Python copy
+    """Each listed code point (and each blank one, which is a space) inside and at the end of a brand, and the two just outside every range, as the Python copy
     reads them. A class range outside the BMP is by code point in every locale (this module runs on a C one too)."""
-    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS, seller_brand_key as py_key
+    from services.seller_admission.brand_key import BLANK_CODE_POINTS, INVISIBLE_CODE_POINTS, seller_brand_key as py_key
 
     listed = [cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)]
     beside = [cp for a, b in INVISIBLE_CODE_POINTS for cp in (a - 1, b + 1) if cp > 0 and not 0xD800 <= cp <= 0xDFFF]
@@ -1452,6 +1452,11 @@ async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303)
     got = [r["k"] for r in rows]
     assert got == [py_key(text) for text in texts]
     assert set(got[:len(listed)]) == {"brand alpha"}
+    for cp in BLANK_CODE_POINTS:
+        texts = [t.replace("{}", chr(cp)) for t in ("Bra{}nd Alpha{}", "{}Brand{}{}Alpha", "Bra{}nd{}Inc")]
+        rows = await m303.fetch_all("SELECT seller_brand_key(x) AS k FROM unnest(CAST(:texts AS TEXT[])) WITH ORDINALITY "
+                                    "u(x, i) ORDER BY i", {"texts": texts})
+        assert [r["k"] for r in rows] == ["bra nd alpha", "brand alpha", "bra nd"], hex(cp)
 
 
 async def test_no_public_suffix_is_a_registrable_domain_in_sql(m303):

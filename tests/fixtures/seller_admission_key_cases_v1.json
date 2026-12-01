@@ -39,6 +39,30 @@
       "note": "the registered sign is removed"
     },
     {
+      "name": "registered_sign_between_spaces",
+      "raw": "Brand \u00ae \u00ae Alpha",
+      "key": "brand alpha",
+      "note": "the spaces around it are one"
+    },
+    {
+      "name": "registered_sign_after_a_capital_sigma",
+      "raw": "\u0391\u03a3\u00ae\u0392",
+      "key": "\u03b1\u03c3\u03b2",
+      "note": "removed before lower case: the sigma does not end the word"
+    },
+    {
+      "name": "registered_sign_before_a_capital_sigma",
+      "raw": "\u0391\u00ae\u03a3",
+      "key": "\u03b1\u03c2",
+      "note": "removed before lower case: the sigma ends the word"
+    },
+    {
+      "name": "registered_sign_before_a_combining_mark",
+      "raw": "Caf\u00e9 e\u00ae\u0301",
+      "key": "caf\u00e9 \u00e9",
+      "note": "the letters compose as if it were not there"
+    },
+    {
       "name": "trade_mark_sign",
       "raw": "Brand Alpha\u2122",
       "key": "brand alpha",
@@ -383,8 +407,68 @@
     {
       "name": "hangul_filler",
       "raw": "Brand\u3164Alpha",
-      "key": "brandalpha",
-      "note": "key rule B1"
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "hangul_filler_both_ends",
+      "raw": "\u3164Brand Alpha\u3164",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "hangul_filler_first",
+      "raw": "\u3164Brand Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "halfwidth_filler_inside",
+      "raw": "Brand\uffa0Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "halfwidth_filler_both_ends",
+      "raw": "\uffa0Brand Alpha\uffa0",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "halfwidth_filler_first",
+      "raw": "\uffa0Brand Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "blank_braille_both_ends",
+      "raw": "\u2800Brand Alpha\u2800",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "blank_braille_first",
+      "raw": "\u2800Brand Alpha",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "blanks_only",
+      "raw": "\u2800\u3164\uffa0",
+      "key": null,
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "blank_before_a_suffix",
+      "raw": "Brand Alpha\u3164Inc",
+      "key": "brand alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
+    },
+    {
+      "name": "hangul_filler_between_jamo",
+      "raw": "\u3131\u3164\u314f",
+      "key": "\u1100 \u1161",
+      "note": "key rule B1: the two letters stay apart"
     },
     {
       "name": "control_character",
@@ -570,13 +654,13 @@
       "name": "blank_braille_at_end",
       "raw": "Brand Alpha\u2800",
       "key": "brand alpha",
-      "note": "key rule B1"
+      "note": "key rule B1: a browser draws a gap, so it is a space"
     },
     {
       "name": "blank_braille_inside",
       "raw": "Bra\u2800nd Alpha",
-      "key": "brand alpha",
-      "note": "key rule B1"
+      "key": "bra nd alpha",
+      "note": "key rule B1: a browser draws a gap, so it is a space"
     },
     {
       "name": "reserved_ignorable_fff0_at_end",
@@ -1563,6 +1647,34 @@
       "note": "key rules D1 to D4"
     },
     {
+      "name": "scheme_with_a_question_mark_then_userinfo",
+      "raw": "evil.test?u=https://x@good.test",
+      "registrable": null,
+      "international": false,
+      "note": "no scheme, so no host: the text after the @ is not one"
+    },
+    {
+      "name": "scheme_starting_with_a_digit_then_userinfo",
+      "raw": "1a://u@good.test",
+      "registrable": null,
+      "international": false,
+      "note": "no scheme, so no host: the text after the @ is not one"
+    },
+    {
+      "name": "international_tab_inside",
+      "raw": "https://x\tn--bcher-kva.test/",
+      "registrable": "xn--bcher-kva.test",
+      "international": true,
+      "note": "an exclusion for it is refused in every spelling"
+    },
+    {
+      "name": "not_international_in_the_query",
+      "raw": "examplestore.test?xn--x",
+      "registrable": "examplestore.test",
+      "international": false,
+      "note": "the check reads the host, not the text"
+    },
+    {
       "name": "scheme_with_a_space",
       "raw": "x y://examplestore.example",
       "registrable": null,
@@ -1680,24 +1792,12 @@
       "206F"
     ],
     [
-      "2800",
-      "2800"
-    ],
-    [
-      "3164",
-      "3164"
-    ],
-    [
       "FE00",
       "FE0F"
     ],
     [
       "FEFF",
       "FEFF"
-    ],
-    [
-      "FFA0",
-      "FFA0"
     ],
     [
       "FFF0",
@@ -1715,5 +1815,10 @@
       "E0000",
       "E0FFF"
     ]
+  ],
+  "blank_code_points": [
+    "2800",
+    "3164",
+    "FFA0"
   ]
 }

@@ -248,8 +248,8 @@ AS $fn$
 $fn$;
 
 -- ── seller_brand_key(text) ─────────────────────────────────────────────────────────────────────────────
--- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign and the invisible characters
--- below removed, NFKC, then
+-- services.seller_admission.brand_key.seller_brand_key. The step: ™, ® and the invisible characters below removed and the
+-- blank ones read as spaces, NFKC, then
 -- services.catalog_identity.normalize_brand (strip, lower with ICU, ® and ™ removed, '(r)' and '(tm)'
 -- removed, trailing company-suffix tokens popped, whitespace collapsed), then the commas and suffixes
 -- still at the end taken off, then NFKC again; '' -> NULL.
@@ -275,13 +275,16 @@ DECLARE
         chr(6157) || chr(6158) || chr(6159) || chr(8203) || chr(8204) || chr(8205) || chr(8206) || chr(8207) ||
         chr(8234) || chr(8235) || chr(8236) || chr(8237) || chr(8238) || chr(8288) || chr(8289) || chr(8290) ||
         chr(8291) || chr(8292) || chr(8293) || chr(8294) || chr(8295) || chr(8296) || chr(8297) || chr(8298) ||
-        chr(8299) || chr(8300) || chr(8301) || chr(8302) || chr(8303) || chr(10240) || chr(12644) || chr(65024) ||
+        chr(8299) || chr(8300) || chr(8301) || chr(8302) || chr(8303) || chr(65024) ||
         chr(65025) || chr(65026) || chr(65027) || chr(65028) || chr(65029) || chr(65030) || chr(65031) ||
         chr(65032) || chr(65033) || chr(65034) || chr(65035) || chr(65036) || chr(65037) || chr(65038) ||
-        chr(65039) || chr(65279) || chr(65440) || chr(65520) || chr(65521) || chr(65522) || chr(65523) ||
+        chr(65039) || chr(65279) || chr(65520) || chr(65521) || chr(65522) || chr(65523) ||
         chr(65524) || chr(65525) || chr(65526) || chr(65527) || chr(65528) || chr(65529) || chr(65530) ||
         chr(65531) || chr(65532);
     -- invisible set:end
+    -- blank set:begin (services.seller_admission.brand_key.BLANK_CODE_POINTS; a browser draws a gap for each)
+    blank CONSTANT text := chr(10240) || chr(12644) || chr(65440);
+    -- blank set:end
     -- invisible ranges:begin (the same, outside the BMP)
     invisible_class CONSTANT text := '[' || chr(113824) || '-' || chr(113827) || chr(119155) || '-' || chr(119162) || chr(917504) || '-' || chr(921599) || ']';
     -- invisible ranges:end
@@ -289,7 +292,8 @@ DECLARE
     n int;
     kept text;
 BEGIN
-    t := translate(replace(p_raw, chr(8482), ''), invisible, '');
+    -- The three blank ones become spaces; everything after them in the list is removed.
+    t := translate(p_raw, blank || invisible || chr(8482) || chr(174), '   ');
     t := normalize(regexp_replace(t, invisible_class, '', 'g'), NFKC);
     t := btrim(t, ws);
     IF t = '' THEN
