@@ -1454,6 +1454,33 @@ async def test_a_withdrawal_is_never_put_before_the_record_it_follows(db, how):
     assert await _why_not(db, KEY) == "withdrawn"
 
 
+@pytest.mark.parametrize("decided", ["CURRENT_TIMESTAMP", "NULL"])
+@pytest.mark.parametrize("stop", ["held", "withdrawn"])
+async def test_a_record_written_late_in_a_long_transaction_is_not_stamped_with_its_start(db, decided, stop):
+    """Both of the app's INSERTs send CURRENT_TIMESTAMP, the transaction's start. The trigger stamps the seller's clock under
+    the lock, so what was committed meanwhile is before the record, and the record's later withdrawal is after it."""
+    first = await _insert(db, _person_row(brand_key="*", tier="established"))
+    late = await _pg()
+    try:
+        tx = late.transaction()
+        await tx.start()
+        started = await late.fetchval("SELECT now()")
+        await asyncio.sleep(0.05)
+        await (_hold(db, first) if stop == "held" else _withdraw(db, first))
+        row = await late.fetchval(
+            "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, created_at, decided_at) "
+            f"VALUES ('{DOMAIN}', '{KEY}', 'US', 'established', 'person', CURRENT_TIMESTAMP, {decided}) RETURNING id")
+        await tx.commit()
+    finally:
+        await late.close()
+    got, before = await _row(db, row), await _row(db, first)
+    for column in ("created_at", "decided_at"):
+        assert started < before[f"{stop}_at"] < got[column], column
+    assert await _why_not(db, KEY) == ("held" if stop == "held" else "served_tier")  # a live hold still covers the key
+    await _withdraw(db, row)
+    assert (await _row(db, row))["withdrawn_at"] > got["created_at"]
+
+
 async def test_a_records_creation_time_never_changes(db):
     row = await _insert(db, _person_row())
     for value in ("now() + interval '1 hour'", "now() - interval '1 hour'", "'infinity'"):

@@ -1722,6 +1722,28 @@ async def test_write_then_lift_on_postgres_over_real_counts_and_the_database_key
     assert int(await m304.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0, "rolled back with the sources"
 
 
+@pytest.mark.parametrize("level", ["read_committed", "repeatable_read", "serializable"])
+async def test_a_lift_304_refuses_is_the_named_refusal_and_not_a_fault(m304, level):
+    """304 takes a withdrawal at READ COMMITTED only. Its refusal is an integrity error (check_violation), so the lift
+    answers record_refused_by_database; any other SQLSTATE would reach the route as a fault."""
+    from services.seller_admission import exclusions
+
+    row = await m304.fetch_val(
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin) "
+        "VALUES ('examplestore.test', 'brand alpha', '*', 'excluded', 'person') RETURNING id")
+    lift = {"record_id": row, "owner_go_ref": "owner-go-lift", "reason": "lifted", "actor": "reviewer-a@example.com"}
+    if level == "read_committed":
+        async with m304.transaction(isolation=level):
+            assert (await exclusions.lift_exclusion(**lift))["record_id"] == row
+        return
+    with pytest.raises(exclusions.ExclusionRefused) as caught:
+        async with m304.transaction(isolation=level):
+            await exclusions.lift_exclusion(**lift)
+    assert caught.value.code == "record_refused_by_database"
+    assert "READ COMMITTED only" in caught.value.detail["rule"]
+    assert await _for_row(m304, "examplestore.test", "Brand Alpha", "US", None) == row
+
+
 async def test_a_row_the_check_refuses_is_the_named_refusal_on_postgres(m304, monkeypatch):
     from datetime import datetime, timezone
 

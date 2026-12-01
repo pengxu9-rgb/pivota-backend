@@ -108,6 +108,16 @@ def test_no_function_body_names_anything_unqualified(name):
     assert unqualified(body, _names()) == []
 
 
+def test_every_refusal_of_304s_functions_is_a_check_violation_with_its_rules_name():
+    """P1's write and lift name a table's refusal only when it is an integrity error: a plain RAISE is P0001, a fault."""
+    for name, (_header, body) in functions(_UP.read_text("utf-8")).items():
+        raises = re.findall(r"RAISE EXCEPTION(.*?);", re.sub(r"'(?:[^']|'')*'", lambda m: m.group(0).replace(";", ","), body), re.S)
+        assert len(raises) == body.count("RAISE "), name
+        for r in raises:
+            assert re.search(r"USING ERRCODE = 'check_violation', CONSTRAINT = ", r), (name, r)
+    assert sum(b.count("RAISE EXCEPTION") for _h, b in functions(_UP.read_text("utf-8")).values()) >= 25
+
+
 def _executed(sql: str) -> str:
     """The same text with each EXECUTE'd literal read as SQL: a name inside a literal is still a name."""
     return re.sub(r"EXECUTE '((?:[^']|'')*)'", lambda m: m.group(1).replace("''", "'"), _strip_comments(sql))
