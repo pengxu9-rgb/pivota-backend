@@ -281,7 +281,7 @@ async def test_with_capture_on_the_a2a_door_opens_a_purchase_without_email_or_ad
     assert (row["state"], row["buyer_email"], row["shipping_address"]) == ("opened", None, None)
     got = await _http("GET", f"{BASE}/{pid}")
     assert got.status_code == 200, got.text
-    assert got.json()["next_action"] == {"kind": "shipping_address",
+    assert got.json()["next_action"] == {"kind": "shipping_address", "country": "US",
                                          "fields_missing": shipping_capture.fields_missing(None, None)}
     assert got.json()["next_action"]["fields_missing"][0] == "email"
 
@@ -955,3 +955,5 @@ def test_the_required_fields_are_exactly_the_reap_clients():
     import services.reap_agentic_client as rc
 
     assert shipping_capture.REQUIRED_ADDRESS_FIELDS == rc._ADDRESS_REQUIRED
+    # Every key the Reap client's builder can emit has a cap, so the door never refuses a field for having none.
+    assert set(rc._ADDRESS_REQUIRED + rc._ADDRESS_OPTIONAL) <= set(shipping_capture.MAX_LENGTH)
