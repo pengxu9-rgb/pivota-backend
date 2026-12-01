@@ -159,6 +159,8 @@ import db.agent_purchase_ledger as purchases
 import db.reap_agentic_ledger as reap_ledger
 import services.payment_orchestration.purchase_product_image as product_image
 import db.reap_continuation as continuation
+from db.database import database
+from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -314,6 +316,17 @@ def _not_found() -> JSONResponse:
 def _unavailable() -> JSONResponse:
     """A ledger or view fault: "try again", never a 500 (and never which part failed)."""
     return JSONResponse(status_code=503, content={"error": "temporarily_unavailable"})
+
+
+#: How long the consent write waits for a lock, each time, on Postgres.
+CONSENT_LOCK_WAIT_MS = 2000
+
+
+def _busy() -> JSONResponse:
+    """Another writer is on the row: nothing was recorded, the same request again is safe."""
+    answer = _unavailable()
+    answer.headers["Retry-After"] = "2"
+    return answer
 
 
 async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
@@ -716,6 +729,27 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
         return None
 
 
+async def _hold_waiting_row(rail_id: str, agent_id: str) -> None:
+    """In a savepoint: a fault here never loses the consent. But a lock not had in time is the caller's: nothing is recorded
+    and the buyer's retry is (the sweep or a worker may be on the row, and what it does must not cross the acceptance)."""
+    try:
+        async with database.transaction():
+            await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - the consent is still recorded
+        if is_lock_timeout(exc):
+            raise
+        logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
+
+
+async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
+    """Tell the waiting row (db/a2a_rail_ledger.accept_card_consent). In a savepoint: its fault never loses the consent."""
+    try:
+        async with database.transaction():
+            await a2a_ledger.accept_card_consent(rail_id, agent_id, record["accepted_at"])
+    except Exception as exc:  # noqa: BLE001 - the worker's poll finds the consent
+        logger.warning("agent_internal_purchases: card consent accept failed error_type=%s", type(exc).__name__)
+
+
 @consent_router.post("/{purchase_id}/consents")
 async def record_purchase_consent(
     purchase_id: str,
@@ -772,16 +806,30 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    try:
-        record, created = await consents_db.record(
+    async def _record():
+        return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
             privacy_url=cfg.privacy_url, offer_issued_at=issued, purchase_id=parent_id,
             rail_buyer_ref=(str(row["rail_buyer_ref"]) if step == "card_binding" and row.get("rail_buyer_ref") else None),
         )
+
+    gated = purchase_consent.gate_on()
+    try:
+        if rail == "a2a" and step == "card_binding" and gated:
+            # The purchase may wait for exactly this consent before its card page is asked for: the row is held first, so
+            # the expiry sweep waits, and the consent and the wait's deadline land together. No lock is waited for longer
+            # than CONSENT_LOCK_WAIT_MS: the buyer is told to try again, and nothing is recorded.
+            async with database.transaction():
+                await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+                await _hold_waiting_row(rail_id, agent_id)
+                record, created = await _record()
+                await _accept_card_consent(rail_id, agent_id, record)
+        else:
+            record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)
-        return _unavailable()
+        return _busy() if gated and is_lock_timeout(exc) else _unavailable()
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
     logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s",
                    rail, rail_id, step, epoch, created)
