@@ -39,7 +39,7 @@
 -- C or POSIX ctype lower() leaves every non-ASCII letter as it is, and a key stored there would differ from
 -- the code's. ICU lowers in context the way Python's str.lower does (a capital sigma ending a word becomes
 -- the final sigma; U+0130 becomes 'i' + U+0307). This file REQUIRES the ICU collation and refuses to apply
--- without it (the first statement), so it cannot half-apply. Production (Cloud SQL, Postgres 17) must have
+-- without it: see WHAT A REFUSAL LEAVES. Production (Cloud SQL, Postgres 17) must have
 -- ICU; the apply kit probes `lower('Б' COLLATE "und-x-icu") = 'б'` before it runs this file. An ICU library
 -- upgrade can change a lower-case mapping, as any collation upgrade can; the admin write refuses a key on
 -- which the code and the database disagree.
@@ -76,6 +76,13 @@
 -- is named LAST because unnamed it comes first. A SET stops Postgres inlining an SQL function; none of these was
 -- inlined without it (EXPLAIN shows the call), because each body has a FROM.
 -- tests/test_seller_admission_sql_names.py holds this file to it.
+-- THE FILE READS THE SAME IN EVERY SESSION, whatever its search_path, temporary tables (a temp table named "text"
+-- is also a type of that name) or operators: the functions' argument types are written pg_catalog.*, and everything
+-- else is one DO block that sets the same path for itself, puts the session's back, and names public.* throughout.
+-- WHAT A REFUSAL LEAVES. The tables, their indexes, the settings row and the triggers are ONE statement, so they are
+-- all there or none is, under the startup runner (one transaction a file), a gated one-off, and plain `psql -f`
+-- without -1 or ON_ERROR_STOP alike. Where the ICU collation is missing that statement refuses, and a caller that goes
+-- on past an error is left with the key functions alone, which nothing calls and no row can be stored through.
 -- WHERE EACH FUNCTION IS STORED BY NAME (a change to one can leave stored rows its new form would refuse, so
 -- it needs a check of the stored rows and a plan for them; no index uses any of them, so no REINDEX):
 --   seller_registrable_domain, seller_registrable_domain_step : CHECK ck_seller_admissions_domain_is_registrable
@@ -83,33 +90,6 @@
 --   refuse_seller_admission_delete                            : the two never-deleted triggers
 --   seller_exclusion_for_row                                  : nothing here (P3's triggers call it)
 -- The four key functions are IMMUTABLE: their answer depends on the ICU collation's version, never on settings.
-
-DO $icu$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation c WHERE c.collname OPERATOR(pg_catalog.=) 'und-x-icu') THEN
-        RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
-    END IF;
-END
-$icu$;
-
--- The statements below are not pinned: they run on the applying session's own path. So that session must have
--- public first, pg_catalog ahead of it, and no temporary table (a temp table named "text" would be the TYPE of
--- every column below). Operators here are written out, because the path is what is being judged.
-DO $schema$
-BEGIN
-    IF pg_catalog.current_schema() IS NULL OR pg_catalog.current_schema() OPERATOR(pg_catalog.<>) 'public' THEN
-        RAISE EXCEPTION 'migration 303 must be applied with schema public first on the search_path (it is %): its functions name public.*', pg_catalog.current_schema();
-    END IF;
-    IF pg_catalog.array_position(pg_catalog.current_schemas(true), 'pg_catalog'::pg_catalog.name)
-        OPERATOR(pg_catalog.>) pg_catalog.array_position(pg_catalog.current_schemas(true), 'public'::pg_catalog.name) THEN
-        RAISE EXCEPTION 'migration 303 must be applied with pg_catalog ahead of public on the search_path (leave it unnamed)';
-    END IF;
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
-               WHERE c.relnamespace OPERATOR(pg_catalog.=) pg_catalog.pg_my_temp_schema()) THEN
-        RAISE EXCEPTION 'migration 303 must be applied in a session with no temporary tables';
-    END IF;
-END
-$schema$;
 
 -- ── seller_registrable_domain(text) ────────────────────────────────────────────────────────────────────
 -- services.seller_admission.domain.seller_registrable_domain. The step, as the Python does it:
@@ -125,7 +105,7 @@ $schema$;
 --   not a suffix:   the result is not itself a suffix, and its last label is not all digits (so an IPv4
 --                   address is refused; an IPv6 address never reaches here: bracketed, it is refused above,
 --                   and bare, it has no '.' before its first ':')
-CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value text) RETURNS text
+CREATE OR REPLACE FUNCTION public.seller_registrable_domain_step(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
@@ -211,7 +191,7 @@ BEGIN
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION public.seller_registrable_domain(p_value text) RETURNS text
+CREATE OR REPLACE FUNCTION public.seller_registrable_domain(p_value pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT CASE WHEN public.seller_registrable_domain_step(s.reg) IS NOT DISTINCT FROM s.reg THEN s.reg END
@@ -222,7 +202,7 @@ $fn$;
 -- services.seller_admission.brand_key.seller_brand_key. The step: the trade mark sign removed, NFKC, then
 -- services.catalog_identity.normalize_brand (strip, lower with ICU, ® and ™ removed, '(r)' and '(tm)'
 -- removed, trailing company-suffix tokens popped, whitespace collapsed), then NFKC again; '' -> NULL.
-CREATE OR REPLACE FUNCTION public.seller_brand_key_step(p_raw text) RETURNS text
+CREATE OR REPLACE FUNCTION public.seller_brand_key_step(p_raw pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
 DECLARE
@@ -265,84 +245,15 @@ BEGIN
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION public.seller_brand_key(p_raw text) RETURNS text
+CREATE OR REPLACE FUNCTION public.seller_brand_key(p_raw pg_catalog.text) RETURNS pg_catalog.text
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT CASE WHEN public.seller_brand_key_step(s.k) IS NOT DISTINCT FROM s.k THEN s.k END
     FROM (SELECT public.seller_brand_key_step(p_raw) AS k OFFSET 0) s  -- OFFSET 0: one call, not one for each time it is named
 $fn$;
 
--- ── the record ─────────────────────────────────────────────────────────────────────────────────────────
--- Postgres tests CHECKs in name order, so each name says which rule a refused row broke first.
-CREATE TABLE IF NOT EXISTS seller_admissions (
-    id BIGSERIAL PRIMARY KEY,
-    selling_domain TEXT NOT NULL
-        CONSTRAINT ck_seller_admissions_domain_is_registrable
-        CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)),
-    brand_key TEXT NOT NULL
-        CONSTRAINT ck_seller_admissions_brand_key_nonempty CHECK (brand_key <> ''),
-    market TEXT NOT NULL
-        CONSTRAINT ck_seller_admissions_market CHECK (market = '*' OR market ~ '^[A-Z]{2}$'),
-    tier TEXT NOT NULL
-        CONSTRAINT ck_seller_admissions_tier CHECK (tier IN (
-            'brand_own', 'authorised', 'verified_retailer', 'established', 'unverified', 'excluded')),
-    covered_merchant_ids TEXT[] NOT NULL DEFAULT '{}',
-    -- Each item: {"source": ..., "read_at": "YYYY-MM-DD", ...}. The writer checks the items.
-    evidence JSONB NOT NULL DEFAULT '[]'::jsonb
-        CONSTRAINT ck_seller_admissions_evidence_is_array CHECK (jsonb_typeof(evidence) = 'array'),
-    reviewer TEXT,
-    owner_go_ref TEXT,
-    decided_at TIMESTAMPTZ,
-    expires_at TIMESTAMPTZ,
-    withdrawn_at TIMESTAMPTZ,
-    withdrawn_by TEXT,
-    withdraw_reason TEXT,
-    withdraw_owner_go_ref TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    -- The brand key is the database copy's own form, so a key the two copies spell differently cannot be
-    -- stored (Amendment 3 item 7). seller_brand_key is idempotent on its own output. IS NOT DISTINCT FROM,
-    -- not '=': a value the function maps to NULL ('inc', '') must fail the CHECK, and '=' would pass it.
-    CONSTRAINT ck_seller_admissions_brand_key_normal_form
-        CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)),
-    -- S1: only `excluded` and `established` may carry the wildcard brand.
-    CONSTRAINT ck_seller_admissions_wildcard_brand_tier
-        CHECK (brand_key <> '*' OR tier IN ('excluded', 'established')),
-    -- Amendment 3 item 1: an exclusion covers every market in phase 1.
-    CONSTRAINT ck_seller_admissions_excluded_every_market
-        CHECK (tier <> 'excluded' OR market = '*'),
-    -- A withdrawal says who withdrew it and why.
-    CONSTRAINT ck_seller_admissions_withdrawal_complete
-        CHECK (withdrawn_at IS NULL OR (withdrawn_by IS NOT NULL AND withdraw_reason IS NOT NULL))
-);
-
--- One live record per key.
-CREATE UNIQUE INDEX IF NOT EXISTS ux_seller_admissions_live_key
-    ON seller_admissions (selling_domain, brand_key, market)
-    WHERE withdrawn_at IS NULL;
-
--- The live exclusions: a handful of rows, so an EXISTS over them stays cheap on every write it guards.
-CREATE INDEX IF NOT EXISTS ix_seller_admissions_live_exclusions
-    ON seller_admissions (selling_domain, brand_key)
-    WHERE tier = 'excluded' AND withdrawn_at IS NULL;
-
--- ── the switch (S12 SELLER_ADMISSION) ───────────────────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS seller_admission_settings (
-    id BOOLEAN PRIMARY KEY DEFAULT TRUE
-        CONSTRAINT ck_seller_admission_settings_one_row CHECK (id),
-    -- Phase 3 widens this CHECK to admit 'enforce_new' and 'enforce'; until then a data edit cannot set them.
-    admission_mode TEXT NOT NULL DEFAULT 'off'
-        CONSTRAINT ck_seller_admission_settings_mode CHECK (admission_mode IN ('off', 'report')),
-    cutoff_at TIMESTAMPTZ,
-    marking BOOLEAN NOT NULL DEFAULT FALSE,
-    updated_by TEXT,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-INSERT INTO seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
-
 -- ── never deleted ──────────────────────────────────────────────────────────────────────────────────────
-CREATE OR REPLACE FUNCTION public.refuse_seller_admission_delete() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.refuse_seller_admission_delete() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp AS $fn$
 BEGIN
@@ -350,15 +261,98 @@ BEGIN
 END;
 $fn$;
 
-DROP TRIGGER IF EXISTS seller_admissions_never_deleted ON seller_admissions;
-CREATE TRIGGER seller_admissions_never_deleted
-    BEFORE DELETE OR TRUNCATE ON seller_admissions
-    FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
+-- ── everything else, in one statement ───────────────────────────────────────────────────────────────────
+DO $tables$
+DECLARE
+    session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_collation WHERE collname = 'und-x-icu') THEN
+        RAISE EXCEPTION 'migration 303 needs the ICU collation "und-x-icu" (seller_brand_key lower-cases with it); this server has none';
+    END IF;
 
-DROP TRIGGER IF EXISTS seller_admission_settings_never_deleted ON seller_admission_settings;
-CREATE TRIGGER seller_admission_settings_never_deleted
-    BEFORE DELETE OR TRUNCATE ON seller_admission_settings
-    FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
+    -- ── the record ─────────────────────────────────────────────────────────────────────────────────────────
+    -- Postgres tests CHECKs in name order, so each name says which rule a refused row broke first.
+    CREATE TABLE IF NOT EXISTS public.seller_admissions (
+        id BIGSERIAL PRIMARY KEY,
+        selling_domain TEXT NOT NULL
+            CONSTRAINT ck_seller_admissions_domain_is_registrable
+            CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)),
+        brand_key TEXT NOT NULL
+            CONSTRAINT ck_seller_admissions_brand_key_nonempty CHECK (brand_key <> ''),
+        market TEXT NOT NULL
+            CONSTRAINT ck_seller_admissions_market CHECK (market = '*' OR market ~ '^[A-Z]{2}$'),
+        tier TEXT NOT NULL
+            CONSTRAINT ck_seller_admissions_tier CHECK (tier IN (
+                'brand_own', 'authorised', 'verified_retailer', 'established', 'unverified', 'excluded')),
+        covered_merchant_ids TEXT[] NOT NULL DEFAULT '{}',
+        -- Each item: {"source": ..., "read_at": "YYYY-MM-DD", ...}. The writer checks the items.
+        evidence JSONB NOT NULL DEFAULT '[]'::jsonb
+            CONSTRAINT ck_seller_admissions_evidence_is_array CHECK (jsonb_typeof(evidence) = 'array'),
+        reviewer TEXT,
+        owner_go_ref TEXT,
+        decided_at TIMESTAMPTZ,
+        expires_at TIMESTAMPTZ,
+        withdrawn_at TIMESTAMPTZ,
+        withdrawn_by TEXT,
+        withdraw_reason TEXT,
+        withdraw_owner_go_ref TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        -- The brand key is the database copy's own form, so a key the two copies spell differently cannot be
+        -- stored (Amendment 3 item 7). seller_brand_key is idempotent on its own output. IS NOT DISTINCT FROM,
+        -- not '=': a value the function maps to NULL ('inc', '') must fail the CHECK, and '=' would pass it.
+        CONSTRAINT ck_seller_admissions_brand_key_normal_form
+            CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)),
+        -- S1: only `excluded` and `established` may carry the wildcard brand.
+        CONSTRAINT ck_seller_admissions_wildcard_brand_tier
+            CHECK (brand_key <> '*' OR tier IN ('excluded', 'established')),
+        -- Amendment 3 item 1: an exclusion covers every market in phase 1.
+        CONSTRAINT ck_seller_admissions_excluded_every_market
+            CHECK (tier <> 'excluded' OR market = '*'),
+        -- A withdrawal says who withdrew it and why.
+        CONSTRAINT ck_seller_admissions_withdrawal_complete
+            CHECK (withdrawn_at IS NULL OR (withdrawn_by IS NOT NULL AND withdraw_reason IS NOT NULL))
+    );
+
+    -- One live record per key.
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_seller_admissions_live_key
+        ON public.seller_admissions (selling_domain, brand_key, market)
+        WHERE withdrawn_at IS NULL;
+
+    -- The live exclusions: a handful of rows, so an EXISTS over them stays cheap on every write it guards.
+    CREATE INDEX IF NOT EXISTS ix_seller_admissions_live_exclusions
+        ON public.seller_admissions (selling_domain, brand_key)
+        WHERE tier = 'excluded' AND withdrawn_at IS NULL;
+
+    -- ── the switch (S12 SELLER_ADMISSION) ───────────────────────────────────────────────────────────────────
+    CREATE TABLE IF NOT EXISTS public.seller_admission_settings (
+        id BOOLEAN PRIMARY KEY DEFAULT TRUE
+            CONSTRAINT ck_seller_admission_settings_one_row CHECK (id),
+        -- Phase 3 widens this CHECK to admit 'enforce_new' and 'enforce'; until then a data edit cannot set them.
+        admission_mode TEXT NOT NULL DEFAULT 'off'
+            CONSTRAINT ck_seller_admission_settings_mode CHECK (admission_mode IN ('off', 'report')),
+        cutoff_at TIMESTAMPTZ,
+        marking BOOLEAN NOT NULL DEFAULT FALSE,
+        updated_by TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    INSERT INTO public.seller_admission_settings (id) VALUES (TRUE) ON CONFLICT (id) DO NOTHING;
+
+    DROP TRIGGER IF EXISTS seller_admissions_never_deleted ON public.seller_admissions;
+    CREATE TRIGGER seller_admissions_never_deleted
+        BEFORE DELETE OR TRUNCATE ON public.seller_admissions
+        FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
+
+    DROP TRIGGER IF EXISTS seller_admission_settings_never_deleted ON public.seller_admission_settings;
+    CREATE TRIGGER seller_admission_settings_never_deleted
+        BEFORE DELETE OR TRUNCATE ON public.seller_admission_settings
+        FOR EACH STATEMENT EXECUTE FUNCTION public.refuse_seller_admission_delete();
+
+    PERFORM pg_catalog.set_config('search_path', session_path, true);
+END
+$tables$;
 
 -- ── seller_exclusion_for_row(domain, brand, market, merchant_id) ─────────────────────────────────────────
 -- The id of the live `excluded` record covering a stored row, or NULL. The row's domain decides when it
@@ -366,8 +360,8 @@ CREATE TRIGGER seller_admission_settings_never_deleted
 -- among the ids a record covers (S6). Brand: the row's key or the wildcard. Market: the row's market or
 -- the wildcard. Several matches: the lowest id, so the answer never depends on a plan.
 CREATE OR REPLACE FUNCTION public.seller_exclusion_for_row(
-    p_domain text, p_brand text, p_market text, p_merchant_id text
-) RETURNS bigint
+    p_domain pg_catalog.text, p_brand pg_catalog.text, p_market pg_catalog.text, p_merchant_id pg_catalog.text
+) RETURNS pg_catalog.int8
 LANGUAGE sql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, public, pg_temp AS $fn$
     SELECT a.id

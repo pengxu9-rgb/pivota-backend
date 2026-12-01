@@ -75,29 +75,58 @@ def test_every_name_in_a_function_body_is_qualified_and_every_function_is_pinned
     assert _problems(_SQL) == []
 
 
-def test_the_file_refuses_to_apply_into_another_schema_before_it_creates_anything():
-    guard = _SQL.index("current_schema() OPERATOR(pg_catalog.<>) 'public'")
-    assert guard < _SQL.index("\nCREATE ")
+def _block(sql: str, tag: str) -> str:
+    return re.search(r"DO \$%s\$.*?\$%s\$;" % (tag, tag), sql, re.S).group()
 
 
-def test_the_down_file_drops_by_qualified_name():
-    code = _code(_DOWN)
-    drops = re.findall(r"^ *DROP \w+ IF EXISTS ([\w.]+)(?:\(([^)]*)\))?;", code, re.M)
-    assert len(drops) == len(_FUNCTIONS) + 2 == code.count("DROP ") and all(d.startswith("public.") for d, _ in drops)
+def test_everything_but_the_functions_is_one_statement():
+    """So a refusal cannot be walked past, and nothing is resolved on the applying session's own path."""
+    from db.sql_migrations import split_statements
+
+    kinds = [re.sub(r"\s+", " ", _code(st)).strip()[:33] for st in split_statements(_SQL)]
+    assert kinds.count("DO $tables$ DECLARE session_path ") == 1
+    assert all(k.startswith("CREATE OR REPLACE FUNCTION public") for k in kinds if not k.startswith("DO $tables$"))
+    assert len(kinds) == len(_FUNCTIONS) + 1
+    assert len(split_statements(_DOWN)) == 1
+
+
+def test_the_functions_argument_and_return_types_are_written_out():
+    for header in re.findall(r"CREATE OR REPLACE FUNCTION [^$]*?\bLANGUAGE", _SQL):
+        types = re.findall(r"p_\w+ ([\w.]+)|RETURNS ([\w.]+)", header)
+        assert types and all((a or b).startswith("pg_catalog.") for a, b in types), header
+
+
+def test_the_one_block_sets_its_path_first_names_public_and_puts_the_path_back():
+    block = _code(_block(_SQL, "tables"))
+    raw = _block(_SQL, "tables")
+    pin = "PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);"
+    assert raw.split("BEGIN", 1)[1].lstrip().startswith(pin)
+    assert re.search(r"PERFORM pg_catalog\.set_config\('search_path', session_path, true\);\s*END\s*\$tables\$;$", raw)
+    assert "DECLARE\n    session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');\nBEGIN" in raw
+    relations = re.findall(r"(?:CREATE TABLE IF NOT EXISTS|INSERT INTO|\bON|FROM)\s+(?!CONFLICT|UPDATE)([\w.]+)", block)
+    assert relations and all(r.startswith(("public.", "pg_catalog.")) for r in relations if r != "public"), relations
+
+
+def test_the_down_file_drops_by_qualified_name_and_only_in_execute_strings():
+    drops = re.findall(r"EXECUTE 'DROP \w+ IF EXISTS ([\w.]+)(?:\(([^)]*)\))?';", _DOWN)
+    assert len(drops) == len(_FUNCTIONS) + 2 and all(d.startswith("public.") for d, _ in drops)
     assert all(a == "pg_catalog.text" for _, args in drops for a in args.split(", ") if a)
+    code = _code(_DOWN)  # string contents gone: no piece of the file, split on ';', is a drop or a lock
+    assert "DROP" not in code and "LOCK TABLE" not in code
+    locks = re.findall(r"EXECUTE 'LOCK TABLE (\S+) IN ACCESS EXCLUSIVE MODE';", _DOWN)
+    assert locks == ["public.seller_admissions", "public.seller_admission_settings"]
 
 
-@pytest.mark.parametrize("sql", [_DOWN, _SQL[:_SQL.index("\nCREATE ")]], ids=["down file", "the up file's guards"])
-def test_the_guards_write_out_every_name_type_and_operator(sql):
-    """These blocks judge a session's path, so nothing in them may follow it. (IS DISTINCT FROM and IN look up '='.)"""
-    code = _code(sql)
+def test_the_down_files_guards_write_out_every_name_type_and_operator():
+    """The block judges a session's path, so nothing in it may follow it. (IS DISTINCT FROM and IN look up '='.)"""
+    code = _code(_DOWN)
     problems = [m.group() for m in re.finditer(
         r"(?<![\w.(\[])(?!(?:EXISTS|IF|WHERE|AND|OR|ALL|coalesce|NOT)\b)[A-Za-z_]\w*\s*\((?=[^)])", code)
         if not m.group().startswith("OPERATOR")]
     problems += [m.group() for m in re.finditer(r"::(?!pg_catalog\.)\w+", code)]
     problems += re.findall(r"\bDISTINCT FROM\b|\bIN \(|\bBETWEEN\b|\bLIKE\b", code)
     problems += re.findall(r"[^\s]*\s(?:=|<>|<|>|!=|~|\|\|)\s", re.sub(r"OPERATOR\(pg_catalog\.[^)]+\)", "", code))
-    problems += [m.group() for m in re.finditer(r"\b(?:FROM|TABLE IF EXISTS|LOCK TABLE)\s+(?!public\.|pg_catalog\.)\w+", code)]
+    problems += [m.group() for m in re.finditer(r"\bFROM\s+(?!public\.|pg_catalog\.)\w+", code)]
     assert problems == []
 
 

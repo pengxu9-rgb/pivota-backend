@@ -10,20 +10,27 @@
 --         SET pivota.destroy_seller_admissions = 'yes';
 -- DROP TABLE is not refused by the never-deleted trigger (it guards DELETE and TRUNCATE only), so this is what
 -- stands between a down file and a live exclusion.
+-- ONE STATEMENT, so a caller that goes on past an error (plain psql -f) has nothing to go on to; the drops are EXECUTE
+-- strings, so a driver that splits on ';' holds no drop in any piece. It waits 5 s for the locks, then gives up.
+-- psql prints a refusal and EXITS 0 unless ON_ERROR_STOP is set: afterwards look at the tables, not the exit code.
+-- to_regclass('public.seller_admissions') is null only if it ran.
 --
 -- Every name, type and operator is written out, so the answer does not follow this session's search_path or its
 -- temporary tables. The tables go before the key functions: their CHECKs depend on them.
 DO $down$
+DECLARE
+    session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
 BEGIN
+    PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
     -- The checks below must see what a writer committed while this waited for the lock; an older snapshot would not.
     IF pg_catalog.current_setting('transaction_isolation') OPERATOR(pg_catalog.<>) 'read committed' THEN
         RAISE EXCEPTION '303 down refused: run it at READ COMMITTED';
     END IF;
     IF pg_catalog.to_regclass('public.seller_admissions') IS NOT NULL THEN
-        LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE;
+        EXECUTE 'LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE';
     END IF;
     IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
-        LOCK TABLE public.seller_admission_settings IN ACCESS EXCLUSIVE MODE;
+        EXECUTE 'LOCK TABLE public.seller_admission_settings IN ACCESS EXCLUSIVE MODE';
     END IF;
 
     IF EXISTS (
@@ -55,13 +62,14 @@ BEGIN
         END IF;
     END IF;
 
-    DROP FUNCTION IF EXISTS public.seller_exclusion_for_row(pg_catalog.text, pg_catalog.text, pg_catalog.text, pg_catalog.text);
-    DROP TABLE IF EXISTS public.seller_admission_settings;
-    DROP TABLE IF EXISTS public.seller_admissions;
-    DROP FUNCTION IF EXISTS public.refuse_seller_admission_delete();
-    DROP FUNCTION IF EXISTS public.seller_brand_key(pg_catalog.text);
-    DROP FUNCTION IF EXISTS public.seller_brand_key_step(pg_catalog.text);
-    DROP FUNCTION IF EXISTS public.seller_registrable_domain(pg_catalog.text);
-    DROP FUNCTION IF EXISTS public.seller_registrable_domain_step(pg_catalog.text);
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_exclusion_for_row(pg_catalog.text, pg_catalog.text, pg_catalog.text, pg_catalog.text)';
+    EXECUTE 'DROP TABLE IF EXISTS public.seller_admission_settings';
+    EXECUTE 'DROP TABLE IF EXISTS public.seller_admissions';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.refuse_seller_admission_delete()';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_brand_key(pg_catalog.text)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_brand_key_step(pg_catalog.text)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_registrable_domain(pg_catalog.text)';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.seller_registrable_domain_step(pg_catalog.text)';
+    PERFORM pg_catalog.set_config('lock_timeout', session_timeout, true);
 END
 $down$;

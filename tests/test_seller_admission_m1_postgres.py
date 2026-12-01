@@ -187,14 +187,29 @@ async def test_the_icu_collation_inside_does_the_lower_casing_even_on_c_collated
     assert row["domain_key"] == py_domain(host) == "b\u00fccher-alpha.example"
 
 
-def test_the_migration_refuses_to_apply_without_icu_before_it_creates_anything():
+async def test_without_icu_no_table_is_made_even_by_a_caller_that_goes_on_past_the_error(m303):
+    """Every statement is sent by itself and errors are passed over, as plain psql does. The collation's name stands in
+    for a server without ICU. What is left is the key functions, and a second, proper apply then builds everything."""
     from db.sql_migrations import split_statements
 
-    first = split_statements(_MIGRATION.read_text("utf-8"))[0]
-    code = "\n".join(line for line in first.splitlines() if not line.lstrip().startswith("--")).strip()
-    assert code.startswith("DO $icu$"), code[:80]
-    assert "pg_collation" in code and "und-x-icu" in code and "RAISE EXCEPTION" in code
-    assert "CREATE" not in code.upper()
+    import asyncpg
+
+    await _revert(m303)
+    conn = await asyncpg.connect(DATABASE_URL)
+    errors = []
+    try:
+        for statement in split_statements(_MIGRATION.read_text("utf-8").replace("'und-x-icu'", "'not-on-this-server'")):
+            try:
+                await conn.execute(statement)
+            except asyncpg.PostgresError as exc:
+                errors.append(str(exc))
+    finally:
+        await conn.close()
+    assert len(errors) == 2 and "needs the ICU collation" in errors[0]
+    assert "seller_admissions" in errors[1]  # the lookup reads the table that is not there
+    assert await m303.fetch_val("SELECT count(*) FROM pg_class WHERE relname LIKE 'seller_admission%'") == 0
+    await _apply(_MIGRATION)
+    assert await m303.fetch_val("SELECT count(*) FROM seller_admission_settings") == 1
 
 
 async def test_the_down_file_reverts_it(m303):
@@ -209,38 +224,6 @@ async def test_the_down_file_reverts_it(m303):
     assert functions == []
     await _apply(_MIGRATION)  # and it builds again from nothing
     assert int(await m303.fetch_val("SELECT COUNT(*) FROM seller_admissions")) == 0
-
-
-@pytest.mark.parametrize("setting, says", [
-    ("SET search_path = m303_elsewhere, public", "schema public first"),
-    ("SET search_path = ''", "schema public first"),
-    ("SET search_path = pg_temp", "schema public first"),
-    ("SET search_path = public, pg_catalog", "pg_catalog ahead of public"),
-    ('CREATE TEMP TABLE "text" (a pg_catalog.int8)', "no temporary tables"),
-    ('CREATE TEMP TABLE "timestamptz" (a pg_catalog.int8)', "no temporary tables"),
-    ('CREATE TEMP TABLE "jsonb" (a pg_catalog.int8)', "no temporary tables"),
-    ('CREATE TEMP TABLE "trigger" (a pg_catalog.int8)', "no temporary tables"),
-    ("CREATE TEMP TABLE seller_admissions (a pg_catalog.int8)", "no temporary tables"),
-    ("CREATE TEMP TABLE elsewhere (a pg_catalog.int8)", "no temporary tables"),
-])
-async def test_the_migration_refuses_a_session_that_could_change_what_its_names_mean(m303, setting, says):
-    import asyncpg
-
-    await _revert(m303)
-    conn = await asyncpg.connect(DATABASE_URL)
-    try:
-        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere; CREATE SCHEMA m303_elsewhere")
-        await conn.execute(setting)
-        with pytest.raises(asyncpg.RaiseError, match=says):
-            await conn.execute(_MIGRATION.read_text("utf-8"))
-        assert await conn.fetchval("SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
-                                   "ON n.oid = c.relnamespace WHERE c.relname = 'seller_admissions' AND n.nspname !~ '^pg_temp'") == 0
-        assert await conn.fetchval("SELECT count(*) FROM pg_catalog.pg_proc WHERE proname = ANY($1::pg_catalog.text[])",
-                                   list(_FUNCTIONS)) == 0
-    finally:
-        await conn.execute("DROP SCHEMA IF EXISTS m303_elsewhere")
-        await conn.close()
-    await _apply(_MIGRATION)
 
 
 # ── the stored functions, as the database holds them ─────────────────────────────────────────────────────
@@ -271,7 +254,7 @@ _SESSIONS = {
     "empty path": ["SET search_path = ''"],
     "temp tables": [f'CREATE TEMP TABLE "{t}" (a pg_catalog.int8)' for t in (
         "seller_admissions", "seller_admission_settings", "text", "name", "oid", "regclass", "bool", "pg_class",
-        "pg_attribute")],
+        "pg_attribute", "jsonb", "timestamptz", "int8", "trigger", "_text", "pg_collation", "bigserial")],
 }
 
 
@@ -397,6 +380,164 @@ async def test_the_down_file_refuses_an_older_snapshot(m303, level):
             await conn.execute(_DOWN.read_text("utf-8"))
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize("session", list(_SESSIONS))
+async def test_the_migration_builds_the_same_thing_in_any_session(m303, session):
+    """Each statement on its own, in a session where a short name, a type or an operator would mean something else."""
+    import asyncpg
+
+    from db.sql_migrations import split_statements
+
+    look = await asyncpg.connect(DATABASE_URL)
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        before = await _contents(look)
+        await _hostile_schema(look)
+        await _revert(m303)
+        for statement in _SESSIONS[session]:
+            await conn.execute(statement)
+        path = await conn.fetchval("SHOW search_path")
+        for statement in split_statements(_MIGRATION.read_text("utf-8")):
+            await conn.execute(statement)
+        assert await conn.fetchval("SHOW search_path") == path
+        # and inside a caller's transaction, where a path set for the block would outlive it
+        async with conn.transaction():
+            await conn.execute(_MIGRATION.read_text("utf-8"))
+            assert await conn.fetchval("SHOW search_path") == path
+        after = await _contents(look)
+        settings = before.pop("settings"), after.pop("settings")
+        assert [r[:5] for r in settings[0]] == [r[:5] for r in settings[1]]
+        assert after == before
+        strays = await look.fetch("SELECT relnamespace::regnamespace::text AS s, relname FROM pg_class WHERE relkind = 'S' "
+                                  "AND relname LIKE 'seller_admission%'")
+        assert [(r["s"], r["relname"]) for r in strays] == [("public", "seller_admissions_id_seq")]
+    finally:
+        await conn.close()
+        await look.execute("DROP SCHEMA IF EXISTS m303_shadow CASCADE")
+        await look.close()
+
+
+async def test_the_down_file_gives_up_on_a_lock_and_changes_nothing(m303):
+    import asyncio
+
+    import asyncpg
+
+    record = await _insert(m303)
+    writer, down = await asyncpg.connect(DATABASE_URL), await asyncpg.connect(DATABASE_URL)
+    try:
+        async with writer.transaction():
+            await writer.execute("SELECT 1 FROM public.seller_admissions")
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await down.execute(_DESTROY.replace("LOCAL ", ""))
+                await asyncio.wait_for(down.execute(_DOWN.read_text("utf-8").replace("'5s'", "'200ms'")), 10)
+            assert await down.fetchval("SHOW lock_timeout") == "0"
+        assert await m303.fetch_val("SELECT id FROM public.seller_admissions") == record
+    finally:
+        await writer.close()
+        await down.close()
+
+
+async def test_the_down_file_puts_the_sessions_lock_timeout_back(m303):
+    import asyncpg
+
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '7s'")
+            await conn.execute(_DOWN.read_text("utf-8"))
+            assert await conn.fetchval("SHOW lock_timeout") == "7s"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("gone", ["seller_admission_settings.marking", "seller_admissions.tier", "seller_admission_settings"])
+async def test_the_down_file_refuses_a_half_reverted_database_that_still_holds_a_record(m303, gone):
+    await _insert(m303)
+    table, _, column = gone.partition(".")
+    await m303.execute(f"ALTER TABLE {table} DROP COLUMN {column} CASCADE" if column else f"DROP TABLE {table}")
+    with pytest.raises(Exception):
+        await _apply(_DOWN)
+    assert await m303.fetch_val("SELECT count(*) FROM public.seller_admissions") == 1
+
+
+async def test_a_driver_that_splits_on_semicolons_and_goes_on_drops_nothing(m303):
+    import asyncpg
+
+    await _insert(m303)
+    conn = await asyncpg.connect(DATABASE_URL)
+    try:
+        await conn.execute("SET pivota.destroy_seller_admissions = 'yes'")  # even told
+        pieces = [p for p in _DOWN.read_text("utf-8").split(";")
+                  if any(line.strip() and not line.strip().startswith("--") for line in p.splitlines())]
+        assert len(pieces) > 10
+        for piece in pieces:
+            try:
+                await conn.execute(piece)
+            except asyncpg.PostgresError:
+                pass
+    finally:
+        await conn.close()
+    assert await m303.fetch_val("SELECT count(*) FROM public.seller_admissions") == 1
+    assert await m303.fetch_val("SELECT count(*) FROM pg_proc WHERE proname = ANY(CAST(:n AS TEXT[]))", {"n": list(_FUNCTIONS)}) == 6
+
+
+def _psql(tools: str, sql: str) -> subprocess.CompletedProcess:
+    """psql with no -1 and no ON_ERROR_STOP: it prints an error and goes on."""
+    url = "postgresql://" + DATABASE_URL.split("://", 1)[1]
+    return subprocess.run([f"{tools}/psql", "-X", "-d", url], input=sql, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("session", list(_SESSIONS))
+async def test_plain_psql_prints_the_refusal_exits_0_and_has_changed_nothing(m303, session):
+    import asyncpg
+
+    tools = _pg_bin(int(await m303.fetch_val("SHOW server_version_num")) // 10000)
+    if tools is None:
+        pytest.skip("needs psql of the server's major version (PG_BIN_DIR)")
+    record = await _insert(m303)
+    look = await asyncpg.connect(DATABASE_URL)
+    try:
+        await _hostile_schema(look)
+        before = await _contents(look)
+        setup = "".join(f"{st};\n" for st in _SESSIONS[session])
+        done = _psql(tools, setup + f"\\i {_DOWN}\n")
+        assert "303 down refused: seller_admissions holds records" in done.stderr, done.stderr
+        assert done.returncode == 0  # which is why the header says to look at the tables
+        assert await _contents(look) == before and before["records"][0][0] == record
+    finally:
+        await look.execute("DROP SCHEMA IF EXISTS m303_shadow CASCADE")
+        await look.close()
+
+
+async def test_a_clean_down_under_plain_psql_leaves_the_schema_it_found(m303):
+    """pg_dump --schema-only of an empty database, before 303 and after its down file: the same text."""
+    import asyncpg
+    from urllib.parse import urlsplit, urlunsplit
+
+    tools = _pg_bin(int(await m303.fetch_val("SHOW server_version_num")) // 10000)
+    if tools is None:
+        pytest.skip("needs pg_dump and psql of the server's major version (PG_BIN_DIR)")
+    name = "m303_clean_test"
+    url = urlunsplit(urlsplit(DATABASE_URL)._replace(scheme="postgresql", path=f"/{name}"))
+    admin = await asyncpg.connect(DATABASE_URL)
+
+    def run(tool: str, *args: str) -> str:
+        done = subprocess.run([f"{tools}/{tool}", *args], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0 and "ERROR" not in done.stderr, done.stderr
+        return done.stdout
+
+    try:
+        await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        await admin.execute(f"CREATE DATABASE {name} TEMPLATE template0")
+        before = re.sub(r"(?m)^\\\\?(?:un)?restrict .*$", "", run("pg_dump", "-s", url))
+        run("psql", "-X", "-d", url, "-f", str(_MIGRATION))
+        assert "CREATE TABLE public.seller_admissions " in run("pg_dump", "-s", url)
+        run("psql", "-X", "-d", url, "-f", str(_DOWN))
+        assert re.sub(r"(?m)^\\\\?(?:un)?restrict .*$", "", run("pg_dump", "-s", url)) == before
+    finally:
+        await admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        await admin.close()
 
 
 async def test_the_down_file_runs_untold_when_there_is_nothing_to_lose(m303):
