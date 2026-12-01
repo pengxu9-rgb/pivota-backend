@@ -12,6 +12,8 @@ then migration 307 through scripts/ops/apply_parted_migration.py. Rows are writt
   * every serving seed statement (the gateway's six, agent_api's two, fetch_external_seed_rows) drops a marked
     seed and serves the other seller's;
   * the stored view's three reads, the catalog arm, drop the marked rows and keep the other seller's;
+  * products_cache: the clause drops an excluded connected merchant's row before LIMIT 1, so the other merchant's
+    row of the same product is served; every statement that carries it plans;
   * every other flag-on statement P4 changed PLANS against the real schema (pivot's six offer reads, the
     reconciler's truth CTE, the feed / election filters, the canonical route, the flip's dry-run count).
 
@@ -347,9 +349,113 @@ async def test_pivots_offer_reads_plan_with_the_mark(pg, monkeypatch):
         await _prepare(pg, sql, f"pivot{i}")
 
 
-async def test_the_reconciler_feed_election_route_and_dry_run_plan_with_the_mark(pg):
-    from sqlalchemy.dialects import postgresql
+async def test_pivots_search_lane_plans_with_both_marks(pg, monkeypatch):
+    from services import pivot_query_service as pivot
+    from tests.seller_exclusion_sql_render import _CaptureDb
 
+    cap = _CaptureDb()
+    monkeypatch.setattr(pivot, "database", cap)
+    for kw in ({}, {"price_min": 1.0, "price_currency": "USD"}):
+        await pivot._fetch_canonical_search_rows(query="serum", merchant_id=None, limit=5, **kw)
+    searches = [sql for sql in cap.sql if "candidate_skus" in sql]
+    assert len(searches) == 2
+    for i, sql in enumerate(searches):
+        assert "qo.excluded_by_admission_id IS NULL" in sql and "o.excluded_by_admission_id IS NULL" in sql
+        assert sql.index("qo.excluded_by_admission_id") < sql.index("LIMIT"), "before the candidate cut"
+        await _prepare(pg, sql, f"pivot_search{i}")
+
+
+async def test_the_exact_shade_read_and_the_indexnow_add_filter_plan_with_the_mark(pg):
+    from services import exact_retailer_shades as ers, indexnow
+
+    sql = ers._serving_select()
+    assert "o.excluded_by_admission_id IS NULL" in sql and "excluded_by_admission_id" not in ers._SELECT
+    await _prepare(pg, sql, "shades")
+    rows = await _two_sellers(pg)
+    await pg.execute("UPDATE catalog_products SET pivota_signature_id = 'sig_x' WHERE product_key = :k",
+                     {"k": rows["bad"]["catalog_products"]})
+    await pg.execute("UPDATE catalog_products SET excluded_by_admission_id = NULL")
+    marked = await pg.fetch_val("SELECT excluded_by_admission_id FROM catalog_products")
+    urls = ["https://h/products/sig_x", "https://h/products/sig_y"]
+    assert await indexnow.drop_excluded_adds(urls, db=pg) == (urls[1:] if marked is not None else urls)
+
+
+# ── connected merchants (products_cache), before the LIMIT ───────────────────────────────────────────────────────
+
+
+async def _cache(db, merchant: str, pid: str, brand: str) -> None:
+    """A row as db.products.upsert_product_cache writes it: product_data is a StandardProduct's dump."""
+    from models.standard_product import StandardProduct, StandardProductVariant
+
+    product = StandardProduct(
+        id=pid, product_id=pid, merchant_id=merchant, platform="shopify", title=pid, vendor=brand, price=1.0,
+        currency="USD", inventory_quantity=1, variants=[StandardProductVariant(id="v" + pid, title="D", price=1.0)])
+    await db.execute(
+        "INSERT INTO products_cache (merchant_id, platform, platform_product_id, product_data, cached_at, expires_at) "
+        "VALUES (:m, 'shopify', :p, CAST(:d AS JSON), now() + (:o * interval '1 second'), now() + interval '1 hour')",
+        {"m": merchant, "p": pid, "d": json.dumps(product.model_dump(mode="json")),
+         "o": 1 if merchant == MERCHANT else 0})
+
+
+@pytest.mark.parametrize("brand_key", ["*", "brand alpha"])
+async def test_the_products_cache_clause_drops_an_excluded_merchant_before_the_limit(pg, monkeypatch, brand_key):
+    import routes.agent_shop_gateway as gw
+    from services.seller_admission import exclusion_check as sx
+
+    await pg.execute("DELETE FROM products_cache")
+    await m2._record(pg, DOMAIN, brand_key)
+    await pg.execute("INSERT INTO merchant_stores (store_id, merchant_id, platform, domain, status) "
+                     "VALUES ('st_x', :m, 'shopify', :d, 'active')", {"m": MERCHANT, "d": DOMAIN})
+    # The excluded merchant's row is the NEWER one, so a filter after `LIMIT 1` would answer nothing.
+    await _cache(pg, MERCHANT, "p1", "Brand  ALPHA Inc")
+    await _cache(pg, OTHER_MERCHANT, "p1", BRAND)
+    sx._STATE.snapshot = await sx.load_snapshot(pg)
+    clause, binds = await sx.connected_sql(surface="t")
+    assert clause and (("sx_merchants" in binds) == (brand_key == "*"))
+    import db.database as dbmod
+
+    class _Decoded:
+        """The loader validates a dict; this driver answers a JSON column as text."""
+
+        async def fetch_one(self, q, values):
+            assert q.index("sx_") < q.index("LIMIT")
+            row = await pg.fetch_one(q, values)
+            return {"product_data": json.loads(dict(row)["product_data"])} if row else None
+
+    monkeypatch.setattr(dbmod, "database", _Decoded())
+    assert (await gw._load_product_by_id("p1")).merchant_id == OTHER_MERCHANT
+    if brand_key != "*":  # another brand of the same merchant is served
+        await _cache(pg, MERCHANT, "p2", OTHER_BRAND)
+        assert (await gw._load_product_by_id("p2")).merchant_id == MERCHANT
+
+
+async def test_every_products_cache_statement_plans_with_the_clause(pg):
+    """The gateway's and agent_api's literals that carry it, with both halves of the clause (every brand, one
+    brand); a route's own embedded predicate is stood in for by `TRUE`."""
+    import ast
+    import time
+
+    from seller_exclusion_sql_render import _literals
+    from services.seller_admission import exclusion_check as sx
+
+    sx._STATE.snapshot = sx.ExclusionSnapshot(
+        (), {MERCHANT: ((1, "*", "*"),), OTHER_MERCHANT: ((2, "brand alpha", "*"),)}, time.monotonic())
+    planned = 0
+    for relpath, alias, want in (("routes/agent_shop_gateway.py", "", 7), ("routes/agent_api.py", "pc", 2)):
+        clause, _ = await sx.connected_sql(surface="t", alias=alias)
+        for node in _literals(relpath):
+            if not isinstance(node, ast.JoinedStr) or "_sx_sql" not in ast.unparse(node):
+                continue
+            sql = "".join(v.value if isinstance(v, ast.Constant)
+                          else clause if ast.unparse(v.value) == "_sx_sql" else "TRUE" for v in node.values)
+            await _prepare(pg, sql, "cache")
+            planned += 1
+            want -= 1
+        assert want == 0, relpath
+    assert planned == 9
+
+
+async def test_the_reconciler_feed_election_route_and_dry_run_plan_with_the_mark(pg):
     from jobs import agent_pdp_view_reconciler_cron as rc
     from services.seller_admission import public_surfaces
     from tests.seller_exclusion_sql_render import _driven
@@ -359,7 +465,6 @@ async def test_the_reconciler_feed_election_route_and_dry_run_plan_with_the_mark
     for key in ("sitemap_candidate_filter(widen=False)", "sitemap_candidate_filter(widen=True)",
                 "sitemap_electable_filter(widen=False)", "get_canonical_pdp_by_signature#0"):
         assert "catalog_products.excluded_by_admission_id IS NULL" in out[key]
-    from routes import pivota_canonical_routes as pcr  # noqa: F401 - the route's own statement, compiled
     from services import canonical_sitemap_candidates as csc
     from sqlalchemy import func, select
 
@@ -368,4 +473,3 @@ async def test_the_reconciler_feed_election_route_and_dry_run_plan_with_the_mark
             csc.sitemap_candidate_filter(widen=widen))
         await pg.fetch_val(q)
     assert await public_surfaces.removed_signatures(db=pg, widen=False) == []
-    del postgresql

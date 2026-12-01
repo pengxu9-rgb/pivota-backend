@@ -13,12 +13,10 @@ tests/test_seller_exclusion_flag_off_sql.py.
 from __future__ import annotations
 
 import asyncio
-import ast
 import json
 import os
 import pathlib
 import re
-import sqlite3
 import sys
 import time
 from types import SimpleNamespace
@@ -100,12 +98,24 @@ def _seed_rows(domain: str, brand: str, n: int = 1) -> List[Dict[str, Any]]:
 
 
 def _cache_row(merchant_id: str, pid: str, brand: str = BRAND) -> Dict[str, Any]:
+    """A products_cache row as the sync writes it: product_data is a StandardProduct's dump (upsert_product_cache)."""
+    from models.standard_product import StandardProduct, StandardProductVariant
+
+    product = StandardProduct(
+        id=pid, product_id=pid, merchant_id=merchant_id, platform="shopify", title=f"Item {pid}", vendor=brand,
+        price=10.0, currency="USD", inventory_quantity=3,
+        variants=[StandardProductVariant(id=f"v_{pid}", title="Default", price=10.0, inventory_quantity=3)])
     return {"merchant_id": merchant_id, "platform": "shopify", "platform_product_id": pid,
-            "product_data": {"id": pid, "product_id": pid, "merchant_id": merchant_id, "platform": "shopify",
-                             "title": f"Item {pid}", "vendor": brand, "price": 10.0, "currency": "USD",
-                             "status": "active", "inventory_quantity": 3,
-                             "variants": [{"id": f"v_{pid}", "variant_id": f"v_{pid}", "title": "Default",
-                                           "price": 10.0, "inventory_quantity": 3}]}}
+            "product_data": product.model_dump(mode="json")}
+
+
+def _stale(seconds: float) -> None:
+    snap = sx._STATE.snapshot
+    sx._STATE.snapshot = sx.ExclusionSnapshot(snap.records, snap.merchant_records, time.monotonic() - seconds)
+
+
+async def _down(*_a, **_k):
+    raise ConnectionError("database unreachable")
 
 
 # ── the check itself ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -183,13 +193,72 @@ async def test_a_display_check_that_cannot_be_read_serves_and_counts(sx_db, monk
     assert sx.COUNTS["display_unreadable"] == 1
 
 
-async def test_a_display_check_that_cannot_be_read_falls_back_to_the_snapshot(sx_db, monkeypatch):
+async def test_a_display_check_that_cannot_be_read_serves_even_with_a_snapshot(sx_db, monkeypatch):
+    """Amendment 3 item 6: a display point serves and counts the miss; the old copy decides nothing there."""
+    await _exclude(merchants="{" + MERCHANT + "}")
+    await sx.current_snapshot()
+    monkeypatch.setattr(sx, "_live_record_ids", _down)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    assert await sx.is_seller_excluded(DOMAIN, surface="t") is False
+    assert sx.COUNTS["display_unreadable"] == 1
+    _stale(sx.SNAPSHOT_MAX_AGE_SECONDS + 1)
+    rows = [_cache_row(MERCHANT, "p1")]
+    assert await sx.drop_excluded_cache_rows(rows, surface="t") == rows
+    assert sx.COUNTS["display_unreadable"] == 2
+
+
+async def test_a_slow_display_read_is_cut_at_the_timeout(sx_db, monkeypatch):
     await _exclude()
     await sx.current_snapshot()
-    monkeypatch.setattr(sx, "_live_record_ids", AsyncMock(side_effect=ConnectionError("down")))
-    assert await sx.is_seller_excluded(DOMAIN, surface="t") is True
-    assert await sx.is_seller_excluded(OTHER, surface="t") is False
-    assert sx.COUNTS["snapshot_fallback"] == 2
+
+    async def _slow(*_a, **_k):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(sx, "_live_record_ids", _slow)
+    started = time.perf_counter()
+    assert await sx.is_seller_excluded(DOMAIN, surface="t") is False
+    assert time.perf_counter() - started < 1.5 and sx.COUNTS["display_unreadable"] == 1
+
+
+async def test_concurrent_cold_checks_share_one_refresh_and_all_wait_for_it(sx_db, monkeypatch):
+    await _exclude(merchants="{" + MERCHANT + "}")
+    real, loads = sx.load_snapshot, []
+
+    async def _counted(db=None):
+        loads.append(1)
+        await asyncio.sleep(0.05)
+        return await real(db)
+
+    monkeypatch.setattr(sx, "load_snapshot", _counted)
+    rows = [_cache_row(MERCHANT, "p1")]
+    kept = await asyncio.gather(*(sx.drop_excluded_cache_rows(rows, surface="t") for _ in range(5)))
+    assert kept == [[]] * 5 and len(loads) == 1
+
+
+async def test_a_refresh_slower_than_the_wait_is_not_cancelled(sx_db, monkeypatch):
+    await _exclude(merchants="{" + MERCHANT + "}")
+    real = sx.load_snapshot
+
+    async def _slow(db=None):
+        await asyncio.sleep(0.6)
+        return await real(db)
+
+    monkeypatch.setattr(sx, "load_snapshot", _slow)
+    rows = [_cache_row(MERCHANT, "p1")]
+    assert await sx.drop_excluded_cache_rows(rows, surface="t") == rows  # served, counted
+    assert sx.COUNTS["display_unreadable"] == 1
+    await sx._STATE.refresh
+    assert await sx.drop_excluded_cache_rows(rows, surface="t") == []
+
+
+async def test_a_busy_process_refreshes_ahead_of_the_sixty_seconds(sx_db):
+    await sx.current_snapshot()
+    rid = await _exclude()
+    _stale(sx.SNAPSHOT_REFRESH_AHEAD_SECONDS + 1)
+    await sx.current_snapshot()  # still served from, with the refresh started behind it
+    await sx._STATE.refresh
+    assert [r["id"] for r in sx.cached_snapshot().records] == [rid]
+    assert sx.SNAPSHOT_MAX_AGE_SECONDS == 60.0 and sx.SNAPSHOT_FALLBACK_SECONDS == 900.0
 
 
 # ── checkout's policy (fail closed, from the snapshot first) ─────────────────────────────────────────────────────
@@ -209,12 +278,72 @@ async def test_checkout_read_error_with_a_fresh_snapshot_refuses_only_the_exclud
 
 async def test_checkout_read_error_with_no_snapshot_is_503_for_that_request(sx_db, monkeypatch):
     await _exclude()
-    monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
-    with pytest.raises(sx.SellerRefused) as refused:
-        await sx.require_seller_not_excluded(domain=OTHER, surface="t")
+    with monkeypatch.context() as m:
+        m.setattr(sx, "_checkout_live_record", _down)
+        m.setattr(sx, "load_snapshot", _down)
+        with pytest.raises(sx.SellerRefused) as refused:
+            await sx.require_seller_not_excluded(domain=OTHER, surface="t")
     assert (refused.value.code, refused.value.status) == ("seller_check_unavailable", 503)
     assert refused.value.message == "We could not confirm that this seller is available. Try again in a moment."
     assert sx.COUNTS["checkout_unavailable"] == 1
+    # Only that request: the next one reads, and goes on.
+    assert (await sx.require_seller_not_excluded(domain=OTHER, surface="t")).source == "live"
+
+
+async def test_a_brand_scoped_exclusion_at_checkout_reads_the_items_brand(sx_db):
+    await _exclude(brand="brand alpha")
+    await _store(MERCHANT, DOMAIN)
+    brands = {"v": BRAND}
+
+    async def _load():
+        return [brands["v"]]
+
+    for seller in ({"domain": DOMAIN}, {"merchant_id": MERCHANT}):
+        brands["v"] = BRAND
+        with pytest.raises(sx.SellerRefused):
+            await sx.require_seller_not_excluded(**seller, brands=_load, surface="t")
+        brands["v"] = OTHER_BRAND
+        assert not (await sx.require_seller_not_excluded(**seller, brands=_load, surface="t")).excluded
+
+
+async def test_a_brand_that_cannot_be_read_is_a_check_that_cannot_be_read(sx_db):
+    await _exclude(brand="brand alpha")
+    assert not (await sx.require_seller_not_excluded(domain=OTHER, brands=_down, surface="t")).excluded  # never asked
+    await sx.current_snapshot()
+    with pytest.raises(sx.SellerRefused) as refused:  # the snapshot holds this seller, and no brand rules it out
+        await sx.require_seller_not_excluded(domain=DOMAIN, brands=_down, surface="t")
+    assert refused.value.code == "seller_excluded"
+    assert sx.COUNTS["checkout_snapshot_fallback"] == 1
+    sx.reset_state()
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sx, "load_snapshot", _down)
+        with pytest.raises(sx.SellerRefused) as refused:
+            await sx.require_seller_not_excluded(domain=DOMAIN, brands=_down, surface="t")
+    assert refused.value.code == "seller_check_unavailable"
+
+
+async def test_a_covered_merchant_id_refuses_even_beside_a_domain(sx_db):
+    await _exclude(merchants="{" + MERCHANT + "}")
+    with pytest.raises(sx.SellerRefused):
+        await sx.require_seller_not_excluded(domain=OTHER, merchant_id=MERCHANT, surface="t")
+    assert not (await sx.require_seller_not_excluded(domain=OTHER, merchant_id=OTHER_MERCHANT, surface="t")).excluded
+
+
+async def test_the_item_brand_loaders_read_the_real_tables(sx_db, monkeypatch):
+    await p1.plant_catalog(monkeypatch, DOMAIN, BRAND, 1)
+    key = await database.fetch_val("SELECT product_key FROM catalog_products WHERE merchant_id LIKE :a",
+                                   {"a": f"%{RUN}%"})
+    assert await sx.catalog_product_brand(key)() == [BRAND]
+    row = _cache_row(MERCHANT, "p1", OTHER_BRAND)
+
+    class _Cache:
+        async def fetch_all(self, q, values):
+            assert q == sx._CACHE_PRODUCT_SQL and values == {"mid": MERCHANT, "pid": "p1"}
+            return [row]
+
+    load = sx.connected_item_brands(MERCHANT, [SimpleNamespace(product_id="p1"), {"id": "p1"}], db=_Cache())
+    assert await load() == [OTHER_BRAND]
+    assert sx.connected_item_brands(MERCHANT, [{"variant_id": "v"}]) is None
 
 
 async def test_a_slow_checkout_read_is_cut_at_the_timeout(sx_db, monkeypatch):
@@ -224,6 +353,7 @@ async def test_a_slow_checkout_read_is_cut_at_the_timeout(sx_db, monkeypatch):
         await asyncio.sleep(5)
 
     monkeypatch.setattr(sx, "_checkout_live_record", _slow)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
     started = time.perf_counter()
     with pytest.raises(sx.SellerRefused) as refused:
         await sx.require_seller_not_excluded(domain=OTHER, surface="t")
@@ -234,9 +364,9 @@ async def test_a_slow_checkout_read_is_cut_at_the_timeout(sx_db, monkeypatch):
 
 async def test_a_stale_snapshot_older_than_fifteen_minutes_is_not_used(sx_db, monkeypatch):
     await _exclude()
-    snap = await sx.current_snapshot()
-    sx._STATE.snapshot = sx.ExclusionSnapshot(snap.records, snap.merchant_records,
-                                              time.monotonic() - sx.SNAPSHOT_FALLBACK_SECONDS - 1)
+    await sx.current_snapshot()
+    _stale(sx.SNAPSHOT_FALLBACK_SECONDS + 1)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
     monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
     with pytest.raises(sx.SellerRefused) as refused:
         await sx.require_seller_not_excluded(domain=OTHER, surface="t")
@@ -302,13 +432,14 @@ def test_choke1_every_serving_seed_statement_drops_a_marked_seed(monkeypatch, re
     assert ids(good["id"]) & {"sgood", "sgoodu"}, f"{relpath}:{lineno} returned nothing for an unexcluded seller"
 
 
-def test_choke1_the_site_counts_are_the_serving_sites_only():
-    found = {m: sum(1 for _ln, s in _render_seed_sites(m) if "excluded_by_admission_id" in s or True) for m in SEED_SITES}
+def test_choke1_only_the_serving_sites_carry_the_fragment(monkeypatch):
+    monkeypatch.setenv("SELLER_EXCLUSION", "on")
+    found = {m: sum("excluded_by_admission_id" in s for _ln, s in _render_seed_sites(m)) for m in SEED_SITES}
     assert found == SEED_SITES
     for relpath in ("scripts/ops/relgraph_freshness_refresh.py", "services/external_referral_readiness.py",
                     "routes/accounts_orders_api.py", "scripts/ops/external_seed_freshness_census.py",
                     "scripts/ops/prod_test_targets_census.py"):
-        assert "seed_exclusion_clause" not in (REPO / relpath).read_text("utf-8"), relpath
+        assert "exclusion_clause" not in (REPO / relpath).read_text("utf-8"), relpath
 
 
 async def test_choke1_fetch_external_seed_rows_drops_a_marked_seed(sx_db):
@@ -402,6 +533,7 @@ async def test_choke3_product_by_id_is_not_found_for_an_excluded_connected_merch
     rows = {"p1": _cache_row(MERCHANT, "p1"), "p2": _cache_row(OTHER_MERCHANT, "p2")}
 
     async def _one(q, values=None, *a, **k):
+        assert q.index("sx_merchants") < q.index("LIMIT") and values["sx_merchants"] == [MERCHANT]
         return {"product_data": rows[values["pid"]]["product_data"]}
 
     monkeypatch.setattr(database, "fetch_one", _one)
@@ -415,6 +547,58 @@ async def test_choke3_a_brand_scoped_exclusion_compares_the_cache_rows_brand(sx_
     rows = [_cache_row(MERCHANT, "p1", BRAND), _cache_row(MERCHANT, "p2", OTHER_BRAND)]
     kept = await sx.drop_excluded_cache_rows(rows, surface="t")
     assert [r["platform_product_id"] for r in kept] == ["p2"]
+
+
+async def test_choke3_the_hybrid_seam_drops_an_excluded_connected_merchant(sx_db, monkeypatch):
+    from models.standard_product import StandardProduct
+    from services import product_query_service as pqs
+
+    await _exclude()
+    await _store(MERCHANT, DOMAIN)
+
+    async def _slice(merchant_id, *a):
+        return [StandardProduct(**_cache_row(merchant_id, "p1")["product_data"])], "cache", None
+
+    monkeypatch.setattr(pqs, "_get_products_hybrid", _slice)
+    assert await pqs.get_products_hybrid(MERCHANT, 5, "agent_t") == ([], "cache", None)
+    assert len((await pqs.get_products_hybrid(OTHER_MERCHANT, 5, "agent_t"))[0]) == 1
+
+
+async def test_choke3_find_similar_serves_neither_an_excluded_anchor_nor_candidate(sx_db, monkeypatch):
+    import routes.agent_shop_gateway as gw
+
+    await _exclude(merchants="{" + MERCHANT + "}")
+    cached = {"anchor": _cache_row(OTHER_MERCHANT, "anchor"), "bad": _cache_row(MERCHANT, "bad"),
+              "good": _cache_row(OTHER_MERCHANT, "good"), "badanchor": _cache_row(MERCHANT, "badanchor")}
+    real_all = database.fetch_all
+
+    async def _one(q, values=None, *a, **k):
+        row = cached.get((values or {}).get("pid"))
+        return {"product_data": row["product_data"]} if row else None
+
+    async def _all(q, values=None, *a, **k):
+        if "FROM products_cache" in str(q):
+            return [{"product_data": cached[p]["product_data"]} for p in (values or {}).values() if p in cached]
+        return await real_all(q, values, *a, **k) if "seller_admissions" in str(q) or "merchant_" in str(q) else []
+
+    monkeypatch.setattr(database, "fetch_one", _one)
+    monkeypatch.setattr(database, "fetch_all", _all)
+
+    async def _similar(_req):
+        from services.similarity_service import SimilarCandidate
+
+        return [SimilarCandidate(productId=p, score=0.9) for p in ("bad", "good")]
+
+    monkeypatch.setattr(gw.similarity_service, "findSimilar", _similar)
+    monkeypatch.setattr(gw, "get_products_hybrid", AsyncMock(return_value=([], "cache", None)))
+
+    async def _ask(pid):
+        payload = gw.FindSimilarProductsPayload(product_id=pid, merchant_id=OTHER_MERCHANT, limit=5)
+        return await gw._handle_find_similar_products(payload, None)
+
+    blob = json.dumps(await _ask("anchor"), default=str)
+    assert "Item good" in blob and "Item bad" not in blob
+    assert "Item" not in json.dumps((await _ask("badanchor")).get("items", []), default=str)
 
 
 async def test_choke3_load_cached_product_data_for_merchant(sx_db, monkeypatch):
@@ -499,10 +683,11 @@ async def test_choke4_offers_resolve_drops_an_excluded_seed_row_before_the_lane(
     assert OTHER in blob
 
 
-async def test_choke4_mint_external_seed_links_mints_none_for_an_excluded_seller(sx_db):
+async def test_choke4_mint_external_seed_links_mints_none_for_an_excluded_seller(sx_db, monkeypatch):
     import routes.agent_shop_gateway as gw
 
     await _exclude()
+    monkeypatch.setattr(gw, "get_allowed_domains_for_market", AsyncMock(return_value=[DOMAIN, OTHER]))
     bad, good = _seed_rows(DOMAIN, BRAND)[0], _seed_rows(OTHER, BRAND)[0]
     body = gw.ExternalSeedLinksRequest(market="US", candidates=[
         gw.ExternalSeedLinkCandidate(external_seed_id=r["id"], destination_url=r["destination_url"],
@@ -512,7 +697,7 @@ async def test_choke4_mint_external_seed_links_mints_none_for_an_excluded_seller
     out = await gw.mint_external_seed_links(body)
     assert out["excluded"] == [bad["id"]]
     assert bad["id"] not in {link["external_seed_id"] for link in out["links"]}
-    assert good["id"] in {link["external_seed_id"] for link in out["links"]} or not out["links"]
+    assert good["id"] in {link["external_seed_id"] for link in out["links"]}
 
 
 async def test_choke4_prefetched_wrappers_drop_an_excluded_seller_before_a_caller_link(sx_db):
@@ -526,6 +711,25 @@ async def test_choke4_prefetched_wrappers_drop_an_excluded_seller_before_a_calle
     blob = json.dumps(wrappers, default=str)
     assert DOMAIN not in blob
     assert OTHER in blob
+
+
+async def test_choke4_the_rule_based_resolver_resolves_no_link_to_an_excluded_seller(sx_db, monkeypatch):
+    from services import outbound_links_service as ols
+
+    await _exclude()
+    dest = {"url": ""}
+
+    async def _rule(**_k):
+        return {"id": 1, "destination_url": dest["url"]}
+
+    monkeypatch.setattr(ols, "_select_best_rule", _rule)
+    monkeypatch.setattr(ols, "_is_domain_allowed", AsyncMock(return_value=True))
+    ask = {"market": "US", "tool": "t", "candidates": {"brand": BRAND}, "context": {}}
+    dest["url"] = f"https://{DOMAIN}/p"
+    with pytest.raises(ValueError, match="SELLER_EXCLUDED"):
+        await ols.resolve_outbound_link(request_base_url="https://api.example.test", input=ask)
+    dest["url"] = f"https://{OTHER}/p"
+    assert (await ols.resolve_outbound_link(request_base_url="https://api.example.test", input=ask)).redirect_url
 
 
 async def test_choke4_the_quarantine_filter_is_a_backstop(sx_db):
@@ -575,20 +779,67 @@ async def test_choke5_indexnow_removals_are_batched_and_capped():
     assert slept == [indexnow.EXCLUSION_REMOVAL_PAUSE_SECONDS] * 3
 
 
-async def test_choke5_the_flip_dry_run_counts_urls_whose_every_row_is_marked(monkeypatch):
+async def test_choke5_the_nightly_diff_is_capped_on_and_one_submission_off(sx_db, monkeypatch):
+    from services import indexnow
+
+    sent = []
+
+    async def _submit(batch):
+        sent.append(list(batch))
+        return True
+
+    monkeypatch.setattr(indexnow, "submit_urls", _submit)
+    monkeypatch.setattr(indexnow, "EXCLUSION_REMOVAL_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(indexnow.submit_urls_batched, "__kwdefaults__",
+                        {**indexnow.submit_urls_batched.__kwdefaults__, "pause_seconds": 0})
+    removed = [f"https://h/products/sig_{i:05d}" for i in range(2_100)]
+    out = await indexnow.submit_transitions(removed, ["https://h/products/sig_new"])
+    assert sum(map(len, sent)) == 2_000 and out["deferred"] == 101
+    sent.clear()
+    monkeypatch.delenv("SELLER_EXCLUSION")
+    await indexnow.submit_transitions(removed, ["https://h/products/sig_new"])
+    assert [len(b) for b in sent] == [2_101]
+
+
+async def test_choke5_per_key_pings_queue_and_drain_at_a_rate(sx_db, monkeypatch):
+    from services import indexnow
+
+    sent, pauses, real_sleep = [], [], asyncio.sleep
+
+    async def _submit(batch):
+        sent.append(list(batch))
+        return True
+
+    async def _sleep(s):
+        pauses.append(s)
+        await real_sleep(0)
+
+    monkeypatch.setattr(indexnow, "submit_urls", _submit)
+    monkeypatch.setattr(indexnow.settings, "indexnow_enabled", True)
+    monkeypatch.setattr(indexnow, "asyncio", SimpleNamespace(
+        sleep=_sleep, get_running_loop=asyncio.get_running_loop))
+    monkeypatch.setattr(indexnow, "_pending_urls", {})
+    monkeypatch.setattr(indexnow, "PENDING_MAX", 230)
+    for i in range(250):
+        indexnow.schedule_submit_url(f"https://h/products/sig_{i:04d}")
+    await indexnow._drain_task
+    assert [len(b) for b in sent] == [100, 100, 30]  # 20 over PENDING_MAX were dropped, and counted
+    assert pauses == [indexnow.PENDING_PAUSE_SECONDS] * 2 and indexnow._pending_dropped == 20
+
+
+class _Advertised:
+    async def fetch_all(self, q, *a, **k):
+        assert "excluded_by_admission_id IS NOT NULL" in str(q.compile())
+        return [{"pivota_signature_id": "sig_a", "marked": True},
+                {"pivota_signature_id": "sig_b", "marked": True}, {"pivota_signature_id": "sig_b", "marked": False},
+                {"pivota_signature_id": "sig_c", "marked": False}]
+
+
+async def test_choke5_the_flip_dry_run_counts_urls_whose_every_row_is_marked():
     from services.seller_admission import public_surfaces
 
-    rows = [{"pivota_signature_id": "sig_a", "marked": True},
-            {"pivota_signature_id": "sig_b", "marked": True}, {"pivota_signature_id": "sig_b", "marked": False},
-            {"pivota_signature_id": "sig_c", "marked": False}]
-
-    class _Db:
-        async def fetch_all(self, q, *a, **k):
-            assert "excluded_by_admission_id IS NOT NULL" in str(q.compile())
-            return rows
-
-    out = await public_surfaces.count_flip_removals(db=_Db(), widen=False)
-    assert out["canonical_urls_removed"] == 1
+    out = await public_surfaces.count_flip_removals(db=_Advertised(), widen=False)
+    assert out["canonical_urls_removed"] == 1 and out["runs_needed"] == 1
     assert out["sample"][0].endswith("/products/sig_a")
     sent = []
 
@@ -596,8 +847,34 @@ async def test_choke5_the_flip_dry_run_counts_urls_whose_every_row_is_marked(mon
         sent.extend(batch)
         return True
 
-    res = await public_surfaces.submit_flip_removals(db=_Db(), widen=False, submit=_submit, sleep=AsyncMock())
-    assert [u.rsplit("/", 1)[1] for u in sent] == ["sig_a"] and res["next_after"] == "sig_a"
+    res = await public_surfaces.submit_flip_removals(sigs=["sig_c", "sig_a", "sig_b"], after_sig="sig_a", max_urls=1,
+                                                     submit=_submit, sleep=AsyncMock())
+    assert [u.rsplit("/", 1)[1] for u in sent] == ["sig_b"]
+    assert res["next_after"] == "sig_b" and res["deferred"] == 1
+
+
+async def test_choke5_the_command_is_a_dry_run_and_submit_needs_its_list(monkeypatch, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sx_cli", REPO / "scripts/ops/seller_exclusion_public_surfaces.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    from services.seller_admission import public_surfaces
+
+    monkeypatch.setattr(public_surfaces, "removed_signatures", AsyncMock(return_value=["sig_a"]))
+    submit = AsyncMock()
+    monkeypatch.setattr(public_surfaces, "submit_flip_removals", submit)
+    connected = database.is_connected
+    if connected:
+        await database.disconnect()
+    try:
+        assert await cli.main(["--list"]) == 0
+    finally:
+        if connected:
+            await database.connect()
+    out = capsys.readouterr().out
+    assert '"canonical_urls_removed": 1' in out and "SIG sig_a" in out
+    assert await cli.main(["--submit"]) == 2 and not submit.called
 
 
 # ── choke 6: link redemption ─────────────────────────────────────────────────────────────────────────────────────
@@ -663,15 +940,47 @@ async def test_choke6_an_unreadable_check_redirects_and_is_counted(sx_db, quiet_
 async def test_choke6_an_old_token_without_seller_fields_resolves_by_its_destination(sx_db, quiet_clicks,
                                                                                      monkeypatch):
     await _exclude()
-    monkeypatch.delenv("SELLER_EXCLUSION")
-    old_bad = _token(f"https://www.{DOMAIN}/products/a", {"seedId": "s1"})  # minted with the switch off
-    old_good = _token(f"https://{OTHER}/products/a", {"seedId": "s2"})
-    from services.outbound_links_service import parse_and_verify_redirect_token
+    from services import outbound_links_service as ols
 
-    assert "seller_domain" not in parse_and_verify_redirect_token(old_bad)["ctx"]
-    monkeypatch.setenv("SELLER_EXCLUSION", "on")
+    with monkeypatch.context() as m:
+        m.setattr(ols, "_with_seller_ctx", lambda payload: payload)  # minted before P4
+        old_bad = _token(f"https://www.{DOMAIN}/products/a", {"seedId": "s1"})
+        old_good = _token(f"https://{OTHER}/products/a", {"seedId": "s2"})
+    assert "seller_domain" not in ols.parse_and_verify_redirect_token(old_bad)["ctx"]
     assert (await _get_r(old_bad)).status_code == 410
     assert (await _get_r(old_good)).status_code == 302
+
+
+async def test_choke6_a_brand_scoped_exclusion_stops_only_links_that_name_the_brand(sx_db, quiet_clicks):
+    await _exclude(brand="brand alpha")
+    url = f"https://{DOMAIN}/products/a"
+    assert (await _get_r(_token(url, {"seller_brand": BRAND}))).status_code == 410
+    assert (await _get_r(_token(url, {"brand": "brand alpha"}))).status_code == 410  # the rule resolver's key
+    assert (await _get_r(_token(url, {"seller_brand": OTHER_BRAND}))).status_code == 302
+    assert (await _get_r(_token(url, {}))).status_code == 302
+
+
+async def test_choke6_a_synthetic_link_is_checked_too(sx_db, quiet_clicks, monkeypatch):
+    import routes.outbound_links as ol
+
+    await _exclude()
+    monkeypatch.setattr(ol, "token_is_synthetic", lambda _p: True)
+    assert (await _get_r(_token(f"https://{DOMAIN}/p", {}))).status_code == 410
+    assert (await _get_r(_token(f"https://{OTHER}/p", {}))).status_code == 302
+
+
+async def test_choke6_a_connected_merchants_link_is_found_by_its_store_domain(sx_db, quiet_clicks):
+    await _exclude()
+    await _store(MERCHANT, f"shop.{DOMAIN}")
+    for key in ("merchant_id", "merchantId"):
+        assert (await _get_r(_token(f"https://{OTHER}/p", {key: MERCHANT}))).status_code == 410
+        assert (await _get_r(_token(f"https://{OTHER}/p", {key: OTHER_MERCHANT}))).status_code == 302
+
+
+async def test_choke6_a_seed_ref_covered_by_a_record_is_refused(sx_db, quiet_clicks):
+    await _exclude(merchants="{" + MERCHANT + "}")
+    assert (await _get_r(_token(f"https://{OTHER}/p", {"seller_ref": MERCHANT}))).status_code == 410
+    assert (await _get_r(_token(f"https://{OTHER}/p", {"seller_ref": OTHER_MERCHANT}))).status_code == 302
 
 
 async def test_choke6_an_affiliate_destination_is_resolved_by_its_merchant_id(sx_db, quiet_clicks):
@@ -694,118 +1003,150 @@ async def test_choke6_a_token_with_no_seller_is_counted_and_redirected(sx_db, qu
     assert sx.COUNTS["redirect_unresolved"] == 1
 
 
-async def test_choke6_new_links_carry_the_seller(sx_db):
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_choke6_new_links_carry_the_seller_whatever_the_switch(sx_db, monkeypatch, switch):
+    import routes.agent_shop_gateway as gw
     from services.outbound_links_service import parse_and_verify_redirect_token
+    from services.outbound_warm_handoff import AFFILIATE_HOST_SUFFIXES
 
+    monkeypatch.setenv("SELLER_EXCLUSION", switch)
     payload = parse_and_verify_redirect_token(_token(f"https://www.{DOMAIN}/products/a", {"merchant_id": MERCHANT}))
-    assert payload["ctx"]["seller_domain"] == DOMAIN and payload["ctx"]["merchant_id"] == MERCHANT
-    ctx = sx.token_seller_ctx(destination_url=f"https://www.{DOMAIN}/p", brand=BRAND)
-    assert ctx == {"seller_domain": DOMAIN, "seller_brand": BRAND}
+    assert payload["ctx"] == {"merchant_id": MERCHANT, "seller_domain": DOMAIN}
+    host = sorted(AFFILIATE_HOST_SUFFIXES)[0]
+    assert "seller_domain" not in parse_and_verify_redirect_token(_token(f"https://{host}/c", {"x": 1}))["ctx"]
+    # The gateway-path signer, for a seed whose destination is an affiliate link.
+    row = dict(_seed_rows(DOMAIN, BRAND)[0], destination_url=f"https://{host}/c?u=1")
+    link = await gw._make_external_redirect_url(
+        market="US", market_observed=False, tool="t", destination_url=row["destination_url"], utm_template=None,
+        ctx={}, allowed_domains=[host], merchant_id=MERCHANT, cart_variant_id=None,
+        seller_ctx=sx.seed_token_ctx(row))
+    ctx = parse_and_verify_redirect_token(link.split("token=", 1)[1])["ctx"]
+    assert (ctx["seller_domain"], ctx["seller_brand"], ctx["merchant_id"]) == (DOMAIN, BRAND, MERCHANT)
 
 
 # ── choke 7: every backend checkout path ─────────────────────────────────────────────────────────────────────────
 
 
-async def test_choke7_reap_eligibility_refuses_an_excluded_seller(sx_db):
+@pytest.mark.parametrize("gate", ["_refuse_if_merchant_disabled", "_eligibility"])
+async def test_choke7_each_reap_gate_refuses_an_excluded_seller(sx_db, monkeypatch, gate):
     import routes.agent_commerce_reap as reap
     import services.reap_agentic_purchase as svc
 
     await _exclude()
+
+    async def _gate(domain):
+        kw = {"product_key": "pk", "variant_key": None} if gate == "_eligibility" else {}
+        return await getattr(reap, gate)(merchant_domain=domain, market_country="US", **kw)
+
     with pytest.raises(svc.PurchaseRefused) as refused:
-        await reap._refuse_if_merchant_disabled(merchant_domain=DOMAIN, market_country="US")
+        await _gate(DOMAIN)
     assert refused.value.reason == "seller_excluded"
+    body = reap._refused(refused.value)
+    assert body.status_code == 409 and json.loads(body.body) == {"error": "seller_excluded"}
+    monkeypatch.setattr(reap, "database", SimpleNamespace(fetch_all=AsyncMock(side_effect=RuntimeError("past it"))))
+    with pytest.raises(RuntimeError, match="past it"):
+        await _gate(OTHER)
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    sx.reset_state()
+    monkeypatch.setattr(sx, "load_snapshot", _down)
     with pytest.raises(svc.PurchaseRefused) as refused:
-        await reap._eligibility(merchant_domain=DOMAIN, market_country="US", product_key="pk", variant_key=None)
-    assert refused.value.reason == "seller_excluded"
-    with pytest.raises(svc.PurchaseRefused) as other:  # past the exclusion: its own allowlist answer
-        await reap._eligibility(merchant_domain=OTHER, market_country="US", product_key="pk", variant_key=None)
-    assert other.value.reason != "seller_excluded"
-    assert reap._REFUSAL_STATUS["seller_excluded"] == 409
-    assert reap._REFUSAL_STATUS["seller_check_unavailable"] == 503
+        await _gate(OTHER)
+    body = reap._refused(refused.value)
+    assert body.status_code == 503 and json.loads(body.body) == {"error": "seller_check_unavailable"}
 
 
-async def test_choke7_reap_refuses_when_the_check_cannot_be_read(sx_db, monkeypatch):
+def test_choke7_every_purchase_lane_checks_the_seller_again_once_the_product_is_known():
+    """create's cart-link branch, prepare, resume (routes/agent_commerce_reap) and the A2A purchase: the call with
+    `product_key=` comes after the key is resolved and before the catalog read that prices the item."""
+    for relpath, want in (("routes/agent_commerce_reap.py", 3), ("routes/agent_commerce_purchases.py", 1)):
+        source = (REPO / relpath).read_text("utf-8")
+        calls = [m.start() for m in re.finditer(r"_refuse_if_seller_excluded\(\s*merchant_domain=\w+, "
+                                                r"market_country=\w+, product_key=product", source)]
+        # _eligibility's own call is the variant lane's (product_key is always known there).
+        calls = [c for c in calls if "_resolved_product_key(None, product_url" in source[max(0, c - 700):c]]
+        assert len(calls) == want, relpath
+
+
+async def test_choke7_a_brand_scoped_exclusion_refuses_only_that_brands_product(sx_db, monkeypatch):
     import routes.agent_commerce_reap as reap
     import services.reap_agentic_purchase as svc
 
-    monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
-    with pytest.raises(svc.PurchaseRefused) as refused:
-        await reap._refuse_if_merchant_disabled(merchant_domain=OTHER, market_country="US")
-    assert refused.value.reason == "seller_check_unavailable"
-    response = reap._refused(refused.value)
-    assert response.status_code == 503 and json.loads(response.body) == {"error": "seller_check_unavailable"}
+    await _exclude(brand="brand alpha")
+    await p1.plant_catalog(monkeypatch, DOMAIN, BRAND, 1)
+    key = await database.fetch_val("SELECT product_key FROM catalog_products WHERE merchant_id LIKE :a",
+                                   {"a": f"%{RUN}%"})
+    await reap._refuse_if_seller_excluded(merchant_domain=DOMAIN, market_country="US")  # no product yet
+    with pytest.raises(svc.PurchaseRefused):
+        await reap._refuse_if_seller_excluded(merchant_domain=DOMAIN, market_country="US", product_key=key)
+    await database.execute("UPDATE catalog_products SET brand = :b WHERE product_key = :k",
+                           {"b": OTHER_BRAND, "k": key})
+    await reap._refuse_if_seller_excluded(merchant_domain=DOMAIN, market_country="US", product_key=key)
 
 
 def _ctx(**kw):
     return SimpleNamespace(agent_id="agent_t", can_access_merchant=lambda _m: True, forwarded_by_agent_id=None, **kw)
 
 
-async def _assert_checkout_route(call, bad_merchant: str, good_call=None, monkeypatch=None):
-    """`call(merchant)` raises HTTPException 409 seller_excluded for the excluded merchant and something other than
-    a seller refusal for the other; then 503 when the check cannot be read."""
+class _PastTheCheck(Exception):
+    """What a route's own next step raises, so that getting there is seen."""
+
+
+async def _assert_checkout_route(call, monkeypatch):
+    """The excluded merchant: 409 seller_excluded. The other: on to the route's next step. Unreadable and no
+    snapshot: 503 seller_check_unavailable."""
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as refused:
-        await call(bad_merchant)
-    assert refused.value.status_code == 409 and refused.value.detail["error"] == "seller_excluded"
-    try:
+        await call(MERCHANT)
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"error": "seller_excluded", "message": sx.REFUSAL_MESSAGES["seller_excluded"]}
+    with pytest.raises(_PastTheCheck):
         await call(OTHER_MERCHANT)
-    except HTTPException as exc:
-        assert not (isinstance(exc.detail, dict) and str(exc.detail.get("error", "")).startswith("seller_")), exc.detail
-    except Exception:  # noqa: BLE001 - past the check: the route's own next step, which this test does not set up
-        pass
-    monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    sx.reset_state()
     with pytest.raises(HTTPException) as down:
         await call(OTHER_MERCHANT)
-    assert down.value.status_code == 503 and down.value.detail["error"] == "seller_check_unavailable"
-
-
-async def test_choke7_agent_orders_create(sx_db, monkeypatch):
-    import routes.agent_api as api
-
-    await _exclude(merchants="{" + MERCHANT + "}")
-    monkeypatch.setattr(api, "validate_order_create_governance", AsyncMock(side_effect=RuntimeError("stop")))
-
-    async def _call(merchant):
-        await api.agent_create_order(order_request=SimpleNamespace(merchant_id=merchant), background_tasks=None,
-                                     context=_ctx(), agent_user=None, x_buyer_ref=None)
-
-    await _assert_checkout_route(_call, MERCHANT, monkeypatch=monkeypatch)
+    assert down.value.status_code == 503
+    assert down.value.detail == {"error": "seller_check_unavailable",
+                                 "message": sx.REFUSAL_MESSAGES["seller_check_unavailable"]}
 
 
 async def test_choke7_agent_acp_session(sx_db, monkeypatch):
     import routes.agent_api as api
 
     await _exclude(merchants="{" + MERCHANT + "}")
+    monkeypatch.setattr(api, "get_merchant_active_stores", AsyncMock(side_effect=_PastTheCheck))
 
     async def _call(merchant):
-        await api.agent_create_acp_checkout_session(payload={"merchant_id": merchant}, context=_ctx(),
-                                                    agent_user=None, x_buyer_ref=None)
+        await api.agent_create_acp_checkout_session(
+            payload={"merchant_id": merchant, "items": [{"id": "p1"}]}, context=_ctx(), agent_user=None,
+            x_buyer_ref=None)
 
-    await _assert_checkout_route(_call, MERCHANT, monkeypatch=monkeypatch)
+    await _assert_checkout_route(_call, monkeypatch)
 
 
-async def test_choke7_agent_v2_orders(sx_db, monkeypatch):
-    import routes.agent_v2 as v2
+@pytest.mark.parametrize("route", ["create_external_platform_checkout", "create_acp_checkout", "create_checkout_intent"])
+async def test_choke7_the_checkout_intent_routes(sx_db, monkeypatch, route):
+    import routes.agent_checkout_intents as ci
+    import services.merchant_store_service as mss
 
     await _exclude(merchants="{" + MERCHANT + "}")
-    monkeypatch.setattr(v2, "validate_order_create_governance", AsyncMock())
-    monkeypatch.setattr(v2, "require_quote_for_caller", AsyncMock())
-    monkeypatch.setattr(v2, "answer_for_a_create_whose_quote_holds_its_order", AsyncMock(return_value=None))
-    quotes = {}
+    monkeypatch.setattr(mss, "get_primary_store", AsyncMock(side_effect=_PastTheCheck))
+    monkeypatch.setattr(ci, "resolve_acp_lane_decision", AsyncMock(side_effect=_PastTheCheck))
 
-    class _Quotes:
-        async def load_active_quote_or_raise(self, quote_id):
-            return SimpleNamespace(merchant_id=quotes[quote_id], request_json={})
-
-    monkeypatch.setattr(v2, "QuoteService", _Quotes)
+    class _Req(SimpleNamespace):
+        @property
+        def buyer_ref(self):
+            raise _PastTheCheck()
 
     async def _call(merchant):
-        quotes["q_" + merchant] = merchant
-        body = SimpleNamespace(quote_id="q_" + merchant, idempotency_key=None, preferred_psp=None)
-        await v2.create_order_v2(body=body, background_tasks=None, context=_ctx(), agent_user=None)
+        req = _Req(items=[ci.CheckoutIntentItem(merchant_id=merchant, product_id="p1", quantity=1)], store_id=None,
+                   platform=None)
+        kw = {"agent_user": None} if route == "create_checkout_intent" else {}
+        await getattr(ci, route)(req=req, context=_ctx(), **kw)
 
-    await _assert_checkout_route(_call, MERCHANT, monkeypatch=monkeypatch)
+    await _assert_checkout_route(_call, monkeypatch)
 
 
 async def test_choke7_agent_v2_checkout_sessions(sx_db, monkeypatch):
@@ -817,26 +1158,31 @@ async def test_choke7_agent_v2_checkout_sessions(sx_db, monkeypatch):
     monkeypatch.setattr(v2, "order_access_allowed", lambda *a: True)
     monkeypatch.setattr(v2, "validate_request_compat", AsyncMock())
     monkeypatch.setattr(v2, "_order_state_from_row", lambda _o: "awaiting_checkout")
-    monkeypatch.setattr(v2, "create_checkout_intent_route", AsyncMock(side_effect=RuntimeError("stop")))
+    monkeypatch.setattr(v2, "create_checkout_intent_route", AsyncMock(side_effect=_PastTheCheck))
 
     async def _call(merchant):
-        await v2.create_checkout_session_v2(body=SimpleNamespace(order_id="o_" + merchant), context=_ctx(),
+        await v2.create_checkout_session_v2(body=_Body(order_id="o_" + merchant), context=_ctx(),
                                             agent_user=None)
 
-    await _assert_checkout_route(_call, MERCHANT, monkeypatch=monkeypatch)
+    await _assert_checkout_route(_call, monkeypatch)
 
 
 async def test_choke7_agent_commerce_checkouts(sx_db, monkeypatch):
     import routes.agent_commerce as ac
 
     await _exclude(merchants="{" + MERCHANT + "}")
-    monkeypatch.setattr(ac, "_ensure_execute_ready", AsyncMock(side_effect=RuntimeError("stop")))
+    monkeypatch.setattr(ac, "_ensure_execute_ready", AsyncMock(side_effect=_PastTheCheck))
 
     async def _call(merchant):
-        await ac.create_commerce_checkout(body=SimpleNamespace(merchant_id=merchant), background_tasks=None,
+        await ac.create_commerce_checkout(body=SimpleNamespace(merchant_id=merchant, items=[]), background_tasks=None,
                                           context=_ctx(), agent_user=None)
 
-    await _assert_checkout_route(_call, MERCHANT, monkeypatch=monkeypatch)
+    await _assert_checkout_route(_call, monkeypatch)
+
+
+class _Body(SimpleNamespace):
+    def __getattr__(self, _name):
+        raise _PastTheCheck()
 
 
 class _Request:
@@ -864,7 +1210,9 @@ async def test_choke7_storefront_handoff_record(sx_db, monkeypatch):
     refused = await sh.record_storefront_handoff(request=None, caller=None, body=_body(DOMAIN))
     assert refused.status_code == 409 and json.loads(refused.body)["error"] == "seller_excluded"
     assert (await sh.record_storefront_handoff(request=None, caller=None, body=_body(OTHER)))["status"]
-    monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    sx.reset_state()
     down = await sh.record_storefront_handoff(request=None, caller=None, body=_body(OTHER))
     assert down.status_code == 503 and json.loads(down.body)["error"] == "seller_check_unavailable"
 
@@ -884,7 +1232,9 @@ async def test_choke7_storefront_cart_referral(sx_db, monkeypatch):
     assert refused.status_code == 409 and json.loads(refused.body)["error"] == "seller_excluded"
     assert await sr.mint_storefront_cart_referral(_Request({"seller_host": OTHER, "market": "US"}),
                                                   caller=None) == {"referral": "ok"}
-    monkeypatch.setattr(sx, "_checkout_live_record", AsyncMock(side_effect=ConnectionError("down")))
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    sx.reset_state()
     down = await sr.mint_storefront_cart_referral(_Request({"seller_host": OTHER, "market": "US"}), caller=None)
     assert down.status_code == 503 and json.loads(down.body)["error"] == "seller_check_unavailable"
 
