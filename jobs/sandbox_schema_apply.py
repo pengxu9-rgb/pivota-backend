@@ -27,13 +27,16 @@ installed, no literal that looks like a secret or a person. The ledger file must
 explicit-column INSERT shapes. Each statement is executed alone (extended protocol). And NO DUMP-DEFINED
 CODE IS REACHABLE while the schema is created: every expression the server evaluates (or constant-folds)
 at DDL time may call only pg_catalog's functions and cast only to pg_catalog types or the dump's enums, a
-domain's constraints included, so every type's input runs built-in code only (_ddl_time_refusal); no
+domain's constraints included, so every type's input runs built-in code only (_ddl_time_refusal); the one
+exception is a migration's function listed by exact definition and exact position, where the server does not run it
+(jobs/sandbox_schema_functions.py); no
 TEMP object or pg_temp name anywhere.
 
 Then, in ONE transaction with the apply's own lock/statement/idle timeouts: the schema; a check that no
 ledger table can run code on INSERT, under the job's own search_path (pg_catalog, pg_temp) and row security
 off; the ledger rows; a post-apply audit that reads only pg_catalog.* (no rows, grants, settings, temp
-objects, large objects or moved sequences; exactly the dump's triggers, policies and row security). After
+objects, large objects or moved sequences; exactly the dump's triggers, policies and row security). One row is
+not prod's: migration 303's default settings row, inserted from constants where its table is there and empty. After
 it, the sandbox's base-table count
 must equal the source's live count and the ledger row count the manifest's, or everything rolls
 back. The ledgers come along so the gateway's `migrate` (runbook 10b) applies only what prod lacks
@@ -52,8 +55,9 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
+from jobs import sandbox_schema_functions as migration_functions
 from jobs.sandbox_catalog_copy import CopyRefused, GcsStore, LocalDirStore, newest_complete_stamp  # noqa: F401
 
 FORMAT_VERSION = 2
@@ -301,7 +305,7 @@ def _temp_refusal(stmt) -> Optional[str]:
     return None
 
 
-def _ddl_time_refusal(stmt, enums: FrozenSet[str]) -> Optional[str]:
+def _ddl_time_refusal(stmt, enums: FrozenSet[str], allowed: Collection[int] = ()) -> Optional[str]:
     """Why ``stmt`` could make the server run dump-defined code WHILE the schema is being created, or None.
 
     The invariant (8155964d4 review, direction (a)): in every expression position (a CHECK, a domain's
@@ -313,14 +317,18 @@ def _ddl_time_refusal(stmt, enums: FrozenSet[str]) -> Optional[str]:
     domain or composite column (`c public.comp DEFAULT '(1)'`, a bound coerced to a domain key) reaches no
     dump-defined function. Function bodies, view queries and trigger function references are not
     evaluated when created and are left alone. With search_path pinned to '' an unqualified function or
-    operator is pg_catalog's."""
+    operator is pg_catalog's.
+
+    ``allowed``: the ids of the calls jobs/sandbox_schema_functions accepted, by definition and by position. They
+    skip the first rule below and no other."""
     kind = type(stmt).__name__
     for node, parent, field in _with_fields(stmt, _NOT_EVALUATED):
         sub = type(node).__name__
         names = {"FuncCall": "funcname", "A_Expr": "name", "SubLink": "operName"}.get(sub)
         if names:
             parts = _names(getattr(node, names))
-            if _qualified_outside_catalog(getattr(node, names)) and ".".join(parts) not in EXPRESSION_NAMES_ALLOWED:
+            if _qualified_outside_catalog(getattr(node, names)) and ".".join(parts) not in EXPRESSION_NAMES_ALLOWED \
+                    and id(node) not in allowed:
                 return "a function or operator that is not pg_catalog's (%s) in an expression" % ".".join(parts)
             if sub == "FuncCall" and _RUNS_OTHER_CODE.match(parts[-1] or ""):
                 return "a call of pg_catalog.%s (it runs SQL or another type's input, or writes) in an expression" % parts[-1]
@@ -441,6 +449,7 @@ class SchemaPlan:
     kinds: Tuple[Tuple[str, int], ...] = ()  # executed statements per node type (the post-apply audit's expectations)
     row_security: FrozenSet[str] = frozenset()         # "schema.table" with ENABLE ROW LEVEL SECURITY
     forced_row_security: FrozenSet[str] = frozenset()  # "schema.table" with FORCE ROW LEVEL SECURITY
+    migration_functions: migration_functions.Plan = migration_functions.Plan()  # listed functions and CHECKs
 
     def count(self, kind: str) -> int:
         return dict(self.kinds).get(kind, 0)
@@ -458,13 +467,14 @@ def validate_schema_sql(text: str) -> SchemaPlan:
     row_security: Dict[str, set] = {"AT_EnableRowSecurity": set(), "AT_ForceRowSecurity": set()}
     parsed = _parse(text, "schema file")
     dump_enums = frozenset(".".join(_names(n.typeName)) for n, _ in parsed if type(n).__name__ == "CreateEnumStmt")
+    listed = migration_functions.Reader(parsed, _walk)
     for node, sql in parsed:
         kind = type(node).__name__
         # Every statement, the preamble too: a TEMP object would shadow the catalogs the audit reads.
         why = _temp_refusal(node)
         if not why and kind not in ("VariableSetStmt", "SelectStmt"):
             # by type first: a refused kind need not be printable
-            why = _refusal(node, enums) or _ddl_time_refusal(node, dump_enums)
+            why = _refusal(node, enums) or listed.refusal(node) or _ddl_time_refusal(node, dump_enums, listed.allowed)
         if why:
             raise SchemaRefused("schema file carries %s" % why)
         if kind == "AlterTableStmt":
@@ -485,8 +495,12 @@ def validate_schema_sql(text: str) -> SchemaPlan:
             extensions.add(node.extname)
         kinds[kind] = kinds.get(kind, 0) + 1
         keep.append(sql)
+    why, functions = listed.finish()
+    if why:
+        raise SchemaRefused("schema file carries %s" % why)
     return SchemaPlan(tuple(keep), frozenset(extensions), len(parsed), tuple(sorted(kinds.items())),
-                      frozenset(row_security["AT_EnableRowSecurity"]), frozenset(row_security["AT_ForceRowSecurity"]))
+                      frozenset(row_security["AT_EnableRowSecurity"]), frozenset(row_security["AT_ForceRowSecurity"]),
+                      functions)
 
 
 def validate_ledgers_sql(text: str) -> Tuple[Tuple[str, ...], int]:
@@ -788,7 +802,53 @@ async def _has_rows(conn, name: str, forced: bool) -> bool:
         raise SchemaRefused("a table could not be read past its row security; rolled back") from None
 
 
-async def _audit_refusal(conn, plan: SchemaPlan) -> Optional[str]:
+#: Migration 303's own row (its INSERT, spelled out). The dump carries no rows, and 307's triggers treat a missing
+#: settings row as an error, so the sandbox gets the migration's default: CONSTANTS, never a row read from prod.
+SETTINGS_TABLE = "public.seller_admission_settings"
+SETTINGS_INSERT = "INSERT INTO public.seller_admission_settings (id, admission_mode, marking) VALUES (TRUE, 'off', FALSE)"
+_SETTINGS_SHAPE_SQL = """
+SELECT c.relkind::pg_catalog.text AS relkind, c.relrowsecurity,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid) AS has_rule,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+                WHERE t.tgrelid = c.oid AND NOT t.tgisinternal AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert,
+       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0
+           AND NOT a.attisdropped AND a.attgenerated = '' AND a.attidentity = ''
+           AND (a.attname, a.atttypid) IN (('id', 'pg_catalog.bool'::pg_catalog.regtype),
+                ('admission_mode', 'pg_catalog.text'::pg_catalog.regtype), ('marking', 'pg_catalog.bool'::pg_catalog.regtype),
+                ('cutoff_at', 'pg_catalog.timestamptz'::pg_catalog.regtype), ('updated_by', 'pg_catalog.text'::pg_catalog.regtype)))
+         AS columns
+  FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1)
+"""
+_SETTINGS_ROW_SQL = """
+SELECT pg_catalog.count(*) AS rows, pg_catalog.count(*) FILTER (WHERE id AND admission_mode = 'off' AND NOT marking
+       AND cutoff_at IS NULL AND updated_by IS NULL) AS ours FROM ONLY public.seller_admission_settings
+"""
+
+
+async def _seed_settings(conn) -> bool:
+    """Insert 303's settings row where its table is there and empty (a table with a row is the audit's to refuse).
+    True = inserted. A CHECK or default on it runs pg_catalog's functions only (the parser's rule); what could run the
+    dump's code on an INSERT, a trigger, a rule or row security, is refused first, like a ledger table's."""
+    import asyncpg
+
+    shape = await conn.fetchrow(_SETTINGS_SHAPE_SQL, SETTINGS_TABLE, timeout=APPLY_STATEMENT_SECONDS)
+    if shape is None:
+        return False
+    if shape["relkind"] != "r" or shape["relrowsecurity"] or shape["has_rule"] or shape["on_insert"] or shape["columns"] != 5:
+        raise SchemaRefused("the settings table is not migration 303's shape, or an INSERT on it could run code")
+    try:
+        if (await conn.fetchrow(_SETTINGS_ROW_SQL, timeout=APPLY_STATEMENT_SECONDS))["rows"]:
+            return False
+        await conn.execute(SETTINGS_INSERT, timeout=APPLY_STATEMENT_SECONDS)
+        row = await conn.fetchrow(_SETTINGS_ROW_SQL, timeout=APPLY_STATEMENT_SECONDS)
+    except asyncpg.PostgresError:
+        raise SchemaRefused("the settings row could not be inserted or read back; rolled back") from None
+    if (row["rows"], row["ours"]) != (1, 1):
+        raise SchemaRefused("the settings row is not the one row this job inserts; rolled back")
+    return True
+
+
+async def _audit_refusal(conn, plan: SchemaPlan, *, seeded: bool = False) -> Optional[str]:
     """What the apply left that the dump did not declare, or None (controller B1). The catch-all behind
     the parser: whatever ran, the transaction commits only a schema with no rows outside the ledgers,
     no privileges, no rules, no settings, no temp objects, sequences as created, and exactly the dump's
@@ -806,7 +866,11 @@ async def _audit_refusal(conn, plan: SchemaPlan) -> Optional[str]:
             or {t["plain"] for t in tables if t["relforcerowsecurity"]} != plan.forced_row_security:
         return "the apply left row security on tables the dump does not declare it for; rolled back"
     for table in tables:
-        if not table["is_ledger"] and await _has_rows(conn, table["name"], table["relforcerowsecurity"]):
+        if seeded and table["plain"] == SETTINGS_TABLE:
+            row = await conn.fetchrow(_SETTINGS_ROW_SQL, timeout=APPLY_STATEMENT_SECONDS)
+            if (row["rows"], row["ours"]) != (1, 1):
+                return "the settings table holds something other than the one row this job inserts; rolled back"
+        elif not table["is_ledger"] and await _has_rows(conn, table["name"], table["relforcerowsecurity"]):
             return "the apply left rows in a table that is not a ledger; rolled back"
     for sequence in await conn.fetch(_OWNED_SEQUENCES_SQL, timeout=APPLY_STATEMENT_SECONDS):
         state = await conn.fetchrow("SELECT last_value, is_called FROM %s" % sequence["name"], timeout=APPLY_STATEMENT_SECONDS)
@@ -846,14 +910,18 @@ async def _apply_in_one_transaction(conn, stamp, manifest, plan: SchemaPlan, led
         job_caps = await conn.fetchrow(_CAPS_SQL)
         if not _expected_job_caps(job_caps, caps):
             raise SchemaRefused("the job's own search_path, row security or timeouts did not take effect")
-        refusal = await _ledger_tables_refusal(conn)
+        refusal = await migration_functions.catalog_refusal(conn, plan.migration_functions, timeout=APPLY_STATEMENT_SECONDS) \
+            or await _ledger_tables_refusal(conn)
         if refusal:
             raise SchemaRefused(refusal)
         for statement in ledger_sql:
             await conn.fetch(statement, timeout=APPLY_STATEMENT_SECONDS)
         if await conn.fetchrow(_CAPS_SQL) != job_caps:  # right before the audit
             raise SchemaRefused("the ledger changed the job's own settings")
-        refusal = await _audit_refusal(conn, plan)
+        seeded = await _seed_settings(conn)
+        if await conn.fetchrow(_CAPS_SQL) != job_caps:
+            raise SchemaRefused("the settings row changed the job's own settings")
+        refusal = await _audit_refusal(conn, plan, seeded=seeded)
         if refusal:
             raise SchemaRefused(refusal)
         tables = await _user_table_count(conn)
@@ -866,7 +934,7 @@ async def _apply_in_one_transaction(conn, stamp, manifest, plan: SchemaPlan, led
         if counted != ledger_rows:
             raise SchemaRefused("ledger rows after apply differ from the manifest")
     return {"stamp": stamp, "tables": tables, "ledger_rows": ledger_rows, "statements": len(plan.statements),
-            "pg_dump_version": manifest.get("pg_dump_version")}
+            "seeded": [SETTINGS_TABLE] if seeded else [], "pg_dump_version": manifest.get("pg_dump_version")}
 
 
 def check_environment(env: Mapping[str, str]) -> None:

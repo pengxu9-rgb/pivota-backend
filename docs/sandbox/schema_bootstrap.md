@@ -141,7 +141,18 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   real dump's `check` names any prod has, each added only after review that it is an extension's). Since a
   domain's constraints obey the same rule, the input function of every type the dump can create runs
   built-in code only, so even a bare literal coerced into a domain or composite column reaches no
-  dump-defined function. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
+  dump-defined function. **One exception, by definition AND by position**
+  (`jobs/sandbox_schema_functions.py`): migration 303's two CHECKs call its own key functions. A listed
+  function may be named only in its listed constraint, in pg_dump's `ALTER TABLE ... ADD CONSTRAINT ...
+  CHECK (...) NOT VALID` form, every argument a bare column of exactly the listed type; there the server
+  does not run it (measured per statement in `tests/test_sandbox_schema_functions_postgres.py`; a constant
+  argument does run at a later VALIDATE, so it is refused). Its CREATE FUNCTION, and those of what it
+  calls, must equal a reviewed definition on every field (the body by sha256), with no overload. After the
+  load the catalog must agree: pg_proc the same, pg_depend the listed constraints and nothing else, no
+  operator but pg_catalog's in them, and no function of the dump's with a pg_catalog function's name (a
+  body whose text and search_path did not change would call it). **When a listed function changes**, its
+  new definition is added in the migration's own PR and must be in the sandbox image BEFORE the migration
+  is applied to prod; until then every dump is refused. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
   named NOT VALID CHECK (which still runs on every new value coerced to the domain, during the apply too:
   tested; the expression rule above is what makes it safe), CREATE AGGREGATE
   unless reviewed by name (`AGGREGATES_ALLOWED`, empty), a range type with a canonical or subtype_diff
@@ -159,8 +170,11 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   the extended protocol (the server refuses a string with two commands). Then: no ledger table may run
   code on INSERT (trigger, rule, expression/partial index, CHECK/FK, domain or generated column, row
   security, a default other than now()); `standard_conforming_strings` re-asserted; the
-  ledger rows; then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
-  ledgers (read with row security off, and past a declared FORCE inside a rolled-back savepoint, so a
+  ledger rows; then, where `seller_admission_settings` is there and empty, migration 303's own default row
+  (id TRUE, `admission_mode` off, `marking` FALSE, nothing else) from constants in this job, never read from
+  prod (307's triggers treat no settings row as an error; refused if a trigger, a rule or row security could
+  run code on that INSERT); then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
+  ledgers and exactly that row in that one (read with row security off, and past a declared FORCE inside a rolled-back savepoint, so a
   policy can neither hide a row nor run); no GRANT on any table, column, function, type or schema the role
   owns; no default privileges; no SECURITY DEFINER function; no large object at all; no per-role setting
   (`pg_db_role_setting`); no temporary object; no rule but views' `_RETURN`; exactly the dump's triggers
