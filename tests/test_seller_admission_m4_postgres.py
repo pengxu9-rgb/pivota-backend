@@ -371,13 +371,13 @@ async def test_the_exact_shade_read_and_the_indexnow_add_filter_plan_with_the_ma
     sql = ers._serving_select()
     assert "o.excluded_by_admission_id IS NULL" in sql and "excluded_by_admission_id" not in ers._SELECT
     await _prepare(pg, sql, "shades")
-    rows = await _two_sellers(pg)
-    await pg.execute("UPDATE catalog_products SET pivota_signature_id = 'sig_x' WHERE product_key = :k",
-                     {"k": rows["bad"]["catalog_products"]})
-    await pg.execute("UPDATE catalog_products SET excluded_by_admission_id = NULL")
-    marked = await pg.fetch_val("SELECT excluded_by_admission_id FROM catalog_products")
-    urls = ["https://h/products/sig_x", "https://h/products/sig_y"]
-    assert await indexnow.drop_excluded_adds(urls, db=pg) == (urls[1:] if marked is not None else urls)
+    await m2._record(pg, DOMAIN, "*")
+    for domain, name, sig in ((DOMAIN, "Item One", "sig_x"), (OTHER, "Item Two", "sig_y")):
+        keys = await _written(pg, domain, name=name)
+        await pg.execute("UPDATE catalog_products SET pivota_signature_id = :s WHERE product_key = :k",
+                         {"s": sig, "k": keys["catalog_products"]})
+    urls = ["https://h/products/sig_x", "https://h/products/sig_y", "https://h/products/sig_unknown"]
+    assert await indexnow.drop_excluded_adds(urls, db=pg) == urls[1:]
 
 
 # ── connected merchants (products_cache), before the LIMIT ───────────────────────────────────────────────────────
