@@ -148,11 +148,12 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   does not run it (measured per statement in `tests/test_sandbox_schema_functions_postgres.py`; a constant
   argument does run at a later VALIDATE, so it is refused). Its CREATE FUNCTION, and those of what it
   calls, must equal a reviewed definition on every field (the body by sha256), with no overload. After the
-  load the catalog must agree: pg_proc the same, pg_depend the listed constraints and nothing else, no
-  operator but pg_catalog's in them, and no function of the dump's with a pg_catalog function's name (a
-  body whose text and search_path did not change would call it). **When a listed function changes**, its
-  new definition is added in the migration's own PR and must be in the sandbox image BEFORE the migration
-  is applied to prod; until then every dump is refused. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
+  load the catalog must agree: pg_proc the same, pg_depend the listed constraints (their text too) and nothing
+  else, and nothing outside pg_catalog that a body whose text and search_path did not change would pick instead of a
+  built-in: no function of a pg_catalog name (a range type's constructors included), no operator, no cast; an
+  extension's members are the admin's. It does not re-read every expression the dump made: that is the parser's
+  rule. **A listed function is never replaced** (303's own rule): a change is a new name and a new CHECK, and its
+  entry must be in the sandbox image BEFORE that migration is applied to prod; until then every dump is refused. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
   named NOT VALID CHECK (which still runs on every new value coerced to the domain, during the apply too:
   tested; the expression rule above is what makes it safe), CREATE AGGREGATE
   unless reviewed by name (`AGGREGATES_ALLOWED`, empty), a range type with a canonical or subtype_diff
@@ -169,7 +170,8 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   CLIENT-side deadlines a statement cannot change: 120s per statement and 900s for the whole apply. Each statement runs ALONE through
   the extended protocol (the server refuses a string with two commands). Then: no ledger table may run
   code on INSERT (trigger, rule, expression/partial index, CHECK/FK, domain or generated column, row
-  security, a default other than now()); `standard_conforming_strings` re-asserted; the
+  security, a default other than now()) or at the next ANALYZE (a statistics object with an expression, autovacuum
+  settings of its own; the settings table below is held to both); `standard_conforming_strings` re-asserted; the
   ledger rows; then, where `seller_admission_settings` is there and empty, migration 303's own default row
   (id TRUE, `admission_mode` off, `marking` FALSE, nothing else) from constants in this job, never read from
   prod (307's triggers treat no settings row as an error. An INSERT evaluates the default of every column it does

@@ -161,6 +161,7 @@ DOMAIN_CHECK = ("ALTER TABLE public.seller_admissions\n    ADD CONSTRAINT %s CHE
                 "public.seller_registrable_domain(selling_domain)))) NOT VALID;" % DOMAIN)
 CALL = "public.seller_registrable_domain(selling_domain)"
 PLACE, EXPR = "outside its listed NOT VALID CHECK", "is not pg_catalog's"
+EXPRESSION = "not its reviewed expression"
 BARE, TYPE, DEF = "other than a bare column", "a column of another type", "not a reviewed definition"
 
 
@@ -189,7 +190,7 @@ REFUSED = {
     "an_unlisted_function": (lambda t: _plus(_sub(t, CALL, "public.other(selling_domain)"),
                                              "CREATE FUNCTION public.other(p text) RETURNS text LANGUAGE sql AS $$SELECT p$$"), EXPR),
     "an_unlisted_function_beside_a_listed_one": (_check(DOMAIN_CHECK.replace("NOT VALID;", "").replace(
-        "CHECK ((", "CHECK ((public.other(brand_key) AND ") + " NOT VALID;"), EXPR),
+        "CHECK ((", "CHECK ((public.other(brand_key) AND ") + " NOT VALID;"), EXPRESSION),
     "a_different_body": (_edit(KEY, "OFFSET 0) s", "OFFSET 1) s"), DEF),
     "a_different_body_in_a_callee": (_edit(STEP, "RETURN reg;", "RETURN v;"), DEF),
     "one_space_in_a_body": (_edit(KEY, "SELECT CASE", "SELECT  CASE"), DEF),
@@ -230,7 +231,15 @@ REFUSED = {
     "added_twice": (_check(DOMAIN_CHECK + "\n" + DOMAIN_CHECK), "added twice"),
     "an_exclusion_constraint": (_check("ALTER TABLE public.seller_admissions ADD CONSTRAINT %s EXCLUDE USING btree "
                                        "(public.seller_registrable_domain(selling_domain) WITH =);" % DOMAIN), PLACE),
+    # the reviewed expression, whole
+    "or_true": (_check(DOMAIN_CHECK.replace("CHECK ((NOT (", "CHECK (((1 = 1) OR NOT (")), EXPRESSION),
+    "another_text_column": (_arg("tier"), EXPRESSION),
+    "a_lock_beside_it": (_check(DOMAIN_CHECK.replace("CHECK ((NOT (", "CHECK (((pg_advisory_lock(5) IS NULL) AND NOT (")), EXPRESSION),
+    "not_taken_away": (_check(DOMAIN_CHECK.replace("(NOT (selling_domain IS DISTINCT", "((selling_domain IS DISTINCT")), EXPRESSION),
+    "another_schemas_function": (lambda t: _sub(t, CALL, "o.seller_registrable_domain(selling_domain)"), EXPR),
     # the arguments
+    "a_column_through_a_column": (_arg("(selling_domain).brand_key"), BARE),
+    "a_column_named_like_a_table": (_arg("selling_domain.brand_key"), BARE),
     "a_constant": (_arg("'x'::text"), BARE), "a_bare_constant": (_arg("'x'"), BARE), "null": (_arg("NULL"), BARE),
     "a_cast_column": (_arg("selling_domain::text"), BARE), "an_expression": (_arg("lower(selling_domain)"), BARE),
     "a_concatenation": (_arg("(selling_domain || ''::text)"), BARE), "a_qualified_column": (_arg("seller_admissions.selling_domain"), BARE),
@@ -251,6 +260,11 @@ REFUSED = {
                                              t, count=1, flags=re.S), "ordinary CREATE TABLE"),
     "a_table_like_another": (lambda t: _sub(t, "CREATE TABLE public.seller_admissions (",
                                             "CREATE TABLE public.zl (z text);\nCREATE TABLE public.seller_admissions (LIKE public.zl,"), "ordinary CREATE TABLE"),
+    "an_unlogged_table": (lambda t: _sub(t, "CREATE TABLE public.seller_admissions (", "CREATE UNLOGGED TABLE public.seller_admissions ("),
+                          "ordinary CREATE TABLE"),
+    "a_typed_table": (lambda t: re.sub(r"CREATE TABLE public\.seller_admissions \(.*?\n\);", "CREATE TYPE public.zt AS (selling_domain text);\n"
+                                       "CREATE TABLE public.seller_admissions OF public.zt (selling_domain WITH OPTIONS NOT NULL);", t,
+                                       count=1, flags=re.S), "ordinary CREATE TABLE"),
     "a_second_create_table": (_also("CREATE TABLE public.seller_admissions (selling_domain text)"), "ordinary CREATE TABLE"),
     # the definition
     "no_search_path": (_edit(KEY, "    SET search_path TO 'pg_catalog', 'public', 'pg_temp'\n", ""), DEF),
@@ -258,6 +272,19 @@ REFUSED = {
     "another_setting": (_edit(KEY, "    SET row_security TO 'off'\n", "    SET row_security TO 'off'\n    SET work_mem TO '1MB'\n"), DEF),
     "settings_in_another_order": (_edit(KEY, "    SET standard_conforming_strings TO 'on'\n    SET row_security TO 'off'\n",
                                         "    SET row_security TO 'off'\n    SET standard_conforming_strings TO 'on'\n"), DEF),
+    "the_search_path_in_one_string": (_edit(KEY, "'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public, pg_temp'"), DEF),
+    "the_search_path_in_two_strings": (_edit(KEY, "'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public', 'pg_temp'"), DEF),
+    "a_setting_to_default": (_edit(KEY, "    SET row_security TO 'off'\n", "    SET row_security TO 'off'\n    SET work_mem TO DEFAULT\n"), DEF),
+    "a_setting_to_a_number": (_edit(KEY, "    SET row_security TO 'off'\n", "    SET row_security TO 'off'\n    SET work_mem TO 64\n"), DEF),
+    "volatility_twice": (_edit(KEY, "IMMUTABLE", "IMMUTABLE IMMUTABLE"), DEF),
+    "strict_twice": (_edit(KEY, "STRICT", "STRICT STRICT"), DEF),
+    "a_two_part_body": (_edit(KEY, "    AS $$", "    AS 'x', $$"), DEF),
+    "a_second_body_first": (_edit(KEY, "LANGUAGE sql", "LANGUAGE sql AS 'SELECT 1'"), DEF),
+    "a_percent_type_argument": (_edit(KEY, "(p_raw text)", "(p_raw public.seller_admissions.brand_key%TYPE)"), DEF),
+    "a_percent_type_that_reads_as_text": (_edit(KEY, "(p_raw text)", "(p_raw pg_catalog.text%TYPE)"), DEF),
+    "a_length_on_the_argument": (_edit(KEY, "(p_raw text)", "(p_raw text(1))"), DEF),
+    "a_percent_type_return": (_edit(KEY, "RETURNS text", "RETURNS pg_catalog.text%TYPE"), DEF),
+    "an_in_mode_said": (_edit(KEY, "(p_raw text)", "(IN p_raw text)"), DEF),
     "a_setting_from_current": (_edit(KEY, "SET row_security TO 'off'", "SET row_security FROM CURRENT"), DEF),
     "stable": (_edit(KEY, "IMMUTABLE", "STABLE"), DEF), "not_strict": (_edit(KEY, " STRICT", ""), DEF),
     "called_on_null": (_edit(KEY, "STRICT", "CALLED ON NULL INPUT"), DEF),
@@ -286,7 +313,7 @@ REFUSED = {
     "a_callee_missing": (lambda t: _sub(t, _function(t, STEP), ""), "does not define \\(%s\\)" % STEP),
     # operators
     "a_qualified_operator": (lambda t: _sub(t, "NOT (selling_domain IS DISTINCT FROM " + CALL + ")",
-                                            "selling_domain OPERATOR(public.=) " + CALL), EXPR),
+                                            "selling_domain OPERATOR(public.=) " + CALL), EXPRESSION),
 }
 
 
@@ -300,11 +327,12 @@ def test_everything_but_the_listed_definition_in_the_listed_place_is_refused(dum
         A.validate_schema_sql(text)
 
 
-@pytest.mark.parametrize("name", ["without_not_valid", "an_exclusion_constraint", "no_inherit", "another_constraint_name"])
+@pytest.mark.parametrize("name", ["without_not_valid", "an_exclusion_constraint", "no_inherit", "another_constraint_name",
+                                  "with_a_second_command", "another_table"])
 def test_the_position_rule_refuses_on_its_own(dump303, name):
     """Some of these another rule of the apply refuses too: the position rule does not lean on it."""
     parsed = A._parse(REFUSED[name][0](dump303), "t")
-    reader = F.Reader(parsed, A._walk)
+    reader = F.Reader(parsed, A._walk, A._deparse, A._pglast()[0])
     said = [r for r in (reader.refusal(node) for node, _ in parsed) if r]
     assert len(said) == 1 and PLACE in said[0]
 
@@ -345,7 +373,7 @@ def _plan_of(text, *statements, drop=(), edit=None):
     return replace(plan, statements=tuple(kept) + statements)
 
 
-DEPENDS = "something other than its listed CHECK depends"
+DEPENDS, IN_CATALOG = "something other than its listed CHECK depends", "not its reviewed expression in the catalog"
 CATALOG = {
     "an_overload": (dict(), ["CREATE FUNCTION public.seller_brand_key(p varchar) RETURNS text LANGUAGE sql AS 'SELECT ''x'''"],
                     "not the ones the dump defines"),
@@ -384,9 +412,30 @@ CATALOG = {
         "CREATE FUNCTION public.zeq(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true'",
         "CREATE OPERATOR public.=== (LEFTARG = text, RIGHTARG = text, FUNCTION = public.zeq)",
         "ALTER TABLE public.seller_admissions ADD CONSTRAINT %s CHECK (selling_domain OPERATOR(public.===) "
-        "public.seller_registrable_domain(selling_domain)) NOT VALID" % DOMAIN], "an operator that is not pg_catalog's"),
+        "public.seller_registrable_domain(selling_domain)) NOT VALID" % DOMAIN], IN_CATALOG),
+    # IS DISTINCT FROM prints no operator, so the text is the reviewed one: pg_depend is what shows it
+    "a_user_operator_the_text_does_not_show": (dict(drop=[DOMAIN]), [
+        "CREATE FUNCTION public.zeq(text, text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true'",
+        "CREATE OPERATOR public.= (LEFTARG = text, RIGHTARG = text, FUNCTION = public.zeq)",
+        "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true)",
+        "ALTER TABLE public.seller_admissions ADD CONSTRAINT %s CHECK ((NOT (selling_domain IS DISTINCT FROM "
+        "public.seller_registrable_domain(selling_domain)))) NOT VALID" % DOMAIN,
+        "SELECT pg_catalog.set_config('search_path', '', true)"], "an operator that is not pg_catalog's"),
+    "a_constant_argument": (dict(drop=[DOMAIN]), ["ALTER TABLE public.seller_admissions ADD CONSTRAINT %s CHECK (public.seller_registrable_domain("
+                                                  "'x') IS NULL) NOT VALID" % DOMAIN], IN_CATALOG),
+    "a_parameter_default_names_one": (dict(), ["CREATE FUNCTION public.zf(a text DEFAULT public.seller_brand_key('x')) RETURNS text LANGUAGE sql "
+                                               "AS 'SELECT a'"], DEPENDS),
+    "a_default_beside_a_sql_body_that_names_one": (dict(), ["CREATE FUNCTION public.zf(a text DEFAULT 'x') RETURNS text LANGUAGE sql "
+                                                            "RETURN public.seller_brand_key(a)"], DEPENDS),
+    "cost": (dict(), ["ALTER FUNCTION public.seller_brand_key(text) COST 1"], "not its reviewed definition"),
+    "an_array_concatenation_operator": (dict(), [
+        "CREATE FUNCTION public.zcat(text[], text[]) RETURNS text[] LANGUAGE sql IMMUTABLE AS 'SELECT $1'",
+        "CREATE OPERATOR public.|| (LEFTARG = text[], RIGHTARG = text[], FUNCTION = public.zcat)"], "instead of pg_catalog's \\(operator \\|\\|\\)"),
+    "an_implicit_cast": (dict(), [
+        "CREATE TYPE public.ze AS ENUM ('a')", "CREATE FUNCTION public.zce(public.ze) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT 'x'$$",
+        "CREATE CAST (public.ze AS text) WITH FUNCTION public.zce(public.ze) AS IMPLICIT"], "instead of pg_catalog's \\(cast public.ze\\)"),
     "a_shadow_of_a_builtin": (dict(), ["CREATE FUNCTION public.array_length(text[], integer) RETURNS integer LANGUAGE sql IMMUTABLE "
-                                       "AS 'SELECT 1'"], "has a pg_catalog function's name"),
+                                       "AS 'SELECT 1'"], "instead of pg_catalog's \\(function array_length\\)"),
     "one_not_in_the_plan": (dict(plan=F.Plan()), [], "not the ones the dump defines"),
     "a_check_not_in_the_plan": (dict(checks=frozenset({("seller_admissions", DOMAIN)})), [], DEPENDS),
 }
@@ -403,6 +452,146 @@ async def test_with_the_parser_switched_off_the_catalog_check_still_refuses(dbs,
         plan = replace(plan, migration_functions=replace(plan.migration_functions, checks=how["checks"]))
     monkeypatch.setattr(A, "validate_schema_sql", lambda text: plan)
     await _refused(tmp_path, dump303, match)
+
+
+KEY_CHECK = "ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form"
+#: One field of seller_brand_key's CREATE FUNCTION changed, its CHECK left out (the server would refuse some of them there).
+FIELDS = {
+    "argument_name": ("(p_raw text)", "(p_other text)"), "argument_type": ("(p_raw text)", "(p_raw character varying)"),
+    "argument_mode": ("(p_raw text)", "(INOUT p_raw text)"), "variadic": ("(p_raw text)", "(VARIADIC p_raw text[])"),
+    "return_type": ("RETURNS text", "RETURNS character varying"), "set": ("RETURNS text", "RETURNS SETOF text"),
+    "rows": ("RETURNS text", "RETURNS SETOF text ROWS 5"), "language": ("LANGUAGE sql", "LANGUAGE plpgsql"),
+    "cost": (" STRICT", " STRICT COST 7"),
+    "settings_one_string": ("'pg_catalog', 'public', 'pg_temp'", "'pg_catalog, public, pg_temp'"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(FIELDS))
+async def test_the_catalog_reads_every_field_itself(dbs, tmp_path, dump303, monkeypatch, name):
+    old, new = FIELDS[name]
+    statement = _function(dump303, KEY).rstrip(";\n")
+    plan = _plan_of(dump303, drop=(KEY_CHECK,))
+    mine = [s for s in plan.statements if "CREATE FUNCTION public.seller_brand_key(" in s]
+    assert len(mine) == 1 and mine[0].count(old) == 1 and statement.count(old) == 1
+    plan = replace(plan, statements=tuple(s.replace(old, new) if s is mine[0] else s for s in plan.statements))
+    monkeypatch.setattr(A, "validate_schema_sql", lambda text: plan)
+    await _refused(tmp_path, dump303, "not its reviewed definition in the catalog")
+
+
+O_CHECK = ("CREATE SCHEMA o; CREATE TABLE o.seller_admissions (selling_domain text); ALTER TABLE o.seller_admissions ADD CONSTRAINT %s CHECK "
+           "((NOT (selling_domain IS DISTINCT FROM public.seller_registrable_domain(selling_domain)))) NOT VALID" % DOMAIN)
+
+
+@pytest.mark.parametrize("statement,match", [
+    ("ALTER FUNCTION public.seller_brand_key(text) LEAKPROOF", "not its reviewed definition"),
+    ('ALTER FUNCTION public.seller_brand_key(text) OWNER TO "%s"' % DUMP_ROLE, "not its reviewed definition"),
+    ("ALTER FUNCTION public.seller_brand_key(text) SUPPORT pg_catalog.text_starts_with_support", "not its reviewed definition"),
+    (O_CHECK, DEPENDS),
+    ("CREATE SCHEMA o; CREATE FUNCTION o.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'", r"\(function upper\)"),
+    ("CREATE FUNCTION public.upper(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; "
+     'ALTER FUNCTION public.upper(text) OWNER TO "%s"' % DUMP_ROLE, r"\(function upper\)"),
+    ("CREATE TYPE public.ze AS ENUM ('a'); CREATE CAST (public.ze AS integer) WITH INOUT AS IMPLICIT", r"\(cast public.ze\)"),
+    ("SELECT 1", None),
+], ids=["leakproof", "owner", "support", "another_schemas_check", "another_schemas_function", "another_owners_function", "an_io_cast",
+        "the_control"])
+async def test_the_catalog_layer_as_a_superuser_sees_it(dbs, dump303, statement, match):
+    """What the apply role cannot even do, asked of the catalog check itself. The last one is the control."""
+    import asyncpg
+
+    _psql(SRC, REVIEWED)
+    plan = A.validate_schema_sql(dump303).migration_functions
+    src = await asyncpg.connect(SRC)
+    try:
+        await src.execute(statement)
+        await src.execute("SET search_path = pg_catalog, pg_temp")
+        said = await F.catalog_refusal(src, plan, timeout=60)
+        assert said is None if match is None else re.search(match, said or ""), said
+    finally:
+        await src.close()
+
+
+#: The cold review's F2: accepted by the parser, committed by 4a5992e92, and seller_brand_key then failed (array_to_string).
+@pytest.mark.parametrize("statement,what", [
+    ("CREATE TYPE public.array_to_string AS RANGE (subtype = text[])", "function array_to_string"),
+    ("CREATE TYPE public.int4range AS RANGE (subtype = integer)", "function int4range"),
+    ("CREATE TYPE public.zr AS RANGE (subtype = text, multirange_type_name = public.upper)", "function upper"),
+], ids=["array_to_string", "int4range", "a_multirange"])
+async def test_a_range_types_constructors_are_asked_about_too(dbs, tmp_path, dump303, statement, what):
+    text = _plus(dump303, statement)
+    A.validate_schema_sql(text)
+    await _refused(tmp_path, text, r"instead of pg_catalog's \(.*%s\b" % what)
+
+
+async def test_a_range_type_with_a_listed_name_is_refused(dbs, tmp_path, dump303):
+    text = _plus(dump303, "CREATE TYPE public.seller_brand_key AS RANGE (subtype = text)")
+    await _refused(tmp_path, text, "not the ones the dump defines")
+
+
+HARMLESS = {
+    "a_range_type": "CREATE TYPE public.zr AS RANGE (subtype = numeric)",  # makes a cast of its own
+    "a_sql_body": "CREATE FUNCTION public.zf(a text) RETURNS text LANGUAGE sql RETURN public.seller_brand_key(a)",  # not evaluated
+    "plain_statistics_on_the_settings": "CREATE STATISTICS public.zs ON updated_by, admission_mode FROM public.seller_admission_settings",
+    "plain_statistics_on_a_ledger": "CREATE STATISTICS public.zs ON filename, checksum FROM public.startup_sql_migrations",
+    "an_expression_on_an_empty_table": "CREATE STATISTICS public.zs ON lower(tier), market FROM public.seller_admissions",
+    "autovacuum_on_another_table": "ALTER TABLE ONLY public.offers SET (autovacuum_enabled=false)",
+    "fillfactor": "ALTER TABLE ONLY public.seller_admission_settings SET (fillfactor=70)",
+}
+
+
+@pytest.mark.parametrize("name", sorted(HARMLESS))
+async def test_what_is_harmless_is_not_refused(dbs, tmp_path, dump303, name):
+    dst = await _as_apply_role()
+    try:
+        await A.apply_schema(dst, _drop(tmp_path, _plus(dump303, HARMLESS[name]), await _server_major(dst)))
+    finally:
+        await dst.close()
+
+
+async def test_an_extensions_own_functions_operators_and_casts_are_the_admins(dbs, tmp_path, dump303):
+    """citext brings all three, with pg_catalog's names (replace, split_part, =); pg_trgm operators."""
+    import asyncpg
+
+    admin = await asyncpg.connect(DST)
+    try:
+        for name in ("citext", "pg_trgm"):
+            await admin.execute("CREATE EXTENSION %s WITH SCHEMA public" % name)
+        for what in ("pg_proc", "pg_operator", "pg_cast"):
+            assert await admin.fetchval("SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid WHERE e.extname = "
+                                        "'citext' AND d.deptype = 'e' AND d.classid = $1::text::regclass", what) > 0
+    finally:
+        await admin.close()
+    dst = await _as_apply_role()
+    try:
+        await A.apply_schema(dst, _drop(tmp_path, dump303, await _server_major(dst)))
+    finally:
+        await dst.close()
+
+
+#: The cold review's F3: accepted by the parser; autovacuum then evaluated it on the row, after the commit.
+STATISTICS = "a statistics object with an expression|ANALYZE would evaluate"
+OPTIONS = "autovacuum settings of its own"
+ANALYZED = {
+    "settings_nextval": ("CREATE STATISTICS public.zs ON (nextval('public.seller_admissions_id_seq'::regclass)) FROM "
+                         "public.seller_admission_settings", STATISTICS),
+    "settings_notify": ("CREATE STATISTICS public.zs ON (pg_notify('c'::text, admission_mode) IS NULL) FROM "
+                        "public.seller_admission_settings", STATISTICS),
+    "settings_mixed": ("CREATE STATISTICS public.zs ON lower(admission_mode), updated_by FROM public.seller_admission_settings", STATISTICS),
+    "settings_autovacuum": ("ALTER TABLE ONLY public.seller_admission_settings SET (autovacuum_analyze_threshold=0)", OPTIONS),
+    "settings_toast_autovacuum": ("ALTER TABLE ONLY public.seller_admission_settings SET (toast.autovacuum_enabled=false)", OPTIONS),
+    "ledger_nextval": ("CREATE STATISTICS public.zs ON (nextval('public.offer_audit_id_seq'::regclass)) FROM "
+                       "public.startup_sql_migrations", STATISTICS),
+    "other_ledger_mixed": ("CREATE STATISTICS public.zs ON lower(id), applied_at FROM public.schema_migrations", STATISTICS),
+    "ledger_autovacuum": ("ALTER TABLE ONLY public.startup_sql_migrations SET (autovacuum_analyze_scale_factor=0)", OPTIONS),
+    "other_ledger_toast_autovacuum": ("ALTER TABLE ONLY public.schema_migrations SET (toast.autovacuum_enabled=false)", OPTIONS),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ANALYZED))
+async def test_nothing_is_left_for_analyze_to_run_on_a_row_the_job_inserts(dbs, tmp_path, dump303, name):
+    statement, match = ANALYZED[name]
+    text = _plus(dump303, statement)
+    A.validate_schema_sql(text)
+    await _refused(tmp_path, text, match)
 
 
 # ------------------------------------------------------------------ why: what the server does (measured per major)
@@ -563,6 +752,8 @@ def _add(column):
 
 SEED = {
     "before_insert_trigger": ([FN, "CREATE TRIGGER z BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION public.zt()" % SET], RUN),
+    "a_disabled_insert_trigger": ([FN, "CREATE TRIGGER z BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION public.zt()" % SET,
+                                   "ALTER TABLE %s DISABLE TRIGGER z" % SET], RUN),
     "after_insert_statement_trigger": ([FN, "CREATE TRIGGER z AFTER UPDATE OR INSERT ON %s EXECUTE FUNCTION public.zt()" % SET], RUN),
     "row_security": (["ALTER TABLE %s ENABLE ROW LEVEL SECURITY" % SET], RUN),
     "forced_row_security": (["ALTER TABLE %s FORCE ROW LEVEL SECURITY" % SET], RUN),
@@ -789,6 +980,7 @@ async def test_the_newest_listed_definition_is_the_one_the_migration_makes(dbs, 
     _psql(SRC, path)
     src = await asyncpg.connect(SRC)
     try:
+        await src.execute("SET search_path = pg_catalog, pg_temp")  # as the catalog check runs
         rows = {r["name"]: r for r in await src.fetch(F._FUNCTIONS_SQL, F.SCHEMA, list(F.FUNCTIONS))}
         types = {r["name"]: r["oid"] for r in await src.fetch(F._TYPES_SQL, ["text"])}
         constraints = {(r["t"], r["c"]): r["d"] for r in await src.fetch(
@@ -804,7 +996,8 @@ async def test_the_newest_listed_definition_is_the_one_the_migration_makes(dbs, 
             name, now, row["config"])
     assert set(constraints) == set(F.CHECKS)
     for key, text in constraints.items():
-        assert {n for n in F.FUNCTIONS if re.search(r"\b%s\(" % n, text)} == F.CHECKS[key]
+        assert text == F.CHECKS[key].expression, "%s is now %s" % (key, text)
+        assert {n for n in F.FUNCTIONS if re.search(r"\b%s\(" % n, text)} == F.CHECKS[key].functions
 
 
 def test_every_function_a_listed_body_calls_is_listed():
@@ -825,7 +1018,7 @@ def test_no_other_migration_defines_a_listed_function():
 
 def test_the_list_says_nothing_it_does_not_need():
     assert A.EXPRESSION_NAMES_ALLOWED == frozenset()
-    reachable = set().union(*F.CHECKS.values())
+    reachable = set().union(*(c.functions for c in F.CHECKS.values()))
     for _ in F.FUNCTIONS:
         reachable |= {c for n in reachable for c in F.FUNCTIONS[n].calls}
     assert reachable == set(F.FUNCTIONS)

@@ -467,7 +467,7 @@ def validate_schema_sql(text: str) -> SchemaPlan:
     row_security: Dict[str, set] = {"AT_EnableRowSecurity": set(), "AT_ForceRowSecurity": set()}
     parsed = _parse(text, "schema file")
     dump_enums = frozenset(".".join(_names(n.typeName)) for n, _ in parsed if type(n).__name__ == "CreateEnumStmt")
-    listed = migration_functions.Reader(parsed, _walk)
+    listed = migration_functions.Reader(parsed, _walk, _deparse, _pglast()[0])
     for node, sql in parsed:
         kind = type(node).__name__
         # Every statement, the preamble too: a TEMP object would shadow the catalogs the audit reads.
@@ -694,7 +694,11 @@ SELECT c.relname, c.relkind::pg_catalog.text AS relkind, c.relrowsecurity,
                   AND (a.attgenerated <> '' OR ty.typtype <> 'b'
                        OR ty.typnamespace <> 'pg_catalog'::pg_catalog.regnamespace)) AS has_custom_column,
        ARRAY(SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) FROM pg_catalog.pg_attrdef d
-              WHERE d.adrelid = c.oid) AS defaults
+              WHERE d.adrelid = c.oid) AS defaults,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_statistic_ext x WHERE x.stxrelid = c.oid AND x.stxexprs IS NOT NULL)
+         AS has_statistics_expression,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_class o, pg_catalog.unnest(o.reloptions) u (v)
+                WHERE o.oid IN (c.oid, c.reltoastrelid) AND u.v LIKE 'autovacuum%') AS has_autovacuum_options
   FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
  WHERE n.nspname = 'public' AND c.relname = ANY($1::pg_catalog.text[])
 """
@@ -712,7 +716,11 @@ async def _ledger_tables_refusal(conn) -> Optional[str]:
         for column, what in (("has_trigger", "a trigger"), ("has_rule", "a rule"),
                              ("has_expression_index", "an expression or partial index"),
                              ("has_check", "a CHECK, foreign key or exclusion constraint"),
-                             ("has_custom_column", "a generated, domain or non-catalog-type column")):
+                             ("has_custom_column", "a generated, domain or non-catalog-type column"),
+                             # ANALYZE evaluates a statistics object's expression on every row, after the commit and
+                             # outside the audit; the table's own autovacuum settings decide how soon
+                             ("has_statistics_expression", "a statistics object with an expression"),
+                             ("has_autovacuum_options", "autovacuum settings of its own")):
             if row[column]:
                 return "ledger table %s has %s" % (name, what)
         if any(not _PLAIN_DEFAULT.match(d or "") for d in row["defaults"]):
@@ -827,7 +835,10 @@ SELECT c.oid, c.relkind::pg_catalog.text AS relkind, c.relpersistence::pg_catalo
        EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid) AS has_rule,
        EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid OR h.inhparent = c.oid) AS inherits,
        EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
-                WHERE t.tgrelid = c.oid AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert
+                WHERE t.tgrelid = c.oid AND (t.tgtype::pg_catalog.int4 & 4) <> 0) AS on_insert,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_statistic_ext x WHERE x.stxrelid = c.oid AND x.stxexprs IS NOT NULL)
+         OR EXISTS (SELECT 1 FROM pg_catalog.pg_class o, pg_catalog.unnest(o.reloptions) u (v)
+                     WHERE o.oid IN (c.oid, c.reltoastrelid) AND u.v LIKE 'autovacuum%') AS analyzed
   -- a partition has its pg_inherits row; on 17 a partitioned table may have an access method, so relkind is asked too
   FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam WHERE c.oid = pg_catalog.to_regclass($1)
 """
@@ -867,6 +878,8 @@ async def _settings_refusal(conn, table) -> Optional[str]:
         return "it is not one ordinary table"
     if table["row_security"] or table["has_rule"] or table["on_insert"]:
         return "a trigger, a rule or row security could run on an INSERT"
+    if table["analyzed"]:
+        return "ANALYZE would evaluate a statistics expression on the row, or the table has autovacuum settings of its own"
     wanted = {name: (type_, required, default) for name, type_, required, default in SETTINGS_COLUMNS}
     found = {}
     for c in await conn.fetch(_SETTINGS_COLUMNS_SQL, table["oid"], timeout=APPLY_STATEMENT_SECONDS):
