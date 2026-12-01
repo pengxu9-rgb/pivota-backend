@@ -142,7 +142,8 @@ on:
       # Same reason, for the ADR-033 key functions: tests/test_seller_admission_m1_postgres.py runs every case of
       # this shared file through migration 303's SQL copies, and a PR touching only the file would skip it.
       - "tests/fixtures/seller_admission_key_cases_v1.json"
-      # And for the login codes: their Postgres gate re-runs the SQLite file by `import *`.
+      # And for the login codes: their Postgres gates re-run the SQLite files by `import *`.
+      - "tests/test_login_otp_storage.py"
       - "tests/test_login_otp_guess_limit.py"
       - "tests/test_password_signin_limit.py"
       - "tests/integration/test_recovery_postgres.py"

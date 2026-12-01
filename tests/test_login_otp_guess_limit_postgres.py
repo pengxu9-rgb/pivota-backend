@@ -26,7 +26,7 @@ if _IS_PG and not ("_test" in _DB or "test_" in _DB or "dialect_check" in _DB):
 from test_login_otp_guess_limit import *  # noqa: E402,F401,F403
 from test_login_otp_guess_limit import _db  # noqa: E402,F401
 from test_login_otp_guess_limit import (  # noqa: E402
-    CODE, EMAIL, IP, WRONG, accounts, api, database, put, refused, row, start, verify,
+    CODE, EMAIL, IP, WRONG, accounts, api, database, login_otp, put, refused, row, start, verify,
 )
 
 
@@ -64,9 +64,8 @@ def test_the_lock_wait_is_one_second():
 async def test_a_hundred_wrong_guesses_at_once_compare_five_times(client, monkeypatch, patient):
     otp = await put()
     compared = []
-    real = api.hmac.compare_digest
-    monkeypatch.setattr(api, "hmac", type("H", (), {
-        "compare_digest": staticmethod(lambda a, b: compared.append(b) or real(a, b))}))
+    real = login_otp.hmac.compare_digest
+    monkeypatch.setattr(login_otp.hmac, "compare_digest", lambda a, b: compared.append(b) or real(a, b))
     codes = [f"{n:06d}" for n in range(100)]
     assert all(refused(r) for r in await _together(*(verify(client, c) for c in codes)))
     assert len(compared) == 5

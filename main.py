@@ -472,6 +472,7 @@ from config.platform import (
     service_name as platform_service_name,
 )
 from config.sandbox_guard import enforce_sandbox_guard
+from utils.login_otp import refuse_fixed_code_in_production
 from config.settings import settings
 from services.agent_governance import agent_governance, governance_runtime_contract
 
@@ -2211,6 +2212,8 @@ async def app_lifespan(_app: FastAPI):
     # move real money, fetch a store's site or reach prod (config/sandbox_guard.py). A no-op that
     # reads nothing else in every other environment. Web and worker both boot through here.
     enforce_sandbox_guard()
+    # Production refuses DEV_MODE (utils/login_otp.py).
+    refuse_fixed_code_in_production()
     # Again, idempotently: a deployment that hands uvicorn its own
     # `--log-config` reconfigures logging AFTER this module was imported, and
     # `dictConfig` on a named logger drops handlers. It does not drop filters,
