@@ -53,7 +53,8 @@ python3 infra/gcp/port_railway_env.py --railway-service web --railway-env produc
 # 3. seed the database from prod (empty DB boot is broken: concurrent CREATE TABLE IF NOT EXISTS race)
 gcloud builds submit --no-source --config infra/gcp/cloudbuild.dump-railway.yaml --project pivota-prod \
   --substitutions=_BUCKET=pivota-prod-migration,_STAMP=$(date -u +%Y%m%dT%H%MZ)
-infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/prod-<stamp>.sql.gz --wipe
+# DB is the database to import into; there is no default (--new-db needs none, it makes a fresh one)
+DB=<staging database> infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/prod-<stamp>.sql.gz --wipe
 
 # 4. deploy
 infra/gcp/deploy_backend.sh staging $(git rev-parse HEAD)
