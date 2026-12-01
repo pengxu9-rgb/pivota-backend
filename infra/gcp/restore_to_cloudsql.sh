@@ -11,8 +11,10 @@
 # A staging import is refused without it unless the dump is in a pivota-staging-* bucket and nothing
 # in its path says prod: a dump is taken to be production data until its place says otherwise.
 #
-# --wipe drops and recreates the database named by DB first. On prod it refuses outright when DB is the
-# database DATABASE_URL names, and otherwise asks for the database's name at a terminal.
+# ON PROD the database DATABASE_URL names is refused in every mode: a plain import would run the dump's
+# statements against live data. So a first seed of an empty prod instance goes through --new-db.
+# --wipe drops and recreates the database named by DB first; on prod it also asks for that database's
+# name at a terminal.
 #
 # NO DATABASE NAME IS ASSUMED. The live database is whatever DATABASE_URL names, and that is NOT
 # always the name bootstrap_env.sh created: --new-db plus a switch changes it, and the old database
@@ -83,11 +85,11 @@ DSN_PROGRAM=$(cat "$DSN_TOOL")
 case "$DSN_PROGRAM" in *"|"*|*'$('*) echo "FATAL: $DSN_TOOL contains '|' or '\$(' and cannot be passed to a job" >&2; exit 1 ;; esac
 
 # Before anything is created, drained or dropped: can DATABASE_URL be pointed at $DB at all? With
-# --new-db it must also CHANGE, or "the fresh database" would be the live one; and on prod with --wipe
-# too, or the database dropped would be the live one.
+# --new-db it must also CHANGE, or "the fresh database" would be the live one; and on prod in any mode,
+# or the dump would be imported into (or the wipe would drop) the live one.
 ALLOW_SAME=(--allow-same)
 [ "$NEW_DB_MODE" = 0 ] || ALLOW_SAME=()
-[ "$ENV:$WIPE" != prod:--wipe ] || ALLOW_SAME=()
+[ "$ENV" != prod ] || ALLOW_SAME=()
 "$GCLOUD" secrets versions access latest --secret=DATABASE_URL --project "$PROJECT" \
   | python3 "$DSN_TOOL" check "$DB" ${ALLOW_SAME[@]+"${ALLOW_SAME[@]}"} \
   || { echo "FATAL: DATABASE_URL in $PROJECT cannot be pointed at $DB - nothing was changed" >&2; exit 1; }

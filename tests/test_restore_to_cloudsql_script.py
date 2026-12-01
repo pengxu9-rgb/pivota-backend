@@ -442,9 +442,38 @@ def test_wipe_on_prod_refuses_the_database_the_dsn_names_whatever_is_typed(h, va
     assert h.mutations() == [] and h.state["databases"] == {LIVE: LIVE_TABLES}
 
 
-def test_a_plain_import_on_prod_is_unchanged(h):
+@pytest.mark.parametrize("mode", ["", "--wipe", "--new-db"])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_on_prod_no_mode_touches_the_database_the_dsn_names(h, mode, encoded):
+    live = LIVE
+    if mode == "--new-db":  # its name is made from the clock and the address
+        _executable(h.bin / "date", "#!/bin/sh\necho 01010000\n")
+        live = "pivota_01010000_Qsqlgz"
+    h.state["versions"] = [dsn(live.replace("_", "%5F") if encoded else live)]
+    h.state["databases"] = {live: 0}  # empty: a first seed is no exception
+    done = h.run(*([mode] if mode else []), env_name="prod", DB=live)
+    assert done.returncode == 1, done.stdout
+    assert "already names the target database" in done.stderr and "nothing was changed" in done.stderr
+    assert h.mutations() == [] and h.state["databases"] == {live: 0}
+
+
+def test_a_plain_import_on_prod_into_another_database_runs(h):
+    h.state["databases"][OTHER] = 0
+    done = h.run(env_name="prod", DB=OTHER)
+    assert done.returncode == 0, done.stderr
+    assert h.state["databases"] == {LIVE: LIVE_TABLES, OTHER: DUMP_TABLES}
+
+
+def test_a_first_seed_of_an_empty_prod_instance_goes_through_new_db(h):
+    h.state["databases"] = {LIVE: 0}
+    done = h.run("--new-db", env_name="prod")
+    assert done.returncode == 0, done.stderr
+    assert h.state["databases"] == {LIVE: 0, h.fresh(): DUMP_TABLES}
+
+
+def test_a_plain_import_on_staging_into_the_dsns_database_is_unchanged(h):
     h.state["databases"][LIVE] = 0
-    done = h.run(env_name="prod", DB=LIVE)
+    done = h.run(DB=LIVE)
     assert done.returncode == 0, done.stderr
 
 
