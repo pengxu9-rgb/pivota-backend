@@ -40,7 +40,7 @@ the stored row. Only the status fields are needed by a reader.
   * payment_gateway_names, transaction gateway, payment_method   the payment provider
   * tracking_company, service, fulfillment_service, carrier_identifier   the carrier
   * error_code, source_name, cancel_reason, return_reason, dispute reason, status fields
-  * sku, plan_name, discount types, myshopify_domain and domain (the shop's own)
+  * sku, plan_name, discount types, myshopify_domain, domain and shop_domain (the shop's own)
 
 KNOWN LIMITS
   * A body sent under a wrong topic stores whatever that topic's fields allow. A plain text
