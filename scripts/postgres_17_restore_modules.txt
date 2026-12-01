@@ -30,3 +30,6 @@ tests/test_admin_merchant_is_test_postgres.py | 282 up and down, and the boot he
 tests/test_agent_pdp_view_market_prices_postgres.py | the market price columns' down file
 tests/test_catalog_products_category_path_index_postgres.py | 243 up, down and again; the planner serves its index
 tests/test_intake_identity_barcode_lookup_postgres.py | 262's partial index up, down and again
+
+# staging, which is 17: the buyer-data census and scrub on the whole schema
+tests/test_reap_staging_preflight_postgres.py | pg_catalog, pg_stats, md5, LOCK and ANALYZE rights, triggers, COMMIT failures
