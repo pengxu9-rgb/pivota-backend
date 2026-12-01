@@ -25,6 +25,7 @@ from tests.test_agent_internal_commerce_purchases import (  # noqa: E402,F401
     _REAL_ASYNC_CLIENT, AGENT, INTERNAL, KEY, PUBLIC, _a2a, _db, _env, _get, _headers, _mounted, _no_network, _public,
     app,
 )
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs from the _postgres file")
 
@@ -94,7 +95,7 @@ async def test_a_waiting_purchase_shows_the_buyers_cards_by_handle_and_nowhere_e
     ]
     assert "pm_newest" not in internal.text and "pm_older" not in internal.text  # never the rail's card ids
     public = await _public(f"{PUBLIC}/{rail_id}")
-    assert "card_choice" not in public.json() and "1881" not in public.text
+    assert "card_choice" not in public.json() and not says_number(public.text, "1881")
     # Beside the consent block the gate adds, the choice is the body's only new member.
     assert {k: v for k, v in internal.json().items() if k not in ("card_choice", "consent")} == public.json()
 
