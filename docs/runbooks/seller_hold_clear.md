@@ -45,7 +45,8 @@ A live record keeps its key, tier and merchant ids: withdraw it and write a new 
 refused by `ck_seller_admissions_brand_key_normal_form`, the key function has changed since the record was written. Move the
 key first, in its own UPDATE, then make the stop:
 `UPDATE public.seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = ...`. The database accepts that
-one form and no other, and only on a person's record that is neither held nor withdrawn.
+one form and no other, in an UPDATE that changes nothing else, and only on a person's record that is neither held nor
+withdrawn.
 
 If a hold or a withdrawal of an agent's record is refused by `ck_seller_admissions_origin_agent_evidence`, the record's
 evidence no longer passes the rule it was written under: send `evidence = '[]'` in the same UPDATE. The stop must not wait.

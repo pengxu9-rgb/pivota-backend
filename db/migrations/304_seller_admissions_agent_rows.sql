@@ -55,8 +55,8 @@
 -- A PERSON'S LIVE RECORD KEEPS ITS KEY, TIER AND MERCHANT IDS TOO (as 307 will hold for every live record): an exclusion
 -- edited into another tier, brand or market, or a record moved to another merchant, would be a lift or an admission with
 -- no record of it. Withdraw it and write a new one. The one change left is a key that has gone stale: when the key
--- function now gives a stored brand_key another form, the record may be moved to exactly that form, because the CHECK
--- refuses every other update of it, the hold or the withdrawal too.
+-- function now gives a stored brand_key another form, the record may be moved to exactly that form, by an UPDATE that changes
+-- nothing else (but updated_at), because the CHECK refuses every other update of it, the hold or the withdrawal too.
 --
 -- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
 -- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
@@ -357,11 +357,13 @@ BEGIN
         RAISE EXCEPTION 'an agent writer never updates a person''s seller admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_updates_person';
     END IF;
-    -- brand_key: but a stale one may take the form the key function gives it now (the CHECK refuses it any other update).
+    -- brand_key: but a stale one may take the form the key function gives it now (the CHECK refuses it any other update), in
+    -- an UPDATE that changes nothing else.
     IF OLD.origin = 'person' AND (NEW.tier IS DISTINCT FROM OLD.tier OR NEW.market IS DISTINCT FROM OLD.market
             OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids
             OR (NEW.brand_key IS DISTINCT FROM OLD.brand_key
-                AND NEW.brand_key IS DISTINCT FROM public.seller_brand_key(OLD.brand_key))) THEN
+                AND (NEW.brand_key IS DISTINCT FROM public.seller_brand_key(OLD.brand_key)
+                     OR to_jsonb(NEW) - ARRAY['brand_key', 'updated_at'] IS DISTINCT FROM to_jsonb(OLD) - ARRAY['brand_key', 'updated_at']))) THEN
         RAISE EXCEPTION 'a person''s seller admission keeps its key, tier and merchant ids: withdraw it and write a new one'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_live_record_kept';
     END IF;

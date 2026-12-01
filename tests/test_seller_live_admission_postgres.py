@@ -1608,6 +1608,31 @@ async def test_the_five_minutes_are_counted_from_the_clock_and_never_from_an_old
         assert await db.fetch_val(aa._FULL_SQL, {"id": row, "evidence": "[]", "ttl": 2592000}) == row
 
 
+async def test_inside_one_long_statement_the_gate_may_hide_a_healthy_row_and_the_triggers_never_lapse_it(db):
+    """The gate is STABLE and reads the statement's time, the triggers read the clock: where they disagree, less is shown and
+    nothing is written."""
+    import asyncpg
+
+    row = await _insert(db, _agent_row())
+    await _past_the_triggers(db, "UPDATE seller_admissions SET decided_at = now() + interval '5 minutes 1 second', created_at = "
+                                 "now() + interval '5 minutes 1 second', expires_at = now() + interval '10 hours'")
+    conn = await _pg()
+    try:
+        with pytest.raises(asyncpg.RaiseError) as caught:
+            await conn.execute(f"""DO $do$ DECLARE said text; lapsed text := 'lapsed'; BEGIN
+                PERFORM pg_sleep(1.5);
+                said := (SELECT reason FROM public.seller_may_show('{DOMAIN}', '{KEY}', 'US', NULL));
+                BEGIN
+                    UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'agent:expired', withdraw_reason = 'r'
+                    WHERE id = {row};
+                EXCEPTION WHEN check_violation THEN lapsed := 'refused'; END;
+                RAISE EXCEPTION '% %', said, lapsed; END $do$""")
+    finally:
+        await conn.close()
+    assert str(caught.value) == "no_served_tier refused"
+    assert await _why_not(db, KEY) == "served_tier"
+
+
 async def test_a_row_decided_ahead_that_nobody_lapsed_is_shown_again_when_the_clock_comes_near_it(db):
     """What stays true of the 5 minutes: until a live call lapses it, the row is only not shown."""
     await _insert(db, _agent_row())
@@ -1879,7 +1904,11 @@ async def test_a_stale_brand_key_moves_to_its_own_form_only_and_the_record_can_t
     for other in ("brand beta", "*"):
         with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
             await db.execute("UPDATE seller_admissions SET brand_key = :b WHERE id = :i", {"b": other, "i": row})
-    await db.execute("UPDATE seller_admissions SET brand_key = :b WHERE id = :i", {"b": KEY, "i": row})
+    for also in ("reviewer = 'x'", "expires_at = now() + interval '1 year'", "decided_at = now()", "evidence = '[{\"a\": 1}]'",
+                 "owner_go_ref = 'g'", "tier = 'established'", "covered_merchant_ids = '{m9}'"):
+        with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
+            await db.execute(f"UPDATE seller_admissions SET brand_key = :b, {also} WHERE id = :i", {"b": KEY, "i": row})
+    await db.execute("UPDATE seller_admissions SET brand_key = :b, updated_at = now() WHERE id = :i", {"b": KEY, "i": row})
     with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
         await db.execute("UPDATE seller_admissions SET brand_key = 'brand beta' WHERE id = :i", {"i": row})
     await _withdraw(db, row)
