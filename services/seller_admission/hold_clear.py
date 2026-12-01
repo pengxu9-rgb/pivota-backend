@@ -1,10 +1,10 @@
 """A person clears a whole seller (ADR-033 Amendment 2; owner, 2026-12-01: "Hold whole seller").
 
 A hold or a withdrawal of one brand stops a seller for agents in every brand and market (migration 304). This is the one
-action that lifts that for the seller's OTHER brand keys and markets: an append-only row in
+action that lifts that for the seller's OTHER brand keys: an append-only row in
 `seller_admission_seller_clears`, with the person, a typed reason, the owner's go and the ids of the records it clears. It
-releases nothing by itself: the exact brand key and market that were held or withdrawn stay down until a person decides
-them, and a hold or withdrawal after the clear stops the whole seller again.
+releases nothing by itself: the brand key that was held or withdrawn stays down for agents in every market (a person's
+record serves it, market by market), and a hold or withdrawal after the clear stops the whole seller again.
 
 THE PERSON NAMES THE RECORDS. The seller's lock is taken first, the records that stand are read under it, and any other
 list than the caller's is refused, so a hold that arrived after the person looked is never cleared unseen. The table's

@@ -1,12 +1,14 @@
 # Clear a whole seller (seller holds)
 
 A hold or a withdrawal of one brand stops a seller for agents in every brand and market (migration 304; owner, 2026-12-01:
-"Hold whole seller"). This clears it for the seller's other brand keys and markets.
+"Hold whole seller"). This clears it for the seller's other brands.
 
 What it does not do:
 
-- The exact brand key and market that were held or withdrawn stay down until a person decides them. That brand's other
-  markets, and another spelling of it that gives another key, are other keys: they come back with the rest.
+- The brand that was held or withdrawn stays down for agents in every market, for good (owner, 2026-12-01: "brand-wide").
+  Only a person's record serves it, market by market: a person deciding one market does not decide another. Another
+  spelling that gives another brand key is another brand here and comes back with the rest.
+- A record of every brand (`*`) stays down in its own market only.
 - A store's myshopify name and its public domain are two sellers here: clear both.
 - It is not lasting. Any later hold or withdrawal stops the whole seller again, and replacing a person's record is a
   withdrawal (one live record per key), so it needs another clear.

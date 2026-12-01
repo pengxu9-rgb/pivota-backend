@@ -42,7 +42,8 @@ lane's own, in the order Amendment 1 and 2 give:
   A held or withdrawn row is never shown, even when the live checks pass again (Amendment 2 item 1): the writer never
   gets past step 1-3 for it, and migration 304's insert trigger refuses an agent row while one of the same seller, of any
   brand and market, stands (owner, 2026-12-01: the whole seller, so a brand's spelling is no way round it). After a
-  person's clear only the exact brand key and market that were held or withdrawn stay down.
+  person's clear the brand key that was held or withdrawn stays down for agents in every market (owner, 2026-12-01); the
+  seller's other brand keys come back.
 
 THE FULL CHECKS (S3's published legal identity, contact details, shipping and returns policies) are reported by the
 gateway after the answer, with the DECISION TOKEN the admission answered (only its sha256 is stored; a call without

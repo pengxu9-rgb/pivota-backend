@@ -717,8 +717,8 @@ async def test_a_persons_clear_lets_agents_admit_the_other_brands_and_a_new_hold
     out = await _clear(db)
     assert (out["selling_domain"], out["held_records"], out["withdrawn_records"], out["cleared_by"]) == (
         DOMAIN, int(how == "held"), int(how == "withdrawn"), "person-1")
-    assert await reason("brand beta") == "no_served_tier" and await reason(KEY, "SG") == "no_served_tier"
-    assert await reason(KEY) == how  # the brand itself stays down until a person decides it
+    assert await reason("brand beta") == "no_served_tier" and await reason("brand beta", "SG") == "no_served_tier"
+    assert await reason(KEY) == how and await reason(KEY, "SG") == how  # the brand itself stays down, in every market
     with pytest.raises(Exception, match="withdrawn or is held"):
         await _insert(db, _agent_row())
     beta = await _insert(db, _agent_row(brand_key="brand beta"))
@@ -930,13 +930,97 @@ async def test_deciding_the_held_brand_before_the_clear_and_after_it(db):
     assert await _why_not(db, KEY) == "served_tier" and await _why_not(db, "brand beta") == "withdrawn"
 
 
-async def test_after_a_clear_the_exact_key_stays_down_and_its_other_market_and_spelling_come_back(db):
+@pytest.mark.parametrize("how", ["held", "withdrawn"])
+@pytest.mark.parametrize("who", ["agent", "person"])
+async def test_after_a_clear_the_brand_stays_down_for_agents_in_every_market_and_another_key_comes_back(db, who, how):
+    """The owner, 2026-12-01: "brand-wide"."""
+    row = await _insert(db, _agent_row() if who == "agent" else _person_row())
+    sg = await _insert(db, _agent_row(market="SG"))  # admitted before the stop, in another market
+    ca = await _insert(db, _agent_row(brand_key="brand beta", market="CA"))
+    await (_hold(db, row) if how == "held" else _withdraw(db, row))
+    await _clear(db)
+    for market in ("US", "SG", "CA", "*"):
+        assert await _why_not(db, KEY, market) == how, market
+    for market in ("US", "SG", "CA"):
+        with pytest.raises(Exception, match="withdrawn or is held"):
+            await _insert(db, _agent_row(market=market))
+    assert await _why_not(db, "brand beta", "CA") == "served_tier"
+    await _insert(db, _agent_row(brand_key=KEY + "."))
+    assert await _why_not(db, KEY + ".") == "served_tier"
+    assert (await _row(db, sg))["withdrawn_at"] is None and (await _row(db, ca))["withdrawn_at"] is None
+
+
+async def test_after_a_clear_a_persons_record_serves_the_brand_market_by_market(db):
     await _insert(db, _agent_row(held_at=_now(), held_by="p", held_reason="r"))
     await _clear(db)
-    assert await _why_not(db, KEY) == "held"
-    for over in ({"market": "SG"}, {"brand_key": KEY + "."}):
-        await _insert(db, _agent_row(**over))
-    assert await _why_not(db, KEY, "SG") == "served_tier" and await _why_not(db, KEY + ".") == "served_tier"
+    await _insert(db, _person_row(market="SG"))
+    assert await _why_not(db, KEY, "SG") == "served_tier"
+    assert await _why_not(db, KEY, "US") == "held" and await _why_not(db, KEY, "CA") == "held"
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row(market="CA"))  # a person deciding SG decided SG only
+
+
+@pytest.mark.parametrize("how", ["held", "withdrawn"])
+async def test_after_a_clear_a_record_of_every_brand_stays_down_in_its_own_market_only(db, how):
+    """Otherwise one withdrawn ('*', US) record would stop every brand everywhere, and no clear could free anything."""
+    row = await _insert(db, _person_row(brand_key="*", tier="established"))
+    await (_hold(db, row) if how == "held" else _withdraw(db, row))
+    assert await _why_not(db, KEY, "SG") == how
+    await _clear(db)
+    assert await _why_not(db, KEY) == how and await _why_not(db, KEY, "SG") == "no_served_tier"
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row())
+    await _insert(db, _agent_row(market="SG"))
+    assert await _why_not(db, KEY, "SG") == "served_tier"
+
+
+@pytest.mark.parametrize("what", ["lifted_exclusion", "lapsed"])
+async def test_a_withdrawal_that_does_not_stay_down_stops_the_brand_in_no_market(db, what):
+    if what == "lapsed":
+        await _withdraw(db, await _plant_expired_agent(db), by="agent:expired")
+    else:
+        await _withdraw(db, await _insert(db, _person_row(tier="excluded", market="*")))
+    await _insert(db, _agent_row(market="SG"))
+    assert await _why_not(db, KEY, "SG") == "served_tier"
+
+
+async def test_a_brand_held_at_one_store_stops_it_at_no_other_store(db):
+    await _insert(db, _agent_row(held_at=_now(), held_by="p", held_reason="r"))
+    await _insert(db, _agent_row(selling_domain="otherstore.test", market="SG"))
+    assert await _why_not(db, KEY, "SG", host="otherstore.test") == "served_tier"
+
+
+async def test_of_two_people_clearing_the_same_records_one_does_and_the_other_is_told(db):
+    """The second waits for the first, then finds nothing that stands: one clear is recorded."""
+    import asyncpg
+
+    from services.seller_admission.hold_clear import ClearRefused
+
+    a = await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    first = await _pg()
+    try:
+        tx = first.transaction()
+        await tx.start()
+        await first.execute("INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, "
+                            "reason, owner_go_ref, record_ids) VALUES ($1, 'p1', 'p1@e.test', $2, $3, $4)", DOMAIN, _WHY, _GO, [a])
+        second = asyncio.ensure_future(_clear(db, record_ids=[a]))
+        await asyncio.sleep(0.2)
+        assert not second.done()
+        await tx.commit()
+        with pytest.raises(ClearRefused) as caught:
+            await second
+        assert caught.value.code == "nothing_to_clear"
+        third = await _pg()  # the same race against the table itself
+        try:
+            with pytest.raises(asyncpg.PostgresError, match="exactly the records that stand now"):
+                await third.execute("INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, "
+                                    "cleared_by_email, reason, owner_go_ref, record_ids) VALUES ($1, 'p2', 'p2@e.test', $2, $3, $4)",
+                                    DOMAIN, _WHY, _GO, [a])
+        finally:
+            await third.close()
+    finally:
+        await first.close()
+    assert await db.fetch_val("SELECT count(*) FROM seller_admission_seller_clears") == 1
 
 
 @pytest.mark.parametrize("brand,market", [("*", "US"), (KEY, "*"), ("*", "*")])

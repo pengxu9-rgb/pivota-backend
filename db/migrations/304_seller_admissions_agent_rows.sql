@@ -181,9 +181,10 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
 $fn$;
 
 -- A PERSON CLEARS A WHOLE SELLER in one action (POST /admin/seller-holds/clear, an admin sign-in, SELLER_HOLD_CLEAR_WRITE):
--- holds and withdrawals that stand BEFORE it no longer stop the seller's OTHER brand keys and markets. The exact brand key
--- and market that were held or withdrawn stay down until a person decides them; that brand's other markets, and another
--- spelling that gives another key, are other keys and come back. A hold or withdrawal AFTER the clear stops the whole seller
+-- holds and withdrawals that stand BEFORE it no longer stop the seller's OTHER brand keys. The brand key that was held or
+-- withdrawn stays down for agents in EVERY market, for good: only a person's record serves it, market by market (owner,
+-- 2026-12-01: "brand-wide"). A record of every brand ('*') stays down in its own market only, or no clear could free
+-- anything. Another spelling that gives another key is another key and comes back. A hold or withdrawal AFTER the clear stops the whole seller
 -- again, and replacing a person's record is a withdrawal too. Append only: a clear is never edited or deleted. cleared_at is the wall clock under the seller's lock, as
 -- held_at and withdrawn_at are, so the three are ordered.
 CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
@@ -343,8 +344,8 @@ CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
     ON public.seller_admissions (selling_domain, brand_key, market);
 
 -- ── may an agent admit this seller now ─────────────────────────────────────────────────────────────────
--- Raises when it may not: a live exclusion, a covering withdrawn or held record (no clear undoes that one: a person decides
--- it), or any record of the seller that stops it since its latest clear. One copy, for an agent row's insert and for its
+-- Raises when it may not: a live exclusion, a withdrawn or held record of the same brand key in ANY market, or of every
+-- brand ('*') in this one (no clear undoes either: a person decides it), or any record of the seller that stops it since its latest clear. One copy, for an agent row's insert and for its
 -- move to `full`. Takes the seller's lock first; READ COMMITTED only, because any other level reads a snapshot taken
 -- before the lock and would not see what was committed while it waited. VOLATILE for the same reason.
 CREATE OR REPLACE FUNCTION public.seller_admission_refuse_agent(
@@ -365,7 +366,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM public.seller_admissions a
         WHERE a.selling_domain = p_selling_domain
-          AND a.brand_key IN (p_brand_key, '*') AND a.market IN (p_market, '*')
+          AND (a.brand_key = p_brand_key OR (a.brand_key = '*' AND a.market IN (p_market, '*')))
           AND public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) IS NOT NULL
     ) OR cardinality(public.seller_admission_standing_ids(p_selling_domain)) > 0 THEN
         RAISE EXCEPTION 'an agent may not admit a seller whose admission was withdrawn or is held (ADR-033 Amendment 2)'
@@ -525,7 +526,8 @@ CREATE TRIGGER seller_admissions_guard_insert
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
 --                                                                                     (false, the withdrawn record's tier, 'withdrawn')
 --   8 whole seller    a record of another brand or market of the same domain is held, or withdrawn in a way that
---                     stays down, later than the seller's latest clear (seller_admission_seller_clears): no agent may admit the seller, and an AGENT's served row (6) does not count while it
+--                     stays down, later than the seller's latest clear (seller_admission_seller_clears), or, cleared or
+--                     not, is of this same brand key in another market: no agent may admit the seller, and an AGENT's served row (6) does not count while it
 --                     stands. A PERSON's served row still does: a person lifts it brand by brand
 --                                                                                     (false, that record's tier, 'held' or 'withdrawn')
 --   9 otherwise                                                                       (false, 'unverified', 'no_served_tier')
@@ -599,9 +601,12 @@ BEGIN
     INTO v_block_id, v_block_tier, v_block_reason, v_block_origin
     FROM public.seller_admissions a
     WHERE a.selling_domain = v_domain
-      AND public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) >= coalesce(
-          (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c WHERE c.selling_domain = v_domain),
-          '-infinity'::timestamptz)
+      AND (public.seller_admission_blocked_at(a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) >= coalesce(
+              (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c WHERE c.selling_domain = v_domain),
+              '-infinity'::timestamptz)
+           -- The same brand stays down in every market, cleared or not.
+           OR (a.brand_key = v_brand AND public.seller_admission_blocked_at(
+                   a.tier, a.withdrawn_by, a.withdrawn_at, a.held_at) IS NOT NULL))
     ORDER BY a.withdrawn_at IS NOT NULL, a.id LIMIT 1;
 
     SELECT a.id, a.tier, a.origin INTO v_id, v_tier, v_origin
