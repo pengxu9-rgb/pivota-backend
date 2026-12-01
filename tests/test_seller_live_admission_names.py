@@ -118,6 +118,13 @@ def test_every_refusal_of_304s_functions_is_a_check_violation_with_its_rules_nam
     assert sum(b.count("RAISE EXCEPTION") for _h, b in functions(_UP.read_text("utf-8")).values()) >= 25
 
 
+def test_how_far_ahead_of_the_clock_an_agent_row_may_be_is_one_number_in_its_five_places():
+    """304's gate, lapse and move to full, and the writer's row read and expiry, hold the same 5 minutes."""
+    up, writer = _strip_comments(_UP.read_text("utf-8")), _WRITER.read_text("utf-8")
+    found = re.findall(r"decided_at\s*(?:<=|>)\s*CURRENT_TIMESTAMP \+ INTERVAL '([^']+)'", up + writer, re.I)
+    assert found == ["5 minutes"] * 5
+
+
 def _executed(sql: str) -> str:
     """The same text with each EXECUTE'd literal read as SQL: a name inside a literal is still a name."""
     return re.sub(r"EXECUTE '((?:[^']|'')*)'", lambda m: m.group(1).replace("''", "'"), _strip_comments(sql))
