@@ -222,6 +222,15 @@ async def create_commerce_checkout(
 ):
     if not context.can_access_merchant(body.merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+    # ADR-033 P4: no checkout for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). Before any readiness or catalog read.
+    # Nothing is read with SELLER_EXCLUSION off.
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        await _sx.require_seller_not_excluded(merchant_id=body.merchant_id, surface="agent_commerce_checkouts")
+    except _sx.SellerRefused as exc:
+        raise _sx.http_exception(exc) from None
 
     readiness = await _ensure_execute_ready(body.merchant_id)
     store = await get_primary_store(body.merchant_id) or {}

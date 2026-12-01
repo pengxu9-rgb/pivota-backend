@@ -30,6 +30,11 @@ from services.catalog_identity import validated_source_gtin
 from services.claim_safety import ensure_category_disclaimers
 from services.offer_buyability import availability_is_known_unavailable
 from services.seed_offer_currency import seed_projected_offer_guard_and_sql
+from services.seller_admission.exclusion_check import (
+    mark_clause,
+    offer_exclusion_clause,
+    product_exclusion_clause,
+)
 from services.source_quarantine import (
     CATALOG_PRODUCT_DOMAIN_SQL,
     build_quarantine_anti_join_sql,
@@ -101,6 +106,14 @@ def _is_excluded_exact_retailer_listing(product_key_ref: str) -> str:
     ))"""
 
 
+# ADR-033 P4 (S6 "Stored views: the agent product view's stored offers and its canonical pick"): with
+# SELLER_EXCLUSION on, an excluded seller's catalog product never reaches pick_canonical, its offers never reach the
+# view, and its seed is never the content fallback; each is the row's own mark (migration 307), beside the
+# quarantine anti-join. Off, each fragment is "" and every statement here is byte for byte what it was. The
+# reconciler's truth CTE (jobs/agent_pdp_view_reconciler_cron) carries the same product fragment, so the two
+# predicates do not diverge.
+_SEED_MARK_PREFIX = "\n          "
+
 # ---------------------------------------------------------------------
 # DB fetch helpers
 # ---------------------------------------------------------------------
@@ -159,7 +172,7 @@ async def fetch_products_for_key(content_key: str, *, db: Any = None) -> List[Di
          AND pgm.platform = cp.platform
          AND pgm.platform_product_id = cp.source_product_id
         WHERE cp.content_key = :ck
-        {_SOURCE_QUARANTINE_ANTI_JOIN}
+        {_SOURCE_QUARANTINE_ANTI_JOIN}{product_exclusion_clause("cp")}
           -- Reviewed exact-retailer children are resolved at shade grain by offers.resolve.
           -- Exclude the entire marked listing before gathering generic prices and variants.
           AND NOT {_is_excluded_exact_retailer_listing('cp.product_key')}
@@ -211,7 +224,7 @@ async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> L
         FROM catalog_offers o
         LEFT JOIN catalog_merchants m ON m.merchant_id = o.merchant_id
         WHERE o.product_key = ANY(:keys)
-          AND o.suppressed_at IS NULL{seed_projected_offer_guard_and_sql("o", "o.product_key")}
+          AND o.suppressed_at IS NULL{offer_exclusion_clause("o")}{seed_projected_offer_guard_and_sql("o", "o.product_key")}
         """,
         {"keys": product_keys},
     )
@@ -242,7 +255,7 @@ async def fetch_external_seed_for_keys(
         FROM external_product_seeds seed
         WHERE attached_product_key = ANY(:keys)
           AND status = 'active'
-          AND NOT {_is_exact_only_seed_alias('seed')}
+          AND NOT {_is_exact_only_seed_alias('seed')}{mark_clause("seed", prefix=_SEED_MARK_PREFIX)}
         ORDER BY created_at DESC
         LIMIT 1
         """,

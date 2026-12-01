@@ -181,6 +181,22 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
     if not dest.startswith("http://") and not dest.startswith("https://"):
         raise HTTPException(status_code=400, detail="INVALID_DEST")
 
+    # ADR-033 P4 (S6 "Exclusion, at use"): a link issued before a person excluded its seller stops working, expired
+    # or not, synthetic or not, so this runs before every branch below. The seller is the token ctx's merchant id
+    # (covered ids, and a connected merchant's store domain), then its seller_ref, then the seller's domain (the
+    # ctx's own, else the destination host unless it is an affiliate tracking host); its brand from the ctx (none
+    # matches only a wildcard-brand record). Excluded: 410 SELLER_EXCLUDED, no redirect. A check that cannot be read
+    # redirects as today and is counted (Amendment 3 item 6), as is a token with no seller to resolve. Link expiry is
+    # unchanged (Amendment 3 item 5). Nothing is read with SELLER_EXCLUSION off.
+    from services.seller_admission import exclusion_check
+
+    seller_verdict = await exclusion_check.redirect_verdict(payload)
+    if seller_verdict.excluded:
+        exclusion_check._count("redirect_refused", record=seller_verdict.record_id)
+        raise HTTPException(
+            status_code=exclusion_check.REDIRECT_REFUSAL_STATUS, detail=exclusion_check.REDIRECT_REFUSAL_DETAIL,
+        )
+
     # Attributed-redirect lane D3: a VALIDLY-SIGNED but EXPIRED token (e.g. a feed link cached by
     # an agent platform past the 7-day TTL) still 302s to its destination — a dead link punishes
     # the buyer and the merchant for our cache horizon — but the click is NOT logged, so expired

@@ -265,6 +265,13 @@ _REFUSAL_STATUS: Dict[str, int] = {
     "row_variant_ambiguous": 409,
     "idempotency_conflict": 409,
     "attempt_retired": 409,
+    # ADR-033 P4: a person excluded this seller (services/seller_admission/exclusion_check). 409 like its
+    # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
+    # an operator's per-market off and says nothing about the seller everywhere.
+    "seller_excluded": 409,
+    # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
+    # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
+    "seller_check_unavailable": 503,
 }
 
 _DEFAULT_REFUSAL_STATUS = 409
@@ -773,6 +780,49 @@ class _Eligibility:
         self.also_accept_domains = also_accept_domains
 
 
+_PRODUCT_BRAND_SQL = "SELECT brand FROM catalog_products WHERE product_key = :product_key"
+
+
+async def _refuse_if_seller_excluded(
+    *, merchant_domain: str, market_country: str, product_key: Optional[str] = None,
+) -> None:
+    """ADR-033 P4 (S6 "Exclusion, at use": checkout creation re-checks a person's exclusion on every path):
+    `seller_excluded` (409) when a live `excluded` record covers this seller, `seller_check_unavailable` (503) when
+    the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: a bounded live
+    read, then the last-known-good snapshot). Folded into `_refuse_if_merchant_disabled` and `_eligibility`, so
+    every lane that calls either is covered: the A2A purchase (agent_commerce_purchases), the Reap cart-link lane,
+    prepare, resume and the variant lane. Nothing is read with SELLER_EXCLUSION off.
+
+    The brand: the product's catalog brand, read only when the snapshot holds a brand-scoped record for this
+    domain (so the common case costs no extra read); otherwise none, which matches a wildcard-brand record only."""
+    from services.seller_admission import exclusion_check as sx
+
+    if not sx.seller_exclusion_enabled():
+        return
+    brand: Optional[str] = None
+    snap = sx.cached_snapshot()
+    domain_key = sx.SellerRef(domain=merchant_domain).domain_key()
+    if (
+        product_key and product_key != _MERCHANT_ROW and snap is not None and domain_key
+        and any(r["selling_domain"] == domain_key and r["brand_key"] != "*" for r in snap.records)
+    ):
+        try:
+            brand = await asyncio.wait_for(
+                database.fetch_val(_PRODUCT_BRAND_SQL, {"product_key": product_key}),
+                timeout=sx.LIVE_READ_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 - no brand: the wildcard records still decide
+            brand = None
+    try:
+        await sx.require_seller_not_excluded(
+            domain=merchant_domain, brand=brand if isinstance(brand, str) else None, market=market_country,
+            surface="reap_checkout",
+        )
+    except sx.SellerRefused as exc:
+        raise svc.PurchaseRefused(exc.code, "a person excluded this seller" if exc.code == sx.SELLER_EXCLUDED
+                                  else "the seller exclusion check could not be read") from None
+
+
 async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: str) -> None:
     """`merchant_disabled` when an operator has a DISABLED merchant row for this merchant in this
     market -- checked on the CART-LINK lane too.
@@ -783,7 +833,10 @@ async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: 
     same merchant -- and the gateway's Tier B retry, which fires on the variant lane's refusal,
     made that the likely path rather than a corner. "Off" is a statement about the merchant, not
     about one lane. The same folded match and the same market conjunct as `_eligibility`.
+
+    ADR-033 P4: a person's exclusion of the seller is checked first (`_refuse_if_seller_excluded`).
     """
+    await _refuse_if_seller_excluded(merchant_domain=merchant_domain, market_country=market_country)
     rows = await database.fetch_all(
         _ELIGIBILITY_SQL,
         {
@@ -831,7 +884,12 @@ async def _eligibility(
     an ineligible merchant eligible, and `enabled` is not even read from it: eligibility is a
     property of the merchant in a market, and a per-product exception to that would be a way to
     turn a merchant on without turning it on.
+
+    ADR-033 P4: a person's exclusion of the seller is checked first (`_refuse_if_seller_excluded`).
     """
+    await _refuse_if_seller_excluded(
+        merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+    )
     rows = await database.fetch_all(
         _ELIGIBILITY_SQL,
         {

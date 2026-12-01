@@ -29,6 +29,7 @@ from models.catalog import (
     ProductNode,
     SkuNode,
 )
+from services.seller_admission.exclusion_check import offer_exclusion_clause
 from services.catalog_sync_service import store_catalog_quote_snapshot
 from services.claim_safety import (
     CATEGORY_HAIRCARE,
@@ -1713,7 +1714,7 @@ async def _fetch_canonical_search_rows(
         FROM candidate_skus c
         JOIN catalog_offers o
           ON o.sku_key = c.sku_key
-         AND o.suppressed_at IS NULL
+         AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
         LEFT JOIN catalog_merchants bm
           ON bm.merchant_id = o.merchant_id
         {offer_seller_where}
@@ -2120,7 +2121,7 @@ def _build_citable_items(
 
 async def _fetch_canonical_rows_for_product(product_key: str) -> List[Dict[str, Any]]:
     rows = await database.fetch_all(
-        """
+        f"""
         SELECT
             m.merchant_id AS merchant_id,
             m.merchant_name AS merchant_name,
@@ -2177,7 +2178,7 @@ async def _fetch_canonical_rows_for_product(product_key: str) -> List[Dict[str, 
         JOIN catalog_skus s ON s.product_key = p.product_key
         JOIN catalog_offers o
           ON o.sku_key = s.sku_key
-         AND o.suppressed_at IS NULL
+         AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
         LEFT JOIN catalog_merchants m ON m.merchant_id = p.merchant_id
         LEFT JOIN catalog_merchants bm ON bm.merchant_id = o.merchant_id
         WHERE p.product_key = :product_key
@@ -2209,7 +2210,7 @@ async def _fetch_canonical_rows_for_product(product_key: str) -> List[Dict[str, 
           -- resolving (prior art: tests/test_pivota_canonical_routes.py:674).
           --
           -- Unconditional, with no merchant_id escape hatch, because this lane
-          -- has no merchant scope: `/v1/pivot/products/{key}` and `/skus/{key}`
+          -- has no merchant scope: `/v1/pivot/products/{{key}}` and `/skus/{{key}}`
           -- answer any authenticated caller, so there is no "their own rows"
           -- case to preserve — unlike the recall lane's merchant-scoped branch.
           AND lower(COALESCE(m.status, 'active')) <> 'inactive'
@@ -2227,7 +2228,7 @@ async def _fetch_canonical_rows_for_product(product_key: str) -> List[Dict[str, 
 
 async def _fetch_canonical_rows_for_sku(sku_key: str) -> List[Dict[str, Any]]:
     rows = await database.fetch_all(
-        """
+        f"""
         SELECT
             m.merchant_id AS merchant_id,
             m.merchant_name AS merchant_name,
@@ -2284,7 +2285,7 @@ async def _fetch_canonical_rows_for_sku(sku_key: str) -> List[Dict[str, Any]]:
         JOIN catalog_products p ON p.product_key = s.product_key
         JOIN catalog_offers o
           ON o.sku_key = s.sku_key
-         AND o.suppressed_at IS NULL
+         AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
         LEFT JOIN catalog_merchants m ON m.merchant_id = p.merchant_id
         LEFT JOIN catalog_merchants bm ON bm.merchant_id = o.merchant_id
         WHERE s.sku_key = :sku_key
@@ -2307,7 +2308,7 @@ async def _fetch_canonical_rows_for_sku(sku_key: str) -> List[Dict[str, Any]]:
           -- resolving (prior art: tests/test_pivota_canonical_routes.py:674).
           --
           -- Unconditional, with no merchant_id escape hatch, because this lane
-          -- has no merchant scope: `/v1/pivot/products/{key}` and `/skus/{key}`
+          -- has no merchant scope: `/v1/pivot/products/{{key}}` and `/skus/{{key}}`
           -- answer any authenticated caller, so there is no "their own rows"
           -- case to preserve — unlike the recall lane's merchant-scoped branch.
           AND lower(COALESCE(m.status, 'active')) <> 'inactive'
@@ -2962,7 +2963,7 @@ async def resolve_pivot_offers(request: PivotOffersResolveRequest) -> PivotOffer
 
 async def _fetch_offer_row(offer_id: str) -> Optional[Dict[str, Any]]:
     row = await database.fetch_one(
-        """
+        f"""
         SELECT
             o.offer_id,
             o.sku_key,
@@ -2981,7 +2982,7 @@ async def _fetch_offer_row(offer_id: str) -> Optional[Dict[str, Any]]:
         LEFT JOIN catalog_merchants m ON m.merchant_id = p.merchant_id
         LEFT JOIN catalog_merchants bm ON bm.merchant_id = o.merchant_id
         WHERE o.offer_id = :offer_id
-          AND o.suppressed_at IS NULL
+          AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
           -- H2 (#1648): the QUOTE door needs the same gates as the read doors.
           -- Closing get_product/get_sku while leaving this open would be half a
           -- fix on the half that matters less: this lane backs
@@ -3005,7 +3006,7 @@ async def _fetch_offer_row(offer_id: str) -> Optional[Dict[str, Any]]:
 
 async def _fetch_default_offer_for_sku(sku_key: str) -> Optional[Dict[str, Any]]:
     row = await database.fetch_one(
-        """
+        f"""
         SELECT
             o.offer_id,
             o.sku_key,
@@ -3024,7 +3025,7 @@ async def _fetch_default_offer_for_sku(sku_key: str) -> Optional[Dict[str, Any]]
         LEFT JOIN catalog_merchants m ON m.merchant_id = p.merchant_id
         LEFT JOIN catalog_merchants bm ON bm.merchant_id = o.merchant_id
         WHERE o.sku_key = :sku_key
-          AND o.suppressed_at IS NULL
+          AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
           -- H2 (#1648): the QUOTE door needs the same gates as the read doors.
           -- Closing get_product/get_sku while leaving this open would be half a
           -- fix on the half that matters less: this lane backs
@@ -3049,7 +3050,7 @@ async def _fetch_default_offer_for_sku(sku_key: str) -> Optional[Dict[str, Any]]
 
 async def _fetch_default_offer_for_product(product_key: str) -> Optional[Dict[str, Any]]:
     row = await database.fetch_one(
-        """
+        f"""
         SELECT
             o.offer_id,
             o.sku_key,
@@ -3068,7 +3069,7 @@ async def _fetch_default_offer_for_product(product_key: str) -> Optional[Dict[st
         LEFT JOIN catalog_merchants m ON m.merchant_id = p.merchant_id
         LEFT JOIN catalog_merchants bm ON bm.merchant_id = o.merchant_id
         WHERE o.product_key = :product_key
-          AND o.suppressed_at IS NULL
+          AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
           -- H2 (#1648): the QUOTE door needs the same gates as the read doors.
           -- Closing get_product/get_sku while leaving this open would be half a
           -- fix on the half that matters less: this lane backs

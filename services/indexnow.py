@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Iterable, List, Set
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Set
 
 from config.settings import settings
 
@@ -116,3 +116,55 @@ def schedule_submit_url(url: str) -> None:
     task = loop.create_task(submit_url(url))
     _pending_tasks.add(task)
     task.add_done_callback(_pending_tasks.discard)
+
+
+# ---------------------------------------------------------------------------
+# Batched, capped submission (ADR-033 P4: the SELLER_EXCLUSION flip)
+# ---------------------------------------------------------------------------
+# Turning SELLER_EXCLUSION on takes every canonical PDP of an excluded seller out of the feed at once, and each of
+# those URLs then answers 404. Pinging them all in one burst is what this guards against: the only limit the client
+# had was the protocol's 10,000 URLs per request. So the removal pings go out in batches of
+# EXCLUSION_REMOVAL_BATCH_URLS with EXCLUSION_REMOVAL_PAUSE_SECONDS between batches, at most
+# EXCLUSION_REMOVALS_PER_RUN per run; the rest wait in the queue, which is the set itself in signature order,
+# resumed with `after` (scripts/ops/seller_exclusion_public_surfaces.py prints where the next run starts). Nothing
+# sends them on its own: the flip changes no index_pipeline_state row, so the nightly transition diff does not see
+# it, and the gated one-off is the only sender.
+
+EXCLUSION_REMOVAL_BATCH_URLS = 500
+EXCLUSION_REMOVALS_PER_RUN = 2_000
+EXCLUSION_REMOVAL_PAUSE_SECONDS = 2.0
+
+
+async def submit_urls_batched(
+    urls: Sequence[str],
+    *,
+    max_urls: int = EXCLUSION_REMOVALS_PER_RUN,
+    batch_size: int = EXCLUSION_REMOVAL_BATCH_URLS,
+    pause_seconds: float = EXCLUSION_REMOVAL_PAUSE_SECONDS,
+    submit: Optional[Callable[[List[str]], Awaitable[bool]]] = None,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> Dict[str, Any]:
+    """Submit at most `max_urls` of `urls`, `batch_size` per request, pausing between requests. Stops at the first
+    batch IndexNow does not accept. Returns what was sent, what is left (`deferred`) and the last URL sent."""
+    send = submit or submit_urls
+    batch_size = max(1, min(int(batch_size), 10_000))
+    todo = list(urls)[: max(0, int(max_urls))]
+    sent: List[str] = []
+    batches = 0
+    accepted = True
+    for start in range(0, len(todo), batch_size):
+        batch = todo[start:start + batch_size]
+        if batches:
+            await sleep(pause_seconds)
+        batches += 1
+        if not await send(batch):
+            accepted = False
+            break
+        sent.extend(batch)
+    return {
+        "submitted": len(sent),
+        "batches": batches,
+        "accepted": accepted,
+        "deferred": len(urls) - len(sent),
+        "last_submitted": sent[-1] if sent else None,
+    }

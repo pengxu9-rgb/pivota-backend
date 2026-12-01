@@ -61,6 +61,18 @@ def _variant_to_product_cache_key(*, merchant_id: str, platform: str, variant_id
     return f"agent_products:variant_to_product:{platform}:{merchant_id}:{variant_id}"
 
 
+async def _refuse_if_seller_excluded(merchant_id: str, product: Any) -> None:
+    """ADR-033 P4: a connected merchant a person excluded (for this product's brand, or every brand) has no product
+    detail here: 404, as for a product that is not found. Applied to the Redis copy on READ (it lives up to
+    PRODUCT_DETAILS_CACHE_TTL_SECONDS) and to each live path before it caches. Nothing is read with SELLER_EXCLUSION
+    off."""
+    from services.seller_admission import exclusion_check
+
+    excluded = await exclusion_check.connected_filter(surface="agent_product_details")
+    if excluded is not None and excluded(merchant_id, exclusion_check.product_brand(product or {})):
+        raise HTTPException(status_code=404, detail="Product not found")
+
+
 async def _redis_get_json(key: str) -> Optional[Dict[str, Any]]:
     client = get_redis_client()
     if client is None:
@@ -885,6 +897,7 @@ async def get_product_details(
         )
         if cached and isinstance(cached, dict) and cached.get("status") == "success":
             product_payload = cached.get("product")
+            await _refuse_if_seller_excluded(merchant_id, product_payload)
             if isinstance(product_payload, dict):
                 await enrich_product_detail_with_payment_offers(
                     product_payload,
@@ -941,6 +954,8 @@ async def get_product_details(
                     status_code=404,
                     detail="Product is currently excluded from agent exposure",
                 )
+
+            await _refuse_if_seller_excluded(merchant_id, prod)
 
             product_id_out = str(prod.get("product_id") or prod.get("id") or product_id)
             title = prod.get("title") or prod.get("name") or ""
@@ -1190,6 +1205,7 @@ async def get_product_details(
                 else [],
             },
         }
+        await _refuse_if_seller_excluded(merchant_id, resp["product"])
         await _redis_set_json(
             _product_details_cache_key(merchant_id=merchant_id, platform="shopify", platform_product_id=str(product_id)),
             resp,

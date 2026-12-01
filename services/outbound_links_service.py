@@ -587,6 +587,7 @@ def url_hash(url: str) -> str:
 
 def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 3600) -> str:
     now = _now_ts()
+    payload = _with_seller_ctx(payload)
     body = {
         "v": 0,
         "t": "redirect",
@@ -599,6 +600,23 @@ def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 360
     sig = hmac.new(_signing_secret().encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
     return f"{payload_b64}.{sig_b64}"
+
+
+def _with_seller_ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """ADR-033 P4: a NEW link carries its seller, so `/r` can find it even when the destination is an affiliate
+    tracking host. With SELLER_EXCLUSION on, a ctx that names no seller domain gets the destination's registrable
+    domain (never an affiliate host's); the merchant id and the brand ride in the ctx where the minter knows them
+    (`merchant_id`, `seller_brand`). Off, the payload is returned untouched, so a token is byte for byte what it was.
+    Old tokens keep working: `/r` falls back to the merchant id, seller_ref and the destination host."""
+    from services.seller_admission.exclusion_check import TOKEN_SELLER_DOMAIN_KEY, token_seller_ctx
+
+    ctx = payload.get("ctx")
+    if not isinstance(ctx, dict) or ctx.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    extra = token_seller_ctx(destination_url=str(payload.get("dest") or "") or None)
+    if not extra.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    return {**payload, "ctx": {**ctx, TOKEN_SELLER_DOMAIN_KEY: extra[TOKEN_SELLER_DOMAIN_KEY]}}
 
 
 def parse_redirect_token_verified(token: str) -> tuple[Dict[str, Any], bool]:
