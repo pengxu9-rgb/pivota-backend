@@ -121,8 +121,20 @@ def test_every_refusal_of_304s_functions_is_a_check_violation_with_its_rules_nam
 def test_how_far_ahead_of_the_clock_an_agent_row_may_be_is_one_number_in_its_five_places():
     """304's gate, lapse and move to full, and the writer's row read and expiry, hold the same 5 minutes."""
     up, writer = _strip_comments(_UP.read_text("utf-8")), _WRITER.read_text("utf-8")
-    found = re.findall(r"decided_at\s*(?:<=|>)\s*CURRENT_TIMESTAMP \+ INTERVAL '([^']+)'", up + writer, re.I)
-    assert found == ["5 minutes"] * 5
+    found = re.findall(r"decided_at\s*(?:<=|>)\s*(\w+)\(\) \+ INTERVAL '([^']+)'", up + writer, re.I)
+    # The clock itself where a function may read it; the gate is STABLE and reads its statement's time.
+    assert found == [("clock_timestamp", "5 minutes")] * 2 + [("statement_timestamp", "5 minutes")] + [("clock_timestamp", "5 minutes")] * 2
+    assert not re.search(r"(?:CURRENT_TIMESTAMP|\bnow\(\)) \+ INTERVAL '5", up + writer, re.I)
+
+
+def test_no_rule_of_an_agent_rows_life_reads_the_transactions_start():
+    """CURRENT_TIMESTAMP only where the writer's own CURRENT_TIMESTAMP is undone, or as the clears' column default."""
+    up = _strip_comments(_UP.read_text("utf-8"))
+    assert len(re.findall(r"CURRENT_TIMESTAMP|\bnow\(\)", up)) == 4
+    for kept in ("IF NEW.decided_at IS NULL OR NEW.decided_at = CURRENT_TIMESTAMP THEN",
+                 "(NEW.expires_at AT TIME ZONE 'UTC' - CURRENT_TIMESTAMP AT TIME ZONE 'UTC')",
+                 "cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP", "cleared_at timestamp with time zone true CURRENT_TIMESTAMP"):
+        assert up.count(kept) == 1, kept
 
 
 def _executed(sql: str) -> str:
@@ -144,6 +156,7 @@ def test_the_down_file_is_one_statement_that_locks_before_it_looks_and_looks_bef
     order = [text.index(w) for w in (
         "'search_path', 'pg_catalog, public, pg_temp', true", "'lock_timeout', '5s', true", "'transaction_isolation'",
         "LOCK TABLE public.seller_admissions IN ACCESS EXCLUSIVE MODE", "origin <> ''person''", "held_at IS NOT NULL",
+        "'public.seller_admission_clears_guard()'", "LOCK TABLE public.seller_admission_seller_clears IN ACCESS EXCLUSIVE MODE",
         "SELECT 1 FROM public.seller_admission_seller_clears", "DROP ")]
     assert order == sorted(order)
     # Every drop is an EXECUTE'd literal: no fragment a splitter makes is a drop that runs by itself.
@@ -170,9 +183,13 @@ def test_no_statement_of_the_clear_names_anything_unqualified():
         assert unqualified(sql, _names()) == []
 
 
-def test_the_up_file_bounds_its_wait_for_the_tables_lock_first():
-    first = _strip_comments(_UP.read_text("utf-8")).strip().splitlines()[0]
-    assert first == "SET LOCAL lock_timeout = '5s';"
+def test_the_up_file_bounds_its_wait_before_it_takes_any_lock():
+    """Everything that locks a table is in the one DO block, which sets its own lock_timeout first."""
+    text = _strip_comments(_UP.read_text("utf-8"))
+    before, block = text[:text.index("DO $clears$")], text[text.index("DO $clears$"):]
+    assert not re.search(r"\b(ALTER TABLE|CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE TRIGGER|LOCK TABLE)\b", before)
+    order = [block.index(w) for w in ("set_config('lock_timeout', '5s', true)", "pg_advisory_xact_lock(304, 1)", "ALTER TABLE")]
+    assert order == sorted(order)
 
 
 def test_no_statement_of_the_writer_names_anything_unqualified():

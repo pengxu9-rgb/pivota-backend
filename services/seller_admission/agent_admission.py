@@ -597,8 +597,8 @@ _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'ful
 _LOCK_TIMEOUT_SQL = _PIN_PATH_SQL + ", pg_catalog.set_config('lock_timeout', CAST(:ms AS TEXT) || 'ms', true)"
 _LIVE_ROW_FOR_UPDATE_SQL = """
 SELECT id, origin, tier, checks_stage, held_at IS NOT NULL AS held,
-       ((expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
-        AND (origin = 'person' OR decided_at <= CURRENT_TIMESTAMP + INTERVAL '5 minutes')) AS unexpired, evidence, decision_token_sha256
+       ((expires_at IS NULL OR expires_at > clock_timestamp())
+        AND (origin = 'person' OR decided_at <= clock_timestamp() + INTERVAL '5 minutes')) AS unexpired, evidence, decision_token_sha256
 FROM public.seller_admissions
 WHERE selling_domain = :d AND brand_key = :b AND market = :m AND withdrawn_at IS NULL
 FOR UPDATE
@@ -630,7 +630,7 @@ UPDATE public.seller_admissions
 SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'agent:expired', withdraw_reason = 'expired',
     updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL
-  AND (expires_at <= CURRENT_TIMESTAMP OR decided_at > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
+  AND (expires_at <= clock_timestamp() OR decided_at > clock_timestamp() + INTERVAL '5 minutes')
 RETURNING id
 """
 _HOLD_SQL = """
@@ -645,6 +645,7 @@ UPDATE public.seller_admissions
 SET checks_stage = 'full', evidence = CAST(:evidence AS JSONB),
     expires_at = decided_at + CAST(:ttl AS INTEGER) * INTERVAL '1 second', updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND origin <> 'person' AND withdrawn_at IS NULL AND held_at IS NULL AND checks_stage = 'live'
+  AND expires_at > clock_timestamp()
 RETURNING id
 """
 _WITHDRAW_SQL = """
@@ -771,7 +772,8 @@ class PostgresStore:
     @asynccontextmanager
     async def agent_transaction(self) -> AsyncIterator[None]:
         self._require_postgres()
-        async with database.transaction():
+        # Named, not the role's default: 304 refuses an agent's write, a hold and a withdrawal at any other level.
+        async with database.transaction(isolation="read_committed"):
             await database.fetch_val(_LOCK_TIMEOUT_SQL, {"ms": str(LOCK_TIMEOUT_MS)})
             await database.fetch_val(_MARK_AGENT_SQL)
             yield

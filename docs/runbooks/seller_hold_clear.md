@@ -29,7 +29,8 @@ What it does not do:
    admin key is refused. `409 records_changed`: other records stand than were read; go back to step 3. `503`: nothing was
    cleared, or the answer was lost: look (step 6) before sending it again. The code checks that the token names someone,
    not that it is the caller's own: use your own sign-in, never one made for this. Everything goes in the body: the app's
-   request log keeps the path and the query string of every request.
+   request log keeps the path and the query string of every request. At log level DEBUG the database library prints every
+   statement with its values: the service must not run at DEBUG while the switch is on.
 6. Check the record (read-only, gated): `SELECT * FROM public.seller_admission_seller_clears ORDER BY id DESC LIMIT 1`.
 7. The controller unsets `SELLER_HOLD_CLEAR_WRITE` the same day, whether or not step 5 worked, and checks that the route
    answers 404 again, to a GET as well as a POST. It is never left on between clears.
@@ -39,6 +40,12 @@ exclusion lifts it and stops nothing), or write a new person record that is held
 the app use: the database refuses a hold or a withdrawal at any other level. A held record keeps its key and tier. A
 record that is already withdrawn cannot be held (the database refuses it: it would stop nothing), and one already held
 cannot be held again.
+
+A live record keeps its key, tier and merchant ids: withdraw it and write a new one. If a hold, a withdrawal or a lift is
+refused by `ck_seller_admissions_brand_key_normal_form`, the key function has changed since the record was written. Move the
+key first, in its own UPDATE, then make the stop:
+`UPDATE public.seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = ...`. The database accepts that
+one form and no other, and only on a person's record that is neither held nor withdrawn.
 
 If a hold or a withdrawal of an agent's record is refused by `ck_seller_admissions_origin_agent_evidence`, the record's
 evidence no longer passes the rule it was written under: send `evidence = '[]'` in the same UPDATE. The stop must not wait.

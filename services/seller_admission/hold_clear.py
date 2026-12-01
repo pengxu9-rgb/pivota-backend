@@ -41,7 +41,7 @@ FROM public.seller_admissions a WHERE a.id = ANY(CAST(:ids AS BIGINT[]))
 _CLEAR_SQL = """
 INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref, record_ids)
 VALUES (:d, :by, :email, :reason, :go, CAST(:ids AS BIGINT[]))
-RETURNING id, replace(CAST(cleared_at AT TIME ZONE 'UTC' AS TEXT), ' ', 'T') || 'Z' AS cleared_at
+RETURNING id, to_char(cleared_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cleared_at
 """
 
 #: A message a person can look up: an https link to it, or its UTC minute and where it is. Printable ASCII only. The table's
@@ -105,7 +105,8 @@ async def clear_seller(*, host: str, reason: str, owner_go_ref: str, record_ids:
     if domain is None:
         raise ClearRefused("unregistrable_domain")
     ids: List[int] = sorted(set(record_ids))
-    async with database.transaction():
+    # Named, not the role's default: the table refuses a clear at any other level.
+    async with database.transaction(isolation="read_committed"):
         await database.fetch_val(_LOCK_TIMEOUT_SQL, {"ms": str(LOCK_TIMEOUT_MS)})
         await database.fetch_val(_LOCK_SQL, {"d": domain})
         row = dict(await database.fetch_one(_STANDING_SQL, {"host": host, "d": domain}))

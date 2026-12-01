@@ -365,6 +365,10 @@ _UPDATES = [
     ("seller_admissions_hold_kept", "held_reason = 'x'", "held.test"),
     ("seller_admissions_withdrawal_final", "withdraw_reason = 'x'", "withdrawn.test"),
     ("seller_admissions_withdrawal_final", "market = 'CA'", "withdrawn.test"),
+    ("seller_admissions_id_kept", "id = id + 1000", "served.test"),
+    ("seller_admissions_withdrawal_whole", "withdrawn_by = 'agent:expired'", "served.test"),
+    ("seller_admissions_live_record_kept", "tier = 'established'", "excluded.test"),
+    ("seller_admissions_live_record_kept", "brand_key = 'zz'", "served.test"),
     ("seller_admissions_agent_row_fixed", "selling_domain = 'other.test'", "alive.test"),
     ("seller_admissions_agent_row_fixed", "decision_token_sha256 = repeat('b', 64)", "alive.test"),
     ("seller_admissions_agent_stage_once", "checks_stage = 'full'", "alive.test"),
@@ -655,12 +659,29 @@ async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
 
 
 _CLEARS = "ALTER TABLE public.seller_admission_seller_clears "
+#: The table as 304 writes it, without its CHECKs, index and triggers.
+_MADE = " ".join(re.sub(r"--[^\n]*", "", re.search(
+    r"CREATE TABLE IF NOT EXISTS (public\.seller_admission_seller_clears \(.*?\n    \));", _M304.read_text("utf-8"), re.S).group(1)).split())
+_MADE = "CREATE TABLE " + _MADE
 _OTHER = {
     "another_table": "CREATE TABLE public.seller_admission_seller_clears (id bigint)",
     "no_key_no_default": "CREATE TABLE public.seller_admission_seller_clears (id bigint not null, selling_domain text not null, "
                          "cleared_by text not null, cleared_by_email text not null, reason text not null, owner_go_ref text not null, "
                          "record_ids bigint[] not null, cleared_at timestamptz not null)",
     "a_view": "CREATE VIEW public.seller_admission_seller_clears AS SELECT 1 AS id",
+    "a_materialized_view": "CREATE MATERIALIZED VIEW public.seller_admission_seller_clears AS SELECT 1 AS id",
+    "a_sequence": "CREATE SEQUENCE public.seller_admission_seller_clears",
+    "a_type": "CREATE TYPE public.seller_admission_seller_clears AS (id bigint)",
+    "an_index": "CREATE TABLE public.other (id bigint); CREATE INDEX seller_admission_seller_clears ON public.other (id)",
+    "partitioned": _MADE.replace("PRIMARY KEY", "NOT NULL") + " PARTITION BY LIST (selling_domain)",
+    "a_partition": "CREATE TABLE public.other (LIKE public.seller_admissions) ; DROP TABLE public.other; "
+                   + _MADE.replace("seller_admission_seller_clears", "other").replace("BIGSERIAL PRIMARY KEY", "BIGINT NOT NULL")
+                   + " PARTITION BY LIST (selling_domain); CREATE TABLE public.seller_admission_seller_clears PARTITION OF "
+                     "public.other FOR VALUES IN ('a.test')",
+    "a_child_of_another": _MADE.replace("seller_admission_seller_clears", "other") + "; CREATE TABLE "
+                          "public.seller_admission_seller_clears () INHERITS (public.other)",
+    "unlogged": _MADE.replace("CREATE TABLE", "CREATE UNLOGGED TABLE"),
+    "a_parent": _MADE + "; CREATE TABLE public.other () INHERITS (public.seller_admission_seller_clears)",
 }
 #: One thing at a time of the table 304 makes.
 _CHANGED = {
@@ -670,6 +691,25 @@ _CHANGED = {
     "id_without_its_default": _CLEARS + "ALTER COLUMN id DROP DEFAULT",
     "time_without_its_default": _CLEARS + "ALTER COLUMN cleared_at DROP DEFAULT",
     "no_key": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey",
+    "key_by_another_name": _CLEARS + "RENAME CONSTRAINT seller_admission_seller_clears_pkey TO other",
+    "key_of_two_columns": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey, ADD CONSTRAINT "
+                          "seller_admission_seller_clears_pkey PRIMARY KEY (id, selling_domain)",
+    "key_of_another_column": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey, ADD CONSTRAINT "
+                             "seller_admission_seller_clears_pkey PRIMARY KEY (selling_domain)",
+    "key_deferrable": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey, ADD CONSTRAINT "
+                      "seller_admission_seller_clears_pkey PRIMARY KEY (id) DEFERRABLE",
+    "key_that_includes": _CLEARS + "DROP CONSTRAINT seller_admission_seller_clears_pkey, ADD CONSTRAINT "
+                         "seller_admission_seller_clears_pkey PRIMARY KEY (id) INCLUDE (reason)",
+    "unique_by_our_checks_name": _CLEARS + "DROP CONSTRAINT ck_seller_admission_clears_by, ADD CONSTRAINT "
+                                 "ck_seller_admission_clears_by UNIQUE (selling_domain)",
+    "unique_index": "CREATE UNIQUE INDEX other ON public.seller_admission_seller_clears (selling_domain)",
+    "any_other_index": "CREATE INDEX other ON public.seller_admission_seller_clears (reason)",
+    "its_index_unique": "DROP INDEX public.ix_seller_admission_clears_domain; CREATE UNIQUE INDEX ix_seller_admission_clears_domain "
+                        "ON public.seller_admission_seller_clears (selling_domain, cleared_at)",
+    "its_index_on_another_column": "DROP INDEX public.ix_seller_admission_clears_domain; CREATE INDEX "
+                                   "ix_seller_admission_clears_domain ON public.seller_admission_seller_clears (reason)",
+    "collation": "CREATE COLLATION public.other (provider = icu, locale = 'und', deterministic = false); "
+                 + _CLEARS + "ALTER COLUMN reason TYPE text COLLATE public.other",
     "extra_check": _CLEARS + "ADD CONSTRAINT other CHECK (reason <> '')",
     "unique": _CLEARS + "ADD CONSTRAINT other UNIQUE (selling_domain)",
     "unlogged": _CLEARS + "SET UNLOGGED",
@@ -712,6 +752,163 @@ def test_304_applied_again_refuses_a_clears_table_that_was_changed(src, what):
     assert _must(DOWN, "-c", _TRIGGERS).strip() == before == "4"
 
 
+@pytest.mark.parametrize("how", ["one_transaction", "plain"])
+@pytest.mark.parametrize("what", sorted(_OTHER))
+def test_what_is_not_304s_outlives_its_refusal_and_its_down_file(src, what, how):
+    """After a refused first apply nothing of 304's is on 303's table, the down file runs, and the other object stays."""
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    _must(DOWN, "-c", _OTHER[what])
+    want = _dump_schema(DOWN)
+    _run([TOOLS["psql"], _url(DOWN), "-X", "-q", *(("-1",) if how == "one_transaction" else ()), "-f", str(_M304)])
+    assert _columns_and_guards(DOWN) == ("0", "0")
+    for _ in range(2):
+        _must(DOWN, "-f", str(_M304_DOWN))
+    assert _dump_schema(DOWN) == want
+
+
+_NAMED = {
+    "column_type": "ALTER TABLE public.seller_admissions ADD COLUMN held_at date",
+    "column_default": "ALTER TABLE public.seller_admissions ADD COLUMN held_by text DEFAULT 'x'",
+    "column_not_null": "ALTER TABLE public.seller_admissions ADD COLUMN checks_stage text NOT NULL DEFAULT 'live'",
+    "column_collation": 'ALTER TABLE public.seller_admissions ADD COLUMN held_reason text COLLATE "C"',
+    "index_unique": "CREATE UNIQUE INDEX ix_seller_admissions_key ON public.seller_admissions (selling_domain, brand_key, market)",
+    "index_on_another_column": "CREATE INDEX ix_seller_admissions_key ON public.seller_admissions (tier)",
+    "index_of_another_table": "CREATE TABLE public.other (id bigint); CREATE INDEX ix_seller_admissions_key ON public.other (id)",
+    "clears_index_of_another_table": "CREATE TABLE public.other (id bigint); CREATE INDEX ix_seller_admission_clears_domain "
+                                     "ON public.other (id)",
+    "a_table_by_the_index_name": "CREATE TABLE public.ix_seller_admissions_key (id bigint)",
+}
+
+
+@pytest.mark.parametrize("how", ["one_transaction", "plain"])
+@pytest.mark.parametrize("what", sorted(_NAMED))
+def test_304_refuses_a_column_or_an_index_by_its_names_that_is_not_its_own_and_its_down_file_leaves_it(src, what, how):
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    _must(DOWN, "-c", _NAMED[what])
+    want = _dump_schema(DOWN)
+    _code, _out, err = _run([TOOLS["psql"], _url(DOWN), "-X", "-q", *(("-1",) if how == "one_transaction" else ()), "-f", str(_M304)])
+    assert "that is not this one is already there" in err, err
+    assert _must(DOWN, "-c", _TRIGGERS).strip() == "0"
+    _must(DOWN, "-f", str(_M304_DOWN))
+    assert _dump_schema(DOWN) == want
+
+
+def test_a_rule_that_is_gone_again_is_no_difference(src):
+    """relhasrules stays true until VACUUM: the rules themselves are asked."""
+    _build_bare(DOWN)
+    _must(DOWN, "-c", _CHANGED["a_rule"])
+    _must(DOWN, "-c", "DROP RULE other ON public.seller_admission_seller_clears")
+    _must(DOWN, "-1", "-f", str(_M304))
+
+
+def test_304_refuses_a_clears_table_of_another_owner(src):
+    role = f"seller_304_owner_{os.getpid()}"
+    _build_bare(DOWN)
+    try:
+        _must(DOWN, "-c", f"CREATE ROLE {role}", "-c", f"ALTER TABLE public.seller_admission_seller_clears OWNER TO {role}")
+        code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
+        assert code != 0 and "that is not this one is already there" in err, err
+    finally:
+        _must(DOWN, "-c", f"REASSIGN OWNED BY {role} TO CURRENT_USER", "-c", f"DROP ROLE {role}")
+
+
+@pytest.mark.parametrize("level", ["read_committed", "repeatable_read", "serializable"])
+async def test_a_table_committed_after_the_applys_snapshot_is_never_adopted(src, level):
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    conn = await asyncpg.connect(_url(DOWN))
+    try:
+        tx = conn.transaction(isolation=level)
+        await tx.start()
+        await conn.fetchval("SELECT count(*) FROM public.seller_admissions")
+        _must(DOWN, "-c", _OTHER["unlogged"])
+        with pytest.raises(asyncpg.PostgresError, match="that is not this one is already there"):
+            await conn.execute(_M304.read_text("utf-8"))
+        await tx.rollback()
+    finally:
+        await conn.close()
+    assert _must(DOWN, "-c", _TRIGGERS).strip() == "0"
+
+
+def _statements():
+    from db.sql_migrations import split_statements
+
+    return [x for x in split_statements(_M304.read_text("utf-8")) if re.sub(r"--[^\n]*", "", x).strip(" ;\n")]
+
+
+def test_304_is_its_functions_and_one_statement_for_everything_else():
+    """So that no statement lost on the way can leave a guard without a CHECK, a column or an index."""
+    from tests.test_seller_live_admission_names import FUNCTIONS
+
+    first_words = [re.sub(r"--[^\n]*", "", x).strip()[:26] for x in _statements()]
+    assert first_words == ["CREATE OR REPLACE FUNCTION"] * len(FUNCTIONS) + ["DO $clears$\nDECLARE\n    se"]
+
+
+_ALL_OF_IT = ("SELECT (SELECT count(*) FROM pg_constraint WHERE conname LIKE 'ck_seller_admissions_origin%' OR conname LIKE "
+              "'ck_seller_admission_clears%' OR conname = 'ck_seller_admissions_held_complete'), "
+              "(SELECT count(*) FROM pg_attribute WHERE attrelid = 'public.seller_admissions'::regclass AND attname IN "
+              "('origin', 'checks_stage', 'held_at', 'held_by', 'held_reason', 'decision_token_sha256') AND NOT attisdropped), "
+              "(SELECT count(*) FROM pg_class WHERE relname IN ('ix_seller_admissions_key', 'ix_seller_admission_clears_domain')), "
+              "(SELECT count(*) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE "
+              "a.attname = 'origin'), (" + _TRIGGERS + ")")
+
+
+@pytest.mark.parametrize("lost", range(12))
+def test_a_first_apply_that_loses_any_one_statement_is_never_attested(src, lost):
+    from services.seller_admission.agent_admission import _ATTEST_SQL
+
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    _must(DOWN, "-c", "CREATE TABLE public.catalog_source_quarantine (x int)", "-c", "CREATE TABLE public.merchant_stores (x int)",
+          "-c", "CREATE TABLE public.merchant_onboarding (x int)")
+    for i, statement in enumerate(_statements()):
+        if i != lost:
+            _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-f", "-"], input=statement)
+    state = _must(DOWN, "-c", _ALL_OF_IT).strip()
+    assert state in ("20|6|2|0|4", "0|0|0|0|0")
+    attested = _must(DOWN, "-c", "SET search_path = pg_catalog, public, pg_temp", "-c", _ATTEST_SQL).strip().split("\n")[-1]
+    assert attested.split("|") != ["t"] * 5
+
+
+def test_the_whole_file_statement_by_statement_is_attested(src):
+    """The other side of the test above: nothing lost, everything there and attested."""
+    from services.seller_admission.agent_admission import _ATTEST_SQL
+
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    _must(DOWN, "-c", "CREATE TABLE public.catalog_source_quarantine (x int)", "-c", "CREATE TABLE public.merchant_stores (x int)",
+          "-c", "CREATE TABLE public.merchant_onboarding (x int)")
+    for statement in _statements():
+        _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-f", "-"], input=statement)
+    assert _must(DOWN, "-c", _ALL_OF_IT).strip() == "20|6|2|0|4"
+    attested = _must(DOWN, "-c", "SET search_path = pg_catalog, public, pg_temp", "-c", _ATTEST_SQL).strip().split("\n")[-1]
+    assert attested.split("|") == ["t"] * 5
+
+
+@pytest.mark.parametrize("held", ["SELECT pg_advisory_xact_lock(304, 1)", "LOCK TABLE public.seller_admissions IN ACCESS SHARE MODE"])
+async def test_304_waits_five_seconds_for_another_first_run_or_a_reader_and_gives_up(src, held):
+    import time
+
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    holder, runner = await asyncpg.connect(_url(DOWN)), await asyncpg.connect(_url(DOWN))
+    try:
+        tx = holder.transaction()
+        await tx.start()
+        await holder.execute(held)
+        began = time.monotonic()
+        with pytest.raises(asyncpg.LockNotAvailableError):
+            await runner.execute(_M304.read_text("utf-8"), timeout=25)
+        assert 4 < time.monotonic() - began < 20
+        await tx.rollback()
+    finally:
+        await holder.close()
+        await runner.close()
+    assert _columns_and_guards(DOWN) == ("0", "0")
+
+
 _CHECKS = ("SELECT conname, pg_get_constraintdef(oid), convalidated FROM pg_constraint "
            "WHERE conrelid = 'public.seller_admission_seller_clears'::regclass AND contype = 'c' ORDER BY 1")
 
@@ -732,7 +929,7 @@ def test_304_applied_again_makes_the_clears_checks_again(src, change):
 
 
 @pytest.mark.parametrize("session", [
-    "SET quote_all_identifiers = on", "SET search_path = ''", "SET standard_conforming_strings = on",
+    "SET quote_all_identifiers = on", "SET search_path = ''", "SET standard_conforming_strings = off",
     "CREATE TEMP TABLE text (x int); CREATE TEMP TABLE timestamptz (x int); CREATE TEMP TABLE jsonb (x int); "
     "CREATE TEMP TABLE int8 (x int); CREATE TEMP TABLE bool (x int); CREATE TEMP TABLE name (x int)",
     "CREATE TEMP TABLE seller_admission_seller_clears (x int); CREATE TEMP TABLE pg_class (x int); SET search_path = pg_temp, public"])
@@ -753,8 +950,7 @@ def test_304_makes_the_same_thing_in_any_session_and_puts_its_settings_back(src,
 @pytest.mark.parametrize("name,value", [("search_path", "pg_temp, public"), ("quote_all_identifiers", "on"), ("lock_timeout", "7s")])
 @pytest.mark.parametrize("what", ["file", "statement"])
 async def test_304_puts_the_callers_settings_back_inside_the_callers_transaction(src, name, value, what):
-    """Outside a transaction they end with the statement by themselves. The whole file sets lock_timeout for its own
-    transaction (SET LOCAL, first line): its last statement alone puts back what it found."""
+    """Outside a transaction they end with the statement by themselves."""
     _build_bare(DOWN)
     sql = _M304.read_text("utf-8")
     conn = await asyncpg.connect(_url(DOWN))
@@ -762,8 +958,7 @@ async def test_304_puts_the_callers_settings_back_inside_the_callers_transaction
         async with conn.transaction():
             await conn.execute("SELECT set_config($1, $2, true)", name, value)
             await conn.execute(sql if what == "file" else sql[sql.index("DO $clears$"):])
-            after = await conn.fetchval("SELECT current_setting($1)", name)
-            assert after == ("5s" if (name, what) == ("lock_timeout", "file") else value)
+            assert await conn.fetchval("SELECT current_setting($1)", name) == value
     finally:
         await conn.close()
 

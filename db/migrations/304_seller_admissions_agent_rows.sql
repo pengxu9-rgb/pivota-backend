@@ -18,10 +18,14 @@
 --     replaced, and the expiry is moved with them so its TTL is kept), and neither ever changes afterwards;
 --     decided_at <= created_at + 1 minute. A PERSON row's created_at, and its decided_at when left NULL or the
 --     transaction's start, are the seller's ordering clock instead (seller_admission_clock: the wall clock, and later than
---     everything of the seller already there), as are every held_at, withdrawn_at and cleared_at. created_at and
---     selling_domain never change on any row;
---   * an agent row whose decided_at is more than 5 minutes ahead of the wall clock (written while the server's clock was
---     ahead) is not shown, is not moved to `full`, and lapses at once;
+--     everything of the seller already there), as are every held_at, withdrawn_at and cleared_at. (A person row inserted
+--     above READ COMMITTED is ordered by what its snapshot saw: it can stand at the same moment as a withdrawal committed
+--     before it, and then does not serve.) id, created_at and selling_domain never change on any row;
+--   * an agent row whose decided_at is more than 5 minutes ahead of the wall clock (the server's clock was set back since)
+--     is not shown, is not moved to `full`, and may be lapsed: the next live call for its key lapses it and admits the
+--     seller on new checks. Until one does it is only not shown: when the clock comes within 5 minutes of its decided_at it
+--     is shown again, for the life it was written with. The triggers read clock_timestamp(), so a long transaction never
+--     lapses a healthy row; the gate, which is STABLE, reads the statement's time;
 --   * no covered merchant ids (an agent row names a selling domain only);
 --   * an expiry after decided_at and no later than decided_at + 24 hours while checks_stage = 'live', and no later
 --     than decided_at + 720 hours (30 days) once 'full'. The 720 hours is services.seller_admission.agent_admission
@@ -30,8 +34,8 @@
 --   * `checks_stage`: 'live' (admitted on the live checks, in the request) or 'full' (S3's full checks passed after
 --     the answer). NOT NULL on an agent row, NULL on a person's row. An agent row is INSERTED 'live' only (the insert
 --     trigger refuses anything else). It moves only from 'live' to 'full', and with
---     it the expiry, and only in the writer's full-checks statement, which marks its own transaction with
---     set_config('pivota.seller_admission_stage_write', 'full', true);
+--     it the expiry, only before that expiry has passed, and only in the writer's full-checks statement, which marks its
+--     own transaction with set_config('pivota.seller_admission_stage_write', 'full', true);
 --   * the decision token's sha256 (decision_token_sha256): the full checks of a row are accepted only with the
 --     token its admission answered. Never on a person's row; never changed;
 --   * evidence: at most 16 items and 4 KB as JSON text, each item exactly {check, source, read_at, result},
@@ -45,7 +49,14 @@
 -- so moving a withdrawn row's key cannot let a refused agent insert through. A WITHDRAWN ROW IS NEVER HELD: a hold on it
 -- would stop nothing, so it is refused. A hold's held_at is the wall clock under the
 -- lock too, so a hold that began before a person's clear and commits after it still stops the seller. A HELD ROW KEEPS ITS
--- KEY AND TIER, and an exclusion is never held (lifting it would lift the hold).
+-- KEY AND TIER, and an exclusion is never held (lifting it would lift the hold). withdrawn_by, withdraw_reason and
+-- withdraw_owner_go_ref are written with withdrawn_at or not at all.
+--
+-- A PERSON'S LIVE RECORD KEEPS ITS KEY, TIER AND MERCHANT IDS TOO (as 307 will hold for every live record): an exclusion
+-- edited into another tier, brand or market, or a record moved to another merchant, would be a lift or an admission with
+-- no record of it. Withdraw it and write a new one. The one change left is a key that has gone stale: when the key
+-- function now gives a stored brand_key another form, the record may be moved to exactly that form, because the CHECK
+-- refuses every other update of it, the hold or the withdrawal too.
 --
 -- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
 -- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
@@ -89,28 +100,19 @@
 -- NO STARTUP HEAL (schema-guard-exempt: alters migration 303's table, which has no startup heal; a gated one-off
 -- applies both after merge). Nothing serves from these tables until the live lane's later PR calls the route.
 --
--- APPLY NOTES. In ONE transaction (the runner, or psql -1): alone, SET LOCAL does nothing and each trigger is absent
--- between its DROP and its CREATE. SELLER_EXCLUSION_WRITE (P1's admin exclusion route) STAYS OFF across the whole deploy + 304 apply
+-- APPLY NOTES. In ONE transaction (the runner, or psql -1). Run without one, the columns, the CHECKs, the indexes, the
+-- clears' table and the four triggers are still all there or none of them (one DO block, the last statement); the functions
+-- before it are not, and the writer's attestation counts them. SELLER_EXCLUSION_WRITE (P1's admin exclusion route) STAYS OFF across the whole deploy + 304 apply
 -- window: the exclusion INSERT breaks in either order. Code first, the INSERT names `origin`, which does not exist
 -- until 304 is applied; 304 first, the code still running names no origin, which 304 refuses (no default). Turn it
 -- on only once both the deploy and 304 are done. SELLER_ADMISSION_AGENT stays off until then too. Once any agent row
 -- exists, 304 is effectively irreversible (its down file refuses).
 
 -- LOCKS. The ALTERs and the triggers below take ACCESS EXCLUSIVE on seller_admissions (the index takes SHARE). Once ADR-033 P3's 307 is applied, every catalog INSERT takes ROW SHARE on seller_admissions through
--- its foreign key, so a DDL here queued behind a long writer would stall catalog writes behind it. The
+-- its foreign key, so a DDL here queued behind a long writer would stall catalog writes behind it. The DO block's own
 -- lock_timeout bounds that wait: the migration fails fast and is retried, instead of queueing writers. Apply
 -- order: 303, then 304, then 307. Reverted in the opposite order: 303's down file refuses while 304's columns are
 -- there. After applying or reverting, check that the objects are there or gone, not the exit code.
-SET LOCAL lock_timeout = '5s';
-
--- ── the columns ────────────────────────────────────────────────────────────────────────────────────────
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS origin pg_catalog.text NOT NULL DEFAULT 'person';
-ALTER TABLE public.seller_admissions ALTER COLUMN origin DROP DEFAULT;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS checks_stage pg_catalog.text;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_at pg_catalog.timestamptz;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_by pg_catalog.text;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_reason pg_catalog.text;
-ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 pg_catalog.text;
 
 -- ── the evidence shape of an agent row ─────────────────────────────────────────────────────────────────
 -- An array of at most 16 objects, each with exactly the keys check, source, read_at and result:
@@ -257,78 +259,6 @@ BEGIN
 END;
 $fn$;
 
--- ── the CHECKs ─────────────────────────────────────────────────────────────────────────────────────────
--- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin
-    CHECK (origin IN ('person', 'lane_request', 'coverage_gap_check'));
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_tier
-    CHECK (origin = 'person' OR tier = 'verified_retailer');
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_brand;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_brand
-    CHECK (origin = 'person' OR brand_key <> '*');
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_market;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_market
-    CHECK (origin = 'person' OR market ~ '^[A-Z]{2}$');
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_person;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
-    CHECK (origin = 'person' OR (owner_go_ref IS NULL AND reviewer IS NULL));
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_merchant_ids;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_merchant_ids
-    CHECK (origin = 'person' OR covered_merchant_ids = '{}');
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
-    CHECK (origin = 'person' OR decided_at IS NOT NULL);
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided_at_creation;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided_at_creation
-    CHECK (origin = 'person' OR decided_at <= created_at + interval '1 minute');
-
--- AGENT_ADMISSION_MAX_TTL: interval '720 hours' (30 days), in HOURS: a timestamptz plus '30 days' is calendar days in
--- the session's time zone, which across a spring-forward is 719 hours and would refuse the writer's 2592000 seconds.
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
-    CHECK (origin = 'person' OR (
-        expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '720 hours'));
-
--- LIVE_STAGE_TTL: interval '24 hours' (hours, not '1 day', for the same reason).
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_live_expiry;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_live_expiry
-    CHECK (origin = 'person' OR checks_stage IS DISTINCT FROM 'live'
-        OR expires_at <= decided_at + interval '24 hours');
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_checks_stage;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_checks_stage
-    CHECK ((origin = 'person' AND checks_stage IS NULL)
-        OR (origin <> 'person' AND checks_stage IS NOT NULL AND checks_stage IN ('live', 'full')));
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_decision_token;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_decision_token
-    CHECK (decision_token_sha256 IS NULL
-        OR (origin <> 'person' AND decision_token_sha256 ~ '^[0-9a-f]{64}$'));
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
-    CHECK (origin = 'person' OR public.seller_admission_agent_evidence_ok(evidence)) NOT VALID;
--- NOT VALID because it calls a function: every write is still checked, and a restore loads the rows first and adds it
--- after, so one row a later function change would refuse never costs the whole table.
-
-ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
-ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
-    CHECK ((held_at IS NULL AND held_by IS NULL AND held_reason IS NULL)
-        OR (held_at IS NOT NULL AND held_by IS NOT NULL AND held_reason IS NOT NULL));
-
--- The key lookups below: every row of one selling domain, live or not.
-CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
-    ON public.seller_admissions (selling_domain, brand_key, market);
-
 -- ── may an agent admit this seller now ─────────────────────────────────────────────────────────────────
 -- Raises when it may not: a live exclusion, a withdrawn or held record of the same brand key in ANY market, or of every
 -- brand ('*') in this one (no clear undoes either: a person decides it), or any record of the seller that stops it since its latest clear. One copy, for an agent row's insert and for its
@@ -371,6 +301,10 @@ BEGIN
         RAISE EXCEPTION 'seller_admissions.origin never changes (ADR-033 Amendment 1)'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_origin_immutable';
     END IF;
+    IF NEW.id IS DISTINCT FROM OLD.id THEN
+        RAISE EXCEPTION 'a seller admission''s id never changes: a clear names the records it cleared by it'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_id_kept';
+    END IF;
     IF OLD.held_at IS NOT NULL AND (NEW.held_at IS DISTINCT FROM OLD.held_at
             OR NEW.held_by IS DISTINCT FROM OLD.held_by OR NEW.held_reason IS DISTINCT FROM OLD.held_reason) THEN
         RAISE EXCEPTION 'a held seller admission is never released: withdraw it and write a new person row'
@@ -389,6 +323,13 @@ BEGIN
             OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids) THEN
         RAISE EXCEPTION 'a withdrawal is final: write a new record instead'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_final';
+    END IF;
+    IF NEW.withdrawn_at IS NULL AND (
+            (NEW.withdrawn_by IS NOT NULL AND NEW.withdrawn_by IS DISTINCT FROM OLD.withdrawn_by)
+            OR (NEW.withdraw_reason IS NOT NULL AND NEW.withdraw_reason IS DISTINCT FROM OLD.withdraw_reason)
+            OR (NEW.withdraw_owner_go_ref IS NOT NULL AND NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref)) THEN
+        RAISE EXCEPTION 'a withdrawal''s words are written with its time or not at all'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_whole';
     END IF;
     -- A record that is held or withdrawn, or becomes so in this update, is the stop of the seller it names: moved to another
     -- key, or turned into an exclusion (whose withdrawal is a lift), it would stop nothing.
@@ -416,6 +357,14 @@ BEGIN
         RAISE EXCEPTION 'an agent writer never updates a person''s seller admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_updates_person';
     END IF;
+    -- brand_key: but a stale one may take the form the key function gives it now (the CHECK refuses it any other update).
+    IF OLD.origin = 'person' AND (NEW.tier IS DISTINCT FROM OLD.tier OR NEW.market IS DISTINCT FROM OLD.market
+            OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids
+            OR (NEW.brand_key IS DISTINCT FROM OLD.brand_key
+                AND NEW.brand_key IS DISTINCT FROM public.seller_brand_key(OLD.brand_key))) THEN
+        RAISE EXCEPTION 'a person''s seller admission keeps its key, tier and merchant ids: withdraw it and write a new one'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_live_record_kept';
+    END IF;
     IF OLD.origin <> 'person' THEN
         IF NEW.decided_at IS DISTINCT FROM OLD.decided_at OR NEW.created_at IS DISTINCT FROM OLD.created_at
                 OR NEW.decision_token_sha256 IS DISTINCT FROM OLD.decision_token_sha256
@@ -432,20 +381,24 @@ BEGIN
                 RAISE EXCEPTION 'an agent row''s stage and expiry move only from live to full, in the full checks'
                     USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_stage_once';
             END IF;
-            IF OLD.decided_at > CURRENT_TIMESTAMP + interval '5 minutes' THEN
-                RAISE EXCEPTION 'an agent row written while the server''s clock was ahead gets no longer life: it lapses'
+            IF OLD.decided_at > clock_timestamp() + interval '5 minutes' THEN
+                RAISE EXCEPTION 'an agent row decided ahead of the server''s clock gets no longer life: it lapses'
                     USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_decided_ahead';
+            END IF;
+            IF OLD.expires_at <= clock_timestamp() THEN
+                RAISE EXCEPTION 'an expired agent row gets no longer life: it lapses'
+                    USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_expired_stays';
             END IF;
             -- The longer life is given only while the seller is not stopped, as the admission itself was.
             PERFORM public.seller_admission_refuse_agent(NEW.selling_domain, NEW.brand_key, NEW.market);
         END IF;
-        IF NEW.withdrawn_by = 'agent:expired' AND OLD.withdrawn_at IS NULL
-                AND (OLD.held_at IS NOT NULL OR (OLD.expires_at > CURRENT_TIMESTAMP
-                     AND OLD.decided_at <= CURRENT_TIMESTAMP + interval '5 minutes')) THEN
+        IF NEW.withdrawn_by = 'agent:expired' AND OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL
+                AND (OLD.held_at IS NOT NULL OR (OLD.expires_at > clock_timestamp()
+                     AND OLD.decided_at <= clock_timestamp() + interval '5 minutes')) THEN
             RAISE EXCEPTION 'only an expired, unheld agent row lapses'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
         END IF;
-    ELSIF NEW.withdrawn_by = 'agent:expired' AND OLD.withdrawn_at IS NULL THEN
+    ELSIF NEW.withdrawn_by = 'agent:expired' AND OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL THEN
         RAISE EXCEPTION 'only an expired, unheld agent row lapses'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
     END IF;
@@ -487,6 +440,11 @@ BEGIN
         RAISE EXCEPTION 'an exclusion is never held: it already stops the seller, and lifting it would lift the hold'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_no_hold_on_excluded';
     END IF;
+    IF NEW.withdrawn_at IS NULL
+            AND coalesce(NEW.withdrawn_by, NEW.withdraw_reason, NEW.withdraw_owner_go_ref) IS NOT NULL THEN
+        RAISE EXCEPTION 'a withdrawal''s words are written with its time or not at all'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_whole';
+    END IF;
     IF NEW.withdrawn_at IS NOT NULL AND NEW.withdrawn_by = 'agent:expired' THEN
         RAISE EXCEPTION 'only an expired, unheld agent row lapses'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
@@ -518,9 +476,15 @@ BEGIN
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_inserted_live';
         END IF;
         -- The wall clock itself, never the seller's ordering clock, which may be ahead of it: these are a life. The expiry
-        -- keeps the TTL the writer asked for (relative to its transaction's start).
+        -- keeps the TTL the writer asked for (relative to its transaction's start), counted in UTC: in the session's zone
+        -- "1 day" is 23 or 25 hours across a clock change.
         v_now := clock_timestamp();
-        NEW.expires_at := v_now + (NEW.expires_at - CURRENT_TIMESTAMP);
+        IF NOT isfinite(NEW.expires_at) THEN
+            RAISE EXCEPTION 'an agent row''s expiry is a moment'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'ck_seller_admissions_origin_agent_expiry';
+        END IF;
+        NEW.expires_at := (v_now AT TIME ZONE 'UTC' + (NEW.expires_at AT TIME ZONE 'UTC' - CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))
+            AT TIME ZONE 'UTC';
         NEW.decided_at := v_now;
         NEW.created_at := v_now;
         PERFORM public.seller_admission_refuse_agent(NEW.selling_domain, NEW.brand_key, NEW.market);
@@ -546,7 +510,8 @@ $fn$;
 --   6 served          a live, unexpired, unheld record covering the key has a served tier, and, when a covering
 --                     record was withdrawn in a way that stays down, it is a PERSON's and was decided, and written, AFTER the latest such withdrawal
 --                     (only a served-tier decision undoes a withdrawal; a later non-served row does not, and an
---                     older served row does not)                                     (true,  its tier, 'served_tier')
+--                     older served row does not). Looked up by merchant id, a withdrawal of ANOTHER selling domain is
+--                     undone by no record: their times are not ordered                                     (true,  its tier, 'served_tier')
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
 --                                                                                     (false, the withdrawn record's tier, 'withdrawn')
 --   8 whole seller    a record of another brand or market of the same domain is held, or withdrawn in a way that
@@ -637,11 +602,18 @@ BEGIN
     FROM public.seller_admissions a
     WHERE a.withdrawn_at IS NULL AND a.held_at IS NULL
       AND (a.origin = 'person' OR (v_block_id IS NULL AND v_withdrawn IS NULL
-           -- Written while the server's clock was ahead: its life is not real.
-           AND a.decided_at <= CURRENT_TIMESTAMP + interval '5 minutes'))
+           -- Decided ahead of the server's clock: its life is not real. The statement's time (this function is STABLE).
+           AND a.decided_at <= statement_timestamp() + interval '5 minutes'))
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
-      AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
+      AND (a.expires_at IS NULL OR a.expires_at > statement_timestamp())
       AND (v_withdrawn IS NULL OR least(a.decided_at, a.created_at) > v_withdrawn)
+      -- By merchant id, records of several sellers answer, and two sellers' clocks are not ordered: another seller's
+      -- covering withdrawal that stays down is never undone by this record, whatever the times.
+      AND (v_domain IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM public.seller_admissions w
+          WHERE w.withdrawn_at IS NOT NULL AND public.seller_admission_withdrawal_stays_down(w.tier, w.withdrawn_by)
+            AND w.selling_domain <> a.selling_domain AND v_merchant = ANY (w.covered_merchant_ids)
+            AND w.brand_key IN (v_brand, '*') AND w.market IN (v_market, '*')))
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')
@@ -671,29 +643,39 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
     SELECT d.show, d.tier, d.reason FROM public.seller_may_show_detail(p_selling_domain, p_brand_key, p_market, p_merchant_id) d
 $fn$;
 
--- ── the clears' table and every trigger, in one statement ────────────────────────────────────────────────
+-- ── the columns, the CHECKs, the indexes, the clears' table and every trigger, in one statement ─────────────
 -- All of it is there or none of it is, under the runner, a gated one-off and plain psql -f without -1 or ON_ERROR_STOP
--- alike: a caller that goes on past the refusal has no trigger and no table of 304's, and the writer's attestation asks for
--- them. A table of this name that was there already is compared with the one made here and refused when it is another:
--- what it is, its columns, key, constraints, triggers and rules. Its CHECKs are dropped and made again, not compared: they
--- print with other parentheses after a restore.
+-- alike: a caller that goes on past a refusal has nothing of 304's but functions, and the writer's attestation asks for the
+-- triggers. What was there already under a name of ours is compared with what is made here and refused when it is another:
+-- the clears' table (kind, persistence, row security, rules, parents and children, owner, columns with their types, defaults
+-- and collation, key, constraints, indexes, triggers), 304's six columns and the two indexes. Its CHECKs are dropped and made
+-- again, not compared: they print with other parentheses after a restore.
+-- NOT compared: replica identity, the sequence's settings, policies (they do nothing without row security), grants,
+-- storage, statistics and comments; and of seller_admissions itself, which is 303's: its other triggers, rules, row
+-- security and persistence (the attestation asks for row security).
 DO $clears$
 DECLARE
     session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
     session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
     session_quoting CONSTANT pg_catalog.text := pg_catalog.current_setting('quote_all_identifiers');
     was_there pg_catalog.bool;
+    key_index CONSTANT pg_catalog.text := 'CREATE INDEX ix_seller_admissions_key ON public.seller_admissions USING btree (selling_domain, brand_key, market)';
+    clears_index CONSTANT pg_catalog.text := 'CREATE INDEX ix_seller_admission_clears_domain ON public.seller_admission_seller_clears USING btree (selling_domain, cleared_at)';
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
     PERFORM pg_catalog.set_config('quote_all_identifiers', 'off', true);  -- the types below are read as printed
     PERFORM pg_advisory_xact_lock(304, 1);  -- two first runs at once
-    was_there := EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.relname = 'seller_admission_seller_clears'
-                         AND c.relnamespace = to_regnamespace('public'));
+    was_there := to_regclass('public.seller_admission_seller_clears') IS NOT NULL;  -- what is there now, at any isolation
     IF was_there AND NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_class c
         WHERE c.oid = to_regclass('public.seller_admission_seller_clears') AND c.relkind = 'r' AND c.relpersistence = 'p'
-          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relhasrules AND NOT c.relispartition
+          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relispartition
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid)
+          AND c.relowner IN ((SELECT o.oid FROM pg_catalog.pg_roles o WHERE o.rolname = current_user),
+                             (SELECT a.relowner FROM pg_catalog.pg_class a WHERE a.oid = to_regclass('public.seller_admissions')))
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
+                          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND l.collname <> 'default')
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
           AND (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::text,
                                            coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), a.attidentity::text,
@@ -703,7 +685,11 @@ BEGIN
                WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
             = 'id bigint true nextval(''seller_admission_seller_clears_id_seq''::regclass)  , selling_domain text true -  , cleared_by text true -  , cleared_by_email text true -  , reason text true -  , owner_go_ref text true -  , record_ids bigint[] true -  , cleared_at timestamp with time zone true CURRENT_TIMESTAMP  '
           AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p'
-                      AND k.conname = 'seller_admission_seller_clears_pkey' AND k.conkey = ARRAY[1::int2])
+                      AND k.conname = 'seller_admission_seller_clears_pkey' AND k.conkey = ARRAY[1::int2]
+                      AND NOT k.condeferrable)
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = c.oid
+                          AND (NOT i.indisvalid OR i.indnatts <> i.indnkeyatts OR NOT (i.indisprimary
+                               OR pg_get_indexdef(i.indexrelid) = clears_index)))
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype NOT IN ('p', 'n')
                           AND NOT (k.contype = 'c' AND k.conname IN (
                               'ck_seller_admission_clears_by', 'ck_seller_admission_clears_email',
@@ -714,6 +700,96 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'migration 304: a table public.seller_admission_seller_clears that is not this one is already there';
     END IF;
+
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS origin pg_catalog.text NOT NULL DEFAULT 'person';
+    ALTER TABLE public.seller_admissions ALTER COLUMN origin DROP DEFAULT;
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS checks_stage pg_catalog.text;
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_at pg_catalog.timestamptz;
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_by pg_catalog.text;
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS held_reason pg_catalog.text;
+    ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 pg_catalog.text;
+    IF (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::text,
+                                    coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), a.attidentity::text, a.attgenerated::text,
+                                    l.collname), ', ' ORDER BY a.attname)
+        FROM pg_catalog.pg_attribute a
+        LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        LEFT JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
+        WHERE a.attrelid = to_regclass('public.seller_admissions') AND a.attnum > 0 AND NOT a.attisdropped
+          AND a.attname IN ('origin', 'checks_stage', 'held_at', 'held_by', 'held_reason', 'decision_token_sha256'))
+        IS DISTINCT FROM 'checks_stage text false -   default, decision_token_sha256 text false -   default, held_at timestamp with time zone false -  , held_by text false -   default, held_reason text false -   default, origin text true -   default' THEN
+        RAISE EXCEPTION 'migration 304: a column of seller_admissions that is not this one is already there';
+    END IF;
+
+    -- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin
+        CHECK (origin IN ('person', 'lane_request', 'coverage_gap_check'));
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_tier;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_tier
+        CHECK (origin = 'person' OR tier = 'verified_retailer');
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_brand;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_brand
+        CHECK (origin = 'person' OR brand_key <> '*');
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_one_market;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_one_market
+        CHECK (origin = 'person' OR market ~ '^[A-Z]{2}$');
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_person;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_person
+        CHECK (origin = 'person' OR (owner_go_ref IS NULL AND reviewer IS NULL));
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_no_merchant_ids;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_no_merchant_ids
+        CHECK (origin = 'person' OR covered_merchant_ids = '{}');
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided
+        CHECK (origin = 'person' OR decided_at IS NOT NULL);
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_decided_at_creation;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_decided_at_creation
+        CHECK (origin = 'person' OR decided_at <= created_at + interval '1 minute');
+
+    -- AGENT_ADMISSION_MAX_TTL: interval '720 hours' (30 days), in HOURS: a timestamptz plus '30 days' is calendar days in
+    -- the session's time zone, which across a spring-forward is 719 hours and would refuse the writer's 2592000 seconds.
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_expiry;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_expiry
+        CHECK (origin = 'person' OR (
+            expires_at IS NOT NULL AND expires_at > decided_at AND expires_at <= decided_at + interval '720 hours'));
+
+    -- LIVE_STAGE_TTL: interval '24 hours' (hours, not '1 day', for the same reason).
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_live_expiry;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_live_expiry
+        CHECK (origin = 'person' OR checks_stage IS DISTINCT FROM 'live'
+            OR expires_at <= decided_at + interval '24 hours');
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_checks_stage;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_checks_stage
+        CHECK ((origin = 'person' AND checks_stage IS NULL)
+            OR (origin <> 'person' AND checks_stage IS NOT NULL AND checks_stage IN ('live', 'full')));
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_decision_token;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_decision_token
+        CHECK (decision_token_sha256 IS NULL
+            OR (origin <> 'person' AND decision_token_sha256 ~ '^[0-9a-f]{64}$'));
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_origin_agent_evidence;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_origin_agent_evidence
+        CHECK (origin = 'person' OR public.seller_admission_agent_evidence_ok(evidence)) NOT VALID;
+    -- NOT VALID because it calls a function: every write is still checked, and a restore loads the rows first and adds it
+    -- after, so one row a later function change would refuse never costs the whole table.
+
+    ALTER TABLE public.seller_admissions DROP CONSTRAINT IF EXISTS ck_seller_admissions_held_complete;
+    ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_held_complete
+        CHECK ((held_at IS NULL AND held_by IS NULL AND held_reason IS NULL)
+            OR (held_at IS NOT NULL AND held_by IS NOT NULL AND held_reason IS NOT NULL));
+
+    -- The key lookups below: every row of one selling domain, live or not.
+    CREATE INDEX IF NOT EXISTS ix_seller_admissions_key
+        ON public.seller_admissions (selling_domain, brand_key, market);
 
     CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
         id BIGSERIAL PRIMARY KEY,
@@ -751,6 +827,12 @@ BEGIN
             CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
     CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
         ON public.seller_admission_seller_clears (selling_domain, cleared_at);
+    IF (SELECT string_agg(pg_get_indexdef(i.indexrelid), ' ' ORDER BY pg_get_indexdef(i.indexrelid)) FROM pg_catalog.pg_index i
+        WHERE i.indexrelid IN (to_regclass('public.ix_seller_admissions_key'),
+                               to_regclass('public.ix_seller_admission_clears_domain')) AND i.indisvalid)
+        IS DISTINCT FROM concat_ws(' ', clears_index, key_index) THEN
+        RAISE EXCEPTION 'migration 304: an index of ours that is not this one is already there';
+    END IF;
 
     DROP TRIGGER IF EXISTS seller_admission_clears_guard_row ON public.seller_admission_seller_clears;
     CREATE TRIGGER seller_admission_clears_guard_row
