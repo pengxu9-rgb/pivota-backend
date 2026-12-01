@@ -946,17 +946,21 @@ async def test_the_attestation_is_asked_at_first_use_and_then_only_when_it_is_fi
         assert sum(asked) == times, at
     clock[0] = 1310.0
     assert aa.attestation_payload() == {"attested": True, "failed": [], "age_seconds": 10}
-    # A failed answer is cached for as long, and one that passes later ends it.
+    # A failed answer is kept for 30 seconds only, and one that passes later ends it.
     await writes.execute(f"{_T} DISABLE TRIGGER seller_admissions_guard_insert")
     clock[0] = 1600.0
     await _unattested("guards_are_on")
-    await writes.execute(f"{_T} ENABLE TRIGGER seller_admissions_guard_insert")
+    clock[0] = 1630.0
     await _unattested("guards_are_on")
-    assert sum(asked) == 3
-    assert aa.attestation_payload() == {"attested": False, "failed": ["guards_are_on"], "age_seconds": 0}
-    clock[0] = 1900.0
+    assert sum(asked) == 4  # still failing: asked again after 30 seconds
+    await writes.execute(f"{_T} ENABLE TRIGGER seller_admissions_guard_insert")
+    clock[0] = 1659.9
+    await _unattested("guards_are_on")
+    assert sum(asked) == 4
+    assert aa.attestation_payload() == {"attested": False, "failed": ["guards_are_on"], "age_seconds": 29}
+    clock[0] = 1660.0
     await live(mode="report")
-    assert sum(asked) == 4 and aa.attestation_payload()["attested"] is True
+    assert sum(asked) == 5 and aa.attestation_payload()["attested"] is True
 
 
 async def test_an_attestation_that_could_not_be_read_is_no_decision_and_is_not_kept(writes, monkeypatch):

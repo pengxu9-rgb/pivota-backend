@@ -536,6 +536,8 @@ _PIN_PATH_SQL = "SELECT pg_catalog.set_config('search_path', 'pg_catalog, public
 # transaction, cached); a failed answer is 503 record_unattested until a later one passes. Not "the seller has a row" and
 # not "the table is empty": a lifted exclusion, a lapsed row and a first-met seller are legitimate 'no_served_tier's.
 ATTEST_TTL_SECONDS = 300.0
+#: A failed answer is asked again sooner: 304 applied just after a deploy must not stay 503 for five minutes.
+ATTEST_FAILED_TTL_SECONDS = 30.0
 _ATTEST_SQL = """
 SELECT (
     SELECT count(*) = 2 FROM pg_catalog.pg_class c
@@ -732,10 +734,11 @@ class PostgresStore:
                        int(r["record_id"]) if r["record_id"] is not None else None, r["origin"])
 
     async def attested(self) -> None:
-        """The cached attestation, asked again when it is ATTEST_TTL_SECONDS old. An unreadable one is not cached."""
+        """The cached attestation, asked again when it is ATTEST_TTL_SECONDS old (a failed one ATTEST_FAILED_TTL_SECONDS). An unreadable one is not cached."""
         global _attestation
         self._require_postgres()
-        if _attestation is None or time.monotonic() - _attestation[0] >= ATTEST_TTL_SECONDS:
+        ttl = ATTEST_FAILED_TTL_SECONDS if _attestation is not None and _attestation[1] else ATTEST_TTL_SECONDS
+        if _attestation is None or time.monotonic() - _attestation[0] >= ttl:
             try:
                 async with database.transaction():
                     await database.fetch_val(_PIN_PATH_SQL)
