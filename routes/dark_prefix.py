@@ -1,6 +1,6 @@
-"""A surface that is off does not show that it exists: every request under its prefix gets an absent path's 404 before
-routing, body parsing and authentication, so no 405 (wrong method) or 400 (bad body) gives it away. Pure ASGI; OPTIONS
-passes, as in RegistryDarkMiddleware. It reads no body and writes nothing."""
+"""A surface that is off does not show that it exists: every request under its prefix but OPTIONS gets an absent path's
+404 before routing, body parsing and authentication, so no 405 (wrong method) or 400 (bad body) gives it away. Pure ASGI;
+OPTIONS passes, as in RegistryDarkMiddleware (main.py's outer CORS function answers it for every path alike). It reads no body and writes nothing."""
 
 from __future__ import annotations
 

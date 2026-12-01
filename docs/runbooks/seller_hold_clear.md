@@ -31,7 +31,9 @@ What it does not do:
 7. The controller unsets `SELLER_HOLD_CLEAR_WRITE` the same day, whether or not step 5 worked, and checks that the route
    answers 404 again, to a GET as well as a POST. It is never left on between clears.
 
-There is no undo. To stop the seller again, withdraw one of its live records, or write a new person record that is held. A
+There is no undo. To stop the seller again, withdraw one of its live records that is not an exclusion (withdrawing an
+exclusion lifts it and stops nothing), or write a new person record that is held. At READ COMMITTED, which is what psql and
+the app use: the database refuses a hold or a withdrawal at any other level. A held record keeps its key and tier. A
 record that is already withdrawn cannot be held (the database refuses it: it would stop nothing), and one already held
 cannot be held again.
 

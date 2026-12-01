@@ -41,13 +41,14 @@ FROM public.seller_admissions a WHERE a.id = ANY(CAST(:ids AS BIGINT[]))
 _CLEAR_SQL = """
 INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, reason, owner_go_ref, record_ids)
 VALUES (:d, :by, :email, :reason, :go, CAST(:ids AS BIGINT[]))
-RETURNING id, cleared_at
+RETURNING id, CAST(cleared_at AS TEXT) AS cleared_at
 """
 
 #: A message a person can look up: an https link to it, or its UTC minute and where it is. Printable ASCII only. The table's
 #: CHECK says the same; owner_go_is_a_message also asks that the minute is a real one and not in the future.
 OWNER_GO_REF = re.compile(r"(?=.{18,480}\Z)(?:https://[!-~]+|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z [!-~]{2}[ -~]*)")
 MIN_REASON = 20
+MAX_REASON = 2000
 ACTOR = re.compile(r"[!-~]{1,200}")
 EMAIL = re.compile(r"(?=.{3,320}\Z)[!-~]+@[!-~]+")
 #: Subjects and emails a token can carry that are not a person (utils.auth).
@@ -66,7 +67,10 @@ def reason_is_typed(reason: str) -> bool:
         return False
     text = " ".join(unicodedata.normalize("NFKC", reason).split())
     words = re.findall(r"[^\W\d_]{2,}", text.lower())
-    return len(text) >= MIN_REASON and len(set(words)) >= 4 and not _FILLER.search(text)
+    # Both lengths: the table's CHECK measures what was typed (a ligature can be one character typed and many words read).
+    typed = len(reason.strip(" "))
+    return (MIN_REASON <= typed <= MAX_REASON and len(text) >= MIN_REASON and len(set(words)) >= 4
+            and not _FILLER.search(text))
 
 
 def owner_go_is_a_message(ref: str) -> bool:
@@ -116,6 +120,6 @@ async def clear_seller(*, host: str, reason: str, owner_go_ref: str, record_ids:
         made = dict(await database.fetch_one(
             _CLEAR_SQL, {"d": domain, "by": actor, "email": actor_email, "reason": reason, "go": owner_go_ref,
                          "ids": standing}))
-    return {"clear_id": int(made["id"]), "selling_domain": domain, "cleared_at": made["cleared_at"].isoformat(),
+    return {"clear_id": int(made["id"]), "selling_domain": domain, "cleared_at": made["cleared_at"],
             "record_ids": standing, "held_records": int(kinds["held"]), "withdrawn_records": int(kinds["withdrawn"]),
             "cleared_by": actor}

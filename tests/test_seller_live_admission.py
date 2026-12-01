@@ -1206,6 +1206,40 @@ async def test_the_mode_read_says_404_when_the_switch_goes_off_after_the_depende
 
 
 @pytest.mark.parametrize("path,body", [(route.LIVE_PATH, live_body), (route.FULL_PATH, full_body)], ids=["live", "full"])
+async def test_an_unknown_members_name_is_not_echoed(client, monkeypatch, caplog, path, body):
+    _untouchable(monkeypatch)
+    monkeypatch.setenv(aa.SWITCH, "on")
+    caplog.set_level("DEBUG")
+    inner = "door_facts" if "door_facts" in body() else "full_checks"
+    for payload in ({**body(), "secret@mail.test typed sentence": 1},
+                    {**body(), inner: {**body()[inner], "secret@mail.test typed sentence": 1}}):
+        res = await post(client, path, payload)
+        assert res.status_code == 400 and "extra_forbidden" in res.text
+        assert "typed sentence" not in res.text and "typed sentence" not in caplog.text
+
+
+@pytest.mark.parametrize("length", ["\u00b2", "9" * 4301, "9" * 10, "-1", "1e3", " "])
+async def test_a_strange_content_length_is_no_fault(monkeypatch, length):
+    """Read straight from the header: a superscript two is a digit to str.isdigit and no number to int()."""
+    from starlette.requests import Request as Req
+
+    async def yes(_key):
+        return True
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(live_body()).encode(), "more_body": False}
+
+    monkeypatch.setattr(route.agent_auth, "_is_service_caller", yes)
+    req = Req({"type": "http", "method": "POST", "path": route.LIVE_PATH, "query_string": b"",
+               "headers": [(b"content-length", length.encode("latin-1"))]}, receive)
+    got = await route._guarded_body(req, route.LiveAdmissionBody)
+    if length.startswith("9"):
+        assert got.status_code == 413
+    else:
+        assert isinstance(got, route.LiveAdmissionBody)
+
+
+@pytest.mark.parametrize("path,body", [(route.LIVE_PATH, live_body), (route.FULL_PATH, full_body)], ids=["live", "full"])
 async def test_an_explicit_null_is_not_the_same_as_requiring_nothing(client, monkeypatch, path, body):
     _untouchable(monkeypatch)
     monkeypatch.setenv(aa.SWITCH, "on")

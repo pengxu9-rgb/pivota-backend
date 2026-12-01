@@ -11,8 +11,9 @@ DIAL: SELLER_HOLD_CLEAR_WRITE, default off, read per request; off, SellerHoldCle
 request under the prefix an absent path's 404, whatever its method and body. AUTH: an admin or super_admin sign-in JWT, so
 the record names a person; never a shared admin key. The body is read only after the sign-in.
 
-Nothing typed, and no token field but the subject of a made clear, is logged: a failure logs the exception's type only
-(a database error prints the whole row).
+Nothing typed and nothing of the token is logged or echoed (a subject is an email for most sign-ins): a made clear logs its
+id, a failure the exception's type only (a database error prints the whole row), and a bad body answers the names of the
+fields this route knows.
 """
 
 from __future__ import annotations
@@ -34,7 +35,8 @@ logger = logging.getLogger(__name__)
 
 FLAG = "SELLER_HOLD_CLEAR_WRITE"
 PREFIX = "/admin/seller-holds"
-MAX_REQUEST_BYTES = 16384
+MAX_REQUEST_BYTES = 131072
+MAX_RECORD_IDS = 5000
 
 
 def write_enabled() -> bool:
@@ -62,7 +64,7 @@ class ClearRequest(BaseModel):
     domain: StrictStr = Field(..., min_length=1, max_length=2048)
     reason: StrictStr = Field(..., min_length=3, max_length=2000)
     owner_go_ref: StrictStr = Field(..., min_length=1, max_length=500)
-    record_ids: List[StrictInt] = Field(..., min_length=1, max_length=500)
+    record_ids: List[StrictInt] = Field(..., min_length=1, max_length=MAX_RECORD_IDS)
 
     @field_validator("reason", "owner_go_ref")
     @classmethod
@@ -108,7 +110,8 @@ async def clear_seller_hold(request: Request, current_user: Dict[str, Any] = Dep
         return _refused(413, "payload_too_large")
     except ValidationError as error:  # before ValueError, which it is
         return _refused(422, "invalid_body", fields=[
-            {"loc": ".".join(str(p) for p in e.get("loc") or ()), "type": str(e.get("type") or "")}
+            {"loc": ".".join(str(p) for p in e.get("loc") or () if isinstance(p, int) or p in ClearRequest.model_fields),
+             "type": str(e.get("type") or "")}
             for e in error.errors(include_url=False, include_input=False, include_context=False)])
     except (ValueError, RecursionError):
         return _refused(422, "invalid_body", fields=[])
@@ -121,5 +124,5 @@ async def clear_seller_hold(request: Request, current_user: Dict[str, Any] = Dep
     except Exception as exc:  # noqa: BLE001 - never its text: a database error carries the row
         logger.error("seller hold clear failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="seller holds are unavailable; retry shortly") from None
-    logger.info("seller hold cleared: record %s by %s", result["clear_id"], actor)
+    logger.info("seller hold cleared: record %s", result["clear_id"])
     return result

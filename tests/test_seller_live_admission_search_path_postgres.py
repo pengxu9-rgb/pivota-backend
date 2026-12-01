@@ -654,6 +654,47 @@ async def test_no_fragment_of_the_down_file_drops_anything_by_itself(src):
     assert _columns_and_guards(DOWN) == ("2", "2")
 
 
+@pytest.mark.parametrize("ddl", [
+    "CREATE TABLE public.seller_admission_seller_clears (id bigint)",
+    "CREATE TABLE public.seller_admission_seller_clears (id bigserial primary key, selling_domain text not null, "
+    "cleared_by text not null, cleared_by_email text not null, reason text not null, owner_go_ref text not null, "
+    "record_ids bigint[] not null, cleared_at timestamptz not null)",
+    "ALTER_NULLABLE", "ALTER_TYPE", "ALTER_EXTRA", "ALTER_NO_CHECK", "ALTER_NOT_VALID"])
+def test_304_refuses_a_clears_table_that_is_not_the_one_it_makes(src, ddl):
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    t = "ALTER TABLE public.seller_admission_seller_clears "
+    if ddl.startswith("ALTER_"):
+        _must(DOWN, "-1", "-f", str(_M304))
+        _must(DOWN, "-c", {"ALTER_NULLABLE": t + "ALTER COLUMN reason DROP NOT NULL",
+                           "ALTER_TYPE": t + "ALTER COLUMN owner_go_ref TYPE varchar(480)",
+                           "ALTER_EXTRA": t + "ADD COLUMN extra text",
+                           "ALTER_NO_CHECK": t + "DROP CONSTRAINT ck_seller_admission_clears_go",
+                           "ALTER_NOT_VALID": t + "DROP CONSTRAINT ck_seller_admission_clears_go, ADD CONSTRAINT "
+                                                  "ck_seller_admission_clears_go CHECK (true) NOT VALID"}[ddl])
+    else:
+        _must(DOWN, "-c", ddl)
+    code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
+    assert code != 0 and "that is not this one is already there" in err, err
+
+
+@pytest.mark.parametrize("settings", [{}, {"search_path": "pg_catalog", "lock_timeout": "7s", "row_security": "off"}])
+async def test_the_down_file_puts_the_callers_settings_back(src, settings):
+    _build_bare(DOWN)
+    conn = await asyncpg.connect(_url(DOWN))
+    try:
+        async with conn.transaction():
+            for name, value in settings.items():
+                await conn.execute("SELECT set_config($1, $2, true)", name, value)
+            before = [await conn.fetchval("SELECT current_setting($1)", n) for n in ("search_path", "lock_timeout", "row_security")]
+            await conn.execute(_M304_DOWN.read_text("utf-8"))
+            assert [await conn.fetchval("SELECT current_setting($1)", n)
+                    for n in ("search_path", "lock_timeout", "row_security")] == before
+    finally:
+        await conn.close()
+    assert _columns_and_guards(DOWN) == ("0", "0")
+
+
 async def _wait_until(conn, what: str) -> None:
     import asyncio
 

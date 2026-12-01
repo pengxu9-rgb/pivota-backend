@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -148,7 +149,9 @@ def _answer(status: int, content: Dict[str, Any]) -> JSONResponse:
 def _invalid_fields(error: ValidationError) -> List[Dict[str, str]]:
     """The failing members' locations and error types: never their values."""
     return [
-        {"loc": ".".join(str(part) for part in err.get("loc") or ()), "type": str(err.get("type") or "")}
+        # An unknown member's name is the caller's text: the location stops before it.
+        {"loc": ".".join(str(part) for part in (err.get("loc") or ())[:-1 if err.get("type") == "extra_forbidden" else None]),
+         "type": str(err.get("type") or "")}
         for err in error.errors(include_url=False, include_input=False, include_context=False)
     ]
 
@@ -171,7 +174,7 @@ async def _guarded_body(request: Request, model: type) -> Any:
     if not await agent_auth._is_service_caller(agent_auth.request_api_key(request)):
         return _answer(403, {"error": "service_caller_required"})
     declared = (request.headers.get("content-length") or "").strip()
-    if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+    if re.fullmatch(r"[0-9]+", declared) and (len(declared) > 9 or int(declared) > MAX_REQUEST_BYTES):
         return _answer(413, {"error": "payload_too_large"})
     try:
         raw = await _read_capped(request)

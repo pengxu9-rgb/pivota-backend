@@ -14,11 +14,12 @@
 --   * one brand and one market: never the wildcard brand, never the wildcard market;
 --   * no reviewer and no owner's go: an agent is neither;
 --   * decided_at and created_at are the database's WALL clock (clock_timestamp(), not the transaction's start) at the
---     insert, read after the advisory lock below is held (for every row: created_at always, and decided_at when the
---     writer left it NULL or the transaction's start) (the insert trigger sets both; a value the writer sends is
+--     insert, read after the advisory lock below is held (the insert trigger sets both; a value the writer sends is
 --     replaced, and the expiry is moved with them so its TTL is kept), and neither ever changes afterwards;
---     decided_at <= created_at + 1 minute. A withdrawal's withdrawn_at is the same wall clock, read under the same
---     lock, so an agent row that committed before a withdrawal can never read as decided after it;
+--     decided_at <= created_at + 1 minute. A PERSON row's created_at, and its decided_at when left NULL or the
+--     transaction's start, are the seller's ordering clock instead (seller_admission_clock: the wall clock, and later than
+--     everything of the seller already there), as are every held_at, withdrawn_at and cleared_at. created_at never changes
+--     on any row;
 --   * no covered merchant ids (an agent row names a selling domain only);
 --   * an expiry after decided_at and no later than decided_at + 24 hours while checks_stage = 'live', and no later
 --     than decided_at + 720 hours (30 days) once 'full'. The 720 hours is services.seller_admission.agent_admission
@@ -41,7 +42,8 @@
 -- covered merchant ids (the key of a seller with no domain),
 -- so moving a withdrawn row's key cannot let a refused agent insert through. A WITHDRAWN ROW IS NEVER HELD: a hold on it
 -- would stop nothing, so it is refused. A hold's held_at is the wall clock under the
--- lock too, so a hold that began before a person's clear and commits after it still stops the seller.
+-- lock too, so a hold that began before a person's clear and commits after it still stops the seller. A HELD ROW KEEPS ITS
+-- KEY AND TIER, and an exclusion is never held (lifting it would lift the hold).
 --
 -- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
 -- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
@@ -51,7 +53,7 @@
 -- still insert. The insert takes a transaction advisory lock on the selling domain, and so does an update that sets
 -- withdrawn_at or held_at, so a withdrawal and an agent insert for the same seller are never decided on each other's
 -- stale view. The lock key is namespaced: hashtextextended('seller_admission:' || selling_domain, 0). An agent row is
--- written, and a seller cleared, at READ COMMITTED only. The three times are each later than every one already there
+-- written, a record held or withdrawn, and a seller cleared, at READ COMMITTED only. The three times are each later than every one already there
 -- (seller_admission_clock).
 --
 -- AN AGENT WRITER NEVER TOUCHES A PERSON'S ROW: every statement the writer sends says origin <> 'person'. As
@@ -185,7 +187,7 @@ $fn$;
 -- withdrawn stays down for agents in EVERY market, for good: only a person's record serves it, market by market (owner,
 -- 2026-12-01: "brand-wide"). A record of every brand ('*') stays down in its own market only, or no clear could free
 -- anything. Another spelling that gives another key is another key and comes back. A hold or withdrawal AFTER the clear stops the whole seller
--- again, and replacing a person's record is a withdrawal too. Append only: a clear is never edited or deleted. cleared_at is the wall clock under the seller's lock, as
+-- again, and replacing a person's record is a withdrawal too. Append only: a clear is never edited or deleted. cleared_at is the seller's clock under its lock, as
 -- held_at and withdrawn_at are, so the three are ordered.
 CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
     id BIGSERIAL PRIMARY KEY,
@@ -205,25 +207,49 @@ CREATE TABLE IF NOT EXISTS public.seller_admission_seller_clears (
     record_ids BIGINT[] NOT NULL CONSTRAINT ck_seller_admission_clears_records CHECK (cardinality(record_ids) > 0),
     cleared_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+-- A table of this name that was there already and is not this one: refused, not adopted. (CHECK texts are not compared:
+-- they print with other parentheses after a restore.)
+DO $shape$
+BEGIN
+    IF (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+                                                          a.attnotnull::pg_catalog.text), ', ' ORDER BY a.attnum)
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admission_seller_clears')::pg_catalog.oid
+          AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped)
+       OPERATOR(pg_catalog.<>) 'id bigint true, selling_domain text true, cleared_by text true, cleared_by_email text true, reason text true, owner_go_ref text true, record_ids bigint[] true, cleared_at timestamp with time zone true'
+       OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c
+           WHERE c.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('public.seller_admission_seller_clears')::pg_catalog.oid
+             AND c.contype OPERATOR(pg_catalog.=) 'c' AND c.convalidated
+             AND c.conname OPERATOR(pg_catalog.=) ANY (ARRAY['ck_seller_admission_clears_by', 'ck_seller_admission_clears_email',
+                 'ck_seller_admission_clears_reason', 'ck_seller_admission_clears_go',
+                 'ck_seller_admission_clears_records']::pg_catalog.name[])) OPERATOR(pg_catalog.<>) 5 THEN
+        RAISE EXCEPTION 'migration 304: a table public.seller_admission_seller_clears that is not this one is already there';
+    END IF;
+END
+$shape$;
 ALTER TABLE public.seller_admission_seller_clears DROP CONSTRAINT IF EXISTS ck_seller_admission_clears_domain;
 ALTER TABLE public.seller_admission_seller_clears ADD CONSTRAINT ck_seller_admission_clears_domain
     CHECK (selling_domain IS NOT DISTINCT FROM public.seller_registrable_domain(selling_domain)) NOT VALID;
 CREATE INDEX IF NOT EXISTS ix_seller_admission_clears_domain
     ON public.seller_admission_seller_clears (selling_domain, cleared_at);
 
--- The time of a seller's next hold, withdrawal, record or clear, asked under the seller's lock: the wall clock, and always
--- later than every hold, withdrawal and clear of the seller already there, so two of them are never at one moment and a
--- server clock that steps back (a failover) cannot put a new hold behind an old clear. VOLATILE: it must see what was
+-- The time of a seller's next hold, withdrawal, person's record or clear, asked under the seller's lock: the wall clock, and
+-- always later than every record, hold, withdrawal and clear of the seller already there, so two of them are never at one
+-- moment and a server clock that steps back (a failover) cannot put a new hold behind an old clear, or a withdrawal before
+-- the decision it undoes. It ORDERS a seller's events and is never a life: an agent row's times and expiry are the wall clock
+-- itself, or one time in the future would make a 24 hour row live until then. (At the last moments a timestamp can hold, one
+-- microsecond is not added: a tie still stops.) VOLATILE: it must see what was
 -- committed while the lock was waited for.
 CREATE OR REPLACE FUNCTION public.seller_admission_clock(p_selling_domain text) RETURNS timestamptz
 LANGUAGE sql VOLATILE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
-    SELECT greatest(
-        clock_timestamp(),
-        (SELECT max(greatest(a.held_at, a.withdrawn_at)) FROM public.seller_admissions a
-         WHERE a.selling_domain = p_selling_domain) + interval '1 microsecond',
+    SELECT greatest(clock_timestamp(),
+                    CASE WHEN l.latest < '294276-01-01 00:00:00+00' THEN l.latest + interval '1 microsecond' ELSE l.latest END)
+    FROM (SELECT greatest(
+        (SELECT max(greatest(a.held_at, a.withdrawn_at, a.created_at)) FROM public.seller_admissions a
+         WHERE a.selling_domain = p_selling_domain),
         (SELECT max(c.cleared_at) FROM public.seller_admission_seller_clears c
-         WHERE c.selling_domain = p_selling_domain) + interval '1 microsecond')
+         WHERE c.selling_domain = p_selling_domain)) AS latest) l
 $fn$;
 
 -- The records of a seller that block it now and that no clear has cleared, lowest id first ('{}' when there is none).
@@ -404,6 +430,24 @@ BEGIN
         RAISE EXCEPTION 'a withdrawal is final: write a new record instead'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_withdrawal_final';
     END IF;
+    -- A record that is held or withdrawn, or becomes so in this update, is the stop of the seller it names: moved to another
+    -- key, or turned into an exclusion (whose withdrawal is a lift), it would stop nothing.
+    IF (OLD.held_at IS NOT NULL OR NEW.held_at IS NOT NULL OR NEW.withdrawn_at IS NOT NULL)
+            AND (NEW.selling_domain IS DISTINCT FROM OLD.selling_domain OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
+                 OR NEW.market IS DISTINCT FROM OLD.market OR NEW.tier IS DISTINCT FROM OLD.tier
+                 OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids) THEN
+        RAISE EXCEPTION 'a held or withdrawn seller admission keeps its key and tier: write a new record instead'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_stopped_key_kept';
+    END IF;
+    IF NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'a seller admission''s creation time never changes: the order of a seller''s records rests on it'
+            USING ERRCODE = 'check_violation', CONSTRAINT = CASE WHEN OLD.origin = 'person'
+                THEN 'seller_admissions_created_at_kept' ELSE 'seller_admissions_agent_row_fixed' END;
+    END IF;
+    IF OLD.held_at IS NULL AND NEW.held_at IS NOT NULL AND NEW.tier = 'excluded' THEN
+        RAISE EXCEPTION 'an exclusion is never held: it already stops the seller, and lifting it would lift the hold'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_no_hold_on_excluded';
+    END IF;
     IF OLD.origin = 'person' AND current_setting('pivota.seller_admission_actor', true) = 'agent' THEN
         RAISE EXCEPTION 'an agent writer never updates a person''s seller admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_updates_person';
@@ -437,6 +481,10 @@ BEGIN
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
     END IF;
     IF (OLD.withdrawn_at IS NULL AND NEW.withdrawn_at IS NOT NULL) OR (OLD.held_at IS NULL AND NEW.held_at IS NOT NULL) THEN
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE EXCEPTION 'a seller admission is held or withdrawn at READ COMMITTED only: another level reads a snapshot older than the lock'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_stop_read_committed';
+        END IF;
         PERFORM pg_advisory_xact_lock(hashtextextended('seller_admission:' || NEW.selling_domain, 0));
         -- The wall clock under the lock, not the transaction's start: an agent row committed before this withdrawal
         -- took the lock must read as decided before it.
@@ -465,6 +513,19 @@ DECLARE
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('seller_admission:' || NEW.selling_domain, 0));
     v_now := public.seller_admission_clock(NEW.selling_domain);
+    IF (NEW.held_at IS NOT NULL OR NEW.withdrawn_at IS NOT NULL)
+            AND current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'a seller admission is held or withdrawn at READ COMMITTED only: another level reads a snapshot older than the lock'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_stop_read_committed';
+    END IF;
+    IF NEW.held_at IS NOT NULL AND NEW.tier = 'excluded' THEN
+        RAISE EXCEPTION 'an exclusion is never held: it already stops the seller, and lifting it would lift the hold'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_no_hold_on_excluded';
+    END IF;
+    IF NEW.withdrawn_at IS NOT NULL AND NEW.withdrawn_by = 'agent:expired' THEN
+        RAISE EXCEPTION 'only an expired, unheld agent row lapses'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_lapse_only_expired';
+    END IF;
     IF NEW.held_at IS NOT NULL AND NEW.withdrawn_at IS NOT NULL THEN
         RAISE EXCEPTION 'a seller admission is written held or withdrawn, not both'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_no_hold_once_withdrawn';
@@ -475,8 +536,8 @@ BEGIN
     IF NEW.held_at IS NOT NULL THEN
         NEW.held_at := v_now;
     END IF;
-    -- Every row's creation time, and a decision time left to the database (NULL, or the transaction's start), is the
-    -- wall clock under the lock, person rows included: a person who resolves a hold in ONE transaction (withdraw the
+    -- A person row's creation time, and its decision time when left to the database (NULL, or the transaction's start), is
+    -- the seller's clock under the lock: a person who resolves a hold in ONE transaction (withdraw the
     -- held row, then write a person row) writes a row decided after that withdrawal, not before it.
     NEW.created_at := v_now;
     IF NEW.decided_at IS NULL OR NEW.decided_at = CURRENT_TIMESTAMP THEN
@@ -491,7 +552,9 @@ BEGIN
             RAISE EXCEPTION 'an agent row is inserted at checks_stage live only'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_inserted_live';
         END IF;
-        -- The expiry keeps the TTL the writer asked for (relative to its transaction's start), from the wall clock.
+        -- The wall clock itself, never the seller's ordering clock, which may be ahead of it: these are a life. The expiry
+        -- keeps the TTL the writer asked for (relative to its transaction's start).
+        v_now := clock_timestamp();
         NEW.expires_at := v_now + (NEW.expires_at - CURRENT_TIMESTAMP);
         NEW.decided_at := v_now;
         NEW.created_at := v_now;
@@ -520,7 +583,7 @@ CREATE TRIGGER seller_admissions_guard_insert
 --   4 bad market      not two capitals and not the wildcard                         (false, 'unverified', 'invalid_market')
 --   5 held            a live record covering the key is held for a person           (false, its tier, 'held')
 --   6 served          a live, unexpired, unheld record covering the key has a served tier, and, when a covering
---                     record was withdrawn in a way that stays down, it is a PERSON's and was decided AFTER the latest such withdrawal
+--                     record was withdrawn in a way that stays down, it is a PERSON's and was decided, and written, AFTER the latest such withdrawal
 --                     (only a served-tier decision undoes a withdrawal; a later non-served row does not, and an
 --                     older served row does not)                                     (true,  its tier, 'served_tier')
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
@@ -615,7 +678,7 @@ BEGIN
       AND (a.origin = 'person' OR (v_block_id IS NULL AND v_withdrawn IS NULL))
       AND a.tier IN ('brand_own', 'authorised', 'verified_retailer', 'established')
       AND (a.expires_at IS NULL OR a.expires_at > CURRENT_TIMESTAMP)
-      AND (v_withdrawn IS NULL OR coalesce(a.decided_at, a.created_at) > v_withdrawn)
+      AND (v_withdrawn IS NULL OR least(a.decided_at, a.created_at) > v_withdrawn)
       AND CASE WHEN v_domain IS NOT NULL THEN a.selling_domain = v_domain
                ELSE v_merchant = ANY (a.covered_merchant_ids) END
       AND a.brand_key IN (v_brand, '*') AND a.market IN (v_market, '*')

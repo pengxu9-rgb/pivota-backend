@@ -89,7 +89,8 @@ async def test_the_person_is_the_tokens_and_the_reason_is_theirs(monkeypatch):
                                   {"sub": "ADMIN_KEY", "email": "p@example.test"}, {"sub": "person-1", "email": "admin_key@local"},
                                   {"sub": "admin_key\u200b", "email": "p@example.test"}, {"sub": "x" * 201, "email": "p@example.test"},
                                   {"sub": "person-1\nforged line", "email": "p@example.test"}, {"sub": {"a": 1}, "email": ["@"]},
-                                  {"sub": "person-1", "email": "@"}, {"sub": 7, "email": "p@example.test"},
+                                  {"sub": "person-1", "email": "@"},
+                                  {"sub": "person-1", "email": "p" * 309 + "@example.test"}, {"sub": 7, "email": "p@example.test"},
                                   {"sub": "test-user", "email": "test@example.com"}, {"sub": "person-1", "email": "person-1"}])
 async def test_a_token_that_names_no_person_is_403(monkeypatch, user):
     res, calls = await _post(BODY, user=user, monkeypatch=monkeypatch)
@@ -127,9 +128,17 @@ def test_the_owners_go_is_a_message_a_person_can_look_up(ref, ok):
     assert bool(hold_clear.OWNER_GO_REF.fullmatch(ref)) is ok
 
 
+def _minute(**delta):
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%MZ") + " owner thread"
+
+
 @pytest.mark.parametrize("ref,ok", [(GO, True), ("https://claude.ai/artifact/abcdef#m", True), ("9999-99-99T99:99Z owner thread", False),
                                     ("2026-13-01T02:40Z owner thread", False), ("2026-12-01T24:40Z owner thread", False),
-                                    ("2036-12-01T02:40Z owner thread", False), ("go-1", False)])
+                                    ("2036-12-01T02:40Z owner thread", False), ("go-1", False),
+                                    (_minute(hours=-1), True), (_minute(minutes=3), True), (_minute(minutes=10), False),
+                                    (_minute(days=5), False)])
 def test_the_minute_of_the_owners_go_is_a_real_one_that_has_passed(ref, ok):
     assert hold_clear.owner_go_is_a_message(ref) is ok
 
@@ -172,9 +181,70 @@ async def test_a_failure_logs_the_exceptions_type_and_nothing_typed(monkeypatch,
 async def test_a_made_clear_logs_the_record_and_the_person_only(monkeypatch, caplog):
     caplog.set_level("DEBUG")
     await _post(BODY, monkeypatch=monkeypatch)
-    assert "seller hold cleared: record 7 by person-1" in caplog.text
-    for typed in (REASON, GO, "p@example.test", "examplestore"):
+    assert "seller hold cleared: record 7" in caplog.text
+    for typed in (REASON, GO, "p@example.test", "person-1", "examplestore"):
         assert typed not in caplog.text
+
+
+async def test_a_made_clear_logs_no_email_when_the_real_sign_ins_subject_is_one(monkeypatch, caplog):
+    """The employee sign-in's own token: its subject is the employee's email. The real guard reads it."""
+    import utils.auth as auth
+
+    caplog.set_level("DEBUG")
+    calls = []
+
+    async def clear(**kw):
+        calls.append(kw)
+        return {"clear_id": 7}
+
+    monkeypatch.setattr(hold_clear, "clear_seller", clear)
+    monkeypatch.setenv(route.FLAG, "true")
+    email = "anna@example.test"
+    token = auth.create_access_token({"sub": email, "user_id": email, "email": email, "role": "admin"})
+    app = FastAPI()
+    app.include_router(route.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        res = await c.post(PATH, json=BODY, headers={"Authorization": f"Bearer {token}"})
+    assert res.status_code == 200, res.text
+    assert calls[0]["actor"] == email and calls[0]["actor_email"] == email  # recorded
+    assert email not in caplog.text and "anna" not in caplog.text  # and not logged
+
+
+@pytest.mark.parametrize("body", [{**BODY, "secret@mail.test typed sentence": 1}, {**BODY, "record_ids": [{"typed sentence": 1}]},
+                                  {**BODY, "domain": {"typed sentence": 1}}, {"typed sentence": 1}, ["typed sentence"],
+                                  {**BODY, "reason": "typed sentence\x00", "record_ids": ["typed sentence"]}])
+async def test_a_bad_bodys_answer_carries_nothing_that_was_typed(monkeypatch, caplog, body):
+    caplog.set_level("DEBUG")
+    res, calls = await _post(body, monkeypatch=monkeypatch)
+    assert res.status_code == 422 and calls == []
+    for text in (res.text, caplog.text):
+        assert "typed sentence" not in text and "secret@mail" not in text
+    assert set(res.json()["detail"]) == {"refused", "fields"}
+    assert all(set(f) == {"loc", "type"} for f in res.json()["detail"]["fields"])
+
+
+async def test_a_body_at_the_cap_is_read_and_one_byte_more_is_not(monkeypatch):
+    monkeypatch.setenv(route.FLAG, "true")
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[require_admin] = lambda: {"sub": "person-1", "email": "p@example.test"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        for extra, status in ((0, 422), (1, 413)):
+            res = await c.post(PATH, content=b"{" + b" " * (route.MAX_REQUEST_BYTES - 1 + extra))
+            assert res.status_code == status
+        res = await c.post(PATH, content=b"[" * 100_000)  # deeper than the parser goes
+        assert res.status_code == 422
+
+
+@pytest.mark.parametrize("n,ok", [(501, True), (route.MAX_RECORD_IDS, True), (route.MAX_RECORD_IDS + 1, False)])
+async def test_a_seller_with_many_standing_records_can_still_be_cleared(monkeypatch, n, ok):
+    ids = [9_000_000_000 + i for i in range(n)]
+    res, calls = await _post({**BODY, "record_ids": ids}, monkeypatch=monkeypatch)
+    assert (res.status_code == 200) is ok and len(calls) == int(ok)
+
+
+def test_a_clear_waits_no_longer_than_a_person_would():
+    assert 0 < hold_clear.LOCK_TIMEOUT_MS <= 2000
 
 
 # ── the real app ─────────────────────────────────────────────────────────────────────────────────────────
@@ -243,7 +313,7 @@ async def test_the_admin_is_told_which_refusal_it_was_by_the_real_app(monkeypatc
     assert (res.status_code, res.json()["detail"]["refused"]) == (400 if status == 422 else status, code)
     res = await _app("POST", PATH, content=b"{bad")
     assert (res.status_code, res.json()["detail"]["refused"]) == (400, "invalid_body")
-    res = await _app("POST", PATH, json={**BODY, "reason": REASON * 400})
+    res = await _app("POST", PATH, json={**BODY, "reason": REASON * 4000})
     assert (res.status_code, res.json()["detail"]["refused"]) == (413, "payload_too_large")
     assert REASON not in res.text
 

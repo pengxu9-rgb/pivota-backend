@@ -121,8 +121,8 @@ async def _drop_all(database) -> None:
 
 @pytest.fixture
 async def db():
-    """Migrations 303 then 304, freshly applied on a database that holds neither, and dropped again afterwards. The quarantine table (migration 134) and merchant_stores
-    are built when missing and our rows removed. Left applied afterwards."""
+    """Migrations 303 then 304, freshly applied on a database that holds neither, and dropped again afterwards. The
+    quarantine table (migration 134) and merchant_stores are built when missing, our rows removed, and left there."""
     from db.database import database
 
     _assert_throwaway_database()
@@ -902,7 +902,7 @@ async def test_a_record_is_never_held_and_withdrawn_at_once(db, by):
     with pytest.raises(Exception, match="cannot be held"):
         await db.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r', withdrawn_at = now(), "
                          "withdrawn_by = :by, withdraw_reason = 'r' WHERE id = :i", {"i": row, "by": by})
-    with pytest.raises(Exception, match="held or withdrawn, not both"):
+    with pytest.raises(Exception, match="held or withdrawn, not both|only an expired, unheld"):
         await _insert(db, _person_row(brand_key="brand beta", held_at=_now(), held_by="p", held_reason="r",
                                       withdrawn_at=_now(), withdrawn_by=by, withdraw_reason="r"))
 
@@ -1407,6 +1407,234 @@ async def test_a_hold_that_waited_behind_a_clear_is_later_than_it(db):
         await clearer.close()
         await holder.close()
     assert ids == [first] and await _why_not(db, "brand gamma") == "held"
+
+
+async def _past_the_triggers(db, sql, values=None):  # past the triggers: a restore, or a server clock that was wrong
+    async with db.connection():
+        await db.execute("SET session_replication_role = replica")
+        try:
+            await db.execute(sql, values or {})
+        finally:
+            await db.execute("RESET session_replication_role")
+
+
+@pytest.mark.parametrize("what", ["held", "withdrawn", "cleared", "created"])
+@pytest.mark.parametrize("ahead", ["1 year", "8000 years"])
+async def test_a_time_in_the_future_never_lengthens_an_agents_record(db, what, ahead):
+    """The ordering clock may be ahead of the wall clock; an agent row's life is counted from the wall clock."""
+    row = await _insert(db, _person_row(brand_key="brand beta"))
+    await (_hold(db, row) if what == "held" else _withdraw(db, row) if what != "created" else asyncio.sleep(0))
+    if what == "created":
+        await _past_the_triggers(db, f"UPDATE seller_admissions SET created_at = created_at + interval '{ahead}'")
+    elif what == "cleared":
+        await _clear(db)
+        await _past_the_triggers(db, f"UPDATE seller_admission_seller_clears SET cleared_at = cleared_at + interval '{ahead}'")
+    else:
+        await _past_the_triggers(db, f"UPDATE seller_admissions SET {what}_at = {what}_at + interval '{ahead}'")
+        await _clear(db)
+    rid = await _insert(db, _agent_row(expires_at=_now() + timedelta(hours=23)))
+    got = await _row(db, rid)
+    for column in ("decided_at", "created_at"):
+        assert abs(got[column] - _now()) < timedelta(minutes=1), column
+    assert timedelta(hours=22) < got["expires_at"] - _now() < timedelta(hours=24)
+
+
+@pytest.mark.parametrize("how", ["clock_steps_back", "decided_ahead", "decided_infinity"])
+async def test_a_withdrawal_is_never_put_before_the_record_it_follows(db, how):
+    row = await _insert(db, _person_row())
+    wide = await _insert(db, _person_row(brand_key="*", tier="established"))
+    if how == "clock_steps_back":  # what was written ten minutes "ago" is ten minutes ahead of the clock now
+        await _past_the_triggers(db, "UPDATE seller_admissions SET created_at = created_at + interval '10 minutes', "
+                         "decided_at = decided_at + interval '10 minutes'")
+    else:
+        await db.execute("UPDATE seller_admissions SET decided_at = " + (
+            "now() + interval '10 seconds'" if how == "decided_ahead" else "'infinity'") + " WHERE id = :i", {"i": row})
+    assert await _why_not(db, KEY) == "served_tier"
+    await _withdraw(db, wide)
+    assert await _why_not(db, KEY) == "withdrawn"
+
+
+async def test_a_records_creation_time_never_changes(db):
+    row = await _insert(db, _person_row())
+    for value in ("now() + interval '1 hour'", "now() - interval '1 hour'", "'infinity'"):
+        with pytest.raises(Exception, match="creation time never changes"):
+            await db.execute(f"UPDATE seller_admissions SET created_at = {value} WHERE id = :i", {"i": row})
+
+
+_MOVES = {"selling_domain": "'otherstore.test'", "brand_key": "'brand beta'", "market": "'SG'", "tier": "'excluded', market = '*'",
+          "covered_merchant_ids": "'{m1}'"}
+
+
+@pytest.mark.parametrize("column", sorted(_MOVES))
+@pytest.mark.parametrize("how", ["held_before", "held_in_it", "withdrawn_in_it"])
+async def test_a_record_that_stops_a_seller_keeps_its_key_and_tier(db, column, how):
+    """Moved away, or made an exclusion and lifted, it would stop nothing, and no clear would be recorded."""
+    row = await _insert(db, _person_row(**({"held_at": _now(), "held_by": "p", "held_reason": "r"} if how == "held_before" else {})))
+    sets = {"held_before": "", "held_in_it": ", held_at = now(), held_by = 'p', held_reason = 'r'",
+            "withdrawn_in_it": ", withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r'"}[how]
+    with pytest.raises(Exception, match="keeps its key and tier"):
+        await db.execute(f"UPDATE seller_admissions SET {column} = {_MOVES[column]}{sets} WHERE id = :i", {"i": row})
+    assert await _standing(db) == ([row] if how == "held_before" else [])
+
+
+async def test_a_live_unheld_persons_record_can_still_be_corrected(db):
+    row = await _insert(db, _person_row())
+    await db.execute("UPDATE seller_admissions SET market = 'SG', tier = 'established', covered_merchant_ids = '{m1}', "
+                     "expires_at = now() + interval '1 day' WHERE id = :i", {"i": row})
+    assert await _why_not(db, KEY, "SG") == "served_tier"
+
+
+async def test_an_exclusion_is_never_held(db):
+    """Lifted later, it would take the hold with it. It already stops the seller."""
+    with pytest.raises(Exception, match="an exclusion is never held"):
+        await _insert(db, _person_row(tier="excluded", market="*", held_at=_now(), held_by="p", held_reason="r"))
+    row = await _insert(db, _person_row(tier="excluded", market="*"))
+    with pytest.raises(Exception, match="an exclusion is never held"):
+        await _hold(db, row)
+
+
+@pytest.mark.parametrize("origin", ["person", "agent"])
+async def test_no_record_is_written_already_lapsed(db, origin):
+    make = _person_row if origin == "person" else _agent_row
+    with pytest.raises(Exception, match="only an expired, unheld agent row lapses"):
+        await _insert(db, make(withdrawn_at=_now(), withdrawn_by="agent:expired", withdraw_reason="r"))
+
+
+@pytest.mark.parametrize("level", ["repeatable_read", "serializable"])
+@pytest.mark.parametrize("what", ["hold", "withdraw", "insert_held", "insert_withdrawn"])
+async def test_a_record_is_held_or_withdrawn_at_read_committed_only(db, level, what):
+    """Above it the clock reads what was there before the lock: a hold could be put behind a clear that committed since."""
+    import asyncpg
+
+    row = await _insert(db, _person_row())
+    sql = {"hold": "UPDATE public.seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' WHERE id = %d" % row,
+           "withdraw": "UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'p', withdraw_reason = 'r' "
+                       "WHERE id = %d" % row,
+           "insert_held": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, "
+                          "held_reason) VALUES ('%s', 'brand beta', 'US', 'established', 'person', now(), 'p', 'r')" % DOMAIN,
+           "insert_withdrawn": "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, withdrawn_at, "
+                               "withdrawn_by, withdraw_reason) VALUES ('%s', 'brand beta', 'US', 'established', 'person', now(), "
+                               "'p', 'r')" % DOMAIN}[what]
+    conn = await _pg()
+    try:
+        tx = conn.transaction(isolation=level)
+        await tx.start()
+        with pytest.raises(asyncpg.PostgresError) as caught:
+            await conn.execute(sql)
+        assert caught.value.constraint_name == "seller_admissions_stop_read_committed"
+        await tx.rollback()
+        tx = conn.transaction(isolation=level)  # and a person's ordinary record is still taken
+        await tx.start()
+        await conn.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
+                           f"VALUES ('{DOMAIN}', 'brand gamma', 'US', 'established', 'person')")
+        await tx.commit()
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("planted", ["294276-12-31 23:59:59.999999+00", "infinity", "-infinity"])
+@pytest.mark.parametrize("which", ["cleared_at", "held_at"])
+async def test_at_the_last_moment_a_timestamp_can_hold_a_stop_is_still_taken(db, planted, which):
+    """Adding a microsecond there is an error, which would refuse the hold and leave the seller shown."""
+    first = await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    live = await _insert(db, _person_row(brand_key="brand beta"))
+    if which == "cleared_at":
+        await _clear(db)
+        await _past_the_triggers(db, f"UPDATE seller_admission_seller_clears SET cleared_at = '{planted}'")
+    else:
+        await _past_the_triggers(db, f"UPDATE seller_admissions SET held_at = '{planted}' WHERE id = :i", {"i": first})
+    await _hold(db, live)
+    assert await _why_not(db, "brand gamma") == "held"
+    if planted == "-infinity":
+        await _clear(db)
+        assert await _why_not(db, "brand gamma") == "no_served_tier"
+
+
+async def test_a_clear_is_later_than_a_hold_whose_time_is_ahead(db):
+    row = await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    await _past_the_triggers(db, "UPDATE seller_admissions SET held_at = held_at + interval '1 hour'")
+    await _clear(db)
+    assert await db.fetch_val("SELECT cleared_at > (SELECT held_at FROM seller_admissions WHERE id = :i) "
+                              "FROM seller_admission_seller_clears", {"i": row})
+    assert await _standing(db) == []
+
+
+async def test_one_stores_times_move_no_other_stores(db):
+    other = await _insert(db, _person_row(selling_domain="otherstore.test", held_at=_now(), held_by="p", held_reason="r"))
+    await _clear(db, "otherstore.test")
+    await _insert(db, _person_row(selling_domain="otherstore.test", brand_key="brand beta"))
+    await _past_the_triggers(db, "UPDATE seller_admissions SET held_at = held_at + interval '1 year', created_at = created_at + interval '1 year' "
+                     "WHERE id = :i", {"i": other})
+    await _past_the_triggers(db, "UPDATE seller_admission_seller_clears SET cleared_at = cleared_at + interval '2 years'")
+    row = await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    assert abs((await _row(db, row))["held_at"] - _now()) < timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("sent", ["2026-01-01", "2036-01-01"])
+async def test_a_record_written_withdrawn_is_withdrawn_at_the_sellers_clock_whatever_time_is_sent(db, sent):
+    row = await _insert(db, _person_row(withdrawn_at=datetime.fromisoformat(sent).replace(tzinfo=timezone.utc), withdrawn_by="p",
+                                        withdraw_reason="r"))
+    assert abs((await _row(db, row))["withdrawn_at"] - _now()) < timedelta(minutes=1)
+
+
+async def test_a_held_record_inserted_behind_a_clear_is_later_than_it(db):
+    """Its time is read after the lock: read before, it would be older than the clear it waited for, and stop nothing."""
+    first = await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    clearer, holder = await _pg(), await _pg()
+    try:
+        tx = clearer.transaction()
+        await tx.start()
+        await clearer.execute("SELECT pg_advisory_xact_lock(hashtextextended('seller_admission:' || $1, 0))", DOMAIN)
+        insert = asyncio.ensure_future(holder.execute(
+            "INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin, held_at, held_by, held_reason) "
+            "VALUES ($1, 'brand beta', 'US', 'established', 'person', now(), 'p', 'r')", DOMAIN))
+        await asyncio.sleep(0.3)
+        assert not insert.done()
+        await clearer.execute("INSERT INTO public.seller_admission_seller_clears (selling_domain, cleared_by, cleared_by_email, "
+                              "reason, owner_go_ref, record_ids) VALUES ($1, 'p', 'p@e.test', $2, $3, $4)", DOMAIN, _WHY, _GO, [first])
+        await tx.commit()
+        await insert
+    finally:
+        await clearer.close()
+        await holder.close()
+    assert len(await _standing(db)) == 1 and await _why_not(db, "brand gamma") == "held"
+
+
+async def test_a_clears_settings_do_not_outlive_it(db):
+    await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    async with db.connection():
+        await _clear(db)
+        assert await db.fetch_val("SELECT current_setting('lock_timeout')") == "0"
+        assert await db.fetch_val("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()") == 0
+
+
+async def test_a_reason_the_code_takes_is_one_the_table_takes(db):
+    """Otherwise the refusal is the database's, and its log carries the whole row."""
+    from services.seller_admission import hold_clear
+
+    await _insert(db, _person_row(held_at=_now(), held_by="p", held_reason="r"))
+    samples = ["\ufdfa ab cd", "\ufdfa" * 6 + " ab cd ef gh ij", "ab cd ef gh" + " " * 20, "store page read and fine",
+               "exactly twenty ab cd", "nineteen chars ab c", "word " * 10 + "x" * 1951, "ab cd ef gh " + "x" * 1988,
+               "ab cd ef gh " + "x" * 1989, "\u5546\u5e97 \u9000\u8d27 \u9875\u9762 \u5df2\u7ecf \u91cd\u65b0 \u9605\u8bfb \u786e\u8ba4"]
+    taken = 0
+    for reason in samples:
+        if not hold_clear.reason_is_typed(reason):
+            continue
+        taken += 1
+        async with db.transaction(force_rollback=True):
+            await _insert_clear(db, reason=reason)
+    assert taken >= 3
+
+
+async def test_a_full_check_where_a_persons_record_serves_the_key_gives_no_longer_life_and_no_fault(writes):
+    """The gate says shown through the person's '*' record while the seller is stopped elsewhere."""
+    out = await live()
+    await _insert(writes, _person_row(brand_key="*", market="*", tier="established"))
+    await _insert(writes, _person_row(brand_key="brand beta", held_at=_now(), held_by="p", held_reason="r"))
+    res = await full_run(token=out["decision_token"])
+    assert (res["reason"], res["written"]) == ("served_tier", False)
+    assert (await _agent_rows(writes))[0]["checks_stage"] == "live"
 
 
 @pytest.mark.parametrize("host", ["www.examplestore.test", "shop.examplestore.test", "EXAMPLESTORE.TEST", "a.b.examplestore.test"])

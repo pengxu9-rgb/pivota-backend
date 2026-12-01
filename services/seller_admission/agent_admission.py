@@ -1047,8 +1047,9 @@ async def _apply_full(store: Any, key: SellerKey, row: Optional[LiveRow], verdic
         if not widening_permitted:
             return _answer(MODE_ON, False, "unverified", "agent_writes_not_permitted", None, written=False)
         now = await store.may_show(key)
-        if not now.show:
+        if not now.show or now.origin == ORIGIN_PERSON:
             # Stopped since it was admitted (another brand held, an exclusion): not given the longer life. 304 refuses it too.
+            # And when a person's record is what serves the key, the agent's row says nothing: the seller may be stopped.
             return _answer(MODE_ON, False, now.tier, now.reason, None, written=False)
         written = await store.set_full(row.id, evidence)
         return {**planned, "written": written} if written else _answer(

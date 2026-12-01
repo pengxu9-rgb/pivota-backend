@@ -15,6 +15,9 @@
 DO $down$
 DECLARE
     guard_rows integer := 0;
+    session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
+    session_timeout CONSTANT pg_catalog.text := pg_catalog.current_setting('lock_timeout');
+    session_row_security CONSTANT pg_catalog.text := pg_catalog.current_setting('row_security');
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, public, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
@@ -85,5 +88,8 @@ BEGIN
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS held_at';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS checks_stage';
     EXECUTE 'ALTER TABLE IF EXISTS public.seller_admissions DROP COLUMN IF EXISTS origin';
+    PERFORM pg_catalog.set_config('row_security', session_row_security, true);
+    PERFORM pg_catalog.set_config('lock_timeout', session_timeout, true);
+    PERFORM pg_catalog.set_config('search_path', session_path, true);
 END;
 $down$;
