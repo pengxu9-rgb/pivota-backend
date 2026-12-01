@@ -693,6 +693,20 @@ async def test_a_persons_clear_lets_agents_admit_the_other_brands_and_a_new_hold
         await _insert(db, _agent_row(brand_key="brand gamma"))
 
 
+async def test_a_clear_of_one_store_frees_no_other_store(db):
+    for domain in (DOMAIN, "otherstore.test"):
+        await _insert(db, _agent_row(selling_domain=domain))
+        await db.execute("UPDATE seller_admissions SET held_at = now(), held_by = 'p', held_reason = 'r' "
+                         "WHERE selling_domain = :d", {"d": domain})
+    await _clear(db, "otherstore.test")
+    for domain, reason in ((DOMAIN, "held"), ("otherstore.test", "no_served_tier")):
+        assert await db.fetch_val("SELECT reason FROM public.seller_may_show(:d, 'brand beta', 'US', NULL)",
+                                  {"d": domain}) == reason
+    with pytest.raises(Exception, match="withdrawn or is held"):
+        await _insert(db, _agent_row(brand_key="brand beta"))
+    await _insert(db, _agent_row(selling_domain="otherstore.test", brand_key="brand beta"))
+
+
 async def test_a_clear_needs_something_to_clear_and_a_real_seller(db):
     from services.seller_admission.hold_clear import ClearRefused
 
