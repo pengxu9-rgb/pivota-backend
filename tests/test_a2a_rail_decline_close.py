@@ -754,7 +754,7 @@ def test_every_ledger_update_of_a_purchase_is_fenced_or_reviewed():
     source = (_REPO / "db/a2a_rail_ledger.py").read_text("utf-8")
     found = {}
     for m in re.finditer(r'^(_[A-Z0-9_]+_SQL)\s*=\s*"""(.*?)"""', source, re.S | re.M):
-        if re.search(r"\bUPDATE\s+a2a_rail_purchases\b", m.group(2)):
+        if re.search(r"\bUPDATE\s+(?:(?:public|main)\.)?a2a_rail_purchases\b", m.group(2)):  # qualified too: a schema is no way round the review
             found[m.group(1)] = m.group(2)
     for name in _HOLDER_FENCED:
         assert re.search(r"claimed_by = :(holder|worker_id)", found[name]), name

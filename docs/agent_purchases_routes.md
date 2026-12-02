@@ -858,7 +858,8 @@ The buyer learns the outcome from a fresh read: the agent's `get_order` in the c
 
 A purchase waiting for the card step's terms, accepted, whose one card request left no recorded answer (its worker died, or the
 write of the answer failed) is held in `needs_payment_method` with the code `...:outcome_unknown:worker_error` and the request
-still pending. It stays open until a human ends it. It has no card, token, order or checkout, and the worker never reads, resends
+(`payment.method-add#submit`) still pending. A row whose pending write is a bound card's (`payment.method-add-required-card#bound`)
+is not this close's: a card came back, and a person decides. It stays open until a human ends it. It has no card, token, order or checkout, and the worker never reads, resends
 or ends it. After the provider confirms **in writing** that nothing was authorized, nothing was charged and no order was placed
 for that request:
 
@@ -866,7 +867,7 @@ for that request:
        python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_... \
            --evidence-reference <opaque handle> --evidence-file-sha256 <sha256 of the statement file> \
            --evidence-observed-at <when it was sent, ISO with offset> \
-           --provider-reference-kind conversation_id|buyer_reference --provider-reference <value> \
+           --provider-reference-kind conversation_id --provider-reference <value> \
            --attest-no-authorization --attest-no-charge --attest-no-merchant-order
        # then, with the fence the preview printed:
            ... --apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code <code> \
@@ -874,10 +875,21 @@ for that request:
 
 It ends `failed` / `operator_confirmed_not_charged` (the buyer is told they weren't charged), so **without the statement there is
 no close**, however old the row. The statement must name the conversation the request went out in (it starts with
-`pvt-<purchase id>-`) or our reference for the buyer, be sent at least an hour after the request, and be at most 7 days old. It
+`pvt-<purchase id>-`; our reference for the buyer is refused, since it is the same for every purchase of one agent and user),
+be sent at least an hour after the request, and be at most 7 days old. It
 is off unless `A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED` is on in the one-off's own env, needs `A2A_RAIL_BASE_URL` (the evidence
-is recorded against that provider), and never calls the provider. The record is one WARNING line (the evidence reference and
-digest, the operator); keep the statement file. A production one-off, like the others: the gate, one at a time, the owner's go.
+is recorded against that provider), and never calls the provider. **The record** is a row in
+`a2a_rail_held_wait_close_audit` (migration 308, append-only), written in ONE statement with the transition: the fence, the
+operator's handle (never an email), the evidence reference, the statement file's sha256, the evidence digest, the times and
+the attestations; never the statement's text, the buyer's contact, the member id or the provider reference. The statement's
+file hash and its reference are each UNIQUE there, so **one statement closes one wait** (a second use is refused
+`evidence_already_used`, and neither row changes). A re-run after a lost answer with the same evidence and operator answers
+`already_resolved`. The evidence reference is an opaque handle for the statement: never the conversation id (`pvt-...`), the
+buyer's member id (`pvm_...`) or the provider reference (`evidence_reference_names_the_conversation_or_the_buyer`; 308 has the
+same CHECK). A record for a row that is still held (`record_without_close`: the two statements of the test arm were cut between
+them) is refused on every re-run: stop, write nothing by hand, and tell the controller. 308 has no startup heal: until its gated one-off has applied it, the apply refuses
+(`held_wait_close_audit_not_ready`). Keep the statement file. A production one-off, like the others: the gate, one at a time,
+the owner's go.
 
 ### A provider-confirmed decline (`close-declined`)
 

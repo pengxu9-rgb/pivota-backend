@@ -15,7 +15,9 @@ CLOSE-HELD-WAIT (services/payment_orchestration/a2a_rail_held_wait_close.py). A 
 its card request's answer was never recorded ends as `failed` / `operator_confirmed_not_charged`, on the provider's WRITTEN
 statement that nothing was authorized or charged and no order was placed. Off unless
 A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED is on in this process's env; refused before any read otherwise. It never calls the
-provider. Evidence: as below, with --provider-reference-kind conversation_id|buyer_reference and --attest-no-charge as well.
+provider. Its record is migration 308's append-only row, written with the transition; until 308 is applied the apply refuses
+(`held_wait_close_audit_not_ready`). One statement closes one wait (`evidence_already_used`). Evidence: as below, with --provider-reference-kind conversation_id (only: it names one purchase) and --attest-no-charge
+as well.
 
 CLOSE-DECLINED (services/payment_orchestration/a2a_rail_decline_close.py). A held checkout the provider has
 confirmed IN WRITING was declined (no authorization approved or captured, no order at the merchant) ends as
@@ -314,7 +316,7 @@ async def _close_held_wait(args: argparse.Namespace, out) -> int:
         return emit({"outcome": "refused", "reason": refusal.reason}, EXIT_BAD_ARGS)
     if args.apply:
         result = await wait.close(args.purchase_id, expected=expected, evidence=evidence, operator=args.operator)
-        return emit(result, EXIT_OK if result["outcome"] == "resolved" else EXIT_REFUSED)
+        return emit(result, EXIT_OK if result["outcome"] in ("resolved", "already_resolved") else EXIT_REFUSED)
     row = await ledger.get_held_wait_candidate(args.purchase_id)
     fence = wait.fence_view(row)
     preview: Dict[str, Any] = {"outcome": "dry_run", "fence": fence,

@@ -31,6 +31,58 @@ OLD = 5 * 3600
 SHA = "ab" * 32
 
 
+_MIGRATION_308 = _REPO / "db/migrations/308_a2a_rail_held_wait_close_audit.sql"
+_DOWN_308 = _REPO / "db/migrations/down/308_a2a_rail_held_wait_close_audit_down.sql"
+#: SQLite has no `~`: the test arm's builder writes each of 308's three pattern CHECKs as GLOBs of the same rule.
+_SQLITE_CHECKS = {
+    "operator_ref ~ '^[a-z0-9][a-z0-9._-]{1,62}$'":
+        "length(operator_ref) BETWEEN 2 AND 63 AND substr(operator_ref, 1, 1) GLOB '[a-z0-9]' "
+        "AND operator_ref NOT GLOB '*[^a-z0-9._-]*'",
+    "evidence_file_sha256 ~ '^[0-9a-f]{64}$'":
+        "length(evidence_file_sha256) = 64 AND evidence_file_sha256 NOT GLOB '*[^0-9a-f]*'",
+    "evidence_sha256 ~ '^[0-9a-f]{64}$'": "length(evidence_sha256) = 64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*'",
+    "position('pvt-' in lower(evidence_reference)) = 0 AND position('pvm_' in lower(evidence_reference)) = 0":
+        "instr(lower(evidence_reference), 'pvt-') = 0 AND instr(lower(evidence_reference), 'pvm_') = 0",
+    "provider_origin ~ '^https://[a-z0-9][a-z0-9.-]{0,244}[a-z0-9]$'":
+        "substr(provider_origin, 1, 8) = 'https://' AND length(provider_origin) BETWEEN 10 AND 254 "
+        "AND substr(provider_origin, 9) NOT GLOB '*[^a-z0-9.-]*' AND substr(provider_origin, 9, 1) GLOB '[a-z0-9]' "
+        "AND substr(provider_origin, -1, 1) GLOB '[a-z0-9]'",
+}
+#: 308's from_code list, read back out of the file (a test pins it equal to every code the close takes).
+_CODES_308 = frozenset(re.findall(r"'((?:card_consent_required:(?:[1-9]:)?)?outcome_unknown:worker_error)'",
+                                  _MIGRATION_308.read_text("utf-8")))
+_SQLITE_TRIGGERS_308 = tuple(
+    f"""CREATE TRIGGER IF NOT EXISTS a2a_rail_held_wait_close_audit_immutable_no_{event.lower()}
+       BEFORE {event} ON a2a_rail_held_wait_close_audit
+       BEGIN SELECT RAISE(ABORT, 'a2a_rail_held_wait_close_audit is append-only'); END""" for event in ("UPDATE", "DELETE"))
+
+
+async def _apply_migration_308():
+    """What the gated one-off does on Postgres (the file itself); on SQLite, the same table and its triggers."""
+    from tests.test_a2a_rail_decline_close import _split
+    statements = _split(_MIGRATION_308.read_text("utf-8"))
+    if IS_POSTGRES:
+        for statement in statements:
+            await database.execute(statement)
+        return
+    [create] = [st for st in statements if st.startswith("CREATE TABLE")]
+    for pg, lite in _SQLITE_CHECKS.items():
+        assert create.count(pg) == 1, pg
+        create = create.replace(pg, lite)
+    assert "~" not in create
+    await database.execute(create.replace("public.", "").replace("TIMESTAMPTZ", "TIMESTAMP").rstrip(";"))
+    for statement in _SQLITE_TRIGGERS_308:
+        await database.execute(statement)
+
+
+@pytest.fixture(autouse=True)
+async def _audit_308(_db):
+    """Each test starts with 308 applied and no record (DROP TABLE is not one of the trigger's events)."""
+    await database.execute("DROP TABLE IF EXISTS a2a_rail_held_wait_close_audit")
+    await _apply_migration_308()
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _wait_dials(monkeypatch):
     monkeypatch.setenv(close.ENABLED_ENV, "1")
@@ -85,6 +137,27 @@ async def _apply(pid, *, fence=None, evidence=None, extra=("--operator", "ops-1"
 
 async def _raw(pid):
     return dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :i", {"i": pid}))
+
+
+async def _ledger_close(pid, **kw):
+    """The ledger's write alone, with a record built from the row as it stands (fresh evidence each call)."""
+    import uuid
+    row = await ledger.get_held_wait_candidate(pid) if re.match(r"^ap_[0-9a-f]{24}\Z", pid) else None
+    row = row or {"id": pid, "state": "needs_payment_method", "last_error_code": HELD, "state_entered_at": datetime.now(timezone.utc),
+                  "pending_write": ADD, "pending_write_at": datetime.now(timezone.utc)}
+    evidence = close.Evidence(f"stmt-{uuid.uuid4().hex[:8]}", uuid.uuid4().hex * 2, datetime.now(timezone.utc),
+                              "conversation_id", f"pvt-{pid}-ab")
+    record = close.audit_record({**row, "last_error_code": HELD if row["last_error_code"] not in _CODES_308 else row["last_error_code"],
+                                 "pending_write": ADD}, evidence=evidence, operator="ops-1", origin=BASE, digest="ef" * 32)
+    return await ledger.close_held_wait(pid, audit=record, **kw)
+
+
+async def _record(pid):
+    return await ledger.get_held_wait_close(pid)
+
+
+async def _records():
+    return (await database.fetch_one("SELECT COUNT(*) AS n FROM a2a_rail_held_wait_close_audit"))["n"]
 
 
 async def _preview(pid, evidence=None):
@@ -170,13 +243,22 @@ async def test_the_contact_clearing_between_the_preview_and_the_apply_does_not_l
     assert (await _apply(pid, fence=fence))[0] == 0
 
 
-async def test_a_second_apply_is_refused_and_writes_nothing():
+async def test_a_second_apply_writes_nothing_and_only_the_same_evidence_and_operator_read_as_done():
+    """A re-run after a lost answer: the record says what closed it. The same evidence and operator: already_resolved
+    (exit 0). Other evidence, or another operator: refused. Nothing is written either way."""
     pid = await _held()
     fence = await _fence(pid)
-    assert (await _apply(pid, fence=fence))[0] == 0
-    ended = await _raw(pid)
-    code, out, _ = await _apply(pid, fence=fence)
-    assert (code, out["reason"]) == (3, "not_a_held_wait") and await _raw(pid) == ended
+    evidence = _evidence(pid)
+    code, out, _ = await _apply(pid, fence=fence, evidence=evidence)
+    assert code == 0
+    ended, record = await _raw(pid), await _record(pid)
+    code, out, _ = await _apply(pid, fence=fence, evidence=evidence)
+    assert (code, out["outcome"], out["evidence_sha256"]) == (0, "already_resolved", record["evidence_sha256"])
+    for other, extra in ((_evidence(pid, reference="stmt-2", sha="cd" * 32), None),
+                         (evidence, ("--operator", "ops-2", "--expect-env", "staging"))):
+        code, out, _ = await _apply(pid, fence=fence, evidence=other, **({"extra": extra} if extra else {}))
+        assert (code, out["reason"]) == (3, "already_closed_with_other_evidence")
+    assert await _raw(pid) == ended and await _record(pid) == record and await _records() == 1
 
 
 async def test_no_client_is_built_and_nothing_is_sent(monkeypatch):
@@ -238,8 +320,16 @@ def test_every_column_that_must_be_empty_is_tried_and_is_in_the_write():
     assert set(re.findall(r"(\w+) IS NULL", ledger._CLOSE_HELD_WAIT_SQL)) == set(_SET)
     for name in _SET:
         assert re.search(rf"\b{name}\b", ledger._GET_HELD_WAIT_CANDIDATE_SQL), name
-    for sql in (ledger._CLOSE_HELD_WAIT_SQL, ledger._CLOSE_HELD_WAIT_SQL_SQLITE):
-        assert sql.count("UPDATE a2a_rail_purchases") == 1
+    # Every name qualified: public on Postgres, main on SQLite (review nit: a temporary twin never takes a read or a write).
+    for sql, schema in ((ledger._CLOSE_HELD_WAIT_SQL, "public"), (ledger._CLOSE_HELD_WAIT_SQL_SQLITE, "main"),
+                        (ledger._CLOSE_HELD_WAIT_AUDITED_SQL, "public")):
+        assert sql.count(f"UPDATE {schema}.a2a_rail_purchases") == 1, sql
+    assert f"INSERT INTO public.{ledger.HELD_WAIT_CLOSE_AUDIT_TABLE}" in ledger._CLOSE_HELD_WAIT_AUDITED_SQL
+    for sql in (ledger._INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE, ledger._GET_HELD_WAIT_CLOSE_SQL_SQLITE,
+                ledger._GET_HELD_WAIT_CANDIDATE_SQL_SQLITE):
+        assert "public." not in sql and re.search(r"(FROM|INTO) main\.a2a_rail_", sql), sql
+    for sql in (ledger._GET_HELD_WAIT_CLOSE_SQL, ledger._GET_HELD_WAIT_CANDIDATE_SQL):
+        assert re.search(r"FROM public\.a2a_rail_", sql), sql
 
 
 @pytest.mark.parametrize("column", sorted(_SET))
@@ -252,7 +342,7 @@ async def test_a_row_with_anything_more_than_a_card_request_is_refused(column):
     before = await _raw(pid)
     assert column in (await _fence(pid))["set_but_must_be_empty"]
     assert (await _apply(pid, fence=fence))[1]["reason"] == "more_than_a_card_request_on_the_row"
-    assert not await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=raw, min_age_seconds=3600)  # the SQL alone
+    assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=raw, min_age_seconds=3600)  # the SQL alone
     assert await _raw(pid) == before
 
 
@@ -300,21 +390,21 @@ async def test_each_sql_fence_holds_without_the_python(field, value):
     fence = dict((await ledger.get_held_wait_candidate(pid))["_raw_fence"])
     before = await _raw(pid)
     bad = {**fence, field: value if IS_POSTGRES or field == "pending_write" else str(value)}
-    assert not await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=bad, min_age_seconds=3600)
-    assert not await ledger.close_held_wait(pid, code="x", expected_code=REQUIRED + ":1", fence=fence, min_age_seconds=3600)
-    assert not await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=6 * 3600)
+    assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=bad, min_age_seconds=3600)
+    assert not await _ledger_close(pid, code="x", expected_code=REQUIRED + ":1", fence=fence, min_age_seconds=3600)
+    assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=6 * 3600)
     for state in ("opened", "quoting", "failed"):
         await _set(pid, state=state)
-        assert not await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=3600)
+        assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=3600)
     await _set(pid, state="needs_payment_method")
     assert await _raw(pid) == before
-    assert await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=3600)
+    assert await _ledger_close(pid, code="x", expected_code=HELD, fence=fence, min_age_seconds=3600)
 
 
 @pytest.mark.parametrize("seconds", [0, 1799, True, 3600.0])
 async def test_the_write_takes_no_shorter_age(seconds):
     with pytest.raises(ValueError):
-        await ledger.close_held_wait("ap_" + "0" * 24, code="x", expected_code=HELD, fence={}, min_age_seconds=seconds)
+        await _ledger_close("ap_" + "0" * 24, code="x", expected_code=HELD, fence={}, min_age_seconds=seconds)
 
 
 async def test_a_row_that_moves_between_the_decision_and_the_write_is_not_touched(monkeypatch):
@@ -339,7 +429,7 @@ async def test_younger_than_an_hour_is_refused_by_both():
     assert (await _preview(pid, evidence))[1] == "asked_too_recently"
     assert (await _apply(pid, evidence=evidence))[1]["reason"] == "asked_too_recently"
     raw = (await ledger.get_held_wait_candidate(pid))["_raw_fence"]
-    assert not await ledger.close_held_wait(pid, code="x", expected_code=HELD, fence=raw, min_age_seconds=3600)
+    assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=raw, min_age_seconds=3600)
     assert (await _raw(pid))["state"] == "needs_payment_method"
 
 
@@ -370,12 +460,31 @@ async def test_the_statement_must_name_this_purchase():
              ("conversation_id", f"pvt-{pid}_p-ab", False), ("conversation_id", f"pvt-{pid}_r-ab", False),
              ("conversation_id", f"x-pvt-{pid}-ab", False),
              ("conversation_id", f"pvt-{other}-ab", False), ("conversation_id", member, False),
-             ("buyer_reference", member, True), ("buyer_reference", member[:-1], False), ("buyer_reference", pid, False)]
-    if foreign != member:
-        cases.append(("buyer_reference", foreign, False))
+             ("conversation_id", foreign, False)]
     for kind, ref, ok in cases:
         want = "eligible" if ok else "provider_reference_does_not_name_this_purchase"
         assert (await _preview(pid, _evidence(pid, kind=kind, ref=ref)))[1] == want, (kind, ref)
+
+
+async def test_the_buyer_s_reference_closes_nothing_since_it_names_every_purchase_of_that_buyer():
+    """Review F1: one agent and user share one buyer reference, so a statement naming it named each of their held waits."""
+    pid, twin = await _held(), await _held()
+    member = str((await _raw(pid))["member_id"])
+    assert str((await _raw(twin))["member_id"]) == member  # the same buyer: the case the reference could not tell apart
+    assert close.REFERENCE_KINDS == frozenset({"conversation_id"})
+    before = {p: await _raw(p) for p in (pid, twin)}
+    for p in (pid, twin):
+        for ref in (member, f"pvt-{p}-ab"):
+            code, out, _ = await _apply(p, evidence=_evidence(p, kind="buyer_reference", ref=ref))
+            assert (code, out["reason"]) == (2, "provider_reference_kind_invalid"), ref
+            code, [line], _ = await _op("close-held-wait", "--purchase-id", p, *_evidence(p, kind="buyer_reference", ref=member))
+            assert (code, line["reason"]) == (2, "provider_reference_kind_invalid")
+    assert {p: await _raw(p) for p in (pid, twin)} == before
+    # The module's own judge too, for a caller that builds Evidence by hand.
+    row = await ledger.get_held_wait_candidate(pid)
+    for ref in (member, f"pvt-{pid}-ab"):
+        hand = close.Evidence("stmt-1", SHA, datetime.now(timezone.utc), "buyer_reference", ref)
+        assert close.names_this_purchase(row, hand) is False, ref
 
 
 async def test_the_conversation_named_is_the_one_the_worker_sends_the_request_in():
@@ -420,6 +529,11 @@ async def test_the_apply_needs_every_guard_before_anything_is_read(monkeypatch):
         assert code == 2 and out["outcome"] == "refused", flag
     for extra in (("--operator", "ops-1", "--expect-env", "production"), ("--operator", "ops-1", "--expect-env", "")):
         assert (await _apply(pid, fence=fence, extra=extra))[0] == 2
+    # Review F3: a WRONG env, not only a missing one, with everything else right and PIVOTA_ENV set.
+    assert os.environ["PIVOTA_ENV"] == "staging"
+    for wrong in ("production", "Staging", "staging ", "stag", "staging-2"):
+        code, out, _ = await _apply(pid, fence=fence, extra=("--operator", "ops-1", "--expect-env", wrong))
+        assert (code, out["reason"]) == (2, "--expect-env must equal this process's PIVOTA_ENV exactly"), wrong
     monkeypatch.delenv("PIVOTA_ENV")
     assert (await _apply(pid, fence=fence))[0] == 2
     # Neither said: no environment is no match.
@@ -480,7 +594,7 @@ def test_the_digest_covers_every_fact():
                 provider_reference_kind="conversation_id", provider_reference="pvt-x-1")
     digests = {close.evidence_digest(close.Evidence(**base), "https://a.example")}
     for k, v in (("reference", "b"), ("file_sha256", "cd" * 32), ("observed_at", datetime(2026, 12, 2, tzinfo=timezone.utc)),
-                 ("provider_reference_kind", "buyer_reference"), ("provider_reference", "pvt-x-2")):
+                 ("provider_reference_kind", "another_kind"), ("provider_reference", "pvt-x-2")):
         digests.add(close.evidence_digest(close.Evidence(**{**base, k: v}), "https://a.example"))
     digests.add(close.evidence_digest(close.Evidence(**base), "https://b.example"))
     assert len(digests) == 7
@@ -513,7 +627,7 @@ async def test_list_held_names_the_command_for_exactly_the_rows_it_is_for():
     for change in ({"state": "opened"}, {"state": "quoting"}, {"state": "awaiting_authorization"}, {"state": "paying"},
                    {"pending_write": "payment.token-setup#submit"}, {"last_error_code": "worker_error"},
                    {"last_error_code": "bound_sent:1:" + worker.HELD_WAIT}, {"last_error_code": worker.HELD_WAIT + ":money_result_seen"},
-                   {"last_error_code": "money_result_seen"}):
+                   {"last_error_code": "money_result_seen"}, {"pending_write": "payment.method-add-required-card#bound"}):
         await _set(pid, **{"state": plain["state"], "pending_write": plain["pending_write"], "last_error_code": HELD, **change})
         assert await ended_by() == operator.NO_COMMAND, change
     await _set(pid, state=plain["state"], pending_write=plain["pending_write"], last_error_code=HELD, order_id="vic:ord_1")
@@ -668,3 +782,358 @@ async def test_every_hold_s_code_is_stored_whole_by_the_database_itself():
     for bad in ("x" * 65, "a b", "A"):
         with pytest.raises(ValueError):  # refused before the statement, on both dialects
             await ledger.release_claim(pid, W, last_error_code=bad)
+
+
+async def test_a_bound_card_s_write_is_not_a_card_request_and_is_never_closed():
+    """Review F4: only the card request (worker.ADD_METHOD). A bound card's write means a card came back: refused by the
+    preview, the apply and the SQL itself, even on a fence that is the row's own."""
+    import jobs.a2a_rail_operator as operator
+    assert close.CARD_REQUEST_WRITE == "payment.method-add#submit" == ADD
+    bound = "#".join(worker.BOUND)
+    pid = await _held()
+    await _set(pid, pending_write=bound)
+    before = await _raw(pid)
+    fence = await _fence(pid)
+    assert fence["pending_write"] == bound
+    code, reason, _ = await _preview(pid)
+    assert (code, reason) == (operator.EXIT_REFUSED, "not_a_card_request")
+    code, out, _ = await _apply(pid, fence=fence)
+    assert (code, out["reason"]) == (3, "not_a_card_request")
+    raw = (await ledger.get_held_wait_candidate(pid))["_raw_fence"]
+    assert raw["pending_write"] == bound
+    assert not await _ledger_close(pid, code="x", expected_code=HELD, fence=raw, min_age_seconds=3600)
+    assert close.may_close(await _row(pid)) is False
+    assert await _raw(pid) == before
+
+
+
+# ── the close's record (migration 308) ───────────────────────────────────────────────────────
+
+
+async def test_the_close_writes_its_record_with_the_transition_and_no_contact_or_reference():
+    pid = await _held()
+    raw = await _raw(pid)
+    fence = await _fence(pid)
+    evidence = _evidence(pid, reference="stmt-308", sha="9f" * 32)
+    code, out, _ = await _apply(pid, fence=fence, evidence=evidence)
+    assert (code, out["outcome"]) == (0, "resolved")
+    record = await _record(pid)
+    assert set(record) == {*ledger.HELD_WAIT_CLOSE_AUDIT_COLUMNS, "recorded_at"}
+    assert (record["from_state"], record["from_code"], record["from_pending_write"]) == ("needs_payment_method", HELD, ADD)
+    assert (record["resolved_state"], record["resolution_code"], record["provider_status"]) == (
+        "failed", "operator_confirmed_not_charged", "NOTHING_FOUND")
+    assert (record["operator_ref"], record["evidence_reference"], record["evidence_file_sha256"]) == ("ops-1", "stmt-308", "9f" * 32)
+    assert record["evidence_sha256"] == out["evidence_sha256"] and record["provider_reference_kind"] == "conversation_id"
+    assert close._time(record["from_state_entered_at"], "x").isoformat() == fence["state_entered_at"]
+    assert close._time(record["from_pending_write_at"], "x").isoformat() == fence["pending_write_at"]
+    text = json.dumps(record, default=str)
+    for secret in (EMAIL, str(raw["member_id"]), f"pvt-{pid}-0123abcd", "pvt-"):
+        assert secret not in text, secret
+
+
+@pytest.mark.parametrize("same", ["both", "file", "reference"])
+async def test_one_statement_closes_one_wait_and_a_second_use_changes_neither_row(same):
+    """Migration 308's UNIQUEs: the same statement (its file, or its reference) on another held wait is refused by name,
+    and that wait's UPDATE rolls back with the refused INSERT."""
+    first, second = await _held(), await _held()
+    assert (await _apply(first, evidence=_evidence(first, reference="stmt-a", sha="aa" * 32)))[0] == 0
+    closed, record = await _raw(first), await _record(first)
+    before = await _raw(second)
+    reuse = {"both": dict(reference="stmt-a", sha="aa" * 32), "file": dict(reference="stmt-b", sha="aa" * 32),
+             "reference": dict(reference="stmt-a", sha="bb" * 32)}[same]
+    code, out, _ = await _apply(second, evidence=_evidence(second, **reuse))
+    assert (code, out["outcome"], out["reason"]) == (3, "refused", "evidence_already_used")
+    assert await _raw(second) == before and await _record(second) is None
+    assert await _raw(first) == closed and await _record(first) == record and await _records() == 1
+    # Other evidence closes it.
+    assert (await _apply(second, evidence=_evidence(second, reference="stmt-b", sha="bb" * 32)))[0] == 0
+    assert await _records() == 2
+
+
+async def test_a_record_the_table_refuses_undoes_the_transition():
+    """Both or neither: a record that breaks a CHECK leaves the row as it was."""
+    pid = await _held()
+    before = await _raw(pid)
+    raw = (await ledger.get_held_wait_candidate(pid))["_raw_fence"]
+    row = await ledger.get_held_wait_candidate(pid)
+    evidence = close.Evidence("stmt-x", "ab" * 32, datetime.now(timezone.utc), "conversation_id", f"pvt-{pid}-ab")
+    for bad in ({"operator_ref": "ops@example.com"}, {"provider_status": "DECLINED"}, {"attests_no_charge": False}):
+        record = {**close.audit_record(row, evidence=evidence, operator="ops-1", origin=BASE, digest="ef" * 32), **bad}
+        with pytest.raises(Exception):
+            await ledger.close_held_wait(pid, code=close.RESOLUTION_CODE, expected_code=HELD, fence=raw, min_age_seconds=3600,
+                                         audit=record)
+        assert await _raw(pid) == before and await _records() == 0, bad
+
+
+def _row_308(**change):
+    base = {"purchase_id": "ap_" + "1" * 24, "from_state": "needs_payment_method", "from_code": HELD,
+            "from_state_entered_at": datetime(2026, 12, 1, tzinfo=timezone.utc), "from_pending_write": ADD,
+            "from_pending_write_at": datetime(2026, 12, 1, 0, 10, tzinfo=timezone.utc), "resolved_state": "failed",
+            "resolution_code": "operator_confirmed_not_charged", "provider_status": "NOTHING_FOUND", "operator_ref": "ops-1",
+            "evidence_source": "provider_written_statement", "evidence_reference": "stmt-1", "evidence_file_sha256": "ab" * 32,
+            "evidence_observed_at": datetime(2026, 12, 1, 2, tzinfo=timezone.utc), "provider_reference_kind": "conversation_id",
+            "attests_no_authorization": True, "attests_no_charge": True, "attests_no_merchant_order": True,
+            "provider_origin": BASE, "evidence_sha256": "cd" * 32}
+    return {**base, **change}
+
+
+async def _insert_308(row):
+    from db.reap_agentic_ledger import _bind_dt
+    row = {k: _bind_dt(v) if isinstance(v, datetime) else v for k, v in row.items()}
+    await database.execute(ledger._INSERT_HELD_WAIT_CLOSE_AUDIT_SQL_SQLITE.replace("INSERT INTO main.", "INSERT INTO public.")
+                           if IS_POSTGRES else ledger._INSERT_HELD_WAIT_CLOSE_AUDIT_SQL_SQLITE,
+                           {f"a_{k}": v for k, v in row.items()})
+
+
+async def test_the_operator_is_a_handle_never_an_email_and_its_length_is_bounded():
+    for n, ok in enumerate(("ops-1", "a1", "o" * 63, "owner.prod_2")):
+        await _insert_308(_row_308(purchase_id=f"ap_{n:024d}", operator_ref=ok, evidence_reference=f"r{n}",
+                                   evidence_file_sha256=f"{n:02d}" * 32))
+    for n, bad in enumerate(("ops@example.com", "@ops", "a", "o" * 64, "Ops", "-ops", "ops 1", "", "ops+1")):
+        with pytest.raises(Exception):
+            await _insert_308(_row_308(purchase_id=f"ap_{90 + n:024d}", operator_ref=bad, evidence_reference=f"b{n}",
+                                       evidence_file_sha256=f"{90 + n:02d}" * 32))
+    assert await _records() == 4
+    # The close itself takes only the same handles.
+    assert worker._OPERATOR_RE.pattern == r"^[a-z0-9][a-z0-9._-]{1,62}\Z"
+
+
+async def test_the_held_code_check_is_the_close_s_exact_list():
+    every = {c for n in ("", *(f"{i}:" for i in range(1, 10))) for c in
+             ([f"{ledger.CARD_CONSENT_REQUIRED}:{n}{worker.HELD_WAIT}"] + ([worker.HELD_WAIT] if not n else []))}
+    assert _CODES_308 == every and all(close._HELD_CODE_RE.match(c) for c in every)
+    assert ledger.CARD_CONSENT_MAX_SENDS <= 9
+    for n, code in enumerate(sorted(every)):
+        await _insert_308(_row_308(purchase_id=f"ap_{n:024d}", from_code=code, evidence_reference=f"r{n}",
+                                   evidence_file_sha256=f"{n:02d}" * 32))
+    for n, bad in enumerate((f"x{worker.HELD_WAIT}", f"{worker.HELD_WAIT}:x", f"{REQUIRED}:10:{worker.HELD_WAIT}",
+                             f"{REQUIRED}:0:{worker.HELD_WAIT}", f"{REQUIRED}:1:{worker.HELD_WAIT}:money_result_seen",
+                             "worker_error", f"bound_sent:1:{worker.HELD_WAIT}")):
+        with pytest.raises(Exception):
+            await _insert_308(_row_308(purchase_id=f"ap_{50 + n:024d}", from_code=bad, evidence_reference=f"b{n}",
+                                       evidence_file_sha256=f"{50 + n:02d}" * 32))
+    for n, (column, bad) in enumerate((("from_pending_write", "payment.method-add-required-card#bound"),
+                                       ("provider_reference_kind", "buyer_reference"), ("from_state", "paying"),
+                                       ("evidence_file_sha256", "AB" * 32), ("evidence_sha256", "ab" * 31))):
+        with pytest.raises(Exception):
+            await _insert_308(_row_308(purchase_id=f"ap_{70 + n:024d}", evidence_reference=f"c{n}",
+                                       **({column: bad} if column == "evidence_file_sha256" else
+                                          {column: bad, "evidence_file_sha256": f"{70 + n:02d}" * 32})))
+    assert await _records() == len(every)
+
+
+async def test_the_record_is_append_only():
+    pid = await _held()
+    assert (await _apply(pid))[0] == 0
+    table = ("public." if IS_POSTGRES else "") + ledger.HELD_WAIT_CLOSE_AUDIT_TABLE
+    for statement in (f"UPDATE {table} SET operator_ref = 'x'", f"DELETE FROM {table}"):
+        with pytest.raises(Exception, match="append-only"):
+            await database.execute(statement)
+    assert (await _record(pid))["operator_ref"] == "ops-1"
+
+
+async def test_the_apply_refuses_until_308_is_applied_and_writes_nothing():
+    pid = await _held()
+    fence = await _fence(pid)
+    before = await _raw(pid)
+    triggers = ((ledger.HELD_WAIT_CLOSE_AUDIT_TRIGGER,) if IS_POSTGRES else
+                tuple(f"{ledger.HELD_WAIT_CLOSE_AUDIT_TRIGGER}_no_{e}" for e in ("update", "delete")))
+    for name in triggers:
+        await _apply_migration_308()
+        assert await ledger.held_wait_close_audit_ready()
+        await database.execute(f"DROP TRIGGER {name} ON public.{ledger.HELD_WAIT_CLOSE_AUDIT_TABLE}" if IS_POSTGRES
+                               else f"DROP TRIGGER {name}")
+        assert not await ledger.held_wait_close_audit_ready(), name
+        code, out, _ = await _apply(pid, fence=fence)
+        assert (code, out["reason"]) == (3, "held_wait_close_audit_not_ready") and await _raw(pid) == before
+    await database.execute(f"DROP TABLE {ledger.HELD_WAIT_CLOSE_AUDIT_TABLE}")
+    assert not await ledger.held_wait_close_audit_ready()
+    code, out, _ = await _apply(pid, fence=fence)
+    assert (code, out["reason"]) == (3, "held_wait_close_audit_not_ready") and await _raw(pid) == before
+    await _apply_migration_308()  # the gated one-off
+    assert (await _apply(pid, fence=fence))[0] == 0
+
+
+async def test_migration_308_applies_twice():
+    for _ in range(2):
+        await _apply_migration_308()
+    assert await ledger.held_wait_close_audit_ready()
+
+
+async def test_nothing_at_startup_creates_308():
+    from db.schema_guard import ensure_required_schema_light
+    await database.execute(f"DROP TABLE IF EXISTS {ledger.HELD_WAIT_CLOSE_AUDIT_TABLE}")
+    if IS_POSTGRES:
+        await database.execute(f"DROP FUNCTION IF EXISTS public.{ledger.HELD_WAIT_CLOSE_AUDIT_FUNCTION}()")
+    await ensure_required_schema_light()
+    await ledger.ensure_a2a_rail_schema()
+    assert not await ledger.held_wait_close_audit_ready()
+    if IS_POSTGRES:
+        row = await database.fetch_one(
+            "SELECT to_regclass('public.a2a_rail_held_wait_close_audit') IS NULL AS no_table, NOT EXISTS (SELECT 1 FROM "
+            "pg_proc WHERE proname = :f) AS no_function", {"f": ledger.HELD_WAIT_CLOSE_AUDIT_FUNCTION})
+        assert row["no_table"] and row["no_function"]
+    else:
+        assert not await database.fetch_all("SELECT name FROM sqlite_master WHERE name LIKE 'a2a_rail_held_wait_close_audit%'")
+
+
+def test_no_code_outside_the_migration_creates_308():
+    needle = re.compile(r"CREATE\s+(TABLE|TRIGGER|OR\s+REPLACE\s+FUNCTION)[^;]*a2a_rail_held_wait_close_audit", re.I)
+    hits = [p.relative_to(_REPO).as_posix() for d in ("db", "services", "routes", "jobs", "scripts") for p in (_REPO / d).rglob("*")
+            if p.is_file() and p.suffix in (".py", ".sql", ".sh") and needle.search(p.read_text("utf-8", errors="ignore"))]
+    assert hits == ["db/migrations/308_a2a_rail_held_wait_close_audit.sql"]
+
+
+def test_the_sandbox_never_copies_the_record():
+    from jobs import sandbox_catalog_copy as copy
+    assert ledger.HELD_WAIT_CLOSE_AUDIT_TABLE in copy.NEVER_COPY_TABLES and copy.never_copy(ledger.HELD_WAIT_CLOSE_AUDIT_TABLE)
+    with pytest.raises(Exception):
+        copy._assert_no_never_copy([ledger.HELD_WAIT_CLOSE_AUDIT_TABLE], "spec")
+
+
+def test_308_has_a_down_file_that_is_one_statement():
+    from tests.test_a2a_rail_decline_close import _split
+    body = _DOWN_308.read_text("utf-8")
+    statements = [s for s in _split(body.replace("$down$", "$fn$"))]
+    assert len(statements) == 1 and statements[0].startswith("DO $fn$") and "RAISE EXCEPTION" in statements[0]
+    assert "public.a2a_rail_held_wait_close_audit" in statements[0]
+
+
+async def test_the_record_holds_the_operator_who_closed_it_and_only_that_operator_reads_as_done():
+    pid = await _held()
+    fence = await _fence(pid)
+    evidence = _evidence(pid, reference="stmt-op", sha="7e" * 32)
+    extra = ("--operator", "owner.prod_2", "--expect-env", "staging")
+    assert (await _apply(pid, fence=fence, evidence=evidence, extra=extra))[0] == 0
+    assert (await _record(pid))["operator_ref"] == "owner.prod_2"
+    code, out, _ = await _apply(pid, fence=fence, evidence=evidence, extra=extra)
+    assert (code, out["outcome"]) == (0, "already_resolved")
+
+
+async def test_a_row_closed_without_a_record_is_refused_by_name_and_left_as_it_is():
+    """Ended as not charged with no 308 row (none can be written that way by this close): nothing reads it as done."""
+    pid = await _held()
+    fence = await _fence(pid)
+    await _set(pid, state="failed", last_error_code=close.RESOLUTION_CODE)
+    before = await _raw(pid)
+    code, out, _ = await _apply(pid, fence=fence)
+    assert (code, out["reason"]) == (3, "closed_without_a_record")
+    assert await _raw(pid) == before and await _records() == 0
+
+
+# ── review c0a04e6fc: what the record's reference may say, a record left without its close, every CHECK ──────────
+
+
+async def test_the_evidence_reference_never_carries_the_conversation_or_the_buyer():
+    """It goes into the lasting record and the log line: refused before anything is read or written, and 308 refuses it too."""
+    pid = await _held()
+    member = str((await _raw(pid))["member_id"])
+    fence = await _fence(pid)
+    before = await _raw(pid)
+    conversation = f"pvt-{pid}-0123abcd"
+    for reference, ref in ((conversation, conversation), ("pvt-anything", None), ("PVT-x", None), (member, None),
+                           ("pvm_" + "a" * 24, None), ("PVM_x", None),
+                           # anywhere in it, any case (review of 740799df9): in the middle, as a pasted note would put it
+                           (f"ref-{conversation}-x", None), (f"stmt.Pvt-{pid}", None), (f"stmt-for-{member}", None),
+                           (f"stmt-for-{member.upper()}", None), ("a-pVm_b", None), ("note:PVT-1", None)):
+        evidence = _evidence(pid, reference=reference, **({"ref": ref} if ref else {}))
+        for code, out in ((await _apply(pid, fence=fence, evidence=evidence))[:2],
+                          (await _preview(pid, evidence))[:2]):
+            reason = out["reason"] if isinstance(out, dict) else out
+            assert reason == "evidence_reference_names_the_conversation_or_the_buyer", (reference, reason)
+    assert await _raw(pid) == before and await _records() == 0
+    # The member id itself, when it is not pvm_-shaped, is refused by the row's own compare (decide).
+    row = await ledger.get_held_wait_candidate(pid)
+    expected = close.expected_from(code=fence["code"], state_entered_at=fence["state_entered_at"],
+                                   pending_write=fence["pending_write"], pending_write_at=fence["pending_write_at"])
+    for reference in ("mbr-odd-1", "stmt-mbr-odd-1-x", "STMT-MBR-ODD-1"):
+        odd = close.Evidence(reference, SHA, datetime.now(timezone.utc), "conversation_id", conversation)
+        with pytest.raises(close.CloseRefused, match="evidence_reference_names"):
+            close.decide({**row, "member_id": "mbr-odd-1"}, expected=expected, evidence=odd, operator="ops-1")
+    for n, bad in enumerate(("pvt-ap_x-1", "PVT-1", "pvm_" + "b" * 24, "Pvm_2", "ref-pvt-1", "stmt.PVM_9", "a-pVt-b")):
+        with pytest.raises(Exception):
+            await _insert_308(_row_308(purchase_id=f"ap_{n:024d}", evidence_reference=bad, evidence_file_sha256=f"{n:02d}" * 32))
+    assert await _records() == 0
+
+
+async def test_a_record_left_without_its_close_is_named_and_nothing_more_is_written():
+    """SQLite's arm writes the record, then the row: cut between them, the row is still held with its record. Every re-run, same
+    evidence or other, is refused `record_without_close` (never evidence_already_used, never a raw error)."""
+    pid = await _held()
+    fence = await _fence(pid)
+    evidence = _evidence(pid, reference="stmt-cut", sha="5a" * 32)
+    real = ledger.close_held_wait
+
+    async def cut(purchase_id, **kw):
+        if IS_POSTGRES:
+            row = dict(kw["audit"])
+            await _insert_308(row)
+        else:
+            both = {**{k: v for k, v in {"id": purchase_id, "expected_code": kw["expected_code"],
+                                         "min_age_seconds": kw["min_age_seconds"],
+                                         **{f"fence_{k}": kw["fence"][k] for k in ("state_entered_at", "pending_write", "pending_write_at")}}.items()},
+                    **{f"a_{c}": (ledger._bind_dt(v) if isinstance(v, datetime) else v) for c, v in kw["audit"].items()}}
+            assert await database.fetch_one(ledger._INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE, both) is not None
+        raise RuntimeError("process died between the record and the row")
+    ledger.close_held_wait = cut
+    try:
+        with pytest.raises(RuntimeError, match="process died"):
+            await _apply(pid, fence=fence, evidence=evidence)
+    finally:
+        ledger.close_held_wait = real
+    held = await _raw(pid)
+    assert held["state"] == "needs_payment_method" and await _records() == 1
+    for other in (evidence, _evidence(pid, reference="stmt-other", sha="6b" * 32)):
+        code, out, _ = await _apply(pid, fence=fence, evidence=other)
+        assert (code, out["reason"]) == (3, "record_without_close")
+    assert await _raw(pid) == held and await _records() == 1
+
+
+@pytest.mark.parametrize("column, bad", [
+    ("resolution_code", "operator_confirmed_declined"), ("evidence_source", "a_phone_call"), ("resolved_state", "expired"),
+    ("attests_no_merchant_order", False), ("attests_no_authorization", False), ("attests_no_charge", False),
+    ("provider_origin", "http://rail.example"), ("provider_origin", "https://rail.example/api"),
+    ("provider_origin", "https://Rail.example"), ("provider_origin", "https://rail.example:8443"),
+])
+async def test_each_of_308_s_checks_refuses_its_own_column(column, bad):
+    await _insert_308(_row_308(purchase_id="ap_" + "3" * 24, evidence_reference="ok-1", evidence_file_sha256="31" * 32))
+    with pytest.raises(Exception):
+        await _insert_308(_row_308(purchase_id="ap_" + "4" * 24, evidence_reference="ok-2", evidence_file_sha256="41" * 32,
+                                   **{column: bad}))
+    assert await _records() == 1
+
+
+@pytest.mark.parametrize("text, used", [
+    ("UNIQUE constraint failed: a2a_rail_held_wait_close_audit.evidence_file_sha256", True),
+    ("UNIQUE constraint failed: a2a_rail_held_wait_close_audit.evidence_reference", True),
+    ('duplicate key value violates unique constraint "uq_a2a_rail_held_wait_close_audit_evidence_file"', True),
+    ('duplicate key value violates unique constraint "uq_a2a_rail_held_wait_close_audit_evidence_reference"', True),
+    ("UNIQUE constraint failed: a2a_rail_held_wait_close_audit.purchase_id", False),
+    ('duplicate key value violates unique constraint "a2a_rail_held_wait_close_audit_pkey"', False),
+    ("server closed the connection unexpectedly", False), ("connection was closed in the middle of operation", False),
+    ("canceling statement due to statement timeout", False), ("CHECK constraint failed: evidence_reference", False),
+    ('new row for relation "a2a_rail_held_wait_close_audit" violates check constraint on evidence_file_sha256', False),
+])
+def test_only_the_evidence_s_own_unique_refusal_reads_as_used(text, used):
+    """A lost commit, a dropped connection or any other refusal must never read as a named, harmless `refused`."""
+    assert ledger._evidence_already_used(RuntimeError(text)) is used
+
+
+async def test_a_lost_connection_during_the_close_is_raised_not_refused(monkeypatch):
+    """Through the real ledger write: the connection drops on the close's own statement. It is raised (a person must look:
+    the commit may have landed), never turned into a named refusal, and the row is as it was."""
+    pid = await _held()
+    fence = await _fence(pid)
+    before = await _raw(pid)
+    real = database.fetch_one
+    write = ledger._CLOSE_HELD_WAIT_AUDITED_SQL if IS_POSTGRES else ledger._INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE
+
+    async def drop(query, values=None, *a, **k):
+        if query == write:
+            raise ConnectionError("server closed the connection unexpectedly")
+        return await real(query, values, *a, **k)
+    monkeypatch.setattr(database, "fetch_one", drop)
+    with pytest.raises(ConnectionError):
+        await _apply(pid, fence=fence)
+    monkeypatch.setattr(database, "fetch_one", real)
+    assert await _raw(pid) == before and await _records() == 0

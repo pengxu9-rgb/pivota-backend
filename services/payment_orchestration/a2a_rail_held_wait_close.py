@@ -4,18 +4,20 @@ ONE caller: jobs/a2a_rail_operator.py `close-held-wait` (a production one-off, t
 imports this module (tests/test_a2a_rail_held_wait_close.py pins it): no route, no schedule, no worker. Off unless
 A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED is on in the one-off's own env.
 
-WHAT IT MOVES. ONE `needs_payment_method` row with no page, its card request still pending and the worker's held code
+WHAT IT MOVES. ONE `needs_payment_method` row with no page, its card request (`payment.method-add#submit`) still pending and the worker's held code
 (a2a_rail_worker.HELD_WAIT) -> `failed` / `operator_confirmed_not_charged`. Nothing else: not a row with a card, a token, a
 quote, an order or a checkout task, not one that saw a money result, no other state or code.
 
 WHAT IT NEEDS. The provider's written statement for THIS card request, attested by the operator: nothing authorized, nothing
-charged, no order. It must name the conversation the request went out in (`pvt-<purchase id>-...`, unique to the purchase) or
-our reference for the buyer, and be dated at least an hour after the request and at most 7 days ago. The buyer is told "you
+charged, no order. It must name the conversation the request went out in (`pvt-<purchase id>-...`, unique to the purchase),
+and be dated at least an hour after the request and at most 7 days ago. The buyer is told "you
 weren't charged" on the strength of it, so without it there is no close, however old the row.
 
-WHAT IT RECORDS. One WARNING line: the purchase, the operator's handle, the opaque evidence reference and the evidence digest
-(the file's sha256 and every fact above are in it). Never the statement's text, the buyer's contact or the buyer reference.
-There is no audit row: migration 296's table takes only a checkout's confirmed decline.
+WHAT IT RECORDS. A row in `a2a_rail_held_wait_close_audit` (migration 308, append-only), written in ONE statement with the
+transition: the fence, the operator's handle, the opaque evidence reference, the file's sha256, the evidence digest, the
+times and the attestations. The statement's file hash and reference are each UNIQUE there, so one statement closes one wait.
+Never the statement's text, the buyer's contact, the member id or the provider reference (inside the digest). Then one
+WARNING line. 308 has no startup heal: until its gated one-off has run, the apply refuses (`held_wait_close_audit_not_ready`).
 
 THE FENCE. The row's code, state_entered_at, pending write and the time of it: the values the preview printed, repeated in the
 write's SQL with every "nothing else is on the row" rule. Not `claimed_by`: the worker claims and releases a held row every
@@ -47,7 +49,14 @@ logger = logging.getLogger(__name__)
 ENABLED_ENV = "A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED"
 RESOLUTION_CODE = worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED
 PROVIDER_STATUS = "NOTHING_FOUND"
-REFERENCE_KINDS = frozenset({"conversation_id", "buyer_reference"})
+#: Only the conversation: it names ONE purchase. Our reference for the buyer is the same for every purchase of one agent and
+#: user, so a statement naming it could close each of that buyer's held waits.
+REFERENCE_KINDS = frozenset({"conversation_id"})
+#: What an evidence reference may never CONTAIN, in any case: a conversation id (pvt-) or a member id (pvm_). 308 has the same
+#: CHECK; the provider reference and the row's member id are refused anywhere in it too.
+_NOT_A_REFERENCE = frozenset({"pvt-", "pvm_"})
+#: The ONE pending write this close is for: the card request. A bound card's write (worker.BOUND) means a card came back.
+CARD_REQUEST_WRITE = "#".join(worker.ADD_METHOD)
 #: An hour after the request: a page the provider opened for it has lapsed (30 minutes), and a statement made sooner can miss
 #: what lands later.
 MIN_AGE_SECONDS = 3600
@@ -81,6 +90,9 @@ def evidence_from(*, reference: Any, file_sha256: Any, observed_at: Any, provide
         raise CloseRefused("provider_reference_kind_invalid")
     if not isinstance(provider_reference, str) or not _REFERENCE_RE.match(provider_reference):
         raise CloseRefused("provider_reference_invalid")
+    if provider_reference.lower() in reference.lower() or any(mark in reference.lower() for mark in _NOT_A_REFERENCE):
+        # The reference goes into the lasting record and the log line: never the conversation or the buyer.
+        raise CloseRefused("evidence_reference_names_the_conversation_or_the_buyer")
     if attests_no_authorization is not True:
         raise CloseRefused("attestation_no_authorization_required")
     if attests_no_charge is not True:
@@ -151,8 +163,8 @@ def expected_from(*, code: Any, state_entered_at: Any, pending_write: Any, pendi
 
 
 def names_this_purchase(row: Mapping[str, Any], evidence: Evidence) -> bool:
-    if evidence.provider_reference_kind == "buyer_reference":
-        return bool(row.get("member_id")) and evidence.provider_reference == str(row["member_id"])
+    if evidence.provider_reference_kind != "conversation_id":
+        return False
     prefix = conversation_prefix(str(row["id"]))
     return evidence.provider_reference.startswith(prefix) and len(evidence.provider_reference) > len(prefix)
 
@@ -173,7 +185,7 @@ def decide(row: Optional[Mapping[str, Any]], *, expected: Expected, evidence: Ev
         raise CloseRefused("times_missing")
     if code != expected.code:
         raise CloseRefused("code_changed")
-    if row.get("pending_write") not in worker._CARD_BINDING_WRITES:
+    if row.get("pending_write") != CARD_REQUEST_WRITE:
         raise CloseRefused("not_a_card_request")
     if any(row.get(c) is not None for c in _MUST_BE_EMPTY):
         raise CloseRefused("more_than_a_card_request_on_the_row")
@@ -193,29 +205,65 @@ def decide(row: Optional[Mapping[str, Any]], *, expected: Expected, evidence: Ev
         raise CloseRefused("evidence_too_old")
     if not names_this_purchase(row, evidence):
         raise CloseRefused("provider_reference_does_not_name_this_purchase")
+    member = str(row.get("member_id") or "").lower()
+    if (member and member in evidence.reference.lower()) or evidence.provider_reference.lower() in evidence.reference.lower():
+        raise CloseRefused("evidence_reference_names_the_conversation_or_the_buyer")
 
 
 def may_close(row: Mapping[str, Any]) -> bool:
     """A listed row (its state, code and pending write) this close is for. What else is on the row, only its preview reads."""
-    return (row.get("state") == "needs_payment_method" and row.get("pending_write") in worker._CARD_BINDING_WRITES
+    return (row.get("state") == "needs_payment_method" and row.get("pending_write") == CARD_REQUEST_WRITE
             and bool(_HELD_CODE_RE.match(str(row.get("last_error_code") or ""))))
 
 
+def audit_record(row: Mapping[str, Any], *, evidence: Evidence, operator: str, origin: str, digest: str) -> Dict[str, Any]:
+    """The close's record (migration 308's columns), from the row `decide` passed. No provider reference, no contact."""
+    return {
+        "purchase_id": str(row["id"]), "from_state": row["state"], "from_code": row["last_error_code"],
+        "from_state_entered_at": _aware(row["state_entered_at"]), "from_pending_write": row["pending_write"],
+        "from_pending_write_at": _aware(row["pending_write_at"]), "resolved_state": "failed",
+        "resolution_code": RESOLUTION_CODE, "provider_status": PROVIDER_STATUS, "operator_ref": operator,
+        "evidence_source": EVIDENCE_SOURCE, "evidence_reference": evidence.reference,
+        "evidence_file_sha256": evidence.file_sha256, "evidence_observed_at": evidence.observed_at,
+        "provider_reference_kind": evidence.provider_reference_kind, "attests_no_authorization": True,
+        "attests_no_charge": True, "attests_no_merchant_order": True, "provider_origin": origin, "evidence_sha256": digest,
+    }
+
+
 async def close(purchase_id: str, *, expected: Expected, evidence: Evidence, operator: str) -> Dict[str, Any]:
-    """Apply. {"outcome": "resolved" | "refused", "reason": ...}. Refused writes nothing."""
+    """Apply. {"outcome": "resolved" | "already_resolved" | "refused", "reason": ...}. Refused writes nothing. The
+    transition and its record are ONE statement on Postgres (db/a2a_rail_ledger.close_held_wait): both or neither."""
     if not enabled():
         return {"outcome": "refused", "reason": "close_held_wait_disabled"}
+    if not await ledger.held_wait_close_audit_ready():
+        return {"outcome": "refused", "reason": "held_wait_close_audit_not_ready"}
     try:
-        digest = evidence_digest(evidence, provider_origin())
+        origin = provider_origin()
+        digest = evidence_digest(evidence, origin)
         row = await ledger.get_held_wait_candidate(purchase_id)
+        if row is not None and row.get("state") == "failed" and row.get("last_error_code") == RESOLUTION_CODE:
+            # A re-run after a lost answer: the same evidence and operator read as done; anything else is refused.
+            done = await ledger.get_held_wait_close(purchase_id)
+            if done and done.get("evidence_sha256") == digest and done.get("operator_ref") == operator:
+                return {"outcome": "already_resolved", "reason": RESOLUTION_CODE, "evidence_sha256": digest}
+            raise CloseRefused("already_closed_with_other_evidence" if done else "closed_without_a_record")
+        if row is not None and await ledger.get_held_wait_close(purchase_id) is not None:
+            # A record for a row that is still held: the close's two statements were cut between them (SQLite's arm only;
+            # Postgres writes both in one). Nothing more is written here: a person looks at the purchase and its record.
+            raise CloseRefused("record_without_close")
         decide(row, expected=expected, evidence=evidence, operator=operator)
         written = await ledger.close_held_wait(
             purchase_id, code=RESOLUTION_CODE, expected_code=expected.code, fence=row["_raw_fence"],
-            min_age_seconds=MIN_AGE_SECONDS)
+            min_age_seconds=MIN_AGE_SECONDS,
+            audit=audit_record(row, evidence=evidence, operator=operator, origin=origin, digest=digest))
         if not written:
             raise CloseRefused("fence_lost")
     except CloseRefused as refusal:
         return {"outcome": "refused", "reason": refusal.reason}
+    except ValueError as exc:
+        # The ledger's own refusals (evidence_already_used, a malformed id): named, never a value.
+        reason = str(exc) if re.match(r"^[a-z_]{3,64}\Z", str(exc)) else "write_refused"
+        return {"outcome": "refused", "reason": reason}
     logger.warning("a2a_rail_held_wait_close: closed a held wait purchase=%s from=%s operator=%s reference=%s evidence=%s",
                    purchase_id, expected.code, operator, evidence.reference, digest)
     return {"outcome": "resolved", "reason": RESOLUTION_CODE, "state": "failed", "evidence_sha256": digest}
