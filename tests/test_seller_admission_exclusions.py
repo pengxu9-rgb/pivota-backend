@@ -500,6 +500,12 @@ async def test_dry_run_refuses_a_key_it_cannot_form(db, monkeypatch):
     await _refuses_before_counting(monkeypatch, "examplestore.com.pe", BRAND, "unregistrable_domain")
 
 
+@pytest.mark.parametrize("brand", ["Brand\U0001e030Alpha", "\U0001ccd6RAND", "Brand\u0295", "Brand\U00031350"])
+async def test_a_brand_holding_a_version_dependent_code_point_is_refused_by_name(db, monkeypatch, brand):
+    """Not "empty_brand_key": the brand is there, and its key is one the copies may read differently."""
+    await _refuses_before_counting(monkeypatch, DOMAIN, brand, "version_dependent_brand")
+
+
 @pytest.mark.parametrize("brand", ["* Inc", "\uff0a", "*\u2122", " * ", "* Co."])
 async def test_a_brand_that_keys_to_the_wildcard_is_refused(db, monkeypatch, brand):
     await _refuses_before_counting(monkeypatch, DOMAIN, brand, "brand_normalises_to_wildcard")
