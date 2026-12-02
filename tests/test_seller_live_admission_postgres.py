@@ -1744,9 +1744,12 @@ async def test_the_writers_24_hours_are_24_hours_in_a_session_whose_clocks_chang
     """A POSIX zone whose clocks change within the next 24 hours, forward or back."""
     import asyncpg  # noqa: F401
 
-    change = (_now() - timedelta(hours=5) + timedelta(hours=12)).timetuple().tm_yday - 1
-    far = (change + 180) % 365
-    zone = f"EST5EDT,{change}/2,{far}/2" if start == "spring" else f"EST5EDT,{far}/2,{change}/2"
+    # The change falls 12 hours from now, at its own wall time: a start is read in the zone's standard time (UTC-5), an end
+    # in its daylight time (UTC-4). A fixed 02:00 on today's date had already passed once the zone's day was a few hours old.
+    at = _now() + timedelta(hours=12) - timedelta(hours=5 if start == "spring" else 4)
+    change = f"{at.timetuple().tm_yday - 1}/{at:%H:%M:%S}"
+    far = f"{(at.timetuple().tm_yday - 1 + 180) % 365}/2"
+    zone = f"EST5EDT,{change},{far}" if start == "spring" else f"EST5EDT,{far},{change}"
     if where == "person":  # a person's expiry is kept as it was sent
         want = _now() + timedelta(days=3)
         row = await _insert(db, _person_row(expires_at=want))
