@@ -1341,7 +1341,7 @@ MONEY_RESULT_SEEN = "money_result_seen"
 #: after a cancel (scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS, 5 s), and with the shutdown's own drain before it (3 s)
 #: inside the platform's 10 s. The cancel goes on either way.
 HOLD_WRITE_SECONDS = 3.0
-#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_release_all` leaves them
+#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_give_back` leaves them
 #: alone, or they would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued
 #: (STALE_LEASE_SECONDS). A worker id is one tick's: a write that never ends touches no later tick's claim on the same purchase.
 _HOLDS_ON_THE_WAY: Set[Tuple[str, str]] = set()
@@ -2381,6 +2381,48 @@ def _checkout_setup(row: Mapping[str, Any]) -> Optional[a2a_rail.CheckoutSetup]:
     )
 
 
+#: What of the checkout's `shipping` the buyer is shown before they approve: the name and the address. Never the email
+#: or the phone.
+SHIP_TO_FIELDS = ("first_name", "last_name", "address1", "address2", "city", "state", "zip_code", "country")
+
+
+def checkout_ship_to(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
+    """The name and address the checkout would be sent, or None when it could not be sent at all. Read FROM
+    `_checkout_setup`'s own answer, so what the buyer is shown before they approve is what goes to the store."""
+    setup = _checkout_setup(row)
+    return None if setup is None else {k: setup.shipping[k] for k in SHIP_TO_FIELDS if k in setup.shipping}
+
+
+#: A code's segment that means a person decides (the checkout's and the VIC step's own sets come with it).
+_HELD_SEGMENTS = frozenset({MONEY_RESULT_SEEN, "pending_write_unreconcilable", "vic_order_mismatch"})
+
+
+def held_for_a_person(row: Mapping[str, Any]) -> bool:
+    """Nobody goes on with this row without a person: a money answer, a write a crashed step left (said in the code, or not yet),
+    a checkout's or a VIC order's hold. By the code and the write alone, whatever the state. Pure."""
+    code = str(row.get("last_error_code") or "")
+    segments = set(code.split(":"))
+    return (bool(segments & (_HELD_SEGMENTS | _VIC_HOLD_CODES | held_checkout_codes())) or code.endswith(HELD_WAIT)
+            or (bool(row.get("pending_write")) and _last_code(row) == "worker_error"))
+
+
+#: Codes an ended purchase carries when a token may have been issued whose id we never kept (or could not keep).
+_TOKEN_UNSEEN_CODES = frozenset({
+    "token_request_unresolved", "reconcile_exhausted", "approval_page_invalid", "token_answer_unrecognised",
+    "token_id_unstorable", "buyer_approval_missing",
+})
+
+
+def token_requested(row: Mapping[str, Any]) -> bool:
+    """A payment token was, or may have been, issued for this purchase: its id is on the row, a token write is
+    pending, or the purchase ended on a token answer we could not read or keep. It names nothing of the token. May say
+    yes where none was issued (the words that go with it say "if"); never no where one is on the row."""
+    if row.get("payment_token_id") or row.get("pending_write") in _TOKEN_WRITES:
+        return True
+    segments = [str(row.get(c) or "").split(":")[0] for c in ("last_error_code", "refusal_reason")]
+    return any(code in _TOKEN_UNSEEN_CODES for code in segments)
+
+
 def _checkout_inputs(s: _Step) -> Optional[a2a_rail.CheckoutSetup]:
     """The setup to relay the token with, or None: the checkout dial is off (the token step then runs
     exactly as it did before the checkout existed), or the contact is incomplete."""
@@ -3353,9 +3395,13 @@ async def run_tick(
     except Exception as exc:  # noqa: BLE001 - the orphan pass failing must not stop the steps
         logger.warning("a2a_rail_worker: orphan token pass failed error_type=%s", type(exc).__name__)
     deadline = clock() + max(0.0, budget_seconds)
-    rows = await ledger.claim_due_purchases(worker, limit=limit)
-    pending = list(rows)
+    pending: List[Mapping[str, Any]] = []
+    stepped: Set[str] = set()
+    ended = False
     try:
+        # Inside the try: the claims are one statement each and their list comes back only at the end, so a tick cut among them
+        # (or a claim that raises) holds rows nobody has the list of. They are found by this tick's own name (`_give_back`).
+        pending = list(await ledger.claim_due_purchases(worker, limit=limit))
         while pending:
             row = pending[0]
             if clock() >= deadline:
@@ -3395,19 +3441,29 @@ async def run_tick(
                     pass
                 bump("error")
             pending.pop(0)
+            stepped.add(str(row["id"]))
+        ended = True
     finally:
         # Deferred, or cut by the scheduler deadline (CancelledError): give back every claim not
         # stepped. A step cut mid-call keeps any pending write it recorded; release keeps that too.
-        if pending:
-            await asyncio.shield(_release_all(pending, worker))
+        if pending or not ended:
+            await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
     return counts
 
 
-async def _release_all(rows: List[Mapping[str, Any]], worker: str) -> None:
-    for row in rows:
-        if (str(row["id"]), worker) in _HOLDS_ON_THE_WAY:
+async def _give_back(ids: List[str], stepped: Set[str], worker: str, *, every: bool) -> None:
+    """The claims of this tick (`worker` is one tick's name) it did not step. `every`: it was cut, so also those it never had the
+    list of; on the tick's own connection, where a claim's statement that was under way has ended. A row it stepped is its step's:
+    what that left claimed is the requeue's. The read failing, the rows it knows of."""
+    if every:
+        try:
+            ids = [*ids, *(i for i in await ledger.list_claims_of(worker) if i not in ids and i not in stepped)]
+        except Exception as exc:  # noqa: BLE001 - the stale-claim requeue frees the others
+            logger.warning("a2a_rail_worker: claims of a cut tick not read error_type=%s", type(exc).__name__)
+    for purchase_id in ids:
+        if (purchase_id, worker) in _HOLDS_ON_THE_WAY:
             continue
         try:
-            await ledger.release_claim(row["id"], worker)
+            await ledger.release_claim(purchase_id, worker)
         except Exception:  # noqa: BLE001 - the stale-claim requeue frees it
             pass

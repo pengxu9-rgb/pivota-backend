@@ -21,6 +21,7 @@ import routes.agent_internal_commerce_purchases as internal_routes  # noqa: E402
 from tests.test_agent_internal_commerce_purchases import (  # noqa: E402,F401
     INTERNAL, PUBLIC, _a2a, _db, _env, _get, _headers, _mounted, _no_network, _public,
 )
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs from the _postgres file")
 
@@ -46,11 +47,7 @@ async def test_an_a2a_body_names_the_paying_card_once_its_token_is_minted(monkey
     assert body["payment_card"] == {"network": "visa", "last4": "4444"}
     public = await _public(f"{PUBLIC}/{rail_id}")
     assert "payment_card" not in public.json()
-    # The leak check reads the public body with its random ids taken out (the rail purchase's and its parent's).
-    text = public.text
-    for random_id in {rail_id, public.json()["purchase_id"]}:
-        text = text.replace(random_id, "<id>")
-    assert "4444" not in text
+    assert not says_number(public.text, "4444")  # on its own: the body's random ids and times hold any four digits by chance
     assert {k: v for k, v in body.items() if k != "payment_card"} == public.json()
 
 
