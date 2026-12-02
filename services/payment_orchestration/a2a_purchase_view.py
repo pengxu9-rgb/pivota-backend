@@ -139,6 +139,10 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     ):
         view["hosted_url"] = row["buyer_action_url"]
         view["hosted_url_expires_at"] = row.get("buyer_action_expires_at")
+    if purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
+        # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
+        # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.
+        view["card_consent_required"] = {"expires_at": row.get("buyer_action_expires_at")}
     if a2a_shipping_address.awaits_contact(row, now):
         # Asked for only while the purchase waits for it: THE shared rule (a2a_shipping_address.awaits_contact),
         # which the consent POST applies too, so the read never offers a step the POST then refuses.

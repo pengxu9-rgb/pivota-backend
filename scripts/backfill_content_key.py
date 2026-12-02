@@ -49,6 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db.database import database  # noqa: E402
 from services.catalog_identity import make_content_key  # noqa: E402
+from config.platform import is_production  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,21 @@ async def _fetch_candidates(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows or []]
 
 
+class RefusedOnProduction(RuntimeError):
+    """--apply on production (ADR-032 M11 item 2)."""
+
+
+REFUSAL = (
+    "backfill_content_key --apply is retired on production: it builds content_key from brand + title + "
+    "barcode, which no intake door mints any more, so a filled row would land on a key its barcode-mates "
+    "do not share. The intake writers set content_key whenever brand and title are present, and without "
+    "them this script cannot key a row either. Dry runs still work."
+)
+
+
 async def _drive(args: argparse.Namespace) -> Dict[str, Any]:
+    if args.apply and is_production():
+        raise RefusedOnProduction(REFUSAL)
     if not getattr(database, "is_connected", False):
         await database.connect()
 
@@ -175,7 +190,11 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parse_args()
-    report = asyncio.run(_drive(args))
+    try:
+        report = asyncio.run(_drive(args))
+    except RefusedOnProduction as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(json.dumps(report, indent=2, default=str))
     return 0
 

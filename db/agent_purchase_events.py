@@ -444,6 +444,26 @@ _A2A_CANDIDATES_SQL_SQLITE = """
      LIMIT :limit
 """
 
+
+def _with_card_consent_wait(sql: str, now: str) -> str:
+    """The same read with ONE more kind of row: the card step's consent wait, which has no page
+    (db/a2a_rail_ledger.card_consent_waits). The agent is told the buyer has a step, with no URL. One event per state, so the
+    page that follows sends no second one: the link the agent was given is the same. `no_page` says which rows have none yet.
+    Pure text, nothing raised here (an import that fails would take the worker's whole schedule with it): that a change of the
+    text above still yields this read is a test's to say (tests/test_a2a_rail_card_consent.py)."""
+    page = "AND r.buyer_action_kind = 'approval'))\n"
+    state = "r.state AS rail_state\n"
+    wait = (f"            OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL\n"
+            f"                AND r.buyer_action_expires_at > {now}\n"
+            "                AND (r.last_error_code IS NULL OR r.last_error_code NOT LIKE '%money_result_seen%'))\n")
+    return sql.replace(page, page + wait).replace(
+        state, "r.state AS rail_state,\n           (r.buyer_action_url IS NULL) AS no_page\n")
+
+
+#: Read only with the AgenPas consent gate on: off, the statement is the one above, unchanged.
+_A2A_CANDIDATES_WITH_WAIT_SQL = _with_card_consent_wait(_A2A_CANDIDATES_SQL, "clock_timestamp()")
+_A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = _with_card_consent_wait(_A2A_CANDIDATES_SQL_SQLITE, "CURRENT_TIMESTAMP")
+
 #: How long a `no_action` skip stands before the purchase is looked at again (same state).
 NO_ACTION_RECHECK_SECONDS = 300
 
@@ -475,8 +495,14 @@ async def reap_candidates(*, lookback_hours: int = 24, limit: int = 200) -> List
     return _candidates(rows)
 
 
-async def a2a_candidates(*, lookback_hours: int = 24, limit: int = 200) -> List[Dict[str, Any]]:
+async def a2a_candidates(
+    *, lookback_hours: int = 24, limit: int = 200, card_consent_wait: bool = False
+) -> List[Dict[str, Any]]:
+    """`card_consent_wait`: the purchases that wait for the card step's consent too (the caller's gate is on)."""
     params = _candidate_params(lookback_hours, limit)
+    if card_consent_wait:
+        return _candidates(await database.fetch_all(
+            _A2A_CANDIDATES_WITH_WAIT_SQL if IS_POSTGRES else _A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE, params))
     if IS_POSTGRES:
         rows = await database.fetch_all(_A2A_CANDIDATES_SQL, params)
     else:

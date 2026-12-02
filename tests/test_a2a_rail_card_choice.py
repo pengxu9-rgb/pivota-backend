@@ -37,10 +37,23 @@ NEWEST = {**VISA, "id": "pm_newest", "last4": "4242", "created_at": "2026-11-20T
 
 
 @pytest.fixture(autouse=True)
-def picker_on(monkeypatch):
+async def picker_on(monkeypatch, _db):  # noqa: F811
     # The card choice runs only with the consent gate on too (the card is part of the buyer's approval step).
     monkeypatch.setenv(ledger.CARD_PICKER_ENABLED_ENV, "1")
     monkeypatch.setenv(purchase_consent.GATE_ENV, "1")
+    await database.execute("DELETE FROM agent_purchase_consents")
+    yield
+    # Other files narrow this table's CHECKs: leave no row of ours behind.
+    await database.execute("DELETE FROM agent_purchase_consents")
+
+
+async def _approval_consent(pid, *, agent=AGENT):
+    """The buyer accepted the approval's terms: what the card-choice POST requires before it records anything."""
+    import db.agent_purchase_consents as consents_db
+    await consents_db.record(
+        rail="a2a", rail_purchase_id=pid, agent_id=agent, step="approval",
+        approval_epoch=purchase_consent.approval_epoch("a2a", "approval"), terms_version="t", privacy_version="p",
+        terms_url="https://legal.example/t", privacy_url="https://legal.example/p", offer_issued_at=datetime.now(timezone.utc))
 
 
 async def _waiting(*cards, method=VISA):
@@ -49,6 +62,7 @@ async def _waiting(*cards, method=VISA):
     rail = Rail().on("payment.method-view#submit", _methods(*cards))
     assert await _step(rail, pid) == worker.CARD_CHOICE_REQUIRED
     assert rail.actions() == ["payment.method-view#submit"]  # a read only: nothing minted
+    await _approval_consent(pid)
     return pid
 
 
@@ -214,7 +228,9 @@ async def test_turning_the_dial_off_ends_the_waits_deadline(monkeypatch):
 
 
 async def test_the_dial_off_mints_on_the_rows_card_as_before(monkeypatch):
+    # With the consent gate off too: the gate on and the picker off takes no purchase (test_a2a_rail_approval_consent.py).
     monkeypatch.delenv(ledger.CARD_PICKER_ENABLED_ENV, raising=False)
+    monkeypatch.delenv(purchase_consent.GATE_ENV, raising=False)
     pid = await _locked(VISA)
     rail = Rail().on("payment.method-view#submit", _methods(VISA, NEWEST)).on("payment.token-setup#submit", _visa_page())
     assert await _step(rail, pid) == "approval_page_issued"
