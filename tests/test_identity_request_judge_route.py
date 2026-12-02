@@ -411,6 +411,42 @@ async def test_a_partner_input_anchor_is_judged_as_product_text_only(client, age
     assert "Sentinel" not in json.dumps(line) and "partner-shop" not in json.dumps(line)
 
 
+@pytest.mark.parametrize("missing", ["absent", "null"])
+async def test_a_partner_input_anchor_needs_no_host_and_no_link(client, agents, missing):
+    """The owner's "Partner's three fields" (2026-12-02): the gateway sends a partner line as brand, title and variant
+    title only. With no host and no link it is judged as before, and only those three fields reach the agents."""
+    anchor = {"source": "partner_input", "title": "Sentinelpartner Glow Serum 30ml", "brand": "Brand Alpha",
+              "variant_title": "Sentinelshade"}
+    if missing == "null":
+        anchor.update(host=None, url=None)
+    res = await post(client, body(anchor=anchor))
+    assert res.status_code == 200
+    r0 = res.json()["results"][0]
+    assert r0["view_version"] == "pa1"
+    assert agents["matcher"].calls[0]["a"] == {"brand": "Brand Alpha", "title": "Sentinelpartner Glow Serum 30ml",
+                                              "variant_title": "Sentinelshade"}
+
+
+@pytest.mark.parametrize("source", ["pivota_catalog", "shopify_global_catalog", "shopify_door"])
+@pytest.mark.parametrize("side", ["anchor", "candidate"])
+@pytest.mark.parametrize("field", ["host", "url"])
+async def test_every_other_listing_still_names_its_host_and_its_link(client, agents, source, side, field):
+    bare = {k: v for k, v in listing(source=source).items() if k != field}
+    payload = body(anchor=bare) if side == "anchor" else body(candidates=[bare])
+    res = await post(client, payload)
+    assert (res.status_code, refusal(res)["error"]) == (400, "invalid_body")
+    assert agents["made"] == []
+    nulled = body(anchor={**listing(source=source), field: None}) if side == "anchor" else \
+        body(candidates=[{**listing(source=source), field: None}])
+    assert (await post(client, nulled)).status_code == 400
+
+
+async def test_a_partner_input_candidate_with_no_link_is_still_source_terms(client, agents):
+    cand = {"source": "partner_input", "title": "Glow Serum 30ml", "brand": "Brand Alpha"}
+    res = await post(client, body(candidates=[cand]))
+    assert res.json()["results"][0]["reasons"] == ["source_terms"] and agents["matcher"].calls == []
+
+
 async def test_a_partner_input_candidate_is_source_terms(client, agents):
     res = await post(client, body(candidates=[listing(host="store-b.invalid", source="partner_input")]))
     assert res.json()["results"][0]["reasons"] == ["source_terms"] and agents["matcher"].calls == []
