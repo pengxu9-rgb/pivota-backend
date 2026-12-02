@@ -777,3 +777,21 @@ async def test_a_throttle_is_not_retried_and_only_a_challenged_checkout_moves_th
     assert await elig.is_cart_link_eligible("podl.us", "US") is False
     assert len([u for u in store.urls() if "judydoll.com" in u]) == 1, "one request: no retry, no permalink"
     assert 2.0 not in clock.sleeps, "no retry delay was slept"
+
+
+async def test_a_row_with_no_hint_reaches_the_real_preflight_which_picks_the_catalog_s_variant(monkeypatch):
+    """The repo's own mylife-store.com row names no variant and no handle: the job asks the preflight with neither, and the
+    real preflight reads the catalog, picks its representative variant and lands the checkout on it."""
+    from services.tierb_cart_link_merchants import load_merchants
+    row = next(m for m in load_merchants() if (m.domain, m.market) == ("mylife-store.com", "US"))
+    assert (row.variant_id, row.product_handle) == (None, None)
+    monkeypatch.setitem(VIDS, "mylife-store.com", "48000000000777")
+    clock = FakeClock()
+    store = Storefronts(clock, {"mylife-store.com": "eligible"})
+    summary = await run(clock=clock, dry_run=True, merchants=[row], transport=store.transport())
+    assert summary.counts == {"ELIGIBLE": 1}
+    urls = store.urls()
+    assert any(u.endswith("/products.json") or "/products.json?" in u for u in urls), urls
+    cart = [u for u in urls if "/cart/" in u]
+    assert len(cart) == 1 and "48000000000777" in cart[0]
+    assert not any("/variants/" in u for u in urls)  # nothing named, so no named variant was looked up
