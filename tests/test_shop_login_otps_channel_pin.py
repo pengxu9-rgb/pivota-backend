@@ -1,8 +1,17 @@
 """Every statement on shop_login_otps names the channel it means.
 
 The table holds codes (channel "email") and, since services/signin_attempt_limit.py, one row per counted password
-guess ("password", "pwset"). A reader that forgets the channel would take a guess for a code, or count one as the
+guess ("password", "portal", "pwset"). A reader that forgets the channel would take a guess for a code, or count one as the
 other. This reads the repository's own source, so a statement added later cannot forget.
+
+What counts as naming the channel: `channel = <literal or bind>` or `channel IN (<literals or binds>)`, right after
+WHERE or AND, outside CASE, FILTER and ORDER BY. A test of the channel anywhere else (a select list, a join's ON, an
+ORDER BY) does not filter rows, so it does not count. A statement may not be built at run time (+, %, .format, an
+f-string) unless it is one of those listed by name, and the table's name may not be split.
+
+What this does NOT read: SQL in a variable assembled outside one literal, a raw driver connection, or a statement in a
+file that is not in _FILES. The file list is what covers those: any file that names the table fails this test until it
+is read and named.
 """
 
 from __future__ import annotations
@@ -19,7 +28,12 @@ _USE = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|TABLE|ONLY|TRUNCATE|USING)\s+(?:p
 _NAME = re.compile(r"shop_login_otps", re.I)
 #: What would let a statement past its own filter, or change a row's channel.
 _LOOSE = re.compile(r"\bOR\b|--|/\*|\bSET\b(?:(?!\bWHERE\b)[\s\S])*\bchannel\s*=|\bTRUNCATE\b|\bUSING\b|\bNOT\s+IN\b|\bchannel\s*(?:<>|!=)", re.I)
-_FILTER = re.compile(r"\bchannel\s*(?:=|IN\b)\s*(?:'|:|CAST\(:|\()", re.I)
+_VALUE = r"(?:'[a-z]+'|:\w+|CAST\(:\w+\s+AS\s+varchar\))"
+_FILTER = re.compile(rf"(?:\bWHERE|\bAND)\s+channel\s*(?:=\s*{_VALUE}|IN\s*\(\s*{_VALUE}(?:\s*,\s*{_VALUE})*\s*\))", re.I)
+#: Where a channel test filters nothing: removed before the filters are counted.
+_NOT_A_FILTER = [re.compile(p, re.I) for p in (r"\bCASE\b[\s\S]*?\bEND\b", r"\bFILTER\s*\([^)]*\)", r"\bORDER\s+BY\b[^)]*")]
+#: Pieces of the name, as a split name would leave them.
+_PIECE = re.compile(r"shop_login(?!_otps)|(?<!shop_)login_otps|^_?otps\b|\bshop_login_?o?t?p?$", re.I)
 _INSERT = re.compile(r"INSERT\s+INTO\s+shop_login_otps\s*\(\s*channel\s*,", re.I)
 
 #: Where the table may be named at all, and why.
@@ -49,6 +63,22 @@ def _docstrings(tree: ast.AST) -> set[int]:
     return found
 
 
+def _filters(text: str) -> int:
+    for pattern in _NOT_A_FILTER:
+        text = pattern.sub(" ", text)
+    return len(_FILTER.findall(text))
+
+
+def _folded(node: ast.AST):
+    """The string a + of string constants makes, or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded(node.left), _folded(node.right)
+        return None if left is None or right is None else left + right
+    return None
+
+
 def problems(source: str, *, defines: bool = False, lists: bool = False) -> list[str]:
     """`defines`: the one file where the table is made, as Table("shop_login_otps", ...). `lists`: the file that names
     it in a set of table names."""
@@ -62,11 +92,12 @@ def problems(source: str, *, defines: bool = False, lists: bool = False) -> list
         if lists and isinstance(node, ast.Set):
             skip.update(id(e) for e in node.elts)
     inserts = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "insert"}
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     for node in ast.walk(tree):
         # SQL: every mention is a use this reads, every use names a channel, and nothing loosens it.
         text = None if id(node) in skip else _text(node)
         if text and _NAME.search(text):
-            uses, named = len(_USE.findall(text)), len(_FILTER.findall(text)) + len(_INSERT.findall(text))
+            uses, named = len(_USE.findall(text)), _filters(text) + len(_INSERT.findall(text))
             short = " ".join(text.split())[:80]
             if uses != len(_NAME.findall(text)):
                 found.append(f"the table is named in a way this does not read: {short}")
@@ -74,6 +105,19 @@ def problems(source: str, *, defines: bool = False, lists: bool = False) -> list
                 found.append(f"{uses} use(s) of the table, {named} naming a channel: {short}")
             elif _LOOSE.search(text):
                 found.append(f"a filter that can be got around: {short}")
+        # Built at run time: whatever is added could loosen what this read.
+        if isinstance(node, ast.JoinedStr) and _NAME.search(_text(node) or "") and id(node) not in skip:
+            found.append(f"a statement on the table built at run time (f-string), line {node.lineno}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            parts = [_text(side) or "" for side in (node.left, node.right)]
+            if any(_NAME.search(p) for p in parts) or _NAME.search(_folded(node) or ""):
+                found.append(f"a statement on the table built at run time (+ or %), line {node.lineno}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format" \
+                and _NAME.search(_text(node.func.value) or ""):
+            found.append(f"a statement on the table built at run time (.format), line {node.lineno}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip \
+                and _PIECE.search(node.value):
+            found.append(f"a piece of the table's name, line {node.lineno}")
         # Python: the table object is only imported, defined, and inserted into. A select, update, delete, alias or
         # attribute of another module could not be read for its channel here: write SQL.
         if isinstance(node, ast.Name) and node.id == "shop_login_otps" and isinstance(node.ctx, ast.Load):
@@ -84,14 +128,18 @@ def problems(source: str, *, defines: bool = False, lists: bool = False) -> list
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if any(a.name == "shop_login_otps" and a.asname not in (None, a.name) for a in node.names):
                 found.append("shop_login_otps imported under another name")
-        # A code is inserted as a code.
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "values":
-            made = node.func.value
-            if isinstance(made, ast.Call) and isinstance(made.func, ast.Attribute) and made.func.attr == "insert" \
-                    and getattr(made.func.value, "id", "") == "shop_login_otps":
-                channels = [k.value for k in node.keywords if k.arg == "channel"]
-                if not (len(channels) == 1 and getattr(channels[0], "value", None) == "email"):
-                    found.append("an insert of something else than a code")
+        # A code is inserted as a code: shop_login_otps.insert().values(channel="email", ...), and only so.
+        if isinstance(node, ast.Attribute) and node.attr == "insert" and getattr(node.value, "id", "") == "shop_login_otps":
+            call = parents.get(id(node))
+            values = parents.get(id(call)) if call is not None else None
+            outer = parents.get(id(values)) if values is not None else None
+            ok = (isinstance(call, ast.Call) and call.func is node and not call.args and not call.keywords
+                  and isinstance(values, ast.Attribute) and values.attr == "values"
+                  and isinstance(outer, ast.Call) and outer.func is values and not outer.args
+                  and all(k.arg is not None for k in outer.keywords)
+                  and [getattr(k.value, "value", None) for k in outer.keywords if k.arg == "channel"] == ["email"])
+            if not ok:
+                found.append(f"an insert of something else than a code, line {node.lineno}")
     return found
 
 
@@ -170,6 +218,31 @@ def test_the_pin_found_the_statements_it_is_about():
     "q = shop_login_otps.insert().values(**row)",
     'q = shop_login_otps.insert().values(channel=kind)',
     'T = Table("shop_login_otps", metadata)',
+    # the channel tested where it filters nothing
+    "Q = \"SELECT SUM(CASE WHEN channel = 'email' THEN 1 END) FROM shop_login_otps WHERE email_normalized = :e\"",
+    "Q = \"SELECT COUNT(*) FILTER (WHERE channel = 'email'), COUNT(*) FROM shop_login_otps\"",
+    "Q = \"SELECT id FROM shop_login_otps ORDER BY channel = 'email'\"",
+    "Q = \"SELECT 1 FROM shop_users u JOIN shop_login_otps o ON u.channel = 'email'\"",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE o.channel = 'email'\"",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE channel = (channel)\"",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE channel IN (SELECT DISTINCT channel FROM x)\"",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE email_normalized = :e OR channel = 'email'\"",
+    # built at run time
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE channel = :c\" + \" OR TRUE\"",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE channel = :c {x}\".format(x='OR TRUE')",
+    "Q = \"SELECT 1 FROM shop_login_otps WHERE channel = :c %s\" % extra",
+    "Q = f\"SELECT 1 FROM shop_login_otps WHERE channel = :c {extra}\"",
+    # the name split
+    "T = 'shop_login_' + 'otps'",
+    "T = 'shop_' + 'login_otps'",
+    "T = 'shop_login_o' + 'tps'",
+    # inserts that are not a code's
+    "database.execute(shop_login_otps.insert(), {'channel': 'portal'})",
+    "q = shop_login_otps.insert().from_select(['channel'], s)",
+    "q = shop_login_otps.insert().values({'channel': 'portal'})",
+    "q = shop_login_otps.insert(values={'channel': 'portal'})",
+    "q = shop_login_otps.insert().values(channel='email', **more)",
+    "q = shop_login_otps.insert()",
 ])
 def test_the_pin_refuses(source):
     assert problems(source)
@@ -182,6 +255,9 @@ def test_the_pin_refuses(source):
     "q = shop_login_otps.insert().values(channel='email')",
     "from db.accounts import shop_login_otps",
     "Q = 'SELECT * FROM shop_login_otps WHERE channel IN (:a, :b)'",
+    "Q = \"SELECT SUM(CASE WHEN channel = 'x' THEN 1 END) FROM shop_login_otps WHERE channel IN (CAST(:a AS varchar), :b)\"",
+    "Q = \"UPDATE shop_login_otps SET n = 1 WHERE id = :id AND channel = 'email'\"",
+    "K = 'login_otp:email'",
     '"""Rows of shop_login_otps hold codes."""',
 ])
 def test_the_pin_accepts(source):

@@ -91,7 +91,7 @@ async def db():
         await database.execute(str(CreateTable(table, if_not_exists=True).compile(dialect=postgresql.dialect())))
     await database.execute(USERS_DDL)
     await database.execute(EMPLOYEES_DDL)
-    await database.execute("DELETE FROM shop_login_otps WHERE channel IN ('password', 'pwset')")
+    await database.execute("DELETE FROM shop_login_otps WHERE channel IN ('password', 'portal', 'pwset')")
     yield database
     if not was_connected and database.is_connected:
         await database.disconnect()

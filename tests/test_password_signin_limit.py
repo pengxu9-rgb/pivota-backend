@@ -1129,15 +1129,18 @@ async def test_staff_routes_refuse_when_an_attempt_cannot_be_counted(staff, chec
     assert checks == []
 
 
-@pytest.mark.parametrize("route", sorted(ROUTES))
-async def test_a_busy_process_answers_the_same_for_anyone(staff, monkeypatch, route):
+@pytest.mark.parametrize("route", [*sorted(ROUTES), "/merchant/onboarding/register"])
+async def test_a_busy_process_answers_the_same_for_anyone(staff, checks, monkeypatch, route):
+    """And never as if a password had been proven: a sign-up would then rewrite the account's password."""
     monkeypatch.setattr(pc, "SLOT_WAIT_SECONDS", 0.1)
     gate = asyncio.Event()
     tasks = await _hold(IP, 5, gate)
     try:
-        got = [await signin(staff, route, email) for email in ("merchant@example.com", UNKNOWN)]
+        ask = (lambda email: register(staff, email, RIGHT)) if "onboarding" in route else (lambda email: signin(staff, route, email))
+        got = [await ask(email) for email in ("merchant@example.com", UNKNOWN)] if "onboarding" not in route else \
+            [await ask("merchant@example.com"), await ask("agent@example.com")]
         assert [(r.status_code, r.json()) for r in got] == [(503, STAFF_BUSY)] * 2
-        assert await rows() == []
+        assert await rows() == [] and checks == []
     finally:
         gate.set()
         await asyncio.gather(*tasks, return_exceptions=True)
