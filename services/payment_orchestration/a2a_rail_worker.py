@@ -1341,7 +1341,7 @@ MONEY_RESULT_SEEN = "money_result_seen"
 #: after a cancel (scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS, 5 s), and with the shutdown's own drain before it (3 s)
 #: inside the platform's 10 s. The cancel goes on either way.
 HOLD_WRITE_SECONDS = 3.0
-#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_release_all` leaves them
+#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_give_back` leaves them
 #: alone, or they would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued
 #: (STALE_LEASE_SECONDS). A worker id is one tick's: a write that never ends touches no later tick's claim on the same purchase.
 _HOLDS_ON_THE_WAY: Set[Tuple[str, str]] = set()
@@ -3353,9 +3353,13 @@ async def run_tick(
     except Exception as exc:  # noqa: BLE001 - the orphan pass failing must not stop the steps
         logger.warning("a2a_rail_worker: orphan token pass failed error_type=%s", type(exc).__name__)
     deadline = clock() + max(0.0, budget_seconds)
-    rows = await ledger.claim_due_purchases(worker, limit=limit)
-    pending = list(rows)
+    pending: List[Mapping[str, Any]] = []
+    stepped: Set[str] = set()
+    ended = False
     try:
+        # Inside the try: the claims are one statement each and their list comes back only at the end, so a tick cut among them
+        # (or a claim that raises) holds rows nobody has the list of. They are found by this tick's own name (`_give_back`).
+        pending = list(await ledger.claim_due_purchases(worker, limit=limit))
         while pending:
             row = pending[0]
             if clock() >= deadline:
@@ -3395,19 +3399,29 @@ async def run_tick(
                     pass
                 bump("error")
             pending.pop(0)
+            stepped.add(str(row["id"]))
+        ended = True
     finally:
         # Deferred, or cut by the scheduler deadline (CancelledError): give back every claim not
         # stepped. A step cut mid-call keeps any pending write it recorded; release keeps that too.
-        if pending:
-            await asyncio.shield(_release_all(pending, worker))
+        if pending or not ended:
+            await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
     return counts
 
 
-async def _release_all(rows: List[Mapping[str, Any]], worker: str) -> None:
-    for row in rows:
-        if (str(row["id"]), worker) in _HOLDS_ON_THE_WAY:
+async def _give_back(ids: List[str], stepped: Set[str], worker: str, *, every: bool) -> None:
+    """The claims of this tick (`worker` is one tick's name) it did not step. `every`: it was cut, so also those it never had the
+    list of; on the tick's own connection, where a claim's statement that was under way has ended. A row it stepped is its step's:
+    what that left claimed is the requeue's. The read failing, the rows it knows of."""
+    if every:
+        try:
+            ids = [*ids, *(i for i in await ledger.list_claims_of(worker) if i not in ids and i not in stepped)]
+        except Exception as exc:  # noqa: BLE001 - the stale-claim requeue frees the others
+            logger.warning("a2a_rail_worker: claims of a cut tick not read error_type=%s", type(exc).__name__)
+    for purchase_id in ids:
+        if (purchase_id, worker) in _HOLDS_ON_THE_WAY:
             continue
         try:
-            await ledger.release_claim(row["id"], worker)
+            await ledger.release_claim(purchase_id, worker)
         except Exception:  # noqa: BLE001 - the stale-claim requeue frees it
             pass
