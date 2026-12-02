@@ -1399,6 +1399,9 @@ async def ingest_standard_products(
     source_domain: Optional[str] = None,
 ) -> Dict[str, Any]:
     source_domain_value = str(source_domain or "").strip() or None
+    from services.intake_identity import DOOR_CATALOG_SYNC, warn_if_door_off_in_production
+
+    warn_if_door_off_in_production(DOOR_CATALOG_SYNC, writer="ingest_standard_products")
     stats = {
         "products_scanned": len(product_payloads or []),
         "products_ingested": 0,
