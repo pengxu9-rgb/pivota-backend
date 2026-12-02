@@ -26,6 +26,9 @@ from services.payment_orchestration import a2a_rail, purchase_consent
 router = APIRouter(include_in_schema=False)
 PATH = '/accounts/buyer/v1/card-enrollment'
 ACCOUNTS_ORIGIN = 'https://agent.pivota.cc'
+LANDING_PATH = '/agenpas/card-setup'
+LANDING_HOST = 'pay.agenpaz.com'
+REVIEW_URL = ACCOUNTS_ORIGIN + '/api' + PATH
 PROVIDER_ORIGIN = 'https://agent.agenzo.com'
 ACTION = 'evonet_card_page_requested_v1'
 ACCESS_COOKIE_NAME = 'acc_access_token'
@@ -63,6 +66,15 @@ def _active_subject():
             or not 0 < int(deadline) - time.time() <= 86400):
         return None
     return expected
+
+
+@router.get(LANDING_PATH)
+async def landing(request: Request):
+    if (request.headers.getlist('host') != [LANDING_HOST] or request.url.query
+            or request.scope.get('raw_path') != LANDING_PATH.encode('ascii') or not _active_subject()):
+        return _page(404, 'Page unavailable.')
+    return _page(200, '<h1>Add a card</h1>'
+                 f'<a href="{REVIEW_URL}" rel="noreferrer">Continue to card setup</a>')
 
 
 async def _identity(request: Request):

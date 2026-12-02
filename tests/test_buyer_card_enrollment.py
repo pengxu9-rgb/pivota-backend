@@ -143,8 +143,36 @@ async def test_rejects_page_and_doesnt_repeat(pilot, url):
     assert len(pilot.calls) == 1
 
 
-def test_only_two_isolated_routes():
-    assert {(r.path, tuple(r.methods)) for r in app.routes} == {(ep.PATH, ('GET',)), (ep.PATH, ('POST',))}
+def test_isolated_routes():
+    assert {(r.path, tuple(r.methods)) for r in app.routes} == {
+        (ep.LANDING_PATH, ('GET',)), (ep.PATH, ('GET',)), (ep.PATH, ('POST',))}
+
+
+@pytest.mark.asyncio
+async def test_landing_is_public_static_and_exact(pilot, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail('Landing contacted an account, storage or provider')
+
+    for func in ('_account', '_reserve', '_client'):
+        monkeypatch.setattr(ep, func, unexpected)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url='https://pay.agenpaz.com') as client:
+        response = await client.get(ep.LANDING_PATH)
+        assert response.status_code == 200
+        assert response.text.count('href=') == 1
+        assert f'href="{ep.REVIEW_URL}"' in response.text
+        assert EMAIL not in response.text and BUYER not in response.text
+        assert 'no-store' in response.headers['cache-control']
+        assert (await client.get(ep.LANDING_PATH + '?user=unused')).status_code == 404
+        assert (await client.get('/agenpas/%63ard-setup')).status_code == 404
+        assert (await client.get(ep.LANDING_PATH, headers={
+            'host': 'api.pivota.cc', 'x-forwarded-host': 'pay.agenpaz.com'})).status_code == 404
+        assert (await client.post(ep.LANDING_PATH)).status_code == 405
+        monkeypatch.setenv('BUYER_CARD_ENROLLMENT_ENABLED', 'false')
+        assert (await client.get(ep.LANDING_PATH)).status_code == 404
+        monkeypatch.setenv('BUYER_CARD_ENROLLMENT_ENABLED', 'true')
+        monkeypatch.setenv('BUYER_CARD_ENROLLMENT_UNTIL', str(int(time.time()) - 1))
+        assert (await client.get(ep.LANDING_PATH)).status_code == 404
 
 
 @pytest.mark.asyncio
