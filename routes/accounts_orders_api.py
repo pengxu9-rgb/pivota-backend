@@ -15,6 +15,7 @@ import os
 import uuid
 import json
 import hashlib
+import hmac
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -55,13 +56,18 @@ from db.accounts import (
     record_public_lookup,
     count_recent_public_lookup_by_ip,
     count_recent_public_lookup_by_key,
+    consume_login_otp,
+    issue_login_otp,
+    take_login_otp_attempt,
 )
 from db.orders import orders as orders_table
 from db.products import products_cache
 from utils.auth import create_access_token, decode_token, hash_password, verify_password
+from utils.edge_client_ip import edge_client_ip
+from utils.logger import logger as operator_logger
 from utils.order_track_token import verify_order_track_token
 from utils.database_readiness import connect_database_with_timeout
-from utils.transient_errors import db_busy_http_exception, is_asyncpg_busy_error
+from utils.transient_errors import is_asyncpg_busy_error
 from services.ugc_capabilities_service import (
     UgcSubject,
     get_review_slot_summary,
@@ -107,6 +113,7 @@ ACCESS_EXPIRE_MINUTES = 7 * 24 * 60  # 7 days
 REFRESH_EXPIRE_DAYS = 7
 
 PUBLIC_LOOKUP_IP_LIMIT_PER_MINUTE = 10
+OTP_SEND_TOTAL_LIMIT_LINE = "accounts_login_send_total_limit_refused"
 PUBLIC_LOOKUP_PAIR_LIMIT_PER_MINUTE = 3
 _browse_history_schema_ready = False
 _browse_history_schema_lock = asyncio.Lock()
@@ -2112,43 +2119,7 @@ async def start_login(request: Request, body: LoginStartRequest):
 
     email = str(body.email)
     norm = normalize_email(email)
-    ip = _get_client_ip(request)
-
-    # Basic rate limiting using OTP table (per IP and per email)
-    now = datetime.now(timezone.utc)
-    window_start = now - timedelta(minutes=1)
-
-    try:
-        ip_count = await database.fetch_val(
-            """
-            SELECT COUNT(*) FROM shop_login_otps
-            WHERE ip_address = :ip AND created_at >= :since
-            """,
-            {"ip": ip, "since": window_start},
-        )
-        email_count = await database.fetch_val(
-            """
-            SELECT COUNT(*) FROM shop_login_otps
-            WHERE email_normalized = :email AND created_at >= :since
-            """,
-            {"email": norm, "since": window_start},
-        )
-    except Exception:
-        ip_count = 0
-        email_count = 0
-
-    if ip_count and ip_count > 20:
-        raise _error(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many login attempts from this IP. Please try again later.",
-        )
-    if email_count and email_count > 5:
-        raise _error(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many login attempts for this email. Please try again later.",
-        )
+    ip = edge_client_ip(request)
 
     # Generate OTP
     import secrets
@@ -2159,40 +2130,36 @@ async def start_login(request: Request, body: LoginStartRequest):
         # For staging/dev, use deterministic code to simplify testing
         otp_code = "123456"
 
-    expires_at = now + timedelta(minutes=10)
-
-    otp_insert_values = shop_login_otps.insert().values(
-        channel="email",
-        email_normalized=norm,
-        phone=None,
-        otp_code=otp_code,
-        ip_address=ip,
-        created_at=now,
-        expires_at=expires_at,
-        attempt_count=0,
-        max_attempts=5,
-    )
+    # The limits are counted in the transaction that stores the code (db/accounts.py). A database error refuses.
     try:
-        await database.execute(otp_insert_values)
-    except Exception as exc:
-        if is_asyncpg_busy_error(exc):
-            logger.warning(
-                "[AccountsAuth] transient DB state during OTP insert; retrying once for %s",
-                _mask_email(email),
-            )
-            await _ensure_database_connected()
-            try:
-                await asyncio.sleep(0.05)
-            except Exception:
-                pass
-            try:
-                await database.execute(otp_insert_values)
-            except Exception as exc2:
-                if is_asyncpg_busy_error(exc2):
-                    raise db_busy_http_exception()
+        try:
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+        except Exception as exc:
+            if not is_asyncpg_busy_error(exc):
                 raise
-        else:
-            raise
+            logger.warning("[AccountsAuth] transient DB state during OTP issue; retrying once")
+            await _ensure_database_connected()
+            await asyncio.sleep(0.05)
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+    except Exception as exc:
+        logger.warning("[AccountsAuth] OTP start refused: database error_type=%s", type(exc).__name__)
+        raise _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "TEMPORARY_UNAVAILABLE",
+            "Temporary database unavailable. Please retry shortly.",
+        )
+    if refusal:
+        if refusal == "total":
+            # Constant text, no email, no address: an alert keys on it. The "pivota" logger reaches prod's logs.
+            operator_logger.warning(OTP_SEND_TOTAL_LIMIT_LINE)
+        raise _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            {
+                "ip": "Too many login attempts from this IP. Please try again later.",
+                "email": "Too many login attempts for this email. Please try again later.",
+            }.get(refusal, "Too many login attempts. Please try again later."),
+        )
 
     # Log OTP for observability (avoid PII in logs)
     logger.info("[AccountsAuth] OTP generated for %s", _mask_email(email))
@@ -2219,10 +2186,8 @@ async def start_login(request: Request, body: LoginStartRequest):
             detail={
                 "error": {
                     "code": "EMAIL_DELIVERY_FAILED",
+                    # What the provider said about this address is in the log line above, not in the answer.
                     "message": "Unable to deliver login code email. Please retry shortly.",
-                    "provider": getattr(delivery, "provider", None),
-                    "delivery_error": getattr(delivery, "error", None),
-                    "delivery_details": getattr(delivery, "details", None),
                 }
             },
         )
@@ -2251,60 +2216,34 @@ async def verify_login(body: VerifyRequest, request: Request):
     email = str(body.email)
     norm = normalize_email(email)
 
-    # Look up latest OTP
-    otp_row = await database.fetch_one(
-        """
-        SELECT * FROM shop_login_otps
-        WHERE channel = :channel AND email_normalized = :email
-        ORDER BY created_at DESC
-        LIMIT 1
-        """,
-        {"channel": "email", "email": norm},
+    # One refusal for every reason: no code, wrong, expired, used, out of attempts, too many guesses.
+    invalid = _error(
+        status.HTTP_400_BAD_REQUEST,
+        "INVALID_OTP",
+        "Invalid or expired verification code",
     )
 
-    if not otp_row:
-        raise _error(
-            status.HTTP_400_BAD_REQUEST,
-            "INVALID_OTP",
-            "Invalid or expired verification code",
-        )
-
+    await _ensure_database_connected()
     now = datetime.now(timezone.utc)
-    if otp_row["consumed_at"] is not None or otp_row["expires_at"] < now:
-        raise _error(
-            status.HTTP_400_BAD_REQUEST,
-            "INVALID_OTP",
-            "Invalid or expired verification code",
-        )
-
-    if otp_row["otp_code"] != body.otp.strip():
-        # Increment attempt counter (best-effort)
-        try:
-            await database.execute(
-                shop_login_otps.update()
-                .where(shop_login_otps.c.id == otp_row["id"])
-                .values(
-                    attempt_count=(otp_row["attempt_count"] or 0) + 1,
-                    consumed_at=None,
-                )
-            )
-        except Exception:
-            pass
-        raise _error(
-            status.HTTP_400_BAD_REQUEST,
-            "INVALID_OTP",
-            "Invalid or expired verification code",
-        )
-
-    # Mark consumed
+    # Every submission takes an attempt BEFORE the comparison, and a right one is used exactly once
+    # (db/accounts.py). A database error refuses: a guess that was not counted is never compared.
     try:
-        await database.execute(
-            shop_login_otps.update()
-            .where(shop_login_otps.c.id == otp_row["id"])
-            .values(consumed_at=now)
+        attempt = await take_login_otp_attempt(norm)
+        if attempt is None or not hmac.compare_digest(
+            attempt["otp_code"].encode("utf-8"), body.otp.strip().encode("utf-8", "surrogatepass")
+        ):
+            raise invalid
+        if not await consume_login_otp(attempt["id"]):
+            raise invalid
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("[AccountsAuth] OTP verify refused: database error_type=%s", type(exc).__name__)
+        raise _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "TEMPORARY_UNAVAILABLE",
+            "Temporary database unavailable. Please retry shortly.",
         )
-    except Exception:
-        pass
 
     # Create or get shop user
     user_row = await create_or_get_shop_user(email=email, phone=body.phone)

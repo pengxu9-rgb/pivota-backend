@@ -1177,6 +1177,10 @@ _APP_MIDDLEWARE = {
     # Reviewed (affiliate registry, 2026-11-20): answers 404 for /employee/affiliate-programs* while its dial
     # is off and passes every other request through untouched; it reads no body and writes nothing.
     "RegistryDarkMiddleware",
+    # Reviewed (ADR-033 phase 1 P1, 2026-11-29): answers 404 for /admin/seller-exclusions* while
+    # SELLER_EXCLUSION_WRITE is off and passes every other request through untouched; it reads no body and
+    # writes nothing (routes/admin_seller_exclusions.py, SellerExclusionsDarkMiddleware).
+    "SellerExclusionsDarkMiddleware",
 }
 _APP_HTTP_MIDDLEWARE_FUNCTIONS = {"add_service_version_headers", "cors_preflight_passthrough"}
 

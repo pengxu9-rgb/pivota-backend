@@ -220,6 +220,41 @@ human. The row holds no PII (no IP, no user agent, no email).
 
 ## The AgenPas consent gate (`AGENPAS_CONSENT_GATE`)
 
+**No contact details to the A2A rail before the card step's terms.** The rail's binding request carries the buyer's
+email. With the gate on (in the worker's process), a purchase whose buyer has no ACTIVE card moves from `opened` to
+`needs_payment_method` with NO page and sends nothing but ONE card read (the rail's own reference for the buyer; none while it
+waits, until the acceptance: a card that turns ACTIVE meanwhile is used after it): code
+`card_consent_required`, deadline 30 minutes (`a2a_rail_worker.HOSTED_PAGE_SECONDS`). The views mark the card step
+(`next_action.kind = card_binding`, `consent_required`, no URL), and an agent with webhooks gets `purchase.action_required` for it
+(the page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
+consent, gives the wait at least 10 minutes from the acceptance and makes the row due, unless a worker holds it or it backs off;
+the worker then asks for the page. So the buyer sees at most: up to 30 minutes to accept, then, once accepted, at least 10 more
+for the page to come, then 30 minutes on the card page. An AgenPaz LINK lives 30 minutes: a buyer who takes longer needs a new
+link from the agent; the purchase goes on meanwhile. The write-ahead of that request REQUIRES, in the same statement, the `card_binding` consent for this
+purchase (`mark_binding_write_with_consent`), under any versions (a version bump does not ask again within a step) and
+whatever the row's code (an older worker writes over it; the count is then lost and ONE more request goes out). An answer nobody saw is read back and asked again, at most 3 requests
+(`card_consent_required:<n>`), then `failed` / `binding_not_started`. A request the rail definitely refused (a 4xx, an error card, no
+token) is not one of the three: it is asked again a minute later until the deadline. A request whose outcome
+no worker recorded (a crash, a killed process) is HELD for a person, never ended and never sent again: its answer may have been a
+money result. Its code says so (`...:outcome_unknown:worker_error`), a line of the kind the checkout-hold alert counts is
+logged (at least once: again if the row could not be written), and its contact is cleared
+30 minutes after the request. So is the contact of one whose answer was not seen and whose cards cannot be read: it goes on being
+read, and a read that succeeds after that ends it, `contact_purged`. The rail may then have opened a page we never saw:
+a card bound there is found by the card read and used; binding charges nothing. A lapsed wait is `expired` /
+`card_consent_expired`, or `buyer_action_expired` when the buyer had accepted. The gate off: exactly as before, the request goes out at once; rows already waiting are never sent
+silently, they lapse, THE ONES THE BUYER HAS ACCEPTED TOO (see the order below). "Add a new card" (below) asks for its page after the APPROVAL step's consent, as before.
+
+**The token, and a new card, only after the approval's terms.** With the gate on, the worker asks the rail for a token, or for
+the page of a new card from the card choice, only in a statement that also finds this purchase's `approval` consent. The card
+choice (`AGENPAS_CARD_PICKER_ENABLED`) requires that consent before it records anything, so with it on nothing changes.
+**The gate on with the picker OFF takes no A2A purchase**: each one ends `failed` / `approval_consent_missing` at its first step, before the
+buyer is asked for an address or a card and before anything is sent to the rail. One already past that step when the settings
+changed ends the same way: at once while it waits for the card step's terms, otherwise once its order is locked, with no token
+asked for (its card step had been accepted and its email had gone out with it). The rail's card and approval steps of a purchase whose
+token was asked for BEFORE the gate went on are not checked again: see the order below. A service with the A2A rail on or configured (its dial, the
+create dial, or a base URL) logs one ERROR at boot that names the pair.
+So: the picker on, on web and on the worker, before any A2A purchase can be opened (before `A2A_RAIL_CREATE_ENABLED`).
+
 Default off, read per request. Off, every body above is byte for byte what it was (golden-tested).
 
 On, for a step that needs a consent (`card_binding` while the buyer binds a card, `approval` while they
@@ -272,8 +307,12 @@ Configuration (all on the backend; none is read by the browser):
 
 **Turn on, in this order**: the gateway's consent UI and rails first (`AGENPAS_CONSENT_ENABLED`,
 `AGENPAS_RAILS`), then the backend configuration above and `AGENPAS_CONSENT_WRITE_ENABLED` (a restart),
-then `AGENPAS_CONSENT_GATE` on the **worker FIRST, then on `web`** (worker on and web off leaks nothing new;
-web on and worker off sends every card and approval URL to agents in webhooks). Check both boot lines.
+then `AGENPAS_CONSENT_GATE` on the **worker FIRST, then on `web`**, one right after the other (web on and worker off sends every
+card and approval URL to agents in webhooks). **Between the two, purchases wait with no way on**: with the worker on and
+`web` off, a purchase without a saved card waits for an acceptance that no read asks for (no `consent_required`, no link, no
+page), and it lapses after 30 minutes if `web` is not on by then. Check both boot lines. **With NO A2A purchase open and no
+orphan token, and web and the worker both on this revision**: a purchase whose token was asked for while the gate was off goes
+on to its checkout without any consent (only the token and a new card are fenced).
 **Deliveries made before the gate went on** still hold the hosted URL in their stored payload (the
 `purchase.*` event row and the agent webhook delivery row): every send re-applies the gate in the process
 that sends, at send time: the first hand-over, the retry loop, and a manual retry, and the deliveries list
@@ -290,8 +329,16 @@ AgenPas page says "not available right now". **Precondition for scripts/ops/reap
 Reap staging preflight**: the gate is off (they open the hosted page directly), or the run records the
 consent step first.
 
-**Turn off**: unset `AGENPAS_CONSENT_GATE` on **`web` first, then the worker**; bodies are today's again at
-once. The records stay
+**Rolling the worker back** to a revision without this: only with NO purchase that waits with a card request pending
+(`needs_payment_method`, no page, `pending_write` set). An older worker reads the cards of one whose code is still
+`card_consent_required:<n>` (its worker was killed before any other look), clears the request unread and lets the sweep end it: a
+money answer would be lost. One whose code ends `worker_error` it leaves alone.
+
+**Turn off**: unset `AGENPAS_CONSENT_GATE` on **`web` first, then the worker**. Bodies are today's again at once for a purchase that
+has its page. **Turning it off on EITHER service ends every purchase that waits without one, accepted or not**: with `web` off
+no read asks for the acceptance any more, and with the worker off nothing is sent for a waiting row, so each lapses at its
+deadline (30 minutes, 10 after an acceptance). Turn it off with no A2A purchase in `needs_payment_method`, or expect those to
+end. The records stay
 (insert-only: nothing updates or deletes them, no PII scrub touches them).
 
 ## Buyer contact retention on the A2A rail (`A2A_RAIL_CONTACT_PURGE_DISABLED`)
@@ -397,7 +444,9 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   (`fields_missing`), never purged, the deadline not passed, capture on. Past the deadline the read offers
   nothing and the consent POST answers 409 `consent_stale`, even before the worker or the sweep ends it. There is no new state and no migration: the deadline sits in
   `buyer_action_expires_at`, with no `buyer_action_kind` / URL.
-- **The view.** `next_action: {"kind": "shipping_address", "fields_missing": [...], "expires_at": ...}`. It
+- **The view.** `next_action: {"kind": "shipping_address", "fields_missing": [...], "country": "US", "expires_at": ...}`.
+  `country` is the one country the write takes for this purchase (its currency's market), so the form offers
+  exactly it; absent when no one market has the currency. It
   has no `url` and no `prefill`; `expires_at` is absent until the worker has looked at the row. Field
   NAMES only (`email`, `firstName`, `lastName`, `phone`, `addressLine1`, `city`, `region`, `postalCode`,
   `country`), never a stored value. `region` and `postalCode` are never listed: the store's platform asks for
@@ -706,7 +755,25 @@ hold written after payment was reported. A 409 on the
 confirm (the same key with another body: our own bug) is held and never looked up. Otherwise a human does:
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
-   its id, its hold code, whether a write is pending, whether a checkout task id is recorded.
+   its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
+   a row NO command ends, in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
+   reported money moving (`money_result_seen`). Nothing below applies to it: nobody
+   edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
+   **That it is not in `paying` does not say that there is no order:** our confirm never went out, but a relay's setup may have
+   carried the token and the contact to the provider, which may have checked out; and a buyer who approves at the provider after the
+   crash leaves an ACTIVE token there that nobody reads. Ask the provider, whatever the state.
+   Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read (the card choice too, which then
+   takes no card; and one parked on a money answer takes no address) and an event's body carry none. (An event stored before the crash is sent as it was stored; a page or a partner
+   window that was already open stays open.) A VIC order's row says so in `ended_by`: its step has its own holds, and one whose
+   authorization's step crashed is not listed (the worker goes on reading it).
+   **The alert fired and the purchase is NOT in the list: look at it at once.** The hold may never have been written (the line then
+   ends `unconfirmed`: the write raised, was cut, or the claim was gone) and the worker may be going on with it. In `opened`
+   or with a card request or a card read it then goes on towards a token: turn the token dial off first
+   (`A2A_RAIL_TOKEN_STEP_ENABLED`), then look. Any other step's write stays pending or is held by its own rule.
+   A step that is cut (its run's deadline, a shutdown) waits up to 3 seconds for the hold it is writing; a money answer's park whose
+   write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed
+   before the line leaves none, and no later look writes it: killed before the write, the client's own `a money-result card came
+   back` ERROR is all there is; killed between the write and the line, `list-held` shows the row.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job
@@ -843,7 +910,11 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
 **Being told, and how soon.**
 - **The alert:** "prod: A2A checkout held for a human" (infra/gcp/setup_monitoring.sh, log metric
   `a2a_rail_checkout_held`). It fires on the worker's `a2a_rail_worker: checkout held for a human` line, which the
-  worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). The policy's
+  worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
+  line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
+  buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
+  lists both, with `ended_by`: no command ends them. The line is written after the hold; one that ends `unconfirmed`, or whose
+  purchase the list does not show, is looked at at once (step 1 of the operator path). The policy's
   text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
   `list-held` is the check that the alert works.
 - **The target:** the owner asks the provider for the written statement the same day the alert fires, and the close

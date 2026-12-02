@@ -1173,10 +1173,14 @@ async def test_a_write_left_pending_by_a_crashed_step_is_never_cleared_unread(mo
     await worker.run_tick(_client(Rail().on("payment.visa-action-required#paid", MONEY)), W)
     monkeypatch.setattr(worker._Step, "release", real)
     row = await _row(pid)
-    assert row["pending_write"] == "payment.visa-action-required#paid" and row["last_error_code"].endswith(":worker_error")
-    rail = Rail()
-    assert await _step(rail, pid) == "pending_write_unreconcilable"
-    assert rail.sent == [] and (await _row(pid))["pending_write"] == "payment.visa-action-required#paid"
+    # The crash release writes the park that failed; whatever it writes, the write stays pending and unread.
+    assert row["pending_write"] == "payment.visa-action-required#paid" and row["last_error_code"] == "paid_sent:0:visa:money_result_seen"
+    for code, outcome in (("paid_sent:0:visa:money_result_seen", "money_result_parked"),
+                          ("paid_sent:0:visa:worker_error", "pending_write_unreconcilable")):  # what an older worker wrote
+        await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = :i", {"c": code, "i": pid})
+        rail = Rail()
+        assert await _step(rail, pid) == outcome
+        assert rail.sent == [] and (await _row(pid))["pending_write"] == "payment.visa-action-required#paid"
 
 
 @pytest.mark.parametrize("value,seconds", [(900, 900), (120, 120), (59, 900), (3601, 900), (None, 900), ("900", 900), (True, 900)])
