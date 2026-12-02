@@ -737,6 +737,59 @@ def test_s3_lb_hostnames_must_be_sandbox_hosts(tmp_path, var, host):
     assert not (tmp_path / "calls.jsonl").exists()
 
 
+def test_lb_backend_services_are_created_without_a_timeout():
+    # 2026-12-02 step 6: add-backend refused the serverless NEG on a backend service created with
+    # --timeout=300 ("Timeout sec is not supported for a backend service with Serverless network
+    # endpoint groups"). The request timeout is Cloud Run's, set on the service.
+    code = [l for l in (SANDBOX / "setup_sandbox_lb.sh").read_text().splitlines() if not l.lstrip().startswith("#")]
+    assert not [l for l in code if "--timeout" in l], "a backend service must not be created with --timeout"
+
+
+def _lb_fake(tmp_path: Path, timeout: str) -> Path:
+    """Everything exists already (each describe succeeds), and both backend services have NO
+    backend and the given timeoutSec: the half state step 6 left on 2026-12-02."""
+    log = tmp_path / "calls.jsonl"
+    fake = tmp_path / "gcloud"
+    fake.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv[1:]
+open({str(log)!r}, "a").write(json.dumps(a) + "\\n")
+if "backend-services" in a and "describe" in a:
+    if "--format=value(timeoutSec)" in a: print({timeout!r})
+    sys.exit(0)                      # exists; backends[0].group prints nothing: no backend
+sys.exit(0)
+""")
+    fake.chmod(0o755)
+    return fake
+
+
+def _lb_apply(tmp_path: Path, timeout: str):
+    fake = _lb_fake(tmp_path, timeout)
+    env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
+    res = subprocess.run(["bash", str(SANDBOX / "setup_sandbox_lb.sh")], env=env,
+                         capture_output=True, text=True, timeout=60)
+    calls = [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    return res, calls
+
+
+def test_lb_rerun_on_a_backend_service_left_with_a_timeout_stops_and_names_the_delete(tmp_path):
+    res, calls = _lb_apply(tmp_path, "300")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "refusing: sandbox-bes-gateway exists with timeoutSec=300 and no backend" in res.stderr
+    assert "compute backend-services delete sandbox-bes-gateway --global --quiet" in res.stderr
+    # it names the delete; it never runs one, and attaches nothing
+    assert not [c for c in calls if "delete" in c or "add-backend" in c or "create" in c], calls
+
+
+@pytest.mark.parametrize("timeout", ["30", ""])
+def test_lb_rerun_with_the_default_timeout_attaches_the_neg(tmp_path, timeout):
+    res, calls = _lb_apply(tmp_path, timeout)
+    assert "refusing: sandbox-bes" not in res.stderr
+    attached = [c for c in calls if "add-backend" in c]
+    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz"}, calls
+    assert not [c for c in calls if "delete" in c], calls
+
+
 def test_s6_db_password_and_token_never_on_an_argv_and_temp_files_removed(tmp_path):
     pw, token = "PW-" + "q" * 40, "TOK-" + "z" * 40
     log, made = tmp_path / "calls.jsonl", tmp_path / "user-created"
