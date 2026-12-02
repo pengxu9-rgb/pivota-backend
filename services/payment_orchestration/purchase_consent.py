@@ -264,8 +264,20 @@ def log_boot_state(service: str) -> None:
     and capture by the door (web) and the worker alike: a worker that answers capture=off while web answers on
     ends every waiting purchase at its next poll, so a mismatch between services shows here.
     Names and yes/no only, never a value."""
-    from services.payment_orchestration import a2a_shipping_address
+    from services.payment_orchestration import a2a_rail, a2a_shipping_address
+    from services.payment_orchestration import router as rail_router
+    import db.a2a_rail_ledger as a2a_ledger
 
+    if gate_on() and not a2a_ledger.card_picker_enabled():
+        # Not refused at boot, and an ERROR only where an A2A purchase can be opened or worked on: the gate alone is a working
+        # setting for a deployment that runs the Reap rail, and an alarm there would teach people to ignore it.
+        runs = (a2a_rail.is_enabled() or _flag(rail_router.A2A_RAIL_CREATE_ENABLED_ENV)
+                or bool(_env_key(a2a_rail.A2A_RAIL_BASE_URL_ENV)))
+        logger.log(
+            logging.ERROR if runs else logging.INFO,
+            "purchase_consent: service=%s %s=on with %s=off: EVERY A2A purchase ends as approval_consent_missing before "
+            "its token is asked for. Turn the card picker on before any A2A purchase can be opened.",
+            service or "unknown", GATE_ENV, a2a_ledger.CARD_PICKER_ENABLED_ENV)
     logger.warning(
         "purchase_consent: service=%s %s=%s %s=%s configured=%s previous_secret=%s %s=%s consent_givable=%s "
         "shipping_capture=%s",
@@ -354,6 +366,17 @@ def gated_detail(detail: Mapping[str, Any], step: str, *, available: bool) -> Di
     return gated
 
 
+def gated_card_detail(detail: Mapping[str, Any], *, available: bool) -> Dict[str, Any]:
+    """The A2A detail of a purchase that waits for the card step's consent before any page: the step marked. Pure."""
+    gated = dict(detail)
+    required = gated.pop("card_consent_required", None)
+    gated.pop("hosted_url", None)
+    expires = required.get("expires_at") if isinstance(required, Mapping) else None
+    gated["buyer_step"] = {"kind": "card_binding", "expires_at": expires, "consent_required": True,
+                           "available": bool(available)}
+    return gated
+
+
 def gated_shipping_detail(detail: Mapping[str, Any], *, available: bool) -> Dict[str, Any]:
     """The A2A detail with its shipping-address form (`shipping_address_required`: the fields missing) withheld
     and the step marked. Pure."""
@@ -384,12 +407,17 @@ async def gate(
             return detail
         return gated_shipping_detail(detail, available=offer_available(config(), blocked=False, consents=consents))
     step = GATED_PAGE_FOR_STATE.get(unified_state(rail, rail_state) or "")
-    if step is None or not detail.get("hosted_url"):
+    # The A2A rail's card step before its page exists: the same marker, so the agent gets the buyer's AgenPas link.
+    waits = rail == "a2a" and step == "card_binding" and isinstance(detail.get("card_consent_required"), Mapping)
+    if step is None or not (detail.get("hosted_url") or waits):
         return detail
     if consents is LOOKUP:
         consents = await snapshot(str(agent_id or ""), [(rail, rail_purchase_id)]) if agent_id else FAILED
     if _satisfied(consents, rail, rail_purchase_id, step):
-        return detail
+        # Accepted: the wait's own marker would tell the agent a consent is still required.
+        return {k: v for k, v in detail.items() if k != "card_consent_required"} if waits else detail
+    if waits:
+        return gated_card_detail(detail, available=offer_available(config(), blocked=False, consents=consents))
     return gated_detail(detail, step, available=offer_available(config(), blocked=_blocked(detail), consents=consents))
 
 

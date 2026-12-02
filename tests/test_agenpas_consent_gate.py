@@ -1383,9 +1383,8 @@ def test_the_boot_log_states_the_gate_and_never_a_value(gate, caplog):
     gate.setenv(purchase_consent.OFFER_SECRET_PREVIOUS_ENV, PREVIOUS)
     with caplog.at_level(logging.WARNING, logger=purchase_consent.logger.name):
         purchase_consent.log_boot_state("worker")
-    [record] = [r for r in caplog.records if r.name == purchase_consent.logger.name]
+    [record] = [r for r in caplog.records if r.name == purchase_consent.logger.name and r.levelno == logging.WARNING]
     line = record.getMessage()
-    assert record.levelno == logging.WARNING
     assert "service=worker" in line and "AGENPAS_CONSENT_GATE=on" in line and "configured=yes" in line
     for value in (SECRET, PREVIOUS, WRITE_KEY, READ_KEY, TERMS_URL, TERMS_V):
         assert value not in line
@@ -1394,6 +1393,34 @@ def test_the_boot_log_states_the_gate_and_never_a_value(gate, caplog):
     with caplog.at_level(logging.WARNING, logger=purchase_consent.logger.name):
         purchase_consent.log_boot_state("web")
     assert "AGENPAS_CONSENT_GATE=off" in caplog.records[-1].getMessage()
+
+
+_A2A_RUNS = [{"A2A_RAIL_ENABLED": "1"}, {"A2A_RAIL_CREATE_ENABLED": "1"}, {"A2A_RAIL_BASE_URL": "https://rail.example"}]
+
+
+@pytest.mark.parametrize("service", ["web", "worker"])
+@pytest.mark.parametrize("a2a", [{}, {"A2A_RAIL_ENABLED": "0", "A2A_RAIL_CREATE_ENABLED": "", "A2A_RAIL_BASE_URL": "  "}, *_A2A_RUNS])
+@pytest.mark.parametrize("gate_value, picker, pair", [
+    ("1", None, True), ("1", "", True), ("1", "0", True), ("1", "1", False), (None, None, False), (None, "1", False), ("0", None, False)])
+def test_the_boot_names_the_pair_of_settings_that_takes_no_a2a_purchase_where_one_can_run(
+        gate, caplog, service, a2a, gate_value, picker, pair):
+    import logging
+    for name in ("A2A_RAIL_ENABLED", "A2A_RAIL_CREATE_ENABLED", "A2A_RAIL_BASE_URL"):
+        gate.delenv(name, raising=False)
+    for name, value in (*a2a.items(), (purchase_consent.GATE_ENV, gate_value), (a2a_ledger.CARD_PICKER_ENABLED_ENV, picker)):
+        if value is None:
+            gate.delenv(name, raising=False)
+        else:
+            gate.setenv(name, value)
+    with caplog.at_level(logging.DEBUG, logger=purchase_consent.logger.name):
+        purchase_consent.log_boot_state(service)
+    named = [r for r in caplog.records if r.name == purchase_consent.logger.name and "approval_consent_missing" in r.getMessage()]
+    runs = a2a in _A2A_RUNS
+    assert [r.levelno for r in named] == ([logging.ERROR if runs else logging.INFO] if pair else [])
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR and r not in named]
+    for line in (r.getMessage() for r in named):
+        assert f"service={service}" in line and "AGENPAS_CONSENT_GATE=on" in line and "AGENPAS_CARD_PICKER_ENABLED=off" in line
+        assert not any(v in line for v in (SECRET, PREVIOUS, WRITE_KEY, READ_KEY, TERMS_URL, "rail.example"))
 
 
 def test_the_boot_log_states_capture_so_a_web_worker_mismatch_shows(capture, caplog):
@@ -1914,3 +1941,199 @@ async def test_the_read_and_the_address_write_agree_on_the_consent_for_every_row
     if expected == 409:
         assert written.json()["detail"] == {"error": "consent_required"}
     assert shown[0] is (written.status_code == 200)  # the form is shown exactly when the write takes it
+
+
+# ── the A2A card step before its page exists (a2a_ledger.card_consent_waits) ─────────────────────
+
+
+async def _pageless() -> str:
+    """An A2A purchase that waits for the card step's consent: no page was ever asked for."""
+    rail_id = await _a2a("needs_payment_method", last_error_code=a2a_ledger.CARD_CONSENT_REQUIRED,
+                         buyer_action_expires_at=datetime.now(timezone.utc) + timedelta(seconds=900))
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET buyer_action_kind = NULL, buyer_action_url = NULL, next_poll_at = :d WHERE id = :i",
+        {"d": datetime.now(timezone.utc) + timedelta(seconds=900), "i": rail_id})
+    await purchases.ensure_a2a_parent(rail_id, basis="backfill")
+    return rail_id
+
+
+async def _due_in(rail_id: str) -> float:
+    row = await a2a_ledger.get_purchase_internal(rail_id)
+    return (row["next_poll_at"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+
+
+async def test_the_card_steps_consent_is_taken_before_a_page_and_makes_the_waiting_row_due(gate):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    read = (await _internal(rail_id)).json()
+    assert (read["consent"]["step"], read["consent"]["satisfied"], read["consent"]["available"]) == ("card_binding", False, True)
+    assert read["next_action"]["kind"] == "card_binding" and read["next_action"]["consent_required"] is True
+    assert "url" not in read["next_action"] and "hosted_url" not in read["detail"]
+    for text in (json.dumps(read), (await _request("GET", f"{DOOR}/{rail_id}")).text):
+        assert EMAIL not in text and STREET not in text
+    assert await _due_in(rail_id) > 600
+    assert (await _post(rail_id, _offer(rail_id, "card_binding"))).status_code == 201
+    assert await _due_in(rail_id) <= 1
+    door = (await _request("GET", f"{DOOR}/{rail_id}")).json()
+    assert "next_action" not in door and "buyer_step" not in door["detail"]
+    for body in (door, (await _internal(rail_id)).json()):
+        assert "card_consent_required" not in body["detail"]
+    gate.delenv(purchase_consent.GATE_ENV)
+    rail_id = await _pageless()
+    assert "card_consent_required" not in (await _request("GET", f"{DOOR}/{rail_id}")).json()["detail"]
+
+
+async def test_a_repeated_card_consent_is_one_row_and_never_hurries_a_backing_off_purchase(gate):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    body = _offer(rail_id, "card_binding")
+    assert (await _post(rail_id, body)).status_code == 201
+    for code, due in (("card_consent_required", True), ("card_consent_required:0:rail_refused:http_error:429", False)):
+        await database.execute("UPDATE a2a_rail_purchases SET next_poll_at = :d, last_error_code = :c WHERE id = :i",
+                               {"d": datetime.now(timezone.utc) + timedelta(seconds=900), "c": code, "i": rail_id})
+        assert (await _post(rail_id, body)).status_code == 200
+        assert (await _due_in(rail_id) <= 1) is due
+    assert len(await _rows()) == 1
+
+
+async def test_the_consent_and_the_waits_deadline_land_together(gate, monkeypatch):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    await database.execute("UPDATE a2a_rail_purchases SET buyer_action_expires_at = :d WHERE id = :i",
+                           {"d": datetime.now(timezone.utc) + timedelta(seconds=3), "i": rail_id})
+    inside = []
+    real = a2a_ledger.accept_card_consent
+
+    async def _spy(purchase_id, agent_id, accepted_at):
+        inside.append((purchase_id, agent_id, accepted_at, len(await _rows())))
+        return await real(purchase_id, agent_id, accepted_at)
+    monkeypatch.setattr(a2a_ledger, "accept_card_consent", _spy)
+    assert (await _post(rail_id, _offer(rail_id, "card_binding"))).status_code == 201
+    [(pid, agent, accepted_at, rows)] = inside
+    assert (pid, agent, rows) == (rail_id, AGENT, 1)
+    row = await a2a_ledger.get_purchase_internal(rail_id)
+    left = (row["buyer_action_expires_at"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    assert 590 <= left <= 601
+
+
+async def test_with_the_gate_off_the_card_steps_consent_is_written_as_it_always_was(gate, monkeypatch):
+    """No transaction, no hold, no acceptance, no lock bound: the two statements of the consent, and nothing else of the rail's."""
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    gate.setenv(purchase_consent.GATE_ENV, "")
+
+    class NoTransaction:
+        def transaction(self, *a, **k):
+            raise AssertionError("a transaction with the gate off")
+    monkeypatch.setattr(internal_routes, "database", NoTransaction())
+
+    async def never(*a, **k):
+        raise AssertionError("not with the gate off")
+    for name in ("hold_card_consent_wait", "accept_card_consent", "bound_lock_waits"):
+        monkeypatch.setattr(a2a_ledger, name, never)
+    before = await a2a_ledger.get_purchase_internal(rail_id)
+    body = _offer(rail_id, "card_binding")
+    assert [(await _post(rail_id, body)).status_code for _ in range(2)] == [201, 200]
+    assert len(await _rows()) == 1 and await a2a_ledger.get_purchase_internal(rail_id) == before
+
+    async def busy(**k):
+        raise LockTimeout()
+    monkeypatch.setattr(consents_db, "record", busy)
+    answer = await _post(rail_id, body)
+    assert answer.status_code == 503 and "retry-after" not in answer.headers
+
+
+class LockTimeout(Exception):
+    sqlstate = "55P03"
+
+
+async def test_a_lock_not_had_in_time_records_nothing_and_says_when_to_try_again(gate, monkeypatch, caplog):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    body, real, bounds = _offer(rail_id, "card_binding"), a2a_ledger.hold_card_consent_wait, []
+
+    async def busy(*a, **k):
+        raise LockTimeout(EMAIL)
+
+    async def bound(ms):
+        bounds.append(ms)
+    monkeypatch.setattr(a2a_ledger, "bound_lock_waits", bound)
+    monkeypatch.setattr(a2a_ledger, "hold_card_consent_wait", busy)
+    before = await a2a_ledger.get_purchase_internal(rail_id)
+    answer = await _post(rail_id, body)
+    assert (answer.status_code, answer.headers["retry-after"]) == (503, "2") and "temporarily_unavailable" in answer.text
+    assert await _rows() == [] and await a2a_ledger.get_purchase_internal(rail_id) == before and EMAIL not in caplog.text
+    # The same from the consent's own insert (another POST for this purchase still open).
+    monkeypatch.setattr(a2a_ledger, "hold_card_consent_wait", real)
+    write = consents_db.record
+    monkeypatch.setattr(consents_db, "record", busy)
+    answer = await _post(rail_id, body)
+    assert (answer.status_code, answer.headers["retry-after"]) == (503, "2") and await _rows() == []
+    # Any other fault of the write: the 503 it always was. And the retry is one consent.
+    monkeypatch.setattr(consents_db, "record", _fault)
+    answer = await _post(rail_id, body)
+    assert answer.status_code == 503 and "retry-after" not in answer.headers
+    monkeypatch.setattr(consents_db, "record", write)
+    assert [(await _post(rail_id, body)).status_code for _ in range(2)] == [201, 200] and len(await _rows()) == 1
+    assert bounds == [internal_routes.CONSENT_LOCK_WAIT_MS] * 5 and internal_routes.CONSENT_LOCK_WAIT_MS == 2000
+
+
+async def _fault(*a, **k):
+    raise RuntimeError("db")
+
+
+async def test_a_hold_that_fails_otherwise_never_loses_the_consent(gate, monkeypatch):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    monkeypatch.setattr(a2a_ledger, "hold_card_consent_wait", _fault)
+    assert (await _post(rail_id, _offer(rail_id, "card_binding"))).status_code == 201 and len(await _rows()) == 1
+
+
+async def test_a_failed_acceptance_never_loses_the_consent(gate, monkeypatch, caplog):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+
+    async def _boom(*a, **k):
+        await database.execute("UPDATE a2a_rail_purchases SET agent_id = 'changed' WHERE id = :i", {"i": rail_id})
+        raise RuntimeError(EMAIL)
+
+    monkeypatch.setattr(a2a_ledger, "accept_card_consent", _boom)
+    assert (await _post(rail_id, _offer(rail_id, "card_binding"))).status_code == 201
+    assert len(await _rows()) == 1 and EMAIL not in caplog.text
+    row = await database.fetch_one("SELECT agent_id FROM a2a_rail_purchases WHERE id = :i", {"i": rail_id})
+    assert row["agent_id"] == AGENT  # what the failed part wrote went back with its savepoint
+
+
+async def test_a_consent_that_cannot_be_written_moves_nothing(gate, monkeypatch):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rail_id = await _pageless()
+    before = await a2a_ledger.get_purchase_internal(rail_id)
+
+    async def _boom(**k):
+        raise RuntimeError("db")
+    monkeypatch.setattr(consents_db, "record", _boom)
+    assert (await _post(rail_id, _offer(rail_id, "card_binding"))).status_code == 503
+    assert await a2a_ledger.get_purchase_internal(rail_id) == before
+
+
+async def test_only_the_a2a_card_step_tells_the_waiting_row(gate, monkeypatch):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    seen = []
+
+    async def _spy(*a, **k):
+        seen.append(a[:2])
+        return False
+
+    monkeypatch.setattr(a2a_ledger, "accept_card_consent", _spy)
+    ids = await _fixtures()
+    for name, step in GATED.items():
+        assert (await _post(ids[name], _offer(ids[name], step))).status_code == 201
+    assert seen == [(ids[n], AGENT) for n, s in GATED.items() if s == "card_binding" and ids[n].startswith("ap_")]
+
+
+async def test_a_lapsed_wait_offers_nothing_more(gate):
+    rail_id = await _pageless()
+    await database.execute("UPDATE a2a_rail_purchases SET buyer_action_expires_at = :d WHERE id = :i",
+                           {"d": datetime.now(timezone.utc) - timedelta(seconds=5), "i": rail_id})
+    door = (await _request("GET", f"{DOOR}/{rail_id}")).json()
+    assert "next_action" not in door

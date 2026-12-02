@@ -85,9 +85,11 @@ async def detect(*, lookback_hours: int = 24, limit: int = 200) -> Dict[str, int
     candidates = []
     # Each rail's read on its own: one rail's table being unreadable must not silence the other rail's
     # events (nor, in the job, the hand-over of events already recorded).
-    for rail, read in (("reap", events_db.reap_candidates), ("a2a", events_db.a2a_candidates)):
+    # With the consent gate on, the purchases that wait for the card step's terms too; off, the read is the one it always was.
+    waits = {"card_consent_wait": True} if purchase_consent.gate_on() else {}
+    for rail, read, more in (("reap", events_db.reap_candidates, {}), ("a2a", events_db.a2a_candidates, waits)):
         try:
-            candidates += await read(lookback_hours=lookback_hours, limit=limit)
+            candidates += await read(lookback_hours=lookback_hours, limit=limit, **more)
         except Exception as exc:  # noqa: BLE001
             logger.warning("agent_purchase_events: %s candidate read failed error_type=%s", rail, type(exc).__name__)
             counts[f"{rail}_read_failed"] += 1
@@ -128,6 +130,10 @@ async def _detect_one(parent: Dict[str, Any]) -> str:
         # or died in between. Telling the agent "act" with nowhere to send the buyer helps
         # nobody. Recorded as skipped `no_action`, which is re-checked every few minutes: the
         # rail can re-publish the page in this same state, and then the event goes out.
+        # But a purchase with no page YET is read again at the next run (30 s), not minutes later: it waits for the card
+        # step's terms, which were accepted before its event was written, and its page is on its way.
+        if parent.get("no_page") and rail_state == "needs_payment_method" and parent["rail"] == "a2a":
+            return "no_action"
         await _record_skip(parent, rail_state, state, event_type, "no_action")
         return "no_action"
     await events_db.record_event(
