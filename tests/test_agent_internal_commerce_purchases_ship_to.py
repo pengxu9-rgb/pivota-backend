@@ -494,3 +494,9 @@ async def test_through_the_real_read_too(dial):
         body = (await _get(f"{INTERNAL}/{ap}", headers=_headers())).json()
         assert ("ship_to" in body) is shown, first
         assert "token_requested" in body
+
+
+def test_a_held_segment_holds_the_row_wherever_it_stands_in_the_code():
+    """Every producer writes the held segment last today; the rule is any segment, and that is pinned."""
+    from services.payment_orchestration import a2a_rail_worker as w
+    assert w.held_for_a_person({"last_error_code": f"x:{w.MONEY_RESULT_SEEN}:y", "pending_write": None})
