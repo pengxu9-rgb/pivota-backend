@@ -148,6 +148,7 @@ from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
+from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
 from routes.agent_storefront_referrals import router as agent_storefront_referrals_router
 from routes.reap_return import router as reap_return_router
 from routes.admin_api import router as admin_api_router
@@ -277,6 +278,7 @@ from routes.admin_data_consistency import router as admin_data_consistency_route
 from routes.admin_merchant_canonicalize import router as admin_merchant_canonicalize_router
 from routes.admin_merchant_reset import router as admin_merchant_reset_router
 from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
+from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
 from routes.admin_shopify_health import router as admin_shopify_health_router
 from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
 from routes.admin_amazon_orders import router as admin_amazon_orders_router
@@ -611,6 +613,8 @@ def _runtime_build_payload() -> dict:
 # Registered FIRST, so it is the innermost middleware: its 404 leaves through every other middleware
 # (headers, logging, CORS) exactly like the router's 404 for a path that does not exist.
 app.add_middleware(RegistryDarkMiddleware)
+# The same for the ADR-033 seller exclusion routes while SELLER_EXCLUSION_WRITE is off (routes/admin_seller_exclusions.py).
+app.add_middleware(SellerExclusionsDarkMiddleware)
 
 @app.middleware("http")
 async def add_service_version_headers(request: Request, call_next):
@@ -1215,6 +1219,11 @@ app.include_router(agent_commerce_purchases_router)
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
 app.include_router(agent_storefront_handoffs_router)
+# POST /internal/agent/merchant-facts/door-read: the gateway's request-time read of a seller's UCP door,
+# re-parsed here and kept as its own fact (migration 302; the run condition does not read it). Service
+# callers only. Answers {"written": false, "reason": "disabled"} unless MERCHANT_FACT_REQUEST_WRITE=on,
+# read per request.
+app.include_router(agent_internal_merchant_facts_router)
 # POST /agent/v2/storefront-cart-referrals: one referral (a click row and its tracking members) for a
 # store cart the gateway's checkout door builds. Dark (the unknown-path 404) unless
 # UCP_STOREFRONT_CART_REFERRAL_ENABLED, read per request.
@@ -1238,6 +1247,7 @@ app.include_router(admin_data_consistency_router)  # Admin data consistency chec
 app.include_router(admin_merchant_canonicalize_router)  # Admin merchant canonicalization
 app.include_router(admin_merchant_reset_router)  # Admin merchant reset
 app.include_router(admin_merchant_is_test_router)  # Admin merchant is_test fact (staff set/clear + audit)
+app.include_router(admin_seller_exclusions_router)  # ADR-033 seller exclusions (dark: SELLER_EXCLUSION_WRITE)
 app.include_router(admin_shopify_health_router)  # Admin Shopify health check
 if settings.enable_amazon_sp_api:
     app.include_router(admin_amazon_oauth_router)  # Amazon SP-API OAuth (admin-only)

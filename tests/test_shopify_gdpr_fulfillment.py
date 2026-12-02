@@ -10,6 +10,7 @@ Also unit-tests the pure helpers (_redacted_email, _scrub_webhook_event_payload)
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -61,7 +62,7 @@ def fake_db(monkeypatch):
             }
         ],
         event_rows=[
-            {"id": 1, "payload_json": {"id": 555, "email": "jane@example.com", "total_price": "49.99"}},
+            {"id": 1, "topic": "orders/paid", "payload_json": {"id": 555, "email": "jane@example.com", "total_price": "49.99"}},
         ],
     )
     monkeypatch.setattr(db_database, "database", db, raising=False)
@@ -133,15 +134,83 @@ def test_scrub_webhook_event_payload_removes_pii():
     p = {
         "id": 1,
         "email": "x@y.com",
+        "note": "leave with x@y.com",
+        "client_details": {"browser_ip": "203.0.113.5"},
         "customer": {"email": "x@y.com"},
         "shipping_address": {"zip": "00000"},
         "total_price": "10.00",
         "line_items": [{"sku": "S1", "destination_location": {"zip": "1"}}],
     }
-    out = wr._scrub_webhook_event_payload(p)
+    out = wr._scrub_webhook_event_payload(p, "orders/paid")
     assert "email" not in out
     assert "customer" not in out
     assert "shipping_address" not in out
+    assert "note" not in out
+    assert "client_details" not in out
     assert out["total_price"] == "10.00"
     assert "destination_location" not in out["line_items"][0]
     assert out["pii_stripped"] is True
+
+
+# ---- the scrub of stored webhook rows --------------------------------------------------
+
+_MARKS = {"pii_stripped": True, "pii_rule": 2}
+_OLD_ROWS = {
+    # A body the old code could not parse: stored whole, as text.
+    "unparsed": ({"_raw": "contact jane@example.com"}, _MARKS),
+    # Stripped by the old key list, which left these behind.
+    "already marked": (
+        {
+            "id": 555, "pii_stripped": True, "note": "call jane@example.com", "total_price": "49.99",
+            "client_details": {"browser_ip": "203.0.113.5"},
+            "fulfillments": [{"id": 9, "email": "jane@example.com", "destination": {"name": "x"}}],
+        },
+        {"id": 555, "total_price": "49.99", "fulfillments": [{"id": 9}], **_MARKS},
+    ),
+    "upper case": ({"id": 555, "email": "JANE@Example.COM"}, {"id": 555, **_MARKS}),
+}
+
+
+def _event_db(monkeypatch, payload, topic="orders/paid"):
+    db = _FakeGdprDB(order_rows=[], event_rows=[{"id": 7, "topic": topic, "payload_json": payload}])
+    monkeypatch.setattr(db_database, "database", db, raising=False)
+    return db
+
+
+def _written(db):
+    return [json.loads(e["v"]["p"]) for e in db.executed if "SET payload_json" in e["q"] and e["v"]["id"] == 7]
+
+
+@pytest.mark.parametrize("name", sorted(_OLD_ROWS))
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("email", ["jane@example.com", " Jane@EXAMPLE.com "])
+async def test_email_scrub_reduces_every_old_row_shape(monkeypatch, name, as_text, email):
+    before, after = _OLD_ROWS[name]
+    db = _event_db(monkeypatch, json.dumps(before) if as_text else dict(before))
+    count = await wr._scrub_webhook_events_for_email(shop_domain="T.myshopify.com", customer_email=email)
+    assert count == 1 and _written(db) == [after]
+
+
+@pytest.mark.parametrize("name", sorted(_OLD_ROWS))
+async def test_shop_scrub_reduces_every_old_row_shape(monkeypatch, name):
+    before, after = _OLD_ROWS[name]
+    db = _event_db(monkeypatch, dict(before))
+    assert await wr._scrub_webhook_events_for_shop(shop_domain="t.myshopify.com") == 1
+    assert _written(db) == [after]
+
+
+async def test_the_scrub_uses_the_row_topic(monkeypatch):
+    """Both scrubs reduce a row by its own topic, not by one fixed topic."""
+    for scrub in (
+        lambda: wr._scrub_webhook_events_for_email(shop_domain="t", customer_email="jane@example.com"),
+        lambda: wr._scrub_webhook_events_for_shop(shop_domain="t"),
+    ):
+        db = _event_db(monkeypatch, {"id": 1, "order_id": 2, "total_price": "5", "email": "jane@example.com"}, "draft_orders/create")
+        assert await scrub() == 1
+        assert _written(db) == [{"id": 1, "order_id": 2, **_MARKS}]
+
+
+async def test_email_scrub_leaves_other_rows_alone(monkeypatch):
+    db = _event_db(monkeypatch, {"id": 1, "email": "someone.else@example.com"})
+    assert await wr._scrub_webhook_events_for_email(shop_domain="t", customer_email="jane@example.com") == 0
+    assert _written(db) == []

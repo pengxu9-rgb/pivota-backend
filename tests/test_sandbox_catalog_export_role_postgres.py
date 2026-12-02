@@ -4,9 +4,9 @@ against a real PostgreSQL:
     DATABASE_URL=postgresql://postgres:postgres@localhost:5432/pivota_sandbox_copy_test \\
       pytest tests/test_sandbox_catalog_export_role_postgres.py
 
-Each test uses its own schema and its own throwaway roles, dropped afterwards. PostgreSQL 15 has no
-large-object ACL function, so these run with require_pg17=False (checks 7 and 8b are then reduced and
-say so); the refusal of an older server is itself tested.
+Each test uses its own schema and its own throwaway roles, dropped afterwards. They run with
+require_pg17=False, so every check runs on the server there is, 15 included; only check 2's MAINTAIN
+(17) depends on the major. The refusal of an older server is itself tested.
 """
 
 import os
@@ -35,6 +35,7 @@ from jobs import sandbox_catalog_export_role as R  # noqa: E402
 
 SCHEMA = "xrole_src"
 TABLES = ["cat_a", "cat_b", "cat_optional_absent"]
+LO = 990042
 
 
 @pytest.fixture
@@ -52,10 +53,12 @@ async def env():
     await conn.execute("ALTER ROLE %s SET default_transaction_read_only = on" % role)
     await conn.execute("GRANT USAGE ON SCHEMA %s TO %s" % (SCHEMA, role))
     await conn.execute("CREATE ROLE %s NOLOGIN" % other)
+    await conn.execute("SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid = %d" % LO)
     try:
         yield conn, role, other
     finally:
         await conn.execute("DROP SCHEMA IF EXISTS %s CASCADE" % SCHEMA)
+        await conn.execute("SELECT lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid = %d" % LO)
         for name in (role, other):
             await conn.execute("DROP OWNED BY %s" % name)
             await conn.execute("DROP ROLE %s" % name)
@@ -76,7 +79,11 @@ async def test_grant_then_revoke_gives_exactly_the_catalog_tables_and_then_nothi
     assert await _readable(conn, role) == ["xrole_src.cat_a", "xrole_src.cat_b"]
     out = capsys.readouterr().out
     assert "PRESENT catalog_tables=2 of=3" in out and "GRANT_DONE" in out
-    assert "READ_4 security_definer_executable" in out and "CHECK_8B SKIPPED" in out
+    assert "READ_4 security_definer_executable" in out and "SKIPPED" not in out
+    # every check ran, on this major, and printed its own line
+    for label in ("CHECK_1 ", "CHECK_2 ", "CHECK_3 ", "CHECK_5 ", "CHECK_6 ", "CHECK_7 ", "CHECK_8B ", "CHECK_8 ",
+                  "CHECK_8C ", "CHECK_9 ", "CHECK_10 "):
+        assert "\n" + label in out, label
     await R.revoke(conn, TABLES, role=role, schema=SCHEMA)
     assert await _readable(conn, role) == []
     assert "REVOKE_DONE" in capsys.readouterr().out
@@ -140,6 +147,86 @@ async def test_a_write_privilege_is_refused(env):
     conn, role, _ = env
     await conn.execute("GRANT INSERT ON %s.cat_a TO %s" % (SCHEMA, role))
     await _refused(conn, role, "CHECK_2")
+
+
+async def test_maintain_on_a_table_is_refused_where_it_exists(env):
+    """17 added MAINTAIN (VACUUM FULL, CLUSTER, REFRESH, LOCK). An older server has no such privilege."""
+    import asyncpg
+
+    conn, role, _ = env
+    maintain = "GRANT MAINTAIN ON %s.not_catalog TO %s" % (SCHEMA, role)
+    if int(await conn.fetchval("SHOW server_version_num")) < 170000:
+        with pytest.raises(asyncpg.PostgresSyntaxError):
+            await conn.execute(maintain)
+        return
+    await conn.execute(maintain)
+    await _refused(conn, role, "CHECK_2")
+
+
+@pytest.mark.parametrize("acl,label", [
+    (["GRANT UPDATE ON LARGE OBJECT {lo} TO {role}"], "CHECK_7"),
+    (["GRANT UPDATE ON LARGE OBJECT {lo} TO PUBLIC"], "CHECK_7"),
+    (["GRANT SELECT ON LARGE OBJECT {lo} TO {role}"], "CHECK_8B"),
+    (["GRANT SELECT ON LARGE OBJECT {lo} TO PUBLIC"], "CHECK_8B"),
+    (["GRANT SELECT ON pg_catalog.pg_largeobject TO {role}"], "CHECK_8B"),
+    (["GRANT SELECT (data) ON pg_catalog.pg_largeobject TO {role}"], "CHECK_8B"),
+])
+async def test_a_large_object_the_role_may_write_or_read_is_refused(env, acl, label):
+    conn, role, _ = env
+    await conn.execute("SELECT lo_create(%d)" % LO)
+    for statement in acl:
+        await conn.execute(statement.format(lo=LO, role=role))
+    await _refused(conn, role, label)
+
+
+async def test_a_large_object_of_somebody_elses_is_no_obstacle(env):
+    """One with no ACL, and one granted to a role this one is not a member of."""
+    conn, role, other = env
+    await conn.execute("SELECT lo_create(%d)" % LO)
+    await _grant(conn, role)
+    await R.revoke(conn, TABLES, role=role, schema=SCHEMA)
+    await conn.execute("GRANT SELECT, UPDATE ON LARGE OBJECT %d TO %s" % (LO, other))
+    await _grant(conn, role)
+
+
+async def test_lo_compat_privileges_on_is_refused(env):
+    conn, role, _ = env
+    await conn.execute("SET lo_compat_privileges = on")
+    try:
+        await _refused(conn, role, "CHECK_7")
+    finally:
+        await conn.execute("RESET lo_compat_privileges")
+
+
+@pytest.mark.parametrize("privilege", ["SELECT", "UPDATE"])
+@pytest.mark.parametrize("how,held", [
+    ("owner", True), ("owner_who_revoked_itself", True), ("grant", True), ("public", True), ("member", True),
+    ("member_of_owner", True), ("none", False), ("the_other_privilege", False), ("another_role", False),
+])
+async def test_who_holds_a_large_object_is_read_from_its_owner_and_acl(env, how, held, privilege):
+    """The SQL on its own: in a run, checks 1 and 6 refuse a membership and an owned object first."""
+    conn, role, other = env
+    await conn.execute("SELECT lo_create(%d)" % LO)
+    the_other = {"SELECT": "UPDATE", "UPDATE": "SELECT"}[privilege]
+    on = "ON LARGE OBJECT %d" % LO
+    for statement in {
+        "owner": ["ALTER LARGE OBJECT %d OWNER TO %s" % (LO, role)],
+        "owner_who_revoked_itself": ["ALTER LARGE OBJECT %d OWNER TO %s" % (LO, role), "REVOKE ALL %s FROM %s" % (on, role)],
+        "grant": ["GRANT %s %s TO %s" % (privilege, on, role)],
+        "public": ["GRANT %s %s TO PUBLIC" % (privilege, on)],
+        "member": ["GRANT %s TO %s" % (other, role), "GRANT %s %s TO %s" % (privilege, on, other)],
+        "member_of_owner": ["GRANT %s TO %s" % (other, role), "ALTER LARGE OBJECT %d OWNER TO %s" % (LO, other)],
+        "none": [],
+        "the_other_privilege": ["GRANT %s %s TO %s" % (the_other, on, role), "GRANT %s %s TO PUBLIC" % (the_other, on)],
+        "another_role": ["GRANT %s %s TO %s" % (privilege, on, other)],
+    }[how]:
+        await conn.execute(statement)
+    rows = [r[0] for r in await conn.fetch(R._large_objects_sql(privilege), role)]
+    assert rows == (["large object %d" % LO] if held else [])
+    # where the server has its own answer (18 on), it agrees; membership differs (NOINHERIT: SET ROLE first)
+    if await conn.fetchval("SELECT count(*) FROM pg_proc WHERE proname = 'has_largeobject_privilege'") and how in (
+            "grant", "public", "none", "the_other_privilege", "another_role"):
+        assert await conn.fetchval("SELECT has_largeobject_privilege($1::name, $2::oid, $3)", role, LO, privilege) is held
 
 
 async def test_create_on_a_schema_is_refused(env):
