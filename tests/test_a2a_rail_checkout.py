@@ -3693,7 +3693,7 @@ def consent_gate_on(monkeypatch):
     """Shipping capture needs its own dial, the AgenPas consent gate on and a consent that can be given
     (a2a_shipping_address.capture_enabled). Test values."""
     for name, value in {
-        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1",
+        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1", "AGENPAS_CARD_PICKER_ENABLED": "1",
         "AGENPAS_TERMS_URL": "https://legal.example/terms", "AGENPAS_TERMS_VERSION": "terms-test",
         "AGENPAS_PRIVACY_URL": "https://legal.example/privacy", "AGENPAS_PRIVACY_VERSION": "privacy-test",
         "AGENPAS_CONSENT_OFFER_SECRET": "offer_secret_for_capture_tests_0123456789",

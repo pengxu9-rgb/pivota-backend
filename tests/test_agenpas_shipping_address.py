@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import httpx
@@ -77,7 +78,7 @@ NEEDLES = tuple(v for v in (EMAIL, *ADDRESS.values()) if len(v) > 3)
 #: Everything capture needs besides the read dial and the two steps (a2a_shipping_address.capture_enabled): its own
 #: dial, the consent gate, and a consent that can be given (configuration, the write's dial and key). Test values.
 CAPTURE_ENV = {
-    "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1",
+    "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1", "AGENPAS_CARD_PICKER_ENABLED": "1",
     "AGENPAS_TERMS_URL": "https://legal.example/terms", "AGENPAS_TERMS_VERSION": "terms-test",
     "AGENPAS_PRIVACY_URL": "https://legal.example/privacy", "AGENPAS_PRIVACY_VERSION": "privacy-test",
     "AGENPAS_CONSENT_OFFER_SECRET": "offer_secret_for_capture_tests_0123456789",
@@ -570,6 +571,27 @@ async def _step(rail, pid):
     return await worker.step(ck._client(rail), rows[0], ck.W)
 
 
+async def _approval_consent(pid):
+    row = await a2a_ledger.get_purchase_internal(pid) if pid.startswith("ap_") else await database.fetch_one(
+        "SELECT r.id, r.agent_id FROM a2a_rail_purchases r JOIN agent_purchases p ON p.rail_purchase_id = r.id WHERE p.id = :i", {"i": pid})
+    await consents_db.record(
+        rail="a2a", rail_purchase_id=row["id"], agent_id=row["agent_id"], step="approval",
+        approval_epoch=purchase_consent.approval_epoch("a2a", "approval"), terms_version="t", privacy_version="p",
+        terms_url="https://legal.example/t", privacy_url="https://legal.example/p", offer_issued_at=datetime.now(timezone.utc))
+
+
+async def test_with_the_card_picker_off_nobody_is_asked_for_an_address(monkeypatch):
+    """Capture needs the consent gate, and the gate without the picker takes no purchase: it ends before the address form."""
+    monkeypatch.delenv(a2a_ledger.CARD_PICKER_ENABLED_ENV)
+    pid = await _create(email=None)
+    rail = ck.Rail()
+    assert await _step(rail, pid) == "failed" and rail.sent == []
+    row = await a2a_ledger.get_purchase_internal(pid)
+    assert (row["last_error_code"], row["payment_token_id"], row["buyer_email"], row["shipping_address"]) == (
+        "approval_consent_missing", None, None, None)
+    assert "next_action" not in (await _http("GET", f"{BASE}/{pid}")).json()
+
+
 async def test_the_whole_path_create_without_an_address_then_submit_then_card_approval_and_checkout(caplog):
     with caplog.at_level(logging.DEBUG):
         pid = await _create(email=None)
@@ -583,6 +605,17 @@ async def test_the_whole_path_create_without_an_address_then_submit_then_card_ap
         # The card (already on file), the lock, the token, the approval page.
         rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA))
         assert await _step(rail, pid) == "method_ready"
+        # The order is locked and waits for the buyer's card: the approval's terms, then the choice.
+        rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA))
+        outcome = await _step(rail, pid)
+        if outcome != worker.CARD_CHOICE_REQUIRED:  # the lock is its own step
+            outcome = await _step(ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA)), pid)
+        assert outcome == worker.CARD_CHOICE_REQUIRED
+        await _approval_consent(pid)
+        waiting = await a2a_ledger.get_purchase_internal(pid)
+        owner = (waiting["agent_id"], waiting["agent_user_ref_hash"])
+        choice = await a2a_ledger.get_card_choice_for_owner(pid, *owner)
+        assert await a2a_ledger.confirm_card_choice(pid, *owner, method_id=choice["selected"], options_text=choice["options_text"])
         rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA)).on(
             "payment.token-setup#submit", ck._visa_page())
         outcome = await _step(rail, pid)

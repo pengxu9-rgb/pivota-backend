@@ -249,7 +249,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tupl
 import db.a2a_rail_ledger as ledger
 import db.partner_agent_merchant_blocks as agent_blocks
 from services.payment_orchestration import a2a_markets
-from services.payment_orchestration import a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, vic_order
+from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
 from utils.money import ZERO_DECIMAL_CURRENCIES
 
@@ -264,6 +264,10 @@ BOUND_SCHEDULE = (60, 180, 420, 900)
 #: until the attempts cap; then the purchase fails. Such a write moves no money, so failing is safe,
 #: and without the bound a row whose reads keep failing would never end (the sweep skips it).
 RECONCILE_LIMIT_SECONDS = 1800
+#: A purchase whose card page never opened: the rail never answered the binding requests it was sent.
+BINDING_NOT_STARTED = "binding_not_started"
+#: The consent gate is on and a locked purchase has no approval consent: it ends before any token is asked for.
+APPROVAL_CONSENT_MISSING = "approval_consent_missing"
 #: Seconds until the next poll, by situation.
 POLL_BINDING = 20
 POLL_RETRY = 60
@@ -402,8 +406,16 @@ def _paid_state(row: Mapping[str, Any]) -> Tuple[int, Optional[str]]:
     return sent, variant
 
 
+def _card_consent_code(sends: int) -> str:
+    """The wait's park code with its count (ledger.card_consent_sends is its one parser)."""
+    return f"{ledger.CARD_CONSENT_REQUIRED}:{sends}" if sends else ledger.CARD_CONSENT_REQUIRED
+
+
 def _schedule_prefix(row: Mapping[str, Any]) -> str:
     """The schedule a code carries (`bound_sent:<n>` or `paid_sent:<n>:<variant>`), or ''."""
+    if ledger.card_consent_waits(row):
+        sends = ledger.card_consent_sends(row.get("last_error_code"))
+        return "" if sends is None else _card_consent_code(sends)
     if _bound_count(row):
         return f"bound_sent:{_bound_count(row)}"
     sent, variant = _paid_state(row)
@@ -415,11 +427,11 @@ def _token_active(row: Mapping[str, Any]) -> bool:
 
 
 def _sticky(row: Mapping[str, Any]) -> bool:
-    """A marker no later write may replace: money seen (parked for good), the token ACTIVE, or a VIC order
-    or a checkout held for a human (`_vic_held`, `_checkout_held`)."""
+    """A marker no later write may replace: money seen (parked for good), the token ACTIVE, or a VIC order,
+    a checkout or a card request held for a human (`_vic_held`, `_checkout_held`, HELD_WAIT)."""
     return (
         "money_result_seen" in str(row.get("last_error_code") or "") or _token_active(row) or _vic_held(row)
-        or _checkout_held(row)
+        or _checkout_held(row) or str(row.get("last_error_code") or "").endswith(HELD_WAIT)
     )
 
 
@@ -672,6 +684,9 @@ async def _await_contact(s: _Step) -> str:
 
 
 async def _opened(s: _Step) -> str:
+    if _takes_no_purchase():
+        # Before anything is asked of the buyer (their address, a card) or of the rail.
+        return await _token_failed(s, "opened", APPROVAL_CONSENT_MISSING)
     if _awaits_contact(s.row):
         return await _await_contact(s)
     if _contact_never_coming(s.row):
@@ -692,13 +707,84 @@ async def _opened(s: _Step) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["opened"], to_state="refused", refusal_reason="buyer_email_required")
         return await _settled(s, moved, "refused")
+    if purchase_consent.gate_on():
+        # The binding request carries the buyer's email: not before the buyer accepted the card step's terms on the
+        # AgenPas page. Only the card read above went out (the rail's own reference for the buyer, no contact).
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["opened"], to_state="needs_payment_method",
+            buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS), last_error_code=ledger.CARD_CONSENT_REQUIRED)
+        return await _settled(s, moved, ledger.CARD_CONSENT_REQUIRED)
     return await _start_binding(s, from_state="opened")
+
+
+async def _await_card_consent(s: _Step) -> str:
+    """A purchase that waits for the card step's consent, with no ACTIVE card (read just now): ask the rail for the card
+    page once the consent is on record, else wait. The write-ahead itself requires the consent
+    (ledger.mark_binding_write_with_consent); nothing here decides it. The gate off: nothing is sent, and the deadline
+    ends the purchase. A code this module did not write (an older worker's, over the wait's) has lost the count: ONE
+    more request, never a fresh three."""
+    sends = ledger.card_consent_sends(s.row.get("last_error_code"))
+    if sends is None:
+        sends = ledger.CARD_CONSENT_MAX_SENDS - 1
+    if not purchase_consent.gate_on():
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
+    if sends >= ledger.CARD_CONSENT_MAX_SENDS:
+        return await _token_failed(s, "needs_payment_method", BINDING_NOT_STARTED)
+    action = _action(ADD_METHOD)
+    marked = await ledger.mark_binding_write_with_consent(
+        s.id, s.worker, action, sends=sends + 1,
+        epoch=purchase_consent.approval_epoch("a2a", "card_binding"))
+    if marked is None:
+        # No consent yet (or the row moved on: then the claim is gone and the release does nothing).
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
+    s.row = marked
+    return await _send_binding(s, action, from_state=None)
+
+
+async def _refused_before_approval(s: _Step, action: str) -> Optional[str]:
+    """The write-ahead of a request a LOCKED purchase (`quoting`) sends. None when it is recorded and may go out. With the
+    consent gate on it goes out only after the buyer accepted the approval's terms, in the same statement; without them the
+    purchase ends, no token asked for, unless the acceptance landed meanwhile: then the next poll goes on. With the card
+    picker on the consent is always there (the picker's own write requires it). With it off a purchase ends at `opened`
+    already (`_takes_no_purchase`); one that was past it when the settings changed ends here: its card step, and what the
+    buyer accepted for it, had gone out before."""
+    if not purchase_consent.gate_on():
+        return None if await ledger.mark_pending_write(s.id, s.worker, action) is not None else "lost"
+    marked = await ledger.mark_pending_write_with_approval_consent(
+        s.id, s.worker, action, epoch=purchase_consent.approval_epoch("a2a", "approval"))
+    if marked is not None:
+        return None
+    ended = await ledger.end_without_approval_consent_as_holder(
+        s.id, s.worker, code=APPROVAL_CONSENT_MISSING, epoch=purchase_consent.approval_epoch("a2a", "approval"))
+    if ended is not None:
+        return "failed"
+    await s.release(0)  # accepted in between (or the claim is gone, and this does nothing)
+    return "lost"
+
+
+def _takes_no_purchase() -> bool:
+    """The consent gate on and the card picker off: no purchase can get past the token, so none goes past the first step."""
+    return purchase_consent.gate_on() and not ledger.card_picker_enabled()
 
 
 async def _start_binding(s: _Step, *, from_state: str) -> str:
     action = _action(ADD_METHOD)
-    if await ledger.mark_pending_write(s.id, s.worker, action) is None:
+    if from_state == "quoting":
+        refused = await _refused_before_approval(s, action)
+        if refused is not None:
+            return refused
+    elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
+    return await _send_binding(s, action, from_state=from_state)
+
+
+async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> str:
+    """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
+    page is stored on the row in place (the state does not change)."""
+    waiting = from_state is None
+    from_state = from_state or "needs_payment_method"
     result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
     # The rail's other binding page (a non-card scheme). How to confirm it (`bound` on which card) is
@@ -711,11 +797,17 @@ async def _start_binding(s: _Step, *, from_state: str) -> str:
     url, method_id = data.get("linkUrl"), data.get("paymentMethodId")
     if card is not None and isinstance(url, str) and isinstance(method_id, str) and method_id:
         try:
-            moved = await ledger.transition_as_holder(
-                s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
-                resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
-                buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
-                last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+            if waiting:
+                moved = await ledger.store_binding_page_as_holder(
+                    s.id, s.worker, action=action, payment_method_id=method_id, buyer_action_url=url,
+                    buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
+                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+            else:
+                moved = await ledger.transition_as_holder(
+                    s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
+                    resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
+                    buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
+                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
         except ValueError:
             # The rail answered (so the write is resolved) with a page we will not store or show.
             await ledger.clear_pending_write(s.id, s.worker, action)
@@ -735,6 +827,12 @@ async def _start_binding(s: _Step, *, from_state: str) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=[from_state], to_state="failed", last_error_code=_code("binding_refused", result))
         return await _settled(s, moved, "failed")
+    sends = ledger.card_consent_sends(s.row.get("last_error_code")) if waiting else None
+    if sends and result.resend_safe:  # never a money result: that answer is not safe to send again
+        # Refused for now (our credentials, a throttle, a recoverable error card): the rail opened nothing.
+        await ledger.release_refused_binding_as_holder(
+            s.id, s.worker, action=action, sends=sends, reason=_code("rail_refused", result), next_poll_at=_later(POLL_RETRY))
+        return "rail_refused"
     return await _unresolved_write(s, action, result)
 
 
@@ -755,7 +853,22 @@ def _definitely_refused(result: Any) -> bool:
     )
 
 
+async def _terms_not_accepted(s: _Step) -> bool:
+    """The row waits for the card step's terms and no acceptance is on record: nothing is asked of the rail for it, not even
+    its cards. A read that failed says no (the cards are read, and the write-ahead, the real fence, finds no consent)."""
+    if not purchase_consent.gate_on() or not ledger.card_consent_waits(s.row):
+        return False
+    consents = await purchase_consent.snapshot(str(s.row.get("agent_id") or ""), [("a2a", s.id)])
+    return consents is not purchase_consent.FAILED and not purchase_consent.satisfied(consents, "a2a", s.id, "card_binding")
+
+
 async def _binding(s: _Step) -> str:
+    if _takes_no_purchase() and ledger.card_consent_waits(s.row):
+        # The picker was turned off while it waited: nobody should type a card into a purchase that cannot go on.
+        return await _token_failed(s, "needs_payment_method", APPROVAL_CONSENT_MISSING)
+    if await _terms_not_accepted(s):
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
@@ -776,6 +889,9 @@ async def _binding(s: _Step) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="quoting", payment_method_id=other)
         return await _settled(s, moved, "method_ready")
+    if ledger.card_consent_waits(s.row):
+        # No page yet: the buyer has not accepted the card step's terms, or just did.
+        return await _await_card_consent(s)
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="failed",
@@ -919,7 +1035,8 @@ async def _start_token(s: _Step) -> str:
     method = _method(methods, s.row.get("payment_method_id"))
     if method is None or method.get("status") != "ACTIVE":
         return await _token_failed(s, "quoting", "token_method_unavailable")
-    await _record_payment_card(s, method)
+    if not purchase_consent.gate_on():
+        await _record_payment_card(s, method)
     if str(s.row.get("currency") or "").upper() not in a2a_markets.enabled_currencies():
         # No currency goes with the amount: a total in a currency whose market is not switched on (so not
         # measured) could be read in another currency's units. Refused.
@@ -946,8 +1063,11 @@ async def _start_token(s: _Step) -> str:
         # (a gateway cryptogram no form takes). Off the checkout path the mint is exactly as before.
         payload["dynamic_data_type"] = DYNAMIC_DATA_TYPE
     action = _action(TOKEN_SETUP)
-    if await ledger.mark_pending_write(s.id, s.worker, action) is None:
-        return "lost"
+    refused = await _refused_before_approval(s, action)
+    if refused is not None:
+        return refused
+    if purchase_consent.gate_on():
+        await _record_payment_card(s, method)  # only once the approval's terms are known to be accepted
     result = await s.send(TOKEN_SETUP, payload, context=s.pay_context)
     if result.ok and result.card("payment.method-list") is not None and not any(
         result.card(c) for c in (*_APPROVAL_PAGES, "payment.token-result")
@@ -956,8 +1076,9 @@ async def _start_token(s: _Step) -> str:
         # conversation. The token-setup write is resolved (the rail answered it definitely).
         await ledger.clear_pending_write(s.id, s.worker, action)
         action = _action(SELECT_METHOD)
-        if await ledger.mark_pending_write(s.id, s.worker, action) is None:
-            return "lost"
+        refused = await _refused_before_approval(s, action)
+        if refused is not None:
+            return refused
         select: Dict[str, Any] = {"id": str(method["id"]), "payment_brand": brand}
         if a2a_rail.checkout_step_enabled():
             # The picker mints the credential too. Whether it reads `dynamic_data_type` is NOT measured; sent
@@ -1203,10 +1324,37 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
     return "outcome_unknown"
 
 
+#: A consent wait held for a human (`<prefix>:<this>`). `worker_error` last: every worker, this one and older, leaves it.
+HELD_WAIT = "outcome_unknown:worker_error"
+
+
+def _wait_answer_unrecorded(row: Mapping[str, Any], action: str) -> bool:
+    """The consent wait's request, with exactly what its write-ahead wrote (`card_consent_required:<n>`) and nothing after it: the
+    worker that sent it never wrote an outcome, not even a crash's. It died, or every write it tried failed. What came back
+    may have been a money result: held for a human, as a crash is."""
+    code = str(row.get("last_error_code") or "")
+    return (ledger.card_consent_waits(row) and action in _CARD_BINDING_WRITES and code.count(":") == 1
+            and (ledger.card_consent_sends(code) or 0) >= 1)
+
+
 async def _reconcile(s: _Step) -> str:
     """The row holds a write whose outcome nobody saw. Read before anything else is sent."""
     action = str(s.row["pending_write"])
-    if str(s.row.get("last_error_code") or "").split(":")[-1] == "worker_error":
+    waits = ledger.card_consent_waits(s.row) and action in _CARD_BINDING_WRITES
+    pending_since = _aware(s.row.get("pending_write_at"))
+    if waits and pending_since is not None and (_now() - pending_since).total_seconds() > RECONCILE_LIMIT_SECONDS:
+        # A wait's request is never given up for its age (held for a human, or read until the cards can be), and the sweep never
+        # takes a pending write. Only the buyer's contact goes by then, so that it never waits for the purge: a read that
+        # succeeds later ends the purchase as `contact_purged`.
+        await ledger.clear_held_wait_contact_as_holder(s.id, s.worker, action)
+    if str(s.row.get("last_error_code") or "").split(":")[-1] == "worker_error" or _wait_answer_unrecorded(s.row, action):
+        if waits:
+            # Says so in the code, for the buyer's page ("we're checking"), the scorecard (held) and any older worker (a crash's
+            # row is never read by it). The line the hold alert counts is written when the code is not this one yet: at least once.
+            if not str(s.row.get("last_error_code") or "").endswith(HELD_WAIT):
+                logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, HELD_WAIT)
+            await s.release(POLL_PARKED, HELD_WAIT)
+            return "pending_write_unreconcilable"
         # The step that recorded this write crashed after sending it: its answer may have been a
         # money result whose park never landed. Nobody may clear it unread: a human decides.
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
@@ -1221,9 +1369,12 @@ async def _reconcile(s: _Step) -> str:
         return "pending_write_unreconcilable"
     state = str(s.row["state"])
     recorded = _aware(s.row.get("pending_write_at"))
-    if (recorded is not None and (_now() - recorded).total_seconds() > RECONCILE_LIMIT_SECONDS) or (
+    # Never for the consent wait: its unseen request is closed only after the cards were READ (below), however long they
+    # cannot be. Its deadline and the purge bound the rest: cleared by that read, the sweep ends it.
+    if not ledger.card_consent_waits(s.row) and ((
+        recorded is not None and (_now() - recorded).total_seconds() > RECONCILE_LIMIT_SECONDS) or (
         int(s.row.get("attempts") or 0) > MAX_OPENED_ATTEMPTS
-    ):
+    )):
         if state not in ("opened", "needs_payment_method", "quoting"):  # pragma: no cover - where binding writes come from
             await s.release(POLL_PARKED, "pending_write_unreconcilable")
             return "pending_write_unreconcilable"
@@ -3130,7 +3281,7 @@ async def run_tick(
         # The lease outlives the run deadline (300 s): a claim is only requeued once the tick that
         # took it has certainly ended.
         ("requeued", lambda: ledger.requeue_stale_claims(lease_seconds=STALE_LEASE_SECONDS)),
-        ("expired", ledger.expire_overdue_purchases),
+        ("expired", a2a_expiry.expire_overdue_purchases),
         ("contact_purged", ledger.purge_stale_contact),
     ):
         try:
@@ -3170,6 +3321,11 @@ async def run_tick(
                         current = await ledger.get_purchase_internal(str(row["id"]))
                     except Exception:  # noqa: BLE001 - fall back to the row as claimed
                         current = None
+                    # The consent wait's count is the row's as it is NOW: the step may have counted a send after the claim.
+                    # It cannot be read: one more request, as for any lost count, never a fresh three.
+                    if ledger.card_consent_waits(row) or (current is not None and ledger.card_consent_waits(current)):
+                        prefix = (_schedule_prefix(current) if current is not None
+                                  else _card_consent_code(ledger.CARD_CONSENT_MAX_SENDS - 1))
                     if _sticky(row) or (current is not None and _sticky(current)):
                         crash_code = None
                     else:
