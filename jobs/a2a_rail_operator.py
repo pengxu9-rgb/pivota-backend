@@ -58,6 +58,11 @@ is configured and refuses on an answer that reports payment (with no client, or 
 The write is a compare-and-swap on `--expected-code` (the hold code the operator read): a row that moved
 since, or that a worker holds right now, is not touched.
 
+THE LIST SHOWS EVERY ROW THAT IS HELD, up to --limit of each kind, the oldest first: the held checkouts, and (with `ended_by`) a
+write a crashed step left pending and an answer that reported money moving, in any state, which no command ends (a VIC order's says
+so). THE ALERT FIRED AND ITS ROW IS NOT HERE: look at that purchase at once. Its hold may never have been written (the line then
+ends `unconfirmed`), and the worker may be going on with it.
+
 THE LIST IS READ-ONLY AND PII-FREE: ids, states, codes, whether a task id is recorded, times. Never the
 buyer's email, address, member id, token id or any URL.
 
@@ -131,13 +136,20 @@ def _apply_guard_problem(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+#: On a listed row that resolve-held and close-declined refuse: the operator is told, not left to try.
+NO_COMMAND = "no command ends this row: a person decides (docs/agent_purchases_routes.md, Held A2A checkouts)"
+VIC_ORDER = "a VIC order: no command here ends it, and its step has its own holds; a person decides"
+
+
 async def _held(limit: int) -> List[Dict[str, Any]]:
     import db.a2a_rail_ledger as ledger
     from services.payment_orchestration import a2a_rail_worker as worker
 
-    codes = worker.held_checkout_codes()
-    rows = await ledger.list_paying_checkouts(limit=limit)
-    return [row for row in rows if str(row.get("last_error_code") or "") in codes]
+    held = await ledger.list_paying_checkouts(codes=worker.held_checkout_codes(), limit=limit)
+    unread = await ledger.list_unread_holds(limit=limit)
+    for row in unread:
+        row["ended_by"] = VIC_ORDER if row.pop("vic") else NO_COMMAND
+    return held + unread
 
 
 #: `run(client=...)` default: the configured rail client (a2a_rail.from_env). A caller passing None means none.

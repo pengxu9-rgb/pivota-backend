@@ -788,6 +788,16 @@ def card_consent_sends(code: Any) -> Optional[int]:
 _CARD_CONSENT_REASON_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
 
 
+def unread_hold(row: Mapping[str, Any]) -> bool:
+    """Nobody reads or moves this row again without a person: an answer reported money moving, or a step crashed with its write
+    pending (from the crash on, before the worker's next look says so in the code). The buyer has no step on it. Not a VIC
+    order: its step has its own holds. Pure."""
+    code, write = str(row.get("last_error_code") or ""), str(row.get("pending_write") or "")
+    if write.startswith("vic.") or str(row.get("order_id") or "").startswith("vic:"):
+        return False
+    return "money_result_seen" in code.split(":") or (bool(write) and code.split(":")[-1] == "worker_error")
+
+
 def card_consent_waits(row: Mapping[str, Any]) -> bool:
     """The row waits for the card step's consent: no page was ever stored for it. THE rule the view, the worker and
     the consent write share. By shape, not by the code: a page is written with its kind and url, or not at all, so a
@@ -1407,6 +1417,7 @@ _CONFIRM_CARD_CHOICE_SQL = """
        AND card_new_requested_at IS NULL
        AND card_options = :card_options
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
     RETURNING *
 """
 _CONFIRM_CARD_CHOICE_SQL_SQLITE = _CONFIRM_CARD_CHOICE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
@@ -1451,6 +1462,8 @@ async def get_card_choice_for_owner(
     row = dict(row)
     if row.get("state") != "quoting" or row.get("payment_token_id") or row.get("contact_purged_at"):
         return None
+    if unread_hold(row) or "money_result_seen" in str(row.get("last_error_code") or ""):
+        return None  # held for a person (a VIC order's money park too): it takes no card, and the statements below agree
     options = decode_card_options(row.get("card_options"))
     selected = str(row.get("payment_method_id") or "")
     if options is None or selected not in {o["id"] for o in options}:
@@ -1478,6 +1491,7 @@ _REQUEST_NEW_CARD_SQL = """
        AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
        AND card_options IS NOT NULL
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
     RETURNING *
 """
 _REQUEST_NEW_CARD_SQL_SQLITE = _REQUEST_NEW_CARD_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
@@ -1503,6 +1517,7 @@ _CONFIRM_NEW_CARD_SQL = """
        SET card_confirmed_at = clock_timestamp(), updated_at = clock_timestamp()
      WHERE id = :id AND claimed_by = :holder AND state = 'needs_payment_method' AND payment_method_id = :method_id
        AND card_new_requested_at IS NOT NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
     RETURNING *
 """
 _CONFIRM_NEW_CARD_SQL_SQLITE = _CONFIRM_NEW_CARD_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
@@ -1728,15 +1743,29 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL_SQLITE = """
        AND state_entered_at < datetime('now', '-' || :min_age_seconds || ' seconds')
     RETURNING *
 """
-#: The operator's list: `paying` checkout rows whose code looks like a checkout code (filtered to the hold
-#: set by the caller). Names its columns: no contact, no URL, no rail id beyond the purchase's own.
+#: The operator's list: `paying` checkout rows whose code is one of the caller's (the hold set). Names its columns: no contact, no URL, no rail id beyond the purchase's own.
 _LIST_PAYING_CHECKOUTS_SQL = """
     SELECT id, state, last_error_code, pending_write, claimed_by,
            CASE WHEN checkout_task_id IS NULL THEN 0 ELSE 1 END AS has_task, state_entered_at, updated_at
       FROM a2a_rail_purchases
      WHERE state = 'paying'
        AND payment_token_id IS NOT NULL
-       AND last_error_code LIKE 'checkout%'
+       AND last_error_code = ANY(string_to_array(CAST(:codes AS TEXT), ','))
+     ORDER BY updated_at, id
+     LIMIT :limit
+"""
+_LIST_PAYING_CHECKOUTS_SQL_SQLITE = _LIST_PAYING_CHECKOUTS_SQL.replace(
+    "last_error_code = ANY(string_to_array(CAST(:codes AS TEXT), ','))", "instr(',' || :codes || ',', ',' || last_error_code || ',') > 0")
+#: The other rows a person has to look at, in every live state: a checkout hold is in the list above. `vic`: a VIC order's, whose
+#: step has its own holds. Not one whose authorization's step crashed: the worker goes on reading that by itself.
+_LIST_UNREAD_HOLDS_SQL = """
+    SELECT id, state, last_error_code, pending_write, claimed_by,
+           CASE WHEN checkout_task_id IS NULL THEN 0 ELSE 1 END AS has_task, state_entered_at, updated_at,
+           CASE WHEN pending_write LIKE 'vic.%' OR order_id LIKE 'vic:%' THEN 1 ELSE 0 END AS vic
+      FROM a2a_rail_purchases
+     WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+       AND (last_error_code LIKE '%money_result_seen%'
+            OR (pending_write IS NOT NULL AND pending_write <> 'vic.order#authorization' AND last_error_code LIKE '%worker_error'))
      ORDER BY updated_at, id
      LIMIT :limit
 """
@@ -1853,6 +1882,7 @@ _SUBMIT_SHIPPING_ADDRESS_SQL = """
            updated_at = clock_timestamp()
      WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
        AND state = 'opened' AND pending_write IS NULL AND contact_purged_at IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
        AND (buyer_email IS NULL OR shipping_address IS NULL OR shipping_address = CAST(:replaces_address AS JSONB))
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (buyer_email IS NOT NULL OR CAST(:email_sent AS TEXT) IS NOT NULL)
@@ -1929,8 +1959,20 @@ async def get_paying_checkout(purchase_id: str) -> Optional[Dict[str, Any]]:
     return item
 
 
-async def list_paying_checkouts(*, limit: int = 50) -> List[Dict[str, Any]]:
-    rows = await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL, {"limit": _limit(limit, 500)})
+async def list_unread_holds(*, limit: int = 50) -> List[Dict[str, Any]]:
+    """A crashed step's pending write and a money park, as `list_paying_checkouts` shows its own rows: no rail id, contact or URL."""
+    return _listed(await database.fetch_all(_LIST_UNREAD_HOLDS_SQL, {"limit": _limit(limit, 500)}))
+
+
+async def list_paying_checkouts(*, codes: Iterable[str], limit: int = 50) -> List[Dict[str, Any]]:
+    """The `paying` checkouts whose code is one of `codes`, the oldest first: chosen before the limit, so no other row takes a place."""
+    values = {"codes": ",".join(sorted(codes)), "limit": _limit(limit, 500)}
+    if IS_POSTGRES:
+        return _listed(await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL, values))
+    return _listed(await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL_SQLITE, values))
+
+
+def _listed(rows: Iterable[Any]) -> List[Dict[str, Any]]:
     out = []
     for row in rows:
         item = dict(row)
