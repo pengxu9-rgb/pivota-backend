@@ -21,6 +21,7 @@ import jwt
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from config.platform import is_sandbox
 from services.payment_orchestration import a2a_rail, purchase_consent
 
 router = APIRouter(include_in_schema=False)
@@ -59,6 +60,10 @@ async def _account(token: str):
 
 
 def _active_subject():
+    # The platform also treats unknown managed environments as production for safety
+    # checks. Only an explicit production label can enable an outbound pilot.
+    if is_sandbox() or os.getenv('PIVOTA_ENV') != 'production':
+        return None
     expected = os.getenv('BUYER_CARD_ENROLLMENT_USER_SHA256', '')
     deadline = os.getenv('BUYER_CARD_ENROLLMENT_UNTIL', '')
     if (os.getenv('BUYER_CARD_ENROLLMENT_ENABLED', '').lower() != 'true'

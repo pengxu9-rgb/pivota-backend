@@ -126,6 +126,8 @@ ROUTE_SEED_GLOBS = ("routes/agent_*.py",)
 ROUTE_SEED_FILES = (
     "routes/accounts_orders_api.py",
     "routes/attribution_conversions.py",
+    # Include the standalone buyer enrollment entrypoint linked by partner tools.
+    "routes/buyer_card_enrollment.py",
     "routes/card_rail_outcomes.py",
     "routes/employee_products.py",
     "routes/external_offers.py",

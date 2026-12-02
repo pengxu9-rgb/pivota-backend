@@ -6,6 +6,7 @@ The existing Accounts proxy presents the service's `GET` and `POST` at `/account
 
 | Setting | Value or source |
 |---|---|
+| `PIVOTA_ENV` | Must be explicitly set to `production` on the dedicated service |
 | `BUYER_CARD_ENROLLMENT_ENABLED` | `true` for the approved pilot |
 | `BUYER_CARD_ENROLLMENT_USER_SHA256` | Lowercase SHA-256 hex over the exact UTF-8 `id` from the signed-in Pivota Accounts buyer |
 | `BUYER_CARD_ENROLLMENT_UNTIL` | UTC epoch seconds, no more than 24 hours ahead |

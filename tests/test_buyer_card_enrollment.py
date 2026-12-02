@@ -20,7 +20,7 @@ HOSTED = 'https://agent.agenzo.com/card?example=opaque'
 
 @pytest.fixture
 def pilot(monkeypatch):
-
+    monkeypatch.setenv('PIVOTA_ENV', 'production')
     monkeypatch.setenv('BUYER_CARD_ENROLLMENT_ENABLED', 'true')
     monkeypatch.setenv('BUYER_CARD_ENROLLMENT_USER_SHA256', hashlib.sha256(BUYER.encode()).hexdigest())
     monkeypatch.setenv('BUYER_CARD_ENROLLMENT_UNTIL', str(int(time.time()) + 600))
@@ -101,6 +101,23 @@ async def test_verifies_buyer_identity(pilot, override):
         assert (await client.get(ep.PATH)).status_code == 404
         assert (await client.post(ep.PATH)).status_code == 404
     assert not pilot.calls
+
+
+@pytest.mark.parametrize('environment', ['sandbox', 'staging', 'test', 'development', 'unexpected', ''])
+@pytest.mark.asyncio
+async def test_only_explicit_production_can_open_the_pilot(pilot, monkeypatch, environment):
+    monkeypatch.setenv('PIVOTA_ENV', environment)
+    monkeypatch.setenv('K_SERVICE', 'buyer-card-enrollment')
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('A closed environment attempted an outbound request')
+
+    for function in ('_account', '_reserve', '_client'):
+        monkeypatch.setattr(ep, function, unexpected)
+    async with browser() as client:
+        assert (await client.get(ep.LANDING_PATH, headers={'Host': ep.LANDING_HOST})).status_code == 404
+        assert (await client.get(ep.PATH)).status_code == 404
+        assert (await client.post(ep.PATH)).status_code == 404
 
 
 @pytest.mark.asyncio
