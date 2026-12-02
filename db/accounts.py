@@ -77,7 +77,9 @@ shop_login_otps = Table(
     "shop_login_otps",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("channel", String(10), nullable=False),  # email | sms
+    # email | sms | password | pwset. The last two are not codes: one row per counted password guess
+    # (services/signin_attempt_limit.py). EVERY statement on this table names the channel it means.
+    Column("channel", String(10), nullable=False),
     Column("email_normalized", String(255), nullable=True, index=True),
     Column("phone", String(32), nullable=True, index=True),
     Column("otp_code", String(12), nullable=False),
@@ -332,13 +334,13 @@ _LOGIN_OTP_IP_GUESSES_SQL_SQLITE = """
 """
 _TAKE_LOGIN_OTP_ATTEMPT_SQL = """
     UPDATE shop_login_otps SET attempt_count = attempt_count + 1
-     WHERE id = :id AND attempt_count < max_attempts
+     WHERE id = :id AND channel = 'email' AND attempt_count < max_attempts
        AND consumed_at IS NULL AND expires_at > clock_timestamp()
     RETURNING id, otp_code
 """
 _TAKE_LOGIN_OTP_ATTEMPT_SQL_SQLITE = """
     UPDATE shop_login_otps SET attempt_count = attempt_count + 1
-     WHERE id = :id AND attempt_count < max_attempts
+     WHERE id = :id AND channel = 'email' AND attempt_count < max_attempts
        AND consumed_at IS NULL AND expires_at > datetime('now')
     RETURNING id, otp_code
 """
@@ -366,12 +368,12 @@ _LOGIN_OTP_SENDS_SQL_SQLITE = """
 """
 _CONSUME_LOGIN_OTP_SQL = """
     UPDATE shop_login_otps SET consumed_at = clock_timestamp()
-     WHERE id = :id AND consumed_at IS NULL AND expires_at > clock_timestamp()
+     WHERE id = :id AND channel = 'email' AND consumed_at IS NULL AND expires_at > clock_timestamp()
     RETURNING id
 """
 _CONSUME_LOGIN_OTP_SQL_SQLITE = """
     UPDATE shop_login_otps SET consumed_at = datetime('now')
-     WHERE id = :id AND consumed_at IS NULL AND expires_at > datetime('now')
+     WHERE id = :id AND channel = 'email' AND consumed_at IS NULL AND expires_at > datetime('now')
     RETURNING id
 """
 
