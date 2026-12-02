@@ -589,7 +589,10 @@ SELECT (
     SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
     WHERE t.tgrelid = to_regclass('public.seller_admission_seller_clears') AND t.tgenabled IN ('O', 'A')
       AND p.pronamespace = to_regnamespace('public') AND p.proname = 'seller_admission_clears_guard'
-) AND current_setting('session_replication_role') <> 'replica' AS guards_are_on
+) AND current_setting('session_replication_role') <> 'replica' AS guards_are_on,
+(
+    SELECT count(*) = 0 FROM pg_catalog.pg_inherits h WHERE h.inhparent = to_regclass('public.seller_admissions')
+) AS no_child_table
 """
 _MARK_AGENT_SQL = "SELECT set_config('pivota.seller_admission_actor', 'agent', true)"
 _MARK_STAGE_SQL = "SELECT set_config('pivota.seller_admission_stage_write', 'full', true)"

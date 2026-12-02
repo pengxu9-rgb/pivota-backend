@@ -41,21 +41,19 @@ the app use: the database refuses a hold or a withdrawal at any other level. A h
 record that is already withdrawn cannot be held (the database refuses it: it would stop nothing), and one already held
 cannot be held again.
 
-A live record keeps its key, tier and merchant ids: withdraw it and write a new one. If a hold, a withdrawal or a lift is
-refused by `ck_seller_admissions_brand_key_normal_form`, the key function has changed since the record was written. Move the
-key first, in its own UPDATE, then make the stop:
-`UPDATE public.seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = ...`. The database accepts that
-one form and no other, in an UPDATE that changes nothing else, and only on a person's record that is neither held nor
-withdrawn. Two cases where it cannot:
+A person's live record keeps its key, tier and merchant ids: withdraw it and write a new one. If a hold, a withdrawal or a
+lift is refused by `ck_seller_admissions_brand_key_normal_form`, the key function has changed since the record was written:
+that record cannot be changed at all, and no question finds it any more. Write the stop as a NEW record under the key the
+brand has now (`SELECT public.seller_brand_key('the brand as the store writes it')`): an exclusion, or a person's record that
+is held. Name the old record's id in the new one's evidence and leave the old one. If another live record of that seller and
+market already has the new key, it is the one that decides: hold it, or withdraw it (both stop the seller) before writing
+the new one. A stale record that was already held still stops the seller's agents, but no longer a person's record of that
+brand.
 
-- `seller_brand_key(brand_key)` is NULL (nothing is left of the key). That record can be neither moved, held, withdrawn nor
-  lifted, and no question finds it: an exclusion stops nothing and a served record serves nothing (one that is already held
-  still stops the seller's agents, found by its domain). Write the stop as a NEW record under the key the
-  brand has now (`SELECT public.seller_brand_key('the brand as the store writes it')`): an exclusion, or a person's record that is
-  held. Leave the old one; say its id in the new one's evidence.
-- `ux_seller_admissions_live_key`: another live record of the same seller and market has that key already, and it is the one that
-  decides. If the stale record is the exclusion and the other one serves, withdraw the other one first (that stops the
-  seller), then move the key: the exclusion is found again. Otherwise leave the stale record.
+BY MERCHANT ID (a seller with no domain): another seller's withdrawal that covers the id is undone by no record, so these
+stay `withdrawn` for good, until a later change gives a person a recorded way to clear them: both sellers withdrawn and
+written again; a wrong merchant id corrected by withdrawing the record and writing a right one; a withdrawn record of another
+domain, of any tier. Nothing looks a seller up by merchant id yet.
 
 If a hold or a withdrawal of an agent's record is refused by `ck_seller_admissions_origin_agent_evidence`, the record's
 evidence no longer passes the rule it was written under: send `evidence = '[]'` in the same UPDATE. The stop must not wait.

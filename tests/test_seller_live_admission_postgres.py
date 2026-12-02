@@ -1818,6 +1818,14 @@ async def test_the_tables_own_check_measures_a_reason_without_the_spaces_around_
         await _insert_clear(db, reason=reason, record_ids=[row])
 
 
+async def test_a_table_that_inherits_the_records_is_never_attested(writes):
+    await writes.execute("CREATE TABLE public.seller_admissions_child () INHERITS (public.seller_admissions)")
+    try:
+        await _unattested("no_child_table")
+    finally:
+        await writes.execute("DROP TABLE public.seller_admissions_child")
+
+
 async def test_a_move_to_full_waits_for_an_exclusion_and_is_then_refused(db):
     """Its functions are VOLATILE: a STABLE one would answer from the snapshot its UPDATE took before the wait."""
     import asyncpg
@@ -1906,21 +1914,21 @@ async def _insert_stale(db, columns):
 _MOVE = "UPDATE seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = :i"
 
 
-@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
-async def test_a_key_that_is_no_key_any_more_moves_nowhere_and_a_new_record_is_the_stop(db, tier, market):
-    """The function now gives nothing for it: the record can be neither corrected, held, withdrawn nor lifted. It is found by
-    no question either. The stop is a new record under the key the brand has now."""
-    assert await db.fetch_val("SELECT public.seller_brand_key('inc')") is None
-    row = await _insert_stale(db, _person_row(brand_key="inc", tier=tier, market=market))
-    for sql, why in ((_MOVE, "null value in column"), (_MOVE.replace("public.seller_brand_key(brand_key)", "'brand alpha'"), "keeps its key"),
-                     (_MOVE.replace("public.seller_brand_key(brand_key)", "'*'"), "keeps its key")):
-        with pytest.raises(Exception, match=why):
-            await db.execute(sql, {"i": row})
+@pytest.mark.parametrize("stale", ["Brand  Alpha", "inc", "* Inc."])
+@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US"), ("established", "US")])
+async def test_a_stale_key_moves_nowhere_and_a_new_record_under_the_current_key_is_the_stop(db, stale, tier, market):
+    """If the key function ever changed: no move at all (not to its current form, which may be NULL or '*' for every brand,
+    not to anything else), no hold, no withdrawal, no lift; no question finds it. The stop is a new record."""
+    row = await _insert_stale(db, _person_row(brand_key=stale, tier=tier, market=market))
+    for to in ("public.seller_brand_key(brand_key)", "'brand alpha'", "'*'", "'brand beta'"):
+        with pytest.raises(Exception, match="keeps its key, tier and merchant ids|null value in column"):
+            await db.execute(f"UPDATE seller_admissions SET brand_key = {to} WHERE id = :i", {"i": row})
     for stop in (_hold, _withdraw):
         with pytest.raises(Exception, match="never held" if (tier, stop) == ("excluded", _hold)
                            else "ck_seller_admissions_brand_key_normal_form"):
             await stop(db, row)
-    assert await _why_not(db, "inc") == "empty_brand_key" and await _why_not(db, KEY) == "no_served_tier"
+    assert (await _row(db, row))["brand_key"] == stale
+    assert await _why_not(db, KEY) == "no_served_tier" and await _why_not(db, "brand beta") == "no_served_tier"
     await _insert(db, _person_row(tier="excluded", market="*"))
     assert await _why_not(db, KEY) == "excluded"
     with pytest.raises(Exception, match="live exclusion"):
@@ -1928,49 +1936,86 @@ async def test_a_key_that_is_no_key_any_more_moves_nowhere_and_a_new_record_is_t
 
 
 async def test_a_stale_record_that_is_already_held_stays_where_it_is_and_still_stops_the_seller(db):
-    """Its stop is the seller's: found by its domain, whatever its key says, and it can be cleared."""
+    """Its stop is the seller's: found by its domain, whatever its key says, and it can be cleared. A person's record of that
+    brand is no longer stopped by it."""
     row = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", held_at=_now(), held_by="p", held_reason="r"))
-    with pytest.raises(Exception, match="a held or withdrawn seller admission keeps its key and tier"):
-        await db.execute(_MOVE, {"i": row})
+    with pytest.raises(Exception, match="keeps its key and tier"):
+        await db.execute("UPDATE seller_admissions SET brand_key = public.seller_brand_key(brand_key) WHERE id = :i", {"i": row})
     assert await _why_not(db, "brand beta") == "held" and await _standing(db) == [row]
     with pytest.raises(Exception, match="withdrawn or is held"):
         await _insert(db, _agent_row())
+    await _insert(db, _person_row(brand_key="*", tier="established"))
+    assert await _why_not(db, KEY) == "served_tier"
     assert (await _clear(db))["record_ids"] == [row]
 
 
-@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
-async def test_a_stale_key_whose_form_another_live_record_has_is_not_moved_until_that_one_is_withdrawn(db, tier, market):
-    """One live record per key: the other one decides. Where the stale one is the exclusion and the other one serves, a person
-    withdraws the other first, and the exclusion can then take its key."""
-    stale = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", tier=tier, market=market))
-    other = await _insert(db, _person_row(tier="established", market=market))
+async def test_where_another_live_record_has_the_current_key_it_is_withdrawn_before_the_new_stop_is_written(db):
+    await _insert_stale(db, _person_row(brand_key="Brand  Alpha", tier="excluded", market="*"))
+    other = await _insert(db, _person_row(tier="established", market="*", brand_key=KEY))
     with pytest.raises(Exception, match="ux_seller_admissions_live_key"):
-        await db.execute(_MOVE, {"i": stale})
-    assert (await _why_not(db, KEY), (await _row(db, stale))["brand_key"]) == ("served_tier", "Brand  Alpha")
+        await _insert(db, _person_row(tier="excluded", market="*"))
+    assert await _why_not(db, KEY) == "served_tier"
     await _withdraw(db, other)
-    assert await _why_not(db, KEY) == "withdrawn"
-    await db.execute(_MOVE, {"i": stale})
-    assert await _why_not(db, KEY) == ("excluded" if tier == "excluded" else "withdrawn")
+    await _insert(db, _person_row(tier="excluded", market="*"))
+    assert await _why_not(db, KEY) == "excluded"
 
 
-@pytest.mark.parametrize("tier,market", [("excluded", "*"), ("verified_retailer", "US")])
-async def test_a_stale_brand_key_moves_to_its_own_form_only_and_the_record_can_then_be_stopped(db, tier, market):
-    """After a change of the key function, the CHECK refuses every update of a record whose key it now spells differently."""
-    row = await _insert_stale(db, _person_row(brand_key="Brand  Alpha", tier=tier, market=market))
-    with pytest.raises(Exception, match="ck_seller_admissions_brand_key_normal_form"):
-        await _withdraw(db, row)
-    for other in ("brand beta", "*"):
-        with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
-            await db.execute("UPDATE seller_admissions SET brand_key = :b WHERE id = :i", {"b": other, "i": row})
-    for also in ("reviewer = 'x'", "expires_at = now() + interval '1 year'", "decided_at = now()", "evidence = '[{\"a\": 1}]'",
-                 "owner_go_ref = 'g'", "tier = 'established'", "covered_merchant_ids = '{m9}'"):
-        with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
-            await db.execute(f"UPDATE seller_admissions SET brand_key = :b, {also} WHERE id = :i", {"b": KEY, "i": row})
-    await db.execute("UPDATE seller_admissions SET brand_key = :b, updated_at = now() WHERE id = :i", {"b": KEY, "i": row})
-    with pytest.raises(Exception, match="keeps its key, tier and merchant ids"):
-        await db.execute("UPDATE seller_admissions SET brand_key = 'brand beta' WHERE id = :i", {"i": row})
-    await _withdraw(db, row)
-    assert await _why_not(db, KEY) == ("no_served_tier" if tier == "excluded" else "withdrawn")
+async def test_by_merchant_id_two_sellers_live_records_on_one_id_serve_and_a_later_record_of_the_withdrawn_one_too(db):
+    a = await _insert(db, _person_row(covered_merchant_ids=["m1"]))
+    z = await _insert(db, _person_row(selling_domain="otherstore.test", covered_merchant_ids=["m1"]))
+    got = dict(await db.fetch_one("SELECT * FROM public.seller_may_show_detail(NULL, :b, 'US', 'm1')", {"b": KEY}))
+    assert (got["reason"], got["record_id"]) == ("served_tier", a)
+    await _withdraw(db, z)
+    assert await _by_merchant(db) == "withdrawn"
+    await _withdraw(db, a)
+    again = await _insert(db, _person_row(selling_domain="otherstore.test", covered_merchant_ids=["m1"]))
+    assert await _by_merchant(db) == "withdrawn"  # A's withdrawal is another seller's for Z's new record
+    assert await db.fetch_val("SELECT reason FROM public.seller_may_show('otherstore.test', :b, 'US', NULL)", {"b": KEY}) == "served_tier"
+    assert again
+
+
+@pytest.mark.parametrize("leg", ["ahead", "expired"])
+async def test_inside_one_statement_full_and_lapse_read_the_clock(db, leg):
+    """A row that comes within 5 minutes, or expires, while one statement runs: the triggers see it as it is now."""
+    import asyncpg
+
+    row = await _insert(db, _agent_row())
+    if leg == "ahead":
+        await _past_the_triggers(db, "UPDATE seller_admissions SET decided_at = now() + interval '5 minutes 1 second', created_at = "
+                                     "now() + interval '5 minutes 1 second', expires_at = now() + interval '10 hours'")
+    else:
+        await _past_the_triggers(db, "UPDATE seller_admissions SET expires_at = now() + interval '1 second'")
+    conn = await _pg()
+    try:
+        with pytest.raises(asyncpg.RaiseError) as caught:
+            await conn.execute(f"""DO $do$ DECLARE full_is text := 'moved'; lapse_is text := 'lapsed'; BEGIN
+                PERFORM pg_sleep(1.5);
+                PERFORM set_config('pivota.seller_admission_stage_write', 'full', true);
+                BEGIN
+                    UPDATE public.seller_admissions SET checks_stage = 'full', expires_at = decided_at + interval '700 hours' WHERE id = {row};
+                    RAISE EXCEPTION 'undo';
+                EXCEPTION WHEN check_violation THEN full_is := 'refused'; WHEN raise_exception THEN NULL; END;
+                BEGIN
+                    UPDATE public.seller_admissions SET withdrawn_at = now(), withdrawn_by = 'agent:expired', withdraw_reason = 'r' WHERE id = {row};
+                EXCEPTION WHEN check_violation THEN lapse_is := 'refused'; END;
+                RAISE EXCEPTION '% %', full_is, lapse_is; END $do$""")
+    finally:
+        await conn.close()
+    assert str(caught.value) == ("moved refused" if leg == "ahead" else "refused lapsed")
+
+
+async def test_the_writers_reads_are_the_clocks_inside_its_transaction(db):
+    """A row that expires after the writer's transaction began is expired to it, and lapses."""
+    from services.seller_admission import agent_admission as aa
+
+    row = await _insert(db, _agent_row())
+    await _past_the_triggers(db, "UPDATE seller_admissions SET expires_at = now() + interval '1 second'")
+    async with db.transaction():
+        await db.execute("SELECT 1")
+        await asyncio.sleep(1.5)
+        seen = dict(await db.fetch_one(aa._LIVE_ROW_FOR_UPDATE_SQL, {"d": DOMAIN, "b": KEY, "m": "US"}))
+        assert seen["unexpired"] is False
+        assert await db.fetch_val(aa._EXPIRE_SQL, {"id": row}) == row
 
 
 @pytest.mark.parametrize("state", ["live", "held", "withdrawn", "agent"])

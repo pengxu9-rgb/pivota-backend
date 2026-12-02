@@ -54,9 +54,11 @@
 --
 -- A PERSON'S LIVE RECORD KEEPS ITS KEY, TIER AND MERCHANT IDS TOO (as 307 will hold for every live record): an exclusion
 -- edited into another tier, brand or market, or a record moved to another merchant, would be a lift or an admission with
--- no record of it. Withdraw it and write a new one. The one change left is a key that has gone stale: when the key
--- function now gives a stored brand_key another form, the record may be moved to exactly that form, by an UPDATE that changes
--- nothing else (but updated_at), because the CHECK refuses every other update of it, the hold or the withdrawal too.
+-- no record of it. Withdraw it and write a new one. NOT EVEN A STALE KEY MOVES (307 holds the same): a record whose
+-- brand_key the key function now spells otherwise cannot be held, withdrawn or lifted either (the CHECK refuses every update
+-- of it), and no question finds it: its stop is a new record under the key the brand has now (docs/runbooks/seller_hold_clear.md).
+-- Such a record that was already held still stops the seller's agents (found by its domain), but no longer stops a person's
+-- record of that brand. 303 says the key function never changes; this is what happens if it does.
 --
 -- WITHDRAWN OR HELD STAYS DOWN, FOR THE WHOLE SELLER (Amendment 2 item 1; owner, 2026-12-01: "Hold whole seller"): an
 -- agent row is refused, and an agent's row is not shown, while ANY row of the same selling domain, whatever its brand
@@ -357,13 +359,8 @@ BEGIN
         RAISE EXCEPTION 'an agent writer never updates a person''s seller admission'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_agent_never_updates_person';
     END IF;
-    -- brand_key: but a stale one may take the form the key function gives it now (the CHECK refuses it any other update), in
-    -- an UPDATE that changes nothing else.
     IF OLD.origin = 'person' AND (NEW.tier IS DISTINCT FROM OLD.tier OR NEW.market IS DISTINCT FROM OLD.market
-            OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids
-            OR (NEW.brand_key IS DISTINCT FROM OLD.brand_key
-                AND (NEW.brand_key IS DISTINCT FROM public.seller_brand_key(OLD.brand_key)
-                     OR to_jsonb(NEW) - ARRAY['brand_key', 'updated_at'] IS DISTINCT FROM to_jsonb(OLD) - ARRAY['brand_key', 'updated_at']))) THEN
+            OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids OR NEW.brand_key IS DISTINCT FROM OLD.brand_key) THEN
         RAISE EXCEPTION 'a person''s seller admission keeps its key, tier and merchant ids: withdraw it and write a new one'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'seller_admissions_live_record_kept';
     END IF;
@@ -513,7 +510,11 @@ $fn$;
 --                     record was withdrawn in a way that stays down, it is a PERSON's and was decided, and written, AFTER the latest such withdrawal
 --                     (only a served-tier decision undoes a withdrawal; a later non-served row does not, and an
 --                     older served row does not). Looked up by merchant id, a withdrawal of ANOTHER selling domain is
---                     undone by no record: their times are not ordered                                     (true,  its tier, 'served_tier')
+--                     undone by no record: their times are not ordered. It only ever loses shows, and for good: two
+--                     sellers both withdrawn and written again (and cleared); a wrong merchant id corrected (ids are
+--                     frozen, so the wrong record is withdrawn and a right one written, and the withdrawn one blocks it);
+--                     a withdrawn record of any tier of another domain, unverified included. No lookup by merchant id is
+--                     wired yet; a person's recorded clear of such a block is its own change, before one is                                     (true,  its tier, 'served_tier')
 --   7 withdrawn       such a withdrawal exists and no served record decided after it covers the key
 --                                                                                     (false, the withdrawn record's tier, 'withdrawn')
 --   8 whole seller    a record of another brand or market of the same domain is held, or withdrawn in a way that
@@ -654,7 +655,12 @@ $fn$;
 -- again, not compared: they print with other parentheses after a restore.
 -- NOT compared: replica identity, the sequence's settings, policies (they do nothing without row security), grants,
 -- storage, statistics and comments; and of seller_admissions itself, which is 303's: its other triggers, rules, row
--- security and persistence (the attestation asks for row security).
+-- security and persistence (the attestation asks for row security and for no child table).
+-- KNOWN LIMITS. The down file decides what is 304's by a trigger's function or the origin CHECK's name: a hand-made object
+-- with those names can make it drop a look-alike (it still refuses while rows are there), and a half state leaves the six
+-- columns, so that 303's down file then refuses. Over an earlier draft of 304, a function lost on the way keeps the draft's
+-- body, and the attestation (names and pins) passes. A lapsed agent row can still be moved to `full`: a record only, it never
+-- serves.
 DO $clears$
 DECLARE
     session_path CONSTANT pg_catalog.text := pg_catalog.current_setting('search_path');
@@ -676,8 +682,8 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class = c.oid)
           AND c.relowner IN ((SELECT o.oid FROM pg_catalog.pg_roles o WHERE o.rolname = current_user),
                              (SELECT a.relowner FROM pg_catalog.pg_class a WHERE a.oid = to_regclass('public.seller_admissions')))
-          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
-                          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND l.collname <> 'default')
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a  -- 100: the default collation, the same oid in every release
+                          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation NOT IN (0, 100))
           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
           AND (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::text,
                                            coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), a.attidentity::text,
@@ -712,14 +718,17 @@ BEGIN
     ALTER TABLE public.seller_admissions ADD COLUMN IF NOT EXISTS decision_token_sha256 pg_catalog.text;
     IF (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::text,
                                     coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), a.attidentity::text, a.attgenerated::text,
-                                    l.collname), ', ' ORDER BY a.attname)
+                                    a.attcollation::pg_catalog.text), ', ' ORDER BY a.attname)
         FROM pg_catalog.pg_attribute a
         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-        LEFT JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
         WHERE a.attrelid = to_regclass('public.seller_admissions') AND a.attnum > 0 AND NOT a.attisdropped
           AND a.attname IN ('origin', 'checks_stage', 'held_at', 'held_by', 'held_reason', 'decision_token_sha256'))
-        IS DISTINCT FROM 'checks_stage text false -   default, decision_token_sha256 text false -   default, held_at timestamp with time zone false -  , held_by text false -   default, held_reason text false -   default, origin text true -   default' THEN
+        IS DISTINCT FROM 'checks_stage text false -   100, decision_token_sha256 text false -   100, held_at timestamp with time zone false -   0, held_by text false -   100, held_reason text false -   100, origin text true -   100' THEN
         RAISE EXCEPTION 'migration 304: a column of seller_admissions that is not this one is already there';
+    END IF;
+    -- A child table's rows are read by every question of the parent and pass none of 304's triggers.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhparent = to_regclass('public.seller_admissions')) THEN
+        RAISE EXCEPTION 'migration 304: a table inherits seller_admissions; its rows would pass none of these triggers';
     END IF;
 
     -- Dropped and added again, so a second apply is a no-op (PG15 has no ADD CONSTRAINT IF NOT EXISTS).

@@ -651,6 +651,48 @@ def test_the_down_file_finishes_a_half_reverted_table_that_holds_no_such_row(src
     assert _columns_and_guards(DOWN) == ("0", "0")
 
 
+def test_304_applied_again_refuses_its_key_index_when_it_is_not_valid(src):
+    _build_bare(DOWN)
+    _must(DOWN, "-c", "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.ix_seller_admissions_key'::regclass")
+    code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
+    assert code != 0 and "an index of ours that is not this one" in err, err
+
+
+@pytest.mark.parametrize("when", ["before_304", "after_304"])
+def test_304_refuses_a_table_that_inherits_the_records(src, when):
+    _fresh(DOWN)
+    _must(DOWN, "-1", "-f", str(_M303))
+    if when == "after_304":
+        _must(DOWN, "-1", "-f", str(_M304))
+    _must(DOWN, "-c", "CREATE TABLE public.other () INHERITS (public.seller_admissions)")
+    code, _out, err = _psql(DOWN, "-1", "-f", str(_M304))
+    assert code != 0 and "a table inherits seller_admissions" in err, err
+
+
+@pytest.mark.parametrize("owner", ["the_applying_role", "seller_admissions_owner"])
+def test_304_adopts_a_clears_table_owned_by_the_applying_role_or_by_the_records_owner(src, owner):
+    role = f"seller_304_owner_{os.getpid()}"
+    _build_bare(DOWN)
+    try:
+        _must(DOWN, "-c", f"CREATE ROLE {role}")
+        if owner == "seller_admissions_owner":
+            _must(DOWN, "-c", f"ALTER TABLE public.seller_admissions OWNER TO {role}",
+                  "-c", f"ALTER TABLE public.seller_admission_seller_clears OWNER TO {role}")
+        else:  # the records are another role's; the clears' table is the applying role's own
+            _must(DOWN, "-c", f"ALTER TABLE public.seller_admissions OWNER TO {role}")
+        _must(DOWN, "-1", "-f", str(_M304))
+    finally:
+        _must(DOWN, "-c", f"REASSIGN OWNED BY {role} TO CURRENT_USER", "-c", f"DROP ROLE {role}")
+
+
+def test_the_down_file_finishes_a_table_whose_origin_check_alone_is_gone(src):
+    """Its triggers still say it is 304's."""
+    _build_bare(DOWN)
+    _must(DOWN, "-c", "ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_origin")
+    _must(DOWN, "-f", str(_M304_DOWN))
+    assert _columns_and_guards(DOWN) == ("0", "0")
+
+
 def test_the_down_file_leaves_another_tables_index_by_304s_name(src):
     _build_bare(DOWN)
     _must(DOWN, "-c", "DROP INDEX public.ix_seller_admissions_key", "-c", "CREATE TABLE public.other (id bigint)",
@@ -733,6 +775,10 @@ _CHANGED = {
                         "ON public.seller_admission_seller_clears (selling_domain, cleared_at)",
     "its_index_on_another_column": "DROP INDEX public.ix_seller_admission_clears_domain; CREATE INDEX "
                                    "ix_seller_admission_clears_domain ON public.seller_admission_seller_clears (reason)",
+    "a_default_of_another_schema": "CREATE SCHEMA other; CREATE COLLATION other.\"default\" (provider = icu, locale = 'und', "
+                                   "deterministic = false); " + _CLEARS + "ALTER COLUMN reason TYPE text COLLATE other.\"default\"",
+    "its_index_invalid": "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.ix_seller_admission_clears_domain'::regclass",
+    "its_key_invalid": "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.seller_admission_seller_clears_pkey'::regclass",
     "collation": "CREATE COLLATION public.other (provider = icu, locale = 'und', deterministic = false); "
                  + _CLEARS + "ALTER COLUMN reason TYPE text COLLATE public.other",
     "extra_check": _CLEARS + "ADD CONSTRAINT other CHECK (reason <> '')",
@@ -896,7 +942,7 @@ def test_a_first_apply_that_loses_any_one_statement_is_never_attested(src, lost)
     state = _must(DOWN, "-c", _ALL_OF_IT).strip()
     assert state in ("20|6|2|0|4", "0|0|0|0|0")
     attested = _must(DOWN, "-c", "SET search_path = pg_catalog, public, pg_temp", "-c", _ATTEST_SQL).strip().split("\n")[-1]
-    assert attested.split("|") != ["t"] * 5
+    assert attested.split("|") != ["t"] * 6
 
 
 def test_the_whole_file_statement_by_statement_is_attested(src):
@@ -911,7 +957,7 @@ def test_the_whole_file_statement_by_statement_is_attested(src):
         _run([TOOLS["psql"], _url(DOWN), "-X", "-q", "-f", "-"], input=statement)
     assert _must(DOWN, "-c", _ALL_OF_IT).strip() == "20|6|2|0|4"
     attested = _must(DOWN, "-c", "SET search_path = pg_catalog, public, pg_temp", "-c", _ATTEST_SQL).strip().split("\n")[-1]
-    assert attested.split("|") == ["t"] * 5
+    assert attested.split("|") == ["t"] * 6
 
 
 @pytest.mark.parametrize("held", ["SELECT pg_advisory_xact_lock(304, 1)", "LOCK TABLE public.seller_admissions IN ACCESS SHARE MODE"])
