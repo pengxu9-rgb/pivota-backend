@@ -139,11 +139,17 @@ def _minute(**delta):
 
 @pytest.mark.parametrize("ref,ok", [(GO, True), ("https://claude.ai/artifact/abcdef#m", True), ("9999-99-99T99:99Z owner thread", False),
                                     ("2026-13-01T02:40Z owner thread", False), ("2026-12-01T24:40Z owner thread", False),
-                                    ("2036-12-01T02:40Z owner thread", False), ("go-1", False),
-                                    (_minute(hours=-1), True), (_minute(minutes=3), True), (_minute(minutes=10), False),
-                                    (_minute(days=5), False)])
+                                    ("2036-12-01T02:40Z owner thread", False), ("go-1", False)])
 def test_the_minute_of_the_owners_go_is_a_real_one_that_has_passed(ref, ok):
     assert hold_clear.owner_go_is_a_message(ref) is ok
+
+
+# The clock is read in the test, never at collection: a test id must not depend on when the suite was collected (every
+# shard of the sweep collects it at its own moment), and a minute read at collection goes stale before the test runs.
+@pytest.mark.parametrize("delta,ok", [({"hours": -1}, True), ({"minutes": 3}, True), ({"minutes": 10}, False), ({"days": 5}, False)],
+                         ids=["an_hour_ago", "three_minutes_ahead", "ten_minutes_ahead", "five_days_ahead"])
+def test_the_minute_of_the_owners_go_read_against_the_clock_now(delta, ok):
+    assert hold_clear.owner_go_is_a_message(_minute(**delta)) is ok
 
 
 @pytest.mark.parametrize("over,code", [({"actor": "ADMIN_KEY"}, "not_a_person"), ({"actor_email": "Admin_Key@local"}, "not_a_person"),
