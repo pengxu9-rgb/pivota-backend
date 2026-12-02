@@ -144,6 +144,7 @@ on:
       - "tests/fixtures/seller_admission_key_cases_v1.json"
       # And for the login codes: their Postgres gate re-runs the SQLite file by `import *`.
       - "tests/test_login_otp_guess_limit.py"
+      - "tests/test_password_signin_limit.py"
       - "tests/integration/test_recovery_postgres.py"
       # The two files that can neuter this ENTIRE job, neither matched above.
       # tests/conftest.py pins DATABASE_URL — today conditionally, but making
