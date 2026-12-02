@@ -1641,6 +1641,7 @@ async def test_a_pending_write_is_resolved_first_and_never_ended_by_the_market_s
     row = await _row(pid)
     assert row["refusal_reason"] != "shipping_country_unsupported"
     assert row["last_error_code"] != "shipping_country_unsupported"
+    assert row["pending_write"] == "payment.method-add#submit"  # still pending: resolved by its reader, never cleared here
 
 
 async def test_with_its_market_on_nothing_changes(monkeypatch):
@@ -1663,3 +1664,88 @@ def test_the_address_form_is_never_offered_for_a_purchase_whose_market_is_off(mo
     assert shipping.market_off({**row, "currency": None}) is False
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
     assert shipping.market_off({**row, "currency": "CAD"}) is False
+
+
+_MARKET_CODE = "shipping_country_unsupported"
+
+
+async def _set_cols(pid, **cols):
+    sets = ", ".join(f"{k} = :{k}" for k in cols)
+    await database.execute(f"UPDATE a2a_rail_purchases SET {sets} WHERE id = :pid", {**cols, "pid": pid})
+
+
+def _not_ended_by_the_market(row):
+    return row["refusal_reason"] != _MARKET_CODE and row["last_error_code"] != _MARKET_CODE
+
+
+async def test_a_money_parked_row_is_never_ended_by_the_market_switch(monkeypatch):
+    pid = (await _open())["id"]
+    await _set_cols(pid, last_error_code="money_result_seen")
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert await _step(rail, pid) == "money_result_parked"
+    row = await _row(pid)
+    assert row["state"] == "opened" and _not_ended_by_the_market(row) and rail.sent == []
+
+
+@pytest.mark.parametrize("state", ["quoting", "awaiting_authorization", "paying"])
+async def test_a_purchase_holding_a_token_is_never_ended_by_the_market_switch(monkeypatch, state):
+    # The owner's decision: the market list stops NEW purchases only; a token holder is stopped by the dials.
+    pid = (await _open())["id"]
+    await _set_cols(pid, state=state, payment_method_id="pm_active", payment_token_id="tok_test", order_id="ord_test",
+                    quoted_total_minor=4650)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid)), state
+
+
+async def test_a_card_consent_wait_in_a_switched_off_market_ends_before_any_consent_read(monkeypatch):
+    from services.payment_orchestration import purchase_consent
+
+    pid = (await _open())["id"]
+    await _set_cols(pid, state="needs_payment_method", last_error_code=ledger.CARD_CONSENT_REQUIRED)
+    monkeypatch.setattr(purchase_consent, "gate_on", lambda: True)
+    monkeypatch.setattr(ledger, "card_picker_enabled", lambda: True)
+
+    async def no_read(*a, **k):
+        raise AssertionError("consent read")
+    monkeypatch.setattr(purchase_consent, "snapshot", no_read)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert ledger.card_consent_waits(await _row(pid))
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [] and (row["state"], row["last_error_code"]) == ("failed", _MARKET_CODE)
+    assert (row["buyer_email"], row["shipping_address"], row["buyer_action_url"], row["claimed_by"]) == (None, None, None, None)
+
+
+async def test_a_write_marked_after_the_claim_fences_the_market_ending(monkeypatch):
+    pid = (await _open())["id"]
+    claimed = await _claim(pid)
+    await _set_cols(pid, pending_write="payment.method-add#submit")  # the claimed copy does not show it
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    out = await worker.step(_client(Rail()), claimed, W)
+    row = await _row(pid)
+    assert out == "transition_refused" and row["state"] == "opened" and row["pending_write"] == "payment.method-add#submit"
+
+
+@pytest.mark.parametrize("value", ["USA", "US;CA", ",", "GB", "US,GB", " , "])
+async def test_an_unreadable_markets_setting_ends_no_purchase(monkeypatch, caplog, value):
+    from services.payment_orchestration import a2a_shipping_address as shipping
+
+    monkeypatch.setattr(shipping, "_MARKETS_UNREADABLE_WARNED", [])
+    pid = (await _open())["id"]
+    monkeypatch.setenv("A2A_RAIL_MARKETS", value)
+    with caplog.at_level(logging.WARNING, logger=shipping.__name__):
+        await _step(Rail(), pid)
+        await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid)), value
+    lines = [r.getMessage() for r in caplog.records if r.name == shipping.__name__]
+    assert lines == ["a2a_shipping_address: A2A_RAIL_MARKETS is unreadable; no purchase is ended for its market"]
+
+
+async def test_an_unset_markets_setting_never_ends_a_us_purchase(monkeypatch):
+    pid = (await _open())["id"]
+    monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
+    await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid))

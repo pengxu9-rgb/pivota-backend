@@ -452,6 +452,10 @@ async def submit_shipping_address_for_gateway(
     #    while a purchase waited (the consent gate, the capture dial, a checkout step) ends the collection.
     if not shipping_capture.capture_enabled():
         return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_ADDRESS_NOT_COLLECTED})
+    # 1b. Its market must still be on (THE rule the view's form and the worker's ending read, market_off): a switched-off
+    #     market's purchase takes no address, before the consent read and before the body.
+    if shipping_capture.market_off(row):
+        return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED})
     # 2. The form is a consent-gated step (services/payment_orchestration/purchase_consent.py): no address is
     #    written before the buyer accepted on the AgenPas page. THE SAME read and rule as the views' gate
     #    (purchase_consent.snapshot + satisfied), always run: a failed read is FAILED (503, fail closed), and with

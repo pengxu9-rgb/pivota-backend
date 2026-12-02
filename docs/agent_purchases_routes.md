@@ -704,6 +704,13 @@ ends at the worker's next step, before any new call (`opened` -> `refused`, `nee
 `shipping_country_unsupported`; a pending write is resolved first, and a held row stays held), and its address form is
 no longer offered. A purchase that already holds a payment token is NOT stopped by `A2A_RAIL_MARKETS`: the token and
 checkout dials and the run condition stop it, and those dials act on every market at once.
+- **Switch order** (both services read `A2A_RAIL_MARKETS` per call: web's door opens, the worker ends): turning a market
+  ON goes to the worker first, then web; turning one OFF goes to web first, then the worker. Otherwise a purchase opened
+  in the gap is ended on its first step.
+- **An unreadable value** (naming no market, or any code outside the table: `USA`, `US;CA`, `,`, `GB`) ends nothing:
+  what was meant cannot be told. The door still refuses new purchases by it; the worker waits for a readable value.
+- **Until the worker's next step** a `needs_payment_method` purchase in a switched-off market still offers its card
+  page and the card terms; only the address form (and its write) is withdrawn at once.
 
 ## Operations
 
