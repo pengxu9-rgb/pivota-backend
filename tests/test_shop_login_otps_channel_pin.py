@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -143,13 +144,19 @@ def problems(source: str, *, defines: bool = False, lists: bool = False) -> list
     return found
 
 
+def _tracked(root: Path, suffixes: tuple[str, ...]) -> list[Path]:
+    """The files git tracks under `root` with one of those suffixes, outside _SKIP. Tracked only: CI writes files of
+    its own into the checkout (a shard manifest, say), and those are not the repository's statements."""
+    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True).stdout
+    paths = [Path(name) for name in out.decode("utf-8").split("\0") if name]
+    return [root / rel for rel in paths if rel.suffix in suffixes and not _SKIP.intersection(rel.parts)]
+
+
 def _sources():
-    for path in ROOT.rglob("*.py"):
-        rel = path.relative_to(ROOT)
-        if not _SKIP.intersection(rel.parts):
-            text = path.read_text("utf-8", errors="replace")
-            if "shop_login_otps" in text:
-                yield rel.as_posix(), text
+    for path in _tracked(ROOT, (".py",)):
+        text = path.read_text("utf-8", errors="replace")
+        if "shop_login_otps" in text:
+            yield path.relative_to(ROOT).as_posix(), text
 
 
 def test_every_statement_names_its_channel():
@@ -165,12 +172,22 @@ def test_codes_are_inserted_in_one_place():
 
 
 def test_no_other_kind_of_file_reads_the_table():
-    names = [p for pattern in ("*.sql", "*.sh", "*.js", "*.yml", "*.yaml", "*.json") for p in ROOT.rglob(pattern)
-             if not _SKIP.intersection(p.relative_to(ROOT).parts)]
+    names = _tracked(ROOT, (".sql", ".sh", ".js", ".yml", ".yaml", ".json"))
     assert len(names) > 100
     assert [p.relative_to(ROOT).as_posix() for p in names
             if "shop_login_otps" in p.read_text("utf-8", errors="replace")
             and p.relative_to(ROOT).as_posix() != ".github/workflows/postgres-dialect-gate.yml"] == []
+
+
+def test_only_tracked_files_are_read(tmp_path):
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "tracked.json").write_text('{"t": "shop_login_otps"}')
+    (tmp_path / "tracked.py").write_text('X = "SELECT 1 FROM shop_login_otps"')
+    subprocess.run([*git, "add", "tracked.json", "tracked.py"], cwd=tmp_path, check=True)
+    (tmp_path / "sweep-shard-5.manifest.json").write_text('["tests/test_shop_login_otps_channel_pin.py"]')
+    (tmp_path / "untracked.py").write_text('X = "SELECT 1 FROM shop_login_otps"')
+    assert {p.name for p in _tracked(tmp_path, (".json", ".py"))} == {"tracked.json", "tracked.py"}
 
 
 def test_the_pin_found_the_statements_it_is_about():
