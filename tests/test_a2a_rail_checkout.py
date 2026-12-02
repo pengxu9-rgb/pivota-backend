@@ -5065,9 +5065,60 @@ def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, r
     ("add 2 all", False), ("3 top picks", False), ("Ship to 3 台中市", False), ("香港 2 號", False),
     # A spaced 蚊 is money only when no Han character follows it (蚊帳 a mosquito net, 蚊子街 a street).
     ("1 蚊帳", False), ("No. 5 蚊子街", False), ("100 蚊", True), ("100 蚊 total", True), ("5蚊帳", True),
+    # F3 (before KR / TW / HK go on): 塊 / 块, a spaced bare word before any other Han character, Han numerals, NT.
+    ("330塊", True), ("330 块", True), ("330塊錢", True), ("100 元整", True), ("100 蚊一件", True),
+    ("二百蚊", True), ("港幣一百元", True), ("兩千円", True), ("新台幣三百", True), ("十一円", True),
+    ("NT 330", True), ("NT330", True),
+    ("3-1-2 元麻布", False), ("1 蚊香", False), ("関東一円にお届け", False), ("Darwin NT 0800", False),
+    ("NTUC 5", False), ("3丁目1-2", False),
+    # B1: another country's currency word after or before a number.
+    ("100美元", True), ("100 美元", True), ("100韓元", True), ("100 韩元", True), ("15000韓幣", True),
+    ("15000 韓圜", True), ("100日元", True), ("100人民幣", True), ("100欧元", True), ("100澳元", True), ("100加元", True),
+    ("100新加坡元", True), ("100新幣", True), ("100紐元", True), ("100美金", True), ("美金100", True), ("港紙100", True),
+    ("100港紙", True), ("美元 100", True), ("韓元15000", True),
+    ("3單元", False), ("2次元", False), ("公元2026年", False), ("多元 3", False),
+    # B2: Hangul numerals before 원 (a magnitude in the run), and kana yen.
+    ("만원", True), ("만 원", True), ("천원", True), ("오만원", True), ("삼만 오천 원", True), ("만원이에요", True),
+    ("1500 えん", True), ("1500えん", True),
+    ("사원", False), ("구원", False), ("지원 3", False), ("3えんぴつ", False),
+    # Bare Han numerals with no currency word are counts as often as money: not read (the owner's call).
+    ("3萬", False), ("二千五百", False),
+    # B3, accepted as fail-closed refusals (the owner's call): words that begin like money, and 塊 as a counter.
+    ("2 円形", True), ("3 円筒", True), ("5 蚊取線香", True), ("2 元気", True), ("1 元旦", True), ("百元店", True),
+    ("NT 330ml", True), ("3塊蛋糕", True), ("6塊", True),
+    # P3: currency words in Hangul and katakana, spaced Han words, Han numerals before another country's word.
+    ("100달러", True), ("100 위안", True), ("15000 원화", True), ("100불", True), ("100ドル", True), ("100ウォン", True),
+    ("100ユーロ", True), ("100 美 元", True), ("一百美元", True), ("五千韓元", True), ("100美刀", True), ("100英镑", True),
+    ("3 單 元", False), ("三單元", False),
 ])
 def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
     assert amounts.text_amount_shaped(text) is shaped
+
+
+@pytest.mark.parametrize("probe", ["만 " * 10000, "1美" * 10000, "만 " * 995, "1美" * 995, "1" * 50000])
+def test_outside_usd_every_scan_is_bounded(probe):
+    # P1: no reader runs on unbounded text (one provider answer may be 1 MiB); a longer part is refused unread.
+    import time
+
+    started = time.monotonic()
+    shaped = amounts.text_amount_shaped(probe)
+    assert time.monotonic() - started < 0.5
+    if len(probe) > amounts.TEXT_SCAN_MAX_CHARS:
+        assert shaped is True
+    started = time.monotonic()
+    assert amounts.confirm_card_refused_outside_usd({"items": [probe] * 50}) is True  # over the card cap: refused
+    assert time.monotonic() - started < 0.5
+
+
+def test_outside_usd_prose_over_the_total_cap_is_refused_unread():
+    part = "Your order is on its way. " * 70  # ~1820 characters, no amount
+    assert not amounts.text_amount_shaped(part)
+    assert a2a_rail._text_parts_refused(_text_only(part), None, 5000, "HKD") is False
+    four = _task(*[{"kind": "text", "text": part}] * 4)  # ~7300 characters in all: under the total cap
+    assert a2a_rail._text_parts_refused(four, None, 5000, "HKD") is False
+    five = _task(*[{"kind": "text", "text": part}] * 5)  # each part under its cap, ~9100 in all: refused unread
+    assert a2a_rail._text_parts_refused(five, None, 5000, "HKD") is True
+    assert a2a_rail._text_parts_refused(five, None, 5000, "USD") is False  # USD keeps its own (measured) reading
 
 
 def test_the_relay_carries_a_region_and_postcode_as_the_buyer_gave_them():
