@@ -20,6 +20,9 @@ import hashlib
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 
 def _account_client(monkeypatch):

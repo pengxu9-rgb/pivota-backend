@@ -144,6 +144,7 @@ on:
       - "tests/fixtures/seller_admission_key_cases_v1.json"
       # And for the login codes: their Postgres gate re-runs the SQLite file by `import *`.
       - "tests/test_login_otp_guess_limit.py"
+      - "tests/test_password_signin_limit.py"
       # Same reason, for migration 304: tests/test_seller_live_admission_postgres.py runs every case of these two shared
       # files through seller_may_show and seller_admission_agent_evidence_ok.
       - "tests/fixtures/seller_may_show_cases_v1.json"
