@@ -689,6 +689,13 @@ async def _opened(s: _Step) -> str:
     if _takes_no_purchase():
         # Before anything is asked of the buyer (their address, a card) or of the rail.
         return await _token_failed(s, "opened", APPROVAL_CONSENT_MISSING)
+    if a2a_shipping_address.market_off(s.row):
+        # Its market was switched off after it opened: no address can be taken for it, and nothing may be sent (no card
+        # read, no binding). Ended here, before any new call. A row with a pending write never reaches this (`step`).
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["opened"], to_state="refused",
+            refusal_reason=a2a_shipping_address.SHIPPING_COUNTRY_UNSUPPORTED)
+        return await _settled(s, moved, "refused")
     if _awaits_contact(s.row):
         return await _await_contact(s)
     if _contact_never_coming(s.row):
@@ -868,6 +875,10 @@ async def _binding(s: _Step) -> str:
     if _takes_no_purchase() and ledger.card_consent_waits(s.row):
         # The picker was turned off while it waited: nobody should type a card into a purchase that cannot go on.
         return await _token_failed(s, "needs_payment_method", APPROVAL_CONSENT_MISSING)
+    if a2a_shipping_address.market_off(s.row):
+        # Its market was switched off while the buyer was adding a card: no token, so nothing was ordered or charged.
+        # Ended before any new call (a card page already open may still save a card at the partner).
+        return await _token_failed(s, "needs_payment_method", a2a_shipping_address.SHIPPING_COUNTRY_UNSUPPORTED)
     if await _terms_not_accepted(s):
         await s.release(POLL_BINDING)
         return ledger.CARD_CONSENT_REQUIRED

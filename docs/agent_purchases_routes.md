@@ -699,6 +699,12 @@ door, the address write, the router, the worker's token and ceiling steps and th
 
 Then add the market to `A2A_RAIL_MARKETS`, on web and worker, as its own go.
 
+**Switching a market off stops NEW purchases only.** A purchase there that is still `opened` or `needs_payment_method`
+ends at the worker's next step, before any new call (`opened` -> `refused`, `needs_payment_method` -> `failed`, both
+`shipping_country_unsupported`; a pending write is resolved first, and a held row stays held), and its address form is
+no longer offered. A purchase that already holds a payment token is NOT stopped by `A2A_RAIL_MARKETS`: the token and
+checkout dials and the run condition stop it, and those dials act on every market at once.
+
 ## Operations
 
 - Turn on, in this order:

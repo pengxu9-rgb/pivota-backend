@@ -1603,3 +1603,62 @@ async def test_outside_production_the_dial_off_reason_is_unchanged(monkeypatch):
     rail = Rail()
     assert await _step(rail, pid) == "parked"
     assert rail.sent == [] and (await _row(pid))["last_error_code"] == "token_step_disabled"
+
+
+# ---- a market switched off after the purchase opened (owner's decision 12-01) ------------------------------------
+
+
+async def test_an_opened_purchase_whose_market_was_switched_off_is_refused_before_any_call(monkeypatch):
+    pid = (await _open())["id"]  # USD: the US market
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")  # the US switched off after it opened
+    rail = Rail()
+    assert await _step(rail, pid) == "refused"
+    assert rail.sent == []  # no card read, no binding: nothing new went out
+    row = await _row(pid)
+    assert (row["state"], row["refusal_reason"]) == ("refused", "shipping_country_unsupported")
+    assert (row["buyer_email"], row["shipping_address"]) == (None, None)  # contact cleared, as on every ending
+
+
+async def test_a_purchase_waiting_for_a_card_whose_market_was_switched_off_fails_before_any_call(monkeypatch):
+    pid = (await _open())["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods()).on("payment.method-add#submit", ADD_PAGE),
+                       pid) == "binding_page_issued"
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.sent == []
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "shipping_country_unsupported")
+    assert row["payment_token_id"] is None
+
+
+async def test_a_pending_write_is_resolved_first_and_never_ended_by_the_market_switch(monkeypatch):
+    pid = (await _open())["id"]
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, pending_write_at = CURRENT_TIMESTAMP "
+                           "WHERE id = :i", {"w": "payment.method-add#submit", "i": pid})
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    await _step(Rail(), pid)
+    row = await _row(pid)
+    assert row["refusal_reason"] != "shipping_country_unsupported"
+    assert row["last_error_code"] != "shipping_country_unsupported"
+
+
+async def test_with_its_market_on_nothing_changes(monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    pid = (await _open())["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods()).on("payment.method-add#submit", ADD_PAGE),
+                       pid) == "binding_page_issued"
+
+
+def test_the_address_form_is_never_offered_for_a_purchase_whose_market_is_off(monkeypatch):
+    from services.payment_orchestration import a2a_shipping_address as shipping
+
+    row = {"state": "opened", "currency": "USD", "buyer_email": None, "shipping_address": None}
+    monkeypatch.setattr(shipping, "capture_enabled", lambda: True)  # so only the market decides
+    monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
+    assert shipping.market_off(row) is False and shipping.awaits_contact(row) is True
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    assert shipping.market_off(row) is True and shipping.awaits_contact(row) is False
+    assert shipping.market_off({**row, "currency": "EUR"}) is True  # no market at all
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    assert shipping.market_off({**row, "currency": "CAD"}) is False

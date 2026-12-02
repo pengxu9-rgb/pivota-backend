@@ -150,11 +150,21 @@ def contact_missing(row: Mapping[str, Any]) -> bool:
         fields_missing(row.get("buyer_email"), _address(row.get("shipping_address"))))
 
 
+def market_off(row: Mapping[str, Any]) -> bool:
+    """The purchase's market (the one market of its currency) is not switched on for the rail any more, or there is
+    none: an address for it can never be taken (the write refuses `country: unsupported`). The worker ends such a
+    purchase before any new call while it is `opened` or `needs_payment_method` (a2a_rail_worker), and no form is
+    offered for it. A2A_RAIL_MARKETS stops NEW purchases only: a purchase that holds a token is stopped by the token
+    and checkout dials and the run condition, never by this."""
+    market = a2a_markets.market_for_currency(row.get("currency"))
+    return market is None or not a2a_markets.market_enabled(market)
+
+
 def awaits_contact(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
     """THE waiting-for-contact rule, for the read (the view's form and the consent block's offer) and the consent
-    POST alike: the purchase is `opened`, `contact_missing`, its deadline (`buyer_action_expires_at`, set by the
-    worker's park) not passed, and capture on."""
-    if str(row.get("state") or "") != "opened" or not contact_missing(row):
+    POST alike: the purchase is `opened`, `contact_missing`, its market still on (`market_off`), its deadline
+    (`buyer_action_expires_at`, set by the worker's park) not passed, and capture on."""
+    if str(row.get("state") or "") != "opened" or not contact_missing(row) or market_off(row):
         return False
     deadline = _aware(row.get("buyer_action_expires_at")) if row.get("buyer_action_kind") is None else None
     if deadline is not None and deadline <= (now or datetime.now(timezone.utc)):
