@@ -35,6 +35,7 @@ import db.a2a_rail_ledger as ledger  # noqa: E402
 from services.payment_orchestration import a2a_purchase_view as view  # noqa: E402
 from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 # The SQLite arm; tests/test_a2a_rail_checkout_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -3649,7 +3650,7 @@ async def test_resolve_held_shows_an_unbound_answers_safe_fields_labelled_and_st
     assert worker.CHECKOUT_LOOKUP_UNBOUND_LABEL == preview["lookup"]["label"]
     _lookup_only(rail, pid)
     text = json.dumps(preview, default=str)
-    assert "4399" not in text and '"1001"' not in text  # never card_last4, never the order id
+    assert not says_number(text, "4399") and '"1001"' not in text  # never card_last4, never the order id
     assert dict(await _held_row_for_preview(pid)) == before  # nothing written, not even the lookup count
 
 

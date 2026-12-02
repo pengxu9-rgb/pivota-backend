@@ -20,6 +20,7 @@ import pytest
 
 from services.card_issuers import CardIssuerError, IssueRequest
 from services.card_issuers.reap_issuer import ReapIssuer
+from tests.number_leaks import says_number  # noqa: E402
 
 CAP = 2317  # odd and unique, so a hardcoded-cap mutant cannot pass by coincidence
 DOMAIN = "cosrx.com"
@@ -284,7 +285,7 @@ async def test_nothing_from_the_issuer_body_reaches_the_exception(monkeypatch):
         await _issuer().issue(_request())
 
     assert pan not in str(excinfo.value)
-    assert "737" not in str(excinfo.value)
+    assert not says_number(str(excinfo.value), "737")
 
 
 @pytest.mark.asyncio
