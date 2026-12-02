@@ -1659,6 +1659,7 @@ def test_the_address_form_is_never_offered_for_a_purchase_whose_market_is_off(mo
     assert shipping.market_off(row) is False and shipping.awaits_contact(row) is True
     monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
     assert shipping.market_off(row) is True and shipping.awaits_contact(row) is False
-    assert shipping.market_off({**row, "currency": "EUR"}) is True  # no market at all
+    assert shipping.market_off({**row, "currency": "EUR"}) is False  # no market at all: other steps refuse it
+    assert shipping.market_off({**row, "currency": None}) is False
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
     assert shipping.market_off({**row, "currency": "CAD"}) is False

@@ -151,13 +151,14 @@ def contact_missing(row: Mapping[str, Any]) -> bool:
 
 
 def market_off(row: Mapping[str, Any]) -> bool:
-    """The purchase's market (the one market of its currency) is not switched on for the rail any more, or there is
-    none: an address for it can never be taken (the write refuses `country: unsupported`). The worker ends such a
+    """The purchase's market (the one market of its currency) exists and is not switched on for the rail any more: an
+    address for it can never be taken (the write refuses `country: unsupported`). A currency with no market at all is
+    NOT this case: the door never opens one, and the quote and token steps refuse it by their own codes. The worker ends such a
     purchase before any new call while it is `opened` or `needs_payment_method` (a2a_rail_worker), and no form is
     offered for it. A2A_RAIL_MARKETS stops NEW purchases only: a purchase that holds a token is stopped by the token
     and checkout dials and the run condition, never by this."""
     market = a2a_markets.market_for_currency(row.get("currency"))
-    return market is None or not a2a_markets.market_enabled(market)
+    return market is not None and not a2a_markets.market_enabled(market)
 
 
 def awaits_contact(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
