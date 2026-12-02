@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -514,3 +515,51 @@ def test_every_code_point_that_moves_between_python_and_the_database_is_version_
     for cp in [*range(0x1E030, 0x1E06E), *range(0x10EFD, 0x10F00), 0x11F41, 0x11F42, 0x1E08F, *range(0x1E4EC, 0x1E4F0)]:
         assert is_version_dependent(chr(cp)), hex(cp)
         assert unicodedata.category(chr(cp)) == "Cn" or unicodedata.unidata_version != "14.0.0", hex(cp)
+
+
+def test_the_loaded_lookup_is_the_file_for_every_code_point():
+    """Every code point, against the file's own ranges: a loader or lookup that drops or shifts a range fails here."""
+    from services.seller_admission import brand_key
+
+    doc = json.loads(brand_key.VERSION_DEPENDENT_PATH.read_text(encoding="utf-8"))
+    ranges = [(int(a, 16), int(b, 16)) for a, b in doc["ranges"]]
+    wanted = bytearray(0x110000)
+    for a, b in ranges:
+        wanted[a:b + 1] = b"\x01" * (b - a + 1)
+    wrong = [cp for cp in range(0x110000) if brand_key._version_dependent_code_point(cp) != bool(wanted[cp])]
+    assert wrong == [], [hex(cp) for cp in wrong[:10]]
+    assert sum(wanted) == doc["count"]
+    # The last range, whose loss a hash of the file would not notice.
+    last = ranges[-1][1]
+    assert brand_key.is_version_dependent(f"Brand{chr(last)}") and seller_brand_key(f"Brand{chr(last)}") is None
+
+
+def test_the_generators_check_reports_a_change_in_any_column(monkeypatch):
+    """check() fails on a code point outside the set whose NFKC, class, lower case or either sigma form moved."""
+    import importlib.util
+    import unicodedata
+
+    if unicodedata.unidata_version != "14.0.0":
+        pytest.skip("the generator runs on Unicode 14.0")
+    spec = importlib.util.spec_from_file_location("gen_vd_check", _REPO / "scripts" / "ops" / "gen_seller_admission_version_dependent.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+
+    class Table:
+        def __init__(self, moved=None, column=None):
+            self.moved, self.column = moved, column
+
+        def __getitem__(self, cp):
+            row = [chr(cp), 0, chr(cp), "s", "s"]
+            if cp == self.moved:
+                row[self.column] = "moved"
+            return row
+
+    for column in range(5):
+        tables = {sys.executable: ("14.0.0", Table()), "newer": ("99.0.0", Table(0x41, column))}
+        monkeypatch.setattr(gen, "_table", lambda python, t=tables: t[python])
+        assert gen.check(["newer"]) == [("99.0.0", 1, ["0041"])], column
+        assert gen.main(["--check", "newer"]) == 1
+    tables = {sys.executable: ("14.0.0", Table()), "newer": ("99.0.0", Table(0x1E030, 3))}
+    monkeypatch.setattr(gen, "_table", lambda python, t=tables: t[python])
+    assert gen.check(["newer"]) == [("99.0.0", 1, [])], "a moved code point inside the set is not a failure"

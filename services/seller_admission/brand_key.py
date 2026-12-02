@@ -95,8 +95,8 @@ _TAIL = re.compile(TAIL_REVERSED)
 
 
 #: Code points whose NFKC, lower case, combining class or effect on a final sigma can differ between the Unicode
-#: versions the copies use: this Python (3.11, Unicode 14.0), the database (NFKC 15.1 and ICU 14.0 in production,
-#: migration 303's functions), and the gateway's Node. A brand whose text holds one gets no key from this copy or the
+#: versions the copies use: this Python (Unicode 14.0, the version the rule is built on), the database's NFKC and ICU
+#: (migration 303's functions), and the gateway's Node. A brand whose text holds one gets no key from this copy or the
 #: gateway's: an exclusion for it is refused ("version_dependent_brand"), and a reader asks the database instead of
 #: reading None as "no brand". The set is every code point unassigned in Unicode 14.0, less INVISIBLE_CODE_POINTS
 #: (removed before anything else) and the noncharacters, plus U+0295 and U+1171E; generated from the Unicode tables by

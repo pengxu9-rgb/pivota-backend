@@ -1752,8 +1752,8 @@ async def test_every_code_point_this_server_reads_otherwise_than_the_code_is_ver
     """Every code point, through this server's NFKC (Postgres's own Unicode tables) and ICU lower case, alone and as a
     capital sigma's neighbour (whether the sigma ends the word): wherever the server and the code's Python differ, the
     code point is version-dependent or removed before anything else, so no code copy computes a key for it. On
-    Postgres 15 here and 17 in CI; production's 17.10 reads NFKC with Unicode 15.1, where the 62 Cyrillic modifier
-    letters (U+1E030 to U+1E06D) are the difference."""
+    Postgres 15 here and 17 in CI. Against Unicode 15.1's NFKC the difference is the 62 Cyrillic modifier letters
+    (U+1E030 to U+1E06D); under ICU 78 (Unicode 17) it found U+0295."""
     import unicodedata
 
     from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS, is_version_dependent
