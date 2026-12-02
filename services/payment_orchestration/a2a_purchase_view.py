@@ -7,7 +7,8 @@ re-vetted at read time, because both came from the rail and both are meant to be
 
   hosted_url                 the rail's buyer page (card binding / approval): https, a host on the
                              rail's allowlist (by SHA-256, as the transport does), the kind matching
-                             the state, and not past its deadline. Otherwise absent: nowhere to send
+                             the state, and not past its deadline, on a row that is not held for a person
+                             (db/a2a_rail_ledger.unread_hold: no step of any kind). Otherwise absent: nowhere to send
                              the buyer, which is exactly what an absent key says.
   totals.ceiling_source      present when `quoted_total_minor` is an approval ceiling Pivota built (the
                              checkout path has no quote): how it was built, e.g. `allowance_v1`.
@@ -131,19 +132,21 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     if row.get("quoted_total_minor") is not None and isinstance(source, str) and _CEILING_SOURCE_RE.match(source):
         view["totals"]["ceiling_source"] = source
     expires = _aware(row.get("buyer_action_expires_at"))
+    # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
+    held = ledger.unread_hold(row)
     if (
-        _KIND_FOR_STATE.get(state) is not None
+        not held and _KIND_FOR_STATE.get(state) is not None
         and row.get("buyer_action_kind") == _KIND_FOR_STATE[state]
         and hosted_url_is_allowed(row.get("buyer_action_url"))
         and (expires is None or expires > now)
     ):
         view["hosted_url"] = row["buyer_action_url"]
         view["hosted_url_expires_at"] = row.get("buyer_action_expires_at")
-    if purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
+    if not held and purchase_consent.gate_on() and ledger.card_consent_waits(row) and (expires is None or expires > now):
         # No card page yet: it is asked for only after the buyer accepts the card step's terms. The gate turns this
         # into the step's marker (purchase_consent.gate), or drops it once accepted; no page, no value of the buyer's.
         view["card_consent_required"] = {"expires_at": row.get("buyer_action_expires_at")}
-    if a2a_shipping_address.awaits_contact(row, now):
+    if not held and a2a_shipping_address.awaits_contact(row, now):
         # Asked for only while the purchase waits for it: THE shared rule (a2a_shipping_address.awaits_contact),
         # which the consent POST applies too, so the read never offers a step the POST then refuses.
         required: Dict[str, Any] = {
@@ -155,7 +158,7 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
         if expires is not None and row.get("buyer_action_kind") is None:
             required["expires_at"] = row.get("buyer_action_expires_at")
         view["shipping_address_required"] = required
-    if card_choice_waits(row, now):
+    if not held and card_choice_waits(row, now):
         # The worker waits for the buyer to confirm (or add) the paying card on the AgenPas page before any token (the card
         # choice, migration 300): the buyer has a step, on our own page, with the wait's deadline. No URL here: the
         # gateway puts the buyer's AgenPas link in `next_action` (purchase_view.unified_body builds kind `card_choice`).
