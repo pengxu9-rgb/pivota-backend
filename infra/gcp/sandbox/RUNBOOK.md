@@ -145,18 +145,22 @@ Creates the DB user and `pivota-db-password`, `DATABASE_URL`, `DATABASE_URL_NOVE
 `sandbox-pg`; mints the 18 internal keys inside the project (`PIVOTA_API_KEY` as `ak_test_<64 hex>`,
 the format the gateway's boot check and its MCP loopback require); creates `REAP_API_KEY` **empty**.
 
-The key is the Reap **sandbox** key that production frees when it moves to the real production
-key (Q1, decided). No second key is requested from Reap. Order:
-1. Production is confirmed working on the live key first. Until then, stop here: step 4's check
-   and every step from 11 on need the key, so they wait.
-2. Then **the owner only** types the key into a version, from the Reap sandbox dashboard, without
-   it touching a file, a chat or a log:
+The key is the Reap **sandbox** key (Q1, decided; order changed 2026-12-02 by the owner). No second
+key is requested from Reap. Order:
+1. **The owner only** types the key into a version now, from the Reap sandbox dashboard, without
+   it touching a file, a chat or a log. It does not wait for Reap's production key:
 ```bash
 gcloud --project "$SANDBOX_PROJECT" secrets versions add REAP_API_KEY --data-file=-
 # paste the key, press Enter, then Ctrl-D
 ```
-3. Then, as its own owner + controller go, the key's old version in `pivota-prod`'s `REAP_API_KEY`
-   is disabled, so production holds no usable copy. Disable it by its version number
+2. Then the check below. Until step 3 is done, the same sandbox key can also sit in
+   `pivota-prod` (and staging, if it is the same key); that is accepted (Q1).
+3. Later, when Reap's production key arrives: the owner adds it as a new version of
+   `pivota-prod`'s `REAP_API_KEY` (its own owner + controller go). Production is then
+   confirmed working on it (a deploy that reads the new version, then a Reap call that
+   succeeds) before anything is disabled. Only then, as its own owner + controller go, the
+   version in `pivota-prod`'s `REAP_API_KEY` that holds the sandbox key is disabled, so
+   production holds no usable copy. Disable it by its version number
    (`gcloud --project pivota-prod secrets versions list REAP_API_KEY` shows numbers and states;
    metadata only), never `latest`.
 
@@ -807,13 +811,16 @@ The prod-side export job adds well under 1/month to pivota-prod.
 
 ## Open questions
 
-**Q1. Reap key: decided (2026-11-26, the owner).** The sandbox reuses the Reap sandbox key that
-production frees when it moves to the real production key. No second key is requested from Reap.
-- **Order** (step 4): the key moves only after production is confirmed working on the live key.
-  The owner pastes it into the sandbox's `REAP_API_KEY` by hand. Then, on its own owner +
-  controller go, its version in `pivota-prod`'s Secret Manager is disabled by number, so the
-  sandbox holds the only copy outside staging. Nobody reads or copies the value out of prod's
-  secrets.
+**Q1. Reap key: decided (2026-11-26, the owner; order changed 2026-12-02).** The sandbox uses the
+Reap sandbox key. No second key is requested from Reap.
+- **Order** (step 4, as changed 2026-12-02): the owner pastes the key into the sandbox's
+  `REAP_API_KEY` by hand now, without waiting for Reap's production key. When that key arrives,
+  the owner adds it as a new version of `pivota-prod`'s `REAP_API_KEY`; production is confirmed
+  working on it (a deploy that reads the new version, then a Reap call that succeeds); only
+  then, on its own owner + controller go, the version there that holds the sandbox key is
+  disabled by number, so the sandbox holds
+  the only copy outside staging. Until then the same key can sit in prod too; accepted at v0
+  volume. Nobody reads or copies the value out of prod's or staging's secrets.
 - **Shared with staging, if it is the same key.** Then staging and partner sandbox traffic share
   one key, its logs at Reap and its rate limits, and revoking it cuts off both. That is accepted
   at v0 volume. A second key becomes the option only if the two need separating later.
