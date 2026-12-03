@@ -530,7 +530,11 @@ def _bindings(name: str, source: str) -> Tuple[Set[str], bool]:
         other = True
     if re.search(r"\bas\s+" + n + r"\b", source):
         other = True
-    if re.search(r"\b(?:def\s+\w+|lambda)\s*\(?(?:[^()]|\([^()]*\))*?\b" + n + r"\b\s*[,=:)]", source):
+    # A parameter: inside a def's own parentheses (which a lazy scan cannot leave: it matches no bare
+    # parenthesis), or between `lambda` and its colon. Not a call argument further down the function body.
+    if re.search(r"\bdef\s+\w+\s*\((?:[^()]|\([^()]*\))*?\b" + n + r"\b\s*[,=:)]", source):
+        other = True
+    if re.search(r"\blambda\b[^:\n]*?\b" + n + r"\b\s*[,=:]", source):
         other = True
     if re.search(r"(?m)^[ \t]*(?:[\w\[\]]+\s*,\s*)*" + n + r"\s*,[^=\n]*=(?!=)"
                  r"|^[ \t]*(?:[\w\[\]]+\s*,\s*)+" + n + r"\s*=(?!=)", source):
@@ -896,6 +900,10 @@ def test_a_constant_for_another_table_is_neither_a_writer_nor_dynamic():
     "table = 'reap_audit'\nfor table in TABLES:\n    db.execute(f\"UPDATE {table} SET a = 1\")\n",
     # a literal and a non-literal value
     "TABLE = 'reap_audit'\nTABLE = pick()\ndb.execute(f\"UPDATE {TABLE} SET a = 1\")\n",
+    # a literal and a parameter on a later line of a multi-line signature
+    "table = 'reap_audit'\ndef f(a: int,\n      table: str) -> None:\n    db.execute(f\"UPDATE {table} SET a = 1\")\n",
+    # a literal and a lambda parameter
+    "table = 'reap_audit'\nrun = lambda db, table: db.execute(f\"UPDATE {table} SET a = 1\")\n",
 ])
 def test_a_name_bound_more_than_one_way_does_not_resolve(source):
     written, unresolved = scan_source("services/x.py", source)
@@ -1056,3 +1064,19 @@ def test_the_misread_cases_really_are_misread_by_the_strip_alone():
 def test_an_empty_heredoc_has_no_span_and_the_next_one_is_exact():
     source = _MISREAD_CASES[-1][1]
     assert [source[a:b] for a, b in _shell_sql_spans(source)] == ["UPDATE catalog_offers -- why\nSET a = 1;"]
+
+
+def test_a_constant_assigned_after_a_function_still_resolves():
+    """A module constant assigned below a function is not that function's parameter. be#3012 bound its audit table
+    after a def, and the old rule scanned from the def's parameters through the body to `NAME =` and called it bound
+    twice; the table is written through `public.{NAME}`."""
+    source = (
+        "def close(purchase_id: str, *, fence: Mapping[str, Any],\n          audit: Mapping[str, Any]) -> bool:\n"
+        '    """End one row."""\n    return True\n'
+        '#: the close\'s record\nAUDIT_TABLE = "a2a_rail_held_wait_close_audit"\n'
+        '_SQL = f"INSERT INTO public.{AUDIT_TABLE} (a) VALUES (1)"\n'
+        "async def ready():\n    return await check(AUDIT_TABLE, f\"public.{AUDIT_TABLE}\")\n"
+    )
+    assert scan_source("db/example.py", source) == (set(), False)
+    assert scan_source("db/example.py", source.replace("a2a_rail_held_wait_close_audit", "catalog_offers")) == (
+        {"catalog_offers"}, False)
