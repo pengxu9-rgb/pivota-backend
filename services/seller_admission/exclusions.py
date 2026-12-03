@@ -407,20 +407,25 @@ async def dry_run(domain: Any, brand: Any, *, requested_by_brand: bool = False) 
 
 # ── the write ──────────────────────────────────────────────────────────────────────────────────────────────
 
+# `origin` is named: migration 304 drops its default, so a row that names no origin is refused. A person writes this
+# one (the reviewer is the admin token's person).
 _INSERT_SQL_POSTGRES = """
 INSERT INTO seller_admissions (
-    selling_domain, brand_key, market, tier, evidence, reviewer, owner_go_ref, decided_at, created_at, updated_at
+    selling_domain, brand_key, market, tier, origin, evidence, reviewer, owner_go_ref, decided_at, created_at,
+    updated_at
 ) VALUES (
-    :d, :b, :m, 'excluded', CAST(:evidence AS JSONB), :reviewer, :go, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+    :d, :b, :m, 'excluded', 'person', CAST(:evidence AS JSONB), :reviewer, :go, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
     CURRENT_TIMESTAMP
 )
 RETURNING id
 """
 _INSERT_SQL_SQLITE = """
 INSERT INTO seller_admissions (
-    selling_domain, brand_key, market, tier, evidence, reviewer, owner_go_ref, decided_at, created_at, updated_at
+    selling_domain, brand_key, market, tier, origin, evidence, reviewer, owner_go_ref, decided_at, created_at,
+    updated_at
 ) VALUES (
-    :d, :b, :m, 'excluded', :evidence, :reviewer, :go, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+    :d, :b, :m, 'excluded', 'person', :evidence, :reviewer, :go, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+    CURRENT_TIMESTAMP
 )
 RETURNING id
 """

@@ -10,8 +10,8 @@
   * the write, then the lift; nothing is deleted.
 
 Migration 303's own table, CHECKs, trigger and SQL functions are Postgres's: tests/test_seller_admission_m1_postgres.py.
-This suite uses a SQLite copy of the table with the same columns and the live-key unique index, so the route's
-own logic runs here.
+This suite uses a SQLite copy of the table with the same columns (303's, and 304's `origin` without a default) and the
+live-key unique index, so the route's own logic runs here.
 """
 
 from __future__ import annotations
@@ -51,6 +51,8 @@ CREATE TABLE seller_admissions (
     market TEXT NOT NULL,
     tier TEXT NOT NULL CHECK (tier IN (
         'brand_own', 'authorised', 'verified_retailer', 'established', 'unverified', 'excluded')),
+    -- migration 304: named by every writer, no default.
+    origin TEXT NOT NULL CHECK (origin IN ('person', 'lane_request', 'coverage_gap_check')),
     covered_merchant_ids TEXT NOT NULL DEFAULT '{}',
     evidence TEXT NOT NULL DEFAULT '[]',
     reviewer TEXT,
@@ -566,6 +568,7 @@ async def test_a_valid_write_stores_one_live_exclusion_for_every_market(db):
     assert (record["selling_domain"], record["brand_key"], record["market"], record["tier"]) == (
         DOMAIN, "brand alpha", "*", "excluded")
     assert record["reviewer"] == "reviewer-a@example.com"
+    assert record["origin"] == "person", "a person's exclusion says so (migration 304 has no default)"
     assert record["owner_go_ref"] == "owner-go-2026-11-29-a"
     assert json.loads(record["evidence"]) == EVIDENCE
     assert record["decided_at"] is not None and record["withdrawn_at"] is None
