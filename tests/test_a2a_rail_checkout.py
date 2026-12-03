@@ -3928,7 +3928,7 @@ async def test_with_the_checkout_path_off_an_emailless_purchase_ends_before_any_
 
 
 @pytest.mark.usefixtures("consent_gate_on")
-def test_the_view_names_the_missing_fields_and_never_a_stored_value():
+def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     deadline = datetime.now(timezone.utc) + timedelta(minutes=20)
@@ -3945,8 +3945,11 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value():
     assert body["next_action"] == {"kind": "shipping_address", "fields_missing": ["city"], "country": "US",
                                    "expires_at": deadline}
     # The country is the purchase's own market (G2: the form offers exactly it); none when no one market has the currency.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK,KR,TW,JP")  # those markets on: their form names their country
     for currency, country in (("HKD", "HK"), ("KRW", "KR"), ("TWD", "TW"), ("JPY", "JP")):
         assert view.build_view({**row, "currency": currency})["shipping_address_required"]["country"] == country
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")  # HK switched off: no form is offered for its purchase any more
+    assert "shipping_address_required" not in view.build_view({**row, "currency": "HKD"})
     assert "country" not in view.build_view({**row, "currency": "EUR"})["shipping_address_required"]
     assert "url" not in body["next_action"] and "prefill" not in body["next_action"]
     text = json.dumps(body, default=str)

@@ -996,3 +996,15 @@ def test_the_required_fields_are_exactly_the_reap_clients():
     assert shipping_capture.REQUIRED_ADDRESS_FIELDS == rc._ADDRESS_REQUIRED
     # Every key the Reap client's builder can emit has a cap, so the door never refuses a field for having none.
     assert set(rc._ADDRESS_REQUIRED + rc._ADDRESS_OPTIONAL) <= set(shipping_capture.MAX_LENGTH)
+
+
+async def test_the_address_write_refuses_a_purchase_whose_market_was_switched_off(monkeypatch):
+    # The read withdraws the form and the worker ends the purchase; the write refuses it too, before reading the body.
+    pid = await _create(email=None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    resp = await _submit(pid)
+    assert (resp.status_code, _error(resp)) == (409, "shipping_country_unsupported")
+    row = await a2a_ledger.get_purchase_internal(pid)
+    assert (row["buyer_email"], row["shipping_address"]) == (None, None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "USA")  # unreadable: the market rule refuses nothing (the country check still may)
+    assert _error(await _submit(pid)) != "shipping_country_unsupported"
