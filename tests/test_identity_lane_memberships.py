@@ -799,13 +799,24 @@ def test_the_store_is_imported_only_by_the_intake_route():
     assert importers == ["routes/identity_lane_intake.py"]
 
 
+#: The request-judge stage as a value: a quoted literal, which is how a writer would set it. A module or
+#: name that only contains the words (`services/identity_request_judge`, `identity_request_judge_router`)
+#: is not a stage, and main.py mounts the judge's route by that name.
+_STAGE_LITERAL = re.compile(r"""["']request_judge["']""")
+
+
+def test_the_stage_literal_is_what_the_store_and_its_migration_write():
+    # So the scan below is not vacuous: it matches the real producer's own spelling of the stage.
+    for rel in ("db/identity_lane_memberships.py", "db/migrations/305_identity_lane_memberships.sql"):
+        assert _STAGE_LITERAL.search((_REPO / rel).read_text("utf-8")), rel
+
+
 def test_the_existing_membership_writers_are_not_given_a_request_judge_stage():
     """The two existing membership stores keep their own writers: nothing writes a request-judge row
-    into product_group_members or identity_resolution_proposals."""
+    into product_group_members or identity_resolution_proposals. The stage value is named only by
+    this table's migration pair and its store."""
     for path in _application_files():
-        if path.suffix != ".py":
-            continue
         rel = path.relative_to(_REPO).as_posix()
-        if rel in _ALLOWED or rel == "routes/identity_lane_intake.py":
+        if rel in _ALLOWED:
             continue
-        assert "request_judge" not in path.read_text("utf-8", errors="replace"), rel
+        assert not _STAGE_LITERAL.search(path.read_text("utf-8", errors="replace")), rel
