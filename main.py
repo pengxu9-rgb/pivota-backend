@@ -416,6 +416,7 @@ from routes.store_audit_public_intake import claim_router as store_audit_claim_r
 from routes.store_readiness import router as store_readiness_router
 from routes.agent_internal_products import router as agent_internal_products_router
 from routes.agent_internal_decision_slates import router as agent_internal_decision_slates_router
+from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
@@ -1502,6 +1503,10 @@ app.include_router(store_audit_claim_router)  # AUTHENTICATED claim of an anonym
 app.include_router(store_readiness_router)  # Merchant-triggered storefront journey: search -> PDP -> cart -> address -> checkout
 app.include_router(agent_internal_products_router)  # Thin internal search primitive (/agent/internal/products/search)
 app.include_router(agent_internal_decision_slates_router)  # Gateway-served slates into the decision ledger (/agent/internal/decision-slates)
+# POST /internal/identity/v1/judge: the same-product judge (vetoes, then a matcher and a sceptic on two
+# models) the gateway calls during get_offers. Service callers only. 404 {"error": "judge_off"} unless
+# IDENTITY_REQUEST_JUDGE is shadow or on, read per call (ADR-032 Amendments 1 and 2).
+app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
@@ -2295,6 +2300,11 @@ async def app_lifespan(_app: FastAPI):
             group_shadow_armer.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await group_shadow_armer
+        # The request-path identity judge's shared httpx client (services/identity_request_judge).
+        with suppress(asyncio.CancelledError, Exception):
+            from services.identity_request_judge import aclose_shared_clients
+
+            await aclose_shared_clients()
         # ORDER IS LOAD-BEARING, and it was the wrong way round.
         #
         # `shutdown()` is `database.disconnect()`, which closes the asyncpg pool.
