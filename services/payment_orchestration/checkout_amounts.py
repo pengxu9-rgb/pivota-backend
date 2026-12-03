@@ -445,11 +445,12 @@ def confirm_card_refused(data: Any, ceiling: Any) -> bool:
 # ── a purchase in another currency than USD (no measured shape yet) ─────────────────────────────────────
 
 #: The Han currency words. PREFIXED ones (港元, 港幣, 台幣, 新台幣, ...), 幣 / 币 alone and the colloquial 塊 / 块
-#: ("330塊", "330塊錢") are money wherever they stand (FAILS CLOSED: "3塊蛋糕", three slices, reads as money too).
+#: ("330塊", "330塊錢") are money wherever they stand (FAILS CLOSED: "3塊蛋糕", three slices, reads as money too), and so
+#: is 弗, the dollar in older Japanese and Chinese writing ("100弗", "100 弗", "二百弗"; FAILS CLOSED: 弗素 too).
 #: BARE 円 / 圓 / 圆 / 元 and the Cantonese 蚊 may also begin a word or a place name, so a spaced one is NOT money only
 #: before a known continuation (`_HAN_BARE_NOT_MONEY_AFTER`): 元朗, 元町, 円山町, 元麻布, 蚊帳, 蚊子街, 蚊香.
 #: Any other Han character after it is money ("100 元整", "100 蚊一件"): a miss would let an amount through.
-_HAN_PREFIXED_CURRENCY = r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)|幣|币|塊|块"
+_HAN_PREFIXED_CURRENCY = r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)|幣|币|塊|块|弗"
 _HAN_BARE_CURRENCY = r"(?:円|圓|圆|元|蚊)"
 #: The second characters of the place names and words a spaced bare word begins (see above), and nothing else.
 _HAN_BARE_NOT_MONEY_AFTER = r"[朗町山麻赤浅淺代住帳帐子香蟲虫]"
@@ -473,8 +474,9 @@ _HAN_NUMERAL_AMOUNT_RE = re.compile(
     r"|(?:(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)\s?" + _HAN_NUMERALS + r")")
 #: ANOTHER COUNTRY'S CURRENCY WORD after a number, glued or spaced: one to four Han characters, then 元 / 圓 / 圆 / 圜 /
 #: 幣 / 币 ("100美元", "100 韓元", "15000韓幣", "15000 韓圜", "100日元", "100人民幣", "100新加坡元", "100紐元"), and the
-#: colloquial 美金 / 港紙 / 港纸 ("100美金", "100港紙"). Fails closed, except the words in `_NOT_CURRENCY_WORDS`.
-_OTHER_CURRENCY_WORD = (r"(?:[\u3400-\u9fff] ?){1,4}?(?:元|圓|圆|圜|幣|币|鎊|镑)|美金|美刀|港紙|港纸")
+#: colloquial 美金 / 港紙 / 港纸 ("100美金", "100港紙"), and the Cantonese euro 歐羅 / 欧罗 ("100 歐羅"). Fails closed,
+#: except the words in `_NOT_CURRENCY_WORDS`.
+_OTHER_CURRENCY_WORD = (r"(?:[\u3400-\u9fff] ?){1,4}?(?:元|圓|圆|圜|幣|币|鎊|镑)|美金|美刀|港紙|港纸|歐羅|欧罗")
 _OTHER_CURRENCY_AFTER_DIGIT_RE = re.compile(r"\d[\d,]*\s*(?P<word>" + _OTHER_CURRENCY_WORD + ")")
 #: The same words BEFORE a number ("美金100", "港紙 100", "美元 100", "韓元15000").
 _OTHER_CURRENCY_BEFORE_DIGIT_RE = re.compile(r"(?P<word>" + _OTHER_CURRENCY_WORD + r")[^\d\n]{0,3}\d")
@@ -518,6 +520,10 @@ def _other_currency_word(normal: str) -> bool:
 #: Taiwan's "NT" before a number ("NT 330", "NT330"), upper case only. Not an Australian Northern Territory postcode
 #: ("Darwin NT 0800": NT then 08 and two digits).
 _NT_BEFORE_DIGIT_RE = re.compile(r"(?<![A-Za-z])NT\s*(?!08\d\d(?!\d))\d")
+#: "nt" in any case, as a whole word, before a number ("nt 330", "Nt330") or after one ("100 nt", "330NT"). Not an
+#: Australian Northern Territory postcode on either side ("nt 0800", "0800 NT": exactly 08 and two digits).
+_NT_ANY_CASE_NEXT_TO_DIGIT_RE = re.compile(
+    r"(?<![A-Za-z])nt\s*(?!08\d\d(?!\d))\d|(?<![\d,])(?!08\d\d(?![\d,]))\d[\d,]*\s*nt(?![A-Za-z])", re.IGNORECASE)
 #: A prefixed Han currency word BEFORE a number: "港幣 100", "新台幣330", "港元$100".
 _HAN_CURRENCY_BEFORE_DIGIT_RE = re.compile(r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)[^\d\n]{0,3}\d")
 #: The codes of the rail's markets (and NTD, Taiwan's common spelling) in ANY case, as a whole word next to a number:
@@ -558,7 +564,7 @@ def text_amount_shaped(text: Any) -> bool:
     (`_money_pattern`, `_prose_money`); a number followed by 円 / 원 / 元 / 港幣 / 台幣 / 蚊 / 塊 (glued, or spaced unless
     a bare 円 / 元 / 蚊 / 원 begins a known place name or word), or by yen / won / yuan / dollars, up to two words later;
     港幣 / 新台幣 before a number; an amount in Han numerals ("二百蚊", "港幣一百元"); a market's code in any case
-    ("100 hkd", "NTD 330") or "NT 330"; or a total word, English or CJK, shortly before a number. Not an address, a postcode, a quantity or a date ("3丁目1-2", "〒150-0043",
+    ("100 hkd", "NTD 330"), "NT 330" or "100 nt"; or a total word, English or CJK, shortly before a number. Not an address, a postcode, a quantity or a date ("3丁目1-2", "〒150-0043",
     "Qty 2", "2026-11-27"). Pure; never raises."""
     if not isinstance(text, str) or not text:
         return False
@@ -571,7 +577,8 @@ def text_amount_shaped(text: Any) -> bool:
                     or _SPACED_LETTER_CURRENCY_RE.search(normal) or _LATIN_CURRENCY_WORD_AFTER_DIGIT_RE.search(normal)
                     or _TOTAL_WORD_BEFORE_DIGIT_RE.search(normal) or _HAN_CURRENCY_BEFORE_DIGIT_RE.search(normal)
                     or _MARKET_CODE_ANY_CASE_NEXT_TO_DIGIT_RE.search(normal) or _HAN_NUMERAL_AMOUNT_RE.search(normal)
-                    or _NT_BEFORE_DIGIT_RE.search(normal) or _other_currency_word(normal)
+                    or _NT_BEFORE_DIGIT_RE.search(normal) or _NT_ANY_CASE_NEXT_TO_DIGIT_RE.search(normal)
+                    or _other_currency_word(normal)
                     or _hangul_won(normal) or _KANA_YEN_AFTER_DIGIT_RE.search(normal)
                     or _KANA_HANGUL_CURRENCY_AFTER_DIGIT_RE.search(normal))
     except Exception:  # noqa: BLE001 - unreadable text is refused
@@ -598,6 +605,30 @@ def _amount_shaped_anywhere(data: Any, depth: int = 0) -> bool:
     if isinstance(data, (list, tuple)):
         return any(_amount_shaped_anywhere(v, depth + 1) for v in data)
     return False
+
+
+#: BOUNDED SCANS outside USD (fails closed): the most JSON characters ALL the cards of one answer may hold together.
+#: Each card has its own cap (CARD_SCAN_MAX_JSON_CHARS); without this one, an answer of many cards just under it would
+#: be read whole.
+CARDS_SCAN_MAX_TOTAL_JSON_CHARS = 40000
+
+
+def cards_refused_outside_usd(datas: Any) -> bool:
+    """For a purchase in a currency other than USD: True when there is no card, when the cards together hold more than
+    CARDS_SCAN_MAX_TOTAL_JSON_CHARS (refused unread: their sizes are measured before any is scanned), or when any card
+    is `confirm_card_refused_outside_usd`. Pure; never raises."""
+    try:
+        datas = list(datas or [])
+        if not datas:
+            return True
+        total = 0
+        for data in datas:
+            total += len(json.dumps(data, default=str, ensure_ascii=False))
+            if total > CARDS_SCAN_MAX_TOTAL_JSON_CHARS:
+                return True
+        return any(confirm_card_refused_outside_usd(data) for data in datas)
+    except Exception:  # noqa: BLE001 - unreadable cards are refused
+        return True
 
 
 def confirm_card_refused_outside_usd(data: Any) -> bool:
