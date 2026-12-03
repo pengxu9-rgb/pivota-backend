@@ -40,6 +40,7 @@ No function here logs, and no error carries a submitted value: a field error is 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -48,6 +49,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import services.reap_agentic_client as rc
 import services.reap_agentic_purchase as reap_svc
 from services.payment_orchestration import a2a_markets
+
+logger = logging.getLogger(__name__)
 
 #: The internal read's dial (routes/agent_internal_commerce_purchases.AGENPAS_INTERNAL_READ_ENABLED_ENV).
 CAPTURE_DIAL_ENV = "AGENPAS_INTERNAL_READ_ENABLED"
@@ -150,11 +153,33 @@ def contact_missing(row: Mapping[str, Any]) -> bool:
         fields_missing(row.get("buyer_email"), _address(row.get("shipping_address"))))
 
 
+#: Set once the unreadable-setting line has been logged (one line per process).
+_MARKETS_UNREADABLE_WARNED: list = []
+
+
+def market_off(row: Mapping[str, Any]) -> bool:
+    """The purchase's market (the one market of its currency) exists and is not switched on for the rail any more: an
+    address for it can never be taken (the write refuses `country: unsupported`). A currency with no market at all is
+    NOT this case: the door never opens one, and the quote and token steps refuse it by their own codes. The worker ends such a
+    purchase before any new call while it is `opened` or `needs_payment_method` (a2a_rail_worker), and no form is
+    offered for it. A2A_RAIL_MARKETS stops NEW purchases only: a purchase that holds a token is stopped by the token
+    and checkout dials and the run condition, never by this."""
+    if not a2a_markets.markets_setting_readable():
+        # A typo in the setting must not end every live purchase for good: "can't tell" ends nothing. One constant
+        # line, never the value (a2a_markets warns about the value itself, once per value).
+        if not _MARKETS_UNREADABLE_WARNED:
+            _MARKETS_UNREADABLE_WARNED.append(True)
+            logger.warning("a2a_shipping_address: A2A_RAIL_MARKETS is unreadable; no purchase is ended for its market")
+        return False
+    market = a2a_markets.market_for_currency(row.get("currency"))
+    return market is not None and not a2a_markets.market_enabled(market)
+
+
 def awaits_contact(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
     """THE waiting-for-contact rule, for the read (the view's form and the consent block's offer) and the consent
-    POST alike: the purchase is `opened`, `contact_missing`, its deadline (`buyer_action_expires_at`, set by the
-    worker's park) not passed, and capture on."""
-    if str(row.get("state") or "") != "opened" or not contact_missing(row):
+    POST alike: the purchase is `opened`, `contact_missing`, its market still on (`market_off`), its deadline
+    (`buyer_action_expires_at`, set by the worker's park) not passed, and capture on."""
+    if str(row.get("state") or "") != "opened" or not contact_missing(row) or market_off(row):
         return False
     deadline = _aware(row.get("buyer_action_expires_at")) if row.get("buyer_action_kind") is None else None
     if deadline is not None and deadline <= (now or datetime.now(timezone.utc)):
