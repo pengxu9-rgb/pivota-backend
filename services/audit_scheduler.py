@@ -63,6 +63,8 @@ Job registration happens at start-up time. Currently registers:
 - `a2a_rail_contact_purge` — cron at :03/:18/:33/:48: delete the buyer's email and address from A2A
   purchases opened more than 71 h ago (jobs/a2a_rail_contact_purge), whatever the rail's own dials.
   On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch.
+- `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
+  minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -286,6 +288,8 @@ _JOB_RUN_DEADLINES = {
     "a2a_rail_purchase_poll": 300,
     # At most 25 bounded UPDATEs of <= 200 rows each on one table; no outside call.
     "a2a_rail_contact_purge": 120,
+    # At most 20 bounded DELETEs of <= 500 rows each on one table; no outside call.
+    "login_otp_purge": 120,
 }
 
 
@@ -705,6 +709,21 @@ async def start_scheduler() -> None:
             "cron",
             minute="3,18,33,48",
             id="a2a_rail_contact_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Email login codes past their use, with their email and IP (jobs/login_otp_purge). On by default;
+        # LOGIN_OTP_PURGE_DISABLED (checked inside the job) is the off switch. Cron, not interval: a
+        # redeploy must not push the next run back.
+        from jobs.login_otp_purge import run_login_otp_purge
+        _add_job(
+            run_login_otp_purge,
+            "cron",
+            minute="7,22,37,52",
+            id="login_otp_purge",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=900,

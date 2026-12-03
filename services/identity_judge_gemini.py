@@ -1,7 +1,9 @@
 """A Gemini model as the matcher or the sceptic of the live judge (services/identity_live_judge.py).
 
-OFFLINE RUNS ONLY (scripts/ops/run_identity_judge_offline.py). Nothing on a request path imports
-this module, and the judge's rules stay in charge: vetoes run before any agent, the verifier drops
+GeminiAgent is for OFFLINE RUNS ONLY (scripts/ops/run_identity_judge_offline.py). The request
+path's async agent (services/identity_request_judge.AsyncGeminiAgent) reuses this module's request
+building, response reading and source rule, never GeminiAgent itself, its retries or its defaults.
+The judge's rules stay in charge: vetoes run before any agent, the verifier drops
 an answer that cites a field its input does not have, and grounding stops an agent from creating
 agreement the text does not show. A model can therefore hold a pair back or leave it at likely; it
 can never confirm a size, shade or price the listings do not state.
@@ -28,10 +30,11 @@ record and the run can be replayed by ReplayAgent and scored again without new c
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from services import identity_live_judge as lj
 from services.llm_fence import PRODUCT_DATA_FENCE
@@ -100,11 +103,65 @@ class TransportError(RuntimeError):
     """The call failed with a status worth retrying (429, 5xx) or timed out."""
 
 
+LINK_FIELDS = ("url", "image_url")
+
+
+#: Tracking parameters removed from a link before it goes to the vendor. Every other parameter
+#: stays, in its original order, spelling and separator (a Shopify image's ?v=, a page's ?variant=),
+#: so a link with none of these is sent byte for byte as the offline run scored it.
+TRACKING_PARAMS = frozenset({
+    "gclid", "fbclid", "msclkid", "srsltid", "ref", "_ga", "igshid", "yclid", "dclid", "ttclid",
+    "irclickid", "mkt_tok",
+    "_pos", "_sid", "_ss",  # Shopify's search and recommendation tracking
+    # our own affiliate sub-ID parameters, exactly as services/affiliate_subid.AFFILIATE_SUBID_PARAMS
+    # emits them (afftrack and aff_sub fall under the aff prefix too); compared lowercased
+    "u1", "clickref", "afftrack", "xcust", "aff_sub", "subid1",
+})
+TRACKING_PREFIXES = ("utm_", "aff", "mc_")
+_QUERY_SEPARATORS = re.compile(r"([&;])")
+
+
+def _tracking(segment: str) -> bool:
+    n = unquote_plus(segment.split("=", 1)[0]).lower()
+    return n in TRACKING_PARAMS or n.startswith(TRACKING_PREFIXES)
+
+
+def strip_link(value: Any) -> Any:
+    """A link without its fragment and without tracking parameters (TRACKING_PARAMS,
+    TRACKING_PREFIXES; names case-folded and percent-decoded; `&` and `;` both separate
+    parameters). The rest of the query is kept segment for segment with its own separator,
+    untouched, so a link with no fragment and no tracking parameter comes back unchanged. Not a
+    string: as is."""
+    if not isinstance(value, str):
+        return value
+    link = value.split("#", 1)[0]
+    if "?" not in link:
+        return link
+    base, query = link.split("?", 1)
+    parts = _QUERY_SEPARATORS.split(query)  # [segment, separator, segment, separator, ...]
+    segments = [("", parts[0])] + [(parts[i], parts[i + 1]) for i in range(1, len(parts), 2)]
+    kept = [(sep, seg) for sep, seg in segments if not _tracking(seg)]
+    if len(kept) == len(segments):
+        return link
+    kept = [(sep, seg) for sep, seg in kept if seg]
+    if not kept:
+        return base
+    return base + "?" + kept[0][1] + "".join(sep + seg for sep, seg in kept[1:])
+
+
+def vendor_sides(view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """The two listings as they are sent to the vendor: the citable fields (lj.agent_sides, in the
+    view's own key order), with url and image_url stripped of tracking parameters and fragment."""
+    return {s: {k: (strip_link(v) if k in LINK_FIELDS else v) for k, v in side.items()}
+            for s, side in lj.agent_sides(view).items()}
+
+
 def build_request(role: str, view: Mapping[str, Any], thinking: str) -> Dict[str, Any]:
-    """The generateContent body for one role on one pair."""
+    """The generateContent body for one role on one pair. Links go without tracking parameters or
+    fragment (vendor_sides), for the offline runs and the request path alike."""
     return {
         "systemInstruction": {"parts": [{"text": lj.role_instructions(role) + PRODUCT_DATA_FENCE.notice}]},
-        "contents": [{"role": "user", "parts": [{"text": PRODUCT_DATA_FENCE.fence_payload(lj.agent_sides(view))}]}],
+        "contents": [{"role": "user", "parts": [{"text": PRODUCT_DATA_FENCE.fence_payload(vendor_sides(view))}]}],
         "generationConfig": {
             "maxOutputTokens": MAX_OUTPUT_TOKENS,
             "thinkingConfig": {"thinkingLevel": thinking},
