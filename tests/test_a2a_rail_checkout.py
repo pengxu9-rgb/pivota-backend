@@ -2279,14 +2279,16 @@ async def test_a_padded_cryptogram_or_a_card_number_inside_an_order_id_never_rea
 
 
 def test_an_ordinary_order_id_is_not_card_or_cryptogram_shaped():
-    import uuid
-
     import random
     import string
 
     rng = random.Random(7)
     base62 = string.ascii_letters + string.digits
-    for order_id in ("1001", "ORD-12345", "112-1234567-1234567", str(uuid.uuid4()), uuid.uuid4().hex,
+    # Fixed uuids, never uuid.uuid4(): a random uuid hex can hold a 13-19 digit run that passes Luhn (CI on
+    # 2026-11-28 drew 6bede3723c8948778714933eb631027a, run 8948778714933), and the rule flags that on purpose
+    # (a match only costs the stored reference). These two hold no 13+ digit run at all.
+    for order_id in ("1001", "ORD-12345", "112-1234567-1234567",
+                     "0f8c3a5e-9b2d-4e71-a6c4-3d5e7f9b1a20", "0f8c3a5e9b2d4e71a6c43d5e7f9b1a20",
                      "pvt-ap_01234567.89abcdef.01234567", "SHOP-2026-ABCDEF", "48953700120034781234"):
         assert not worker._card_shaped(order_id), order_id
     # v6 (P2-H): modern alphanumeric ids are never taken for a cryptogram (the old rule held ~97% of them).
