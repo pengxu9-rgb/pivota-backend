@@ -2627,7 +2627,7 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     sibling, e.g. a summary card) shows an amount `confirm_card_refused` cannot verify against `ceiling`,
     or the relay stripped a credential from it (a value it scrubbed is unknown: the card echoed the token).
     A purchase in another currency than USD: any card that shows anything money-like is refused
-    (checkout_amounts.confirm_card_refused_outside_usd: no non-USD shape is measured)."""
+    (checkout_amounts.cards_refused_outside_usd: no non-USD shape is measured; the cards together are size-capped)."""
     if int(getattr(setup, "credential_fields_stripped", 0) or 0) > 0:
         return True
     if getattr(setup, "text_amounts_refused", False):
@@ -2637,7 +2637,7 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     if str(currency or "").upper() != "USD":
         if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling <= 0:
             return True  # no positive ceiling refuses, as in USD
-        return not cards or any(checkout_amounts.confirm_card_refused_outside_usd(card.data) for card in cards)
+        return checkout_amounts.cards_refused_outside_usd([card.data for card in cards])
     return not cards or any(confirm_card_refused(card.data, ceiling) for card in cards)
 
 
