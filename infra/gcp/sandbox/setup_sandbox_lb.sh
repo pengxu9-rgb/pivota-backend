@@ -57,10 +57,23 @@ for svc in gateway agenpaz; do
     || run g compute network-endpoint-groups create "$PREFIX-neg-$svc" \
          --region "$REGION" --network-endpoint-type=serverless --cloud-run-service="$svc"
   # No --protocol: a portName makes a backend service refuse a serverless NEG (setup_load_balancer.sh).
+  # No --timeout either: add-backend then refuses the serverless NEG ("Timeout sec is not supported
+  # for a backend service with Serverless network endpoint groups", step 6 on 2026-12-02). The
+  # request timeout is Cloud Run's own, set on each service at deploy.
   have g compute backend-services describe "$PREFIX-bes-$svc" --global \
     || run g compute backend-services create "$PREFIX-bes-$svc" --global \
-         --load-balancing-scheme=EXTERNAL_MANAGED --enable-logging --logging-sample-rate=1.0 --timeout=300
-  if ! grep -q . <<<"$(g compute backend-services describe "$PREFIX-bes-$svc" --global --format='value(backends[0].group)' 2>/dev/null)"; then
+         --load-balancing-scheme=EXTERNAL_MANAGED --enable-logging --logging-sample-rate=1.0
+  # A backend service left by a run that still passed --timeout cannot take the NEG. Stop and name
+  # the one delete; this script never deletes. 30 is the API's own default when none is passed.
+  bes_timeout=$(g compute backend-services describe "$PREFIX-bes-$svc" --global --format='value(timeoutSec)' 2>/dev/null || true)
+  bes_backend=$(g compute backend-services describe "$PREFIX-bes-$svc" --global --format='value(backends[0].group)' 2>/dev/null || true)
+  if [ -z "$bes_backend" ] && [ -n "$bes_timeout" ] && [ "$bes_timeout" != 30 ]; then
+    echo "refusing: $PREFIX-bes-$svc exists with timeoutSec=$bes_timeout and no backend; a serverless NEG cannot be added to it." >&2
+    echo "  delete it (its own go), then rerun this script:" >&2
+    echo "  $GCLOUD --project $SANDBOX_PROJECT compute backend-services delete $PREFIX-bes-$svc --global --quiet" >&2
+    exit 1
+  fi
+  if [ -z "$bes_backend" ]; then
     run g compute backend-services add-backend "$PREFIX-bes-$svc" --global \
       --network-endpoint-group="$PREFIX-neg-$svc" --network-endpoint-group-region="$REGION"
   fi
