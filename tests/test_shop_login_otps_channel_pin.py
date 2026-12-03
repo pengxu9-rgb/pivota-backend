@@ -43,7 +43,19 @@ _FILES = {
     "services/signin_attempt_limit.py": "the counted password guesses",
     "main.py": "metadata.create_all",
     "jobs/sandbox_catalog_copy.py": "the list of tables never copied",
+    "utils/login_otp.py": "says what otp_code holds",
+    "scripts/clear_stored_login_otps.py": "the one-off for rows stored before codes were tags",
 }
+
+#: The statements that go by the SHAPE of the stored value and not by channel, each by name. Nothing else may.
+_BY_SHAPE = {
+    ("db/accounts.py", "_DELETE_EXPIRED_LOGIN_OTPS_SQL"): "the purge: any tagged row past its use, whatever its channel",
+    ("db/accounts.py", "_DELETE_EXPIRED_LOGIN_OTPS_SQL_SQLITE"): "the same on SQLite",
+    ("scripts/clear_stored_login_otps.py", "_COUNT_SQL"): "the one-off's counts: untagged rows",
+    ("scripts/clear_stored_login_otps.py", "_PICK"): "the one-off's pick: untagged rows",
+    ("scripts/clear_stored_login_otps.py", "_DELETE_SQL"): "the one-off's delete: untagged rows",
+}
+_SHAPE = re.compile(r"\botp_code\s+(?:NOT\s+)?LIKE\s+:tag\b", re.I)
 
 
 def _text(node: ast.AST):
@@ -80,11 +92,26 @@ def _folded(node: ast.AST):
     return None
 
 
-def problems(source: str, *, defines: bool = False, lists: bool = False) -> list[str]:
+def _statements(source: str, names: set[str]) -> dict[str, ast.AST]:
+    """The module-level assignments of those names."""
+    return {t.id: node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
+            for t in node.targets if isinstance(t, ast.Name) and t.id in names}
+
+
+def problems(source: str, *, defines: bool = False, lists: bool = False,
+             by_shape: frozenset[str] = frozenset()) -> list[str]:
     """`defines`: the one file where the table is made, as Table("shop_login_otps", ...). `lists`: the file that names
-    it in a set of table names."""
+    it in a set of table names. `by_shape`: the statements of this file listed in _BY_SHAPE."""
     tree, found = ast.parse(source), []
     skip = _docstrings(tree)
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in by_shape for t in node.targets):
+            text = _text(node.value) or ""
+            if not _USE.search(text) or not _SHAPE.search(text):
+                found.append(f"{node.targets[0].id} is listed as going by shape and does not")
+            elif _LOOSE.search(text):
+                found.append(f"a filter that can be got around: {' '.join(text.split())[:80]}")
+            skip.update(id(part) for part in ast.walk(node))
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr):
             skip.update(id(part) for part in node.values)  # its own text; what it formats in is read by itself
@@ -162,8 +189,34 @@ def _sources():
 def test_every_statement_names_its_channel():
     seen = dict(_sources())
     assert set(seen) == set(_FILES), "a new file uses shop_login_otps: check its channel, then name it in _FILES"
+    by_shape = {name: frozenset(n for f, n in _BY_SHAPE if f == name) for name in seen}
     assert {name: found for name, text in seen.items() if (found := problems(
-        text, defines=name == "db/accounts.py", lists=name == "jobs/sandbox_catalog_copy.py"))} == {}
+        text, defines=name == "db/accounts.py", lists=name == "jobs/sandbox_catalog_copy.py",
+        by_shape=by_shape[name]))} == {}
+
+
+def test_the_statements_that_go_by_shape_exist_and_are_all_of_them():
+    seen = dict(_sources())
+    for name in {f for f, _ in _BY_SHAPE}:
+        listed = {n for f, n in _BY_SHAPE if f == name}
+        assert set(_statements(seen[name], listed)) == listed
+        # without the list, exactly these are refused
+        assert len([p for p in problems(seen[name], defines=name == "db/accounts.py") if "naming a channel" in p]) == len(listed)
+
+
+@pytest.mark.parametrize("source", [
+    'X = "DELETE FROM shop_login_otps WHERE id = :id"',                                 # listed, but not by shape
+    'X = "SELECT 1"',                                                                   # listed, but not on the table
+    'Y = "DELETE FROM shop_login_otps WHERE otp_code LIKE :tag"',                       # by shape, but not listed
+    'def f():\n    X = "DELETE FROM shop_login_otps WHERE otp_code LIKE :tag"',         # only module-level names count
+    'X = "DELETE FROM shop_login_otps WHERE otp_code LIKE :tag OR TRUE"',               # listed, and loosened
+])
+def test_the_list_lets_through_only_what_it_names(source):
+    assert problems(source, by_shape=frozenset({"X"}))
+
+
+def test_the_list_lets_through_what_it_names():
+    assert problems('X = "DELETE FROM shop_login_otps WHERE otp_code LIKE :tag"', by_shape=frozenset({"X"})) == []
 
 
 def test_codes_are_inserted_in_one_place():
