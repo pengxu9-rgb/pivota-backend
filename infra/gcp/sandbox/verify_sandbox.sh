@@ -81,7 +81,7 @@ if want iam; then
   else
     bad "org-wide resource-level policies NOT verified (Cloud Asset search failed or is not enabled)"
   fi
-  for repo in pivota pivota-gateway; do
+  for repo in pivota; do   # the only image repo today (bootstrap_sandbox.sh phase iam says why)
     judge "$SHARED_PROJECT/$repo registry" registry-policy < <("$GCLOUD" artifacts repositories get-iam-policy "$repo" --location "$REGION" --project "$SHARED_PROJECT" --format=json 2>/dev/null)
   done
   owners=(); IFS=, read -r -a _o <<<"${SANDBOX_ALLOWED_OWNERS:-}"; for o in ${_o[@]+"${_o[@]}"}; do [ -n "$o" ] && owners+=(--allowed-owner "$o"); done

@@ -4,7 +4,7 @@
 #
 # THE SANDBOX IS ITS OWN GCP PROJECT (owner decision, 2026-11-25). Nothing here may name
 # pivota-prod or pivota-staging as a target. The only cross-project bindings the sandbox gets are:
-#   - read of the shared image registry (pivota-shared/pivota and pivota-shared/pivota-gateway)
+#   - read of the shared image registry (pivota-shared/pivota; the only gateway/backend image repo today)
 #   - ONE prod service account allowed to CREATE objects in the sandbox's catalog drop bucket
 #     (setup_catalog_drop.sh, its own step and its own go)
 # and verify_sandbox.sh checks that no other binding exists in either direction.

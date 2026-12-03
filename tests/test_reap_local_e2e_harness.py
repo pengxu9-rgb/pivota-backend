@@ -142,7 +142,7 @@ def test_seed_refuses_a_remote_database_before_touching_the_state_dir(tmp_path, 
     sentinel = state / "local.db"
     sentinel.write_text("keep me")
     code = H.main(["seed", "--reset", "--state-dir", str(state),
-                   "--database-url", "postgresql://10.25.0.2/pivota"])
+                   "--database-url", "postgresql://192.0.2.25/pivota"])
     assert code == 2
     assert "REFUSED" in capsys.readouterr().out
     assert sentinel.read_text() == "keep me"
@@ -167,7 +167,7 @@ def test_prepare_process_refuses_before_it_mutates_the_environment(tmp_path):
     fixture turns into a different exception)."""
     args = _args("poll", "--state-dir", str(tmp_path))
     with pytest.raises(H.HarnessRefused):
-        H._prepare_process(args, "postgresql://10.25.0.2/pivota", H.DEFAULT_REAP_BASE_URL, None)
+        H._prepare_process(args, "postgresql://192.0.2.25/pivota", H.DEFAULT_REAP_BASE_URL, None)
     with pytest.raises(H.HarnessRefused):
         H._prepare_process(args, "sqlite:///x.db", "https://api.reap.global", None)
 
@@ -180,7 +180,7 @@ def remote_binding(monkeypatch):
     """`db.database` bound to a remote URL, and every write on it forbidden."""
     import db.database as dbmod
 
-    monkeypatch.setattr(dbmod, "DATABASE_URL", "postgresql://pivota:pw@10.25.0.2/pivota")
+    monkeypatch.setattr(dbmod, "DATABASE_URL", "postgresql://pivota:pw@192.0.2.25/pivota")
 
     async def _no_write(*a, **k):
         raise AssertionError("a harness writer wrote before refusing a remote binding")
@@ -282,7 +282,7 @@ def test_serve_never_holds_the_real_key(seeded, tmp_path, monkeypatch):
     assert argv[argv.index("--host") + 1] == "127.0.0.1"
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.5", "::", "example.com"])
+@pytest.mark.parametrize("host", ["0.0.0.0", "203.0.113.11", "::", "example.com"])
 def test_serve_binds_loopback_only(seeded, host):
     state_dir, _, _ = seeded
     with pytest.raises(H.HarnessRefused, match="loopback"):
@@ -293,13 +293,13 @@ def test_serve_binds_loopback_only(seeded, host):
 
 
 HOSTILE_PARENT = {
-    "PGHOSTADDR": "10.25.0.2",
+    "PGHOSTADDR": "192.0.2.25",
     "PGSERVICE": "prod",
-    "PGHOST": "10.25.0.2",
+    "PGHOST": "192.0.2.25",
     "PGPASSFILE": "/etc/prod.pgpass",
     "PGSSLMODE": "disable",
-    "DATABASE_URL": "postgresql://pivota:pw@10.25.0.2/pivota",
-    "REDIS_URL": "redis://10.0.0.3:6379",
+    "DATABASE_URL": "postgresql://pivota:pw@192.0.2.25/pivota",
+    "REDIS_URL": "redis://203.0.113.12:6379",
     "K_SERVICE": "pivota-backend",
     "CLOUD_RUN_JOB": "pivota-job",
     "SENTRY_DSN": "https://key@sentry.example/1",

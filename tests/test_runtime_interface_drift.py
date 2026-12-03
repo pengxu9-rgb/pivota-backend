@@ -76,6 +76,8 @@ def test_backend_health_surfaces_runtime_drift_contract() -> None:
     assert runtime_contracts["agent_governance"]["compat_mode"] == "keyword_fail_closed"
     assert runtime_contracts["agent_governance"]["record_response_present"] is True
     assert all(item["mounted"] for item in runtime_contracts["canonical_mutating_routes"].values())
+    # The agent admission's cached attestation: never a database read, null before its first use in a process.
+    assert set(runtime_contracts["seller_admission_record"]) == {"attested", "failed", "age_seconds"}
     assert build["service"] == "pivota-backend"
     assert {"git", "railway", "version"} <= set(build.keys())
     assert version["service"] == "pivota-backend"
