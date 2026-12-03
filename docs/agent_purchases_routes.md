@@ -769,8 +769,8 @@ confirm (the same key with another body: our own bug) is held and never looked u
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
    its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
-   a row NO command ends, in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
-   reported money moving (`money_result_seen`). Nothing below applies to it: nobody
+   a row NO command ends (one exception, told by its line: a held card request, `close-held-wait` below), in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
+   reported money moving (`money_result_seen`). Nothing else below applies to it: nobody
    edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
    **That it is not in `paying` does not say that there is no order:** our confirm never went out, but a relay's setup may have
    carried the token and the contact to the provider, which may have checked out; and a buyer who approves at the provider after the
@@ -787,6 +787,8 @@ confirm (the same key with another body: our own bug) is held and never looked u
    write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed
    before the line leaves none, and no later look writes it: killed before the write, the client's own `a money-result card came
    back` ERROR is all there is; killed between the write and the line, `list-held` shows the row.
+   A hold's write that is stuck on a dead connection keeps its pool slot until the operating system gives that connection up: the
+   runner's clean-up of a cut run reaches the run's own connection, not this one.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job
@@ -865,6 +867,43 @@ the row's pending write and code are the only record of what may have happened a
 The buyer learns the outcome from a fresh read: the agent's `get_order` in the chat (the purchase body,
 `state` `failed` with `last_error_code` `operator_confirmed_not_charged`), never from the old link.
 
+### A held card request (`close-held-wait`)
+
+A purchase waiting for the card step's terms, accepted, whose one card request left no recorded answer (its worker died, or the
+write of the answer failed) is held in `needs_payment_method` with the code `...:outcome_unknown:worker_error` and the request
+(`payment.method-add#submit`) still pending. A row whose pending write is a bound card's (`payment.method-add-required-card#bound`)
+is not this close's: a card came back, and a person decides. It stays open until a human ends it. It has no card, token, order or checkout, and the worker never reads, resends
+or ends it. After the provider confirms **in writing** that nothing was authorized, nothing was charged and no order was placed
+for that request:
+
+       python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_...        # the fence, and conversation_prefix to ask with
+       python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_... \
+           --evidence-reference <opaque handle> --evidence-file-sha256 <sha256 of the statement file> \
+           --evidence-observed-at <when it was sent, ISO with offset> \
+           --provider-reference-kind conversation_id --provider-reference <value> \
+           --attest-no-authorization --attest-no-charge --attest-no-merchant-order
+       # then, with the fence the preview printed:
+           ... --apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code <code> \
+           --expected-state-entered-at <iso> --expected-pending-write <w> --expected-pending-write-at <iso>
+
+It ends `failed` / `operator_confirmed_not_charged` (the buyer is told they weren't charged), so **without the statement there is
+no close**, however old the row. The statement must name the conversation the request went out in (it starts with
+`pvt-<purchase id>-`; our reference for the buyer is refused, since it is the same for every purchase of one agent and user),
+be sent at least an hour after the request, and be at most 7 days old. It
+is off unless `A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED` is on in the one-off's own env, needs `A2A_RAIL_BASE_URL` (the evidence
+is recorded against that provider), and never calls the provider. **The record** is a row in
+`a2a_rail_held_wait_close_audit` (migration 308, append-only), written in ONE statement with the transition: the fence, the
+operator's handle (never an email), the evidence reference, the statement file's sha256, the evidence digest, the times and
+the attestations; never the statement's text, the buyer's contact, the member id or the provider reference. The statement's
+file hash and its reference are each UNIQUE there, so **one statement closes one wait** (a second use is refused
+`evidence_already_used`, and neither row changes). A re-run after a lost answer with the same evidence and operator answers
+`already_resolved`. The evidence reference is an opaque handle for the statement: never the conversation id (`pvt-...`), the
+buyer's member id (`pvm_...`) or the provider reference (`evidence_reference_names_the_conversation_or_the_buyer`; 308 has the
+same CHECK). A record for a row that is still held (`record_without_close`: the two statements of the test arm were cut between
+them) is refused on every re-run: stop, write nothing by hand, and tell the controller. 308 has no startup heal: until its gated one-off has applied it, the apply refuses
+(`held_wait_close_audit_not_ready`). Keep the statement file. A production one-off, like the others: the gate, one at a time,
+the owner's go.
+
 ### A provider-confirmed decline (`close-declined`)
 
 **The hold.** The worker writes `checkout_payment_reached_declined` for exactly one answer: status
@@ -926,7 +965,7 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
   worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
   line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
   buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
-  lists both, with `ended_by`: no command ends them. The line is written after the hold; one that ends `unconfirmed`, or whose
+  lists both, with `ended_by`: no command ends them, but a wait held on its card request (`close-held-wait`, above). The line is written after the hold; one that ends `unconfirmed`, or whose
   purchase the list does not show, is looked at at once (step 1 of the operator path). The policy's
   text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
   `list-held` is the check that the alert works.
