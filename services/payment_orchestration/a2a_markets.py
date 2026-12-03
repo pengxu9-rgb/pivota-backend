@@ -74,6 +74,19 @@ def enabled_markets() -> FrozenSet[str]:
     return frozenset(code for code in codes if code in MARKETS)
 
 
+def markets_setting_readable() -> bool:
+    """Whether `A2A_RAIL_MARKETS` can be read as intended: unset or blank (the US only), or a list whose every entry
+    is a market in `MARKETS`. A value naming no market, or any code outside the table ("USA", "US;CA", ",", "GB",
+    "US,GB"), is NOT readable: what was meant cannot be told. The door still refuses new purchases by
+    `enabled_markets`; only an ending that would be permanent (a2a_shipping_address.market_off) waits for a
+    readable value."""
+    raw = os.getenv(MARKETS_ENV)
+    if raw is None or not raw.strip():
+        return True
+    codes = [part.strip().upper() for part in raw.split(",")]
+    return bool(codes) and all(code in MARKETS for code in codes)
+
+
 def currency_for(market: Any) -> Optional[str]:
     """The market's currency (the market registry's), or None for a market not in `MARKETS`."""
     code = str(market or "").strip().upper()

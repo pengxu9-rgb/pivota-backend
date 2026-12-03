@@ -25,6 +25,7 @@ import db.reap_agentic_ledger as reap_ledger  # noqa: E402
 import jobs.purchase_rail_scorecard as scorecard  # noqa: E402
 import routes.agent_commerce_reap as reap_routes  # noqa: E402
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm")
 
@@ -151,8 +152,9 @@ def test_a_code_is_named_by_its_first_segment_and_a_detail_is_never_echoed():
     assert _group(report, "a2a")["ended_by"] == {
         "failed:checkout_confirm_refused": 1, "failed:other": 1, "failed:token_refused": 1, "refused:other": 1}
     text = json.dumps(report)
-    for leaked in ("ConnectTimeout", "10.0.0.9", "Not A Token", "step 3", "Has Spaces", "422"):
+    for leaked in ("ConnectTimeout", "10.0.0.9", "Not A Token", "step 3", "Has Spaces"):
         assert leaked not in text
+    assert not says_number(text, "422")
 
 
 def test_what_waits_for_a_person_on_the_token_rail_is_held_and_named_by_its_hold_code():
@@ -412,8 +414,9 @@ async def test_the_output_names_no_buyer_agent_purchase_or_link():
     out = io.StringIO()
     assert await scorecard.run([], out=out) == scorecard.EXIT_OK
     text = out.getvalue()
-    for secret in (EMAIL, STREET, ALICE, AGENT, rp, ap, "pivota_click_id", "bref_one", "4250", "4650", "Glow Serum"):
+    for secret in (EMAIL, STREET, ALICE, AGENT, rp, ap, "pivota_click_id", "bref_one", "Glow Serum"):
         assert secret not in text, secret
+    assert not says_number(text, "4250") and not says_number(text, "4650")
 
 
 async def test_the_job_writes_nothing(monkeypatch):

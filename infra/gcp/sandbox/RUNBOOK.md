@@ -181,11 +181,14 @@ APPLY=1 infra/gcp/sandbox/bootstrap_sandbox.sh iam
 `verify_sandbox.sh iam`. In prod, staging and shared it reads the project policy AND, through
 Cloud Asset search, every resource-level policy (buckets, secrets, repos, ...). None may name a
 sandbox principal: its own service accounts, its service agents (`service-<N>@...`), its default
-Compute SA or its Cloud Build SA. The one allowance is `artifactregistry.reader` on the two image
-repos in pivota-shared. In the sandbox's own policy, nothing may be public, there is no
+Compute SA or its Cloud Build SA. The one allowance is `artifactregistry.reader` on the image repo
+`pivota` in pivota-shared, the only one there (`pivota-gateway` was never created; if
+`infra/gcp/setup_gateway_image_build_identity.sh` creates it later, it copies `pivota`'s readers,
+the sandbox's included, and reader there is allowed too). In the sandbox's own policy, nothing may be public, there is no
 project-wide secret access, no service account holds editor/owner (this phase removes the default
 Compute SA's automatic editor; Google's APIs agent `<N>@cloudservices` keeps its own by design),
-and no other project's service account appears. A failed or disabled Asset search FAILS the
+and no other project's service account appears. The project's own policy is judged by that
+project-policy check (with `SANDBOX_ALLOWED_OWNERS`), not again by the resource-level scan. A failed or disabled Asset search FAILS the
 check rather than passing it. Prerequisite: the Cloud Asset API must be usable for those scopes;
 enabling it anywhere in prod is its own controller step. Then `verify_sandbox.sh secrets`: each
 secret's policy is exactly secretAccessor for the service accounts its lists name
@@ -193,7 +196,7 @@ secret's policy is exactly secretAccessor for the service accounts its lists nam
 **Rollback:** delete the 6 SAs in the sandbox project (`gcloud --project "$SANDBOX_PROJECT" iam service-accounts delete <email> --quiet`),
 then remove their registry grants in pivota-shared:
 ```bash
-for repo in pivota pivota-gateway; do for m in $(gcloud artifacts repositories get-iam-policy $repo --location us-west1 --project pivota-shared --format=json | P="$SANDBOX_PROJECT" python3 -c 'import json,os,sys; p=os.environ["P"]; [print(m) for b in json.load(sys.stdin).get("bindings",[]) for m in b["members"] if m.endswith("@"+p+".iam.gserviceaccount.com") or "service-<SANDBOX_PROJECT_NUMBER>@serverless-robot-prod" in m]'); do
+for repo in pivota; do for m in $(gcloud artifacts repositories get-iam-policy $repo --location us-west1 --project pivota-shared --format=json | P="$SANDBOX_PROJECT" python3 -c 'import json,os,sys; p=os.environ["P"]; [print(m) for b in json.load(sys.stdin).get("bindings",[]) for m in b["members"] if m.endswith("@"+p+".iam.gserviceaccount.com") or "service-<SANDBOX_PROJECT_NUMBER>@serverless-robot-prod" in m]'); do
   gcloud artifacts repositories remove-iam-policy-binding $repo --location us-west1 --project pivota-shared --member="$m" --role=roles/artifactregistry.reader --quiet; done; done
 ```
 

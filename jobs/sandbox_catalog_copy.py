@@ -270,6 +270,8 @@ NEVER_COPY_TABLES = frozenset({
     "shop_users", "shop_user_memberships", "shop_login_otps", "reap_agentic_buyer_refs",
     "reap_agentic_purchases", "agent_purchase_consents", "agent_purchase_ledger", "agent_purchase_events",
     "a2a_rail_ledger", "merchant_psps", "commissions", "users", "employees",
+    # An operator's close of a held card request: who closed which purchase, on what evidence (migration 308).
+    "a2a_rail_held_wait_close_audit",
 })
 _NEVER_COPY_NAME = re.compile(
     r"(^|_)(agents|api_keys?|keys|secrets?|tokens?|credentials?|auth|issuers?|buyers?|orders?|consents?|"

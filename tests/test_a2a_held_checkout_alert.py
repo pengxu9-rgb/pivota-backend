@@ -58,6 +58,7 @@ def test_the_filter_matches_only_the_hold_line_on_the_worker(source):
     log_filter = _filter(source, "A2A_CHECKOUT_HELD_FILTER")
     line = "a2a_rail_worker: checkout held for a human purchase=ap_x code=checkout_payment_reached_declined"
     assert matches(log_filter, _entry(line))
+    assert matches(log_filter, _entry(line + " unconfirmed"))  # a hold that may not have been written: looked at at once
     assert not matches(log_filter, _entry(line, service="web"))
     assert not matches(log_filter, _entry(line, resource_type="cloud_run_job"))
     # The poll job's per-tick summary counts held rows on EVERY tick (a re-tick is not a new hold).
@@ -84,7 +85,8 @@ def test_the_policy_text_is_the_runbook_and_carries_no_id_or_secret():
                  "within one business day", "never more than 7 days", "at least 1 hour after the hold",
                  "no authorization was approved or captured", "no order exists at the merchant",
                  "Never re-run an apply", "A2A_RAIL_OPERATOR_CLOSE_DECLINED_ENABLED is set only in that one-off",
-                 "resolve-held refuses every payment-reached hold", "docs/agent_purchases_routes.md"):
+                 "resolve-held refuses every payment-reached hold", "A line that ends unconfirmed, or a purchase the list does not show",
+                 "Look at that purchase at once", "turn the token dial off first", "docs/agent_purchases_routes.md"):
         assert must in doc, must
     assert not re.search(r"\b(ap|pp|rp)_[0-9a-f]{8,}", doc), "no purchase id"
     for secret in ("API_KEY", "CONTEXT_SECRET", "DATABASE_URL", "agent-dev", "http"):

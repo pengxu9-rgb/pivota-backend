@@ -27,6 +27,9 @@ from fastapi.testclient import TestClient
 
 from routes import auth
 from utils.auth import create_access_token
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 EMAIL = "victim@example.com"
 

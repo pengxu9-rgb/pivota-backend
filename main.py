@@ -279,6 +279,9 @@ from routes.admin_merchant_canonicalize import router as admin_merchant_canonica
 from routes.admin_merchant_reset import router as admin_merchant_reset_router
 from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
 from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
+from routes.admin_seller_hold_clear import SellerHoldClearDarkMiddleware, router as admin_seller_hold_clear_router
+from routes.internal_seller_admission import SellerLiveAdmissionDarkMiddleware, router as internal_seller_admission_router
+from services.seller_admission.agent_admission import attestation_payload as seller_admission_attestation_payload
 from routes.admin_shopify_health import router as admin_shopify_health_router
 from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
 from routes.admin_amazon_orders import router as admin_amazon_orders_router
@@ -413,6 +416,7 @@ from routes.store_audit_public_intake import claim_router as store_audit_claim_r
 from routes.store_readiness import router as store_readiness_router
 from routes.agent_internal_products import router as agent_internal_products_router
 from routes.agent_internal_decision_slates import router as agent_internal_decision_slates_router
+from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
@@ -472,6 +476,7 @@ from config.platform import (
     service_name as platform_service_name,
 )
 from config.sandbox_guard import enforce_sandbox_guard
+from utils.login_otp import refuse_fixed_code_in_production
 from config.settings import settings
 from services.agent_governance import agent_governance, governance_runtime_contract
 
@@ -615,6 +620,9 @@ def _runtime_build_payload() -> dict:
 app.add_middleware(RegistryDarkMiddleware)
 # The same for the ADR-033 seller exclusion routes while SELLER_EXCLUSION_WRITE is off (routes/admin_seller_exclusions.py).
 app.add_middleware(SellerExclusionsDarkMiddleware)
+# And for ADR-033's seller clear and agent admission routes while their dials are off (routes/dark_prefix.py).
+app.add_middleware(SellerHoldClearDarkMiddleware)
+app.add_middleware(SellerLiveAdmissionDarkMiddleware)
 
 @app.middleware("http")
 async def add_service_version_headers(request: Request, call_next):
@@ -724,6 +732,7 @@ def _settings_contract_payload() -> dict:
 def _runtime_contracts_payload() -> dict:
     return {
         "agent_governance": governance_runtime_contract(agent_governance),
+        "seller_admission_record": seller_admission_attestation_payload(),
         "canonical_mutating_routes": {
             "agent_v1_orders_create": {
                 "path": "/agent/v1/orders/create",
@@ -1248,6 +1257,8 @@ app.include_router(admin_merchant_canonicalize_router)  # Admin merchant canonic
 app.include_router(admin_merchant_reset_router)  # Admin merchant reset
 app.include_router(admin_merchant_is_test_router)  # Admin merchant is_test fact (staff set/clear + audit)
 app.include_router(admin_seller_exclusions_router)  # ADR-033 seller exclusions (dark: SELLER_EXCLUSION_WRITE)
+app.include_router(admin_seller_hold_clear_router)  # ADR-033: a person clears a whole seller (dark: SELLER_HOLD_CLEAR_WRITE)
+app.include_router(internal_seller_admission_router)  # ADR-033 Am1 agent admission, service caller only (dark: SELLER_ADMISSION_AGENT)
 app.include_router(admin_shopify_health_router)  # Admin Shopify health check
 if settings.enable_amazon_sp_api:
     app.include_router(admin_amazon_oauth_router)  # Amazon SP-API OAuth (admin-only)
@@ -1492,6 +1503,10 @@ app.include_router(store_audit_claim_router)  # AUTHENTICATED claim of an anonym
 app.include_router(store_readiness_router)  # Merchant-triggered storefront journey: search -> PDP -> cart -> address -> checkout
 app.include_router(agent_internal_products_router)  # Thin internal search primitive (/agent/internal/products/search)
 app.include_router(agent_internal_decision_slates_router)  # Gateway-served slates into the decision ledger (/agent/internal/decision-slates)
+# POST /internal/identity/v1/judge: the same-product judge (vetoes, then a matcher and a sceptic on two
+# models) the gateway calls during get_offers. Service callers only. 404 {"error": "judge_off"} unless
+# IDENTITY_REQUEST_JUDGE is shadow or on, read per call (ADR-032 Amendments 1 and 2).
+app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
@@ -2211,6 +2226,8 @@ async def app_lifespan(_app: FastAPI):
     # move real money, fetch a store's site or reach prod (config/sandbox_guard.py). A no-op that
     # reads nothing else in every other environment. Web and worker both boot through here.
     enforce_sandbox_guard()
+    # Production refuses DEV_MODE (utils/login_otp.py).
+    refuse_fixed_code_in_production()
     # Again, idempotently: a deployment that hands uvicorn its own
     # `--log-config` reconfigures logging AFTER this module was imported, and
     # `dictConfig` on a named logger drops handlers. It does not drop filters,
@@ -2283,6 +2300,11 @@ async def app_lifespan(_app: FastAPI):
             group_shadow_armer.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await group_shadow_armer
+        # The request-path identity judge's shared httpx client (services/identity_request_judge).
+        with suppress(asyncio.CancelledError, Exception):
+            from services.identity_request_judge import aclose_shared_clients
+
+            await aclose_shared_clients()
         # ORDER IS LOAD-BEARING, and it was the wrong way round.
         #
         # `shutdown()` is `database.disconnect()`, which closes the asyncpg pool.

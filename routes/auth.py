@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from textwrap import dedent
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, field_validator
 
@@ -44,6 +44,10 @@ from utils.database_readiness import (
     database_unavailable_http_exception,
     ensure_database_ready,
 )
+from services.signin_guard import sign_in_guarded, too_many, unavailable, unencodable
+from services import signin_attempt_limit
+from utils.edge_client_ip import edge_client_ip
+from utils.password_check import Busy, bcrypt_check, encodable, hash_in_thread, password_slot
 from utils.transient_errors import is_asyncpg_busy_error
 
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
@@ -737,7 +741,7 @@ async def _sync_employee_auth_user(
     merchant/agent row would become staff while still opening with the
     merchant/agent's own password. Returns False when it refuses.
     """
-    password_hash = hash_password(plain_password) if plain_password else None
+    password_hash = await hash_in_thread(plain_password) if plain_password else None
     values = {
         "email": _normalize_email(employee["email"]),
         "password_hash": password_hash,
@@ -1037,6 +1041,7 @@ def _send_reset_password_email(email: str, reset_link: str) -> None:
 async def register(
     data: RegisterRequest,
     caller: Optional[Dict[str, Any]] = Depends(_optional_current_user),
+    request: Request = None,
 ):
     """
     Register a new user
@@ -1068,8 +1073,14 @@ async def register(
                 detail=EMAIL_ALREADY_REGISTERED_DETAIL,
             )
         
-        # Hash password
-        password_hash = hash_password(data.password)
+        # Hash password: off the event loop, and only so many at once for one address.
+        if not encodable(data.password):
+            raise unencodable()
+        try:
+            async with password_slot(edge_client_ip(request) if request else "unknown"):
+                password_hash = await hash_in_thread(data.password)
+        except Busy:
+            raise unavailable()
         
         # Insert user
         query = """
@@ -1119,7 +1130,7 @@ async def register(
         )
 
 @router.post("/login", response_model=LoginResponse)
-async def login(data: LoginRequest):
+async def login_limited(data: LoginRequest, request: Request):
     """
     Login with email and password
     
@@ -1128,6 +1139,14 @@ async def login(data: LoginRequest):
     
     Returns JWT token and user information
     """
+    await _ensure_auth_database_ready()
+    return await sign_in_guarded(
+        request, account=_normalize_email(data.email), password=data.password,
+        sign_in=lambda attempt: login(data, attempt))
+
+
+async def login(data: LoginRequest, attempt=None):
+    """The sign-in itself, uncounted: login_limited is the route. Two bcrypts for every address, real or not."""
     try:
         await _ensure_auth_database_ready()
         normalized_email = _normalize_email(data.email)
@@ -1149,7 +1168,11 @@ async def login(data: LoginRequest):
             LIMIT 1
         """
         user = _record_to_dict(await _auth_fetch_one(query, {"email": normalized_email}))
-        
+
+        # Compared before anything is decided, so an unknown address costs what a known one does.
+        verified_with_user_password = await bcrypt_check(
+            data.password, (user or {}).get("password_hash"), verify_password)
+
         if not user and not employee_identity:
             legacy_response = await _legacy_employee_login_response(normalized_email, data.password)
             if legacy_response is not None and not requested_portal:
@@ -1161,9 +1184,6 @@ async def login(data: LoginRequest):
 
         user_role = (user.get("role") if user else "") or ""
         user_role = user_role.strip().lower()
-        verified_with_user_password = bool(
-            user and verify_password(data.password, user.get("password_hash") or "")
-        )
         verified_with_employee_password = (
             bool(employee_identity)
             and not verified_with_user_password
@@ -1178,6 +1198,8 @@ async def login(data: LoginRequest):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email or password"
             )
+
+        signin_attempt_limit.proven(attempt)
 
         # An employees row is matched by email alone. When the users row at that
         # address belongs to another portal (a merchant can move its login email
@@ -1574,10 +1596,18 @@ class ResetPasswordRequest(BaseModel):
 
 
 @router.post("/change-password", response_model=MessageResponse)
-async def change_password(
+async def change_password_limited(
+    request: Request,
     data: ChangePasswordRequest,
     current_user: dict = Depends(get_current_user)
 ):
+    """Change the signed-in user's password. See change_password()."""
+    if not encodable(data.current_password, data.new_password):
+        raise unencodable()
+    return await change_password(data, current_user, address=edge_client_ip(request))
+
+
+async def change_password(data: ChangePasswordRequest, current_user: dict, address: str = "unknown"):
     """
     Change password for authenticated user
     Requires current password for verification
@@ -1602,11 +1632,24 @@ async def change_password(
         user = rows[0]
         
         # Verify current password
-        if not verify_password(data.current_password, user["password_hash"]):
+        # Counted under the account, with a limit of its own.
+        async def lookup():
+            return user["password_hash"], True
+
+        try:
+            right = await signin_attempt_limit.check_password(
+                signin_attempt_limit.PASSWORD_SET, account=_normalize_email(user["email"]),
+                address=address, password=data.current_password, lookup=lookup)
+        except signin_attempt_limit.TooManyAttempts:
+            raise too_many()
+        except Exception as exc:
+            logger.warning("[Auth] change-password refused: error_type=%s", type(exc).__name__)
+            raise unavailable()
+        if not right:
             raise HTTPException(status_code=400, detail="Current password is incorrect")
         
         # Hash new password
-        new_password_hash = hash_password(data.new_password)
+        new_password_hash = await hash_in_thread(data.new_password)
         
         # Update password
         await database.execute(
@@ -1978,7 +2021,7 @@ async def reset_password(data: ResetPasswordRequest):
                 )
 
         # Hash new password
-        new_password_hash = hash_password(data.new_password)
+        new_password_hash = await hash_in_thread(data.new_password)
         
         # Update user password
         # Every row at this address, in any case: the link went to this mailbox, so
@@ -2016,6 +2059,9 @@ async def reset_password(data: ResetPasswordRequest):
             "UPDATE password_reset_tokens SET used = TRUE WHERE token = :token",
             {"token": data.token}
         )
+
+        # The token is used: earlier failures stop counting against this account.
+        await signin_attempt_limit.clear_account(_normalize_email(token_record["user_email"]))
 
         await _link_tenants_after_mailbox_proof(token_record["user_email"], token_portal)
         

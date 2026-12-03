@@ -10,6 +10,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from routes import auth_routes as auth_routes_module
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 DEMO_ADMIN_CREDENTIALS = [
     ("employee@pivota.com", "Admin123!"),
