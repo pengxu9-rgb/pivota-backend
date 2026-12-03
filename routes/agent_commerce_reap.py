@@ -289,6 +289,10 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
 
         content["purchase_id"] = existing
         content["rail"] = next((r for prefix, r in RAIL_ID_PREFIX.items() if existing.startswith(prefix)), None)
+    markets = getattr(exc, "markets", None)
+    if reason == "shipping_country_unsupported" and isinstance(markets, tuple) and markets:
+        # Set only by the A2A door, from `a2a_markets.enabled_markets()`: the markets switched on (our codes).
+        content["markets"] = list(markets)
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
         content=content,
