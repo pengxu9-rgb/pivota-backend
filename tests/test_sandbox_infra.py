@@ -241,7 +241,7 @@ def test_render_refuses_a_web_url_that_is_not_a_sandbox_run_app_url(tmp_path):
     assert rc == 2
 
 
-@pytest.mark.parametrize("project", ["pivota-prod", "PIVOTA-SANDBOX", "388293626878", "pivota-staging-sbx", ""])
+@pytest.mark.parametrize("project", ["pivota-prod", "PIVOTA-SANDBOX", "987654321098", "pivota-staging-sbx", ""])
 def test_render_refuses_a_sandbox_project_that_is_not_one(tmp_path, project):
     rc = check_profile.main(["--render", str(tmp_path / "o"), "--web-url", WEB_URL,
                              "--gateway-host", "sandbox.mcp.pivota.cc", "--agenpaz-host", "sandbox.agenpaz.com",
@@ -1200,12 +1200,12 @@ def test_s8_run_service_secret_references_and_identity():
     assert _run(_spec()) == []
     assert _run(_spec(sa=f"sa-gateway@{P}.iam.gserviceaccount.com"))                       # wrong identity
     assert _run(_spec(image="us-west1-docker.pkg.dev/pivota-shared/pivota/backend:latest"))  # not digest-pinned
-    alias = {"run.googleapis.com/secrets": "prodkey:projects/388293626878/secrets/DATABASE_URL"}
+    alias = {"run.googleapis.com/secrets": "prodkey:projects/987654321098/secrets/DATABASE_URL"}
     aliased = _spec(ann=alias, env=[{"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "prodkey", "key": "latest"}}}])
     got = _run(aliased, expect=("REAP_API_KEY", "DATABASE_URL"))
     assert any("another project" in p or "not this project" in p for p in got), got     # cross-project ALIAS
     assert _run(_spec(env=[{"name": "X", "valueFrom": {"secretKeyRef": {"name": "STRAY_SECRET", "key": "1"}}}]))
-    assert _run(_spec(vols=[{"name": "v", "secret": {"secretName": "projects/388293626878/secrets/K"}}]))
+    assert _run(_spec(vols=[{"name": "v", "secret": {"secretName": "projects/987654321098/secrets/K"}}]))
     own = {"run.googleapis.com/secrets": f"k:projects/{N}/secrets/REAP_API_KEY"}
     assert _run(_spec(ann=own, env=[])) == []
 
@@ -1292,7 +1292,7 @@ sys.exit(1)
 
 
 def test_s8_a_declared_cross_project_alias_fails_even_unmounted():
-    ann = {"run.googleapis.com/secrets": "prodkey:projects/388293626878/secrets/DATABASE_URL"}
+    ann = {"run.googleapis.com/secrets": "prodkey:projects/987654321098/secrets/DATABASE_URL"}
     got = _run(_spec(ann=ann))  # no env references the alias
     assert any("secret alias prodkey" in p for p in got), got
 
