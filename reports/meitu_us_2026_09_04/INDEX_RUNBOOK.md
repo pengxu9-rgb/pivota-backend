@@ -39,7 +39,7 @@ carries the lane (`scripts/onboard_curated_brands.py` present at d872c362, the c
 ```bash
 IMG=us-west1-docker.pkg.dev/pivota-shared/pivota/backend:d872c36263e5721b81e2743cca56d8337afa6ce7
 gcloud run jobs create catalog-curated-brand-onboard --region us-west1 --project pivota-prod \
-  --image "$IMG" --service-account 388293626878-compute@developer.gserviceaccount.com \
+  --image "$IMG" --service-account $(gcloud projects describe pivota-prod --format='value(projectNumber)')-compute@developer.gserviceaccount.com \
   --network default --subnet pivota-crawl --vpc-egress all-traffic \
   --max-retries 0 --task-timeout 3600s --cpu 1 --memory 2Gi \
   --labels "env=prod,managed-by=manual,lane=catalog-curated-brand-onboard" \
