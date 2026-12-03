@@ -444,6 +444,70 @@ _A2A_CANDIDATES_SQL_SQLITE = """
      LIMIT :limit
 """
 
+#: Read only with the AgenPas consent gate on (off, the statement is the one above, unchanged): the same read with ONE more kind
+#: of row, the card step's consent wait, which has no page (db/a2a_rail_ledger.card_consent_waits). The agent is told the buyer has
+#: a step, with no URL. One event per state, so the page that follows sends no second one: the link the agent was given is the
+#: same. `no_page` says which rows have none yet. Both kinds of row stand in parentheses of their own. Written out, so the PREPARE
+#: gate plans it; that it is the read above and the wait is a test's to say (tests/test_a2a_rail_card_consent.py).
+_A2A_CANDIDATES_WITH_WAIT_SQL = """
+    SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
+           p.routing_plan, p.created_at, r.state AS rail_state,
+           (r.buyer_action_url IS NULL) AS no_page
+      FROM agent_purchases p
+      JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
+     WHERE p.rail = 'a2a'
+       AND p.agent_id IS NOT NULL
+       AND p.agent_user_ref_hash IS NOT NULL
+       AND r.state IN ('needs_payment_method', 'awaiting_authorization', 'completed', 'failed', 'refused', 'expired')
+       AND r.state_entered_at > clock_timestamp() - (:lookback_hours * INTERVAL '1 hour')
+       AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
+            (r.buyer_action_url IS NOT NULL
+             AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > clock_timestamp())
+             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+                  OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval')))
+            OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL
+                AND r.buyer_action_expires_at > clock_timestamp()
+                AND (r.last_error_code IS NULL OR r.last_error_code NOT LIKE '%money_result_seen%'))
+       ))
+       AND NOT EXISTS (
+            SELECT 1 FROM agent_purchase_events e
+             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+               AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
+                        AND e.checked_at < clock_timestamp() - (:recheck_seconds * INTERVAL '1 second'))
+           )
+     ORDER BY r.state_entered_at, p.id
+     LIMIT :limit
+"""
+_A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE = """
+    SELECT p.id, p.rail, p.executor, p.rail_purchase_id, p.agent_id, p.agent_user_ref_hash,
+           p.routing_plan, p.created_at, r.state AS rail_state,
+           (r.buyer_action_url IS NULL) AS no_page
+      FROM agent_purchases p
+      JOIN a2a_rail_purchases r ON r.id = p.rail_purchase_id
+     WHERE p.rail = 'a2a'
+       AND p.agent_id IS NOT NULL
+       AND p.agent_user_ref_hash IS NOT NULL
+       AND r.state IN ('needs_payment_method', 'awaiting_authorization', 'completed', 'failed', 'refused', 'expired')
+       AND r.state_entered_at > datetime('now', '-' || :lookback_hours || ' hours')
+       AND (r.state NOT IN ('needs_payment_method', 'awaiting_authorization') OR (
+            (r.buyer_action_url IS NOT NULL
+             AND (r.buyer_action_expires_at IS NULL OR r.buyer_action_expires_at > CURRENT_TIMESTAMP)
+             AND ((r.state = 'needs_payment_method' AND r.buyer_action_kind = 'card_binding')
+                  OR (r.state = 'awaiting_authorization' AND r.buyer_action_kind = 'approval')))
+            OR (r.state = 'needs_payment_method' AND r.buyer_action_kind IS NULL AND r.buyer_action_url IS NULL
+                AND r.buyer_action_expires_at > CURRENT_TIMESTAMP
+                AND (r.last_error_code IS NULL OR r.last_error_code NOT LIKE '%money_result_seen%'))
+       ))
+       AND NOT EXISTS (
+            SELECT 1 FROM agent_purchase_events e
+             WHERE e.purchase_id = p.id AND e.rail_state = r.state
+               AND NOT (e.status = 'skipped' AND e.skip_reason = 'no_action'
+                        AND e.checked_at < datetime('now', '-' || :recheck_seconds || ' seconds'))
+           )
+     ORDER BY r.state_entered_at, p.id
+     LIMIT :limit
+"""
+
 #: How long a `no_action` skip stands before the purchase is looked at again (same state).
 NO_ACTION_RECHECK_SECONDS = 300
 
@@ -475,8 +539,17 @@ async def reap_candidates(*, lookback_hours: int = 24, limit: int = 200) -> List
     return _candidates(rows)
 
 
-async def a2a_candidates(*, lookback_hours: int = 24, limit: int = 200) -> List[Dict[str, Any]]:
+async def a2a_candidates(
+    *, lookback_hours: int = 24, limit: int = 200, card_consent_wait: bool = False
+) -> List[Dict[str, Any]]:
+    """`card_consent_wait`: the purchases that wait for the card step's consent too (the caller's gate is on)."""
     params = _candidate_params(lookback_hours, limit)
+    if card_consent_wait:
+        if IS_POSTGRES:
+            rows = await database.fetch_all(_A2A_CANDIDATES_WITH_WAIT_SQL, params)
+        else:
+            rows = await database.fetch_all(_A2A_CANDIDATES_WITH_WAIT_SQL_SQLITE, params)
+        return _candidates(rows)
     if IS_POSTGRES:
         rows = await database.fetch_all(_A2A_CANDIDATES_SQL, params)
     else:
