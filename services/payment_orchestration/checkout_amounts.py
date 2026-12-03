@@ -444,11 +444,17 @@ def confirm_card_refused(data: Any, ceiling: Any) -> bool:
 
 # ── a purchase in another currency than USD (no measured shape yet) ─────────────────────────────────────
 
-#: The Han currency words. PREFIXED ones (港元, 港幣, 台幣, 新台幣, ...) and 幣 / 币 alone are money wherever they
-#: stand; BARE 円 / 圓 / 圆 / 元 and the Cantonese 蚊 may also begin a word or a place name (元町, 元朗, 円山町, 蚊帳,
-#: 蚊子街), so a spaced one is read as money only when no Han character follows it.
-_HAN_PREFIXED_CURRENCY = r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)|幣|币"
+#: The Han currency words. PREFIXED ones (港元, 港幣, 台幣, 新台幣, ...), 幣 / 币 alone and the colloquial 塊 / 块
+#: ("330塊", "330塊錢") are money wherever they stand (FAILS CLOSED: "3塊蛋糕", three slices, reads as money too).
+#: BARE 円 / 圓 / 圆 / 元 and the Cantonese 蚊 may also begin a word or a place name, so a spaced one is NOT money only
+#: before a known continuation (`_HAN_BARE_NOT_MONEY_AFTER`): 元朗, 元町, 円山町, 元麻布, 蚊帳, 蚊子街, 蚊香.
+#: Any other Han character after it is money ("100 元整", "100 蚊一件"): a miss would let an amount through.
+_HAN_PREFIXED_CURRENCY = r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)|幣|币|塊|块"
 _HAN_BARE_CURRENCY = r"(?:円|圓|圆|元|蚊)"
+#: The second characters of the place names and words a spaced bare word begins (see above), and nothing else.
+_HAN_BARE_NOT_MONEY_AFTER = r"[朗町山麻赤浅淺代住帳帐子香蟲虫]"
+#: Han numerals ("二百", "一百", "兩千", "三萬").
+_HAN_NUMERALS = r"[〇零一二三四五六七八九十百千萬万億亿兩两]"
 #: A number followed by a currency word written in letters, not a symbol: "1,500円", "15,000원", "1万円", "1만원",
 #: "100元", "100港元", "100港幣", "330台幣", "330新台幣", "100蚊". Glued to the number (only digits and grouping commas
 #: between), whatever follows: "1500円送料".
@@ -459,7 +465,59 @@ _LETTER_CURRENCY_AFTER_DIGIT_RE = re.compile(
 #: syllable). A prefixed word is money whatever follows it ("100 港幣整", "100 台幣元").
 _SPACED_LETTER_CURRENCY_RE = re.compile(
     r"\d[\d,]*\s+(?:[万萬億亿千百만억천]\s?)?(?:" + _HAN_PREFIXED_CURRENCY + "|" + _HAN_BARE_CURRENCY
-    + r"(?![\u3400-\u9fff\uf900-\ufaff])|(?:원|엔)(?![\uac00-\ud7a3]))")
+    + r"(?!" + _HAN_BARE_NOT_MONEY_AFTER + r")|(?:원|엔)(?![\uac00-\ud7a3]))")
+#: An amount written in Han numerals: before a currency word ("二百蚊", "一百元", "三千円", "兩百塊") or after a prefixed
+#: one ("港幣一百元", "新台幣三百"). "一円" alone is the Japanese "throughout" (関東一円) and is not read.
+_HAN_NUMERAL_AMOUNT_RE = re.compile(
+    r"(?:(?!一円)" + _HAN_NUMERALS + r"+\s?(?:" + _HAN_PREFIXED_CURRENCY + "|" + _HAN_BARE_CURRENCY + r"))"
+    r"|(?:(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)\s?" + _HAN_NUMERALS + r")")
+#: ANOTHER COUNTRY'S CURRENCY WORD after a number, glued or spaced: one to four Han characters, then 元 / 圓 / 圆 / 圜 /
+#: 幣 / 币 ("100美元", "100 韓元", "15000韓幣", "15000 韓圜", "100日元", "100人民幣", "100新加坡元", "100紐元"), and the
+#: colloquial 美金 / 港紙 / 港纸 ("100美金", "100港紙"). Fails closed, except the words in `_NOT_CURRENCY_WORDS`.
+_OTHER_CURRENCY_WORD = (r"(?:[\u3400-\u9fff] ?){1,4}?(?:元|圓|圆|圜|幣|币|鎊|镑)|美金|美刀|港紙|港纸")
+_OTHER_CURRENCY_AFTER_DIGIT_RE = re.compile(r"\d[\d,]*\s*(?P<word>" + _OTHER_CURRENCY_WORD + ")")
+#: The same words BEFORE a number ("美金100", "港紙 100", "美元 100", "韓元15000").
+_OTHER_CURRENCY_BEFORE_DIGIT_RE = re.compile(r"(?P<word>" + _OTHER_CURRENCY_WORD + r")[^\d\n]{0,3}\d")
+#: The same words after an amount in Han numerals ("一百美元", "五千韓元").
+_OTHER_CURRENCY_AFTER_HAN_NUMERAL_RE = re.compile(
+    r"[〇零一二三四五六七八九十百千萬万億亿兩两]{1,12}\s?(?P<word>" + _OTHER_CURRENCY_WORD + ")")
+#: Currency words in Hangul and katakana after a number ("100달러", "100 위안", "15000 원화", "100ドル", "100ウォン",
+#: "100ユーロ"). Fails closed: "100불" (dollars, colloquially) too.
+_KANA_HANGUL_CURRENCY_AFTER_DIGIT_RE = re.compile(
+    r"\d[\d,]*\s*(?:달러|불|위안|원화|엔화|유로|파운드|ドル|ウォン|ユーロ|ポンド)")
+#: Words that end like a currency word and are not one, by their last two characters: an apartment unit (3單元), a
+#: dimension (2次元), a calendar era (公元2026, 紀元), "plural" (多元).
+_NOT_CURRENCY_WORDS = frozenset({"單元", "单元", "次元", "公元", "紀元", "纪元", "多元"})
+#: An amount in Hangul numerals before 원 ("만원", "만 원", "천원", "오만원", "삼만 오천 원", "만원이에요"): the run must hold
+#: a magnitude (십 / 백 / 천 / 만 / 억), so 사원 (an employee) and 구원 are not read. Fails closed: 만원 (packed full) too.
+#: BOUNDED (linear time): at most three runs of at most eight numerals; the magnitude is checked on the match
+#: (`_hangul_won`), not by a lookahead that would rescan the tail from every position.
+_HANGUL_NUMERAL_WON_RE = re.compile(
+    r"(?<![\uac00-\ud7a3])[일이삼사오육칠팔구십백천만억]{1,8}(?: [일이삼사오육칠팔구십백천만억]{1,8}){0,2} ?원")
+_HANGUL_MAGNITUDES = frozenset("십백천만억")
+
+
+def _hangul_won(normal: str) -> bool:
+    return any(_HANGUL_MAGNITUDES & set(m.group(0)) for m in _HANGUL_NUMERAL_WON_RE.finditer(normal))
+
+
+#: Yen in kana after a number ("1500 えん", "1500えん"); not えんぴつ (a pencil).
+_KANA_YEN_AFTER_DIGIT_RE = re.compile(r"\d[\d,]*\s*えん(?!ぴつ)")
+
+
+def _other_currency_word(normal: str) -> bool:
+    """Whether `normal` has another country's currency word next to a number or a Han-numeral amount (the three
+    patterns above), other than the words in `_NOT_CURRENCY_WORDS`."""
+    for pattern in (_OTHER_CURRENCY_AFTER_DIGIT_RE, _OTHER_CURRENCY_BEFORE_DIGIT_RE, _OTHER_CURRENCY_AFTER_HAN_NUMERAL_RE):
+        for match in pattern.finditer(normal):
+            if match.group("word").replace(" ", "")[-2:] not in _NOT_CURRENCY_WORDS:
+                return True
+    return False
+
+
+#: Taiwan's "NT" before a number ("NT 330", "NT330"), upper case only. Not an Australian Northern Territory postcode
+#: ("Darwin NT 0800": NT then 08 and two digits).
+_NT_BEFORE_DIGIT_RE = re.compile(r"(?<![A-Za-z])NT\s*(?!08\d\d(?!\d))\d")
 #: A prefixed Han currency word BEFORE a number: "港幣 100", "新台幣330", "港元$100".
 _HAN_CURRENCY_BEFORE_DIGIT_RE = re.compile(r"(?:港|台|臺|新台|新臺)(?:円|圓|圆|元|幣|币)[^\d\n]{0,3}\d")
 #: The codes of the rail's markets (and NTD, Taiwan's common spelling) in ANY case, as a whole word next to a number:
@@ -485,24 +543,37 @@ _TOTAL_WORD_BEFORE_DIGIT_RE = re.compile(
     re.IGNORECASE)
 
 
+#: BOUNDED SCANS outside USD (fails closed): the longest text part `text_amount_shaped` reads, and the most text one
+#: answer's parts may hold in all (a2a_rail._text_parts_refused); longer is refused unread. Some readers here (the
+#: prose rule's) are not linear, and one provider answer may be 1 MiB: these caps keep a scan to a fraction of a second.
+TEXT_SCAN_MAX_CHARS = 2000
+TEXT_SCAN_MAX_TOTAL_CHARS = 8000
+
+
 def text_amount_shaped(text: Any) -> bool:
     """For a purchase in a currency other than USD: whether `text` shows anything that may be an amount, in ANY
     currency or spelling. There is no measured non-USD confirm card or prose yet, so no amount in it can be
     verified against the ceiling: the caller refuses on any. That is a currency mark or ISO code next to a
     number, a two- or three-decimal or decimal-comma number, a plural currency word, a non-ASCII digit
-    (`_money_pattern`, `_prose_money`); a number followed by 円 / 원 / 元 / 港幣 / 台幣 / 蚊 (glued, or spaced unless a
-    bare 円 / 元 / 원 begins a place name), or by yen / won / yuan / dollars, up to two words later; 港幣 / 新台幣 before
-    a number; a market's code in any case ("100 hkd", "NTD 330"); or a total word, English or CJK, shortly before
-    a number. Not an address, a postcode, a quantity or a date ("3丁目1-2", "〒150-0043",
+    (`_money_pattern`, `_prose_money`); a number followed by 円 / 원 / 元 / 港幣 / 台幣 / 蚊 / 塊 (glued, or spaced unless
+    a bare 円 / 元 / 蚊 / 원 begins a known place name or word), or by yen / won / yuan / dollars, up to two words later;
+    港幣 / 新台幣 before a number; an amount in Han numerals ("二百蚊", "港幣一百元"); a market's code in any case
+    ("100 hkd", "NTD 330") or "NT 330"; or a total word, English or CJK, shortly before a number. Not an address, a postcode, a quantity or a date ("3丁目1-2", "〒150-0043",
     "Qty 2", "2026-11-27"). Pure; never raises."""
     if not isinstance(text, str) or not text:
         return False
+    if len(text) > TEXT_SCAN_MAX_CHARS:
+        # Fails closed, and bounds the scan: no text part this long is read (one provider answer may be 1 MiB).
+        return True
     try:
         normal = normalise(text)
         return bool(_money_pattern(normal) or _prose_money(normal) or _LETTER_CURRENCY_AFTER_DIGIT_RE.search(normal)
                     or _SPACED_LETTER_CURRENCY_RE.search(normal) or _LATIN_CURRENCY_WORD_AFTER_DIGIT_RE.search(normal)
                     or _TOTAL_WORD_BEFORE_DIGIT_RE.search(normal) or _HAN_CURRENCY_BEFORE_DIGIT_RE.search(normal)
-                    or _MARKET_CODE_ANY_CASE_NEXT_TO_DIGIT_RE.search(normal))
+                    or _MARKET_CODE_ANY_CASE_NEXT_TO_DIGIT_RE.search(normal) or _HAN_NUMERAL_AMOUNT_RE.search(normal)
+                    or _NT_BEFORE_DIGIT_RE.search(normal) or _other_currency_word(normal)
+                    or _hangul_won(normal) or _KANA_YEN_AFTER_DIGIT_RE.search(normal)
+                    or _KANA_HANGUL_CURRENCY_AFTER_DIGIT_RE.search(normal))
     except Exception:  # noqa: BLE001 - unreadable text is refused
         return True
 
@@ -536,6 +607,8 @@ def confirm_card_refused_outside_usd(data: Any) -> bool:
     if not isinstance(data, Mapping):
         return True
     try:
+        if len(json.dumps(data, default=str, ensure_ascii=False)) > CARD_SCAN_MAX_JSON_CHARS:
+            return True  # bounded scan (fails closed): a card this large is refused unread
         return money_like(data) or _amount_shaped_anywhere(data)
     except (_Refused, RecursionError):
         return True

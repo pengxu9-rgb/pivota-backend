@@ -31,6 +31,7 @@ from services.payment_orchestration import a2a_purchase_view, a2a_rail, purchase
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 from tests.fake_provider_vic import HOSTED_HOST, FakeProviderVic  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
 
@@ -404,13 +405,15 @@ async def test_the_client_strips_every_leaked_field_and_reads_only_the_contracts
     fake.buyer("ap_" + "a" * 24, "approved")
     answer = await client.order_status("ap_" + "a" * 24)
     assert answer.ok and answer.credential_fields_stripped == 3 * LEAK_FIELDS  # + checkout
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(answer)
+    assert not says_number(repr(answer), DCVV)
     quote = await client.quote_order({"client_reference": "ap_" + "a" * 24, "currency": "USD",
                                       "items": [{"unit_amount_minor": 100, "quantity": 1}]})
     assert quote.ok and quote.credential_fields_stripped == LEAK_FIELDS and quote.total_minor == 940
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(quote)
+    assert not says_number(repr(quote), DCVV)
 
 
 def test_dynamic_cvv_keys_are_credentials_to_the_shared_stripper():

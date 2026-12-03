@@ -192,6 +192,20 @@ DEPOSIT_BASIS_REVIEWED = "reviewed"
 DEPOSIT_BASIS_UNRESOLVED = "unresolved"
 
 
+# ADR-032 M11 item 2 review finding F4. The `gtin` basis says "a real GTIN was folded into the key".
+# The intake primitive mints family keys, make_content_key(brand, title), and keeps the barcode in its
+# own column, so a door-written key plus a barcode is NOT that: several shades can share the family key,
+# and a deposit on it lands on all of them. With CONTENT_KEY_DEPOSIT_GTIN_STRICT on (default off: the
+# basis exactly as before), the `gtin` basis is given only when the key IS the barcode-folded form of
+# this brand, title and barcode; any other key falls through to the identity / reviewed / unresolved
+# rules below.
+CONTENT_KEY_DEPOSIT_GTIN_STRICT_ENV = "CONTENT_KEY_DEPOSIT_GTIN_STRICT"
+
+
+def deposit_gtin_strict_enabled() -> bool:
+    return os.getenv(CONTENT_KEY_DEPOSIT_GTIN_STRICT_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def deposit_min_confidence() -> float:
     """Identity-confidence threshold for the `identity_high_conf` basis.
     Env-overridable via CONTENT_KEY_DEPOSIT_MIN_CONFIDENCE; conservative
@@ -250,7 +264,7 @@ def resolve_deposit_content_key(
     gtin_norm = normalize_gtin(gtin)
     key = existing_content_key or make_content_key(brand, title, gtin)
 
-    if gtin_norm and key:
+    if gtin_norm and key and (not deposit_gtin_strict_enabled() or key == make_content_key(brand, title, gtin)):
         return ResolvedDepositKey(key, DEPOSIT_BASIS_GTIN, 1.0)
 
     if (

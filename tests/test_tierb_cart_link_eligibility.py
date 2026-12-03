@@ -119,8 +119,8 @@ async def eligibility_db():
 def test_the_repo_merchant_list_loads_and_matches_the_measured_population():
     merchants = load_merchants()
     # 40 measured on 2026-09-18, plus the rows in _ADDED_AFTER_POPULATION.
-    assert len(merchants) == 42
-    assert len({(m.domain, m.market) for m in merchants}) == 42
+    assert len(merchants) == 43
+    assert len({(m.domain, m.market) for m in merchants}) == 43
     assert {m.market for m in merchants} == {"US", "JP", "SG"}
     assert sum(1 for m in merchants if m.variant_id) == 38
     by_domain = {m.domain: m for m in merchants}
@@ -166,7 +166,17 @@ _ADDED_AFTER_POPULATION = {
     # Lip Pression Glowy Tint, 30 SGD; Reap quoted the externalCheckout cart link 30 + 4 = 34 SGD
     # on sg.sandbox (2026-09-28), matching the storefront price
     ("jsmbeauty.sg", "SG"): ("51905273004353", "lip-pression-glowy-tint"),
+    # an external-seed retailer (2026-12-02), added with NO hint. No variant or handle was read off its storefront for this
+    # change; the eligibility job's preflight picks the catalog's first representative variant, and a hint, if one is
+    # wanted, comes from a crawl-egress run.
+    ("mylife-store.com", "US"): (None, None),
 }
+
+
+def test_a_row_with_no_hint_is_on_the_list_and_loads():
+    by_key = {(m.domain, m.market): m for m in load_merchants()}
+    row = by_key[("mylife-store.com", "US")]
+    assert (row.variant_id, row.product_handle) == (None, None)
 
 
 def test_the_repo_merchant_list_carries_a_handle_for_every_seeded_variant():
