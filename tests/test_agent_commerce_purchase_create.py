@@ -1685,3 +1685,132 @@ async def test_anything_but_the_callers_own_replay_or_conflict_is_the_dark_404_w
     _assert_dark(resp)
     assert await _every_row() == before
     assert (len(stubs.catalog), len(stubs.clicks), len(stubs.reap)) == seen
+
+
+# ── the pilot list compares the AUTHENTICATED key's agent, never a forwarded one ───────────────────────────────
+#
+# The gateway's own agent (routes/agent_auth: the default issuing voucher, on the service-agent floor) may name a partner
+# through a signed X-Pivota-Issuing-Agent on the routes that adopt it (routes/agent_forwarded_owner). This route is not
+# one of them: the purchase is the caller's, and A2A_RAIL_PILOT_AGENT_IDS is matched against that caller.
+
+SERVICE_AGENT = "agent_982b1ea2df866206"  # routes.agent_auth._ISSUING_VOUCHER_AGENT_IDS_DEFAULT
+FORWARD_SECRET = "test_pilot_forwarding_secret"
+
+
+def _forwarded_for(agent_id: str, raw: bytes) -> Dict[str, str]:
+    """A VALID request-bound v2 assertion naming `agent_id`, for exactly this request."""
+    import hashlib
+    import secrets
+    import time
+
+    from services.bound_issuing_assertion import sign_bound_issuing_agent_assertion
+    payload = {"v": 2, "kind": "agent", "sub": agent_id, "op": "purchase.create", "ts": int(time.time()),
+               "jti": secrets.token_urlsafe(18), "m": "POST", "p": BASE, "rid": None,
+               "bh": hashlib.sha256(raw).hexdigest()}
+    return {"X-Pivota-Issuing-Agent": sign_bound_issuing_agent_assertion(payload, FORWARD_SECRET)}
+
+
+def _assert_the_header_is_valid_for(headers: Dict[str, str], raw: bytes) -> None:
+    """Positive control: the header verifies, for exactly this request. A wrong field, clock or secret would make the route
+    ignore it anyway, and the tests below would then prove nothing."""
+    import hashlib
+
+    from services.bound_issuing_assertion import verify_bound_issuing_agent_assertion
+    verdict = verify_bound_issuing_agent_assertion(
+        headers["X-Pivota-Issuing-Agent"], ops={"purchase.create"}, method="POST", path=BASE, resource_id=None,
+        body_hash=hashlib.sha256(raw).hexdigest(), secret=FORWARD_SECRET)
+    assert verdict.reason == "ok" and verdict.subject is not None and verdict.subject.agent_id == AGENT, verdict
+
+
+async def _an_adopting_route_would_name(headers: Dict[str, str], raw: bytes, monkeypatch) -> Optional[str]:
+    """The same header through the forwarded-owner resolver a route that DOES adopt uses: it names AGENT."""
+    from starlette.requests import Request
+
+    import routes.agent_forwarded_owner as forwarded
+    from services import assertion_replay_guard
+
+    async def active(agent_id, excluded):
+        return agent_id if agent_id == AGENT and agent_id not in excluded else None
+    monkeypatch.setattr(forwarded.ia, "_active_agent_id", active)
+    assertion_replay_guard.reset_local_store()
+    sent = {"done": False}
+
+    async def receive():
+        if sent["done"]:
+            return {"type": "http.disconnect"}
+        sent["done"] = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+    scope = {"type": "http", "method": "POST", "path": BASE, "raw_path": BASE.encode(), "query_string": b"",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]}
+    agent_id, _op, reason = await forwarded.verify_bound_forwarded_subject(Request(scope, receive), ops=["purchase.create"])
+    assert reason == "ok", reason
+    return agent_id
+
+
+async def _post_with(headers: Dict[str, str], raw: bytes):
+    transport = httpx.ASGITransport(app=app)
+    async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
+        return await http.post(BASE, content=raw, headers={"content-type": "application/json", **headers})
+
+
+@pytest.fixture
+def forwarding_on(monkeypatch):
+    monkeypatch.setenv("PARTNER_IDENTITY_FORWARDING_ENABLED", "1")
+    monkeypatch.setenv("ISSUING_AGENT_ASSERTION_SECRET", FORWARD_SECRET)
+
+
+def test_the_purchase_routes_never_adopt_a_forwarded_agent():
+    """No dependency or import of the forwarded-owner machinery: the context is get_agent_context's, the key's agent. The
+    tests below override get_agent_context, so its OWN source is pinned too: a change that made it adopt a forwarded agent
+    fails here."""
+    from routes import agent_auth
+    own = inspect.getsource(agent_auth.get_agent_context)
+    assert not any(word in own.lower() for word in ("issuing", "forward", "assertion")), "get_agent_context reads a forwarded agent"
+    source = inspect.getsource(unified_routes)
+    assert "agent_forwarded_owner" not in source and "forwarded_owner_context" not in source
+    assert "X-Pivota-Issuing-Agent" not in source and "issuing_agent_assertion" not in source
+    for route in unified_routes.router.routes:
+        deps = {getattr(d.call, "__name__", "") for d in route.dependant.dependencies}
+        assert "get_agent_context" in deps, route.path
+        assert not any("forward" in name for name in deps), (route.path, deps)
+
+
+async def test_a_service_key_naming_a_pilot_agent_in_a_signed_header_is_not_that_pilot(client, stubs, monkeypatch, forwarding_on):
+    """The caller is the service agent, NOT on the pilot list; a valid assertion names an agent that IS. The rail says no:
+    an explicit A2A choice is a 404, and nothing is opened under either agent."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+
+    async def alive(**_):  # the heartbeat is read only for a pilot agent: here it says yes, so ONLY the pilot list can refuse
+        return True
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", alive)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, resp.text
+    await _nothing_written()
+    # The same request with the CALLER on the list opens: the 404 above was the pilot list's.
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}, idempotency_key="key-2"), separators=(",", ":")).encode()
+    assert (await _post_with(_forwarded_for(AGENT, raw), raw)).status_code == 202
+
+
+async def test_a_pilot_purchase_made_with_the_service_key_is_the_service_agent_s_whatever_the_header_says(
+        client, stubs, monkeypatch, forwarding_on):
+    """The reverse: the service agent IS the pilot; a valid assertion names another agent. The purchase opens on A2A,
+    is stored under the KEY's agent, reads back for it, and is not the named agent's."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    # An adopting route would make this request AGENT's (a fresh nonce: the resolver claims it).
+    assert await _an_adopting_route_would_name(_forwarded_for(AGENT, raw), raw, monkeypatch) == AGENT
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 202, resp.text
+    pid = resp.json()["purchase_id"]
+    assert (await a2a_ledger.get_purchase_internal(pid))["agent_id"] == SERVICE_AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 200
+    CALLER.agent_id = AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 404
