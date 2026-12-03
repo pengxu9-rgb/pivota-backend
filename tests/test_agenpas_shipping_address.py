@@ -46,6 +46,7 @@ from services.payment_orchestration import a2a_shipping_address as shipping_capt
 from services.payment_orchestration import purchase_consent  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 import tests.test_a2a_rail_checkout as ck  # noqa: E402 - the fake provider and its cards (a module, not names)
+from tests.number_leaks import says_number  # noqa: E402
 
 app = FastAPI()
 app.add_middleware(ErrorHandlerMiddleware)
@@ -362,7 +363,7 @@ async def test_the_submitted_contact_is_stored_and_the_answer_is_the_unified_vie
     assert row["last_error_code"] is None
     text = json.dumps(body)
     for needle in NEEDLES:
-        assert needle not in text, needle
+        assert not _says(text, needle), needle
     # The same contact again: 200. A different one: 409, and the stored one stays.
     again = await _submit(pid)
     assert again.status_code == 200 and again.json()["rail_purchase_id"] == pid
@@ -470,7 +471,7 @@ async def test_an_invalid_submission_is_a_422_naming_fields_and_codes_never_valu
     assert resp.json() == {"status": "error", "error": "invalid_shipping_address", "field_errors": errors}
     for value in form.values():
         if isinstance(value, str) and len(value) > 2:
-            assert value not in resp.text
+            assert not _says(resp.text, value)
     assert (await a2a_ledger.get_purchase_internal(pid))["shipping_address"] is None
 
 
@@ -545,6 +546,11 @@ async def test_a_ledger_fault_is_a_503_never_a_500(monkeypatch):
 _DRIVER_LOGGERS = ("databases", "aiosqlite", "asyncpg", "sqlalchemy")
 
 
+def _says(text, value):
+    """A value with a letter or a sign of its own is looked for anywhere, one of digits alone only where it stands by itself."""
+    return says_number(text, value) if value.isdigit() else value in text
+
+
 def _app_log(caplog) -> str:
     return "\n".join(r.getMessage() for r in caplog.records if not r.name.startswith(_DRIVER_LOGGERS))
 
@@ -558,7 +564,7 @@ async def test_no_address_field_reaches_a_log_or_an_answer(caplog):
         await _http("GET", f"{BASE}/{pid}")
     logged = _app_log(caplog)
     for needle in NEEDLES:
-        assert needle not in logged, needle
+        assert not _says(logged, needle), needle
 
 
 # ── end to end: create without an address, the buyer submits it, card, approval, checkout ──────
@@ -634,7 +640,7 @@ async def test_the_whole_path_create_without_an_address_then_submit_then_card_ap
     assert (row["state"], row["buyer_email"], row["shipping_address"]) == ("completed", None, None)
     logged = _app_log(caplog)
     for needle in NEEDLES:
-        assert needle not in logged, needle
+        assert not _says(logged, needle), needle
 
 
 
@@ -809,7 +815,7 @@ async def test_a_japanese_address_shown_in_dollars_never_takes_the_rail(monkeypa
     assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []  # nothing was opened
     for value in JP_ADDRESS.values():
         if len(value) > 3:
-            assert value not in resp.text
+            assert not _says(resp.text, value)
 
 
 async def test_the_door_refuses_a_market_that_is_not_on_if_the_router_ever_lets_it_through(monkeypatch):
@@ -990,3 +996,15 @@ def test_the_required_fields_are_exactly_the_reap_clients():
     assert shipping_capture.REQUIRED_ADDRESS_FIELDS == rc._ADDRESS_REQUIRED
     # Every key the Reap client's builder can emit has a cap, so the door never refuses a field for having none.
     assert set(rc._ADDRESS_REQUIRED + rc._ADDRESS_OPTIONAL) <= set(shipping_capture.MAX_LENGTH)
+
+
+async def test_the_address_write_refuses_a_purchase_whose_market_was_switched_off(monkeypatch):
+    # The read withdraws the form and the worker ends the purchase; the write refuses it too, before reading the body.
+    pid = await _create(email=None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    resp = await _submit(pid)
+    assert (resp.status_code, _error(resp)) == (409, "shipping_country_unsupported")
+    row = await a2a_ledger.get_purchase_internal(pid)
+    assert (row["buyer_email"], row["shipping_address"]) == (None, None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "USA")  # unreadable: the market rule refuses nothing (the country check still may)
+    assert _error(await _submit(pid)) != "shipping_country_unsupported"
