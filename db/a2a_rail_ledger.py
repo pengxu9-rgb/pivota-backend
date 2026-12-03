@@ -2108,6 +2108,15 @@ async def release_claim(
     return _purchase(await database.fetch_one(_RELEASE_SQL_SQLITE, values))
 
 
+_LIST_CLAIMS_OF_SQL = "SELECT id FROM a2a_rail_purchases WHERE claimed_by = :holder"
+
+
+async def list_claims_of(worker_id: str) -> List[str]:
+    """The purchases this worker holds right now (ids only)."""
+    rows = await database.fetch_all(_LIST_CLAIMS_OF_SQL, {"holder": _require(_WORKER_RE, worker_id, "worker_id")})
+    return [str(row["id"]) for row in rows]
+
+
 async def requeue_stale_claims(*, lease_seconds: int = 300, limit: int = 50) -> int:
     """Free leases held past `lease_seconds` (a worker that died mid-step). Its pending write, if
     any, stays: the next holder must read the rail before it writes."""

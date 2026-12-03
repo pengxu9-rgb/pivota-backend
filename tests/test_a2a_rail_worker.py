@@ -503,25 +503,201 @@ async def test_a_failing_step_is_released_and_the_tick_goes_on():
     assert {first, second} == set(calls)
 
 
-async def test_a_cancelled_tick_gives_back_every_claim_it_did_not_finish():
+async def _claims():
+    return {r["id"]: r["claimed_by"] for r in await database.fetch_all("SELECT id, claimed_by FROM a2a_rail_purchases")
+            if r["claimed_by"] is not None}
+
+
+async def _cut(tick, begun):
+    """Cancel `tick` once `begun` is set: the state that is waited for, never a time."""
+    task = asyncio.ensure_future(tick)
+    await asyncio.wait_for(begun.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+
+
+def _at_claim(monkeypatch, n, act):
+    """The n-th claim statement of the tick (1-based) is `act(run)`: `run` executes it."""
+    real, seen = ledger.database.fetch_one, []
+
+    async def fetch_one(query, values=None):
+        if query not in (ledger._CLAIM_SQL, ledger._CLAIM_SQL_SQLITE):
+            return await real(query, values)
+        seen.append(values["id"])
+        return await (act(lambda: real(query, values)) if len(seen) == n else real(query, values))
+    monkeypatch.setattr(ledger.database, "fetch_one", fetch_one)
+    return seen
+
+
+async def test_a_cancelled_tick_gives_back_every_claim_it_did_not_finish(monkeypatch):
+    for i in range(3):
+        await _open(agent_user_ref_hash=f"{i:064d}")
+    begun = asyncio.Event()
+
+    async def hang(client, row, w):
+        begun.set()
+        await asyncio.sleep(60)
+    monkeypatch.setattr(worker, "step", hang)
+    await _cut(worker.run_tick(_client(Rail()), W), begun)
+    assert await _claims() == {}
+
+
+@pytest.mark.parametrize("when", ["before the statement", "inside it, the claim taken"])
+@pytest.mark.parametrize("n", [1, 2, 3])
+async def test_a_tick_cut_among_its_claims_gives_back_every_one_it_took(monkeypatch, n, when):
+    """The list of them comes back only at the end: cut before that, nobody has it. The holder is this tick's own name."""
+    for i in range(3):
+        await _open(agent_user_ref_hash=f"{i:064d}")
+    begun = asyncio.Event()
+
+    async def act(run):
+        if when != "before the statement":
+            assert await run() is not None  # committed, and its answer never seen
+        begun.set()
+        await asyncio.sleep(60)
+    seen = _at_claim(monkeypatch, n, act)
+    await _cut(worker.run_tick(_client(Rail()), W), begun)
+    assert len(seen) == n and await _claims() == {}
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+async def test_a_claim_that_raises_gives_back_the_ones_before_it_and_raises(monkeypatch, n):
     for i in range(3):
         await _open(agent_user_ref_hash=f"{i:064d}")
 
-    async def hang(client, row, w):
+    async def act(run):
+        raise RuntimeError("database blip")
+    _at_claim(monkeypatch, n, act)
+    with pytest.raises(RuntimeError, match="database blip"):
+        await worker.run_tick(_client(Rail()), W)
+    assert await _claims() == {}
+
+
+async def test_a_cut_tick_touches_no_other_worker_s_claim_and_none_it_already_stepped(monkeypatch):
+    """A row it stepped and could not give back keeps its lease (the requeue's); another worker's row is not its own."""
+    pids = [(await _open(agent_user_ref_hash=f"{i:064d}"))["id"] for i in range(4)]
+    for i, pid in enumerate(pids):
+        await _ago("next_poll_at", 100 - i, purchase_id=pid)
+    await database.execute("UPDATE a2a_rail_purchases SET claimed_by = 'w2', claimed_at = CURRENT_TIMESTAMP WHERE id = :i", {"i": pids[3]})
+    begun, real = asyncio.Event(), ledger.release_claim
+
+    async def step(client, row, w):
+        if row["id"] == pids[0]:
+            raise RuntimeError("boom")
+        begun.set()
         await asyncio.sleep(60)
 
-    real = worker.step
-    try:
-        worker.step = hang
-        task = asyncio.ensure_future(worker.run_tick(_client(Rail()), W))
-        await asyncio.sleep(0.2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    finally:
-        worker.step = real
-    claimed = await database.fetch_all("SELECT id FROM a2a_rail_purchases WHERE claimed_by IS NOT NULL")
-    assert claimed == []
+    failed = []
+
+    async def release(purchase_id, worker_id, **kw):
+        if purchase_id == pids[0] and not failed:
+            failed.append(purchase_id)  # its step's own release fails ONCE: a give-back of it would then go through
+            raise RuntimeError("database blip")
+        return await real(purchase_id, worker_id, **kw)
+    monkeypatch.setattr(worker, "step", step)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    await _cut(worker.run_tick(_client(Rail()), W), begun)
+    assert failed == [pids[0]] and await _claims() == {pids[0]: W, pids[3]: "w2"}
+
+
+async def test_a_cut_tick_that_cannot_read_its_claims_gives_back_the_ones_it_has(monkeypatch):
+    pids = [(await _open(agent_user_ref_hash=f"{i:064d}"))["id"] for i in range(3)]
+    begun = asyncio.Event()
+
+    async def hang(client, row, w):
+        begun.set()
+        await asyncio.sleep(60)
+
+    async def blip(*a, **k):
+        raise RuntimeError("database blip")
+    monkeypatch.setattr(worker, "step", hang)
+    monkeypatch.setattr(ledger, "list_claims_of", blip, raising=False)
+    await _cut(worker.run_tick(_client(Rail()), W), begun)
+    assert await _claims() == {} and len(pids) == 3
+
+
+@pytest.mark.parametrize("budget", [60.0, 0.0])
+async def test_a_tick_that_ended_as_it_should_reads_nothing_more(monkeypatch, budget):
+    """Stepped to the end, or out of time (deferred): it knows its list, so the cut tick's read is never made. Recorded, not
+    raised: _give_back swallows a failing read."""
+    for i in range(2):
+        await _open(agent_user_ref_hash=f"{i:064d}")
+    asked, real = [], ledger.list_claims_of
+
+    async def record(*a, **k):
+        asked.append(a)
+        return await real(*a, **k)
+    monkeypatch.setattr(ledger, "list_claims_of", record, raising=False)
+    counts = await worker.run_tick(_client(Rail().on("payment.method-view#submit", _methods(VISA))), W, budget_seconds=budget)
+    assert asked == [] and await _claims() == {} and (counts.get("deferred") == 2) == (budget == 0.0)
+
+
+async def test_one_give_back_that_fails_does_not_stop_the_others(monkeypatch):
+    """Each release on its own: the FIRST one tried raises (so no order hides a stop after it) and stays the requeue's; the
+    other two are given back."""
+    pids = [(await _open(agent_user_ref_hash=f"{i:064d}"))["id"] for i in range(3)]
+    begun, real, tried = asyncio.Event(), ledger.release_claim, []
+
+    async def hang(client, row, w):
+        begun.set()
+        await asyncio.sleep(60)
+
+    async def release(purchase_id, worker_id, **kw):
+        tried.append(purchase_id)
+        if len(tried) == 1:
+            raise RuntimeError("database blip")
+        return await real(purchase_id, worker_id, **kw)
+    monkeypatch.setattr(worker, "step", hang)
+    monkeypatch.setattr(ledger, "release_claim", release)
+    await _cut(worker.run_tick(_client(Rail()), W), begun)
+    assert sorted(tried) == sorted(pids) and await _claims() == {tried[0]: W}
+
+
+async def test_a_second_cancel_while_it_gives_back_does_not_stop_the_give_back(monkeypatch):
+    """The give-back is shielded: the scheduler cancelling again (its shutdown) leaves no claim behind."""
+    pids = [(await _open(agent_user_ref_hash=f"{i:064d}"))["id"] for i in range(3)]
+    begun, giving, real = asyncio.Event(), asyncio.Event(), ledger.release_claim
+
+    async def hang(client, row, w):
+        begun.set()
+        await asyncio.sleep(60)
+
+    async def slow(purchase_id, worker_id, **kw):
+        giving.set()
+        await asyncio.sleep(0.05)
+        return await real(purchase_id, worker_id, **kw)
+    monkeypatch.setattr(worker, "step", hang)
+    monkeypatch.setattr(ledger, "release_claim", slow)
+    task = asyncio.ensure_future(worker.run_tick(_client(Rail()), W))
+    await asyncio.wait_for(begun.wait(), 10)
+    task.cancel()
+    await asyncio.wait_for(giving.wait(), 10)
+    task.cancel()  # again, while the give-back is under way
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    for _ in range(100):
+        if not await _claims():
+            break
+        await asyncio.sleep(0.05)
+    assert await _claims() == {} and len(pids) == 3
+
+
+async def test_a_tick_out_of_time_gives_back_what_it_did_not_step(monkeypatch):
+    for i in range(3):
+        await _open(agent_user_ref_hash=f"{i:064d}")
+    counts = await worker.run_tick(_client(Rail()), W, budget_seconds=0)
+    assert counts.get("deferred") == 3 and await _claims() == {}
+
+
+async def test_the_claims_of_a_worker_are_its_own_and_names_are_checked():
+    pids = [(await _open(agent_user_ref_hash=f"{i:064d}"))["id"] for i in range(3)]
+    for pid, who in zip(pids, (W, "w2", W)):
+        await database.execute("UPDATE a2a_rail_purchases SET claimed_by = :w, claimed_at = CURRENT_TIMESTAMP WHERE id = :i", {"w": who, "i": pid})
+    assert sorted(await ledger.list_claims_of(W)) == sorted([pids[0], pids[2]]) and await ledger.list_claims_of("w3") == []
+    for bad in ("", None, "a b", "x" * 200):
+        with pytest.raises(ValueError):
+            await ledger.list_claims_of(bad)
 
 
 async def test_the_job_is_dark_until_armed_and_configured(monkeypatch):
@@ -1603,3 +1779,180 @@ async def test_outside_production_the_dial_off_reason_is_unchanged(monkeypatch):
     rail = Rail()
     assert await _step(rail, pid) == "parked"
     assert rail.sent == [] and (await _row(pid))["last_error_code"] == "token_step_disabled"
+
+
+# ---- a market switched off after the purchase opened (owner's decision 12-01) ------------------------------------
+
+
+async def test_an_opened_purchase_whose_market_was_switched_off_is_refused_before_any_call(monkeypatch):
+    pid = (await _open())["id"]  # USD: the US market
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")  # the US switched off after it opened
+    rail = Rail()
+    assert await _step(rail, pid) == "refused"
+    assert rail.sent == []  # no card read, no binding: nothing new went out
+    row = await _row(pid)
+    assert (row["state"], row["refusal_reason"]) == ("refused", "shipping_country_unsupported")
+    assert (row["buyer_email"], row["shipping_address"]) == (None, None)  # contact cleared, as on every ending
+
+
+async def test_a_purchase_waiting_for_a_card_whose_market_was_switched_off_fails_before_any_call(monkeypatch):
+    pid = (await _open())["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods()).on("payment.method-add#submit", ADD_PAGE),
+                       pid) == "binding_page_issued"
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.sent == []
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "shipping_country_unsupported")
+    assert row["payment_token_id"] is None
+
+
+async def test_a_pending_write_is_resolved_first_and_never_ended_by_the_market_switch(monkeypatch):
+    pid = (await _open())["id"]
+    await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w, pending_write_at = CURRENT_TIMESTAMP "
+                           "WHERE id = :i", {"w": "payment.method-add#submit", "i": pid})
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    await _step(Rail(), pid)
+    row = await _row(pid)
+    assert row["refusal_reason"] != "shipping_country_unsupported"
+    assert row["last_error_code"] != "shipping_country_unsupported"
+    assert row["pending_write"] == "payment.method-add#submit"  # still pending: resolved by its reader, never cleared here
+
+
+async def test_with_its_market_on_nothing_changes(monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    pid = (await _open())["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods()).on("payment.method-add#submit", ADD_PAGE),
+                       pid) == "binding_page_issued"
+
+
+def test_the_address_form_is_never_offered_for_a_purchase_whose_market_is_off(monkeypatch):
+    from services.payment_orchestration import a2a_shipping_address as shipping
+
+    row = {"state": "opened", "currency": "USD", "buyer_email": None, "shipping_address": None}
+    monkeypatch.setattr(shipping, "capture_enabled", lambda: True)  # so only the market decides
+    monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
+    assert shipping.market_off(row) is False and shipping.awaits_contact(row) is True
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    assert shipping.market_off(row) is True and shipping.awaits_contact(row) is False
+    assert shipping.market_off({**row, "currency": "EUR"}) is False  # no market at all: other steps refuse it
+    assert shipping.market_off({**row, "currency": None}) is False
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    assert shipping.market_off({**row, "currency": "CAD"}) is False
+
+
+_MARKET_CODE = "shipping_country_unsupported"
+
+
+async def _set_cols(pid, **cols):
+    sets = ", ".join(f"{k} = :{k}" for k in cols)
+    await database.execute(f"UPDATE a2a_rail_purchases SET {sets} WHERE id = :pid", {**cols, "pid": pid})
+
+
+def _not_ended_by_the_market(row):
+    return row["refusal_reason"] != _MARKET_CODE and row["last_error_code"] != _MARKET_CODE
+
+
+async def test_a_money_parked_row_is_never_ended_by_the_market_switch(monkeypatch):
+    pid = (await _open())["id"]
+    await _set_cols(pid, last_error_code="money_result_seen")
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert await _step(rail, pid) == "money_result_parked"
+    row = await _row(pid)
+    assert row["state"] == "opened" and _not_ended_by_the_market(row) and rail.sent == []
+
+
+@pytest.mark.parametrize("state", ["quoting", "awaiting_authorization", "paying"])
+async def test_a_purchase_holding_a_token_is_never_ended_by_the_market_switch(monkeypatch, state):
+    # The owner's decision: the market list stops NEW purchases only; a token holder is stopped by the dials.
+    pid = (await _open())["id"]
+    await _set_cols(pid, state=state, payment_method_id="pm_active", payment_token_id="tok_test", order_id="ord_test",
+                    quoted_total_minor=4650)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid)), state
+
+
+async def test_a_card_consent_wait_in_a_switched_off_market_ends_before_any_consent_read(monkeypatch):
+    from services.payment_orchestration import purchase_consent
+
+    pid = (await _open())["id"]
+    await _set_cols(pid, state="needs_payment_method", last_error_code=ledger.CARD_CONSENT_REQUIRED)
+    monkeypatch.setattr(purchase_consent, "gate_on", lambda: True)
+    monkeypatch.setattr(ledger, "card_picker_enabled", lambda: True)
+
+    async def no_read(*a, **k):
+        raise AssertionError("consent read")
+    monkeypatch.setattr(purchase_consent, "snapshot", no_read)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    rail = Rail()
+    assert ledger.card_consent_waits(await _row(pid))
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [] and (row["state"], row["last_error_code"]) == ("failed", _MARKET_CODE)
+    assert (row["buyer_email"], row["shipping_address"], row["buyer_action_url"], row["claimed_by"]) == (None, None, None, None)
+
+
+async def test_a_write_marked_after_the_claim_fences_the_market_ending(monkeypatch):
+    pid = (await _open())["id"]
+    claimed = await _claim(pid)
+    await _set_cols(pid, pending_write="payment.method-add#submit")  # the claimed copy does not show it
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    out = await worker.step(_client(Rail()), claimed, W)
+    row = await _row(pid)
+    assert out == "transition_refused" and row["state"] == "opened" and row["pending_write"] == "payment.method-add#submit"
+
+
+@pytest.mark.parametrize("value", ["USA", "US;CA", ",", "GB", "US,GB", " , "])
+async def test_an_unreadable_markets_setting_ends_no_purchase(monkeypatch, caplog, value):
+    from services.payment_orchestration import a2a_shipping_address as shipping
+
+    monkeypatch.setattr(shipping, "_MARKETS_UNREADABLE_WARNED", [])
+    pid = (await _open())["id"]
+    monkeypatch.setenv("A2A_RAIL_MARKETS", value)
+    with caplog.at_level(logging.WARNING, logger=shipping.__name__):
+        await _step(Rail(), pid)
+        await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid)), value
+    lines = [r.getMessage() for r in caplog.records if r.name == shipping.__name__]
+    assert lines == ["a2a_shipping_address: A2A_RAIL_MARKETS is unreadable; no purchase is ended for its market"]
+
+
+async def test_an_unset_markets_setting_never_ends_a_us_purchase(monkeypatch):
+    pid = (await _open())["id"]
+    monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
+    await _step(Rail(), pid)
+    assert _not_ended_by_the_market(await _row(pid))
+
+
+# ── a short number in a text of random ids (tests/number_leaks.py, used by the leak checks) ──────────────────────────
+
+
+@pytest.mark.parametrize("text, said", [
+    ('{"card_last4": "4399"}', True), ("ending in 4399", True), ("4399", True), ("x=4399,", True), ("(4399)", True), ("$4399", True),
+    # inside a longer number, or glued to a word: a card number, a code with a letter
+    ("5204731620064399", True), ("card 5204 7316 2006 4399", True), ("5204-7316-2006-4399", True), ("14399", True), ("43990", True),
+    ("cvv4399x", True), ("a4399", True), ("last4_4399", True), ("ap_4399", True), ("ap_788c24399a4c", True), ("43.99 4399", True),
+    ("x.py says 4399", True), ("4399.00", True), ("0.43", False),
+    # by chance: our ids, digests, times, timings, a log record's line
+    ('{"id": "ap_788c24399a4cb1e2f3a4b5c6"}', False), ("pcn_43994399439943994399abcd", False), ("a" * 60 + "4399", False),
+    ("0439943994399439943994ab", False), ("b1124399-4399-4399-4399-439943994399", False), ("2026-12-01T10:00:00.439912Z", False),
+    ("2026-12-01 10:00:00.4399+00:00", False), ("datetime.datetime(2026, 12, 1, 10, 0, 0, 4399, tzinfo=datetime.timezone.utc)", False),
+    ("elapsed_s=0.4399", False), ("took 12.4399 ms", False), ("INFO a2a:worker.py:4399 said so", False), ("", False)])
+def test_a_number_is_said_unless_it_is_there_by_chance(text, said):
+    from tests.number_leaks import says_number
+    assert says_number(text, "4399") is said
+
+
+def test_a_random_id_never_says_a_number():
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    from tests.number_leaks import says_number
+    at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    text = " ".join(f"ap_{uuid.uuid4().hex[:24]} {uuid.uuid4()} {uuid.uuid4().hex} {(at + timedelta(microseconds=i)).isoformat()}"
+                    f" {at + timedelta(microseconds=i)!r} {i / 1e6:.6f}" for i in range(1, 1000000, 197))
+    for n in ("4399", "4444", "1881", "731", "422", "4250", "4650", "78799", "5732", "10115", "737"):
+        assert not says_number(text, n), n
+    assert "731" in text  # and the text is not empty of digits
