@@ -17,11 +17,17 @@ AgenPas first (docs/agent_purchases_routes.md).
 THE TARGET CHECK RUNS FIRST AND ABORTS (exit 2) BEFORE ANY QUERY THAT READS OR WRITES REAP ROWS
 unless ALL of these hold — any doubt is an abort:
     * PIVOTA_ENV is exactly `staging` (no whitespace, no case-folding);
-    * the DATABASE_URL names ONE host, exactly staging's private IP (EXPECTED_HOST) — prod's is
-      10.25.0.2 — and carries no host / hostaddr / service query parameter; the connection is
-      then made with host=EXPECTED_HOST (and the URL's port) explicitly, so the URL cannot
+    * the job env names the target: EXPECTED_DB_PRIVATE_HOST is set to an IP address in its normalized
+      text (staging's Cloud SQL private IP) and EXPECTED_DB_NAME is set to exactly staging's database
+      name (EXPECTED_DB). The repo is public, so the address is not written here; the one-off job
+      mounts both by secret NAME (docs/runbooks/reap_agentic_purchase.md). A run in prod's project
+      (run_oneoff_job.sh's default) mounts prod's EXPECTED_DB_NAME, which is not EXPECTED_DB, and
+      prod's PIVOTA_ENV: either aborts;
+    * the DATABASE_URL names ONE host, exactly EXPECTED_DB_PRIVATE_HOST (any other spelling of the
+      address is refused) — and carries no host / hostaddr / service query parameter; the connection
+      is then made with host= that checked host (and the URL's port) explicitly, so the URL cannot
       redirect it;
-    * the server answers current_database() with exactly staging's database name (EXPECTED_DB).
+    * the server answers current_database() with exactly EXPECTED_DB_NAME.
 The server's own inet_server_addr() is PRINTED, not compared: what Cloud SQL reports there for a
 private-IP connection is not verified, and a check that might never pass is a check operators
 learn to edit out. An unreadable server identity still aborts.
@@ -35,7 +41,7 @@ run as an inline program through run_oneoff_job.sh, before it is in any deployed
 
     PROJECT=pivota-staging \\
     ENV_VARS=PIVOTA_ENV=staging,DB_STATEMENT_TIMEOUT_SECONDS=30,DB_COMMAND_TIMEOUT_SECONDS=600 \\
-    SECRETS=DATABASE_URL=<staging worker's DATABASE_URL secret>:latest \\
+    SECRETS=DATABASE_URL=<staging worker's DATABASE_URL secret>:latest,EXPECTED_DB_PRIVATE_HOST=EXPECTED_DB_PRIVATE_HOST:latest,EXPECTED_DB_NAME=EXPECTED_DB_NAME:latest \\
       scripts/ops/run_oneoff_job.sh -c "$(cat scripts/ops/reap_staging_preflight.py)" census
 
 Never prints the URL, a row id, an email or an address — host, database name and counts only.
@@ -44,14 +50,18 @@ Never prints the URL, a row id, an email or an address — host, database name a
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import sys
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlparse
 
-#: Staging's Cloud SQL private IP and database name (infra/gcp/README.md). NOT overridable from
-#: the command line or the environment: a knob here is a way to point the scrub at production.
-EXPECTED_HOST = "10.122.0.3"
+#: The job-env settings that name the target (staging's Cloud SQL private IP and database name). The
+#: repo is public, so the address is not written here; the job mounts both by secret NAME. Nothing on
+#: the command line reaches them.
+EXPECTED_HOST_ENV = "EXPECTED_DB_PRIVATE_HOST"
+EXPECTED_DB_ENV = "EXPECTED_DB_NAME"
+#: Staging's database name: EXPECTED_DB_NAME must be exactly this (it is not sensitive).
 EXPECTED_DB = "pivota"
 EXPECTED_ENV = "staging"
 
@@ -104,11 +114,36 @@ def _rowcount(status: str) -> int:
 _HOST_OVERRIDE_QUERY_KEYS = frozenset({"host", "hostaddr", "service"})
 
 
-def static_problems(
-    url: str, env: Mapping[str, str], *, expected_host: str = EXPECTED_HOST,
-) -> List[str]:
-    """Reasons to abort BEFORE connecting at all. Empty list = connect (to `expected_host`)."""
+def _is_normalized_ip(host: str) -> bool:
+    """True when `host` is an IP address written in its normalized text (no leading zero, no hex,
+    no short form), so comparing it with a URL's host stays an exact string compare."""
+    try:
+        return str(ipaddress.ip_address(host)) == host
+    except ValueError:
+        return False
+
+
+def expected_target(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """(host, database, problems) from the job env. EXACT: no strip, no case-folding."""
     problems: List[str] = []
+    host = env.get(EXPECTED_HOST_ENV) or ""
+    database = env.get(EXPECTED_DB_ENV) or ""
+    if not host:
+        problems.append(f"{EXPECTED_HOST_ENV} is not set")
+    elif not _is_normalized_ip(host):
+        problems.append(f"{EXPECTED_HOST_ENV} is not an IP address in normalized text")
+    if not database:
+        problems.append(f"{EXPECTED_DB_ENV} is not set")
+    elif database != EXPECTED_DB:
+        problems.append(f"{EXPECTED_DB_ENV} is {database!r}, not {EXPECTED_DB!r}")
+    if problems:
+        return None, None, problems
+    return host, database, problems
+
+
+def static_problems(url: str, env: Mapping[str, str]) -> List[str]:
+    """Reasons to abort BEFORE connecting at all. Empty list = connect (to the URL's checked host)."""
+    expected_host, _, problems = expected_target(env)
     # EXACT: no strip, no case-folding. ' staging', 'staging ', 'STAGING', 'staging2' and
     # 'staging-old' are all refused. run_oneoff_job.sh passes ENV_VARS verbatim, so the only way
     # to a near-miss is someone typing one, and a near-miss is not a statement that this is staging.
@@ -125,8 +160,8 @@ def static_problems(
     if overrides:
         problems.append(f"DATABASE_URL query sets {', '.join(overrides)}")
     url_host = (parsed.hostname or "").lower()
-    if url_host != expected_host:
-        problems.append(f"DATABASE_URL host is {url_host!r}, not {expected_host!r}")
+    if expected_host is not None and url_host != expected_host:
+        problems.append(f"DATABASE_URL host is {url_host!r}, not {EXPECTED_HOST_ENV}")
     try:
         parsed.port
     except ValueError:
@@ -180,12 +215,10 @@ async def main(
     env: Optional[Mapping[str, str]] = None,
     *,
     connect: Optional[Callable[..., Awaitable[Any]]] = None,
-    expected_host: str = EXPECTED_HOST,
-    expected_db: str = EXPECTED_DB,
     out: Callable[[str], None] = print,
 ) -> int:
-    """`expected_host` / `expected_db` exist for tests only; nothing on the command line or in
-    the environment reaches them."""
+    """The target comes from the job env (EXPECTED_DB_PRIVATE_HOST, EXPECTED_DB_NAME); nothing on the
+    command line reaches it."""
     env = os.environ if env is None else env
     args = list(argv)
     if args[:1] not in (["census"], ["scrub"]) or len(args) > 2 or (
@@ -202,7 +235,7 @@ async def main(
     parsed = urlparse(url)
     out(f"db host {parsed.hostname} db name {parsed.path.lstrip('/')}")
 
-    problems = static_problems(url, env, expected_host=expected_host)
+    problems = static_problems(url, env)
     if problems:
         for problem in problems:
             out(f"ABORT: {problem}")
@@ -217,7 +250,8 @@ async def main(
     # nothing in the URL can steer this connection anywhere but the host checked above. port= goes
     # with it, and that is not decoration: measured on asyncpg 0.31, a `host=` keyword alone
     # DROPS the DSN's port and falls back to 5432 (or PGPORT), i.e. possibly a different server.
-    conn = await connect(url, host=expected_host, port=parsed.port or 5432)
+    _, expected_db, _ = expected_target(env)
+    conn = await connect(url, host=(parsed.hostname or "").lower(), port=parsed.port or 5432)
     try:
         problems = await server_problems(conn, expected_db=expected_db)
         if problems:

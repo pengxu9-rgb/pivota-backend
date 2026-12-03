@@ -31,6 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.rfc1918 import rfc1918
 
 from tests import net_guard_core as core
 
@@ -889,12 +890,12 @@ def test_two_copies_of_the_shim_on_the_path_install_the_guard_once(tmp_path):
         ({"DATABASE_URL": "postgresql:///x?host=/var/run/postgresql"}, []),
         ({"DATABASE_URL": "postgresql://u@%2Ftmp/x", "PGHOST": "/tmp"}, []),
         ({"SENTRY_DSN": "https://key@sentry.example/1"}, []),
-        ({"DATABASE_URL": "postgresql://u:p@10.25.0.2/x"}, ["DATABASE_URL -> 10.25.0.2"]),
+        ({"DATABASE_URL": f"postgresql://u:p@{rfc1918(10, 5)}/x"}, [f"DATABASE_URL -> {rfc1918(10, 5)}"]),
         ({"MIGRATION_DB_URL": "postgresql+psycopg2://u@db.example:5432/x"}, ["MIGRATION_DB_URL -> db.example"]),
         ({"DATABASE_URL": "postgresql://u@localhost,db.example:5433/x"}, ["DATABASE_URL -> db.example"]),
         ({"DATABASE_URL": "postgresql://u@localhost/x?host=203.0.113.27"}, ["DATABASE_URL -> 203.0.113.27"]),
         ({"PG_DSN": "dbname=x host=db.example user=u"}, ["PG_DSN -> db.example"]),
-        ({"PGHOST": "10.0.0.5"}, ["PGHOST -> 10.0.0.5"]),
+        ({"PGHOST": rfc1918(10, 5)}, [f"PGHOST -> {rfc1918(10, 5)}"]),
         # libpq's key=value form: spaces around "=", quoted values, hostaddr.
         ({"PG_DSN": "dbname=x host = db.example"}, ["PG_DSN -> db.example"]),
         ({"PG_DSN": "host = db.example port=5432"}, ["PG_DSN -> db.example"]),
