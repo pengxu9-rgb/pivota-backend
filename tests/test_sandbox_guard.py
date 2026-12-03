@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -543,29 +544,34 @@ def test_this_file_does_not_leak_platform_env():
 
 
 # --- hashed addresses (the repo is public) -------------------------------------------------------
-def test_the_prod_ips_are_held_only_as_three_sha256_digests():
-    from tests.sandbox_test_addresses import REAL_PROD_IP_SHA256
-
-    assert len(REAL_PROD_IP_SHA256) == 3
-    assert all(re.fullmatch(r"[0-9a-f]{64}", d) for d in REAL_PROD_IP_SHA256)
-    assert not hasattr(G, "_PROD_PRIVATE_IPS") and not hasattr(G, "_PROD_IP_RE")
+def test_the_guard_holds_no_list_of_prod_addresses():
+    """An allowlist (the sandbox's own range), so no prod or staging address, or digest of one, is here."""
+    assert not {"_PROD_PRIVATE_IPS", "_PROD_IP_RE", "_PROD_PRIVATE_IP_SHA256", "_names_a_prod_ip"} & set(vars(G))
+    source = Path(G.__file__).read_text(encoding="utf-8")
+    assert "hashlib" not in source and "private_ip_digests" not in source
 
 
 @pytest.mark.parametrize("value,hit", [
-    ("postgresql://u@192.0.2.25/db", True),
+    ("postgresql://u@192.0.2.25/db", True),     # prod's stand-in
     ("redis://192.0.2.196:6379", True),
     ("host=192.0.2.3", True),
     ("::ffff:192.0.2.25", True),
     ("192.0.2.25.nip.io", True),
-    ("192.0.2.250", False),      # a longer last octet is another address
-    ("192.0.2.1960", False),     # a 4-digit last octet is no address, not 192.0.2.196
+    ("192.0.2.250", True),                      # never listed anywhere: refused all the same
+    ("postgresql://u@10.20.30.40/db", True),    # an RFC 1918 address no list names
+    ("redis://172.16.0.9", True),
+    ("http://192.168.1.1/", True),
+    ("http://127.0.0.1:8080/", True),
+    ("198.51.100.200", True),                   # just outside the sandbox's (stand-in) range
+    ("198.51.100.5", False),                    # the sandbox's own range
+    ("198.51.100.126", False),
+    ("8.8.8.8", False),                         # public: other rules decide
+    ("192.0.2.1960", False),     # a 4-digit last octet is no address
     ("1192.0.2.25", False),      # the token is 1192.0.2.25: not an address
-    ("203.192.0.2.25", False),   # the token is 203.192.0.2: another address
     ("999.0.2.25 010.0.2.25", False),  # not addresses: ignored, never raises
-    ("198.51.100.5", False),
 ])
-def test_a_prod_ip_is_found_by_its_normalized_hash(value, hit):
-    assert G._names_a_prod_ip(value) is hit
+def test_a_private_ip_outside_the_sandbox_range_is_found(value, hit):
+    assert G._names_a_private_ip_outside_the_sandbox(value) is hit
 
 
 def test_no_sandbox_file_holds_a_real_prod_ip_or_the_real_sandbox_range():
@@ -575,7 +581,7 @@ def test_no_sandbox_file_holds_a_real_prod_ip_or_the_real_sandbox_range():
     from pathlib import Path
 
     from config.sandbox_identity import _masked_sha256
-    from tests.sandbox_test_addresses import REAL_PROD_IP_SHA256, REAL_SANDBOX_DB_NETWORKS_SHA256, ip_sha256
+    from tests.sandbox_test_addresses import REAL_SANDBOX_DB_NETWORKS_SHA256
 
     root = Path(__file__).resolve().parents[1]
     files = [p for pattern in ("config/sandbox_*.py", "config/platform.py", "jobs/sandbox_*.py", "scripts/sandbox/*",
@@ -590,7 +596,7 @@ def test_no_sandbox_file_holds_a_real_prod_ip_or_the_real_sandbox_range():
                 ip = ipaddress.ip_address(token)
             except ValueError:
                 continue
-            if ip_sha256(token) in REAL_PROD_IP_SHA256 or any(
-                    _masked_sha256(ip, prefix) == digest for prefix, digest in REAL_SANDBOX_DB_NETWORKS_SHA256):
+            # Prod's and staging's addresses: tests/test_public_repo_has_no_private_ips.py, repo-wide.
+            if any(_masked_sha256(ip, prefix) == digest for prefix, digest in REAL_SANDBOX_DB_NETWORKS_SHA256):
                 found.append(path.relative_to(root).as_posix())  # the file, never the address
     assert not found, found

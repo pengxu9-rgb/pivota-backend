@@ -27,6 +27,8 @@ SANDBOX_DROP_BUCKET = "pivota-sandbox-catalog-drop"
 #: The sandbox Cloud SQL private range (sandbox-infra pins it), as (prefix length, sha256 of the masked
 #: network string str(ipaddress.ip_network("<addr>/<prefix>", strict=False))). The repo is public, so
 #: the range is not written here; an address is in it when its own masked network hashes the same.
+#: The digest keeps the range out of plain sight only: it does NOT hide it (a private range is found from
+#: this digest in well under a second), and the sandbox's range is not sensitive.
 SANDBOX_DB_NETWORKS_SHA256 = ((20, "447f3aded69332bf20f941cf9f6eae4edcac48e2988f89b1da7a23d806a6404a"),)
 #: The sandbox Cloud SQL Auth Proxy socket directory prefix.
 SANDBOX_SQL_SOCKET_PREFIX = "/cloudsql/%s:" % SANDBOX_PROJECT
@@ -66,6 +68,11 @@ def _address_ok(addr: Address) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False  # a hostname resolves to anything; only an address in the range is the sandbox's
+    return in_sandbox_range(ip)
+
+
+def in_sandbox_range(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    """True when ``ip`` is in the sandbox Cloud SQL private range."""
     return any(_masked_sha256(ip, prefix) == digest for prefix, digest in SANDBOX_DB_NETWORKS_SHA256)
 
 
