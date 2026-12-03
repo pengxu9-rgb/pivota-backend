@@ -819,7 +819,7 @@ def test_nothing_updates_or_deletes_a_consent():
 #: A raw-SQL writer of A2A `state = 'quoting'` inside an UPDATE's SET (bounded by WHERE, a string's end or `;`,
 #: so a WHERE `state = 'quoting'` of the next statement in the same file is not mistaken for one).
 _RAW_QUOTING_WRITE = re.compile(
-    r"UPDATE\s+a2a_rail_purchases\s+SET\b(?:(?!\bWHERE\b|\"\"\"|'''|;).)*?\bstate\s*=\s*'quoting'", re.I | re.S)
+    r"UPDATE\s+(?:(?:public|main)\.)?a2a_rail_purchases\s+SET\b(?:(?!\bWHERE\b|\"\"\"|'''|;).)*?\bstate\s*=\s*'quoting'", re.I | re.S)
 
 
 async def test_the_a2a_re_quote_edge_is_closed_and_nothing_writes_it_in_raw_sql():

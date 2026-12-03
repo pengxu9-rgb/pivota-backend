@@ -15,7 +15,6 @@ import os
 import uuid
 import json
 import hashlib
-import hmac
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -61,6 +60,7 @@ from db.accounts import (
 )
 from db.orders import orders as orders_table
 from db.products import products_cache
+from utils import login_otp
 from utils.auth import create_access_token, decode_token
 from utils.edge_client_ip import edge_client_ip
 from utils.logger import logger as operator_logger
@@ -2124,25 +2124,25 @@ async def start_login(request: Request, body: LoginStartRequest):
     ip = edge_client_ip(request)
 
     # Generate OTP
-    import secrets
-
     if not settings.dev_mode:
-        otp_code = f"{secrets.randbelow(999999):06d}"
+        otp_code = login_otp.new_code()
     else:
         # For staging/dev, use deterministic code to simplify testing
         otp_code = "123456"
 
+    otp_tag = login_otp.code_tag(norm, otp_code)  # what is stored: never the code itself
+
     # The limits are counted in the transaction that stores the code (db/accounts.py). A database error refuses.
     try:
         try:
-            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_tag)
         except Exception as exc:
             if not is_asyncpg_busy_error(exc):
                 raise
             logger.warning("[AccountsAuth] transient DB state during OTP issue; retrying once")
             await _ensure_database_connected()
             await asyncio.sleep(0.05)
-            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_tag)
     except Exception as exc:
         logger.warning("[AccountsAuth] OTP start refused: database error_type=%s", type(exc).__name__)
         raise _error(
@@ -2231,8 +2231,8 @@ async def verify_login(body: VerifyRequest, request: Request):
     # (db/accounts.py). A database error refuses: a guess that was not counted is never compared.
     try:
         attempt = await take_login_otp_attempt(norm)
-        if attempt is None or not hmac.compare_digest(
-            attempt["otp_code"].encode("utf-8"), body.otp.strip().encode("utf-8", "surrogatepass")
+        if attempt is None or not login_otp.code_matches(
+            attempt["otp_code"], email_normalized=norm, code=body.otp.strip()
         ):
             raise invalid
         if not await consume_login_otp(attempt["id"]):
