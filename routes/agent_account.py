@@ -17,7 +17,10 @@ from db.agents import evict_agent_auth_cache, is_redacted_agent_api_key, redacte
 from db.auth_identity import upsert_membership
 from db.database import database
 from services.agent_registration_notify import notify_agent_registered
-from utils.auth import hash_password, verify_password, create_access_token, get_current_user
+from services.signin_attempt_limit import proven
+from services.signin_guard import sign_in_guarded
+from utils.auth import verify_password, create_access_token, get_current_user
+from utils.password_check import bcrypt_check, hash_in_thread
 
 router = APIRouter(prefix="/agent/account", tags=["agent-account"])
 
@@ -770,7 +773,7 @@ async def register_agent(data: AgentRegisterRequest, http_request: Request):
         key_table = await _resolve_agent_key_table(for_write=True)
 
         # 2. Create user account
-        password_hash = hash_password(data.password)
+        password_hash = await hash_in_thread(data.password)
         
         created_user_row = await database.fetch_one(
             """
@@ -970,8 +973,15 @@ async def _holds_agent_membership(user, agent, *, clock_skew: timedelta = timede
 
 
 @router.post("/login", response_model=AgentLoginResponse)
-async def login_agent(data: AgentLoginRequest):
+async def login_agent_limited(data: AgentLoginRequest, request: Request):
     """Agent login"""
+    return await sign_in_guarded(
+        request, account=_normalize_email(data.email), password=data.password,
+        sign_in=lambda attempt: login_agent(data, attempt))
+
+
+async def login_agent(data: AgentLoginRequest, attempt=None):
+    """The sign-in itself, uncounted: login_agent_limited is the route. One bcrypt for every address, real or not."""
     try:
         email = _normalize_email(data.email)
         # 1. Find user
@@ -980,13 +990,11 @@ async def login_agent(data: AgentLoginRequest):
             {"email": email}
         )
         
-        if not user:
-            raise HTTPException(status_code=401, detail="Invalid email or password")
-
         # 2. Verify password before saying anything about the account, so a wrong
-        # password cannot learn its role or status.
-        if not verify_password(data.password, user["password_hash"]):
+        # password cannot learn its role or status, or whether there is one.
+        if not await bcrypt_check(data.password, user["password_hash"] if user else None, verify_password):
             raise HTTPException(status_code=401, detail="Invalid email or password")
+        proven(attempt)
 
         if not user["active"]:
             raise HTTPException(status_code=403, detail="Account is deactivated")

@@ -128,6 +128,13 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          re-read and send again) | 400 | 404 | 401 | 503. A 4xx is re-wrapped by ErrorHandlerMiddleware (the
          gateway reads `detail.error`). Calls no rail; nothing of the body is logged.
 
+THE SHIP-TO (AGENPAS_SHIP_TO_ENABLED, default off, read per request; services/payment_orchestration/a2a_ship_to). On, a
+GET body of an A2A-rail purchase carries a top-level `token_requested` (yes / no) and, while the purchase is at or on its
+way to the approval and its checkout could be sent, `ship_to`: the name and address the checkout would be sent, no email,
+no phone. Added after the shared view: never in `detail`, the public route, the events or the webhooks, never logged. A
+failed read drops both. Such an answer is `Cache-Control: no-store`. Off: the body is byte for byte what it was. The card-choice POST's answer carries the same members (the
+page goes on from it); the shipping-address and consent answers do not.
+
 THE AGENT'S NAME. A GET body, either rail, carries a top-level `agent_display_name` (a string), the page's
 "Requested by" line: the name set by hand in agents.buyer_display_name (migration 297, a gated one-off) when that
 column is not NULL (it wins, and never falls through: '' hides a portal name), else the name the purchase's agent
@@ -149,7 +156,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 import db.a2a_rail_ledger as a2a_ledger
@@ -162,7 +169,7 @@ import db.reap_continuation as continuation
 from db.database import database
 from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
-from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
 from services.payment_orchestration.rails import RAIL_ID_PREFIX
@@ -254,6 +261,19 @@ async def _card_choice(parent: Dict[str, Any], agent_id: str, owner: str) -> Opt
     return _card_choice_view(rail_id, choice) if choice is not None else None
 
 
+async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
+    """See THE SHIP-TO above. {} for another rail, no row, or a failed read (never a 503, and never a value in the log):
+    the page then shows no approve button."""
+    if str(parent.get("rail") or "") != "a2a":
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return a2a_ship_to.for_row(row) if row is not None else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: ship-to read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
 async def _agent_display_name(agent_id: str) -> Optional[str]:
     """The agent's buyer-facing name (db/agents.get_buyer_display_name), or None: none, a bad shape, a blocked
     portal name, or a failed read (never a 503)."""
@@ -341,6 +361,7 @@ async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[st
 @router.get("/{purchase_id}")
 async def get_purchase_for_gateway(
     purchase_id: str,
+    response: Response,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
     # Read so the contract is visible, and IGNORED for scoping: the gateway's user ref is not the
     # backend's agent-user hash (see the module docstring). Never logged.
@@ -401,6 +422,9 @@ async def get_purchase_for_gateway(
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
+    if a2a_ship_to.enabled():
+        response.headers["Cache-Control"] = "no-store"  # it names a person and a street
+        body.update(await _ship_to(parent, agent_id, owner))
     return body
 
 
@@ -452,6 +476,10 @@ async def submit_shipping_address_for_gateway(
     #    while a purchase waited (the consent gate, the capture dial, a checkout step) ends the collection.
     if not shipping_capture.capture_enabled():
         return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_ADDRESS_NOT_COLLECTED})
+    # 1b. Its market must still be on (THE rule the view's form and the worker's ending read, market_off): a switched-off
+    #     market's purchase takes no address, before the consent read and before the body.
+    if shipping_capture.market_off(row):
+        return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED})
     # 2. The form is a consent-gated step (services/payment_orchestration/purchase_consent.py): no address is
     #    written before the buyer accepted on the AgenPas page. THE SAME read and rule as the views' gate
     #    (purchase_consent.snapshot + satisfied), always run: a failed read is FAILED (503, fail closed), and with
@@ -564,6 +592,7 @@ async def _record_card_choice(rail_id: str, agent_id: str, owner: str, handle: s
 async def confirm_card_choice_for_gateway(
     purchase_id: str,
     request: Request,
+    response: Response,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
     x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
 ):
@@ -630,6 +659,10 @@ async def confirm_card_choice_for_gateway(
     confirmed = await _card_choice(parent, agent_id, owner)
     if confirmed is not None:
         view["card_choice"] = confirmed
+    if a2a_ship_to.enabled():
+        # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
+        response.headers["Cache-Control"] = "no-store"
+        view.update(await _ship_to(parent, agent_id, owner))
     return view  # 200: the unified view, encoded as the read encodes it
 
 
