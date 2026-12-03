@@ -143,7 +143,7 @@ def test_the_prepare_gate_collects_the_postgres_statements():
     collected = [" ".join(str(sql).split()) for _where, sql in gate.collect_statements()]
     for statement in (events_db._INSERT_SQL, events_db._CLAIM_SQL, events_db._FINISH_SQL, events_db._RELEASE_SQL,
                       events_db._SELECT_CLAIMABLE_SQL, events_db._REAP_CANDIDATES_SQL, events_db._A2A_CANDIDATES_SQL,
-                      purchases._SELECT_A2A_MISSING_PARENTS_SQL, events_db._CREATE_TABLE_PG):
+                      events_db._A2A_CANDIDATES_WITH_WAIT_SQL, purchases._SELECT_A2A_MISSING_PARENTS_SQL, events_db._CREATE_TABLE_PG):
         assert " ".join(statement.split()) in collected, statement.strip().splitlines()[0]
 
 

@@ -128,6 +128,13 @@ SAME router as the read (its dial, key and scoping, like the shipping-address wr
          re-read and send again) | 400 | 404 | 401 | 503. A 4xx is re-wrapped by ErrorHandlerMiddleware (the
          gateway reads `detail.error`). Calls no rail; nothing of the body is logged.
 
+THE SHIP-TO (AGENPAS_SHIP_TO_ENABLED, default off, read per request; services/payment_orchestration/a2a_ship_to). On, a
+GET body of an A2A-rail purchase carries a top-level `token_requested` (yes / no) and, while the purchase is at or on its
+way to the approval and its checkout could be sent, `ship_to`: the name and address the checkout would be sent, no email,
+no phone. Added after the shared view: never in `detail`, the public route, the events or the webhooks, never logged. A
+failed read drops both. Such an answer is `Cache-Control: no-store`. Off: the body is byte for byte what it was. The card-choice POST's answer carries the same members (the
+page goes on from it); the shipping-address and consent answers do not.
+
 THE AGENT'S NAME. A GET body, either rail, carries a top-level `agent_display_name` (a string), the page's
 "Requested by" line: the name set by hand in agents.buyer_display_name (migration 297, a gated one-off) when that
 column is not NULL (it wins, and never falls through: '' hides a portal name), else the name the purchase's agent
@@ -149,7 +156,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 import db.a2a_rail_ledger as a2a_ledger
@@ -159,8 +166,10 @@ import db.agent_purchase_ledger as purchases
 import db.reap_agentic_ledger as reap_ledger
 import services.payment_orchestration.purchase_product_image as product_image
 import db.reap_continuation as continuation
+from db.database import database
+from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
-from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
 from services.payment_orchestration.rails import RAIL_ID_PREFIX
@@ -252,6 +261,19 @@ async def _card_choice(parent: Dict[str, Any], agent_id: str, owner: str) -> Opt
     return _card_choice_view(rail_id, choice) if choice is not None else None
 
 
+async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
+    """See THE SHIP-TO above. {} for another rail, no row, or a failed read (never a 503, and never a value in the log):
+    the page then shows no approve button."""
+    if str(parent.get("rail") or "") != "a2a":
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return a2a_ship_to.for_row(row) if row is not None else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: ship-to read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
 async def _agent_display_name(agent_id: str) -> Optional[str]:
     """The agent's buyer-facing name (db/agents.get_buyer_display_name), or None: none, a bad shape, a blocked
     portal name, or a failed read (never a 503)."""
@@ -316,6 +338,17 @@ def _unavailable() -> JSONResponse:
     return JSONResponse(status_code=503, content={"error": "temporarily_unavailable"})
 
 
+#: How long the consent write waits for a lock, each time, on Postgres.
+CONSENT_LOCK_WAIT_MS = 2000
+
+
+def _busy() -> JSONResponse:
+    """Another writer is on the row: nothing was recorded, the same request again is safe."""
+    answer = _unavailable()
+    answer.headers["Retry-After"] = "2"
+    return answer
+
+
 async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
     if purchase_id.startswith("pp_"):
         return await purchases.get_for_agent(purchase_id, agent_id)
@@ -328,6 +361,7 @@ async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[st
 @router.get("/{purchase_id}")
 async def get_purchase_for_gateway(
     purchase_id: str,
+    response: Response,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
     # Read so the contract is visible, and IGNORED for scoping: the gateway's user ref is not the
     # backend's agent-user hash (see the module docstring). Never logged.
@@ -388,6 +422,9 @@ async def get_purchase_for_gateway(
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
+    if a2a_ship_to.enabled():
+        response.headers["Cache-Control"] = "no-store"  # it names a person and a street
+        body.update(await _ship_to(parent, agent_id, owner))
     return body
 
 
@@ -439,6 +476,10 @@ async def submit_shipping_address_for_gateway(
     #    while a purchase waited (the consent gate, the capture dial, a checkout step) ends the collection.
     if not shipping_capture.capture_enabled():
         return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_ADDRESS_NOT_COLLECTED})
+    # 1b. Its market must still be on (THE rule the view's form and the worker's ending read, market_off): a switched-off
+    #     market's purchase takes no address, before the consent read and before the body.
+    if shipping_capture.market_off(row):
+        return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED})
     # 2. The form is a consent-gated step (services/payment_orchestration/purchase_consent.py): no address is
     #    written before the buyer accepted on the AgenPas page. THE SAME read and rule as the views' gate
     #    (purchase_consent.snapshot + satisfied), always run: a failed read is FAILED (503, fail closed), and with
@@ -551,6 +592,7 @@ async def _record_card_choice(rail_id: str, agent_id: str, owner: str, handle: s
 async def confirm_card_choice_for_gateway(
     purchase_id: str,
     request: Request,
+    response: Response,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
     x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
 ):
@@ -617,6 +659,10 @@ async def confirm_card_choice_for_gateway(
     confirmed = await _card_choice(parent, agent_id, owner)
     if confirmed is not None:
         view["card_choice"] = confirmed
+    if a2a_ship_to.enabled():
+        # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
+        response.headers["Cache-Control"] = "no-store"
+        view.update(await _ship_to(parent, agent_id, owner))
     return view  # 200: the unified view, encoded as the read encodes it
 
 
@@ -716,6 +762,27 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
         return None
 
 
+async def _hold_waiting_row(rail_id: str, agent_id: str) -> None:
+    """In a savepoint: a fault here never loses the consent. But a lock not had in time is the caller's: nothing is recorded
+    and the buyer's retry is (the sweep or a worker may be on the row, and what it does must not cross the acceptance)."""
+    try:
+        async with database.transaction():
+            await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - the consent is still recorded
+        if is_lock_timeout(exc):
+            raise
+        logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
+
+
+async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
+    """Tell the waiting row (db/a2a_rail_ledger.accept_card_consent). In a savepoint: its fault never loses the consent."""
+    try:
+        async with database.transaction():
+            await a2a_ledger.accept_card_consent(rail_id, agent_id, record["accepted_at"])
+    except Exception as exc:  # noqa: BLE001 - the worker's poll finds the consent
+        logger.warning("agent_internal_purchases: card consent accept failed error_type=%s", type(exc).__name__)
+
+
 @consent_router.post("/{purchase_id}/consents")
 async def record_purchase_consent(
     purchase_id: str,
@@ -772,16 +839,30 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    try:
-        record, created = await consents_db.record(
+    async def _record():
+        return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
             privacy_url=cfg.privacy_url, offer_issued_at=issued, purchase_id=parent_id,
             rail_buyer_ref=(str(row["rail_buyer_ref"]) if step == "card_binding" and row.get("rail_buyer_ref") else None),
         )
+
+    gated = purchase_consent.gate_on()
+    try:
+        if rail == "a2a" and step == "card_binding" and gated:
+            # The purchase may wait for exactly this consent before its card page is asked for: the row is held first, so
+            # the expiry sweep waits, and the consent and the wait's deadline land together. No lock is waited for longer
+            # than CONSENT_LOCK_WAIT_MS: the buyer is told to try again, and nothing is recorded.
+            async with database.transaction():
+                await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+                await _hold_waiting_row(rail_id, agent_id)
+                record, created = await _record()
+                await _accept_card_consent(rail_id, agent_id, record)
+        else:
+            record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)
-        return _unavailable()
+        return _busy() if gated and is_lock_timeout(exc) else _unavailable()
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
     logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s",
                    rail, rail_id, step, epoch, created)
