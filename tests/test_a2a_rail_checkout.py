@@ -3955,7 +3955,8 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch)
     text = json.dumps(body, default=str)
     for value in (EMAIL, *partial.values()):
         if len(value) > 3:  # not "US" / "TX", which "USD" and other words contain
-            assert value not in text, value
+            # A digits-only value (the postcode) through says_number: a time's microseconds can hold it by chance.
+            assert not (says_number(text, value) if value.isdigit() else value in text), value
     # No deadline yet (the worker has not looked): no `expires_at`. Complete, or past `opened`: no action.
     assert "expires_at" not in view.build_view({**row, "buyer_action_expires_at": None})["shipping_address_required"]
     assert "shipping_address_required" not in view.build_view({**row, "shipping_address": ADDRESS})
