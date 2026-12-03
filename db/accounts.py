@@ -26,6 +26,7 @@ from sqlalchemy.sql import func
 
 from db.auth_identity import upsert_membership
 from db.database import IS_POSTGRES, metadata, database
+from utils.login_otp import TAG_LIKE
 
 
 logger = logging.getLogger("accounts")
@@ -77,9 +78,12 @@ shop_login_otps = Table(
     "shop_login_otps",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("channel", String(10), nullable=False),  # email | sms
+    # email | sms | password | pwset. The last two are not codes: one row per counted password guess
+    # (services/signin_attempt_limit.py). EVERY statement on this table names the channel it means.
+    Column("channel", String(10), nullable=False),
     Column("email_normalized", String(255), nullable=True, index=True),
     Column("phone", String(32), nullable=True, index=True),
+    # A keyed tag of the code (utils/login_otp.py), not the code.
     Column("otp_code", String(12), nullable=False),
     Column("ip_address", String(45), nullable=True),
     Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
@@ -332,13 +336,13 @@ _LOGIN_OTP_IP_GUESSES_SQL_SQLITE = """
 """
 _TAKE_LOGIN_OTP_ATTEMPT_SQL = """
     UPDATE shop_login_otps SET attempt_count = attempt_count + 1
-     WHERE id = :id AND attempt_count < max_attempts
+     WHERE id = :id AND channel = 'email' AND attempt_count < max_attempts
        AND consumed_at IS NULL AND expires_at > clock_timestamp()
     RETURNING id, otp_code
 """
 _TAKE_LOGIN_OTP_ATTEMPT_SQL_SQLITE = """
     UPDATE shop_login_otps SET attempt_count = attempt_count + 1
-     WHERE id = :id AND attempt_count < max_attempts
+     WHERE id = :id AND channel = 'email' AND attempt_count < max_attempts
        AND consumed_at IS NULL AND expires_at > datetime('now')
     RETURNING id, otp_code
 """
@@ -366,12 +370,12 @@ _LOGIN_OTP_SENDS_SQL_SQLITE = """
 """
 _CONSUME_LOGIN_OTP_SQL = """
     UPDATE shop_login_otps SET consumed_at = clock_timestamp()
-     WHERE id = :id AND consumed_at IS NULL AND expires_at > clock_timestamp()
+     WHERE id = :id AND channel = 'email' AND consumed_at IS NULL AND expires_at > clock_timestamp()
     RETURNING id
 """
 _CONSUME_LOGIN_OTP_SQL_SQLITE = """
     UPDATE shop_login_otps SET consumed_at = datetime('now')
-     WHERE id = :id AND consumed_at IS NULL AND expires_at > datetime('now')
+     WHERE id = :id AND channel = 'email' AND consumed_at IS NULL AND expires_at > datetime('now')
     RETURNING id
 """
 
@@ -488,3 +492,49 @@ async def issue_login_otp(*, email_normalized: str, ip: str, otp_code: str) -> O
             max_attempts=5,
         ))
     return None
+
+
+# Deletes tagged login codes past their use (jobs/login_otp_purge.py says why by expiry, and why only tags).
+# ANY(ARRAY(...)), never IN (...): Postgres may run an IN subquery once per outer row (a nested loop), and one
+# that locks then hands out new rows each time, past its LIMIT. An ARRAY subquery runs once.
+_DELETE_EXPIRED_LOGIN_OTPS_SQL = """
+    DELETE FROM shop_login_otps
+     WHERE id = ANY(ARRAY(
+            SELECT id FROM shop_login_otps
+             WHERE otp_code LIKE :tag
+               AND expires_at < clock_timestamp() - (:age * INTERVAL '1 second')
+             ORDER BY expires_at
+             LIMIT :limit
+             FOR UPDATE SKIP LOCKED
+           ))
+    RETURNING id
+"""
+_DELETE_EXPIRED_LOGIN_OTPS_SQL_SQLITE = """
+    DELETE FROM shop_login_otps
+     WHERE id IN (
+            SELECT id FROM shop_login_otps
+             WHERE otp_code LIKE :tag
+               AND expires_at < datetime('now', '-' || :age || ' seconds')
+             ORDER BY expires_at
+             LIMIT :limit
+           )
+    RETURNING id
+"""
+_LOGIN_OTP_PURGE_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '3s'"
+#: Never delete a row sooner than this after its expiry: a deleted row gives back the guesses made on it. Ten
+#: minutes more than the guess window needs: created_at and expires_at are the app's clock, the cutoff the database's.
+LOGIN_OTP_MIN_AGE_SECONDS = LOGIN_OTP_GUESS_WINDOW_SECONDS - LOGIN_OTP_TTL_SECONDS + 600
+
+
+async def delete_expired_login_otps(*, expired_seconds_ago: int, limit: int) -> int:
+    """Delete at most `limit` tagged login codes that expired more than `expired_seconds_ago` ago."""
+    values = {
+        "tag": TAG_LIKE,
+        "age": max(LOGIN_OTP_MIN_AGE_SECONDS, int(expired_seconds_ago)),
+        "limit": max(1, min(int(limit), 1000)),
+    }
+    sql = _DELETE_EXPIRED_LOGIN_OTPS_SQL if IS_POSTGRES else _DELETE_EXPIRED_LOGIN_OTPS_SQL_SQLITE
+    async with database.transaction():
+        if IS_POSTGRES:  # rows are skipped, not waited for; this bounds a wait on the TABLE (a migration's lock)
+            await database.execute(_LOGIN_OTP_PURGE_LOCK_TIMEOUT_SQL)
+        return len(await database.fetch_all(sql, values))

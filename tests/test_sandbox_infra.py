@@ -1886,11 +1886,29 @@ def _res(resource, role, member, project=None):
     (_res(f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "roles/secretmanager.secretAccessor",
           "serviceAccount:sa-x@pivota-staging.iam.gserviceaccount.com"), True),
     (_res(f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "roles/secretmanager.secretAccessor", SA("sa-backend")), False),
+    # the project's own policy comes back from the search too; sandbox_policy judges it (with the
+    # allowed owners), so the resource scan skips exactly that resource, by id and by number ...
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{P}", "roles/owner", "user:ops@example.com"), False),
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{N}", "roles/owner", "user:ops@example.com"), False),
+    # ... and nothing else: a lookalike project and an owner on a resource are still findings
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{P}-x", "roles/owner", "user:ops@example.com"), True),
+    (_res(f"//storage.googleapis.com/{P}-catalog-drop", "roles/owner", "user:ops@example.com"), True),
 ])
 def test_s8_sandbox_resource_policies(item, bad):
     got = vc.sandbox_resources([item], P, N, drop_bucket=f"{P}-catalog-drop",
                                export_sa="sa-sandbox-export@pivota-prod.iam.gserviceaccount.com")
     assert bool(got) is bad, got
+
+
+def test_registry_read_targets_only_the_pivota_repo_that_exists():
+    # 2026-12-02 step 5: pivota-shared has no `pivota-gateway` repository (the live gateway image is
+    # pivota-shared/pivota/gateway), and Artifact Registry answers PERMISSION_DENIED for a missing
+    # repo, so a grant or a policy read naming it fails every time.
+    for name in ("bootstrap_sandbox.sh", "verify_sandbox.sh", "RUNBOOK.md"):
+        text = (SANDBOX / name).read_text()
+        assert "for repo in pivota; do" in text, name
+        assert "for repo in pivota pivota-gateway" not in text, name
+    assert "pivota-gateway/gateway" not in (SANDBOX / "deploy_sandbox.sh").read_text()
 
 
 def test_s8_org_search_skips_the_sandbox_own_project_and_allows_only_shared_registry_reads():

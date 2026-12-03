@@ -15,7 +15,6 @@ import os
 import uuid
 import json
 import hashlib
-import hmac
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -47,7 +46,6 @@ from db.accounts import (
     shop_users,
     shop_user_memberships,
     shop_user_passwords,
-    shop_login_otps,
     public_order_lookup_logs,
     shop_browse_history_events,
     normalize_email,
@@ -62,10 +60,12 @@ from db.accounts import (
 )
 from db.orders import orders as orders_table
 from db.products import products_cache
-from utils.auth import create_access_token, decode_token, hash_password, verify_password
+from utils import login_otp
+from utils.auth import create_access_token, decode_token
 from utils.edge_client_ip import edge_client_ip
 from utils.logger import logger as operator_logger
 from utils.order_track_token import verify_order_track_token
+from utils.password_check import encodable, hash_in_thread
 from utils.database_readiness import connect_database_with_timeout
 from utils.transient_errors import is_asyncpg_busy_error
 from services.ugc_capabilities_service import (
@@ -82,6 +82,8 @@ from services.merchant_psp_config_service import (
 from services.external_seed_search import (
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
 )
+from services.signin_guard import TOTAL_LIMIT_LINE as PASSWORD_TOTAL_LIMIT_LINE
+from services import signin_attempt_limit
 from services.refund_observability import build_order_refund_tracking_payload
 
 
@@ -2122,25 +2124,25 @@ async def start_login(request: Request, body: LoginStartRequest):
     ip = edge_client_ip(request)
 
     # Generate OTP
-    import secrets
-
     if not settings.dev_mode:
-        otp_code = f"{secrets.randbelow(999999):06d}"
+        otp_code = login_otp.new_code()
     else:
         # For staging/dev, use deterministic code to simplify testing
         otp_code = "123456"
 
+    otp_tag = login_otp.code_tag(norm, otp_code)  # what is stored: never the code itself
+
     # The limits are counted in the transaction that stores the code (db/accounts.py). A database error refuses.
     try:
         try:
-            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_tag)
         except Exception as exc:
             if not is_asyncpg_busy_error(exc):
                 raise
             logger.warning("[AccountsAuth] transient DB state during OTP issue; retrying once")
             await _ensure_database_connected()
             await asyncio.sleep(0.05)
-            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_code)
+            refusal = await issue_login_otp(email_normalized=norm, ip=ip, otp_code=otp_tag)
     except Exception as exc:
         logger.warning("[AccountsAuth] OTP start refused: database error_type=%s", type(exc).__name__)
         raise _error(
@@ -2229,8 +2231,8 @@ async def verify_login(body: VerifyRequest, request: Request):
     # (db/accounts.py). A database error refuses: a guess that was not counted is never compared.
     try:
         attempt = await take_login_otp_attempt(norm)
-        if attempt is None or not hmac.compare_digest(
-            attempt["otp_code"].encode("utf-8"), body.otp.strip().encode("utf-8", "surrogatepass")
+        if attempt is None or not login_otp.code_matches(
+            attempt["otp_code"], email_normalized=norm, code=body.otp.strip()
         ):
             raise invalid
         if not await consume_login_otp(attempt["id"]):
@@ -2244,6 +2246,9 @@ async def verify_login(body: VerifyRequest, request: Request):
             "TEMPORARY_UNAVAILABLE",
             "Temporary database unavailable. Please retry shortly.",
         )
+
+    # The mailbox is proven: earlier failures stop counting against this account.
+    await signin_attempt_limit.clear_account(norm)
 
     # Create or get shop user
     user_row = await create_or_get_shop_user(email=email, phone=body.phone)
@@ -2265,6 +2270,12 @@ async def verify_login(body: VerifyRequest, request: Request):
     return response
 
 def _validate_password_bytes(password: str) -> None:
+    if not encodable(password):
+        raise _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_INPUT",
+            "The password contains characters that cannot be used.",
+        )
     pw_bytes = password.encode("utf-8")
     if len(pw_bytes) < 8:
         raise _error(
@@ -2281,6 +2292,32 @@ def _validate_password_bytes(password: str) -> None:
         )
 
 
+async def _password_check(kind, *, account: str, request: Request, password: str, lookup):
+    """services/signin_attempt_limit.check_password with this API's answers: 429, 503, or what it returned."""
+    unavailable = _error(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "TEMPORARY_UNAVAILABLE",
+        "Temporarily unavailable. Please retry shortly.",
+    )
+    try:
+        return await signin_attempt_limit.check_password(
+            kind, account=account, address=edge_client_ip(request), password=password, lookup=lookup)
+    except signin_attempt_limit.TooManyAttempts as exc:
+        if exc.limit == "total":
+            # Constant text, no email, no address: an alert keys on it. The "pivota" logger reaches prod's logs.
+            operator_logger.warning(PASSWORD_TOTAL_LIMIT_LINE)
+        raise _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "Too many attempts. Please try again later.",
+        )
+    except signin_attempt_limit.Busy:
+        raise unavailable
+    except Exception as exc:
+        logger.warning("[AccountsAuth] password check refused: error_type=%s", type(exc).__name__)
+        raise unavailable
+
+
 @router.post("/auth/password/login")
 async def password_login(body: PasswordLoginRequest, request: Request):
     """
@@ -2291,38 +2328,33 @@ async def password_login(body: PasswordLoginRequest, request: Request):
     norm = normalize_email(email)
     _validate_password_bytes(body.password)
 
-    user_row = await database.fetch_one(
-        shop_users.select().where(shop_users.c.email_normalized == norm)
-    )
-    if not user_row:
+    async def lookup():
+        # One query for every case: unknown address, no password, a password.
+        row = await database.fetch_one(
+            select([shop_users, shop_user_passwords.c.password_hash.label("stored_password_hash")])
+            .select_from(shop_users.outerjoin(shop_user_passwords, shop_user_passwords.c.user_id == shop_users.c.id))
+            .where(shop_users.c.email_normalized == norm)
+        )
+        found = dict(row) if row else {}
+        stored = found.pop("stored_password_hash", None)
+        return stored, (found, stored)
+
+    user_row = await _password_check(
+        signin_attempt_limit.PASSWORD, account=norm, request=request, password=body.password, lookup=lookup)
+    if user_row is None:
+        # Unknown address, no password set, wrong password: one answer, after the same work.
         raise _error(
             status.HTTP_401_UNAUTHORIZED,
             "INVALID_CREDENTIALS",
             "Email or password is incorrect",
         )
 
-    pw_row = await database.fetch_one(
-        shop_user_passwords.select().where(shop_user_passwords.c.user_id == user_row["id"])
-    )
-    if not pw_row:
-        raise _error(
-            status.HTTP_400_BAD_REQUEST,
-            "NO_PASSWORD",
-            "No password is set for this account. Sign in with an email code once, then set a password.",
-        )
-
-    if not verify_password(body.password, pw_row["password_hash"]):
-        raise _error(
-            status.HTTP_401_UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Email or password is incorrect",
-        )
-
-    user_dict = dict(user_row)
+    user_dict, password_hash = user_row
+    user_row = user_dict
     await _mark_email_verified_best_effort(user_dict.get("id"))
     customer_membership = await sync_customer_auth_membership(
         user_dict,
-        password_hash=pw_row["password_hash"],
+        password_hash=password_hash,
     )
     session_payload = await _build_user_session(user_dict)
     response = JSONResponse(session_payload.dict())
@@ -2389,6 +2421,7 @@ async def aurora_exchange_login(body: AuroraExchangeRequest):
 
 @router.post("/auth/password/set")
 async def set_password(
+    request: Request,
     body: PasswordSetRequest,
     principal: AccountsPrincipal = Depends(get_accounts_principal),
 ):
@@ -2401,6 +2434,12 @@ async def set_password(
     """
     await _ensure_database_connected()
     _validate_password_bytes(body.new_password)
+    if not encodable(body.current_password):
+        raise _error(
+            status.HTTP_400_BAD_REQUEST,
+            "INVALID_INPUT",
+            "The password contains characters that cannot be used.",
+        )
 
     # Ensure user exists
     user_row = await database.fetch_one(
@@ -2421,7 +2460,16 @@ async def set_password(
 
     if existing:
         if body.current_password:
-            if not verify_password(body.current_password, existing["password_hash"]):
+            stored = existing["password_hash"]
+
+            async def lookup():
+                return stored, True
+
+            # Counted under the account, as sign-in is, with a limit of its own.
+            if not await _password_check(
+                signin_attempt_limit.PASSWORD_SET, account=str(user_row["email_normalized"]), request=request,
+                password=body.current_password, lookup=lookup,
+            ):
                 raise _error(
                     status.HTTP_401_UNAUTHORIZED,
                     "INVALID_CREDENTIALS",
@@ -2446,7 +2494,7 @@ async def set_password(
                     "Current password is required to change password",
                 )
 
-    password_hash = hash_password(body.new_password)
+    password_hash = await hash_in_thread(body.new_password)
     if existing:
         await database.execute(
             shop_user_passwords.update()
