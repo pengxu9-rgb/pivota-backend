@@ -178,19 +178,25 @@ async def test_308_works_under_an_empty_search_path_and_a_temporary_twin_never_t
     assert (await ledger.get_held_wait_close(pid))["operator_ref"] == "ops-1"
 
 
-def _pg_tool(name):
+def _pg_bin(major):
+    """The directory holding pg_dump and pg_restore of the SERVER's major, searched as
+    tests/test_seller_admission_m1_postgres._pg_bin does. The gate and the 17 restore check install that client
+    under /usr/lib/postgresql/<major>/bin, while PATH's pg_dump is Ubuntu's wrapper, which may report another major."""
     import shutil
     import subprocess
-    for candidate in [os.path.join(os.getenv("PG_BIN_DIR") or "", name), shutil.which(name) or ""]:
-        if candidate and os.path.isfile(candidate):
-            out = subprocess.run([candidate, "--version"], capture_output=True, text=True).stdout
-            return candidate, out
-    return None, ""
+    which = shutil.which("pg_dump")
+    for d in ([os.environ["PG_BIN_DIR"]] if os.environ.get("PG_BIN_DIR") else []) + [
+            f"/usr/lib/postgresql/{major}/bin", f"/opt/homebrew/opt/postgresql@{major}/bin",
+            f"/usr/local/opt/postgresql@{major}/bin"] + ([os.path.dirname(which)] if which else []):
+        tools = [os.path.join(d, t) for t in ("pg_dump", "pg_restore")]
+        if all(os.path.isfile(t) for t in tools) and all(f"(PostgreSQL) {major}." in subprocess.run(
+                [t, "--version"], capture_output=True, text=True, timeout=10).stdout for t in tools):
+            return d
+    return None
 
 
 async def test_308_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database():
     """The record and its guard come back whole: pg_restore runs with search_path '' (the 303 trap)."""
-    import re
     import subprocess
 
     import asyncpg
@@ -200,11 +206,10 @@ async def test_308_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
     from tests.test_a2a_rail_decline_close import _split
 
     server = int((await database.fetch_one("SHOW server_version_num"))["server_version_num"]) // 10000
-    dump, dump_version = _pg_tool("pg_dump")
-    restore, restore_version = _pg_tool("pg_restore")
-    majors = {int(m) for m in re.findall(r"\) (\d+)\.", dump_version + restore_version)}
-    if not dump or not restore or majors != {server}:
+    bin_dir = _pg_bin(server)
+    if bin_dir is None:
         pytest.skip(f"needs pg_dump and pg_restore of the server's major ({server}); set PG_BIN_DIR")
+    dump, restore = os.path.join(bin_dir, "pg_dump"), os.path.join(bin_dir, "pg_restore")
     dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
     base, _, name = dsn.rpartition("/")
     name = name.split("?")[0]
