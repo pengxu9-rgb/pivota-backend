@@ -178,7 +178,14 @@ and `gcloud --project "$SANDBOX_PROJECT" sql users delete pivota --instance sand
 APPLY=1 infra/gcp/sandbox/bootstrap_sandbox.sh iam
 ```
 **Check (heads-up to the controller first: it reads pivota-prod, -staging and -shared policies):**
-`verify_sandbox.sh iam`. In prod, staging and shared it reads the project policy AND, through
+```bash
+SANDBOX_ALLOWED_OWNERS=user:<owner-email>[,user:<other-email>] infra/gcp/sandbox/verify_sandbox.sh iam
+```
+`SANDBOX_ALLOWED_OWNERS` names the humans allowed to hold owner/editor on the sandbox project,
+as IAM members, comma-separated. Pass it in the environment on each run. It does not go in
+`config.local.sh`: that file takes only `SUBNET_RANGE` and `PSA_RANGE_START` lines, and any other
+line refuses the run. The real value stays out of the repo. Without it the sandbox project-policy line FAILS with "owners/editors NOT verified".
+In prod, staging and shared it reads the project policy AND, through
 Cloud Asset search, every resource-level policy (buckets, secrets, repos, ...). None may name a
 sandbox principal: its own service accounts, its service agents (`service-<N>@...`), its default
 Compute SA or its Cloud Build SA. The one allowance is `artifactregistry.reader` on the image repo
