@@ -179,7 +179,7 @@ def _fake_export_run(monkeypatch, env):
     monkeypatch.setattr(C, "_connect", connect)
     monkeypatch.setattr(C, "_store_from_env", lambda _env: object())
     monkeypatch.setattr(C, "export_catalog", export_catalog)
-    base = {"PIVOTA_ENV": "production", "CLOUD_RUN_JOB": "sandbox-catalog-export"}
+    base = {"PIVOTA_ENV": "production", "CLOUD_RUN_JOB": "sandbox-catalog-export", "CATALOG_EXPORT_EXPECT_DATABASE": "live_db-1:app"}
     return seen, asyncio.run(C._run("export", {**base, **env}))
 
 
@@ -194,7 +194,13 @@ def test_the_export_job_keeps_the_defaults_when_no_limit_is_set(clean_env, monke
     assert "deadline_seconds" not in seen["kw"] and "statement_timeout" not in seen["kw"]
 
 
-@pytest.mark.parametrize("bad", [{"CATALOG_EXPORT_DEADLINE_SECONDS": "99999"},
+def test_the_export_job_passes_the_expected_database(clean_env, monkeypatch):
+    seen, _ = _fake_export_run(monkeypatch, {})
+    assert seen["kw"]["expected_database"] == "live_db-1:app"
+
+
+@pytest.mark.parametrize("bad", [{"CATALOG_EXPORT_EXPECT_DATABASE": ""}, {"CATALOG_EXPORT_EXPECT_DATABASE": "a b"}, {"CATALOG_EXPORT_EXPECT_DATABASE": "a"}, {"CATALOG_EXPORT_EXPECT_DATABASE": "a:b\n"}, {},
+                                 {"CATALOG_EXPORT_DEADLINE_SECONDS": "99999"},
                                  {"CATALOG_EXPORT_STATEMENT_TIMEOUT": "forever"}])
 def test_a_bad_export_limit_refuses_before_the_job_connects(clean_env, monkeypatch, bad):
     called = []

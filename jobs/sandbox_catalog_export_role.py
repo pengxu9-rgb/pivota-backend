@@ -1,23 +1,38 @@
-"""The catalog export's prod role, per run (role design r3, R3 and R6). Run as the catalog tables'
+"""The two prod roles of the sandbox, per run (role design r3, R3 and R6; RUNBOOK 10a-role). Run as the tables'
 OWNER (the app's DATABASE_URL), as a gated prod one-off through the PR controller:
 
-    python -m jobs.sandbox_catalog_export_role grant     # R3: before a run
-    python -m jobs.sandbox_catalog_export_role revoke    # R6 step 2: after a run, always
+    python -m jobs.sandbox_catalog_export_role grant          # R3: before a catalog export
+    python -m jobs.sandbox_catalog_export_role revoke         # R6 step 2: after it, always
+    python -m jobs.sandbox_catalog_export_role grant-dump     # 10a-role, per run: before a schema dump
+    python -m jobs.sandbox_catalog_export_role revoke-dump    # after it, always
+
+The two -dump modes are the same steps for sandbox_schema_dump, over every ordinary and partitioned table of public (an
+extension's members aside): pg_dump locks each, which needs SELECT. A hand-typed `GRANT ... ON ALL TABLES` would name no
+database, and fails whole at the first relation its session may not grant on.
 
 The role itself (R1), its password and LOGIN (R4), and NOLOGIN plus ending its sessions (R6 step 1) are
 the owner's own psql steps; this module never sees a credential.
+
+WHICH DATABASE. Every check below but the session count speaks for the database this connection is in, and
+PUBLIC has CONNECT on the instance's others, so a run in the wrong one would look done. Both modes first
+compare it with EXPECT_DATABASE (given when the step is armed) and with what only the live database has
+(jobs/sandbox_source_identity), and read the role's grants in EVERY database: after a grant they are
+CONNECT here, USAGE on public and SELECT on the tables, privilege by privilege, and nothing else anywhere; after a
+revoke the first two alone. Unreadable is a STOP. search_path is pinned for both.
 
 grant: ONE transaction. Pre-reads B (the role reads nothing yet: the last run's R6 finished) and C (no
 PUBLIC SELECT on a catalog table), then check 0 (this connection owns every present catalog table, so
 its GRANT is real and the later REVOKE removes it), then SELECT on each present catalog table, then
 checks 1 to 10. ANY failed check rolls the whole transaction back, so the role is left with nothing,
-and the exit code is 3. Checks 4 and 5b are printed for a person to read; they do not fail.
+and the exit code is 3. Checks 4, 5b and 8d (pg_stat_statements' two views, which PUBLIC reads wherever that extension
+is, and which "reads nothing" leaves out: _PUBLIC_STATISTICS) are printed for a person to read; they do not fail.
 
 revoke: REVOKE SELECT on each present catalog table BY NAME (never `ON ALL TABLES IN SCHEMA`, which
 fails outright when the owner has no privilege on some other table there), each in its own savepoint,
 committed; then, whatever happened, the hard re-read: nothing readable (table- or column-level, any
 schema), no session, LOGIN off. Any failure is exit 3 (what was revoked stays revoked): the next run is
-blocked until it is explained.
+blocked until it is explained. Its last line says what HAPPENED, by how far it got (`Progress`): a refusal before the
+first REVOKE says that nothing was revoked and the role still holds its grants.
 
 Prints names, counts and SQLSTATEs only, never a value or an error's text. Exit 0 = done, 3 = STOP (read
 the lines, a database error included), 2 = bad usage.
@@ -31,6 +46,8 @@ import os
 import sys
 from typing import List, Optional, Sequence, Tuple
 
+from jobs.sandbox_source_identity import LIVE_FLOOR, grants_refusal, identity_refusal, pin_search_path
+
 ROLE = "sandbox_catalog_export"
 SCHEMA = "public"
 
@@ -38,8 +55,63 @@ _RELKINDS = "('r', 'p', 'v', 'm', 'S', 'f')"
 _USER_SCHEMAS = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'"
 
 
+ROLE_DUMP = "sandbox_schema_dump"
+
+#: The two views of the extension pg_stat_statements, which its own script makes readable by PUBLIC, so every role of
+#: every database that has it reads them. "Readable" leaves out exactly these: a VIEW of one of the two names, a member
+#: (pg_depend 'e') of the extension of that name; whose query is columns of ONE function call and nothing else (its text
+#: is pinned, because an object of initdb's leaves no pg_depend row and an owner can replace the query); that function
+#: the extension's own C code (a member, language c, its library and entry point, SECURITY INVOKER, no setting: an owner
+#: can replace a function too); and read through PUBLIC alone: the role, and every role it is a member of, neither
+#: owns it nor holds any privilege on it or on a column of it, and PUBLIC's is the plain SELECT the script gives. What
+#: they show such a role is statistics: another role's query text is hidden from whoever is not in pg_read_all_stats
+#: (CHECK_1). They are printed every time (READ_8D). $1 is the role.
+_COLUMNS = r"([a-z_]+\.)?[a-z0-9_]+(, ([a-z_]+\.)?[a-z0-9_]+)*"
+_ONE_CALL = (r"^ ?SELECT %s FROM ([a-z_][a-z0-9_]*\.)?(pg_stat_statements\(true\)|pg_stat_statements_info\(\)) "
+             r"[a-z_]+\([a-z0-9_]+(, [a-z0-9_]+)*\);$" % _COLUMNS)
+_PUBLIC_STATISTICS = """(c.relkind = 'v' AND c.relname IN ('pg_stat_statements', 'pg_stat_statements_info')
+ AND EXISTS (SELECT 1 FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+                AND d.refclassid = 'pg_extension'::regclass AND e.extname = 'pg_stat_statements')
+ AND regexp_replace(pg_get_viewdef(c.oid), '[ \\n]+', ' ', 'g') ~ '""" + _ONE_CALL + """'
+ AND ARRAY(SELECT p.proname::text FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid
+             JOIN pg_proc p ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid
+             JOIN pg_depend m ON m.classid = 'pg_proc'::regclass AND m.objid = p.oid AND m.deptype = 'e'
+             JOIN pg_extension e ON m.refclassid = 'pg_extension'::regclass AND e.oid = m.refobjid AND e.extname = 'pg_stat_statements'
+             JOIN pg_language l ON l.oid = p.prolang
+            WHERE w.ev_class = c.oid AND l.lanname = 'c' AND p.probin = '$libdir/pg_stat_statements' AND NOT p.prosecdef
+              AND p.proconfig IS NULL AND p.prokind = 'f'
+              AND p.prosrc ~ ('^' || c.relname || '(_[0-9]+_[0-9]+)?$')) = ARRAY[c.relname::text]
+ AND NOT pg_has_role($1::text::name, c.relowner, 'MEMBER')
+ AND NOT EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee <> 0 AND pg_has_role($1::text::name, a.grantee, 'MEMBER'))
+ AND NOT EXISTS (SELECT 1 FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = c.oid)
+ AND coalesce((SELECT array_agg(a.privilege_type::text) FROM aclexplode(c.relacl) a WHERE a.grantee = 0) = ARRAY['SELECT'], false))"""
+
+
 class Stop(Exception):
     """A check failed: the transaction is rolled back (grant) and the run is blocked."""
+
+
+class Progress:
+    """How far a step got, so that its last line says what happened. A COMMIT whose answer never came is its own state:
+    nothing may then say that it is done, or that it is not."""
+
+    def __init__(self) -> None:
+        self.state = "before"  # before, inside (the transaction), committing, committed
+        self.done = 0          # relations a REVOKE ran on: one the app may not revoke on is only a WARNING there
+        self.of = 0
+        self.left: Optional[int] = None  # relations the role still holds something on, read after the commit
+
+    def words(self, granting: bool) -> str:
+        if self.state in ("before", "inside"):
+            return ("rolled back: the role holds nothing new" if granting
+                    else "NOTHING was revoked: the role still holds whatever it held; run this step again")
+        if self.state == "committing":
+            return ("it is NOT KNOWN whether the %s was committed: the connection ended while it was; read the role's grants "
+                    "before anything else" % ("GRANT" if granting else "REVOKE"))
+        left = "what it still holds was not read" if self.left is None else "it still holds something on %d" % self.left
+        return ("committed" if granting else "the REVOKE is committed: it ran on %d of the %d relations the role held something on, "
+                "and %s; the next run is blocked" % (self.done, self.of, left))
 
 
 def _say(line: str) -> None:
@@ -57,11 +129,17 @@ async def _must_be_empty(conn, label: str, sql: str, *args) -> None:
         raise Stop(label)
 
 
-def _readable_sql() -> str:
-    """Every relation the role can read, table- or column-level (PUBLIC grants included)."""
+def _readable_sql(public_statistics: bool = False) -> str:
+    """Every relation the role can read, table- or column-level (PUBLIC grants included), but for _PUBLIC_STATISTICS;
+    with ``public_statistics``, those alone."""
     return ("SELECT c.oid::regclass::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE %s AND c.relkind IN %s AND (has_table_privilege($1, c.oid, 'SELECT') "
-            "OR has_any_column_privilege($1, c.oid, 'SELECT'))" % (_USER_SCHEMAS, _RELKINDS))
+            "OR has_any_column_privilege($1, c.oid, 'SELECT')) AND %s%s"
+            % (_USER_SCHEMAS, _RELKINDS, "" if public_statistics else "NOT ", _PUBLIC_STATISTICS))
+
+
+async def _read_public_statistics(conn, role: str) -> None:  # a human read
+    await _rows(conn, "READ_8D public_statistics_views_not_counted", _readable_sql(public_statistics=True), role)
 
 
 def _large_objects_sql(privilege: str) -> str:
@@ -78,21 +156,61 @@ def _large_objects_sql(privilege: str) -> str:
             "AND (a.grantee = 0 OR pg_has_role($1::text::name, a.grantee, 'MEMBER')))" % privilege)
 
 
-async def grant(conn, tables: Sequence[str], *, role: str = ROLE, schema: str = SCHEMA,
-                require_pg17: bool = True) -> None:
+#: What a schema dump locks: every ordinary and partitioned table of the schema, an extension's members aside; and what
+#: of the schema the role holds something on: a REVOKE is run there and nowhere else (one on a table the app may not
+#: grant on fails, and would block the step for good over a table the role holds nothing on).
+_DUMP_TABLES_SQL = """
+SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT EXISTS (
+   SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') ORDER BY 1"""
+_HELD_SQL = """
+SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = $1 AND (EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee = $2::text::regrole)
+   OR EXISTS (SELECT 1 FROM pg_attribute t, aclexplode(t.attacl) a WHERE t.attrelid = c.oid AND a.grantee = $2::text::regrole)) ORDER BY 1"""
+
+
+async def _must_be_the_database(conn, expected: Optional[str], schema: str, floor: Sequence[str]) -> None:
+    why = await identity_refusal(conn, expected, schema=schema, floor=floor)
+    if why:
+        raise Stop("DATABASE %s" % why)
+    _say("DATABASE is the expected one")
+
+
+async def _grants_must_be(conn, label: str, role: str, schema: str, tables: Optional[Sequence[str]]) -> None:
+    oids = None if tables is None else [r[0] for r in await conn.fetch(
+        "SELECT to_regclass(format('%I.%I', $1::text, t))::oid::int8 FROM unnest($2::text[]) AS t", schema, list(tables))]
+    why = await grants_refusal(conn, role, tables=oids, schema=schema)
+    if why:
+        raise Stop("%s %s" % (label, why))
+    _say("%s here only%s" % (label, "" if oids is None else ", tables=%d" % len(oids)))
+
+
+async def grant(conn, tables: Optional[Sequence[str]], *, role: str = ROLE, schema: str = SCHEMA, require_pg17: bool = True,
+                expected: Optional[str], floor: Sequence[str] = LIVE_FLOOR, progress: Optional[Progress] = None) -> None:
+    """``tables=None``: every table a schema dump locks (_DUMP_TABLES_SQL), read in the same transaction."""
+    progress = progress or Progress()
     pg17 = int(await conn.fetchval("SHOW server_version_num")) >= 170000
     if require_pg17 and not pg17:
         raise Stop("server is older than PostgreSQL 17 (check 2 needs its MAINTAIN)")
-    names = list(tables)
-    if not await conn.fetchval("SELECT count(*) FROM pg_roles WHERE rolname = $1", role):
+    if not await conn.fetchval("SELECT pg_catalog.count(*) FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $1::pg_catalog.text", role):
         raise Stop("role %s does not exist (R1 first)" % role)
     async with conn.transaction():
+        progress.state = "inside"
+        await pin_search_path(conn)
         await conn.execute("SET LOCAL statement_timeout = '30s'")
         await conn.execute("SET LOCAL lock_timeout = '2s'")
+        await _must_be_the_database(conn, expected, schema, floor)
+        names = list(tables) if tables is not None else [r[0] for r in await conn.fetch(_DUMP_TABLES_SQL, schema)]
+        if not names:
+            raise Stop("there is no table to grant on")
+        # A. before anything is granted: CONNECT of its own here, and nothing in any other database. What else it
+        #    holds here is checks 1 to 10's, and check 11 counts all of it after the grants.
+        await _grants_must_be(conn, "PRE_A grants_in_every_database", role, schema, None)
         present = [r[0] for r in await conn.fetch(
             "SELECT t FROM unnest($1::text[]) AS t WHERE to_regclass(format('%I.%I', $2::text, t)) IS NOT NULL",
             names, schema)]
         _say("PRESENT catalog_tables=%d of=%d" % (len(present), len(names)))
+        await _read_public_statistics(conn, role)
         # B. the previous run's R6 finished: the role reads nothing before this run grants
         await _must_be_empty(conn, "PRE_B readable_before_grant", _readable_sql(), role)
         # C. no PUBLIC SELECT on a catalog table (check 8 skips them; R6 would fail every run)
@@ -112,6 +230,9 @@ async def grant(conn, tables: Sequence[str], *, role: str = ROLE, schema: str = 
                 schema.replace('"', '""'), name.replace('"', '""'), role.replace('"', '""')))
         _say("GRANTED select_on=%d" % len(present))
         await _checks(conn, role, schema, names, present, pg17)
+        await _grants_must_be(conn, "CHECK_11 grants_in_every_database", role, schema, present)
+        progress.state = "committing"
+    progress.state = "committed"
     _say("GRANT_DONE role=%s tables=%d" % (role, len(present)))
 
 
@@ -184,81 +305,98 @@ async def _checks(conn, role: str, schema: str, names: Sequence[str], present: S
         "WHERE c.relrowsecurity OR c.relforcerowsecurity", list(present), schema)
 
 
-async def revoke(conn, tables: Sequence[str], *, role: str = ROLE, schema: str = SCHEMA) -> None:
+async def revoke(conn, tables: Optional[Sequence[str]], *, role: str = ROLE, schema: str = SCHEMA,
+                 expected: Optional[str], floor: Sequence[str] = LIVE_FLOOR, progress: Optional[Progress] = None) -> None:
     """REVOKE by NAME, one catalog table at a time (the list the grant used): `REVOKE ... ON ALL TABLES
     IN SCHEMA` fails outright, rolling back every revoke, when the owner has no privilege at all on
     any one other table in the schema. A table that cannot be revoked is recorded and the rest still
     go; the hard re-read below runs whatever happened."""
     import asyncpg
 
-    if not await conn.fetchval("SELECT count(*) FROM pg_roles WHERE rolname = $1", role):
+    progress = progress or Progress()
+    if not await conn.fetchval("SELECT pg_catalog.count(*) FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $1::pg_catalog.text", role):
         raise Stop("role %s does not exist" % role)
     failed: List[str] = []
     async with conn.transaction():
+        progress.state = "inside"
+        await pin_search_path(conn)
         await conn.execute("SET LOCAL statement_timeout = '30s'")
         await conn.execute("SET LOCAL lock_timeout = '2s'")
-        present = [r[0] for r in await conn.fetch(
-            "SELECT t FROM unnest($1::text[]) AS t WHERE to_regclass(format('%I.%I', $2::text, t)) IS NOT NULL",
-            list(tables), schema)]
-        revoked = 0
+        # a REVOKE in another database takes nothing back here, and its re-read would find nothing there
+        await _must_be_the_database(conn, expected, schema, floor)
+        held = [r[0] for r in await conn.fetch(_HELD_SQL, schema, role)]
+        present = held if tables is None else [t for t in tables if t in held]
+        revoked, progress.of = 0, len(present)
         for name in present:
             try:
                 async with conn.transaction():  # a savepoint: one failure does not undo the others
                     await conn.execute('REVOKE SELECT ON "%s"."%s" FROM "%s"' % (
                         schema.replace('"', '""'), name.replace('"', '""'), role.replace('"', '""')))
                 revoked += 1
+                progress.done = revoked
             except asyncpg.PostgresError as exc:
                 _say("REVOKE_FAILED %s %s" % (name, type(exc).__name__))
                 failed.append("revoke %s" % name)
-    _say("REVOKED tables=%d of=%d" % (revoked, len(present)))
-    if await _rows(conn, "REREAD readable", _readable_sql(), role):
-        failed.append("readable")  # a grant from another grantor survives this REVOKE
-    if await _rows(conn, "REREAD sessions", "SELECT pid::text FROM pg_stat_activity WHERE usename = $1", role):
-        failed.append("sessions")
-    if await conn.fetchval("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", role):
-        _say("REREAD rolcanlogin=true")
-        failed.append("login")
-    else:
-        _say("REREAD rolcanlogin=false")
+        progress.state = "committing"
+    progress.state = "committed"
+    _say("REVOKED ran_on=%d of=%d" % (revoked, len(present)))
+    async with conn.transaction():
+        await pin_search_path(conn)
+        progress.left = len(await _rows(conn, "REREAD held", _HELD_SQL, schema, role))
+        await _read_public_statistics(conn, role)
+        if await _rows(conn, "REREAD readable", _readable_sql(), role):
+            failed.append("readable")  # a grant from another grantor survives this REVOKE
+        if await _rows(conn, "REREAD sessions", "SELECT pid::text FROM pg_stat_activity WHERE usename = $1", role):
+            failed.append("sessions")
+        if await conn.fetchval("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1", role):
+            _say("REREAD rolcanlogin=true")
+            failed.append("login")
+        else:
+            _say("REREAD rolcanlogin=false")
+        # everything above but the sessions speaks for this database: what the role holds in ANY of them
+        why = await grants_refusal(conn, role, schema=schema)
+    if why:
+        _say("REREAD grants_in_every_database %s" % why)
+        failed.append("grants")
     if failed:
         raise Stop("after the REVOKE: " + ", ".join(failed))
     _say("REVOKE_DONE role=%s" % role)
 
 
-async def _run(mode: str, dsn: str) -> None:
+MODES = ("grant", "revoke", "grant-dump", "revoke-dump")
+
+
+async def _run(mode: str, dsn: str, expected: Optional[str], progress: Progress) -> None:
     import asyncpg
 
     from jobs.sandbox_catalog_copy import CATALOG_TABLES
 
     conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
     try:
-        if mode == "grant":
-            await grant(conn, [s.name for s in CATALOG_TABLES])
-        else:
-            await revoke(conn, [s.name for s in CATALOG_TABLES])
+        tables, role = (None, ROLE_DUMP) if mode.endswith("-dump") else ([s.name for s in CATALOG_TABLES], ROLE)
+        await (grant if mode.startswith("grant") else revoke)(conn, tables, role=role, expected=expected, progress=progress)
     finally:
         await conn.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m jobs.sandbox_catalog_export_role")
-    parser.add_argument("mode", choices=("grant", "revoke"))
+    parser.add_argument("mode", choices=MODES)
     args = parser.parse_args(argv)
     dsn = (os.environ.get("DATABASE_URL") or "").strip()
+    progress = Progress()
     if not dsn:
-        _say("STOP DATABASE_URL is not set")
+        _say("STOP DATABASE_URL is not set (%s)" % progress.words(args.mode.startswith("grant")))
         return 3
     try:
-        asyncio.run(_run(args.mode, dsn))
+        asyncio.run(_run(args.mode, dsn, os.environ.get("EXPECT_DATABASE"), progress))
     except Stop as exc:
-        _say("STOP %s (%s)" % (exc, "rolled back: the role holds nothing new" if args.mode == "grant"
-                               else "the REVOKE is committed; the next run is blocked"))
+        _say("STOP %s (%s)" % (exc, progress.words(args.mode.startswith("grant"))))
         return 3
     except Exception as exc:  # noqa: BLE001 - a database or connection error is a STOP too, never a traceback
         # the type and SQLSTATE only: a connection error's text can name the host
         _say("STOP %s sqlstate=%s (%s)" % (type(exc).__name__, getattr(exc, "sqlstate", None) or "-",
-                                           "rolled back: the role holds nothing new" if args.mode == "grant"
-                                           else "read the role's grants by hand before any next run"))
+                                           progress.words(args.mode.startswith("grant"))))
         return 3
     return 0
 

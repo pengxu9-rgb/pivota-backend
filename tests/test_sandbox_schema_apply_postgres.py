@@ -14,6 +14,7 @@ be IDENTICAL. Does not import `main`.
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import re
 import shutil
@@ -94,6 +95,7 @@ from jobs.sandbox_catalog_copy import LocalDirStore  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/sandbox/dump_prod_schema.sh"
 BASE = DATABASE_URL.rsplit("/", 1)[0]
+ADMIN = __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(DATABASE_URL).username  # owns what the tests create
 SRC_DB, DST_DB = "pivota_schema_src_test", "pivota_schema_dst_test"
 SRC, DST = "%s/%s" % (BASE, SRC_DB), "%s/%s" % (BASE, DST_DB)
 STAMP = "20261125T2300Z"
@@ -125,6 +127,9 @@ CREATE TABLE startup_sql_migrations (filename TEXT PRIMARY KEY, checksum TEXT NO
 CREATE TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT now());
 INSERT INTO startup_sql_migrations (filename, checksum) VALUES ('001_a.sql', 'c1'), ('002_b.sql', 'c2');
 INSERT INTO schema_migrations (id) VALUES ('001_taxonomy.sql'), ('052_commerce_kv.sql'), ('071_x.sql');
+CREATE TABLE a2a_rail_manual_resolution_audit (id int);
+CREATE TABLE merchant_agent_checkout_facts (id int);
+CREATE TABLE partner_agent_merchant_blocks (id int);
 COMMENT ON TABLE merchants IS 'comment-that-must-never-leave';
 GRANT SELECT ON merchants TO PUBLIC;
 INSERT INTO merchants VALUES ('m1', 'Brand', 'owner@person.example');
@@ -161,6 +166,14 @@ DUMP_ROLE, DUMP_PASSWORD = "sandbox_schema_dump_test", "dump-test-pw"
 DUMPER = _dsn_as(DUMP_ROLE, DUMP_PASSWORD, SRC_DB)
 
 
+async def grant_dump(conn):
+    """What `python -m jobs.sandbox_catalog_export_role grant-dump` grants (that job's own tests run it whole)."""
+    from jobs.sandbox_catalog_export_role import _DUMP_TABLES_SQL
+
+    for row in await conn.fetch(_DUMP_TABLES_SQL, "public"):
+        await conn.execute('GRANT SELECT ON public."%s" TO "%s"' % (row[0], DUMP_ROLE))
+
+
 async def _bootstrap_dump_role(admin):
     import asyncpg
 
@@ -170,8 +183,7 @@ async def _bootstrap_dump_role(admin):
     src_admin = await asyncpg.connect(SRC)
     try:
         await src_admin.execute('GRANT USAGE ON SCHEMA public TO "%s"' % DUMP_ROLE)
-        await src_admin.execute('GRANT SELECT ON ALL TABLES IN SCHEMA public TO "%s"' % DUMP_ROLE)
-        await src_admin.execute('GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "%s"' % DUMP_ROLE)
+        await grant_dump(src_admin)
     finally:
         await src_admin.close()
 
@@ -236,7 +248,9 @@ async def dbs():
 def _dump(tmp_path, *, dsn=DUMPER, env_extra=None):
     env = {"PATH": "%s:%s" % (os.path.dirname(PG_DUMP), os.environ.get("PATH", "")), "HOME": str(tmp_path),
            "PIVOTA_ENV": "production", "DATABASE_URL": dsn, "STAMP": STAMP,
-           "SCHEMA_DUMP_LOCAL_OUT_DIR": str(tmp_path / "drop")}
+           "SCHEMA_DUMP_LOCAL_OUT_DIR": str(tmp_path / "drop"), "SCHEMA_DUMP_EXPECT_DATABASE": "%s:%s" % (SRC_DB, ADMIN),
+           "SCHEMA_DUMP_EXCLUDE_SCHEMAS": "other_app",
+           "SCHEMA_DUMP_LEDGER_FLOOR": "schema_migrations=1@2026-01-01T00:00:00Z;startup_sql_migrations=1@2026-01-01T00:00:00Z"}
     env.update(env_extra or {})
     return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=300)
 
@@ -988,7 +1002,9 @@ F_CASES = {
     "owns_a_function": (["CREATE FUNCTION public.k() RETURNS int LANGUAGE sql AS 'SELECT 1'",
                          'ALTER FUNCTION public.k() OWNER TO "{d}"'], "owns a function"),
     "owns_a_type": (["CREATE TYPE public.e2 AS ENUM ('a')", 'ALTER TYPE public.e2 OWNER TO "{d}"'], "owns a function"),
-    "owns_a_schema": (['CREATE SCHEMA s2 AUTHORIZATION "{d}"'], "owns a function"),
+    # one nobody reviewed is refused before the ownership check is reached; the next test reaches it with such a name
+    "owns_an_unreviewed_schema": (['CREATE SCHEMA s2 AUTHORIZATION "{d}"'], "neither public nor on the reviewed exclusion list"),
+    "owns_the_excluded_schema": (['CREATE SCHEMA other_app AUTHORIZATION "{d}"'], "owns a function"),
     "owns_a_large_object": (["SELECT lo_create(4242)", 'ALTER LARGE OBJECT 4242 OWNER TO "{d}"'], "owns a function"),
     "may_write_a_large_object": (["SELECT lo_create(4243)", 'GRANT UPDATE ON LARGE OBJECT 4243 TO "{d}"'],
                                  "may write a large object"),
@@ -1008,6 +1024,25 @@ F_CASES = {
                               'ALTER ROLE "{d}" IN DATABASE "%s" SET search_path = public, pg_catalog' % SRC_DB,
                               'GRANT pg_write_all_data TO "{d}"'], "member of another role"),
 }
+
+
+async def test_owning_a_schema_is_refused_whatever_its_name(dbs, tmp_path):
+    """The ownership check itself: the same schema passes the list (it is on the armed list), owned by someone else or not."""
+    import asyncpg
+
+    src_admin = await asyncpg.connect(SRC)
+    try:
+        reviewed = {"SCHEMA_DUMP_EXCLUDE_SCHEMAS": "other_app other"}
+        await src_admin.execute("CREATE SCHEMA other")
+        done = _dump(tmp_path, env_extra=dict(reviewed, SCHEMA_DUMP_LOCAL_OUT_DIR=str(tmp_path / "not_owned")))
+        assert done.returncode == 0, done.stderr
+        await src_admin.execute('ALTER SCHEMA other OWNER TO "%s"' % DUMP_ROLE)
+        done = _dump(tmp_path, env_extra=reviewed)
+        assert done.returncode == 3 and "owns a function" in done.stderr, done.stderr
+        assert not (tmp_path / "drop").exists()
+    finally:
+        await src_admin.execute("DROP SCHEMA other")
+        await src_admin.close()
 
 
 @pytest.mark.parametrize("name", sorted(F_CASES))
@@ -1136,5 +1171,74 @@ async def test_a_not_valid_table_check_is_not_run_by_the_apply(dbs, tmp_path, mo
     try:
         store = _hand_drop(tmp_path, "CREATE TABLE public.x (a int);", pg_dump_version="%d.1" % await _server_major(dst))
         assert RAN not in await _notices_from(dst, lambda: A.apply_schema(dst, store))
+    finally:
+        await dst.close()
+
+
+# ------------------------------------------------------------------ a source with pg_stat_statements and one ledger
+STATS = "CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public"
+ONE_LEDGER = "schema_migrations=1@2026-01-01T00:00:00Z"
+
+
+async def _with_one_ledger(*statements):
+    import asyncpg
+
+    src = await asyncpg.connect(SRC)
+    try:
+        for s in ("CREATE EXTENSION pg_stat_statements", "DROP TABLE public.startup_sql_migrations", *statements):
+            await src.execute(s)
+        await grant_dump(src)
+    finally:
+        await src.close()
+
+
+async def test_a_dump_of_one_ledger_and_pg_stat_statements_applies_and_says_what_it_left_out(dbs, tmp_path):
+    await _with_one_ledger()
+    done = _dump(tmp_path, env_extra={"SCHEMA_DUMP_LEDGER_FLOOR": ONE_LEDGER})
+    assert done.returncode == 0, done.stderr
+    text = gzip.decompress((tmp_path / "drop" / STAMP / "schema.sql.gz").read_bytes()).decode()
+    manifest = json.loads((tmp_path / "drop" / STAMP / "_MANIFEST.json").read_text())
+    assert STATS + ";" in text and manifest["ledger_tables"] == "schema_migrations"  # the manifest names the one there is
+    dst = await _as_apply_role()
+    try:
+        report = await A.apply_schema(dst, LocalDirStore(tmp_path / "drop"))
+        assert report["skipped"] == [STATS] and report["ledger_rows"] == manifest["ledger_rows"] > 0
+        assert await dst.fetchval("SELECT count(*) FROM pg_extension WHERE extname = 'pg_stat_statements'") == 0
+        assert await dst.fetchval("SELECT to_regclass('public.pg_stat_statements')") is None
+        assert await dst.fetchval("SELECT to_regclass('public.startup_sql_migrations')") is None  # none invented
+    finally:
+        await dst.close()
+
+
+@pytest.mark.parametrize("floor,said", [
+    (ONE_LEDGER + ";startup_sql_migrations=1@2026-01-01T00:00:00Z", "the ledger startup_sql_migrations is not there"),
+    ("startup_sql_migrations=1@2026-01-01T00:00:00Z", "the ledger floor does not name schema_migrations"),
+])
+async def test_the_floor_names_exactly_the_ledgers_there_are(dbs, tmp_path, floor, said):
+    await _with_one_ledger()
+    done = _dump(tmp_path, env_extra={"SCHEMA_DUMP_LEDGER_FLOOR": floor})
+    assert done.returncode == 3 and said in done.stderr and not (tmp_path / "drop").exists()
+
+
+async def test_with_no_ledger_at_all_every_floor_is_refused(dbs, tmp_path):
+    await _with_one_ledger("DROP TABLE public.schema_migrations")
+    for floor in (ONE_LEDGER, "startup_sql_migrations=1@2026-01-01T00:00:00Z", ""):
+        done = _dump(tmp_path, env_extra={"SCHEMA_DUMP_LEDGER_FLOOR": floor})
+        assert done.returncode in (2, 3) and "ledger" in done.stderr.lower() and not (tmp_path / "drop").exists()
+
+
+@pytest.mark.parametrize("statement", ["CREATE VIEW public.z AS SELECT queryid FROM public.pg_stat_statements",
+                                       "CREATE VIEW public.z AS SELECT dealloc FROM public.pg_stat_statements_info"])
+async def test_what_uses_the_left_out_extension_fails_and_leaves_nothing(dbs, tmp_path, statement):
+    import asyncpg
+
+    await _with_one_ledger(statement)
+    done = _dump(tmp_path, env_extra={"SCHEMA_DUMP_LEDGER_FLOOR": ONE_LEDGER})
+    assert done.returncode == 0, done.stderr
+    dst = await _as_apply_role()
+    try:
+        with pytest.raises((asyncpg.UndefinedTableError, A.SchemaRefused), match="pg_stat_statements"):
+            await A.apply_schema(dst, LocalDirStore(tmp_path / "drop"))
+        assert await A._user_table_count(dst) == 0
     finally:
         await dst.close()

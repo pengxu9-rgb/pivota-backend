@@ -303,7 +303,7 @@ def _executed_mutations(log: Path) -> list[list[str]]:
         ["setup_catalog_drop.sh", "sandbox"],
         ["setup_catalog_drop.sh", "prod-writer"],
         ["deploy_sandbox.sh", "sandbox-r1"],
-        ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7"],
+        ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7", "live_db-1:app.login@x"],
     ],
 )
 def test_dry_run_executes_no_mutating_cloud_call(tmp_path, argv):
@@ -326,8 +326,9 @@ DRY_RUN_ARGVS = [
     ["bootstrap_sandbox.sh", "project"], ["bootstrap_sandbox.sh", "network"], ["bootstrap_sandbox.sh", "sql"],
     ["bootstrap_sandbox.sh", "secrets"], ["bootstrap_sandbox.sh", "iam"], ["setup_sandbox_lb.sh"],
     ["setup_catalog_drop.sh", "sandbox"], ["setup_catalog_drop.sh", "prod-writer"], ["deploy_sandbox.sh", "sandbox-r1"],
-    ["schema_dump_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:" + "b" * 64],
-    ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7"],
+    ["schema_dump_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:" + "b" * 64,
+     "live_db-1:app.login@x", "schema_migrations=71@2026-01-01T00:00:00Z;startup_sql_migrations=2@2026-01-02T00:00:00Z", "none"],
+    ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7", "live_db-1:app.login@x"],
 ]
 
 
@@ -1400,15 +1401,16 @@ def test_escape_hatch_for_file_and_version_values_is_narrow(tmp_path, key, value
 def test_t6_the_dump_role_is_made_in_sql_read_only_and_outside_cloudsqlsuperuser():
     rb = (SANDBOX / "RUNBOOK.md").read_text()
     role = rb[rb.index("*10a-role (**PROD**"):rb.index("*10a-prod (**PROD**")]
-    for must in ("CREATE ROLE sandbox_schema_dump LOGIN NOINHERIT", "NOT with `gcloud sql users create`",
-                 "default_transaction_read_only = on", "GRANT USAGE ON SCHEMA public", "pg_auth_members",
+    assert "GRANT SELECT ON" not in role  # never typed: the one-off grants, table by table, in the database it was armed with
+    for must in ("-v role=sandbox_schema_dump -v expect=<database:owner, given when armed> -f infra/gcp/sandbox/sql/create_prod_role.sql", "NOT with `gcloud sql users create`",
+                 "default_transaction_read_only = on", "USAGE on schema public", "pg_auth_members",
                  "prosecdef", "NOLOGIN PASSWORD NULL", "NEVER reused for the daily catalog export",
                  # review must-fix 4: the write paths the old checks missed
                  "has_any_column_privilege", "'r', 'p', 'v', 'm', 'S', 'f'",
                  "has_sequence_privilege('sandbox_schema_dump', c.oid, 'USAGE, UPDATE')",  # nextval() via USAGE
                  "TRIGGER, REFERENCES, MAINTAIN", "has_schema_privilege('sandbox_schema_dump', oid, 'CREATE')",
                  "has_database_privilege('sandbox_schema_dump', current_database(), 'CREATE')",
-                 "REVOKE CREATE ON SCHEMA public FROM PUBLIC", "GRANT SELECT ON ALL TABLES IN SCHEMA public",
+                 "REVOKE CREATE ON SCHEMA public FROM PUBLIC", "python -m jobs.sandbox_catalog_export_role grant-dump", "`revoke-dump`",
                  'read -rs DSN && printf %s "$DSN" | gcloud secrets versions add SANDBOX_SCHEMA_DUMP_DATABASE_URL',
                  # sandbox-backend d66c349c9: one allowed per-role setting, owns nothing at all, writes no LO
                  "setconfig <> ARRAY['default_transaction_read_only=on']",
@@ -1760,7 +1762,10 @@ def test_t4_one_pinned_base_and_one_commit_tag_only():
 DUMP_IMG = "us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:" + "c" * 64
 
 
-def _dump_run(tmp_path, fail_on=None, apply=True, img=DUMP_IMG):
+DUMP_DB, DUMP_FLOOR = "live_db-1:app.login@x", "schema_migrations=71@2026-01-01T00:00:00Z;startup_sql_migrations=2@2026-01-02T00:00:00Z"
+
+
+def _dump_run(tmp_path, fail_on=None, apply=True, img=DUMP_IMG, db=DUMP_DB, floor=DUMP_FLOOR, exclude="app_a app_b2"):
     log = tmp_path / "calls.jsonl"
     fake = tmp_path / "gcloud"
     fake.write_text(f"""#!{sys.executable}
@@ -1774,7 +1779,7 @@ sys.exit(1 if {fail_on!r} and {fail_on!r} in a else 0)
     env.pop("APPLY", None)
     if apply:
         env["APPLY"] = "1"
-    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), img], env=env, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), img, db, floor, *([] if exclude is None else [exclude])], env=env, capture_output=True, text=True, timeout=60)
     calls = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
     return res, calls
 
@@ -1911,6 +1916,16 @@ def test_registry_read_targets_only_the_pivota_repo_that_exists():
     assert "pivota-gateway/gateway" not in (SANDBOX / "deploy_sandbox.sh").read_text()
 
 
+def test_runbook_step5_passes_the_allowed_owners_by_env_as_the_verifier_reads_it():
+    # 2026-12-04 step 5: the iam check FAILED until the owner list was passed, and the runbook
+    # named the variable without saying how. config.local.sh refuses any line but the two ranges.
+    rb = (SANDBOX / "RUNBOOK.md").read_text()
+    step5 = rb[rb.index("## Step 5."):rb.index("## Step 6.")]
+    assert "SANDBOX_ALLOWED_OWNERS=user:<owner-email>" in step5
+    assert "infra/gcp/sandbox/verify_sandbox.sh iam" in step5
+    assert '"${SANDBOX_ALLOWED_OWNERS:-}"' in (SANDBOX / "verify_sandbox.sh").read_text()
+
+
 def test_s8_org_search_skips_the_sandbox_own_project_and_allows_only_shared_registry_reads():
     own = {"resource": f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "project": f"projects/{N}",
            "policy": _pol(("roles/secretmanager.secretAccessor", SA("sa-backend")))}
@@ -1952,7 +1967,7 @@ sys.exit(1 if "remove-iam-policy-binding" in a else 0)
 """)
     fake.chmod(0o755)
     env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
-    res = subprocess.run([bash, str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG], env=env, capture_output=True,
+    res = subprocess.run([bash, str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"], env=env, capture_output=True,
                          text=True, timeout=60)
     assert res.returncode == 3, res.stdout + res.stderr
     assert "!!! FAILED: could not remove" in res.stderr and "STILL ON a prod secret" in res.stderr
@@ -1970,7 +1985,7 @@ sys.exit(1 if ("remove-iam-policy-binding" in a or "execute" in a) else 0)
 """)
     fake.chmod(0o755)
     env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
-    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG], env=env, capture_output=True,
+    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"], env=env, capture_output=True,
                          text=True, timeout=60)
     assert res.returncode == 1 and "STILL ON a prod secret" in res.stderr
 
@@ -2308,7 +2323,7 @@ def test_a_symlinked_local_config_is_judged_by_its_target(tmp_path, target_mode,
 EXPORT_IMG = "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "e" * 64
 
 
-def _export_run(tmp_path, fail_on=(), apply=True, img=EXPORT_IMG, version="7", executions="", extra_env=None):
+def _export_run(tmp_path, fail_on=(), apply=True, img=EXPORT_IMG, version="7", db="live_db-1:app.login@x", executions="", extra_env=None):
     log = tmp_path / "calls.jsonl"
     fake = tmp_path / "gcloud"
     fake.write_text(f"""#!{sys.executable}
@@ -2324,7 +2339,7 @@ sys.exit(1 if any(f in a for f in {list(fail_on)!r}) else 0)
     env.pop("APPLY", None)
     if apply:
         env["APPLY"] = "1"
-    res = subprocess.run(["bash", str(SANDBOX / "catalog_export_prod.sh"), img, version], env=env,
+    res = subprocess.run(["bash", str(SANDBOX / "catalog_export_prod.sh"), img, version, db], env=env,
                          capture_output=True, text=True, timeout=60)
     calls = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
     return res, calls
@@ -2372,7 +2387,8 @@ def test_export_job_is_exactly_the_reviewed_run(tmp_path):
     assert arg(deploy, "--service-account") == "sa-sandbox-export@pivota-prod.iam.gserviceaccount.com"
     assert arg(deploy, "--set-secrets") == "DATABASE_URL=CATALOG_EXPORT_DATABASE_URL:7"  # the number, never latest
     assert arg(deploy, "--set-env-vars") == ("PIVOTA_ENV=production,CATALOG_COPY_GCS_URI=gs://pivota-sandbox-catalog-drop/catalog,"
-                                             "CATALOG_EXPORT_DEADLINE_SECONDS=4500,CATALOG_EXPORT_STATEMENT_TIMEOUT=30min")
+                                             "CATALOG_EXPORT_DEADLINE_SECONDS=4500,CATALOG_EXPORT_STATEMENT_TIMEOUT=30min,"
+                                             "CATALOG_EXPORT_EXPECT_DATABASE=live_db-1:app.login@x")
     assert arg(deploy, "--command") == "python" and "--args=-m,jobs.sandbox_catalog_copy,export" in deploy
     assert arg(deploy, "--max-retries") == "0" and arg(deploy, "--task-timeout") == "5400s"
     assert arg(deploy, "--vpc-egress") == "all-traffic"
@@ -2516,7 +2532,7 @@ note(a)
 
 
 def test_export_a_second_interrupt_during_cleanup_does_not_skip_it(tmp_path):
-    rc, calls, err = _interrupt_twice(tmp_path, "catalog_export_prod.sh", [EXPORT_IMG, "7"])
+    rc, calls, err = _interrupt_twice(tmp_path, "catalog_export_prod.sh", [EXPORT_IMG, "7", "live_db-1:app.login@x"])
     assert rc == 130, err
     done = [c for c in calls if c and c[0] not in ("started", "removing")]
     assert _export_verbs(done)[-4:] == ["ungrant", "list", "cancel", "delete-job"], done
@@ -2524,15 +2540,81 @@ def test_export_a_second_interrupt_during_cleanup_does_not_skip_it(tmp_path):
 
 
 def test_dump_a_second_interrupt_during_cleanup_does_not_skip_it(tmp_path):
-    rc, calls, err = _interrupt_twice(tmp_path, "schema_dump_prod.sh", [DUMP_IMG])
+    rc, calls, err = _interrupt_twice(tmp_path, "schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"])
     assert rc == 130, err
     assert any("remove-iam-policy-binding" in c for c in calls), calls
 
 
 def test_the_prod_scripts_say_prod_in_their_banner(tmp_path):
-    for script, args in (("catalog_export_prod.sh", [EXPORT_IMG, "7"]), ("schema_dump_prod.sh", [DUMP_IMG])):
+    for script, args in (("catalog_export_prod.sh", [EXPORT_IMG, "7", "live_db-1:app.login@x"]),
+                         ("schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"])):
         env = {**os.environ, "GCLOUD": str(_fake_gcloud(tmp_path)), "APPLY": "1"}
         res = subprocess.run(["bash", str(SANDBOX / script), *args], env=env, capture_output=True, text=True,
                              timeout=60)
         assert "changes WILL be made in project pivota-prod" in res.stdout, (script, res.stdout)
         assert "in project pivota-sandbox" not in res.stdout
+
+
+# ------------------------------------------------------------------- which database (12-01: the instance holds more than one)
+@pytest.mark.parametrize("db", ["", "a b", "live_db-1", "live_db-1:", ":app", "a:b:c", "x;y:a", "a'b:a", "a,b:a", "a:b,c", "x" * 64 + ":a"])
+def test_the_prod_scripts_want_the_databases_name(tmp_path, db):
+    for res, calls in (_dump_run(tmp_path, db=db), _export_run(tmp_path, db=db)):
+        assert res.returncode == 2 and calls == [], res.stdout + res.stderr
+        assert "as the controller gave it when the run was armed" in res.stderr
+
+
+@pytest.mark.parametrize("floor", ["", "71", "schema_migrations=71", "other=1@2026-01-01T00:00:00Z", "schema_migrations=1@2026-01-01",
+                                   "schema_migrations=1@2026-01-01T00:00:00Z,startup_sql_migrations=1@-", DUMP_FLOOR + ";x",
+                                   "schema_migrations=0@-", "schema_migrations=2@00000000000000000000", "schema_migrations=2@2026-13-01T00:00:00Z",
+                                   "schema_migrations=0@2026-01-01T00:00:00Z"])
+def test_the_dump_script_wants_the_ledgers_heads(tmp_path, floor):
+    res, calls = _dump_run(tmp_path, floor=floor)
+    assert res.returncode == 2 and calls == [] and "the ledgers' heads" in res.stderr
+
+
+def test_the_dump_job_gets_the_database_and_the_floor_whole(tmp_path):
+    res, calls = _dump_run(tmp_path)
+    assert res.returncode == 0, res.stderr
+    deploy = [c for c in calls if "deploy" in c][0]
+    env = dict(kv.split("=", 1) for kv in deploy[deploy.index("--set-env-vars") + 1].split(","))
+    assert env == {"PIVOTA_ENV": "production", "SANDBOX_SCHEMA_GCS_URI": "gs://pivota-sandbox-catalog-drop/schema",
+                   "SCHEMA_DUMP_EXPECT_DATABASE": DUMP_DB, "SCHEMA_DUMP_LEDGER_FLOOR": DUMP_FLOOR,
+                   "SCHEMA_DUMP_EXCLUDE_SCHEMAS": "app_a app_b2"}
+
+
+@pytest.mark.parametrize("exclude", [None, "", "A", "a,b", "a  b", "a;b", "a b ", "a=b", "x" * 64])
+def test_the_dump_script_wants_the_schemas_to_leave_out(tmp_path, exclude):
+    res, calls = _dump_run(tmp_path, exclude=exclude)
+    assert res.returncode == 2 and calls == [] and "the fourth argument" in res.stderr
+
+
+def test_the_floors_shape_is_one_in_both_scripts():
+    shapes = [re.findall(r"(?m)^FLOOR_(?:TIME|ONE)=.*$", (ROOT / f).read_text())
+              for f in ("infra/gcp/sandbox/schema_dump_prod.sh", "scripts/sandbox/dump_prod_schema.sh")]
+    assert len(shapes[0]) == 2 and shapes[0] == shapes[1]
+
+
+def test_no_schema_to_leave_out_is_written_down():
+    """The reviewed list is given when the run is armed: no script, job or document of the sandbox names one."""
+    for f in ("scripts/sandbox/dump_prod_schema.sh", "infra/gcp/sandbox/schema_dump_prod.sh"):
+        for m in re.finditer(r"EXCLUDE[A-Z_]*=\"?\$\{[A-Z0-9_]+[:-]+([^}]*)\}", (ROOT / f).read_text()):
+            assert m.group(1) == "", (f, m.group(0))
+
+
+def test_no_runbook_line_grants_on_a_named_database():
+    for path in (SANDBOX / "RUNBOOK.md", ROOT / "docs/sandbox/catalog_copy.md", SANDBOX / "sql/create_prod_role.sql"):
+        for line in path.read_text().splitlines():
+            m = re.search(r"GRANT \w+ ON DATABASE (\S+)", line)
+            assert not m or m.group(1) in ("%I", "<db>"), (path.name, line)
+
+
+def test_the_live_floor_is_one_list():
+    from jobs.sandbox_source_identity import LIVE_FLOOR
+
+    sql = (SANDBOX / "sql/create_prod_role.sql").read_text()
+    assert re.findall(r"'(\w+)'", re.search(r"v_floor CONSTANT text\[\] := ARRAY\[(.*?)\]", sql).group(1)) == list(LIVE_FLOOR)
+    dump = (ROOT / "scripts/sandbox/dump_prod_schema.sh").read_text()
+    assert re.search(r'(?m)^LIVE_FLOOR="([^"]*)"', dump).group(1).split() == list(LIVE_FLOOR)
+    migrations = "".join(p.read_text() for p in (ROOT / "db/migrations").glob("29[456]_*.sql"))
+    for table in LIVE_FLOOR:
+        assert "CREATE TABLE IF NOT EXISTS %s (" % table in migrations

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,9 @@ PUBLIC_SUFFIXES_SHA256 = "c42763ae99fe0d5729324654b9fbce4a17bf3ff0a3877644513f23
 SHARED_HOSTS_SHA256 = "73618533add1935d92ab76287090d905da81a17fac0009bef4dc2ceba02cd916"
 GENERIC_SECOND_LEVEL_LABELS_SHA256 = "e93422572646acd5b31a34d11dcc2651073cee821990d7bbfa95110d52afc623"
 BRAND_SUFFIX_TOKENS_SHA256 = "1fb952bd3aeaaecbb263512e1f02dd99e5822d5ebc69165e1e24577c83f914f0"
+
+#: services/seller_admission/version_dependent_code_points_v1.json. The gateway pins the same file by the same digest.
+VERSION_DEPENDENT_SHA256 = "34655e94079bce664f963dc9ba52b6f11039c1e4d3e5daa626cd8b9bc3e74797"
 
 #: Every case the brief requires the file to hold. A case may be added; none of these may go.
 REQUIRED_BRAND_CASES = {
@@ -460,3 +464,102 @@ def test_the_length_guards_bound_the_work_and_keep_long_urls():
     for text in ("," * 500_000, "Brand Alpha" + "," * 500_000, "Brand Alpha" + " ," * 250_000, "\u200b" * 500_000, "Brand Alpha" + "\U000E0041" * 500_000, ", inc" * 100_000):
         seller_brand_key(text)
     assert time.perf_counter() - start < 10.0
+
+
+# ── the version-dependent code points ─────────────────────────────────────────────────────────────────────
+
+
+def test_the_version_dependent_list_is_pinned_and_is_what_the_generator_writes():
+    import importlib.util
+    import unicodedata
+
+    from services.seller_admission.brand_key import VERSION_DEPENDENT_PATH, VERSION_DEPENDENT_UNICODE
+
+    assert hashlib.sha256(VERSION_DEPENDENT_PATH.read_bytes()).hexdigest() == VERSION_DEPENDENT_SHA256, (
+        "version_dependent_code_points_v1.json changed: regenerate it with "
+        "scripts/ops/gen_seller_admission_version_dependent.py, then update this digest and the gateway's"
+    )
+    assert VERSION_DEPENDENT_UNICODE == "14.0"
+    spec = importlib.util.spec_from_file_location("gen_vd", _REPO / "scripts" / "ops" / "gen_seller_admission_version_dependent.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    if unicodedata.unidata_version != "14.0.0":
+        pytest.skip(f"the generator runs on Unicode 14.0; this Python has {unicodedata.unidata_version}")
+    assert gen.build() == VERSION_DEPENDENT_PATH.read_text(encoding="utf-8")
+
+
+def test_a_brand_holding_a_version_dependent_code_point_has_no_key():
+    from services.seller_admission.brand_key import is_version_dependent
+
+    # New since 14.0: Cyrillic modifier letters (NFKC moved in 15.0), outlined Latin (NFKC to ASCII in 16.0), a letter
+    # cased in 16.0, an ideograph of 15.0 and of 15.1; and U+1171E and U+0295, assigned in 14.0, whose category moved.
+    for cp in (0x1E030, 0x1CCD6, 0x10D50, 0xA7CB, 0x31350, 0x2EBF0, 0x1171E, 0x0295):
+        raw = f"Brand{chr(cp)}Alpha"
+        assert is_version_dependent(raw), hex(cp)
+        assert seller_brand_key(raw) is None, hex(cp)
+    # Not: assigned in 14.0, removed before anything else, a noncharacter, private use.
+    for cp in (0x41, 0x3A3, 0xAC00, 0xE0001, 0xE01F0, 0xFDD0, 0xFFFE, 0xE000, 0xF0000, 0x10FFFD):
+        assert not is_version_dependent(f"Brand{chr(cp)}"), hex(cp)
+    assert not is_version_dependent("") and not is_version_dependent(None) and not is_version_dependent(42)
+    for case in CASES["brand_keys"]:
+        assert not is_version_dependent(case["raw"]), case["name"]
+
+
+def test_every_code_point_that_moves_between_python_and_the_database_is_version_dependent():
+    """The NFKC of production's database (Unicode 15.1) and this Python's (14.0) differ on the 62 Cyrillic modifier
+    letters; ten combining marks gained a class; neither is a key either copy may compute."""
+    import unicodedata
+
+    from services.seller_admission.brand_key import is_version_dependent
+
+    for cp in [*range(0x1E030, 0x1E06E), *range(0x10EFD, 0x10F00), 0x11F41, 0x11F42, 0x1E08F, *range(0x1E4EC, 0x1E4F0)]:
+        assert is_version_dependent(chr(cp)), hex(cp)
+        assert unicodedata.category(chr(cp)) == "Cn" or unicodedata.unidata_version != "14.0.0", hex(cp)
+
+
+def test_the_loaded_lookup_is_the_file_for_every_code_point():
+    """Every code point, against the file's own ranges: a loader or lookup that drops or shifts a range fails here."""
+    from services.seller_admission import brand_key
+
+    doc = json.loads(brand_key.VERSION_DEPENDENT_PATH.read_text(encoding="utf-8"))
+    ranges = [(int(a, 16), int(b, 16)) for a, b in doc["ranges"]]
+    wanted = bytearray(0x110000)
+    for a, b in ranges:
+        wanted[a:b + 1] = b"\x01" * (b - a + 1)
+    wrong = [cp for cp in range(0x110000) if brand_key._version_dependent_code_point(cp) != bool(wanted[cp])]
+    assert wrong == [], [hex(cp) for cp in wrong[:10]]
+    assert sum(wanted) == doc["count"]
+    # The last range, whose loss a hash of the file would not notice.
+    last = ranges[-1][1]
+    assert brand_key.is_version_dependent(f"Brand{chr(last)}") and seller_brand_key(f"Brand{chr(last)}") is None
+
+
+def test_the_generators_check_reports_a_change_in_any_column(monkeypatch):
+    """check() fails on a code point outside the set whose NFKC, class, lower case or either sigma form moved."""
+    import importlib.util
+    import unicodedata
+
+    if unicodedata.unidata_version != "14.0.0":
+        pytest.skip("the generator runs on Unicode 14.0")
+    spec = importlib.util.spec_from_file_location("gen_vd_check", _REPO / "scripts" / "ops" / "gen_seller_admission_version_dependent.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+
+    class Table:
+        def __init__(self, moved=None, column=None):
+            self.moved, self.column = moved, column
+
+        def __getitem__(self, cp):
+            row = [chr(cp), 0, chr(cp), "s", "s"]
+            if cp == self.moved:
+                row[self.column] = "moved"
+            return row
+
+    for column in range(5):
+        tables = {sys.executable: ("14.0.0", Table()), "newer": ("99.0.0", Table(0x41, column))}
+        monkeypatch.setattr(gen, "_table", lambda python, t=tables: t[python])
+        assert gen.check(["newer"]) == [("99.0.0", 1, ["0041"])], column
+        assert gen.main(["--check", "newer"]) == 1
+    tables = {sys.executable: ("14.0.0", Table()), "newer": ("99.0.0", Table(0x1E030, 3))}
+    monkeypatch.setattr(gen, "_table", lambda python, t=tables: t[python])
+    assert gen.check(["newer"]) == [("99.0.0", 1, [])], "a moved code point inside the set is not a failure"

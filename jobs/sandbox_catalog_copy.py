@@ -60,6 +60,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from jobs.sandbox_source_identity import EXPECT_RE, LIVE_FLOOR, grants_refusal, identity_refusal, name_sha256, pin_search_path
+
 logger = logging.getLogger("pivota.sandbox_catalog_copy")
 
 #: 2: every column classified (jobs/sandbox_catalog_columns.py) and JSON columns scrubbed (S3). A format-1
@@ -1249,7 +1251,9 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
                          statement_timeout: str = EXPORT_STATEMENT_TIMEOUT,
                          lock_timeout: str = EXPORT_LOCK_TIMEOUT,
                          idle_timeout: str = EXPORT_IDLE_IN_TRANSACTION_TIMEOUT,
-                         deadline_seconds: float = EXPORT_DEADLINE_SECONDS) -> Dict[str, Any]:
+                         deadline_seconds: float = EXPORT_DEADLINE_SECONDS,
+                         expected_database: Optional[str] = None,
+                         floor: Sequence[str] = LIVE_FLOOR) -> Dict[str, Any]:
     """Prod's load (S5): one READ ONLY snapshot, each table streamed (memory stays flat whatever the
     table's size), every statement under statement_timeout and lock_timeout, idle_in_transaction
     capped, and the whole export under a client-side deadline that terminates the connection.
@@ -1288,7 +1292,7 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
             tables, absent = await _export_tables(
                 conn, store, stamp, specs, schema, writers,
                 (("statement_timeout", statement_timeout), ("lock_timeout", lock_timeout),
-                 ("idle_in_transaction_session_timeout", idle_timeout)), expired)
+                 ("idle_in_transaction_session_timeout", idle_timeout)), expired, expected_database, floor)
         except Exception as exc:
             if expired:
                 raise CopyRefused("the export passed its %gs deadline; nothing was written" % deadline_seconds) from None
@@ -1320,6 +1324,7 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
         "stamp": stamp,
         "exported_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         "commit": commit,
+        "source_database_sha256": name_sha256(expected_database.split(":")[0]) if expected_database is not None else None,
         "tables": tables,
         "absent_optional_tables": absent,
     }
@@ -1329,7 +1334,8 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
 
 async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], schema: str,
                          writers: List[Any], limits,
-                         expired: Sequence[bool] = ()) -> Tuple[List[Dict[str, Any]], List[str]]:
+                         expired: Sequence[bool] = (), expected_database: Optional[str] = None,
+                         floor: Sequence[str] = LIVE_FLOOR) -> Tuple[List[Dict[str, Any]], List[str]]:
     tables: List[Dict[str, Any]] = []
     absent: List[str] = []
     async with conn.transaction(isolation="repeatable_read", readonly=True):
@@ -1340,6 +1346,19 @@ async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], sc
         for setting, value in limits + extra:
             # set_config(..., true) is SET LOCAL: it ends with this transaction.
             await conn.execute("SELECT pg_catalog.set_config($1, $2, true)", setting, value)
+        if expected_database is not None:  # in the snapshot every table is read from; the job always gives one
+            await pin_search_path(conn)
+            why = await identity_refusal(conn, expected_database, schema=schema, floor=floor)
+            if why:
+                raise CopyRefused(why)
+            # R3 and R6 ask this as the owner; the run asks it too, of the role it is: its grants, in every database
+            oids = await conn.fetch(
+                "SELECT c.oid::pg_catalog.int8 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = $1 AND c.relname = ANY ($2::pg_catalog.text[])", schema, [s.name for s in specs])
+            why = await grants_refusal(conn, await conn.fetchval("SELECT current_user::pg_catalog.text"),
+                                       tables=[r[0] for r in oids], schema=schema)
+            if why:
+                raise CopyRefused("the export's own role: %s" % why)
         for spec in specs:
             existing = await _source_columns(conn, schema, spec.name)
             if not existing:
@@ -1720,13 +1739,25 @@ def export_limits_from_env(env: Mapping[str, str]) -> Dict[str, Any]:
     return limits
 
 
+#: The live database:owner, given when the run is armed (in no file): the server must say it is this one.
+EXPORT_EXPECT_DATABASE_ENV = "CATALOG_EXPORT_EXPECT_DATABASE"
+
+
+def expected_database_from_env(env: Mapping[str, str]) -> str:
+    expect = env.get(EXPORT_EXPECT_DATABASE_ENV) or ""
+    given = EXPECT_RE.match(expect)
+    if not given or given.group(0) != expect:
+        raise CopyRefused("%s is not set (the live database:owner, given when the run is armed)" % EXPORT_EXPECT_DATABASE_ENV)
+    return expect
+
+
 async def _run(mode: str, env: Mapping[str, str]) -> Dict[str, Any]:
     from config.platform import commit_sha
 
     limits: Dict[str, Any] = {}
     if mode == "export":
         check_export_environment(env)
-        limits = export_limits_from_env(env)
+        limits = dict(export_limits_from_env(env), expected_database=expected_database_from_env(env))
     else:
         check_import_environment(env)
     store = _store_from_env(env)

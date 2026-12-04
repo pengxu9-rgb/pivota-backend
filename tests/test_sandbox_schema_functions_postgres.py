@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_sandbox_schema_apply_postgres import (  # noqa: F401 (dbs: the fixture)
-    BASE, DATABASE_URL, DST, DUMP_ROLE, PG_DUMP, PSQL, SOURCE_DDL, SRC, _as_apply_role, _dump, _hand_drop, _schema_of, _server_major, dbs, pytestmark,
+    BASE, DATABASE_URL, DST, DUMP_ROLE, PG_DUMP, PSQL, SOURCE_DDL, SRC, _as_apply_role, _dump, _hand_drop, _schema_of, _server_major, dbs, grant_dump, pytestmark,
 )
 
 from jobs import sandbox_schema_apply as A
@@ -47,8 +47,7 @@ async def _source_with(path):
     _psql(SRC, path)
     src = await asyncpg.connect(SRC)
     try:
-        await src.execute('GRANT SELECT ON ALL TABLES IN SCHEMA public TO "%s"' % DUMP_ROLE)
-        await src.execute('GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "%s"' % DUMP_ROLE)
+        await grant_dump(src)
     finally:
         await src.close()
 
