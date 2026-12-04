@@ -830,6 +830,19 @@ def test_sigterm_prints_the_partial_report_and_exits_4(monkeypatch):
 # ── operator-run only ───────────────────────────────────────────────────────────────────────────
 
 
+#: Table names that contain a job name and invoke nothing: removed from a text before it is matched, so every file is
+#: still scanned for a real invocation (a file that names one of these tables AND runs a job still hits).
+NOT_INVOCATIONS = (
+    "reap_cart_proof_refresh_cursors",  # the jobs' cursor table, named as data (scripts/ops/reap_staging_preflight.py)
+)
+
+
+def _without_table_names(text: str) -> str:
+    for name in NOT_INVOCATIONS:
+        text = text.replace(name, " ")
+    return text
+
+
 def test_nothing_that_runs_on_merge_or_on_a_schedule_names_these_jobs():
     """The backend deploys on merge. These jobs are provisioned ONLY by an operator running
     infra/gcp/setup_reap_cart_proof_jobs.sh: no workflow, no deploy script, no Cloud Build config,
@@ -844,7 +857,7 @@ def test_nothing_that_runs_on_merge_or_on_a_schedule_names_these_jobs():
     for path in paths:
         if path == own or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _without_table_names(path.read_text(encoding="utf-8", errors="replace"))
         checked += 1
         hits = [n for n in names if n in text]
         assert not hits, f"{path.relative_to(REPO)} names {hits}"
@@ -893,7 +906,7 @@ def test_no_script_under_scripts_invokes_these_jobs():
         if not path.is_file() or "__pycache__" in path.parts or path.suffix in (".pyc", ".csv", ".md"):
             continue
         checked += 1
-        hits = [n for n in names if n in _code_references(path)]
+        hits = [n for n in names if n in _without_table_names(_code_references(path))]
         assert not hits, f"{path.relative_to(REPO)} invokes {hits}"
     assert checked > 50, "the scan found almost nothing under scripts/"
 
@@ -915,6 +928,21 @@ def test_the_scripts_scan_sees_an_invocation_and_ignores_a_docstring(tmp_path):
     plain_import = tmp_path / "w.py"
     plain_import.write_text("import jobs.reap_cart_proof_refresh as refresh\n")
     assert "reap_cart_proof_refresh" in _code_references(plain_import)
+
+
+def test_a_table_name_alone_is_not_an_invocation_and_a_job_beside_it_still_is(tmp_path):
+    table_only = tmp_path / "t.py"
+    table_only.write_text('TABLES = "reap_cart_proof_refresh_cursors: lane domain next_cursor"\n')
+    assert "reap_cart_proof_refresh" not in _without_table_names(_code_references(table_only))
+    job = tmp_path / "j.py"
+    job.write_text('import subprocess\nsubprocess.run(["python", "-m", "jobs.reap_cart_proof_refresh"])\n')
+    assert "reap_cart_proof_refresh" in _without_table_names(_code_references(job))
+    both = tmp_path / "b.py"
+    both.write_text('X = "reap_cart_proof_refresh_cursors jobs.reap_cart_proof_refresh"\n')
+    assert "reap_cart_proof_refresh" in _without_table_names(_code_references(both))
+    wrapper = tmp_path / "w.sh"
+    wrapper.write_text("run_reap_cart_proof_refresh_x --now\n")
+    assert "reap_cart_proof_refresh" in _without_table_names(_code_references(wrapper))
 
 
 def test_the_wrapper_holds_no_literal_sentinel_merchant():
