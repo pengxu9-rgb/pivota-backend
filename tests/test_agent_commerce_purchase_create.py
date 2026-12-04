@@ -561,13 +561,56 @@ def test_merchant_entries_are_parsed_strictly_and_folded(monkeypatch):
 @pytest.mark.parametrize("raw,total,currency,ok", [
     ("USD:10000", 10000, "USD", True), ("USD:10000", 10001, "USD", False),
     ("USD:10000", 5000, "SGD", False),            # a currency with no cap is refused
-    ("usd:10000, SGD:13500", 13000, "SGD", True), ("", 1, "USD", False), ("10000", 1, "USD", False),
+    ("usd:10000, SGD:13500", 13000, "SGD", True), ("10000", 1, "USD", False),
     ("USD:0", 1, "USD", False), ("USD:-5", 1, "USD", False), ("USD:abc", 1, "USD", False),
     ("USD:10000", True, "USD", False),
 ])
 def test_the_amount_cap_is_per_currency_and_fails_closed(monkeypatch, raw, total, currency, ok):
+    # While the cap is SET it applies as before.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,SG")
     monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
     assert rail_router.amount_ok(total, currency) is ok
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("markets,total,currency,ok", [
+    (None, 1, "USD", True), (None, 5_000_000, "USD", True),          # unset: no spending cap of ours
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR, "USD", True),        # the broken-number bound, inclusive
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD", False),
+    (None, 5000, "SGD", False),                                      # its market is off
+    ("US,SG", 5000, "sgd", True), ("US,JP", 50_000_000, "JPY", True),
+    (None, 0, "USD", False), (None, -5, "USD", False), (None, True, "USD", False), (None, 10.0, "USD", False),
+    (None, 1, "", False), (None, 1, None, False),
+])
+def test_with_the_cap_unset_there_is_no_cap_only_the_broken_number_bound(monkeypatch, raw, markets, total, currency, ok):
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    if markets is not None:
+        monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    assert rail_router.amount_ok(total, currency) is ok
+
+
+def test_the_bound_holds_under_a_set_cap_too(monkeypatch):
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, f"USD:{10 ** 11}")
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR, "USD") is True
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD") is False
+
+
+@pytest.mark.parametrize("raw,dropped", [(None, None), ("", None), (" ", None), ("lots", "amount_limit_unset"),
+                                         ("USD:0", "amount_limit_unset"), ("USD:10000", None)])
+def test_only_a_set_but_unusable_cap_drops_the_rail(monkeypatch, raw, dropped):
+    # Unset or blank is no cap, never a reason to drop the rail; a value naming no usable cap cannot be read.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    monkeypatch.setattr(rail_router, "a2a_create_dials_on", lambda: True)
+    reason = rail_router.a2a_unavailable_reason(
+        agent_id=AGENT, merchant_domain=SHOP, market_country="US", item_source="cart_link", currency="USD",
+        worker_alive=True)
+    assert reason == dropped
 
 
 def test_the_router_names_every_rail_it_drops():
@@ -771,6 +814,24 @@ async def test_the_buyer_is_admitted_by_the_rails_own_rules_before_any_read(clie
     resp = await client.post(BASE, b)
     assert resp.status_code == 400 and reason in resp.text, resp.text
     assert stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+async def test_with_no_cap_set_the_rail_is_taken_and_a_large_total_opens(client, stubs, monkeypatch):
+    # Unset is no cap: no `amount_limit_unset`, and a total over any old cap opens.
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = 5_000_000
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
+
+
+async def test_with_no_cap_set_a_total_that_cannot_be_a_price_is_refused(client, stubs, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = rail_router.AMOUNT_SANITY_MAX_MINOR + 1
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 409 and "amount_over_limit" in resp.text
     await _nothing_written()
 
 

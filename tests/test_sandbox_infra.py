@@ -241,7 +241,7 @@ def test_render_refuses_a_web_url_that_is_not_a_sandbox_run_app_url(tmp_path):
     assert rc == 2
 
 
-@pytest.mark.parametrize("project", ["pivota-prod", "PIVOTA-SANDBOX", "388293626878", "pivota-staging-sbx", ""])
+@pytest.mark.parametrize("project", ["pivota-prod", "PIVOTA-SANDBOX", "987654321098", "pivota-staging-sbx", ""])
 def test_render_refuses_a_sandbox_project_that_is_not_one(tmp_path, project):
     rc = check_profile.main(["--render", str(tmp_path / "o"), "--web-url", WEB_URL,
                              "--gateway-host", "sandbox.mcp.pivota.cc", "--agenpaz-host", "sandbox.agenpaz.com",
@@ -737,6 +737,59 @@ def test_s3_lb_hostnames_must_be_sandbox_hosts(tmp_path, var, host):
     assert not (tmp_path / "calls.jsonl").exists()
 
 
+def test_lb_backend_services_are_created_without_a_timeout():
+    # 2026-12-02 step 6: add-backend refused the serverless NEG on a backend service created with
+    # --timeout=300 ("Timeout sec is not supported for a backend service with Serverless network
+    # endpoint groups"). The request timeout is Cloud Run's, set on the service.
+    code = [l for l in (SANDBOX / "setup_sandbox_lb.sh").read_text().splitlines() if not l.lstrip().startswith("#")]
+    assert not [l for l in code if "--timeout" in l], "a backend service must not be created with --timeout"
+
+
+def _lb_fake(tmp_path: Path, timeout: str) -> Path:
+    """Everything exists already (each describe succeeds), and both backend services have NO
+    backend and the given timeoutSec: the half state step 6 left on 2026-12-02."""
+    log = tmp_path / "calls.jsonl"
+    fake = tmp_path / "gcloud"
+    fake.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv[1:]
+open({str(log)!r}, "a").write(json.dumps(a) + "\\n")
+if "backend-services" in a and "describe" in a:
+    if "--format=value(timeoutSec)" in a: print({timeout!r})
+    sys.exit(0)                      # exists; backends[0].group prints nothing: no backend
+sys.exit(0)
+""")
+    fake.chmod(0o755)
+    return fake
+
+
+def _lb_apply(tmp_path: Path, timeout: str):
+    fake = _lb_fake(tmp_path, timeout)
+    env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
+    res = subprocess.run(["bash", str(SANDBOX / "setup_sandbox_lb.sh")], env=env,
+                         capture_output=True, text=True, timeout=60)
+    calls = [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    return res, calls
+
+
+def test_lb_rerun_on_a_backend_service_left_with_a_timeout_stops_and_names_the_delete(tmp_path):
+    res, calls = _lb_apply(tmp_path, "300")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "refusing: sandbox-bes-gateway exists with timeoutSec=300 and no backend" in res.stderr
+    assert "compute backend-services delete sandbox-bes-gateway --global --quiet" in res.stderr
+    # it names the delete; it never runs one, and attaches nothing
+    assert not [c for c in calls if "delete" in c or "add-backend" in c or "create" in c], calls
+
+
+@pytest.mark.parametrize("timeout", ["30", ""])
+def test_lb_rerun_with_the_default_timeout_attaches_the_neg(tmp_path, timeout):
+    res, calls = _lb_apply(tmp_path, timeout)
+    assert "refusing: sandbox-bes" not in res.stderr
+    attached = [c for c in calls if "add-backend" in c]
+    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz"}, calls
+    assert not [c for c in calls if "delete" in c], calls
+
+
 def test_s6_db_password_and_token_never_on_an_argv_and_temp_files_removed(tmp_path):
     pw, token = "PW-" + "q" * 40, "TOK-" + "z" * 40
     log, made = tmp_path / "calls.jsonl", tmp_path / "user-created"
@@ -1147,12 +1200,12 @@ def test_s8_run_service_secret_references_and_identity():
     assert _run(_spec()) == []
     assert _run(_spec(sa=f"sa-gateway@{P}.iam.gserviceaccount.com"))                       # wrong identity
     assert _run(_spec(image="us-west1-docker.pkg.dev/pivota-shared/pivota/backend:latest"))  # not digest-pinned
-    alias = {"run.googleapis.com/secrets": "prodkey:projects/388293626878/secrets/DATABASE_URL"}
+    alias = {"run.googleapis.com/secrets": "prodkey:projects/987654321098/secrets/DATABASE_URL"}
     aliased = _spec(ann=alias, env=[{"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "prodkey", "key": "latest"}}}])
     got = _run(aliased, expect=("REAP_API_KEY", "DATABASE_URL"))
     assert any("another project" in p or "not this project" in p for p in got), got     # cross-project ALIAS
     assert _run(_spec(env=[{"name": "X", "valueFrom": {"secretKeyRef": {"name": "STRAY_SECRET", "key": "1"}}}]))
-    assert _run(_spec(vols=[{"name": "v", "secret": {"secretName": "projects/388293626878/secrets/K"}}]))
+    assert _run(_spec(vols=[{"name": "v", "secret": {"secretName": "projects/987654321098/secrets/K"}}]))
     own = {"run.googleapis.com/secrets": f"k:projects/{N}/secrets/REAP_API_KEY"}
     assert _run(_spec(ann=own, env=[])) == []
 
@@ -1239,7 +1292,7 @@ sys.exit(1)
 
 
 def test_s8_a_declared_cross_project_alias_fails_even_unmounted():
-    ann = {"run.googleapis.com/secrets": "prodkey:projects/388293626878/secrets/DATABASE_URL"}
+    ann = {"run.googleapis.com/secrets": "prodkey:projects/987654321098/secrets/DATABASE_URL"}
     got = _run(_spec(ann=ann))  # no env references the alias
     assert any("secret alias prodkey" in p for p in got), got
 
@@ -1833,11 +1886,39 @@ def _res(resource, role, member, project=None):
     (_res(f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "roles/secretmanager.secretAccessor",
           "serviceAccount:sa-x@pivota-staging.iam.gserviceaccount.com"), True),
     (_res(f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "roles/secretmanager.secretAccessor", SA("sa-backend")), False),
+    # the project's own policy comes back from the search too; sandbox_policy judges it (with the
+    # allowed owners), so the resource scan skips exactly that resource, by id and by number ...
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{P}", "roles/owner", "user:ops@example.com"), False),
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{N}", "roles/owner", "user:ops@example.com"), False),
+    # ... and nothing else: a lookalike project and an owner on a resource are still findings
+    (_res(f"//cloudresourcemanager.googleapis.com/projects/{P}-x", "roles/owner", "user:ops@example.com"), True),
+    (_res(f"//storage.googleapis.com/{P}-catalog-drop", "roles/owner", "user:ops@example.com"), True),
 ])
 def test_s8_sandbox_resource_policies(item, bad):
     got = vc.sandbox_resources([item], P, N, drop_bucket=f"{P}-catalog-drop",
                                export_sa="sa-sandbox-export@pivota-prod.iam.gserviceaccount.com")
     assert bool(got) is bad, got
+
+
+def test_registry_read_targets_only_the_pivota_repo_that_exists():
+    # 2026-12-02 step 5: pivota-shared has no `pivota-gateway` repository (the live gateway image is
+    # pivota-shared/pivota/gateway), and Artifact Registry answers PERMISSION_DENIED for a missing
+    # repo, so a grant or a policy read naming it fails every time.
+    for name in ("bootstrap_sandbox.sh", "verify_sandbox.sh", "RUNBOOK.md"):
+        text = (SANDBOX / name).read_text()
+        assert "for repo in pivota; do" in text, name
+        assert "for repo in pivota pivota-gateway" not in text, name
+    assert "pivota-gateway/gateway" not in (SANDBOX / "deploy_sandbox.sh").read_text()
+
+
+def test_runbook_step5_passes_the_allowed_owners_by_env_as_the_verifier_reads_it():
+    # 2026-12-04 step 5: the iam check FAILED until the owner list was passed, and the runbook
+    # named the variable without saying how. config.local.sh refuses any line but the two ranges.
+    rb = (SANDBOX / "RUNBOOK.md").read_text()
+    step5 = rb[rb.index("## Step 5."):rb.index("## Step 6.")]
+    assert "SANDBOX_ALLOWED_OWNERS=user:<owner-email>" in step5
+    assert "infra/gcp/sandbox/verify_sandbox.sh iam" in step5
+    assert '"${SANDBOX_ALLOWED_OWNERS:-}"' in (SANDBOX / "verify_sandbox.sh").read_text()
 
 
 def test_s8_org_search_skips_the_sandbox_own_project_and_allows_only_shared_registry_reads():

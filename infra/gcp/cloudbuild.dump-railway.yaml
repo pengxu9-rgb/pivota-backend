@@ -1,5 +1,6 @@
 # Dump the Railway production Postgres into GCS from INSIDE GCP (us-west1 <-> Railway us-west is fast;
-# the laptop network is not). Then: infra/gcp/restore_to_cloudsql.sh staging gs://.../prod-<ts>.sql.gz
+# the laptop network is not). Then: infra/gcp/restore_to_cloudsql.sh - into staging ONLY with the owner's
+# go for that import; read that script's header first.
 #
 #   gcloud builds submit --no-source --config infra/gcp/cloudbuild.dump-railway.yaml --project pivota-prod \
 #     --substitutions=_BUCKET=pivota-prod-migration,_STAMP=$(date -u +%Y%m%dT%H%MZ)

@@ -1716,7 +1716,7 @@ async def _vic_quote(s: _Step) -> Optional[str]:
     WAIT, not a failure (the ledger's expiry sweep bounds it). A quote that prices the items at anything
     but the buyer's confirmed price, or in another currency, ends the purchase: the buyer confirmed a
     price, and shipping and tax are the only additions it may grow by (shown to them, all in, on the
-    rail's page). So does an all-in total over the rail's cap for the currency (`vic_quote_over_limit`)."""
+    rail's page). So does an all-in total `rail_router.amount_ok` refuses (`vic_quote_over_limit`: not a price, or over the cap while one is set)."""
     row = s.row
     if _market_mismatch(row):
         # Another market's address for this currency: no quote is asked for, no order goes out.
@@ -1735,9 +1735,9 @@ async def _vic_quote(s: _Step) -> Optional[str]:
         return await _token_failed(s, "quoting", "vic_quote_currency_mismatch")
     if quote.items_minor != vic_order.items_amount(row):
         return await _token_failed(s, "quoting", "vic_quote_price_changed")
-    # The rail's per-currency risk cap bounds what goes out, not only the items: create checked our price
-    # x quantity, but the order asks the buyer to approve the all-in total. Shipping and tax are bounded
-    # by it too (they can only add up to the cap less the items). No cap for the currency: no order.
+    # The all-in total the buyer is asked to approve: a number that can be a price, and within the rail's cap for
+    # the currency only while A2A_RAIL_MAX_TOTAL_MINOR is set (`amount_ok`; unset, the buyer approves it and the
+    # card issuer authorises it). Shipping and tax are bounded by that cap too, while it is set.
     if not rail_router.amount_ok(quote.total_minor, row.get("currency")):
         return await _token_failed(s, "quoting", "vic_quote_over_limit")
     try:
@@ -2202,13 +2202,17 @@ def checkout_total_minor(value: Any, currency: Any) -> Optional[int]:
 #: approves, and the token is minted for, an upper bound on what the merchant's checkout can come to.
 #: PER CURRENCY (`_allowance`): each env takes `CUR:value` entries ("USD:1000,JPY:1500"); a bare value is USD's
 #: (the single value these envs held before other currencies), and the defaults below are USD's only. A
-#: currency other than USD needs its own entry in ALL THREE, or its purchases are refused
-#: (`checkout_ceiling_unconfigured`): no minor unit means the same thing in two currencies.
+#: currency other than USD needs its own entry in both allowances, or its purchases are refused
+#: (`checkout_ceiling_unconfigured`): no minor unit means the same thing in two currencies. THE CAP IS OPTIONAL
+#: (A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR; the owner's decision: no spending cap of ours is the target). Unset or
+#: blank: no cap. Set: read as before (USD's default when its value is unusable; any other currency needs its own
+#: entry, else `checkout_ceiling_unconfigured`). Removing the value is the owner's flip.
 A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV = "A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS"
 A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV = "A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR"
 A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV = "A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR"
 CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT = 1500
 CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT = 1000
+#: USD's cap when A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR is SET but its USD value is unusable (as before). Unset: no cap.
 CHECKOUT_CEILING_MAX_MINOR_DEFAULT = 20000
 #: How today's ceiling is built (stored in `ceiling_source`): items + the two allowances above.
 CEILING_SOURCE_ALLOWANCE_V1 = "allowance_v1"
@@ -2227,7 +2231,9 @@ def _market_mismatch(row: Mapping[str, Any]) -> bool:
     the pairing was checked). No address yet is not a mismatch: the contact is simply incomplete."""
     address = a2a_shipping_address._address(row.get("shipping_address"))
     return bool(address) and not a2a_markets.address_matches_currency(address, row.get("currency"))
+#: Over A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR, only while it is set.
 CHECKOUT_CEILING_OVER_CAP = "checkout_ceiling_over_cap"
+#: The ceiling is not a number `rail_router.amount_ok` takes (over its sanity bound, or its market is off).
 CHECKOUT_CEILING_OVER_RAIL_LIMIT = "checkout_ceiling_over_rail_limit"
 CHECKOUT_ORDER_ID_PREFIX = "pvt-"
 
@@ -2297,9 +2303,10 @@ def checkout_ceiling(row: Mapping[str, Any]) -> Tuple[int, str]:
 
     Today (`allowance_v1`): our price x quantity, plus a tax allowance (A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS,
     USD default 1500 = 15%, rounded UP to the minor unit), plus a shipping allowance
-    (A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR, USD default 1000), at most A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR
-    (USD default 20000) and within the rail's own cap for the currency. All three are per currency
-    (`_allowance`); a currency other than USD with any of them unset is refused, `checkout_ceiling_unconfigured`.
+    (A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR, USD default 1000), per currency (`_allowance`); a currency other
+    than USD with either unset is refused, `checkout_ceiling_unconfigured`. At most A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR
+    ONLY WHILE IT IS SET (the target is no spending cap of ours: the buyer approves this maximum and the card issuer
+    authorises it), and always `rail_router.amount_ok`.
     Amounts are the currency's minor units (yen and won are whole units). A merchant's own all-in quote (its UCP
     checkout) replaces this function and nothing else. Raises `CeilingRefused`; never guesses a price."""
     currency = str(row.get("currency") or "").upper()
@@ -2314,14 +2321,18 @@ def checkout_ceiling(row: Mapping[str, Any]) -> Tuple[int, str]:
                      low=0, high=10000)
     shipping = _allowance(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, currency,
                           CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT, low=0, high=100_000)
-    cap = _allowance(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, currency, CHECKOUT_CEILING_MAX_MINOR_DEFAULT,
-                     low=1, high=10_000_000)
-    if bps is None or shipping is None or cap is None:
+    cap: Optional[int] = None
+    if (os.getenv(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV) or "").strip():
+        cap = _allowance(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, currency, CHECKOUT_CEILING_MAX_MINOR_DEFAULT,
+                         low=1, high=10_000_000)
+        if cap is None:
+            raise CeilingRefused(CHECKOUT_CEILING_UNCONFIGURED, refused=True)
+    if bps is None or shipping is None:
         raise CeilingRefused(CHECKOUT_CEILING_UNCONFIGURED, refused=True)
     items = price * quantity
     tax = -(-items * bps // 10000)  # up to the minor unit
     ceiling = items + tax + shipping
-    if ceiling > cap:
+    if cap is not None and ceiling > cap:
         raise CeilingRefused(CHECKOUT_CEILING_OVER_CAP, refused=True)
     if not rail_router.amount_ok(ceiling, currency):
         raise CeilingRefused(CHECKOUT_CEILING_OVER_RAIL_LIMIT, refused=True)
@@ -2616,7 +2627,7 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     sibling, e.g. a summary card) shows an amount `confirm_card_refused` cannot verify against `ceiling`,
     or the relay stripped a credential from it (a value it scrubbed is unknown: the card echoed the token).
     A purchase in another currency than USD: any card that shows anything money-like is refused
-    (checkout_amounts.confirm_card_refused_outside_usd: no non-USD shape is measured)."""
+    (checkout_amounts.cards_refused_outside_usd: no non-USD shape is measured; the cards together are size-capped)."""
     if int(getattr(setup, "credential_fields_stripped", 0) or 0) > 0:
         return True
     if getattr(setup, "text_amounts_refused", False):
@@ -2626,7 +2637,7 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     if str(currency or "").upper() != "USD":
         if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling <= 0:
             return True  # no positive ceiling refuses, as in USD
-        return not cards or any(checkout_amounts.confirm_card_refused_outside_usd(card.data) for card in cards)
+        return checkout_amounts.cards_refused_outside_usd([card.data for card in cards])
     return not cards or any(confirm_card_refused(card.data, ceiling) for card in cards)
 
 
