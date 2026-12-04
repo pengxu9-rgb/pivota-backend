@@ -566,7 +566,7 @@ async def _open_a2a_purchase(
     if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
         raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")
     if not rail_router.amount_ok(unit_minor * int(req.quantity), currency):
-        raise reap_svc.PurchaseRefused("amount_over_limit", "the total is over this rail's limit for its currency")
+        raise reap_svc.PurchaseRefused("amount_over_limit", "the total is not an amount this rail can take")
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()

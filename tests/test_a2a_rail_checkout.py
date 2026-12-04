@@ -980,12 +980,65 @@ def test_the_ceiling_allowances_and_cap_are_config_and_a_bad_value_falls_back(mo
     ({"currency": "USD", "our_price_minor": 0, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": True, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": 4650, "quantity": None}, "checkout_price_missing", False),
-    ({"currency": "USD", "our_price_minor": 18000, "quantity": 1}, "checkout_ceiling_over_cap", True),
 ])
 def test_no_ceiling_is_guessed(row, code, refused):
     with pytest.raises(worker.CeilingRefused) as raised:
         worker.checkout_ceiling(row)
     assert (raised.value.code, raised.value.refused) == (code, refused)
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("currency,price", [("USD", 18000), ("USD", 5_000_000), ("JPY", 2_000_000)])
+def test_the_ceiling_cap_is_optional_unset_there_is_none(monkeypatch, raw, currency, price):
+    # The owner's decision: the target is no spending cap of ours. Unset or blank, both caps are off.
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        if raw is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, raw)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    bps, shipping = (1500, 1000) if currency == "USD" else (1000, 1500)
+    expected = price + -(-price * bps // 10000) + shipping
+    assert worker.checkout_ceiling({"currency": currency, "our_price_minor": price, "quantity": 1}) == (
+        expected, worker.CEILING_SOURCE_ALLOWANCE_V1)
+
+
+@pytest.mark.parametrize("raw,currency,code", [
+    ("20000", "USD", "checkout_ceiling_over_cap"),      # set: the cap holds, as before
+    ("x", "USD", "checkout_ceiling_over_cap"),          # set but unusable for USD: its default 20000, as before
+    ("20000", "JPY", "checkout_ceiling_unconfigured"),  # set: another currency needs its own entry, as before
+])
+def test_while_the_ceiling_cap_is_set_it_holds_as_before(monkeypatch, raw, currency, code):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, raw)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": currency, "our_price_minor": 18000, "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == (code, True)
+
+
+def test_a_ceiling_that_cannot_be_a_price_is_refused_with_no_cap_set(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": "USD", "our_price_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                                 "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == ("checkout_ceiling_over_rail_limit", True)
+
+
+async def test_with_no_cap_set_a_purchase_over_the_old_caps_is_not_refused(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    pid = await _unlocked(our_price_minor=18000)
+    rail = _lock_rail()
+    assert await _step(rail, pid) != "refused"
+    row = await _row(pid)
+    assert row["refusal_reason"] is None and row["state"] != "refused"
+    assert row["quoted_total_minor"] == 18000 + 2700 + 1000  # the ceiling the token is minted for
 
 
 def test_a_ceiling_above_the_rails_own_cap_is_refused(monkeypatch):
@@ -1048,7 +1101,8 @@ async def test_a_second_tick_never_relocks_or_moves_the_ceiling(monkeypatch):
     assert rail.payload("payment.token-setup#submit")["amount_cents"] == ceiling
 
 
-async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent():
+async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "20000")  # while the cap is set
     pid = await _unlocked(our_price_minor=18000)
     rail = _lock_rail()
     assert await _step(rail, pid) == "refused"
@@ -2279,14 +2333,16 @@ async def test_a_padded_cryptogram_or_a_card_number_inside_an_order_id_never_rea
 
 
 def test_an_ordinary_order_id_is_not_card_or_cryptogram_shaped():
-    import uuid
-
     import random
     import string
 
     rng = random.Random(7)
     base62 = string.ascii_letters + string.digits
-    for order_id in ("1001", "ORD-12345", "112-1234567-1234567", str(uuid.uuid4()), uuid.uuid4().hex,
+    # Fixed uuids, never uuid.uuid4(): a random uuid hex can hold a 13-19 digit run that passes Luhn (CI on
+    # 2026-11-28 drew 6bede3723c8948778714933eb631027a, run 8948778714933), and the rule flags that on purpose
+    # (a match only costs the stored reference). These two hold no 13+ digit run at all.
+    for order_id in ("1001", "ORD-12345", "112-1234567-1234567",
+                     "0f8c3a5e-9b2d-4e71-a6c4-3d5e7f9b1a20", "0f8c3a5e9b2d4e71a6c43d5e7f9b1a20",
                      "pvt-ap_01234567.89abcdef.01234567", "SHOP-2026-ABCDEF", "48953700120034781234"):
         assert not worker._card_shaped(order_id), order_id
     # v6 (P2-H): modern alphanumeric ids are never taken for a cryptogram (the old rule held ~97% of them).
@@ -3955,7 +4011,8 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch)
     text = json.dumps(body, default=str)
     for value in (EMAIL, *partial.values()):
         if len(value) > 3:  # not "US" / "TX", which "USD" and other words contain
-            assert value not in text, value
+            # A digits-only value (the postcode) through says_number: a time's microseconds can hold it by chance.
+            assert not (says_number(text, value) if value.isdigit() else value in text), value
     # No deadline yet (the worker has not looked): no `expires_at`. Complete, or past `opened`: no action.
     assert "expires_at" not in view.build_view({**row, "buyer_action_expires_at": None})["shipping_address_required"]
     assert "shipping_address_required" not in view.build_view({**row, "shipping_address": ADDRESS})
@@ -4819,6 +4876,8 @@ def test_a_ceiling_outside_usd_needs_its_own_three_entries_and_is_in_its_minor_u
     for name in (worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV,
                  worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV):
         for value in ("1500", "", "JPY:x", "JPY:-1", "USD:1000"):  # a bare value is USD's, never JPY's
+            if value == "" and name == worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV:
+                continue  # the cap blank is no cap (test_the_ceiling_cap_is_optional)
             monkeypatch.setenv(name, value)
             with pytest.raises(worker.CeilingRefused) as raised:
                 worker.checkout_ceiling(row)
