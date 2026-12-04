@@ -392,3 +392,111 @@ def test_token_failures_close_even_with_output(monkeypatch, returncode, stdout):
                         lambda *a, **k: subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=""))
     with pytest.raises(gate.GateClosed, match="no access token"):
         gate.access_token()
+
+
+# ------------------------------------------------------------------ age at the read that saw the run (12-04)
+# Prod's ALL-executions read takes ~77 s. Judged against the time AFTER every read, a minute cron that the jobs
+# list (read first) saw running looked older than 60 s, so the gate closed at once as "long-running" instead of
+# re-reading. The age is now taken at the START of the read that saw the run.
+
+SLOW_READ = timedelta(seconds=80)
+
+
+def named(row, name):
+    row.setdefault("metadata", {})["name"] = name
+    return row
+
+
+def test_a_short_run_seen_by_the_jobs_list_is_short_even_after_a_slow_read():
+    jobs_read = QUIET - SLOW_READ
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(jobs_read - timedelta(seconds=10))}
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    # Without the read times (the old behaviour) the same run is 90 s old at `now`: long-running.
+    with pytest.raises(gate.GateClosed, match="long-running") as caught:
+        evaluate(jobs=jobs)
+    assert not isinstance(caught.value, gate.ShortRunClosed)
+    # With them it is 10 s old at the read that saw it: a short run, re-read (and still CLOSED).
+    with pytest.raises(gate.ShortRunClosed, match=CRON):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
+
+
+def test_a_run_long_at_the_read_that_saw_it_still_closes_at_once():
+    jobs_read = QUIET - SLOW_READ
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(jobs_read - timedelta(seconds=61))}
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    with pytest.raises(gate.GateClosed, match="long-running") as caught:
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
+    assert not isinstance(caught.value, gate.ShortRunClosed)
+
+
+@pytest.mark.parametrize("where", ["executions", "per_job"])
+def test_each_read_ages_its_own_rows(where):
+    read = QUIET - SLOW_READ
+    row = execution(CRON, done=False, started=stamp(read - timedelta(seconds=20)))
+    kwargs = {"executions": [execution("example-done")], "per_job": {}}
+    if where == "executions":
+        kwargs["executions"] = [execution("example-done"), row]
+        seen = {"jobs": read, "executions": read}
+    else:
+        kwargs["per_job"] = {gate.REQUIRED_JOBS[0]: [row]}
+        seen = {"jobs": read, "executions": QUIET, f"per_job:{gate.REQUIRED_JOBS[0]}": read}
+    with pytest.raises(gate.ShortRunClosed):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen=seen, **kwargs)
+    # The same row aged at another read's time (here `now`) is long: each read's own time is what counts.
+    with pytest.raises(gate.GateClosed, match="long-running"):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen={}, **kwargs)
+
+
+@pytest.mark.parametrize("later_read", ["executions", "per_job"])
+def test_a_latest_execution_a_later_read_shows_finished_has_ended(later_read):
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    done = named(execution(CRON), CRON + "-x")
+    if later_read == "executions":
+        assert evaluate(jobs=jobs, executions=[execution("example-done"), done]).startswith("cpu_peak_5m=")
+    else:
+        assert evaluate(jobs=jobs, per_job={gate.REQUIRED_JOBS[0]: [done]}).startswith("cpu_peak_5m=")
+
+
+@pytest.mark.parametrize("other", ["still running", "another name", "no name"])
+def test_a_latest_execution_not_shown_finished_by_name_still_counts(other):
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    if other == "no name":
+        latest.pop("name")
+        row = named(execution(CRON), "")
+    elif other == "another name":
+        row = named(execution(CRON), CRON + "-y")
+    else:
+        row = named(execution(CRON, done=False, started=stamp(QUIET - timedelta(seconds=90))), CRON + "-x")
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=jobs, executions=[execution("example-done"), row])
+
+
+def test_check_once_records_when_each_read_started(monkeypatch):
+    """Each read's time is taken BEFORE it runs: the fake reads move the clock on, as prod's slow reads do."""
+    now = {"t": QUIET - timedelta(seconds=300)}
+    took = {"jobs": 3, "executions": 77, "per_job": 2}
+    seen_by_evaluate = {}
+
+    def fake_evaluate(when, *, pages, executions, jobs, per_job, seen=None):
+        seen_by_evaluate.update(now=when, seen=dict(seen))
+        return "summary"
+
+    def gcloud(args, timeout=180):
+        kind = "jobs" if args[:3] == ["run", "jobs", "list"] else ("per_job" if "--job" in args else "executions")
+        now["t"] += timedelta(seconds=took[kind])
+        return list(required_jobs().values()) if kind == "jobs" else [execution("example-done")]
+
+    monkeypatch.setattr(gate, "gcloud_json", gcloud)
+    monkeypatch.setattr(gate, "access_token", lambda: "t")
+    monkeypatch.setattr(gate, "fetch_cpu_series", lambda when, token: pages(0.01, 0.01, 0.01))
+    monkeypatch.setattr(gate, "evaluate", fake_evaluate)
+    start = now["t"]
+    assert gate.check_once(lambda: now["t"]) == "summary"
+    s = lambda seconds: start + timedelta(seconds=seconds)
+    assert seen_by_evaluate == {"now": s(3 + 77 + 2 + 2), "seen": {
+        "jobs": s(0), "executions": s(3),
+        f"per_job:{gate.REQUIRED_JOBS[0]}": s(3 + 77), f"per_job:{gate.REQUIRED_JOBS[1]}": s(3 + 77 + 2)}}

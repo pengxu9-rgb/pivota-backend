@@ -10,7 +10,12 @@ Prints a summary line and then the literal line `GATE_OPEN` (exit 0) only when A
     ways: every job's latest execution, ALL executions (no --limit), and per job for relgraph-sync and
     retailer-ingest-drain. The jobs list must contain those two, and the execution list must not be empty;
   - a running execution older than 60 s (or with no readable start) closes at once; a shorter one (a minute
-    cron) is re-read up to 3 times, 25 s apart; the whole gate gives up (CLOSED) after 5 minutes.
+    cron) is re-read up to 3 times, 25 s apart; the whole gate gives up (CLOSED) after 5 minutes. An
+    execution's age is taken at the START of the read that saw it running, not after all reads: the
+    ALL-executions read alone takes over a minute in prod, so judging a minute cron seen by the jobs list
+    against the time after that read made every short run look long (closed at once, never re-read). A job's
+    latest execution that the jobs list shows unfinished, but that a LATER read shows finished, has ended.
+    Anything running in any read still keeps the gate closed: the age only chooses re-read or close.
 
 THE GATE IS NOT A LOCK: two callers can both read OPEN. A launcher that must not overlap another takes its own
 lock (the seed batch launcher creates a GCS object with ifGenerationMatch=0).
@@ -187,14 +192,25 @@ def execution_finished(execution: dict) -> bool:
             and all(type(n) is int for n in ended) and sum(ended) >= tasks)
 
 
-def running_executions(executions: list, jobs: dict, per_job: dict) -> list[tuple[str, datetime | None]]:
-    """(job name, start time) of every running execution, from the three reads."""
+def running_executions(executions: list, jobs: dict, per_job: dict,
+                       seen: dict | None = None) -> list[tuple[str, datetime | None, datetime | None]]:
+    """(job name, start time, start of the read that saw it running) of every running execution, from the three
+    reads. `seen` holds when each read STARTED: "jobs", "executions", and "per_job:<job>"; a missing entry is None,
+    which evaluate() replaces with its own `now` (the old behaviour)."""
+    seen = seen or {}
+    later = [*executions, *(e for rows in per_job.values() for e in rows)]
+    # Executions that a read AFTER the jobs list shows finished: their job's latest-execution reference is stale.
+    ended_later = {(e.get("metadata") or {}).get("name") for e in later if execution_finished(e)} - {None, ""}
     running = []
     for name, job in jobs.items():
         latest = job.get("status", {}).get("latestCreatedExecution")
         if latest and not latest.get("completionTimestamp") and latest.get("completionStatus") not in ENDED_REFERENCE_STATUSES:
-            running.append((name, parse_time(latest.get("creationTimestamp"))))
-    for execution in [*executions, *(e for rows in per_job.values() for e in rows)]:
+            if latest.get("name") and latest.get("name") in ended_later:
+                continue
+            running.append((name, parse_time(latest.get("creationTimestamp")), seen.get("jobs")))
+    reads = [(e, seen.get("executions")) for e in executions]
+    reads += [(e, seen.get(f"per_job:{job_name}")) for job_name, rows in per_job.items() for e in rows]
+    for execution, seen_at in reads:
         status = execution.get("status", {})
         if execution_finished(execution):
             continue
@@ -202,11 +218,12 @@ def running_executions(executions: list, jobs: dict, per_job: dict) -> list[tupl
         name = metadata.get("labels", {}).get("run.googleapis.com/job", "")
         if not name:
             raise GateClosed("running execution without a job label")
-        running.append((name, parse_time(status.get("startTime") or metadata.get("creationTimestamp"))))
-    return [(name, started) for name, started in running if name not in NON_DB_JOBS]
+        running.append((name, parse_time(status.get("startTime") or metadata.get("creationTimestamp")), seen_at))
+    return [(name, started, seen_at) for name, started, seen_at in running if name not in NON_DB_JOBS]
 
 
-def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, per_job: dict) -> str:
+def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, per_job: dict,
+             seen: dict | None = None) -> str:
     require_outside_window(now)
     missing = [name for name in REQUIRED_JOBS if name not in jobs]
     if missing:
@@ -216,12 +233,14 @@ def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, 
     peak = cpu_peak(pages)
     if not peak < CPU_LIMIT:
         raise GateClosed(f"pivota-pg CPU peak {peak} >= {CPU_LIMIT}")
-    running = running_executions(executions, jobs, per_job)
-    # No start time counts as long-running: fail closed.
-    long = sorted({name for name, started in running if started is None or now - started > SHORT_RUN})
+    running = running_executions(executions, jobs, per_job, seen)
+    # Age at the start of the read that saw the run (or `now` when that is not known). No start time counts as
+    # long-running: fail closed.
+    long = sorted({name for name, started, seen_at in running
+                   if started is None or (seen_at or now) - started > SHORT_RUN})
     if long:
         raise GateClosed(f"long-running database job execution(s): {', '.join(long)}")
-    names = sorted({name for name, _ in running})
+    names = sorted({name for name, _, _ in running})
     if names:
         raise ShortRunClosed(f"{len(names)} database job execution(s) running: {', '.join(names)}")
     return f"cpu_peak_5m={peak} db_job_executions_running=0 utc={now.strftime('%H:%MZ')}"
@@ -230,14 +249,18 @@ def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, 
 def check_once(clock=None) -> str:
     clock = clock or (lambda: datetime.now(timezone.utc))
     require_outside_window(clock())
+    seen = {"jobs": clock()}
     jobs = {job["metadata"]["name"]: job for job in gcloud_json(["run", "jobs", "list", "--region", REGION])}
+    seen["executions"] = clock()
     executions = gcloud_json(["run", "jobs", "executions", "list", "--region", REGION])
-    per_job = {name: gcloud_json(["run", "jobs", "executions", "list", "--job", name, "--region", REGION, "--limit", "20"])
-               for name in REQUIRED_JOBS}
+    per_job = {}
+    for name in REQUIRED_JOBS:
+        seen[f"per_job:{name}"] = clock()
+        per_job[name] = gcloud_json(["run", "jobs", "executions", "list", "--job", name, "--region", REGION, "--limit", "20"])
     # CPU is read last so its 5-minute window ends as close to the verdict as possible.
     later = clock()
     return evaluate(later, pages=fetch_cpu_series(later, access_token()), executions=executions, jobs=jobs,
-                    per_job=per_job)
+                    per_job=per_job, seen=seen)
 
 
 def main(sleep=None, clock=None, monotonic=None) -> int:
