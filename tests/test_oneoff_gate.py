@@ -451,13 +451,14 @@ def test_each_read_ages_its_own_rows(where):
 
 @pytest.mark.parametrize("later_read", ["executions", "per_job"])
 def test_a_latest_execution_a_later_read_shows_finished_has_ended(later_read):
-    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
-    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
-    done = named(execution(CRON), CRON + "-x")
+    owner = CRON if later_read == "executions" else gate.REQUIRED_JOBS[0]
+    latest = {"name": owner + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    jobs = {**required_jobs(), owner: job(owner, latest=latest)}
+    done = named(execution(owner), owner + "-x")
     if later_read == "executions":
         assert evaluate(jobs=jobs, executions=[execution("example-done"), done]).startswith("cpu_peak_5m=")
-    else:
-        assert evaluate(jobs=jobs, per_job={gate.REQUIRED_JOBS[0]: [done]}).startswith("cpu_peak_5m=")
+    else:  # the job's OWN per-job list
+        assert evaluate(jobs=jobs, per_job={owner: [done]}).startswith("cpu_peak_5m=")
 
 
 @pytest.mark.parametrize("other", ["still running", "another name", "no name"])
@@ -500,3 +501,34 @@ def test_check_once_records_when_each_read_started(monkeypatch):
     assert seen_by_evaluate == {"now": s(3 + 77 + 2 + 2), "seen": {
         "jobs": s(0), "executions": s(3),
         f"per_job:{gate.REQUIRED_JOBS[0]}": s(3 + 77), f"per_job:{gate.REQUIRED_JOBS[1]}": s(3 + 77 + 2)}}
+
+
+def stale_reference_jobs():
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    return {**required_jobs(), CRON: job(CRON, latest=latest)}
+
+
+@pytest.mark.parametrize("where", ["executions", "per_job of another job", "per_job, foreign label"])
+def test_a_finished_row_of_another_job_does_not_clear_a_reference(where):
+    other = named(execution("other-job"), CRON + "-x")  # same execution name, another job's label
+    if where == "executions":
+        kwargs = {"executions": [execution("example-done"), other]}
+    elif where == "per_job of another job":
+        kwargs = {"per_job": {gate.REQUIRED_JOBS[0]: [named(execution(gate.REQUIRED_JOBS[0]), CRON + "-x")]}}
+    else:  # a row with CRON's label inside another job's per-job list does not count either
+        kwargs = {"per_job": {gate.REQUIRED_JOBS[0]: [named(execution(CRON), CRON + "-x")]}}
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), **kwargs)
+
+
+@pytest.mark.parametrize("rule", ["all tasks failed", "Completed=False"])
+def test_a_row_finished_only_by_the_failed_rules_does_not_clear_a_reference(rule):
+    row = named(execution(CRON, done=False, started=stamp(QUIET - timedelta(seconds=90))), CRON + "-x")
+    if rule == "all tasks failed":
+        row["spec"] = {"taskCount": 1}
+        row["status"]["failedCount"] = 1
+    else:
+        row["status"]["conditions"] = [{"type": "Completed", "status": "False"}]
+    assert gate.execution_finished(row)  # the row itself counts as ended...
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), executions=[execution("example-done"), row])  # ...the reference stays

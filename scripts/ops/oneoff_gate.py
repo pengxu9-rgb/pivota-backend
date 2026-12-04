@@ -14,8 +14,10 @@ Prints a summary line and then the literal line `GATE_OPEN` (exit 0) only when A
     execution's age is taken at the START of the read that saw it running, not after all reads: the
     ALL-executions read alone takes over a minute in prod, so judging a minute cron seen by the jobs list
     against the time after that read made every short run look long (closed at once, never re-read). A job's
-    latest execution that the jobs list shows unfinished, but that a LATER read shows finished, has ended.
-    Anything running in any read still keeps the gate closed: the age only chooses re-read or close.
+    latest execution that the jobs list shows unfinished, but that a LATER read shows completed (same job,
+    same execution name, a completionTime), has ended. Taking the read's START understates an age by up to
+    that read's length (the permissive direction), but only for choosing re-read or close: anything running
+    in any read still keeps the gate closed.
 
 THE GATE IS NOT A LOCK: two callers can both read OPEN. A launcher that must not overlap another takes its own
 lock (the seed batch launcher creates a GCS object with ifGenerationMatch=0).
@@ -198,14 +200,22 @@ def running_executions(executions: list, jobs: dict, per_job: dict,
     reads. `seen` holds when each read STARTED: "jobs", "executions", and "per_job:<job>"; a missing entry is None,
     which evaluate() replaces with its own `now` (the old behaviour)."""
     seen = seen or {}
-    later = [*executions, *(e for rows in per_job.values() for e in rows)]
-    # Executions that a read AFTER the jobs list shows finished: their job's latest-execution reference is stale.
-    ended_later = {(e.get("metadata") or {}).get("name") for e in later if execution_finished(e)} - {None, ""}
+    # (job, execution name) of executions that a read AFTER the jobs list shows COMPLETED (a completionTime, the
+    # strongest sign; the failed/cancelled rules alone do not clear a reference): that job's latest-execution
+    # reference is stale. A per-job row counts only if its job label is that job.
+    later = [*executions, *(e for job_name, rows in per_job.items() for e in rows
+                            if (e.get("metadata") or {}).get("labels", {}).get("run.googleapis.com/job") == job_name)]
+    ended_later = set()
+    for e in later:
+        metadata = e.get("metadata") or {}
+        job_label, exec_name = metadata.get("labels", {}).get("run.googleapis.com/job"), metadata.get("name")
+        if job_label and exec_name and (e.get("status") or {}).get("completionTime"):
+            ended_later.add((job_label, exec_name))
     running = []
     for name, job in jobs.items():
         latest = job.get("status", {}).get("latestCreatedExecution")
         if latest and not latest.get("completionTimestamp") and latest.get("completionStatus") not in ENDED_REFERENCE_STATUSES:
-            if latest.get("name") and latest.get("name") in ended_later:
+            if latest.get("name") and (name, latest.get("name")) in ended_later:
                 continue
             running.append((name, parse_time(latest.get("creationTimestamp")), seen.get("jobs")))
     reads = [(e, seen.get("executions")) for e in executions]
