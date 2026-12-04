@@ -45,7 +45,12 @@ _FILES = {
     "jobs/sandbox_catalog_copy.py": "the list of tables never copied",
     "utils/login_otp.py": "says what otp_code holds",
     "scripts/clear_stored_login_otps.py": "the one-off for rows stored before codes were tags",
+    "scripts/ops/reap_staging_preflight.py": "the staging census and scrub: names the table in its registry; its one "
+                                             "write clears contact on every channel on purpose and ends codes only "
+                                             "(channel IN ('email', 'sms')); staging only (pinned below)",
 }
+#: The one file whose registry text and live-row entry name the table as data, not as a statement: read as names.
+_NAMES_ONLY = "scripts/ops/reap_staging_preflight.py"
 
 #: The statements that go by the SHAPE of the stored value and not by channel, each by name. Nothing else may.
 _BY_SHAPE = {
@@ -99,11 +104,21 @@ def _statements(source: str, names: set[str]) -> dict[str, ast.AST]:
 
 
 def problems(source: str, *, defines: bool = False, lists: bool = False,
-             by_shape: frozenset[str] = frozenset()) -> list[str]:
+             by_shape: frozenset[str] = frozenset(), names_only: bool = False) -> list[str]:
     """`defines`: the one file where the table is made, as Table("shop_login_otps", ...). `lists`: the file that names
-    it in a set of table names. `by_shape`: the statements of this file listed in _BY_SHAPE."""
+    it in a set of table names. `by_shape`: the statements of this file listed in _BY_SHAPE. `names_only`: the staging
+    census, whose `_REGISTRY_TEXT` and Work("...", "shop_login_otps", ...) name the table as data (nothing else of it
+    is skipped; its statements are built at run time from those names, and are pinned by a test of their own)."""
     tree, found = ast.parse(source), []
     skip = _docstrings(tree)
+    if names_only:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_REGISTRY_TEXT"
+                                                    for t in node.targets):
+                skip.add(id(node.value))
+            if (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Work" and len(node.args) > 1
+                    and getattr(node.args[1], "value", None) == "shop_login_otps"):
+                skip.add(id(node.args[1]))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in by_shape for t in node.targets):
             text = _text(node.value) or ""
@@ -192,7 +207,7 @@ def test_every_statement_names_its_channel():
     by_shape = {name: frozenset(n for f, n in _BY_SHAPE if f == name) for name in seen}
     assert {name: found for name, text in seen.items() if (found := problems(
         text, defines=name == "db/accounts.py", lists=name == "jobs/sandbox_catalog_copy.py",
-        by_shape=by_shape[name]))} == {}
+        by_shape=by_shape[name], names_only=name == _NAMES_ONLY))} == {}
 
 
 def test_the_statements_that_go_by_shape_exist_and_are_all_of_them():
@@ -346,3 +361,42 @@ def test_no_column_was_added():
     assert [c.name for c in shop_login_otps.columns] == [
         "id", "channel", "email_normalized", "phone", "otp_code", "ip_address", "created_at", "expires_at",
         "consumed_at", "attempt_count", "max_attempts"]
+
+
+def test_the_staging_census_ends_codes_only_and_runs_on_staging_only():
+    """What the scan above can no longer see in the staging census, pinned here instead: its one live-row entry on this
+    table ends codes and never a counted guess, and the program refuses any target but staging before it connects."""
+    import asyncio
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("staging_preflight_pin", ROOT / _NAMES_ONLY)
+    preflight = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preflight)
+    work = [w for w in preflight.WORK if w.table == "shop_login_otps"]
+    assert len(work) == 1 and work[0].predicate == "channel IN ('email', 'sms') AND consumed_at IS NULL", work
+    assert [column for column, _ in work[0].sets] == ["consumed_at"]
+    connected = []
+
+    async def connect(**_kw):
+        connected.append(1)
+        raise AssertionError("it connected")
+
+    async def staging() -> str:
+        return preflight.STAGING_PROJECT  # every other check passes: only the environment's refuses
+
+    from tests.sandbox_test_addresses import STAGING_DB_IP
+
+    url = "postgresql://u:pw" + chr(64) + STAGING_DB_IP + ":5432/" + preflight.EXPECTED_DB
+    target = {"EXPECTED_DB_PRIVATE_HOST": STAGING_DB_IP, "EXPECTED_DB_NAME": preflight.EXPECTED_DB}
+    for env in ({**target, "PIVOTA_ENV": "production", "DATABASE_URL": url}, {**target, "DATABASE_URL": url}):
+        lines: list = []
+        code = asyncio.run(preflight.main(["scrub", "--apply"], env, connect=connect, project_id=staging,
+                                          out=lines.append))
+        assert code == preflight.EXIT_ABORT and not connected, lines
+        assert any("PIVOTA_ENV" in line for line in lines), lines
+    # The control: with PIVOTA_ENV=staging the same call gets as far as connecting.
+    asyncio.run(preflight.main(["census"], {**target, "PIVOTA_ENV": "staging", "DATABASE_URL": url}, connect=connect,
+                               project_id=staging, out=[].append))
+    assert connected
+    # And the census itself, on staging, would read it: the pin is about the same program the scan names.
+    assert (ROOT / _NAMES_ONLY).read_text(encoding="utf-8").count("shop_login_otps") == 2

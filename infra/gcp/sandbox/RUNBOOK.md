@@ -323,12 +323,15 @@ prod lacks. The dump refuses (exit 3, nothing uploaded) anything that can hold a
 mappings, servers, roles, grants, or row data in the schema file.
 
 *10a-image (pivota-shared, own go).* The dump needs `pg_dump` 17 and `curl`, which the backend
-image lacks. Build only from a release whose `scripts/sandbox/dump_prod_schema.sh` is
+image lacks. Build only from a commit whose `scripts/sandbox/dump_prod_schema.sh` has BOTH:
 sandbox-backend's manifest-format-2 version (DSN off argv, lock wait, deadline, explicit-column
-ledgers). That version is on main since be#2933 (merged as 9481578ec, the approved successor of
-77a881c7f, whose apply gate had bypasses), so any release cut after it qualifies: the sandbox apply
-accepts only format 2, and the Dockerfile refuses to build from an older script. The build is still
-its own go, after step 9, with `COMMIT_SHA` = the release commit. The script's only subcommand,
+ledgers; on main since be#2933, merged as 9481578ec, the approved successor of 77a881c7f, whose
+apply gate had bypasses), AND the schema hold (10a-hold: the pinned `SCHEMA_HOLD_BUCKET` and the
+`hold` destination), which is on main only from the merge of the PR that added
+`setup_schema_hold.sh`. An image built from an earlier commit, sandbox-r1's included, refuses the
+hold bucket, and a `hold` run on it fails only after the prod grant and the job's deploy: rebuild
+it. The sandbox apply accepts only format 2, and the Dockerfile refuses to build from a script that
+lacks either. The build is still its own go, after step 9, with `COMMIT_SHA` = that commit. The script's only subcommand,
 `check <schema.sql> <ledgers.sql>`, runs just its refusals and serves the human read below. From a
 pivota-backend checkout at `$BACKEND_SHA` (the release commit):
 ```bash
@@ -337,6 +340,27 @@ gcloud builds submit --config infra/gcp/sandbox/cloudbuild.schema-dump.yaml --pr
 DUMP_IMG=us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@$(gcloud artifacts docker images describe \
   us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump:$BACKEND_SHA --format='value(image_summary.digest)')
 ```
+
+*10a-hold (**PROD**, own go, once, before the first 10a-prod).* The first dump is read by a person before
+it reaches the sandbox, and the drop is in the sandbox project: a dump written there has left prod before
+anyone read it. So the first dump is written to the HOLD, a bucket in pivota-prod (`HOLD_BUCKET` in
+`config.sh`, pinned, like the drop), and only the bytes that were read are copied to the drop.
+`setup_schema_hold.sh` creates it, as a project Owner of pivota-prod (granted to the account itself, no
+condition). Its dry run reads nothing on prod and prints every command and check:
+```bash
+infra/gcp/sandbox/setup_schema_hold.sh            # dry run
+APPLY=1 infra/gcp/sandbox/setup_schema_hold.sh    # the gated run
+```
+It creates, all in pivota-prod and nothing else: the bucket (us-west1, uniform bucket-level access,
+public access prevention, soft delete off, every object deleted 7 days after it was written);
+`roles/storage.objectCreator` on it for `sa-sandbox-export` (create only: the dump job cannot read,
+list, delete or overwrite what it wrote); and it removes the bucket's default `projectEditor` and
+`projectViewer` bindings, so only prod's project Owners read the hold (through the default
+`projectOwner` bindings, kept). It refuses before any change unless the operator is such an Owner,
+the export SA exists (9b), and the bucket belongs to pivota-prod's project number; the read-back
+allows exactly those bindings and those settings. Whoever holds roles/owner on pivota-prod reads
+every held dump: list them before this go. **Rollback:** `gcloud storage rm -r
+gs://pivota-prod-sandbox-schema-hold --project pivota-prod` (the bucket and what it holds).
 
 *10a-role (**PROD**, own go; Q3 decided 2026-11-25 by the owner: the dedicated hardened role).*
 The dump needs a credential that can lock every table (`pg_dump` takes ACCESS SHARE on each,
@@ -485,7 +509,8 @@ file, chat, log or terminal echo):
    ```bash
    read -rs DSN && printf %s "$DSN" | gcloud secrets versions add SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod --data-file=- ; unset DSN
    ```
-4. 10a-prod below (the job), then the human read (first run) and the checks;
+4. 10a-prod below (the job; `hold` on the first run), then, on a held run, the human read and its
+   promote, and the checks;
 5. afterwards, ALWAYS (a failed run too), by the owner in an admin `psql` session, in this order. The
    SQL below is what `tests/test_sandbox_runbook_dump_role_postgres.py` runs, read from this file.
    `NOLOGIN` first, so nothing new can connect while the rest is done; if it fails, STOP there and
@@ -525,7 +550,7 @@ The export SA may read only that secret, and only while the step runs: `schema_d
 the grant, deploys and executes the job, and REMOVES the grant from an EXIT trap on every path
 (success, a failed step under `set -e`, ^C), returning the run's own exit status (review T3):
 ```bash
-APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh "$DUMP_IMG" <database:owner> <ledger floor> "<schemas to leave out, or none>"   # all three given when armed
+APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh "$DUMP_IMG" <database:owner> <ledger floor> "<schemas to leave out, or none>" hold   # the three given when armed
 # what it runs, in order (dry run without APPLY prints exactly these):
 #   gcloud secrets add-iam-policy-binding SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod --member=serviceAccount:sa-sandbox-export@... --role=roles/secretmanager.secretAccessor
 #   gcloud run jobs deploy sandbox-schema-dump --project pivota-prod ... --set-secrets DATABASE_URL=SANDBOX_SCHEMA_DUMP_DATABASE_URL:latest
@@ -533,15 +558,39 @@ APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh "$DUMP_IMG" <database:owner> <ledg
 #   (EXIT trap) gcloud secrets remove-iam-policy-binding SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod ...
 # optional: SCHEMA_DUMP_LOCK_WAIT / SCHEMA_DUMP_DEADLINE_SECONDS keep the script's defaults (10s / 600)
 ```
-**Check, first run (the upload is approved only after a human read):** the first dump is read by a
-person BEFORE its upload is approved: a literal inside DDL (a DEFAULT, a CHECK, a function body)
-is copied as written, and only a reader can tell whether one holds something that must not leave
-prod. How the first dump is held for that read, and the dump's `--lock-wait-timeout` and
-`PGOPTIONS` statement/lock timeouts, come from sandbox-backend's revised script (requested in the
-controller's backend review); this step runs the job exactly as that revision documents, and is
-not run before it lands. **Every run:** the execution succeeded, and
-`gcloud storage ls gs://$DROP_BUCKET/schema/` (as the operator, in the sandbox project) shows one
-new `<stamp>/` with `schema.sql.gz`, `ledgers.sql.gz` and `_MANIFEST.json`.
+The fifth argument says where the dump goes, and has no default: `hold` writes it to the hold
+(10a-hold), `drop` straight to the sandbox's drop. The first run is always `hold`; a later run is
+`drop` only when the controller and the owner say, for that run, that it needs no read. The dump's
+`--lock-wait-timeout` (default 10s), its `PGOPTIONS` statement and lock timeouts, and its deadline
+(default 600 s on each call) are in the script.
+**The human read (a held run; always the first):** a literal inside DDL (a DEFAULT, a CHECK, a function
+body) is copied as written, and only a reader can tell whether one holds something that must not leave
+prod, so a held dump reaches the sandbox only after it is read (controller + the owner). The job prints
+`HELD in gs://pivota-prod-sandbox-schema-hold/schema/<stamp>/`. Then, as a project Owner of pivota-prod:
+```bash
+APPLY=1 infra/gcp/sandbox/schema_hold_promote.sh fetch <stamp> <a new directory>   # PROD read: downloads that one stamp
+```
+`fetch` checks the manifest's hashes and runs the dump's refusals (`dump_prod_schema.sh check`), unpacks
+`schema.sql` and `ledgers.sql` into the directory for the read, and prints the three sha256 that `promote`
+wants. Read both files and `_MANIFEST.json` (the sandbox apply checks its table and ledger counts against
+it), and run `python -m jobs.sandbox_schema_apply check <schema.sql> <ledgers.sql>` on the two. Read the
+`CREATE EXTENSION` lines and the schemas for 10a-sandbox part 1. Only if the read approves the dump, with
+the three hashes the reader approved:
+```bash
+APPLY=1 infra/gcp/sandbox/schema_hold_promote.sh promote <stamp> <the directory> <schema.sql.gz sha256> <ledgers.sql.gz sha256> <_MANIFEST.json sha256>
+```
+`promote` refuses (exit 3, nothing uploaded) unless the directory's three files ARE those bytes, the
+manifest is that stamp's and names exactly the two `.gz` files, and the refusals pass on what the `.gz` files hold
+(never the unpacked copies). Then it uploads the three files to `gs://$DROP_BUCKET/schema/<stamp>/`
+as the operator, create-only (`--if-generation-match=0`), the manifest last. Nothing copies hold to
+drop on the server side: what reaches the drop is what was downloaded, hashed and read. Its dry run
+checks the files and prints the uploads. A read that does not approve: nothing is promoted, the hold's
+lifecycle deletes the stamp in 7 days, and the dump script is fixed before the next run.
+**Every run:** the execution succeeded; a held run shows one new `<stamp>/` with `schema.sql.gz`,
+`ledgers.sql.gz` and `_MANIFEST.json` in the hold (`gcloud storage ls
+gs://pivota-prod-sandbox-schema-hold/schema/ --project pivota-prod`, as a prod Owner), and after its
+promote, as a `drop` run does at once, in `gcloud storage ls gs://$DROP_BUCKET/schema/` (as the operator,
+in the sandbox project).
 **Never copied, by construction (sandbox-backend a586c7719):** the export and the importer both
 refuse identity, key, issuer, order and buyer tables by name (`agents`, `api_keys`,
 `agent_identity_issuers`, `orders`, ... plus a name pattern), whatever a manifest says; the schema
@@ -551,7 +600,8 @@ dump carries their definitions only.
 --member=serviceAccount:sa-sandbox-export@pivota-prod.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor`),
 ALL of step 5 above (NOLOGIN, disable the run's secret version, end the role's sessions, two reads
 of 0), delete the job (`gcloud run jobs delete sandbox-schema-dump --project pivota-prod --region us-west1`), and delete
-the `schema/<stamp>/` objects from the drop.
+the `schema/<stamp>/` objects from the drop and, as a prod Owner, from the hold (`gcloud storage rm -r
+gs://pivota-prod-sandbox-schema-hold/schema/<stamp>/ --project pivota-prod`).
 
 *10a-sandbox, in three own-go parts.* The apply runs as a dedicated NON-superuser role,
 `sandbox_schema_apply`: a statement allowlist cannot limit what executes at apply time (CTAS, a

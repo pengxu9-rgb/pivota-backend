@@ -27,6 +27,15 @@ RUN f=/usr/local/bin/dump_prod_schema.sh \
  && grep -qE '^\{"format_version": 2, "kind": "schema"' "$f" \
  && [ "$(grep -oE '"format_version": *[0-9]+' "$f" | grep -vcE ': *2$')" = 0 ] \
  || { echo "dump_prod_schema.sh is not a manifest-format-2 script; build from a release that has it" >&2; exit 1; }
+# Refuse to build from a script that cannot write to the HOLD (RUNBOOK 10a-hold): a `hold` run on such an image fails
+# only AFTER the prod grant and the job's deploy. Three rules, on the copied file: exactly one SCHEMA_HOLD_BUCKET line
+# at column 0, naming exactly config.sh's HOLD_BUCKET (a repo test keeps the two equal), and the hold as one of the
+# script's two destinations.
+RUN h=/usr/local/bin/dump_prod_schema.sh \
+ && [ "$(grep -cE '^SCHEMA_HOLD_BUCKET=' "$h")" = 1 ] \
+ && grep -qE '^SCHEMA_HOLD_BUCKET="pivota-prod-sandbox-schema-hold"( |$)' "$h" \
+ && grep -qF '"$SCHEMA_HOLD_BUCKET") MODE=gcs; WHERE=hold ;;' "$h" \
+ || { echo "dump_prod_schema.sh cannot write to the schema hold; build from a commit that has it (RUNBOOK 10a-image)" >&2; exit 1; }
 RUN chmod 0555 /usr/local/bin/dump_prod_schema.sh
 USER postgres
 ENTRYPOINT ["/usr/local/bin/dump_prod_schema.sh"]
