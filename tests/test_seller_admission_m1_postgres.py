@@ -1464,7 +1464,8 @@ async def test_sql_takes_the_tail_off_one_word_at_a_time(m303):
 async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303):
     """Each listed code point (and each blank one, which is a space) inside and at the end of a brand, and the two just outside every range, as the Python copy
     reads them. A class range outside the BMP is by code point in every locale (this module runs on a C one too)."""
-    from services.seller_admission.brand_key import BLANK_CODE_POINTS, INVISIBLE_CODE_POINTS, seller_brand_key as py_key
+    from services.seller_admission.brand_key import BLANK_CODE_POINTS, INVISIBLE_CODE_POINTS, is_version_dependent
+    from services.seller_admission.brand_key import seller_brand_key as py_key
 
     listed = [cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)]
     beside = [cp for a, b in INVISIBLE_CODE_POINTS for cp in (a - 1, b + 1) if cp > 0 and not 0xD800 <= cp <= 0xDFFF]
@@ -1472,7 +1473,11 @@ async def test_sql_removes_every_invisible_code_point_and_none_beside_them(m303)
     rows = await m303.fetch_all("SELECT seller_brand_key(x) AS k FROM unnest(CAST(:texts AS TEXT[])) WITH ORDINALITY u(x, i) "
                                 "ORDER BY i", {"texts": texts})
     got = [r["k"] for r in rows]
-    assert got == [py_key(text) for text in texts]
+    # A neighbour of a range that is new since Unicode 14.0 has no key in the code (it is version-dependent); the
+    # database, never changed, gives one. Everywhere else the two agree.
+    assert [g for g, t in zip(got, texts) if not is_version_dependent(t)] == [
+        py_key(t) for t in texts if not is_version_dependent(t)]
+    assert all(py_key(t) is None for t in texts if is_version_dependent(t))
     assert set(got[:len(listed)]) == {"brand alpha"}
     for cp in BLANK_CODE_POINTS:
         texts = [t.replace("{}", chr(cp)) for t in ("Bra{}nd Alpha{}", "{}Brand{}{}Alpha", "Bra{}nd{}Inc")]
@@ -1785,3 +1790,30 @@ async def test_a_key_the_database_spells_differently_is_refused(m304):
     finally:
         await _apply(_MIGRATION)
     assert await m304.fetch_val("SELECT seller_brand_key('Brand Alpha Inc')") == "brand alpha"
+
+
+async def test_every_code_point_this_server_reads_otherwise_than_the_code_is_version_dependent(m304):
+    """Every code point, through this server's NFKC (Postgres's own Unicode tables) and ICU lower case, alone and as a
+    capital sigma's neighbour (whether the sigma ends the word): wherever the server and the code's Python differ, the
+    code point is version-dependent or removed before anything else, so no code copy computes a key for it. On
+    Postgres 15 here and 17 in CI. Against Unicode 15.1's NFKC the difference is the 62 Cyrillic modifier letters
+    (U+1E030 to U+1E06D); under ICU 78 (Unicode 17) it found U+0295."""
+    import unicodedata
+
+    from services.seller_admission.brand_key import INVISIBLE_CODE_POINTS, is_version_dependent
+
+    removed = {cp for a, b in INVISIBLE_CODE_POINTS for cp in range(a, b + 1)}
+    rows = await m304.fetch_all(
+        "SELECT n, normalize(chr(n), NFKC) AS nfkc, lower(chr(n) COLLATE \"und-x-icu\") AS low, "
+        "right(lower(('a' || chr(n) || chr(931)) COLLATE \"und-x-icu\"), 1) AS after, "
+        "substr(lower(('a' || chr(931) || chr(n)) COLLATE \"und-x-icu\"), 2, 1) AS before "
+        "FROM generate_series(1, 1114111) n WHERE n NOT BETWEEN 55296 AND 57343")
+    moved = []
+    for r in rows:
+        ch = chr(r["n"])
+        python = (unicodedata.normalize("NFKC", ch), ch.lower(), ("a" + ch + "\u03a3").lower()[-1], ("a\u03a3" + ch).lower()[1])
+        if (r["nfkc"], r["low"], r["after"], r["before"]) != python:
+            moved.append(r["n"])
+    outside = [f"{n:04X}" for n in moved if n not in removed and not is_version_dependent(chr(n))]
+    assert outside == [], outside[:20]
+    assert len(rows) == 0x110000 - 0x800 - 1

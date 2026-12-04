@@ -23,6 +23,10 @@ NFKC AGAIN AFTER LOWER CASE. Lower-casing NFKC text can leave text that is not N
 and lower-cases to "ΐ" decomposed, whose NFKC is U+0390. Without the second NFKC the key would not be its own key,
 and migration 303's CHECK (`brand_key = seller_brand_key(brand_key)`) would refuse it.
 
+VERSION-DEPENDENT TEXT, NO KEY. A brand holding a code point the copies' Unicode versions can read differently
+(VERSION_DEPENDENT_PATH) gets None here and in the gateway. The database copy, never replaced, still gives it a key:
+the admin write refuses it by name, and a reader asks the database rather than reading None as "no brand".
+
 ITS OWN KEY, OR NONE. A key is kept only when it maps to itself, in both copies, so the CHECK accepts every key the
 function returns. No case in the shared file needs this; it is the guarantee, not a rule that changes any of them.
 
@@ -33,8 +37,11 @@ An accented and an unaccented spelling stay two keys until ADR-032's alias table
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from bisect import bisect_right
+from pathlib import Path
 from typing import Any, Optional
 
 from services.catalog_identity import normalize_brand
@@ -87,6 +94,34 @@ TAIL_REVERSED = "^[ ,]*([.,]*(cni|cll|dtl|proc|oc|ynapmoc)[ ,]+)*"
 _TAIL = re.compile(TAIL_REVERSED)
 
 
+#: Code points whose NFKC, lower case, combining class or effect on a final sigma can differ between the Unicode
+#: versions the copies use: this Python (Unicode 14.0, the version the rule is built on), the database's NFKC and ICU
+#: (migration 303's functions), and the gateway's Node. A brand whose text holds one gets no key from this copy or the
+#: gateway's: an exclusion for it is refused ("version_dependent_brand"), and a reader asks the database instead of
+#: reading None as "no brand". The set is every code point unassigned in Unicode 14.0, less INVISIBLE_CODE_POINTS
+#: (removed before anything else) and the noncharacters, plus U+0295 and U+1171E; generated from the Unicode tables by
+#: scripts/ops/gen_seller_admission_version_dependent.py, which also checks it against newer versions, and pinned by
+#: sha256 here and in the gateway. Rerun the check when Python, Node, ICU or Postgres moves. Read on the raw text,
+#: before NFKC: on a newer version NFKC may already have folded the character away.
+VERSION_DEPENDENT_PATH = Path(__file__).with_name("version_dependent_code_points_v1.json")
+_VERSION_DEPENDENT = json.loads(VERSION_DEPENDENT_PATH.read_text(encoding="utf-8"))
+VERSION_DEPENDENT_UNICODE = _VERSION_DEPENDENT["unicode_version"]
+_VD_STARTS = [int(a, 16) for a, _ in _VERSION_DEPENDENT["ranges"]]
+_VD_ENDS = [int(b, 16) for _, b in _VERSION_DEPENDENT["ranges"]]
+
+
+def _version_dependent_code_point(cp: int) -> bool:
+    i = bisect_right(_VD_STARTS, cp) - 1
+    return i >= 0 and cp <= _VD_ENDS[i]
+
+
+def is_version_dependent(raw: Any) -> bool:
+    """True when `raw` holds a code point whose key could differ between the copies (see VERSION_DEPENDENT_PATH)."""
+    if not isinstance(raw, str) or raw.isascii():
+        return False
+    return any(_version_dependent_code_point(ord(ch)) for ch in raw)
+
+
 def _without_tail(key: str) -> str:
     """Where that would leave nothing (",,,"), nothing is taken. A brand of company words only has no key."""
     kept = key[: len(key) - _TAIL.match(key[::-1]).end()]
@@ -103,7 +138,10 @@ def _brand_key_step(raw: Any) -> Optional[str]:
 
 
 def seller_brand_key(raw: Any) -> Optional[str]:
-    """The brand key of `raw`, or None when nothing is left (no admission is written or read for it)."""
+    """The brand key of `raw`, or None: when nothing is left (no admission is written or read for it), and when `raw`
+    holds a version-dependent code point (is_version_dependent tells the two apart; the second is not "no brand")."""
+    if is_version_dependent(raw):
+        return None
     key = _brand_key_step(raw)
     if key is None or _brand_key_step(key) != key:
         return None
