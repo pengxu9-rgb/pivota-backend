@@ -157,39 +157,45 @@ async def _db():
     if not was_connected:
         await database.connect()
 
-    await database.execute(_startup_merchant_psps_ddl())
-
-    # The REAL constraints, from the REAL migration files. Both are idempotent:
-    # 006's is a bare ADD, so drop first; 241's carries its own IF NOT EXISTS.
-    await database.execute(
-        f"ALTER TABLE orders DROP CONSTRAINT IF EXISTS {ORDERS_CONSTRAINT}"
-    )
-    await database.execute(
-        _constraint_statement(_migration("006_psp_fields_constraints.sql"), ORDERS_CONSTRAINT)
-    )
-    await database.execute(_migration("241_merchant_psps_psp_id_format.sql"))
-
-    await _cleanup()
-    await database.execute(
-        "INSERT INTO merchant_onboarding (merchant_id, business_name, contact_email)"
-        " VALUES (:merchant_id, 'PSP format gate', 'pspfmt-gate@example.invalid')"
-        " ON CONFLICT (merchant_id) DO NOTHING",
-        {"merchant_id": _MERCHANT_ID},
-    )
+    # Everything after connect() sits inside the try: a setup statement that fails must still
+    # disconnect, or the pool stays bound to this test's closed event loop and every later gate
+    # file in the session errors with "Event loop is closed".
     try:
+        await database.execute(_startup_merchant_psps_ddl())
+
+        # The REAL constraints, from the REAL migration files. Both are idempotent:
+        # 006's is a bare ADD, so drop first; 241's carries its own IF NOT EXISTS.
+        await database.execute(
+            f"ALTER TABLE orders DROP CONSTRAINT IF EXISTS {ORDERS_CONSTRAINT}"
+        )
+        await database.execute(
+            _constraint_statement(_migration("006_psp_fields_constraints.sql"), ORDERS_CONSTRAINT)
+        )
+        await database.execute(_migration("241_merchant_psps_psp_id_format.sql"))
+
+        await _cleanup()
+        await database.execute(
+            "INSERT INTO merchant_onboarding (merchant_id, business_name, contact_email)"
+            " VALUES (:merchant_id, 'PSP format gate', 'pspfmt-gate@example.invalid')"
+            " ON CONFLICT (merchant_id) DO NOTHING",
+            {"merchant_id": _MERCHANT_ID},
+        )
         yield
     finally:
-        await _cleanup()
-        # 241's constraint is dropped again on the way out. These gate files share
-        # ONE database and siblings insert merchant_psps rows with short, made-up
-        # ids (tests/test_acp_checkout_sessions_postgres.py); leaving a live
-        # constraint behind would make this file's result depend on collection
-        # ORDER, which is exactly the free-riding fixture the header warns about.
-        await database.execute(
-            f"ALTER TABLE merchant_psps DROP CONSTRAINT IF EXISTS {MERCHANT_PSPS_CONSTRAINT}"
-        )
-        if not was_connected and database.is_connected:
-            await database.disconnect()
+        try:
+            await _cleanup()
+            # 241's constraint is dropped again on the way out. These gate files share
+            # ONE database and siblings insert merchant_psps rows with short, made-up
+            # ids (tests/test_acp_checkout_sessions_postgres.py); leaving a live
+            # constraint behind would make this file's result depend on collection
+            # ORDER, which is exactly the free-riding fixture the header warns about.
+            await database.execute(
+                f"ALTER TABLE merchant_psps DROP CONSTRAINT IF EXISTS {MERCHANT_PSPS_CONSTRAINT}"
+            )
+        finally:
+            # Even when the cleanup itself fails (setup died before the tables existed).
+            if not was_connected and database.is_connected:
+                await database.disconnect()
 
 
 async def _cleanup() -> None:
