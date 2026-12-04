@@ -5,6 +5,7 @@
 
 # dump, restore, copy
 tests/test_sandbox_schema_apply_postgres.py | real pg_dump of one database restored into another, dumps compared
+tests/test_sandbox_schema_functions_postgres.py | 303's CHECK functions in a real dump; which DDL statements run one
 tests/test_sandbox_catalog_copy_postgres.py | rows, sequences and locks of an export and its import
 tests/test_sandbox_catalog_export_role_postgres.py | the export role's grants and refusals; check 2's MAINTAIN exists from 17
 

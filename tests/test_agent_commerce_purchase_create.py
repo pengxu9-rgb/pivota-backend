@@ -561,13 +561,56 @@ def test_merchant_entries_are_parsed_strictly_and_folded(monkeypatch):
 @pytest.mark.parametrize("raw,total,currency,ok", [
     ("USD:10000", 10000, "USD", True), ("USD:10000", 10001, "USD", False),
     ("USD:10000", 5000, "SGD", False),            # a currency with no cap is refused
-    ("usd:10000, SGD:13500", 13000, "SGD", True), ("", 1, "USD", False), ("10000", 1, "USD", False),
+    ("usd:10000, SGD:13500", 13000, "SGD", True), ("10000", 1, "USD", False),
     ("USD:0", 1, "USD", False), ("USD:-5", 1, "USD", False), ("USD:abc", 1, "USD", False),
     ("USD:10000", True, "USD", False),
 ])
 def test_the_amount_cap_is_per_currency_and_fails_closed(monkeypatch, raw, total, currency, ok):
+    # While the cap is SET it applies as before.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,SG")
     monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
     assert rail_router.amount_ok(total, currency) is ok
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("markets,total,currency,ok", [
+    (None, 1, "USD", True), (None, 5_000_000, "USD", True),          # unset: no spending cap of ours
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR, "USD", True),        # the broken-number bound, inclusive
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD", False),
+    (None, 5000, "SGD", False),                                      # its market is off
+    ("US,SG", 5000, "sgd", True), ("US,JP", 50_000_000, "JPY", True),
+    (None, 0, "USD", False), (None, -5, "USD", False), (None, True, "USD", False), (None, 10.0, "USD", False),
+    (None, 1, "", False), (None, 1, None, False),
+])
+def test_with_the_cap_unset_there_is_no_cap_only_the_broken_number_bound(monkeypatch, raw, markets, total, currency, ok):
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    if markets is not None:
+        monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    assert rail_router.amount_ok(total, currency) is ok
+
+
+def test_the_bound_holds_under_a_set_cap_too(monkeypatch):
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, f"USD:{10 ** 11}")
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR, "USD") is True
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD") is False
+
+
+@pytest.mark.parametrize("raw,dropped", [(None, None), ("", None), (" ", None), ("lots", "amount_limit_unset"),
+                                         ("USD:0", "amount_limit_unset"), ("USD:10000", None)])
+def test_only_a_set_but_unusable_cap_drops_the_rail(monkeypatch, raw, dropped):
+    # Unset or blank is no cap, never a reason to drop the rail; a value naming no usable cap cannot be read.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    monkeypatch.setattr(rail_router, "a2a_create_dials_on", lambda: True)
+    reason = rail_router.a2a_unavailable_reason(
+        agent_id=AGENT, merchant_domain=SHOP, market_country="US", item_source="cart_link", currency="USD",
+        worker_alive=True)
+    assert reason == dropped
 
 
 def test_the_router_names_every_rail_it_drops():
@@ -771,6 +814,24 @@ async def test_the_buyer_is_admitted_by_the_rails_own_rules_before_any_read(clie
     resp = await client.post(BASE, b)
     assert resp.status_code == 400 and reason in resp.text, resp.text
     assert stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+async def test_with_no_cap_set_the_rail_is_taken_and_a_large_total_opens(client, stubs, monkeypatch):
+    # Unset is no cap: no `amount_limit_unset`, and a total over any old cap opens.
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = 5_000_000
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
+
+
+async def test_with_no_cap_set_a_total_that_cannot_be_a_price_is_refused(client, stubs, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = rail_router.AMOUNT_SANITY_MAX_MINOR + 1
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 409 and "amount_over_limit" in resp.text
     await _nothing_written()
 
 
@@ -1685,3 +1746,132 @@ async def test_anything_but_the_callers_own_replay_or_conflict_is_the_dark_404_w
     _assert_dark(resp)
     assert await _every_row() == before
     assert (len(stubs.catalog), len(stubs.clicks), len(stubs.reap)) == seen
+
+
+# ── the pilot list compares the AUTHENTICATED key's agent, never a forwarded one ───────────────────────────────
+#
+# The gateway's own agent (routes/agent_auth: the default issuing voucher, on the service-agent floor) may name a partner
+# through a signed X-Pivota-Issuing-Agent on the routes that adopt it (routes/agent_forwarded_owner). This route is not
+# one of them: the purchase is the caller's, and A2A_RAIL_PILOT_AGENT_IDS is matched against that caller.
+
+SERVICE_AGENT = "agent_982b1ea2df866206"  # routes.agent_auth._ISSUING_VOUCHER_AGENT_IDS_DEFAULT
+FORWARD_SECRET = "test_pilot_forwarding_secret"
+
+
+def _forwarded_for(agent_id: str, raw: bytes) -> Dict[str, str]:
+    """A VALID request-bound v2 assertion naming `agent_id`, for exactly this request."""
+    import hashlib
+    import secrets
+    import time
+
+    from services.bound_issuing_assertion import sign_bound_issuing_agent_assertion
+    payload = {"v": 2, "kind": "agent", "sub": agent_id, "op": "purchase.create", "ts": int(time.time()),
+               "jti": secrets.token_urlsafe(18), "m": "POST", "p": BASE, "rid": None,
+               "bh": hashlib.sha256(raw).hexdigest()}
+    return {"X-Pivota-Issuing-Agent": sign_bound_issuing_agent_assertion(payload, FORWARD_SECRET)}
+
+
+def _assert_the_header_is_valid_for(headers: Dict[str, str], raw: bytes) -> None:
+    """Positive control: the header verifies, for exactly this request. A wrong field, clock or secret would make the route
+    ignore it anyway, and the tests below would then prove nothing."""
+    import hashlib
+
+    from services.bound_issuing_assertion import verify_bound_issuing_agent_assertion
+    verdict = verify_bound_issuing_agent_assertion(
+        headers["X-Pivota-Issuing-Agent"], ops={"purchase.create"}, method="POST", path=BASE, resource_id=None,
+        body_hash=hashlib.sha256(raw).hexdigest(), secret=FORWARD_SECRET)
+    assert verdict.reason == "ok" and verdict.subject is not None and verdict.subject.agent_id == AGENT, verdict
+
+
+async def _an_adopting_route_would_name(headers: Dict[str, str], raw: bytes, monkeypatch) -> Optional[str]:
+    """The same header through the forwarded-owner resolver a route that DOES adopt uses: it names AGENT."""
+    from starlette.requests import Request
+
+    import routes.agent_forwarded_owner as forwarded
+    from services import assertion_replay_guard
+
+    async def active(agent_id, excluded):
+        return agent_id if agent_id == AGENT and agent_id not in excluded else None
+    monkeypatch.setattr(forwarded.ia, "_active_agent_id", active)
+    assertion_replay_guard.reset_local_store()
+    sent = {"done": False}
+
+    async def receive():
+        if sent["done"]:
+            return {"type": "http.disconnect"}
+        sent["done"] = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+    scope = {"type": "http", "method": "POST", "path": BASE, "raw_path": BASE.encode(), "query_string": b"",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]}
+    agent_id, _op, reason = await forwarded.verify_bound_forwarded_subject(Request(scope, receive), ops=["purchase.create"])
+    assert reason == "ok", reason
+    return agent_id
+
+
+async def _post_with(headers: Dict[str, str], raw: bytes):
+    transport = httpx.ASGITransport(app=app)
+    async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
+        return await http.post(BASE, content=raw, headers={"content-type": "application/json", **headers})
+
+
+@pytest.fixture
+def forwarding_on(monkeypatch):
+    monkeypatch.setenv("PARTNER_IDENTITY_FORWARDING_ENABLED", "1")
+    monkeypatch.setenv("ISSUING_AGENT_ASSERTION_SECRET", FORWARD_SECRET)
+
+
+def test_the_purchase_routes_never_adopt_a_forwarded_agent():
+    """No dependency or import of the forwarded-owner machinery: the context is get_agent_context's, the key's agent. The
+    tests below override get_agent_context, so its OWN source is pinned too: a change that made it adopt a forwarded agent
+    fails here."""
+    from routes import agent_auth
+    own = inspect.getsource(agent_auth.get_agent_context)
+    assert not any(word in own.lower() for word in ("issuing", "forward", "assertion")), "get_agent_context reads a forwarded agent"
+    source = inspect.getsource(unified_routes)
+    assert "agent_forwarded_owner" not in source and "forwarded_owner_context" not in source
+    assert "X-Pivota-Issuing-Agent" not in source and "issuing_agent_assertion" not in source
+    for route in unified_routes.router.routes:
+        deps = {getattr(d.call, "__name__", "") for d in route.dependant.dependencies}
+        assert "get_agent_context" in deps, route.path
+        assert not any("forward" in name for name in deps), (route.path, deps)
+
+
+async def test_a_service_key_naming_a_pilot_agent_in_a_signed_header_is_not_that_pilot(client, stubs, monkeypatch, forwarding_on):
+    """The caller is the service agent, NOT on the pilot list; a valid assertion names an agent that IS. The rail says no:
+    an explicit A2A choice is a 404, and nothing is opened under either agent."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+
+    async def alive(**_):  # the heartbeat is read only for a pilot agent: here it says yes, so ONLY the pilot list can refuse
+        return True
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", alive)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, resp.text
+    await _nothing_written()
+    # The same request with the CALLER on the list opens: the 404 above was the pilot list's.
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}, idempotency_key="key-2"), separators=(",", ":")).encode()
+    assert (await _post_with(_forwarded_for(AGENT, raw), raw)).status_code == 202
+
+
+async def test_a_pilot_purchase_made_with_the_service_key_is_the_service_agent_s_whatever_the_header_says(
+        client, stubs, monkeypatch, forwarding_on):
+    """The reverse: the service agent IS the pilot; a valid assertion names another agent. The purchase opens on A2A,
+    is stored under the KEY's agent, reads back for it, and is not the named agent's."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    # An adopting route would make this request AGENT's (a fresh nonce: the resolver claims it).
+    assert await _an_adopting_route_would_name(_forwarded_for(AGENT, raw), raw, monkeypatch) == AGENT
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 202, resp.text
+    pid = resp.json()["purchase_id"]
+    assert (await a2a_ledger.get_purchase_internal(pid))["agent_id"] == SERVICE_AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 200
+    CALLER.agent_id = AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 404

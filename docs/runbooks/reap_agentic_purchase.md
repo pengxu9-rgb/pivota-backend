@@ -689,7 +689,7 @@ runs only when `REAP_API_BASE_URL`'s host is exactly one of `sandbox.api.reap.gl
 pre-flight: the sandbox would still be asked to enroll and quote production buyers' rows.
 
 **Pre-flight before arming any worker:** confirm its `DATABASE_URL` host is its own project's
-instance (prod `10.25.0.2`, staging `10.122.0.3`) — compare host and database name only, never
+instance (prod `<prod-sql-private-ip>` (value: infra/gcp/README.md, Private addresses), staging `<staging-sql-private-ip>`) — compare host and database name only, never
 print the URL. A staging worker pointed at prod's URL would bring the poaching hazard back.
 
 > **THE WORKER SERVICE IS DEPLOYED SEPARATELY. The normal backend deploy does NOT ship it.**
@@ -715,18 +715,22 @@ image yet.
 > **`run_oneoff_job.sh` DEFAULTS TO PRODUCTION** — `PROJECT=pivota-prod`, prod's `DATABASE_URL`,
 > `PIVOTA_ENV=production`. The staging block below is not optional, and the program does not trust
 > it: before it reads or writes a single Reap row it ABORTS (exit 2) unless `PIVOTA_ENV` is
-> exactly `staging` (no surrounding whitespace, no other case), the `DATABASE_URL` names ONE host,
-> exactly staging's `10.122.0.3`, with no `host` / `hostaddr` / `service` query parameter, and the
-> server's `current_database()` is exactly `pivota`. It then connects with `host=10.122.0.3`
-> passed explicitly, so nothing in the URL can redirect it. Any doubt — an unreadable identity
-> included — is an abort. Those expected values are constants in the program, not flags.
+> exactly `staging` (no surrounding whitespace, no other case), the job env's `EXPECTED_DB_NAME` is
+> exactly `pivota` and its `EXPECTED_DB_PRIVATE_HOST` is an IP address in normalized text (staging's
+> `<staging-sql-private-ip>`; the repo is public, so the program does not hold it), the `DATABASE_URL`
+> names ONE host, exactly that address, with no `host` / `hostaddr` / `service` query parameter, and
+> the server's `current_database()` is exactly `pivota`. It then connects with that host passed
+> explicitly, so nothing in the URL can redirect it. Any doubt — an unset target or an unreadable
+> identity included — is an abort. The target is mounted by secret NAME, never typed: run in prod's
+> project by mistake, it mounts prod's `EXPECTED_DB_NAME` (not `pivota`) and prod's `PIVOTA_ENV`, and
+> either aborts.
 
 Read the `DATABASE_URL` secretKeyRef off the staging worker rather than trusting the name below:
 
 ```
 PROJECT=pivota-staging \
 ENV_VARS=PIVOTA_ENV=staging,DB_STATEMENT_TIMEOUT_SECONDS=30,DB_COMMAND_TIMEOUT_SECONDS=600 \
-SECRETS=DATABASE_URL=<staging worker's DATABASE_URL secret>:latest \
+SECRETS=DATABASE_URL=<staging worker's DATABASE_URL secret>:latest,EXPECTED_DB_PRIVATE_HOST=EXPECTED_DB_PRIVATE_HOST:latest,EXPECTED_DB_NAME=EXPECTED_DB_NAME:latest \
   scripts/ops/run_oneoff_job.sh -c "$(cat scripts/ops/reap_staging_preflight.py)" census
 ```
 

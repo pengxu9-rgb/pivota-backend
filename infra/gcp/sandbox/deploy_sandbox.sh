@@ -170,7 +170,7 @@ BD=$(digest_of "$BACKEND_IMAGE" || true); GD=""; [ -n "$GW_IMAGE" ] && GD=$(dige
 if [ -z "$BD" ] || [ -z "$GD" ]; then
   [ "$APPLY" = 1 ] && { echo "missing image: backend='${BD:-none}' gateway='${GD:-none}' - pick a release whose commits were built" >&2; exit 1; }
   echo "  [dry-run] images not found for the placeholder commits (expected in a dry run)"
-  BD="sha256:<backend>"; GD="sha256:<gateway>"; GW_IMAGE="${GW_IMAGE:-$REGION-docker.pkg.dev/$SHARED_PROJECT/pivota-gateway/gateway:$GATEWAY_SHA}"
+  BD="sha256:<backend>"; GD="sha256:<gateway>"; GW_IMAGE="${GW_IMAGE:-$REGION-docker.pkg.dev/$SHARED_PROJECT/pivota/gateway:$GATEWAY_SHA}"
 fi
 BACKEND_PIN="${BACKEND_IMAGE%:*}@$BD"; GATEWAY_PIN="${GW_IMAGE%:*}@$GD"
 echo "  web/worker image  $BACKEND_PIN"; echo "  gateway/agenpaz   $GATEWAY_PIN"

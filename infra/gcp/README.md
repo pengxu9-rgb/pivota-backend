@@ -53,7 +53,10 @@ python3 infra/gcp/port_railway_env.py --railway-service web --railway-env produc
 # 3. seed the database from prod (empty DB boot is broken: concurrent CREATE TABLE IF NOT EXISTS race)
 gcloud builds submit --no-source --config infra/gcp/cloudbuild.dump-railway.yaml --project pivota-prod \
   --substitutions=_BUCKET=pivota-prod-migration,_STAMP=$(date -u +%Y%m%dT%H%MZ)
-infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/prod-<stamp>.sql.gz --wipe
+# DB is the database to import into; there is no default (--new-db needs none, it makes a fresh one)
+# Production data goes into staging only with the owner's go for that import; then set, for this command:
+I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING=yes \
+  DB=<staging database> infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/prod-<stamp>.sql.gz --wipe
 
 # 4. deploy
 infra/gcp/deploy_backend.sh staging $(git rev-parse HEAD)
@@ -91,14 +94,31 @@ at the repo root because that is the build context root.
 
 | resource | value |
 |---|---|
-| Cloud SQL | `pivota-prod:us-west1:pivota-pg` — POSTGRES_17, `db-custom-2-7680`, **REGIONAL** (HA), PITR on, deletion protection on, private IP `10.25.0.2` |
-| Memorystore | `pivota-redis` — `STANDARD_HA`, 2 GB, 1 replica, AUTH on, `10.25.7.196:6379` |
+| Cloud SQL | `pivota-prod:us-west1:pivota-pg` — POSTGRES_17, `db-custom-2-7680`, **REGIONAL** (HA), PITR on, deletion protection on, private IP `<prod-sql-private-ip>` |
+| Memorystore | `pivota-redis` — `STANDARD_HA`, 2 GB, 1 replica, AUTH on, `<prod-redis-private-ip>:6379` |
 | **Egress IP** | **`8.231.167.230`** — RESERVED (not ephemeral), via Cloud NAT `pivota-nat` on router `pivota-router` |
 | service accounts | `sa-backend`, `sa-gateway`, `sa-worker` @ `pivota-prod.iam.gserviceaccount.com` |
 | secrets | `pivota-db-password`, `DATABASE_URL`, `REDIS_URL` |
 
+### Private addresses
+
+This repo is public, so prod's and staging's private IPs, prod's database name (and Cloud Run project hashes and
+numbers) are not written in it; `tests/test_public_repo_has_no_private_ips.py` fails on one, in any spelling. Docs
+write `<prod-sql-private-ip>`, `<prod-redis-private-ip>`, `<staging-sql-private-ip>` and `<prod-db-name>`. Code never
+holds them: a script that must check it reached the right database reads `EXPECTED_DB_PRIVATE_HOST` and
+`EXPECTED_DB_NAME` from its job env, mounted by secret NAME (`SECRETS=...,EXPECTED_DB_PRIVATE_HOST=EXPECTED_DB_PRIVATE_HOST:latest,EXPECTED_DB_NAME=EXPECTED_DB_NAME:latest`);
+those two secrets hold that project's own Cloud SQL private IP and database name. The sandbox guard needs no list of
+them: it refuses every private address outside the sandbox's own range. The values live on the instances themselves
+and in each project's `DATABASE_URL` / `REDIS_URL` secret. Read one when you need it, never paste it into the repo:
+
+```bash
+gcloud sql instances describe pivota-pg --project pivota-prod --format='value(ipAddresses[0].ipAddress)'
+gcloud sql instances describe pivota-pg --project pivota-staging --format='value(ipAddresses[0].ipAddress)'
+gcloud redis instances describe pivota-redis --region us-west1 --project pivota-prod --format='value(host)'
+```
+
 **Staging has its OWN Postgres, not a database on this instance.** `pivota-staging:us-west1:pivota-pg`
-— POSTGRES_17, `db-custom-1-3840`, ZONAL, private IP `10.122.0.3`. The staging `web` and `worker`
+— POSTGRES_17, `db-custom-1-3840`, ZONAL, private IP `<staging-sql-private-ip>`. The staging `web` and `worker`
 services read `pivota-staging`'s own `DATABASE_URL` secret, whose host and database name both
 differ from prod's (verified 2026-09-29). Comments older than the GCP cutover that say "prod and
 staging share one Postgres" describe the Railway era (`postgres-xmr6`) and are not true here. The
@@ -547,7 +567,9 @@ instance:
 gcloud builds submit --no-source --config infra/gcp/cloudbuild.dump-railway.yaml --project pivota-prod \
   --substitutions=_BUCKET=pivota-prod-migration,_STAMP=$(date -u +%Y%m%dT%H%MZ),\
 _SECRET=railway-pcikb-db-url,_NAME=pcikb,_SSLMODE=prefer
-DB=pci_kb infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/pcikb-<stamp>.sql.gz
+# only with the owner's go for this import (see the header of restore_to_cloudsql.sh)
+I_HAVE_THE_OWNERS_GO_TO_PUT_PRODUCTION_DATA_IN_STAGING=yes \
+  DB=pci_kb infra/gcp/restore_to_cloudsql.sh staging gs://pivota-prod-migration/pcikb-<stamp>.sql.gz
 ```
 
 Two things this surfaced:

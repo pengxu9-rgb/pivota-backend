@@ -19,6 +19,7 @@ import routes.accounts_orders_api as api
 from db.accounts import shop_login_otps
 from db.database import IS_POSTGRES, database, engine
 from middleware.error_handler import request_validation_exception_handler
+from utils import login_otp
 from utils.edge_client_ip import edge_client_ip
 
 EMAIL = "buyer@example.com"
@@ -200,12 +201,9 @@ async def test_a_wrong_guess_that_read_the_code_before_it_was_used_cannot_un_use
 
 
 async def test_the_comparison_is_compare_digest(client, monkeypatch):
-    import hmac
-
     await put()
-    seen = []
-    monkeypatch.setattr(api, "hmac", SimpleNamespace(
-        compare_digest=lambda a, b: seen.append((a, b)) or hmac.compare_digest(a, b)))
+    seen, real = [], login_otp.hmac.compare_digest
+    monkeypatch.setattr(login_otp.hmac, "compare_digest", lambda a, b: seen.append((a, b)) or real(a, b))
     assert refused(await verify(client, WRONG))
     assert seen == [(CODE.encode(), WRONG.encode())]
 

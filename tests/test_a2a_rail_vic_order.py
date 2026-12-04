@@ -625,6 +625,31 @@ async def test_the_rails_cap_bounds_the_all_in_quote_not_only_the_items(a2a, fak
         assert [o["amount_minor"] for o in fake.submits()] == [QUOTED]
 
 
+@pytest.mark.parametrize("raw", [None, ""])
+async def test_with_no_cap_set_shipping_far_above_the_items_goes_to_the_buyer_all_in(a2a, fake, monkeypatch, raw):
+    # The target is no spending cap of ours: unset, the buyer approves the all-in total, the issuer authorises it.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    total = 9300 + 930000 + 340
+    fake.quote_override = {"shipping_minor": 930000, "total_minor": total}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "approval_page_issued"
+    assert [o["amount_minor"] for o in fake.submits()] == [total]
+
+
+async def test_with_no_cap_set_a_quote_total_that_cannot_be_a_price_ends_the_purchase(a2a, fake, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    fake.quote_override = {"shipping_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                           "total_minor": 9300 + rail_router.AMOUNT_SANITY_MAX_MINOR + 340}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "failed"
+    row = await _row(pid)
+    assert (row["last_error_code"], row["quoted_total_minor"]) == ("vic_quote_over_limit", None)
+    assert fake.submits() == []
+
+
 async def test_shipping_far_above_the_items_is_held_to_the_cap(a2a, fake):
     fake.quote_override = {"shipping_minor": 930000, "total_minor": 9300 + 930000 + 340}
     pid = await _quoting()
