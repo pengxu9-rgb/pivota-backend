@@ -93,7 +93,8 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
 * **The first dump gets a human read before it reaches the sandbox** (controller + the owner). It is written to the
   HOLD, a bucket in prod that only prod's project Owners read (`infra/gcp/sandbox/setup_schema_hold.sh`), never to the
   drop, which is in the sandbox project. `schema_hold_promote.sh fetch` downloads it and checks it for the read;
-  `schema_hold_promote.sh promote`, given the two sha256 the reader approved, uploads exactly those bytes to the drop,
+  `schema_hold_promote.sh promote`, given the three sha256 the reader approved (both `.gz` files and the manifest),
+  uploads exactly those bytes to the drop,
   create-only, the manifest last (RUNBOOK 10a-hold, 10a-prod). `schema_dump_prod.sh` takes `hold` or `drop` with no
   default; the first run is `hold`.
 

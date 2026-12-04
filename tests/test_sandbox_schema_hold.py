@@ -316,8 +316,8 @@ def held(gcs, tmp_path):
     res = _promote(fake, "fetch", STAMP, str(d))
     assert res.returncode == 0, res.stdout + res.stderr
     line = next(x for x in res.stdout.splitlines() if " promote " in x)
-    s, l = line.split()[-2:]
-    return {"fake": fake, "log": log, "dir": d, "s": s, "l": l, "root": gcs.root, "out": res.stdout}
+    s, l, m = line.split()[-3:]
+    return {"fake": fake, "log": log, "dir": d, "s": s, "l": l, "m": m, "root": gcs.root, "out": res.stdout}
 
 
 def _sha(p: Path) -> str:
@@ -344,19 +344,19 @@ def test_fetch_dry_run_reads_nothing_and_fetch_never_reuses_a_dir(held, tmp_path
 
 
 def test_promote_copies_exactly_the_read_bytes_create_only_manifest_last(held):
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"])
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], held["m"])
     assert res.returncode == 0, res.stdout + res.stderr
     ups = [json.loads(x) for x in held["log"].read_text().splitlines()][1:]
     assert [u[-3].rsplit("/", 1)[1] for u in ups] == ["schema.sql.gz", "ledgers.sql.gz", "_MANIFEST.json"]
     assert all("--if-generation-match=0" in u and u[-2:] == ["--project", "pivota-sandbox"] for u in ups)
     for f in ("schema.sql.gz", "ledgers.sql.gz", "_MANIFEST.json"):
         assert (held["root"] / DROP / "schema" / STAMP / f).read_bytes() == (held["root"] / HOLD / "schema" / STAMP / f).read_bytes()
-    again = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"])
+    again = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], held["m"])
     assert again.returncode != 0   # the drop's objects exist: create-only refuses
 
 
 def test_promote_dry_run_checks_the_files_and_uploads_nothing(held):
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], apply=False)
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], held["m"], apply=False)
     assert res.returncode == 0, res.stderr
     assert res.stderr.count("[dry-run]") == 3 and "--if-generation-match=0" in res.stderr
     assert not (held["root"] / DROP).exists()
@@ -364,7 +364,7 @@ def test_promote_dry_run_checks_the_files_and_uploads_nothing(held):
 
 def test_an_edited_unpacked_copy_does_not_change_what_is_promoted(held):
     (held["dir"] / "schema.sql").write_text("GRANT ALL ON a TO b;\n")
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"])
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], held["m"])
     assert res.returncode == 0, res.stderr
     assert gzip.decompress((held["root"] / DROP / "schema" / STAMP / "schema.sql.gz").read_bytes()).decode() == GOOD_SCHEMA
 
@@ -379,21 +379,31 @@ def _rewrite(held, schema=None, manifest=None):
     if manifest:
         manifest(m)
     (d / "_MANIFEST.json").write_text(json.dumps(m))
-    return _sha(d / "schema.sql.gz")
+    return _sha(d / "schema.sql.gz"), _sha(d / "_MANIFEST.json")
 
 
 def test_promote_refuses_bytes_other_than_the_approved_ones(held):
-    s = _rewrite(held, schema=GOOD_SCHEMA.replace("public.b", "public.c"))
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"])   # the approved hash
+    s, m = _rewrite(held, schema=GOOD_SCHEMA.replace("public.b", "public.c"))
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], m)   # the approved schema hash
     assert res.returncode == 3 and "schema.sql.gz is not the file with sha256" in res.stderr
     assert s != held["s"] and not (held["root"] / DROP).exists()
+
+
+@pytest.mark.parametrize("key,value", [("tables_in_dump", 999), ("tables_live", 1), ("ledger_rows", 0),
+                                       ("ledger_heads", "schema_migrations=9@2027-01-01T00:00:00Z")])
+def test_promote_refuses_a_manifest_other_than_the_approved_one(held, key, value):
+    """The apply checks its counts against the manifest, so the manifest is read and approved by its hash too."""
+    _, m = _rewrite(held, manifest=lambda doc: doc.update({key: value}))   # still names the approved files
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], held["m"])
+    assert res.returncode == 3 and "_MANIFEST.json is not the file with sha256" in res.stderr
+    assert m != held["m"] and not (held["root"] / DROP).exists()
 
 
 def test_promote_refuses_ledgers_other_than_the_approved_ones(held):
     d = held["dir"]
     rows = gzip.decompress((d / "ledgers.sql.gz").read_bytes()).decode()
     (d / "ledgers.sql.gz").write_bytes(gzip.compress(rows.replace("001_taxonomy.sql", "002_other.sql").encode()))
-    res = _promote(held["fake"], "promote", STAMP, str(d), held["s"], held["l"])   # the manifest still names the approved hash
+    res = _promote(held["fake"], "promote", STAMP, str(d), held["s"], held["l"], held["m"])   # the manifest still names the approved hash
     assert res.returncode == 3 and "ledgers.sql.gz is not the file with sha256" in res.stderr
     assert not (held["root"] / DROP).exists()
 
@@ -406,8 +416,8 @@ def test_promote_refuses_ledgers_other_than_the_approved_ones(held):
     (lambda m: m["files"]["schema"].update(file="other/schema.sql.gz"), "files"),
 ])
 def test_promote_refuses_a_manifest_that_does_not_name_the_approved_files(held, edit, why):
-    _rewrite(held, manifest=edit)
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"])
+    _, m = _rewrite(held, manifest=edit)
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), held["s"], held["l"], m)   # a manifest the reader approved
     assert res.returncode == 3 and why in res.stderr and not (held["root"] / DROP).exists()
 
 
@@ -416,18 +426,22 @@ def test_promote_takes_plain_files_only(held, tmp_path):
     (tmp_path / "elsewhere.gz").write_bytes((d / "schema.sql.gz").read_bytes())
     (d / "schema.sql.gz").unlink()
     (d / "schema.sql.gz").symlink_to(tmp_path / "elsewhere.gz")
-    res = _promote(held["fake"], "promote", STAMP, str(d), held["s"], held["l"])
+    res = _promote(held["fake"], "promote", STAMP, str(d), held["s"], held["l"], held["m"])
     assert res.returncode == 3 and "not a plain file" in res.stderr and not (held["root"] / DROP).exists()
 
 
 def test_promote_runs_the_dumps_refusals_on_what_the_gz_holds(held):
-    s = _rewrite(held, schema=GOOD_SCHEMA.replace("\\unrestrict k1", "GRANT ALL ON a TO b;\n\\unrestrict k1"))
-    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), s, held["l"])   # consistent hashes, bad content
+    s, m = _rewrite(held, schema=GOOD_SCHEMA.replace("\\unrestrict k1", "GRANT ALL ON a TO b;\n\\unrestrict k1"))
+    res = _promote(held["fake"], "promote", STAMP, str(held["dir"]), s, held["l"], m)   # consistent hashes, bad content
     assert res.returncode == 3 and "refusals fail" in res.stderr and not (held["root"] / DROP).exists()
 
 
-@pytest.mark.parametrize("args", [["promote", STAMP, "D", "x" * 64, "0" * 64], ["promote", STAMP, "D", "0" * 64, "0" * 63],
-                                  ["promote", STAMP, "D", "0" * 64], ["promote", "now", "D", "0" * 64, "0" * 64],
+Z = "0" * 64
+
+
+@pytest.mark.parametrize("args", [["promote", STAMP, "D", "x" * 64, Z, Z], ["promote", STAMP, "D", Z, "0" * 63, Z],
+                                  ["promote", STAMP, "D", Z, Z, "0" * 65], ["promote", STAMP, "D", Z, Z],
+                                  ["promote", STAMP, "D", Z, Z, Z, Z], ["promote", "now", "D", Z, Z, Z],
                                   ["fetch", STAMP], ["push", STAMP, "D"]])
 def test_promote_wants_its_arguments_whole(tmp_path, args):
     fake, log = _promote_gcloud(tmp_path, tmp_path)
@@ -444,3 +458,83 @@ def test_the_runbook_holds_the_first_dump_and_names_no_owed_script():
     first = re.findall(r"APPLY=1 infra/gcp/sandbox/schema_dump_prod\.sh .*", rb)
     assert first and all(line.split("#")[0].rstrip().endswith(" hold") or " drop" in line for line in first)
     assert any(line.split("#")[0].rstrip().endswith(" hold") for line in first)
+
+
+# ------------------------------------------------------------------------------------------------- on the operator's Mac
+@pytest.mark.parametrize("shell", ["/bin/bash", "bash"])
+def test_fetch_and_promote_run_on_the_operators_own_userland(gcs, tmp_path, shell):
+    """fetch and promote run on the operator's machine: on macOS that is bash 3.2 at /bin/bash, BSD tools, no
+    sha256sum and no coreutils timeout. With PATH cut to the system's own directories, the whole flow, the dump's
+    `check` it runs included, must still work, under /bin/bash and under whichever bash PATH gives."""
+    assert gcs("gs://%s/schema" % HOLD).returncode == 0
+    fake, log = _promote_gcloud(tmp_path, gcs.root)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin" if shell == "/bin/bash" else os.environ["PATH"], "HOME": str(tmp_path),
+           "GCLOUD": str(fake), "APPLY": "1", "SANDBOX_LOCAL_CONFIG": os.environ["SANDBOX_LOCAL_CONFIG"]}
+    run = lambda *a: subprocess.run([shell, str(SANDBOX / "schema_hold_promote.sh"), *a], env=env, capture_output=True,
+                                    text=True, timeout=60)
+    d = tmp_path / "read"
+    got = run("fetch", STAMP, str(d))
+    assert got.returncode == 0, got.stdout + got.stderr
+    s, l, m = next(x for x in got.stdout.splitlines() if " promote " in x).split()[-3:]
+    done = run("promote", STAMP, str(d), s, l, m)
+    assert done.returncode == 0, done.stdout + done.stderr
+    for f in ("schema.sql.gz", "ledgers.sql.gz", "_MANIFEST.json"):
+        assert (gcs.root / DROP / "schema" / STAMP / f).read_bytes() == (gcs.root / HOLD / "schema" / STAMP / f).read_bytes()
+    # and the refusals really ran under this shell: bad content with consistent hashes is refused
+    (d / "schema.sql.gz").write_bytes(gzip.compress(GOOD_SCHEMA.replace("\\unrestrict k1", "GRANT ALL ON a TO b;\n\\unrestrict k1").encode()))
+    doc = json.loads((d / "_MANIFEST.json").read_text())
+    doc["files"]["schema"]["sha256"] = _sha(d / "schema.sql.gz")
+    (d / "_MANIFEST.json").write_text(json.dumps(doc))
+    bad = run("promote", STAMP, str(d), _sha(d / "schema.sql.gz"), l, _sha(d / "_MANIFEST.json"))
+    assert bad.returncode == 3 and "refusals fail" in bad.stderr, bad.stderr
+
+
+# ------------------------------------------------------------------------------------------------- the dump image
+def _hold_guard():
+    df = (SANDBOX / "Dockerfile.schema-dump").read_text()
+    m = re.search(r"^RUN (h=/usr/local/bin/dump_prod_schema\.sh .*?)\n(?!\s)", df, re.S | re.M)
+    return re.sub(r"\\\n\s*", " ", m.group(1))   # Docker joins backslash-continued lines
+
+
+LINE = 'SCHEMA_HOLD_BUCKET="%s"  # pinned\n' % HOLD
+ARM = '    "$SCHEMA_HOLD_BUCKET") MODE=gcs; WHERE=hold ;;\n'
+
+
+@pytest.mark.parametrize("script,ok", [
+    (LINE + ARM, True),
+    ('SCHEMA_HOLD_BUCKET="%s"\n' % HOLD + ARM, True),
+    (ARM, False),                                                                  # sandbox-r1's script: no hold at all
+    (LINE, False),                                                                 # the name, but not a destination
+    (LINE.replace(HOLD, HOLD + "2") + ARM, False),                                 # another bucket
+    (LINE.replace(HOLD, "x" + HOLD) + ARM, False),
+    ("# " + LINE + ARM, False),                                                    # only in a comment
+    ("  " + LINE + ARM, False),                                                    # not at column 0
+    (LINE + 'SCHEMA_HOLD_BUCKET="other"\n' + ARM, False),                          # set twice
+])
+def test_the_image_build_refuses_a_dump_script_without_the_hold(tmp_path, script, ok):
+    f = tmp_path / "dump.sh"
+    f.write_text(script)
+    guard = _hold_guard().replace("/usr/local/bin/dump_prod_schema.sh", str(f))
+    assert (subprocess.run(["sh", "-c", guard], capture_output=True).returncode == 0) is ok
+
+
+def test_the_image_guard_names_config_s_hold_and_passes_the_real_script():
+    assert re.search(r'\^SCHEMA_HOLD_BUCKET="([^"]+)"', _hold_guard()).group(1) == HOLD
+    guard = _hold_guard().replace("/usr/local/bin/dump_prod_schema.sh", str(DUMP))
+    assert subprocess.run(["sh", "-c", guard], capture_output=True).returncode == 0
+    r1 = subprocess.run(["git", "-C", str(ROOT), "show", "d4a1a3d2e:scripts/sandbox/dump_prod_schema.sh"], capture_output=True, text=True)
+    if r1.returncode == 0:   # sandbox-r1's script (absent from a shallow clone): the guard refuses it
+        old = Path(os.environ.get("TMPDIR", "/tmp")) / ("r1_dump_%d.sh" % os.getpid())
+        old.write_text(r1.stdout)
+        try:
+            assert subprocess.run(["sh", "-c", _hold_guard().replace("/usr/local/bin/dump_prod_schema.sh", str(old))],
+                                  capture_output=True).returncode != 0
+        finally:
+            old.unlink()
+
+
+def test_the_runbook_says_the_image_must_have_the_hold():
+    rb = (SANDBOX / "RUNBOOK.md").read_text()
+    image = rb[rb.index("*10a-image (pivota-shared, own go).*"):rb.index("*10a-hold (**PROD**")]
+    assert "any release cut after it qualifies" not in image
+    assert "the schema hold" in image and "sandbox-r1's included" in image and "rebuild" in image

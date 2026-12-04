@@ -323,12 +323,15 @@ prod lacks. The dump refuses (exit 3, nothing uploaded) anything that can hold a
 mappings, servers, roles, grants, or row data in the schema file.
 
 *10a-image (pivota-shared, own go).* The dump needs `pg_dump` 17 and `curl`, which the backend
-image lacks. Build only from a release whose `scripts/sandbox/dump_prod_schema.sh` is
+image lacks. Build only from a commit whose `scripts/sandbox/dump_prod_schema.sh` has BOTH:
 sandbox-backend's manifest-format-2 version (DSN off argv, lock wait, deadline, explicit-column
-ledgers). That version is on main since be#2933 (merged as 9481578ec, the approved successor of
-77a881c7f, whose apply gate had bypasses), so any release cut after it qualifies: the sandbox apply
-accepts only format 2, and the Dockerfile refuses to build from an older script. The build is still
-its own go, after step 9, with `COMMIT_SHA` = the release commit. The script's only subcommand,
+ledgers; on main since be#2933, merged as 9481578ec, the approved successor of 77a881c7f, whose
+apply gate had bypasses), AND the schema hold (10a-hold: the pinned `SCHEMA_HOLD_BUCKET` and the
+`hold` destination), which is on main only from the merge of the PR that added
+`setup_schema_hold.sh`. An image built from an earlier commit, sandbox-r1's included, refuses the
+hold bucket, and a `hold` run on it fails only after the prod grant and the job's deploy: rebuild
+it. The sandbox apply accepts only format 2, and the Dockerfile refuses to build from a script that
+lacks either. The build is still its own go, after step 9, with `COMMIT_SHA` = that commit. The script's only subcommand,
 `check <schema.sql> <ledgers.sql>`, runs just its refusals and serves the human read below. From a
 pivota-backend checkout at `$BACKEND_SHA` (the release commit):
 ```bash
@@ -568,15 +571,16 @@ prod, so a held dump reaches the sandbox only after it is read (controller + the
 APPLY=1 infra/gcp/sandbox/schema_hold_promote.sh fetch <stamp> <a new directory>   # PROD read: downloads that one stamp
 ```
 `fetch` checks the manifest's hashes and runs the dump's refusals (`dump_prod_schema.sh check`), unpacks
-`schema.sql` and `ledgers.sql` into the directory for the read, and prints the two sha256 that `promote`
-wants. Read both files, and run `python -m jobs.sandbox_schema_apply check <schema.sql> <ledgers.sql>` on
-them. Read the `CREATE EXTENSION` lines and the schemas for 10a-sandbox part 1. Only if the read approves
-the dump, with the two hashes the reader approved:
+`schema.sql` and `ledgers.sql` into the directory for the read, and prints the three sha256 that `promote`
+wants. Read both files and `_MANIFEST.json` (the sandbox apply checks its table and ledger counts against
+it), and run `python -m jobs.sandbox_schema_apply check <schema.sql> <ledgers.sql>` on the two. Read the
+`CREATE EXTENSION` lines and the schemas for 10a-sandbox part 1. Only if the read approves the dump, with
+the three hashes the reader approved:
 ```bash
-APPLY=1 infra/gcp/sandbox/schema_hold_promote.sh promote <stamp> <the directory> <schema.sql.gz sha256> <ledgers.sql.gz sha256>
+APPLY=1 infra/gcp/sandbox/schema_hold_promote.sh promote <stamp> <the directory> <schema.sql.gz sha256> <ledgers.sql.gz sha256> <_MANIFEST.json sha256>
 ```
-`promote` refuses (exit 3, nothing uploaded) unless the directory's `.gz` files ARE those bytes, the
-manifest is that stamp's and names exactly them, and the refusals pass on what the `.gz` files hold
+`promote` refuses (exit 3, nothing uploaded) unless the directory's three files ARE those bytes, the
+manifest is that stamp's and names exactly the two `.gz` files, and the refusals pass on what the `.gz` files hold
 (never the unpacked copies). Then it uploads the three files to `gs://$DROP_BUCKET/schema/<stamp>/`
 as the operator, create-only (`--if-generation-match=0`), the manifest last. Nothing copies hold to
 drop on the server side: what reaches the drop is what was downloaded, hashed and read. Its dry run
