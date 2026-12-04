@@ -302,6 +302,7 @@ def _executed_mutations(log: Path) -> list[list[str]]:
         ["setup_sandbox_lb.sh"],
         ["setup_catalog_drop.sh", "sandbox"],
         ["setup_catalog_drop.sh", "prod-writer"],
+        ["setup_schema_hold.sh"],
         ["deploy_sandbox.sh", "sandbox-r1"],
         ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7", "live_db-1:app.login@x"],
     ],
@@ -327,7 +328,7 @@ DRY_RUN_ARGVS = [
     ["bootstrap_sandbox.sh", "secrets"], ["bootstrap_sandbox.sh", "iam"], ["setup_sandbox_lb.sh"],
     ["setup_catalog_drop.sh", "sandbox"], ["setup_catalog_drop.sh", "prod-writer"], ["deploy_sandbox.sh", "sandbox-r1"],
     ["schema_dump_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:" + "b" * 64,
-     "live_db-1:app.login@x", "schema_migrations=71@2026-01-01T00:00:00Z;startup_sql_migrations=2@2026-01-02T00:00:00Z", "none"],
+     "live_db-1:app.login@x", "schema_migrations=71@2026-01-01T00:00:00Z;startup_sql_migrations=2@2026-01-02T00:00:00Z", "none", "drop"],
     ["catalog_export_prod.sh", "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "d" * 64, "7", "live_db-1:app.login@x"],
 ]
 
@@ -1765,7 +1766,7 @@ DUMP_IMG = "us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha
 DUMP_DB, DUMP_FLOOR = "live_db-1:app.login@x", "schema_migrations=71@2026-01-01T00:00:00Z;startup_sql_migrations=2@2026-01-02T00:00:00Z"
 
 
-def _dump_run(tmp_path, fail_on=None, apply=True, img=DUMP_IMG, db=DUMP_DB, floor=DUMP_FLOOR, exclude="app_a app_b2"):
+def _dump_run(tmp_path, fail_on=None, apply=True, img=DUMP_IMG, db=DUMP_DB, floor=DUMP_FLOOR, exclude="app_a app_b2", dest="drop"):
     log = tmp_path / "calls.jsonl"
     fake = tmp_path / "gcloud"
     fake.write_text(f"""#!{sys.executable}
@@ -1779,7 +1780,7 @@ sys.exit(1 if {fail_on!r} and {fail_on!r} in a else 0)
     env.pop("APPLY", None)
     if apply:
         env["APPLY"] = "1"
-    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), img, db, floor, *([] if exclude is None else [exclude])], env=env, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), img, db, floor, *([] if exclude is None else [exclude, dest])], env=env, capture_output=True, text=True, timeout=60)
     calls = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
     return res, calls
 
@@ -1967,7 +1968,7 @@ sys.exit(1 if "remove-iam-policy-binding" in a else 0)
 """)
     fake.chmod(0o755)
     env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
-    res = subprocess.run([bash, str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"], env=env, capture_output=True,
+    res = subprocess.run([bash, str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none", "drop"], env=env, capture_output=True,
                          text=True, timeout=60)
     assert res.returncode == 3, res.stdout + res.stderr
     assert "!!! FAILED: could not remove" in res.stderr and "STILL ON a prod secret" in res.stderr
@@ -1985,7 +1986,7 @@ sys.exit(1 if ("remove-iam-policy-binding" in a or "execute" in a) else 0)
 """)
     fake.chmod(0o755)
     env = {**os.environ, "GCLOUD": str(fake), "APPLY": "1"}
-    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"], env=env, capture_output=True,
+    res = subprocess.run(["bash", str(SANDBOX / "schema_dump_prod.sh"), DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none", "drop"], env=env, capture_output=True,
                          text=True, timeout=60)
     assert res.returncode == 1 and "STILL ON a prod secret" in res.stderr
 
@@ -2540,14 +2541,14 @@ def test_export_a_second_interrupt_during_cleanup_does_not_skip_it(tmp_path):
 
 
 def test_dump_a_second_interrupt_during_cleanup_does_not_skip_it(tmp_path):
-    rc, calls, err = _interrupt_twice(tmp_path, "schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"])
+    rc, calls, err = _interrupt_twice(tmp_path, "schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none", "drop"])
     assert rc == 130, err
     assert any("remove-iam-policy-binding" in c for c in calls), calls
 
 
 def test_the_prod_scripts_say_prod_in_their_banner(tmp_path):
     for script, args in (("catalog_export_prod.sh", [EXPORT_IMG, "7", "live_db-1:app.login@x"]),
-                         ("schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none"])):
+                         ("schema_dump_prod.sh", [DUMP_IMG, DUMP_DB, DUMP_FLOOR, "none", "drop"])):
         env = {**os.environ, "GCLOUD": str(_fake_gcloud(tmp_path)), "APPLY": "1"}
         res = subprocess.run(["bash", str(SANDBOX / script), *args], env=env, capture_output=True, text=True,
                              timeout=60)
