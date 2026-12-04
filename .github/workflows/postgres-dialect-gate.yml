@@ -142,7 +142,8 @@ on:
       # Same reason, for the ADR-033 key functions: tests/test_seller_admission_m1_postgres.py runs every case of
       # this shared file through migration 303's SQL copies, and a PR touching only the file would skip it.
       - "tests/fixtures/seller_admission_key_cases_v1.json"
-      # And for the login codes: their Postgres gate re-runs the SQLite file by `import *`.
+      # And for the login codes: their Postgres gates re-run the SQLite files by `import *`.
+      - "tests/test_login_otp_storage.py"
       - "tests/test_login_otp_guess_limit.py"
       - "tests/test_password_signin_limit.py"
       # Same reason, for migration 304: tests/test_seller_live_admission_postgres.py runs every case of these two shared
@@ -192,6 +193,9 @@ on:
       # tests/test_agent_run_condition_postgres.py star-imports every case from this file, which the
       # `_postgres` glob does not match; same reason as above.
       - "tests/test_agent_run_condition.py"
+      # tests/test_identity_lane_memberships_postgres.py star-imports every case from this file, which the
+      # `_postgres` glob does not match; same reason as above.
+      - "tests/test_identity_lane_memberships.py"
       # tests/test_shopify_webhook_payload_rule_postgres.py builds every payload from this
       # non-`test_` module, which the `_postgres` glob does not match; same reason as above.
       - "tests/shopify_webhook_documented_payloads.py"

@@ -130,6 +130,7 @@ ROUTE_SEED_FILES = (
     "routes/dark_prefix.py",
     "routes/employee_products.py",
     "routes/external_offers.py",
+    "routes/identity_request_judge.py",
     "routes/internal_seller_admission.py",
     "routes/offer_routes.py",
     "routes/order_routes.py",
@@ -195,6 +196,11 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "after_sales_cases.py", "ap2_routes.py", "buyer_api.py", "buyer_reviews.py", "fulfillment_api.py",
         "mcp_oauth_as.py", "photos.py", "pivota_canonical_routes.py", "reviews_invitation_issuer.py",
         "reviews_invitation_shortlink.py", "reviews_proof_issuer.py", "subject_resolve.py",
+    ),
+    "internal write-back endpoints the gateway's own service key calls after an answer is sent "
+    "(agent_auth._is_service_caller); a partner's key is refused before the body is read, and they "
+    "store and return no price or currency": (
+        "identity_lane_intake.py",
     ),
 }
 

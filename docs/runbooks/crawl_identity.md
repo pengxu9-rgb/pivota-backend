@@ -105,7 +105,7 @@ the directory check passes, try `dictionary` on one job before concluding anythi
    this repo sets it, so re-check before granting. The cart-proof setup script refuses `on` until
    `sa-worker` holds the grant.
    ```bash
-   for sa in sa-backend@pivota-prod.iam.gserviceaccount.com sa-worker@pivota-prod.iam.gserviceaccount.com 388293626878-compute@developer.gserviceaccount.com; do gcloud secrets add-iam-policy-binding WEB_BOT_AUTH_PRIVATE_KEY --project pivota-prod --member "serviceAccount:$sa" --role roles/secretmanager.secretAccessor; done
+   for sa in sa-backend@pivota-prod.iam.gserviceaccount.com sa-worker@pivota-prod.iam.gserviceaccount.com $(gcloud projects describe pivota-prod --format='value(projectNumber)')-compute@developer.gserviceaccount.com; do gcloud secrets add-iam-policy-binding WEB_BOT_AUTH_PRIVATE_KEY --project pivota-prod --member "serviceAccount:$sa" --role roles/secretmanager.secretAccessor; done
    ```
 4. Publish the directory. On a backend image that contains this code, mount the key on `web`:
    ```bash

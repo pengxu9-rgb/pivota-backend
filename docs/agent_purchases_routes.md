@@ -626,12 +626,12 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
      purchases met before the setting named `a2a` are recorded once, by an operator, with that
      tool's `backfill-captcha` (a gated one-off).
    - **No fallback after routing.** A request routed to the A2A rail that the A2A create then
-     refuses (pricing, the Tier B verdict, the amount cap, the buyer's details, ...) is REFUSED with
+     refuses (pricing, the Tier B verdict, the amount check, the buyer's details, ...) is REFUSED with
      that reason. It is never retried on Reap: the router decides once, before anything is written.
 4. Reap: the request is handed to the Reap route, which answers in its own shape.
 5. A2A: the Reap cart-link lane's checks (purchasability when enforced, an operator's disabled
    merchant row, the Tier B verdict, our catalog price and the shown-money check), the buyer's
-   details by the Reap rail's own rules, the rail's per-currency cap, then our click and cart link,
+   details by the Reap rail's own rules, the amount check (`amount_ok`: no spending cap, see Money), then our click and cart link,
    then the purchase and its key in one transaction (rolled back if another request wins the key).
 
 **Response** (A2A): `202 {"purchase_id": "ap_…", "rail": "a2a", "state": "<unified>", "rail_state": "opened",
@@ -663,14 +663,25 @@ door, the address write, the router, the worker's token and ceiling steps and th
   where the country has one). The rail requires only the fields its checkout relay sends (`firstName`,
   `lastName`, `phone`, `addressLine1`, `city`, `country`). A region the buyer gives is sent as `state` and a
   postcode as `zip_code`, exactly as written; with none, neither is sent.
-- **Money.** A purchase is priced, capped, minted and checked in its market's currency, in that currency's
-  minor units (yen and won are whole units). Nothing is converted. `A2A_RAIL_MAX_TOTAL_MINOR` is per currency
-  already (`USD:3000,CAD:4000`). The ceiling's three envs (`A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS`,
-  `A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR`, `A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR`) take `CUR:value`
-  entries too. A bare value is USD's, as before, and only as the first entry; the defaults are USD's only. A
+- **Money.** A purchase is priced, minted and checked in its market's currency, in that currency's minor units
+  (yen and won are whole units). Nothing is converted. **The caps are optional** (the owner's decision: the
+  target is no spending cap of ours; the buyer approves the maximum and the card issuer authorises it).
+  `rail_router.amount_ok` always refuses a number that cannot be a price (not a positive whole amount, or over
+  `AMOUNT_SANITY_MAX_MINOR`, 10^9 minor units) or a currency whose market is off: at create
+  (`amount_over_limit`), on a quote's all-in total (`vic_quote_over_limit`) and on the checkout ceiling
+  (`checkout_ceiling_over_rail_limit`). Each cap applies only while its env is set; unset or blank, there is
+  none:
+  - `A2A_RAIL_MAX_TOTAL_MINOR` (web and worker), per currency (`USD:3000,CAD:4000`), at the same three places. Set
+    with no entry for the currency: refused. Set but naming no usable cap ("lots"): the router drops the rail
+    (`amount_limit_unset`).
+  - `A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR` (worker), on the checkout ceiling (`checkout_ceiling_over_cap`).
+
+  Removing either value is the owner's flip (rollback: put it back). The ceiling's envs
+  (`A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS`, `A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR`, and the cap while set)
+  take `CUR:value` entries. A bare value is USD's, as before, and only as the first entry; the defaults are USD's only. A
   thousands separator ("2,000") or any other stray entry makes the whole value unusable (logged): USD takes
   its default, as a bad value did before, and every other currency is refused. Any other currency needs its
-  own usable entry in all three, or its purchases are refused `checkout_ceiling_unconfigured`.
+  own usable entry in both allowances (and in the ceiling cap while it is set), or its purchases are refused `checkout_ceiling_unconfigured`.
 - **The final total.** The worker completes a checkout only on a total it can read in the purchase's currency
   (`a2a_rail_worker.checkout_total_minor`). Outside USD it reads only marks that name one currency: the ISO
   code ("CAD 25.00", "25.00 CAD") and symbols no other currency uses (CA$, C$, A$, AU$, NZ$, SG$, S$, NT$,
@@ -694,7 +705,7 @@ door, the address write, the router, the worker's token and ceiling steps and th
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.
-3. The ceiling's three entries set for its currency, and `A2A_RAIL_MAX_TOTAL_MINOR` too.
+3. The ceiling's two allowance entries set for its currency, and an entry in each cap that is set.
 4. The merchant's own facts for that market, as for the US: its `A2A_RAIL_MERCHANTS` entry, a fresh
    purchasability fact and the daily cart-link (Tier B) verdict for the market.
 

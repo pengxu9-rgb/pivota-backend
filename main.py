@@ -148,6 +148,7 @@ from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
+from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
 from routes.agent_storefront_referrals import router as agent_storefront_referrals_router
 from routes.reap_return import router as reap_return_router
@@ -416,6 +417,7 @@ from routes.store_audit_public_intake import claim_router as store_audit_claim_r
 from routes.store_readiness import router as store_readiness_router
 from routes.agent_internal_products import router as agent_internal_products_router
 from routes.agent_internal_decision_slates import router as agent_internal_decision_slates_router
+from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
@@ -475,6 +477,7 @@ from config.platform import (
     service_name as platform_service_name,
 )
 from config.sandbox_guard import enforce_sandbox_guard
+from utils.login_otp import refuse_fixed_code_in_production
 from config.settings import settings
 from services.agent_governance import agent_governance, governance_runtime_contract
 
@@ -1226,6 +1229,14 @@ app.include_router(agent_commerce_purchases_router)
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
 app.include_router(agent_storefront_handoffs_router)
+# POST /internal/identity/v1/lane-intake and /lane-pointers: the write-back of live get_offers (ADR-032
+# Amendment 1 item 7) -- the door pointers and our match decisions, in their own table (migration 305;
+# no existing reader reads it), and their read-back. Service callers only. Dark (404) unless
+# IDENTITY_LANE_INTAKE is shadow or on, read per request; a seller the catalog found is kept only with
+# IDENTITY_LANE_INTAKE_CATALOG_FOUND=on (waits for ADR-031 open dependency 1). Contract: lane-intake is
+# called only after the answer is sent; on any non-200 from lane-pointers the gateway shows no live-judged
+# candidate (fails closed) and never fails get_offers.
+app.include_router(identity_lane_intake_router)
 # POST /internal/agent/merchant-facts/door-read: the gateway's request-time read of a seller's UCP door,
 # re-parsed here and kept as its own fact (migration 302; the run condition does not read it). Service
 # callers only. Answers {"written": false, "reason": "disabled"} unless MERCHANT_FACT_REQUEST_WRITE=on,
@@ -1501,6 +1512,10 @@ app.include_router(store_audit_claim_router)  # AUTHENTICATED claim of an anonym
 app.include_router(store_readiness_router)  # Merchant-triggered storefront journey: search -> PDP -> cart -> address -> checkout
 app.include_router(agent_internal_products_router)  # Thin internal search primitive (/agent/internal/products/search)
 app.include_router(agent_internal_decision_slates_router)  # Gateway-served slates into the decision ledger (/agent/internal/decision-slates)
+# POST /internal/identity/v1/judge: the same-product judge (vetoes, then a matcher and a sceptic on two
+# models) the gateway calls during get_offers. Service callers only. 404 {"error": "judge_off"} unless
+# IDENTITY_REQUEST_JUDGE is shadow or on, read per call (ADR-032 Amendments 1 and 2).
+app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
@@ -2220,6 +2235,8 @@ async def app_lifespan(_app: FastAPI):
     # move real money, fetch a store's site or reach prod (config/sandbox_guard.py). A no-op that
     # reads nothing else in every other environment. Web and worker both boot through here.
     enforce_sandbox_guard()
+    # Production refuses DEV_MODE (utils/login_otp.py).
+    refuse_fixed_code_in_production()
     # Again, idempotently: a deployment that hands uvicorn its own
     # `--log-config` reconfigures logging AFTER this module was imported, and
     # `dictConfig` on a named logger drops handlers. It does not drop filters,
@@ -2292,6 +2309,11 @@ async def app_lifespan(_app: FastAPI):
             group_shadow_armer.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await group_shadow_armer
+        # The request-path identity judge's shared httpx client (services/identity_request_judge).
+        with suppress(asyncio.CancelledError, Exception):
+            from services.identity_request_judge import aclose_shared_clients
+
+            await aclose_shared_clients()
         # ORDER IS LOAD-BEARING, and it was the wrong way round.
         #
         # `shutdown()` is `database.disconnect()`, which closes the asyncpg pool.

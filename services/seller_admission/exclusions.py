@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import db.database as _db_core
 from db.database import database
 from services.offer_seller_identity import is_known_retailer
-from services.seller_admission.brand_key import WILDCARD_BRAND, seller_brand_key
+from services.seller_admission.brand_key import WILDCARD_BRAND, is_version_dependent, seller_brand_key
 from services.seller_admission.constants import BACKMARK_CAP_ROWS
 from services.seller_admission.domain import (
     is_international_domain,
@@ -99,6 +99,7 @@ EXCLUSION_REFUSALS = (
     "invalid_host",  # not a well-formed public host name (and so no wildcard can reach a LIKE)
     "shared_platform_host",  # a public suffix or a shared hosting platform given alone: no seller
     "unregistrable_domain",  # S1: no registrable domain, no key
+    "version_dependent_brand",  # the code copies give no key: the copies' Unicode versions can read it differently
     "empty_brand_key",  # S1: an empty brand key is never written
     "brand_normalises_to_wildcard",  # only a literal '*' means every brand
     "known_retailer_host",  # Amendment 3 item 2: known retailers, and the marketplaces among them
@@ -159,6 +160,12 @@ def exclusion_key(domain: Any, brand: Any) -> ExclusionKey:
         raise ExclusionRefused("unregistrable_domain", "the domain has no registrable domain to key the record on")
     if brand == WILDCARD_BRAND:
         return ExclusionKey(selling_domain, WILDCARD_BRAND)
+    if is_version_dependent(brand):
+        raise ExclusionRefused(
+            "version_dependent_brand",
+            "the brand holds a character newer than Unicode 14.0 (or U+0295 or U+1171E), whose key the code copies and the "
+            "database can read differently; it has no key in this version",
+        )
     key = seller_brand_key(brand)
     if key is None:
         raise ExclusionRefused("empty_brand_key", "the brand has no brand key (S1: an empty key is never written)")
