@@ -172,6 +172,8 @@ PASSWORD_RAW="${BASH_REMATCH[4]:-}"
   printf '%s:%s:%s:%s:%s\n' "$(esc "$PGHOST")" "$PGPORT" "$(esc "$PGDATABASE")" "$(esc "$PGUSER")" \
     "$(esc "$(urldecode "$PASSWORD_RAW")")" > "$PGPASSFILE" )
 unset DATABASE_URL DSN PASSWORD_RAW
+# Every psql and pg_dump below is -w (--no-password): one that the passfile does not answer fails at once, and never
+# prompts, so no call can wait on a terminal (a pooler that routes it to another database, a changed password).
 export PGAPPNAME=sandbox-schema-dump
 # Every session is READ ONLY, whatever the role's defaults (a client option outranks a role setting): even a
 # credential that slipped past the check below could not write, create a large object or ALTER a role or a
@@ -183,7 +185,7 @@ export PGOPTIONS="-c statement_timeout=120s -c idle_in_transaction_session_timeo
 # server rejects (pg_dump 17: SET transaction_timeout), and the sandbox apply refuses a mismatch too.
 PG_DUMP_VERSION=$(pg_dump --version | sed -nE 's/^pg_dump \(PostgreSQL\) ([0-9]+(\.[0-9]+)*).*/\1/p')
 [[ "$PG_DUMP_VERSION" =~ ^[0-9]+ ]] || die "could not read pg_dump's version"
-SERVER_NUM=$(capped psql -XAtc "SHOW server_version_num")
+SERVER_NUM=$(capped psql -wXAtc "SHOW server_version_num")
 [[ "$SERVER_NUM" =~ ^[0-9]+$ ]] || die "could not read the server's version" 3
 [ "${PG_DUMP_VERSION%%.*}" = "$((SERVER_NUM / 10000))" ] \
   || die "pg_dump ${PG_DUMP_VERSION%%.*} is not the server's major version $((SERVER_NUM / 10000))" 3
@@ -207,7 +209,7 @@ source_verdict() {  # asked of the holder itself, whose snapshot all the others 
 # rename, a pooler). So one session proves where it is, exports its snapshot and stays open; every other connection
 # imports it, which the server refuses in any other database. It also makes every read one point in time.
 mkfifo "$WORK/ask" "$WORK/answer"
-capped_holder psql -XAtq -v ON_ERROR_STOP=1 < "$WORK/ask" > "$WORK/answer" 2>"$WORK/holder.err" & HOLDER=$!
+capped_holder psql -wXAtq -v ON_ERROR_STOP=1 < "$WORK/ask" > "$WORK/answer" 2>"$WORK/holder.err" & HOLDER=$!
 disown "$HOLDER"  # its end is not a message of this script's
 exec 3>"$WORK/ask" 4<"$WORK/answer"
 trap 'exec 3>&- 4<&-; kill "$HOLDER" 2>/dev/null || true; rm -rf "$WORK"' EXIT
@@ -222,7 +224,7 @@ printf '%s\n' "begin isolation level repeatable read read only; set local idle_i
 ask "select pg_catalog.pg_export_snapshot();"; SNAPSHOT="$ANSWER"
 [[ "$SNAPSHOT" =~ ^[0-9A-F]+-[0-9A-F]+-[0-9]+$ ]] || die "could not open the session every other one reads with" 3
 query() {  # query <sql>: in the holder's snapshot, so in its database
-  capped psql -XAtq -v ON_ERROR_STOP=1 -c "begin isolation level repeatable read read only" -c "set transaction snapshot '$SNAPSHOT'" -c "$1" \
+  capped psql -wXAtq -v ON_ERROR_STOP=1 -c "begin isolation level repeatable read read only" -c "set transaction snapshot '$SNAPSHOT'" -c "$1" \
     || die "a read in the checked session's snapshot failed (the session is gone, or this connection is in another database)" 3
 }
 must_be_the_source() {
@@ -374,7 +376,7 @@ esac
 
 # --- the schema --------------------------------------------------------------------------------------------
 EXCLUDE_ARGS=(); for s in $EXCLUDED_SCHEMAS; do EXCLUDE_ARGS+=("--exclude-schema=$s"); done
-capped pg_dump --snapshot="$SNAPSHOT" --lock-wait-timeout="$LOCK_WAIT" --schema-only --no-owner --no-privileges --no-comments \
+capped pg_dump --no-password --snapshot="$SNAPSHOT" --lock-wait-timeout="$LOCK_WAIT" --schema-only --no-owner --no-privileges --no-comments \
   ${EXCLUDE_ARGS[@]+"${EXCLUDE_ARGS[@]}"} \
   --no-publications --no-subscriptions --no-security-labels --no-tablespaces --format=plain > "$WORK/schema.sql" \
   || die "pg_dump failed (its own message is above); nothing was uploaded" 3

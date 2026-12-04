@@ -149,6 +149,16 @@ def test_what_could_not_be_checked_never_leaves_prod(harness, env, match):
     assert not harness.drop.exists()
 
 
+def test_no_call_can_wait_on_a_password_prompt(harness):
+    """Every psql and pg_dump that connects is -w: one the passfile does not answer fails at once instead of prompting."""
+    done = harness()
+    assert done.returncode == 0, done.stderr
+    dumps = [line for line in (harness.log / "pg_dump.argv").read_text().splitlines() if line != "--version"]
+    assert dumps and all(line.startswith("--no-password ") for line in dumps), dumps
+    calls = [line for line in (harness.log / "psql.argv").read_text().splitlines() if line.startswith("-")]
+    assert len(calls) >= 3 and all(line.startswith("-wXAt") for line in calls), calls
+
+
 def test_libpqs_own_variables_redirect_nothing(harness):
     done = harness(PGHOSTADDR="192.0.2.66", PGSERVICE="other", PGSERVICEFILE="/tmp/x", PGDATABASE="other", PGOPTIONS="-c x=y", PGPASSWORD="x", PGTZ="x")
     assert done.returncode == 0, done.stderr

@@ -1027,10 +1027,16 @@ async def test_a_database_renamed_around_pg_dump_is_not_dumped(dbs, tmp_path):
         # and a pg_dump that lands in ANOTHER database (a pooler) cannot import the snapshot there
         await conn.execute('DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % OLD)
         await conn.execute('CREATE DATABASE "%s"' % OLD)
-        (wrapper / "pg_dump").write_text('#!/bin/bash\n[ "$1" = --version ] || export PGDATABASE=%s\nexec "%s" "$@"\n' % (OLD, PG_DUMP))
+        # A pooler forwards the same credential, so pg_dump gets a password for the other database too: the refusal must be
+        # the snapshot's, not the login's (a server that asks for a password, as CI's does, would refuse the login first).
+        (wrapper / "pg_dump").write_text(
+            '#!/bin/bash\nif [ "$1" != --version ]; then\n  export PGDATABASE=%s\n  p=$(cat "$PGPASSFILE")\n'
+            '  (umask 077; printf "%%s\\n" "${p/:%s:/:%s:}" > "%s/pgpass_old")\n  export PGPASSFILE="%s/pgpass_old"\nfi\n'
+            'exec "%s" "$@"\n' % (OLD, SRC_DB, OLD, tmp_path, tmp_path, PG_DUMP))
         shutil.rmtree(tmp_path / "drop")
         done = _dump(tmp_path, env_extra={"PATH": "%s:%s:%s" % (wrapper, os.path.dirname(PG_DUMP), os.environ["PATH"])})
         assert done.returncode != 0 and "snapshot" in done.stderr and "REFUSED: pg_dump failed" in done.stderr and not (tmp_path / "drop").exists(), done.stderr
+        assert ":%s:" % OLD in (tmp_path / "pgpass_old").read_text() and "Password" not in done.stderr, done.stderr
     finally:
         await conn.execute('DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % OLD)
         await conn.close()
