@@ -825,7 +825,44 @@ async def test_the_door_refuses_a_market_that_is_not_on_if_the_router_ever_lets_
     monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
     resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
     assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    assert resp.json()["detail"] == {"error": "shipping_country_unsupported", "markets": ["US"]}  # the markets on
     assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+
+
+@pytest.mark.parametrize("setting,markets", [("CA,US,AU", ["AU", "CA", "US"]), ("us, sg", ["SG", "US"]),
+                                              ("US,GB", ["US"]), (",", None), ("GB", None)])
+async def test_the_country_refusal_names_the_markets_that_are_on(monkeypatch, setting, markets):
+    # Sorted, our own codes only (a code outside the table is not named); none on: the field is left out.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", setting)
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
+    assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    expected = {"error": "shipping_country_unsupported", **({"markets": markets} if markets else {})}
+    assert resp.json()["detail"] == expected and resp.json()["error"]["details"] == expected
+    assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+
+
+async def test_the_country_refusal_sorts_the_markets_whatever_order_they_come_in(monkeypatch):
+    # A set has no order: the refusal sorts it, so the same setting always names the markets the same way.
+    from services.payment_orchestration import a2a_markets
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
+    monkeypatch.setattr(a2a_markets, "enabled_markets", lambda: ["US", "HK", "AU"])
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
+    assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    assert resp.json()["detail"] == {"error": "shipping_country_unsupported", "markets": ["AU", "HK", "US"]}
+
+
+def test_only_the_country_refusal_carries_markets():
+    from routes import agent_commerce_reap as reap_routes
+    from services import reap_agentic_purchase as reap_svc
+
+    other = reap_svc.PurchaseRefused("merchant_not_eligible")
+    other.markets = ("US",)
+    assert json.loads(reap_routes._refused(other).body) == {"error": "merchant_not_eligible"}
+    plain = reap_svc.PurchaseRefused("shipping_country_unsupported")
+    assert json.loads(reap_routes._refused(plain).body) == {"error": "shipping_country_unsupported"}
 
 
 async def test_with_its_market_on_the_door_opens_a_yen_purchase_with_a_japanese_address(monkeypatch, stubs):

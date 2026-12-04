@@ -434,7 +434,8 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
 - **Market.** The address's country; with no address, the one market of the purchase's own currency
   (`expected_currency`), never a default: none (or several) is 400 `shipping_market_unknown`. A market that is
   not switched on for the A2A rail ("A2A markets" below; the US only by default) is 400
-  `shipping_country_unsupported`.
+  `shipping_country_unsupported`, with `markets`: the codes of the markets that are on, sorted
+  (`{"error": "shipping_country_unsupported", "markets": ["US"]}`). Left out when none is on.
 - **Waiting.** The purchase stays `opened` (unified `routing`), and the worker sends NOTHING for it, not even
   a card read, until its email and address are complete. The email is listed first: the card binding needs
   it. `last_error_code` is `shipping_address_required`, and the deadline is 30 minutes from creation

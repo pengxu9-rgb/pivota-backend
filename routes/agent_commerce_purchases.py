@@ -488,8 +488,12 @@ async def create_purchase(
             # THE A2A RAIL'S MARKETS ARE SWITCHED ON ONE BY ONE, in code (not only by the router's merchant list):
             # a market not on (`A2A_RAIL_MARKETS`, the US only by default), from the address or the currency, is
             # refused by name on this rail.
-            raise reap_svc.PurchaseRefused(
+            # The refusal names the markets that ARE on (our own codes, never a request value), so the agent can tell
+            # the buyer where this route ships instead of guessing.
+            refused = reap_svc.PurchaseRefused(
                 shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED, "the A2A rail does not ship to this market")
+            refused.markets = tuple(sorted(a2a_markets.enabled_markets()))
+            raise refused
         try:
             return await _open_a2a_purchase(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
