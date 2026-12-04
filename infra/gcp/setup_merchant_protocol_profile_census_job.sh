@@ -113,10 +113,13 @@ ARGS="-m,jobs.merchant_protocol_profile_census,--from-directory,--store,--deadli
 
 # The two switches as they stand. gate: true | false | absent (no job). trigger: ENABLED | PAUSED |
 # absent | <other state>. A read that fails is `unknown`, never a guess.
+# `return 0`, never a bare `return`: on_exit calls these, and in a trap handler bash may give a bare
+# `return` the status of the last command BEFORE the trap. That status is the failure being handled, so
+# under `set -e` the handler would die here, before it goes dark or prints MISMATCH.
 job_gate(){
   local spec
-  have "$GCLOUD" run jobs describe "$JOB" --region "$REGION" || { echo absent; return; }
-  spec=$("$GCLOUD" run jobs describe "$JOB" --region "$REGION" --format=json 2>/dev/null) || { echo unknown; return; }
+  have "$GCLOUD" run jobs describe "$JOB" --region "$REGION" || { echo absent; return 0; }
+  spec=$("$GCLOUD" run jobs describe "$JOB" --region "$REGION" --format=json 2>/dev/null) || { echo unknown; return 0; }
   printf '%s' "$spec" | "$PYTHON" -c '
 import json, sys
 try:
@@ -128,7 +131,7 @@ value = str(env.get(sys.argv[1]) or "").strip().lower()
 print("true" if value in ("1", "true", "on", "yes") else "false")' "$GATE" 2>/dev/null || echo unknown
 }
 trigger_state(){
-  have "$GCLOUD" scheduler jobs describe "$TRIGGER" --location "$REGION" || { echo absent; return; }
+  have "$GCLOUD" scheduler jobs describe "$TRIGGER" --location "$REGION" || { echo absent; return 0; }
   "$GCLOUD" scheduler jobs describe "$TRIGGER" --location "$REGION" --format='value(state)' 2>/dev/null || echo unknown
 }
 # Agree: gate true with the trigger ENABLED, or gate false (or no job) with the trigger PAUSED or absent.

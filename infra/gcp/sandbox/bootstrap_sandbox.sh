@@ -294,7 +294,10 @@ print("yes" if any(b.get("role")=="roles/editor" and os.environ["M"] in b.get("m
 
   say "image registry read in $SHARED_PROJECT (the ONLY write this script makes outside the sandbox)"
   pn=$(project_number)
-  for repo in pivota pivota-gateway; do
+  # Only `pivota` exists today (2026-12-02: `pivota-gateway` was never created, and Artifact Registry
+  # answers PERMISSION_DENIED for a missing repo). If it is created later by
+  # infra/gcp/setup_gateway_image_build_identity.sh, that script copies `pivota`'s readers, these included.
+  for repo in pivota; do
     for email in "$SA_GATEWAY" "$SA_BACKEND" "$SA_WORKER" "$SA_AGENPAZ" "$SA_IMPORT" "$SA_OPS" \
                  "service-$pn@serverless-robot-prod.iam.gserviceaccount.com"; do
       retry "$GCLOUD" artifacts repositories add-iam-policy-binding "$repo" --location="$REGION" \

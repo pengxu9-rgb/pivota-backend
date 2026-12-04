@@ -86,7 +86,7 @@ SANDBOX_HOSTS = frozenset({"sandbox.api.reap.global"})
 DEFAULT_REAP_BASE_URL = "https://sandbox.api.reap.global"
 
 #: The only database hosts a local run may name. Compared EXACTLY after `urlsplit` lowercases and
-#: un-brackets them, so `localhost.evil.com`, `127.0.0.1.nip.io` and `10.25.0.2` refuse.
+#: un-brackets them, so `localhost.evil.com`, `127.0.0.1.nip.io` and `192.0.2.25` refuse.
 LOCAL_DB_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _SQLITE_SCHEMES = frozenset({"sqlite", "sqlite+aiosqlite"})
 _POSTGRES_SCHEMES = frozenset({"postgresql", "postgres"})
@@ -103,24 +103,24 @@ DEFAULT_ENV_FILE = "~/.config/pivota/reap_sandbox.env"
 #: parametrize over it, and the ADR-011 catalog tripwire probes ALL of it before it exempts this
 #: script's catalog fixture write — so a URL added here is enforced in both places at once.
 REFUSED_DATABASE_URLS = (
-    ("postgresql://10.25.0.2/pivota", "private ip"),
-    ("postgresql://10.25.0.2:5432/pivota", "private ip with port"),
+    ("postgresql://192.0.2.25/pivota", "private ip"),
+    ("postgresql://192.0.2.25:5432/pivota", "private ip with port"),
     ("postgresql://db.internal/pivota", "a dotted hostname"),
     ("postgresql://localhost.localdomain/pivota", "a dotted hostname that starts with localhost"),
     ("postgresql://127.0.0.1.nip.io/pivota", "a dotted hostname that starts with 127.0.0.1"),
     ("postgresql://local/pivota", "a substring of an allowed host"),
     ("postgresql://pivota:pw@34.120.1.9:5432/pivota", "prod-looking cloud sql ip"),
     ("postgresql://pivota:secret@prod-db.pivota.cc/pivota", "prod-looking hostname"),
-    ("postgresql://localhost@10.25.0.2/pivota", "userinfo that says localhost, remote host"),
-    ("postgresql://localhost:pw@10.25.0.2/pivota", "userinfo:password, remote host"),
-    ("postgresql://a@10.25.0.2@localhost/pivota", "two @ in the authority"),
+    ("postgresql://localhost@192.0.2.25/pivota", "userinfo that says localhost, remote host"),
+    ("postgresql://localhost:pw@192.0.2.25/pivota", "userinfo:password, remote host"),
+    ("postgresql://a@192.0.2.25@localhost/pivota", "two @ in the authority"),
     ("postgresql://u:p@x@localhost/pivota", "two @ in the authority, localhost last"),
-    ("postgresql://localhost:5432,10.25.0.2/pivota", "multi-host list led by localhost"),
-    ("postgresql://localhost,10.25.0.2/pivota", "multi-host list without ports"),
-    ("postgresql://localhost/pivota?host=10.25.0.2", "a ?host= override"),
-    ("postgresql://localhost/pivota?hostaddr=10.25.0.2", "a ?hostaddr= override"),
+    ("postgresql://localhost:5432,192.0.2.25/pivota", "multi-host list led by localhost"),
+    ("postgresql://localhost,192.0.2.25/pivota", "multi-host list without ports"),
+    ("postgresql://localhost/pivota?host=192.0.2.25", "a ?host= override"),
+    ("postgresql://localhost/pivota?hostaddr=192.0.2.25", "a ?hostaddr= override"),
     ("postgresql://localhost/pivota?service=prod", "a ?service= override"),
-    ("postgresql://localhost/pivota?HOST=10.25.0.2", "an upper-case ?HOST= override"),
+    ("postgresql://localhost/pivota?HOST=192.0.2.25", "an upper-case ?HOST= override"),
     ("postgresql:///pivota", "no host: libpq would read PGHOST"),
     ("postgresql://:5432/pivota", "an empty host with a port"),
     ("postgresql://localhost:notaport/pivota", "malformed port"),
@@ -229,7 +229,7 @@ def check_local_database_url(raw: Any) -> str:
     if scheme in _POSTGRES_SCHEMES:
         # ONE membership test covers three shapes that each look like they need their own arm:
         # a missing host ('' — libpq would fill it from PGHOST, which this guard cannot see), a
-        # multi-host list (`localhost,10.0.0.2` is not a member; `localhost:5432,10.0.0.2` parses
+        # multi-host list (`localhost,203.0.113.11` is not a member; `localhost:5432,203.0.113.11` parses
         # as host `localhost` with a malformed port and is refused just below), and userinfo in
         # front of a remote host (`hostname` is the part after the `@`).
         host = (parts.hostname or "").lower()
