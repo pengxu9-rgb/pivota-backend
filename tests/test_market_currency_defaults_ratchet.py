@@ -197,6 +197,11 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "mcp_oauth_as.py", "photos.py", "pivota_canonical_routes.py", "reviews_invitation_issuer.py",
         "reviews_invitation_shortlink.py", "reviews_proof_issuer.py", "subject_resolve.py",
     ),
+    "internal write-back endpoints the gateway's own service key calls after an answer is sent "
+    "(agent_auth._is_service_caller); a partner's key is refused before the body is read, and they "
+    "store and return no price or currency": (
+        "identity_lane_intake.py",
+    ),
 }
 
 #: Trees the import walk never enters, each with the reason. Everything else in the repository is

@@ -28,11 +28,15 @@
 #                                           go to few edge addresses on one port, so a fixed small
 #                                           allocation runs out first)
 #   firewall pivota-door-relay-deny-private-egress
-#                                           EGRESS DENY, priority 100, from the relay subnet's range
-#                                           and the relay's network tag to every private,
-#                                           shared-address and link-local range (DENY_RANGES).
-#                                           The relay's SSRF guard is then not the only fence
-#                                           between a hostile door URL and our VPC.
+#                                           EGRESS DENY, all protocols, priority 100, network
+#                                           `default`, logging on, target tag pivota-door-relay
+#                                           (and nothing else: no source ranges), to every
+#                                           private, shared-address and link-local range
+#                                           (DENY_RANGES). The relay's SSRF guard is then not the
+#                                           only fence between a hostile door URL and our VPC.
+#                                           An ALLOW egress rule that would outrank it (priority
+#                                           number below 100) and reaches the relay is REFUSED
+#                                           before anything is created - see THE FENCE below.
 #   identity sa-door-relay@<project>        NO project roles, NO secret access
 #   service  merchant-door-relay            Cloud Run, the gateway image at <gateway-sha>, command
 #                                           `node src/services/doorRelay/server.js` (health
@@ -55,20 +59,50 @@
 # WHO ELSE CAN CALL THE RELAY. `--ingress internal` admits the WHOLE default VPC (the crawl subnet
 # included), so the relay's IAM check is the fence: an identity that can invoke it can use it as a
 # proxy out of our VPC. The invoker check is pinned on every run (`--invoker-iam-check`), so a
-# hand-set `--no-invoker-iam-check` cannot survive a re-run. And the PROJECT policy is read before
-# anything is created, because a project-level grant reaches this service too:
+# hand-set `--no-invoker-iam-check` cannot survive a re-run. Two policies are read before anything
+# is created, because both reach this service: the PROJECT policy (a project-level grant applies to
+# every service), and sa-gateway's OWN policy (whoever can mint sa-gateway's tokens can call the
+# relay as the gateway). What counts as "can call the relay":
+#   on the project:  roles/run.invoker, run.servicesInvoker, run.developer, run.admin, editor,
+#                    owner; and, because project grants are inherited by every service account,
+#                    roles/iam.serviceAccountTokenCreator, serviceAccountUser,
+#                    serviceAccountOpenIdTokenCreator, workloadIdentityUser;
+#   on sa-gateway:   those four token roles, editor and owner;
+#   either place:    any CUSTOM role (projects/... or organizations/...) whose permissions include
+#                    run.routes.invoke or a token/actAs permission (TOKEN_PERMISSIONS). Each custom
+#                    role named is read with `gcloud iam roles describe`; one that cannot be read is
+#                    REFUSED (fail closed).
 #   REFUSED (rc 1, before anything is created):
-#     allUsers / allAuthenticatedUsers holding roles/run.invoker, run.admin, editor or owner;
+#     allUsers / allAuthenticatedUsers holding one of them;
+#     workload-identity principals (principal:// / principalSet://) holding one of them;
 #     any service account other than sa-gateway holding one of them, unless it is listed in
 #       DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS on this run (printed as ACCEPTED - narrowing the
-#       project grant is the real fix; the list is the operator saying so out loud);
-#     sa-door-relay itself holding ANY project role.
+#       grant is the real fix; the list is the operator saying so out loud);
+#     sa-door-relay itself holding ANY project role, or any role on sa-gateway;
+#     either policy, or a custom role named in it, that cannot be read.
 #   WARNED (the run continues):
-#     users, groups and domains holding one of the four roles (humans and CI owners: refusing
-#       them would make the script unrunnable where people hold owner, and they can change the
-#       relay anyway); Google-managed service agents (service-<n>@...iam.gserviceaccount.com,
+#     users, groups and domains holding one of them (humans and CI owners: refusing them would
+#       make the script unrunnable where people hold owner, and they can change the relay
+#       anyway); Google-managed service agents (service-<n>@...iam.gserviceaccount.com,
 #       <n>@cloudservices.gserviceaccount.com), which run no workload in our VPC; deleted members.
 #   Grants inherited from a folder or the organisation are not visible here.
+#
+# THE FENCE, and what can void it. A VPC firewall rule with a LOWER priority number wins. So the
+# preflight reads every firewall rule in the project and REFUSES (rc 1, nothing created) when an
+# enabled EGRESS ALLOW rule on network `default` with priority below 100 would reach the relay -
+# it targets all instances, the relay's tag or sa-door-relay, its source ranges (if any) overlap
+# the relay subnet, and its destinations overlap DENY_RANGES. Refused rather than warned: such a
+# rule silently turns the fence off, nothing has been created yet when it is found, and changing
+# that rule (its priority, targets or ranges) is a reviewed decision of its own. An unreadable
+# rule list is refused too.
+#
+# STAGING CHECKS after the first run (printed at the end as well):
+#   1. `gcloud compute firewall-rules describe pivota-door-relay-deny-private-egress` shows the rule
+#      as written above (a re-run's drift check would refuse otherwise);
+#   2. from the relay, a name still resolves and a merchant door is reached (the metadata server,
+#      metadata.google.internal, is exempt from VPC firewall rules, so DNS and tokens keep working);
+#   3. no ALLOW rule at a priority number below 100 matches the tag or all instances (the preflight
+#      refuses one; check again before the env flip, since rules can be added at any time).
 #
 # DARK BY DEFAULT. Creating the relay changes no live traffic: the gateway keeps calling doors
 # directly until a SEPARATE, reviewed gateway env change sets MERCHANT_DOOR_RELAY_URL (the service
@@ -167,6 +201,11 @@ NETWORK_TAG=pivota-door-relay
 # Traffic to the metadata server is not subject to VPC firewall rules, so the relay can still
 # resolve names and mint tokens.
 DENY_RANGES="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16"
+# What lets a member call the relay (see WHO ELSE CAN CALL THE RELAY in the header).
+INVOKER_ROLES="roles/run.invoker,roles/run.servicesInvoker,roles/run.developer,roles/run.admin,roles/editor,roles/owner"
+TOKEN_ROLES="roles/iam.serviceAccountTokenCreator,roles/iam.serviceAccountUser,roles/iam.serviceAccountOpenIdTokenCreator,roles/iam.workloadIdentityUser"
+INVOKE_PERMISSIONS="run.routes.invoke"
+TOKEN_PERMISSIONS="iam.serviceAccounts.getOpenIdToken,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.actAs,iam.serviceAccounts.signJwt,iam.serviceAccounts.signBlob,iam.serviceAccounts.implicitDelegation"
 SERVICE=merchant-door-relay
 RELAY_SA_NAME=sa-door-relay
 RELAY_SA="$RELAY_SA_NAME@$PROJECT.iam.gserviceaccount.com"
@@ -217,38 +256,110 @@ elif kind == "nat":
     want("max-ports", str(d.get("maxPortsPerVm")) == hi)
     want("endpoint-independent-mapping", not d.get("enableEndpointIndependentMapping"))
 elif kind == "firewall":
-    network, cidr, ranges, tag, priority = args
+    network, ranges, tag, priority = args
     want("network", last(d.get("network")) == network)
     want("direction", d.get("direction") == "EGRESS")
     want("action", [r.get("IPProtocol") for r in (d.get("denied") or [])] == ["all"] and not d.get("allowed"))
     want("destination-ranges", sorted(d.get("destinationRanges") or []) == sorted(ranges.split(",")))
-    want("source-ranges", (d.get("sourceRanges") or []) == [cidr])
     want("target-tags", (d.get("targetTags") or []) == [tag])
+    want("no-other-targets", not d.get("targetServiceAccounts"))
+    want("no-source-ranges", not d.get("sourceRanges"))
+    want("no-source-selectors", not d.get("sourceTags") and not d.get("sourceServiceAccounts"))
     want("priority", str(d.get("priority")) == priority)
     want("enabled", not d.get("disabled"))
+    want("logging", (d.get("logConfig") or {}).get("enable") is True)
+elif kind == "allow_overrides":
+    # The firewall LIST: every enabled EGRESS ALLOW rule that outranks the fence and reaches the relay.
+    import ipaddress
+    network, ranges, tag, relay_sa, cidr, priority = args
+    if not isinstance(d, list):
+        print("unreadable"); sys.exit(0)
+    relay_net = ipaddress.ip_network(cidr)
+    fenced = [ipaddress.ip_network(r) for r in ranges.split(",")]
+    everything = ipaddress.IPv4Network((0, 0))  # the API default when a rule names no range
+    def nets(values):
+        out = []
+        for v in values:
+            try:
+                n = ipaddress.ip_network(v, strict=False)
+            except ValueError:
+                continue
+            if n.version == 4:
+                out.append(n)
+        return out
+    for r in d:
+        if r.get("direction") != "EGRESS" or not r.get("allowed") or r.get("disabled"):
+            continue
+        if last(r.get("network")) != network or int(r.get("priority", 1000)) >= int(priority):
+            continue
+        tags, sas = r.get("targetTags") or [], r.get("targetServiceAccounts") or []
+        if (tags or sas) and tag not in tags and relay_sa not in sas:
+            continue
+        sources = nets(r.get("sourceRanges") or [])
+        if r.get("sourceRanges") and not any(s.overlaps(relay_net) for s in sources):
+            continue
+        dests = nets(r.get("destinationRanges") or []) if r.get("destinationRanges") else [everything]
+        if any(x.overlaps(f) for x in dests for f in fenced):
+            print("%s priority=%s targets=%s destinations=%s" % (
+                r.get("name"), r.get("priority"), ",".join(tags + sas) or "all-instances",
+                ",".join(r.get("destinationRanges") or ["all"])))
+    sys.exit(0)
+elif kind == "custom_roles":
+    # Every custom role named in the given policies, one per line.
+    names = set()
+    for doc in [d] + [json.loads(a) for a in args]:
+        if not isinstance(doc, dict):
+            print("unreadable"); sys.exit(0)
+        for b in (doc.get("bindings") or []):
+            role = b.get("role", "")
+            if role.startswith("projects/") or role.startswith("organizations/"):
+                names.add(role)
+    print("\n".join(sorted(names)))
+    sys.exit(0)
+elif kind == "permissions":
+    print(",".join(d.get("includedPermissions") or []))
+    sys.exit(0)
 elif kind == "policy":
-    gateway, relay, accepted = args[0], args[1], set(filter(None, args[2].split(",")))
-    watched = {"roles/run.invoker", "roles/run.admin", "roles/editor", "roles/owner"}
+    if not isinstance(d, dict):
+        print("unreadable"); sys.exit(0)
+    # args: where, exempt member, relay member, accepted list, watched roles, watched permissions,
+    # custom-role permissions ("<role> <perm,perm>" per line)
+    where, exempt, relay = args[0], args[1], args[2]
+    accepted = set(filter(None, args[3].split(",")))
+    watched = set(filter(None, args[4].split(",")))
+    perms = set(filter(None, args[5].split(",")))
+    custom = {}
+    for line in args[6].splitlines():
+        name, _, granted = line.partition(" ")
+        if name:
+            custom[name] = set(filter(None, granted.split(",")))
     agent = re.compile(r"(service-[0-9]+@[a-z0-9-]+\.iam|[0-9]+@cloudservices)\.gserviceaccount\.com")
     for b in d.get("bindings") or []:
         role = b.get("role", "")
         cond = " (conditional: %s)" % b["condition"].get("title", "") if b.get("condition") else ""
+        here = " on %s%s" % (where, cond)
+        is_custom = role.startswith("projects/") or role.startswith("organizations/")
+        if is_custom and role not in custom:
+            print("REFUSE", role, "-", "a custom role that could not be read" + here); continue
+        reaches = role in watched or (is_custom and bool(custom[role] & perms))
         for m in b.get("members") or []:
             if m == relay:
-                print("REFUSE", role, m, "the relay identity holds a project role" + cond); continue
-            if role not in watched or m == gateway:
+                print("REFUSE", role, m, "the relay identity holds a role" + here); continue
+            if not reaches or m == exempt:
                 continue
             if m in ("allUsers", "allAuthenticatedUsers"):
-                print("REFUSE", role, m, "public at project level" + cond)
+                print("REFUSE", role, m, "public" + here)
+            elif m.startswith("principal://") or m.startswith("principalSet://"):
+                print("REFUSE", role, m, "a workload-identity principal that can reach the relay" + here)
             elif m.startswith("serviceAccount:"):
                 if agent.fullmatch(m.split(":", 1)[1]):
-                    print("WARN", role, m, "Google-managed service agent" + cond)
+                    print("WARN", role, m, "Google-managed service agent" + here)
                 elif m in accepted:
-                    print("ACCEPTED", role, m, "listed in DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS" + cond)
+                    print("ACCEPTED", role, m, "listed in DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS" + here)
                 else:
-                    print("REFUSE", role, m, "a workload identity that can invoke the relay" + cond)
+                    print("REFUSE", role, m, "a workload identity that can reach the relay" + here)
             else:
-                print("WARN", role, m, "a person or group can invoke the relay" + cond)
+                print("WARN", role, m, "a person or group can reach the relay" + here)
     sys.exit(0)
 print(",".join(bad) or "ok")
 '
@@ -279,31 +390,77 @@ esac
 have "$GCLOUD" iam service-accounts describe "$GATEWAY_SA" --project "$PROJECT" \
   || { echo "missing $GATEWAY_SA (the gateway's runtime identity, the relay's only invoker)" >&2; exit 1; }
 
-echo "== project IAM: who else could invoke the relay"
+echo "== IAM: who else could reach the relay (project policy, $GATEWAY_SA's policy, custom roles)"
 POLICY_JSON=$("$GCLOUD" projects get-iam-policy "$PROJECT" --format=json) \
   || { echo "could not read $PROJECT's IAM policy; refusing (nothing changed)" >&2; exit 1; }
-POLICY_LINES=$(printf '%s' "$POLICY_JSON" | verdict policy "serviceAccount:$GATEWAY_SA" "serviceAccount:$RELAY_SA" "$ACCEPTED")
-case "$POLICY_LINES" in
-  unreadable) echo "could not parse $PROJECT's IAM policy; refusing (nothing changed)" >&2; exit 1 ;;
+GATEWAY_SA_POLICY_JSON=$("$GCLOUD" iam service-accounts get-iam-policy "$GATEWAY_SA" --project "$PROJECT" --format=json) \
+  || { echo "could not read $GATEWAY_SA's own IAM policy; refusing (nothing changed)" >&2; exit 1; }
+CUSTOM_ROLES=$(printf '%s' "$POLICY_JSON" | verdict custom_roles "${GATEWAY_SA_POLICY_JSON:-null}")
+case "$CUSTOM_ROLES" in
+  unreadable) echo "could not parse $PROJECT's or $GATEWAY_SA's IAM policy; refusing (nothing changed)" >&2; exit 1 ;;
 esac
-if [ -n "$POLICY_LINES" ]; then
-  while IFS= read -r _line; do
-    case "$_line" in
-      REFUSE*) echo "  $_line" >&2 ;;
-      WARN*) echo "  WARNING: ${_line#WARN }" >&2 ;;
-      ACCEPTED*) echo "  $_line (accepted on this run only; narrow the project grant)" ;;
-    esac
-  done <<EOF
+# Each custom role's permissions, read with `iam roles describe`. A role that cannot be read is left
+# out of ROLE_PERMISSIONS, and the policy check below REFUSES any binding to it (fail closed).
+ROLE_PERMISSIONS=""
+while IFS= read -r _role; do
+  [ -n "$_role" ] || continue
+  case "$_role" in
+    projects/*/roles/*)      _parent=(--project "${_role#projects/}"); _id="${_role##*/roles/}" ;;
+    organizations/*/roles/*) _parent=(--organization "${_role#organizations/}"); _id="${_role##*/roles/}" ;;
+    *) continue ;;
+  esac
+  _parent[1]="${_parent[1]%%/roles/*}"
+  _json=$("$GCLOUD" iam roles describe "$_id" "${_parent[@]}" --format=json 2>/dev/null) || continue
+  _perms=$(printf '%s' "$_json" | verdict permissions)
+  [ "$_perms" = unreadable ] && continue
+  ROLE_PERMISSIONS="$ROLE_PERMISSIONS$_role $_perms
+"
+done <<EOF
+$CUSTOM_ROLES
+EOF
+PROJECT_LINES=$(printf '%s' "$POLICY_JSON" | verdict policy "the project" "serviceAccount:$GATEWAY_SA" \
+  "serviceAccount:$RELAY_SA" "$ACCEPTED" "$INVOKER_ROLES,$TOKEN_ROLES" "$INVOKE_PERMISSIONS,$TOKEN_PERMISSIONS" \
+  "$ROLE_PERMISSIONS")
+SA_LINES=$(printf '%s' "$GATEWAY_SA_POLICY_JSON" | verdict policy "$GATEWAY_SA" "serviceAccount:$GATEWAY_SA" \
+  "serviceAccount:$RELAY_SA" "$ACCEPTED" "$TOKEN_ROLES,roles/editor,roles/owner" "$TOKEN_PERMISSIONS" \
+  "$ROLE_PERMISSIONS")
+for _lines in "$PROJECT_LINES" "$SA_LINES"; do
+  case "$_lines" in
+    unreadable) echo "could not parse an IAM policy; refusing (nothing changed)" >&2; exit 1 ;;
+  esac
+done
+POLICY_LINES="$PROJECT_LINES
+$SA_LINES"
+while IFS= read -r _line; do
+  case "$_line" in
+    REFUSE*) echo "  $_line" >&2 ;;
+    WARN*) echo "  WARNING: ${_line#WARN }" >&2 ;;
+    ACCEPTED*) echo "  $_line (accepted on this run only; narrow the grant)" ;;
+  esac
+done <<EOF
 $POLICY_LINES
 EOF
-fi
 # A here-string, not `printf | grep -q`: under pipefail grep -q's early exit can SIGPIPE the printf
 # and turn a match into a pipeline failure - a refusal silently skipped.
 if grep -q '^REFUSE' <<<"$POLICY_LINES"; then
-  echo "$PROJECT's IAM policy lets more than $GATEWAY_SA invoke the relay (REFUSE lines above)." \
+  echo "IAM lets more than $GATEWAY_SA reach the relay (REFUSE lines above)." \
     "Narrow those grants, or list a service account in DOOR_RELAY_ACCEPTED_PROJECT_INVOKERS to accept it; refusing (nothing changed)" >&2
   exit 1
 fi
+
+echo "== firewall: no ALLOW egress rule may outrank $FIREWALL"
+FIREWALL_LIST=$("$GCLOUD" compute firewall-rules list --project "$PROJECT" --format=json) \
+  || { echo "could not list $PROJECT's firewall rules; refusing (nothing changed)" >&2; exit 1; }
+OVERRIDES=$(printf '%s' "$FIREWALL_LIST" | verdict allow_overrides "$NETWORK" "$DENY_RANGES" "$NETWORK_TAG" \
+  "$RELAY_SA" "$CIDR" "$FIREWALL_PRIORITY")
+case "$OVERRIDES" in
+  "") ;;
+  unreadable) echo "could not parse $PROJECT's firewall rules; refusing (nothing changed)" >&2; exit 1 ;;
+  *) echo "these EGRESS ALLOW rules outrank $FIREWALL (priority below $FIREWALL_PRIORITY) and reach the relay:" >&2
+     printf '  %s\n' "$OVERRIDES" >&2
+     echo "the fence would be void; change those rules first (a reviewed step); refusing (nothing changed)" >&2
+     exit 1 ;;
+esac
 
 PAYMENT_SCOPE=$("$GCLOUD" compute routers describe "$PAYMENT_ROUTER" --region "$REGION" --project "$PROJECT" \
   --format="value(nats[0].sourceSubnetworkIpRangesToNat)" 2>/dev/null || true)
@@ -366,15 +523,16 @@ else
 fi
 
 echo "== firewall: $FIREWALL"
-# Created BEFORE the service, so the relay never runs without it. Both the subnet's range and the
-# relay's network tag select it: the range covers every address the relay can egress from.
+# Created BEFORE the service, so the relay never runs without it. Selected by the relay's network
+# tag ONLY: the plain egress form (target + destinations), no source ranges, so the rule describes
+# back exactly as created and the drift check below compares like with like.
 if have "$GCLOUD" compute firewall-rules describe "$FIREWALL" --project "$PROJECT"; then
-  existing_ok "$FIREWALL" firewall "$NETWORK" "$CIDR" "$DENY_RANGES" "$NETWORK_TAG" "$FIREWALL_PRIORITY" -- \
+  existing_ok "$FIREWALL" firewall "$NETWORK" "$DENY_RANGES" "$NETWORK_TAG" "$FIREWALL_PRIORITY" -- \
     compute firewall-rules describe "$FIREWALL" --project "$PROJECT"
 else
   "$GCLOUD" compute firewall-rules create "$FIREWALL" --project "$PROJECT" --network "$NETWORK" \
     --direction EGRESS --action DENY --rules all --priority "$FIREWALL_PRIORITY" \
-    --source-ranges="$CIDR" --target-tags="$NETWORK_TAG" --destination-ranges="$DENY_RANGES" \
+    --target-tags="$NETWORK_TAG" --destination-ranges="$DENY_RANGES" \
     --enable-logging \
     --description="The merchant-door relay never reaches private, shared or link-local addresses"
 fi
@@ -440,3 +598,10 @@ echo "  precondition: Private Google Access ON for subnet '$NETWORK' (its own re
 echo "  MERCHANT_DOOR_RELAY_URL=$RELAY_URL"
 echo "  MERCHANT_DOOR_RELAY=on"
 echo "  staging first; in prod it is the step that moves live door calls, with a watch on door error rates."
+echo "STAGING CHECKS before that flip:"
+echo "  1. gcloud compute firewall-rules describe $FIREWALL --project $PROJECT  shows it as written"
+echo "     (EGRESS DENY all, priority $FIREWALL_PRIORITY, tag $NETWORK_TAG, no source ranges, logging on)."
+echo "  2. from the relay, a name resolves and a merchant door is reached (the metadata server is exempt"
+echo "     from VPC firewall rules, so DNS and tokens keep working behind the fence)."
+echo "  3. no ALLOW egress rule at a priority number below $FIREWALL_PRIORITY matches $NETWORK_TAG or all instances"
+echo "     (this run refused one; rules can be added later, so check again right before the flip)."

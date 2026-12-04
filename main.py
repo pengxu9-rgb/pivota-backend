@@ -148,6 +148,7 @@ from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
+from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
 from routes.agent_storefront_referrals import router as agent_storefront_referrals_router
 from routes.reap_return import router as reap_return_router
@@ -1228,6 +1229,14 @@ app.include_router(agent_commerce_purchases_router)
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
 app.include_router(agent_storefront_handoffs_router)
+# POST /internal/identity/v1/lane-intake and /lane-pointers: the write-back of live get_offers (ADR-032
+# Amendment 1 item 7) -- the door pointers and our match decisions, in their own table (migration 305;
+# no existing reader reads it), and their read-back. Service callers only. Dark (404) unless
+# IDENTITY_LANE_INTAKE is shadow or on, read per request; a seller the catalog found is kept only with
+# IDENTITY_LANE_INTAKE_CATALOG_FOUND=on (waits for ADR-031 open dependency 1). Contract: lane-intake is
+# called only after the answer is sent; on any non-200 from lane-pointers the gateway shows no live-judged
+# candidate (fails closed) and never fails get_offers.
+app.include_router(identity_lane_intake_router)
 # POST /internal/agent/merchant-facts/door-read: the gateway's request-time read of a seller's UCP door,
 # re-parsed here and kept as its own fact (migration 302; the run condition does not read it). Service
 # callers only. Answers {"written": false, "reason": "disabled"} unless MERCHANT_FACT_REQUEST_WRITE=on,

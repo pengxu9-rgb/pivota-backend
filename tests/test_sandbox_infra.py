@@ -1916,6 +1916,16 @@ def test_registry_read_targets_only_the_pivota_repo_that_exists():
     assert "pivota-gateway/gateway" not in (SANDBOX / "deploy_sandbox.sh").read_text()
 
 
+def test_runbook_step5_passes_the_allowed_owners_by_env_as_the_verifier_reads_it():
+    # 2026-12-04 step 5: the iam check FAILED until the owner list was passed, and the runbook
+    # named the variable without saying how. config.local.sh refuses any line but the two ranges.
+    rb = (SANDBOX / "RUNBOOK.md").read_text()
+    step5 = rb[rb.index("## Step 5."):rb.index("## Step 6.")]
+    assert "SANDBOX_ALLOWED_OWNERS=user:<owner-email>" in step5
+    assert "infra/gcp/sandbox/verify_sandbox.sh iam" in step5
+    assert '"${SANDBOX_ALLOWED_OWNERS:-}"' in (SANDBOX / "verify_sandbox.sh").read_text()
+
+
 def test_s8_org_search_skips_the_sandbox_own_project_and_allows_only_shared_registry_reads():
     own = {"resource": f"//secretmanager.googleapis.com/projects/{N}/secrets/X", "project": f"projects/{N}",
            "policy": _pol(("roles/secretmanager.secretAccessor", SA("sa-backend")))}
