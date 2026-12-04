@@ -23,7 +23,7 @@ file's sha256, the dump's pg_dump major version against this server's, and every
 PostgreSQL's own parser (pglast): an allowlist of parse-tree node types with their fields checked, pg_dump's
 exact preamble SETs only, plpgsql/sql functions only, no ownership change, no CREATE TABLE AS or
 materialized view WITH DATA, no rule, no trigger on a ledger table, no extension that is not already
-installed, no literal that looks like a secret or a person. The ledger file must be exactly the two
+installed (pg_stat_statements is left out, and the result says so: SKIPPED_STATEMENTS), no literal that looks like a secret or a person. The ledger file must be exactly the two
 explicit-column INSERT shapes. Each statement is executed alone (extended protocol). And NO DUMP-DEFINED
 CODE IS REACHABLE while the schema is created: every expression the server evaluates (or constant-folds)
 at DDL time may call only pg_catalog's functions and cast only to pg_catalog types or the dump's enums, a
@@ -39,7 +39,7 @@ objects, large objects or moved sequences; exactly the dump's triggers, policies
 not prod's: migration 303's default settings row, inserted from constants where its table is there and empty. After
 it, the sandbox's base-table count
 must equal the source's live count and the ledger row count the manifest's, or everything rolls
-back. The ledgers come along so the gateway's `migrate` (runbook 10b) applies only what prod lacks
+back. The ledgers that prod has come along (the dump copies those that exist) so the gateway's `migrate` (runbook 10b) applies only what prod lacks
 instead of replaying 71 migrations over tables that already exist. No startup_sql_migrations row is
 invented: the sandbox's ledger is prod's, as prod has it.
 """
@@ -441,6 +441,14 @@ def _refusal(node, enums) -> Optional[str]:
     return "a statement pg_dump --schema-only does not emit (%s)" % kind
 
 
+#: Left out of the apply, by the exact text pg_dump writes. A source may have pg_stat_statements; nothing of the sandbox's uses
+#: it, so the sandbox does not get its views and functions: anything in the dump that names one fails, and all rolls back.
+#: Any other form of it (or a second one) is refused, not skipped and not left to the admin's list.
+SKIPPED_STATEMENTS = ("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public",)
+_SKIPPED_EXTENSIONS = frozenset({"pg_stat_statements"})
+_COMMENT_LINES_BEFORE = re.compile(r"\A(?:--[^\n]*\n|\n)+")
+
+
 @dataclass(frozen=True)
 class SchemaPlan:
     statements: Tuple[str, ...]  # executed in order, each alone
@@ -450,6 +458,7 @@ class SchemaPlan:
     row_security: FrozenSet[str] = frozenset()         # "schema.table" with ENABLE ROW LEVEL SECURITY
     forced_row_security: FrozenSet[str] = frozenset()  # "schema.table" with FORCE ROW LEVEL SECURITY
     migration_functions: migration_functions.Plan = migration_functions.Plan()  # listed functions and CHECKs
+    skipped: Tuple[str, ...] = ()  # SKIPPED_STATEMENTS the dump carries: not executed, and named in the result
 
     def count(self, kind: str) -> int:
         return dict(self.kinds).get(kind, 0)
@@ -463,6 +472,7 @@ def validate_schema_sql(text: str) -> SchemaPlan:
     executed, skipped = _preamble()
     keep: List[str] = []
     extensions = set()
+    left_out: List[str] = []
     kinds: Dict[str, int] = {}
     row_security: Dict[str, set] = {"AT_EnableRowSecurity": set(), "AT_ForceRowSecurity": set()}
     parsed = _parse(text, "schema file")
@@ -491,6 +501,12 @@ def validate_schema_sql(text: str) -> SchemaPlan:
                                     % " ".join(printed.split()[:2]))
         if _SECRET_LITERAL.search(printed):
             raise SchemaRefused("schema file carries a literal that looks like a secret or a person")
+        if kind == "CreateExtensionStmt" and node.extname in _SKIPPED_EXTENSIONS:
+            line = _COMMENT_LINES_BEFORE.sub("", sql)  # pg_dump's own "-- Name: ..." lines
+            if line not in SKIPPED_STATEMENTS or line in left_out:
+                raise SchemaRefused("schema file carries a CREATE EXTENSION %s that is not pg_dump's one line" % node.extname)
+            left_out.append(line)
+            continue
         if kind == "CreateExtensionStmt":
             extensions.add(node.extname)
         kinds[kind] = kinds.get(kind, 0) + 1
@@ -500,7 +516,7 @@ def validate_schema_sql(text: str) -> SchemaPlan:
         raise SchemaRefused("schema file carries %s" % why)
     return SchemaPlan(tuple(keep), frozenset(extensions), len(parsed), tuple(sorted(kinds.items())),
                       frozenset(row_security["AT_EnableRowSecurity"]), frozenset(row_security["AT_ForceRowSecurity"]),
-                      functions)
+                      functions, tuple(left_out))
 
 
 def validate_ledgers_sql(text: str) -> Tuple[Tuple[str, ...], int]:
@@ -1012,7 +1028,8 @@ async def _apply_in_one_transaction(conn, stamp, manifest, plan: SchemaPlan, led
         if counted != ledger_rows:
             raise SchemaRefused("ledger rows after apply differ from the manifest")
     return {"stamp": stamp, "tables": tables, "ledger_rows": ledger_rows, "statements": len(plan.statements),
-            "seeded": [SETTINGS_TABLE] if seeded else [], "pg_dump_version": manifest.get("pg_dump_version")}
+            "seeded": [SETTINGS_TABLE] if seeded else [], "pg_dump_version": manifest.get("pg_dump_version"),
+            "skipped": list(plan.skipped)}
 
 
 def check_environment(env: Mapping[str, str]) -> None:
@@ -1055,7 +1072,7 @@ def check_files(schema_path: str, ledgers_path: str) -> Dict[str, Any]:
     with open(ledgers_path, encoding="utf-8") as fh:
         _, rows = validate_ledgers_sql(fh.read())
     return {"statements": len(plan.statements), "checked": plan.checked, "ledger_rows": rows,
-            "extensions": sorted(plan.extensions)}
+            "extensions": sorted(plan.extensions), "skipped": list(plan.skipped)}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

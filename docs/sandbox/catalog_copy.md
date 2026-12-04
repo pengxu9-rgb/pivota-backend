@@ -205,13 +205,15 @@ USAGE on `public`, a read-only default, and SELECT on the catalog tables that ex
 run. The export itself refuses a catalog table it cannot read whole (no table-level SELECT, row-level
 security, or not a plain table), so a missing or partial grant is a refusal, never a short copy.
 
+Which database: RUNBOOK 10a-role's rule. No step takes the name from a file; the controller gives it when the
+step is armed, and each compares it with what the server says, and with tables of the live database owned by the app's login.
+"Reads nothing outside the list" is about that database only, while PUBLIC has CONNECT on the instance's others:
+what the checks show for the WHOLE instance is the grants made to the role by name (`pg_shdepend`).
+
 Once, by the owner in an admin psql (in SQL, not `gcloud sql users create`, which would make it a member
 of `cloudsqlsuperuser`):
-```sql
-CREATE ROLE sandbox_catalog_export NOLOGIN NOINHERIT;
-ALTER ROLE sandbox_catalog_export SET default_transaction_read_only = on;
-GRANT CONNECT ON DATABASE pivota TO sandbox_catalog_export;
-GRANT USAGE ON SCHEMA public TO sandbox_catalog_export;
+```bash
+psql -X -v role=sandbox_catalog_export -v expect=<database:owner, given when armed> -f infra/gcp/sandbox/sql/create_prod_role.sql
 ```
 and the secret, with no version and no binding:
 `gcloud secrets create CATALOG_EXPORT_DATABASE_URL --project pivota-prod --replication-policy=automatic`.
@@ -220,13 +222,16 @@ Per run, in order, each a gated step through the PR controller:
 
 | Step | Who | What |
 |---|---|---|
-| R3 | a one-off as the catalog tables' OWNER (the app's `DATABASE_URL`) | `python -m jobs.sandbox_catalog_export_role grant`: one transaction that checks the role reads nothing yet (the last R6 finished), that no catalog table is readable by PUBLIC, and that this connection owns every catalog table; then grants SELECT on each, then runs checks 1 to 10 (no membership or dangerous attribute, no write or create, no other role setting, owns nothing, no large object, reads nothing outside the list, every catalog entry a plain table it can read, no row-level security). Any failure rolls the grants back: exit 3. |
+| R3 | a one-off as the catalog tables' OWNER (the app's `DATABASE_URL`), with `EXPECT_DATABASE` | `python -m jobs.sandbox_catalog_export_role grant`: one transaction that checks that it is in the expected, live database and that the role holds no grant in any other, that the role reads nothing yet (the last R6 finished), that no catalog table is readable by PUBLIC, and that this connection owns every catalog table; then grants SELECT on each, then runs checks 1 to 10 (no membership or dangerous attribute, no write or create, no other role setting, owns nothing, no large object, reads nothing outside the list, every catalog entry a plain table it can read, no row-level security) and check 11 (over the whole instance, the role holds CONNECT here, USAGE on one schema here, the catalog tables, and nothing else). Any failure rolls the grants back: exit 3. |
 | R4 | the owner, psql | `\password sandbox_catalog_export`, `ALTER ROLE ... LOGIN`, then `read -rs DSN && printf %s "$DSN" \| gcloud secrets versions add CATALOG_EXPORT_DATABASE_URL --project pivota-prod --data-file=-`; note the version NUMBER |
-| R5 | operator | `APPLY=1 infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <version number>`: grants `sa-sandbox-export` the secret, deploys and executes `python -m jobs.sandbox_catalog_copy export` with `DATABASE_URL=CATALOG_EXPORT_DATABASE_URL:<number>`, and, from an EXIT trap on every path, removes the grant first, then cancels the job's executions (`--async`) if the run failed or was interrupted, then deletes the job; a dry run reads nothing on prod, not even the executions listing; a second ^C or TERM during that cleanup is ignored |
-| R6, always | the owner, psql; then a one-off as the owner | `ALTER ROLE sandbox_catalog_export NOLOGIN PASSWORD NULL;` and `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sandbox_catalog_export';` (needs `pg_signal_backend`), then `python -m jobs.sandbox_catalog_export_role revoke`: REVOKE on each catalog table by name (by the same owner, or it does nothing), committed, then a hard re-read (nothing readable, no session, LOGIN off; else exit 3 and the next run is blocked); then `gcloud secrets versions disable <number> --secret CATALOG_EXPORT_DATABASE_URL --project pivota-prod` |
+| R5 | operator | `APPLY=1 infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <version number> <database:owner>`: grants `sa-sandbox-export` the secret, deploys and executes `python -m jobs.sandbox_catalog_copy export` with `DATABASE_URL=CATALOG_EXPORT_DATABASE_URL:<number>`, and, from an EXIT trap on every path, removes the grant first, then cancels the job's executions (`--async`) if the run failed or was interrupted, then deletes the job; a dry run reads nothing on prod, not even the executions listing; a second ^C or TERM during that cleanup is ignored |
+| R6, always | the owner, psql; then a one-off as the owner | `ALTER ROLE sandbox_catalog_export NOLOGIN PASSWORD NULL;` and `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sandbox_catalog_export';` (needs `pg_signal_backend`), then `python -m jobs.sandbox_catalog_export_role revoke` (with `EXPECT_DATABASE`): REVOKE on each catalog table by name (by the same owner, or it does nothing), committed, then a hard re-read (nothing readable, no session, LOGIN off, and no grant left in any database but CONNECT and USAGE here; else exit 3 and the next run is blocked); then `gcloud secrets versions disable <number> --secret CATALOG_EXPORT_DATABASE_URL --project pivota-prod` |
 
-Checks 4 (SECURITY DEFINER functions it can execute) and 5b (database-wide settings) are printed for a
-person to read. Check 2 names MAINTAIN, which PostgreSQL 17 added, and `grant` refuses an older server; checks 7 and
+Checks 4 (SECURITY DEFINER functions it can execute), 5b (database-wide settings) and 8d are printed for a
+person to read. 8d lists the two views of the extension `pg_stat_statements`: its own script makes them readable by
+PUBLIC, so every role reads them, and "reads nothing" leaves out exactly those two, while the role reads them through
+PUBLIC alone (no privilege or ownership of its own or of a role it is a member of). They show statistics; another
+role's query text is hidden from a role outside `pg_read_all_stats`, which check 1 refuses. Check 2 names MAINTAIN, which PostgreSQL 17 added, and `grant` refuses an older server; checks 7 and
 8b read each large object's owner and ACL, so they run on any version.
 Tests: `tests/test_sandbox_catalog_export_role_postgres.py` (each refusal on a real PostgreSQL) and the
 catalog-export section of `tests/test_sandbox_infra.py` (the script, against a fake gcloud).

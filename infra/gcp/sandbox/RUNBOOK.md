@@ -316,8 +316,9 @@ as definitions only. `web` cannot create the schema itself (empty-DB boot race),
 credential enters the sandbox. The code and its own doc are sandbox-backend's
 (`scripts/sandbox/dump_prod_schema.sh`, `jobs/sandbox_schema_apply.py`,
 `docs/sandbox/schema_bootstrap.md`). What leaves prod: DDL with no owners, grants, comments,
-publications, subscriptions or tablespaces, plus the ROWS of the two migration ledgers
-(`startup_sql_migrations`, `schema_migrations`: file ids and timestamps), so 10b applies only what
+publications, subscriptions or tablespaces, plus the ROWS of the migration ledgers prod has
+(`startup_sql_migrations`, `schema_migrations`: file ids and timestamps; the manifest names the ones copied, and the
+armed floor must name exactly those), so 10b applies only what
 prod lacks. The dump refuses (exit 3, nothing uploaded) anything that can hold a credential: user
 mappings, servers, roles, grants, or row data in the schema file.
 
@@ -348,18 +349,28 @@ password never reaches an argv). It is NEVER reused for the daily catalog export
 gets its own catalog-only role. Creating the role and the secret is its own gated prod one-off
 (program and sha to the controller after the T1-T6 fixes are in).
 
-The role is created ONCE, as a gated prod DB one-off through the controller (program and sha to
-the controller first, slot rules, armed only after its OK), run by an admin connection, with this
-SQL. It is created in SQL, NOT with `gcloud sql users create`, which would make it a member of
-`cloudsqlsuperuser`:
-```sql
-CREATE ROLE sandbox_schema_dump LOGIN NOINHERIT;          -- no password yet; LOGIN is turned off below
-ALTER ROLE sandbox_schema_dump NOLOGIN;                    -- off between runs (see "per run")
-ALTER ROLE sandbox_schema_dump SET default_transaction_read_only = on;
-GRANT CONNECT ON DATABASE pivota TO sandbox_schema_dump;
--- explicit USAGE, one schema at a time, for every non-system schema that has tables:
-GRANT USAGE ON SCHEMA public TO sandbox_schema_dump;
+**Which database.** The instance holds more than one, and PUBLIC has CONNECT on all of them, so a grant or a
+dump in the wrong one does not fail: it looks done. No step takes a database's name from this file. The
+controller gives it when the step is armed, from `python -m jobs.sandbox_source_identity read` on the APP'S OWN
+connection (a read-only one-off), and every step compares it with what the SERVER says it is in, and with
+tables of the live database that must be there and owned by the app's login. Two facts; that another database lacks
+those tables is likely, not proven, so neither stands alone.
+
+The role is created ONCE, as a gated prod DB one-off through the controller (the file's sha to
+the controller first, slot rules, armed only after its OK), by the owner in an admin `psql`. It is created in
+SQL, NOT with `gcloud sql users create`, which would make it a member of `cloudsqlsuperuser`:
+```bash
+psql -X -v role=sandbox_schema_dump -v expect=<database:owner, given when armed> -f infra/gcp/sandbox/sql/create_prod_role.sql
 ```
+One transaction: `NOLOGIN NOINHERIT` (off between runs), `default_transaction_read_only = on`, CONNECT on the
+database it is in, USAGE on schema public; it rolls back unless those two grants, privilege by privilege, are all the
+role holds in ANY database of the instance. It worked only if it printed `NOTICE: CREATED <role> ...`: read that line,
+not psql's exit code (through `\i`, or with ON_ERROR_STOP taken back, a stop exits 0; it changed nothing). Schemas
+other than public are not the sandbox's: the dump leaves out the ones on the reviewed list it is armed with (in no file)
+and stops at any other.
+What that does not show is what reaches the role through PUBLIC in another database: while PUBLIC has CONNECT
+there, every "may read / may write nothing" below is about THIS database only.
+
 No `REVOKE TEMPORARY`: TEMP reaches every role through PUBLIC, so revoking it from this role alone
 is a no-op; removing it from PUBLIC is an app-wide change, its own decision.
 
@@ -441,11 +452,33 @@ role COULD do), not the default, are the gate; and the script's own refusal (san
 b44db13e0: refuses a superuser, CREATEROLE/CREATEDB/REPLICATION/BYPASSRLS, any owned table or any
 INSERT/UPDATE/DELETE/TRUNCATE) is the second lock.
 
+**After every run, a failed one too,** once step 5 below is done: the one-off of step 1 with `revoke-dump` (own go). It
+takes back every grant the role has on public's relations and reads again: nothing readable, no session, login off, and
+no grant left in ANY database but CONNECT here and USAGE on public. Read its last line. It is `REVOKE_DONE`, or a `STOP`
+that says one of three things: NOTHING was revoked (the role still holds it), the REVOKE is committed (on how many
+relations, and on how many the role still holds something), or it is NOT KNOWN. ANY OTHER last line (a signal, Cloud
+Run's timeout, a lost log) means NOT KNOWN: read the role's grants before anything else. The same holds for R6.
+
+**Before arming grant-dump, read (the controller's read-only one-off), because either stops it, and the revoke, for good
+until it is explained:** a table of public with row security, and a SELECT granted to PUBLIC on one (the two views of
+`pg_stat_statements` aside). Neither matters for a schema dump; the rule is the same one the export's role has, on
+purpose. Also an EMPTY second ledger: `read` prints `0@-` for it, which is no floor, and a ledger without a floor stops
+the dump.
+
+**What a dump holds on prod:** 2 connections of the role (a CONNECTION LIMIT of 1 refuses) and one read-only
+repeatable-read snapshot for as long as it runs, at most 3 times the deadline (30 minutes). After a SIGTERM the script
+waits for its child, so the session that holds the snapshot stays until `pg_dump` ends; then no session, no file, no
+upload. In a clone of the live database a revoke's last line is about the CLONE's tables: what the role holds in the
+live one is in its STOP (`in N other database(s)`).
+
 **Per run** (the owner types every secret; no session reads or echoes one, and nothing goes in a
 file, chat, log or terminal echo):
-1. SELECT on everything that exists NOW (tables created since the last run have no grant), then
-   checks 1-3 above again: `GRANT SELECT ON ALL TABLES IN SCHEMA public TO sandbox_schema_dump;`
-   (per schema), `GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO sandbox_schema_dump;`
+1. SELECT on every table of public that exists NOW (tables created since the last run have no grant), as a gated
+   one-off as the tables' OWNER (the app's `DATABASE_URL`) with `EXPECT_DATABASE=<database:owner, given when armed>`:
+   `python -m jobs.sandbox_catalog_export_role grant-dump`. Never typed by hand: an admin session may not grant on the
+   app's tables, `ON ALL TABLES` fails whole at the first one it may not, and a typed GRANT names no database. It is one
+   transaction, table by table, and runs the checks above on this role (each as R3 does, and the grants in every
+   database); any failure rolls all of it back, exit 3. Read `GRANT_DONE`
 2. a NEW password: in an admin `psql` session, `\password sandbox_schema_dump` (prompted, sent as
    a client-side SCRAM verifier), then `ALTER ROLE sandbox_schema_dump LOGIN;`
 3. the DSN into a new secret version, read without echo and without a trailing newline:
@@ -492,7 +525,7 @@ The export SA may read only that secret, and only while the step runs: `schema_d
 the grant, deploys and executes the job, and REMOVES the grant from an EXIT trap on every path
 (success, a failed step under `set -e`, ^C), returning the run's own exit status (review T3):
 ```bash
-APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh "$DUMP_IMG"
+APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh "$DUMP_IMG" <database:owner> <ledger floor> "<schemas to leave out, or none>"   # all three given when armed
 # what it runs, in order (dry run without APPLY prints exactly these):
 #   gcloud secrets add-iam-policy-binding SANDBOX_SCHEMA_DUMP_DATABASE_URL --project pivota-prod --member=serviceAccount:sa-sandbox-export@... --role=roles/secretmanager.secretAccessor
 #   gcloud run jobs deploy sandbox-schema-dump --project pivota-prod ... --set-secrets DATABASE_URL=SANDBOX_SCHEMA_DUMP_DATABASE_URL:latest
@@ -556,13 +589,15 @@ role_job(){ # create|retire|drop
    and gives it back to the app owner role only (`GRANT TEMPORARY ... TO` the admin it runs as:
    the catalog copy, 10c, stages rows in TEMP tables), and pre-creates the fixed extension list: `pg_trgm`, `pgcrypto` (backend) and
    `vector` (gateway). The dump never creates an extension; every `CREATE EXTENSION` in it must
-   already be installed, or the apply refuses. The transaction fails unless the role has no
+   already be installed, or the apply refuses (but for `pg_stat_statements`, which it leaves out and
+   names in its result). The transaction fails unless the role has no
    membership, no forbidden attribute, no database CREATE, no TEMP and no per-role setting, and
    the app owner role still has TEMP. It REFUSES, changing nothing, when
    the role already exists: roles are cluster-wide and survive a database re-create (rollback
    below). Before running it, read the first
    dump's `CREATE EXTENSION` lines (the human read in 10a-prod) and confirm the list. Also
-   confirm the dump creates no schema besides `public` (none known today); any other schema is
+   confirm the dump creates no schema besides `public`: the dump leaves out the reviewed `EXCLUDED_SCHEMAS`, after
+   proving that nothing it dumps depends on them, and refuses any other schema. One that the sandbox needs is
    created by the admin first, with USAGE, CREATE granted on it, or the apply fails and rolls back.
    **Check:** `DONE create`.
    **Before the FIRST real apply (own go, reads only):** the apply refuses a database that holds a function or operator
@@ -653,7 +688,7 @@ requires of it:
   its own go; It reads prod as the catalog-only role `sandbox_catalog_export`, never
   the app's `DATABASE_URL`: per run R3 (`python -m jobs.sandbox_catalog_export_role grant`, as the tables'
   owner), R4 (the owner's password, LOGIN and a new secret version), R5
-  (`infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number>`) and
+  (`infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number> <database:owner>`) and
   R6, always (NOLOGIN, end its sessions, `... revoke`, disable the version). See
   docs/sandbox/catalog_copy.md "Prod run";
 - the import runs **in pivota-sandbox** on `$BE_IMG` as `sa-catalog-import`, with the same

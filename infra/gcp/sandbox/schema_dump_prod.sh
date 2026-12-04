@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # RUNBOOK step 10a-prod: run the prod schema dump once, as a PROD one-off (controller + owner go).
 #
-#   infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest>            # dry run
-#   APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest>    # the gated run
+#   infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas>            # dry run
+#   APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas>    # the gated run
+#
+# <database:owner> is the live database's name and the app's login, and <ledger floor> its migration ledgers' heads, both as
+# `python -m jobs.sandbox_source_identity read` printed them on the APP's own connection in the same slot (or the heads
+# in the previous drop's manifest, if those are newer), given by the controller when the run is armed. <excluded schemas>
+# is the reviewed list of schemas that are not the sandbox's: names separated by one space in ONE argument, or the word
+# none. None of the three is in a file. The dump refuses a server that says it is another database, one that lacks what only the live database has, and
+# ledgers behind the floor: a dump of a database that is no longer live is complete, consistent and old.
 #
 # The export SA may read the dump role's secret ONLY for the duration of this script. The grant is
 # added first and removed by an EXIT trap, so it goes on every path: success, a failed deploy, a
@@ -17,7 +24,18 @@ PROD=pivota-prod
 SECRET=SANDBOX_SCHEMA_DUMP_DATABASE_URL
 DUMP_IMG="${1:-}"
 [[ "$DUMP_IMG" =~ ^us-west1-docker\.pkg\.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:[0-9a-f]{64}$ ]] \
-  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:<digest>" >&2; exit 2; }
+  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:<digest> <database:owner> <ledger floor> <excluded schemas>" >&2; exit 2; }
+EXPECT_DB="${2:-}"
+LEDGER_FLOOR="${3:-}"
+[[ "$EXPECT_DB" =~ ^[A-Za-z0-9_-]{1,63}:[A-Za-z0-9_.@-]{1,63}$ ]] \
+  || { echo "the second argument is the live database:owner, as the controller gave it when the run was armed" >&2; exit 2; }
+FLOOR_TIME='20[0-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z'
+FLOOR_ONE="(schema_migrations|startup_sql_migrations)=[1-9][0-9]{0,5}@$FLOOR_TIME"
+[[ "$LEDGER_FLOOR" =~ ^$FLOOR_ONE(\;$FLOOR_ONE)?$ ]] \
+  || { echo "the third argument is the ledgers' heads: schema_migrations=<rows>@<newest UTC>;startup_sql_migrations=..." >&2; exit 2; }
+EXCLUDE="${4:-}"
+[[ "$EXCLUDE" =~ ^[a-z_][a-z0-9_]{0,62}(\ [a-z_][a-z0-9_]{0,62})*$ ]] \
+  || { echo "the fourth argument is the reviewed schemas to leave out, separated by one space, or the word none" >&2; exit 2; }
 say "schema dump in $PROD -> gs://$DROP_BUCKET/schema"
 if [ "$APPLY" = 1 ]; then   # every call below goes to pivota-prod, not the sandbox project
   echo "APPLY=1: changes WILL be made in project $PROD"
@@ -52,7 +70,7 @@ run "$GCLOUD" secrets add-iam-policy-binding "$SECRET" --project "$PROD" \
 run "$GCLOUD" run jobs deploy sandbox-schema-dump --project "$PROD" --region "$REGION" --image "$DUMP_IMG" \
   --service-account "$PROD_EXPORT_SA" \
   --network default --subnet default --vpc-egress all-traffic --max-retries 0 --task-timeout 1800s \
-  --set-env-vars "PIVOTA_ENV=production,SANDBOX_SCHEMA_GCS_URI=gs://$DROP_BUCKET/schema" \
+  --set-env-vars "PIVOTA_ENV=production,SANDBOX_SCHEMA_GCS_URI=gs://$DROP_BUCKET/schema,SCHEMA_DUMP_EXPECT_DATABASE=$EXPECT_DB,SCHEMA_DUMP_LEDGER_FLOOR=$LEDGER_FLOOR,SCHEMA_DUMP_EXCLUDE_SCHEMAS=$EXCLUDE" \
   --set-secrets "DATABASE_URL=$SECRET:latest" --quiet
 run "$GCLOUD" run jobs execute sandbox-schema-dump --project "$PROD" --region "$REGION" --wait
 echo "  dump executed; the EXIT trap now removes the grant"

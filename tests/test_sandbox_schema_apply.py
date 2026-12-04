@@ -372,6 +372,54 @@ def test_a_u_escaped_extension_name_is_read_as_the_server_reads_it():
     assert plan.extensions == frozenset({"pgcrypto", "dblink"})
 
 
+STATS = "CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public"
+STATS_LINES = "--\n-- Name: pg_stat_statements; Type: EXTENSION; Schema: -; Owner: -\n--\n\n" + STATS + ";\n"
+
+
+@pytest.mark.parametrize("text", [STATS + ";", STATS_LINES, "\n\n" + STATS_LINES + "\n"])
+def test_pg_dumps_line_for_pg_stat_statements_is_left_out_and_named(text):
+    plan, without = A.validate_schema_sql(_schema(text)), A.validate_schema_sql(OK_SCHEMA)
+    assert plan.skipped == (STATS,) and without.skipped == ()
+    assert plan.statements == without.statements and plan.extensions == without.extensions == frozenset({"pgcrypto"})
+    assert plan.kinds == without.kinds and plan.checked == without.checked + 1
+
+
+@pytest.mark.parametrize("statement", [
+    STATS.replace(" IF NOT EXISTS", ""), STATS.replace(" WITH SCHEMA public", ""), STATS.replace("WITH SCHEMA", "SCHEMA"),
+    STATS.replace("SCHEMA public", "SCHEMA other"), STATS.replace("SCHEMA public", 'SCHEMA "public"'),
+    STATS.replace("pg_stat_statements", '"pg_stat_statements"'), STATS.replace("pg_stat_statements", "PG_STAT_STATEMENTS"),
+    STATS.replace("pg_stat_statements", 'U&"pg_stat_st\\0061tements"'), STATS.replace("CREATE ", "CREATE  "), STATS.lower(),
+    STATS.replace(" WITH", "\n WITH"), STATS.replace(" WITH", " /* */ WITH"), STATS + " -- x\n", STATS + ";\n" + STATS,
+    "/* x */ " + STATS, "/* x */\n" + STATS, "--\n-- Name: x\n--\n\n/* x */\n" + STATS, "/*\n-- x\n*/" + STATS,
+])
+def test_any_other_form_of_it_is_refused(statement):
+    with pytest.raises(A.SchemaRefused, match="CREATE EXTENSION pg_stat_statements that is not pg_dump's one line"):
+        A.validate_schema_sql(_schema(statement + ";"))
+
+
+@pytest.mark.parametrize("statement", [
+    STATS + " VERSION '1.10'", STATS + " CASCADE", "COMMENT ON EXTENSION pg_stat_statements IS 'x'",  # pg_dump runs --no-comments
+    "ALTER EXTENSION pg_stat_statements UPDATE", "DROP EXTENSION pg_stat_statements",
+])
+def test_what_the_apply_refused_about_an_extension_it_still_refuses(statement):
+    with pytest.raises(A.SchemaRefused):
+        A.validate_schema_sql(_schema(statement + ";"))
+
+
+def test_the_skip_is_one_name_and_every_other_extension_is_the_admins():
+    assert A.SKIPPED_STATEMENTS == (STATS,) and A._SKIPPED_EXTENSIONS == {"pg_stat_statements"}
+    for name in ("pg_stat_statements2", "pg_stat", "dblink", "plpgsql", "pg_trgm"):
+        plan = A.validate_schema_sql(_schema(STATS.replace("pg_stat_statements", name) + ";"))
+        assert plan.skipped == () and name in plan.extensions
+
+
+def test_the_check_command_names_what_was_left_out(tmp_path, capsys):
+    (tmp_path / "s.sql").write_text(_schema(STATS_LINES))
+    (tmp_path / "l.sql").write_text("-- sandbox ledger dump complete\n")
+    assert A.main(["check", str(tmp_path / "s.sql"), str(tmp_path / "l.sql")]) == 0
+    assert '"skipped": ["%s"]' % STATS in capsys.readouterr().out
+
+
 def test_the_dumps_zero_timeouts_are_checked_but_never_executed():
     plan = A.validate_schema_sql(_schema("SET lock_timeout = 0;\nSET idle_in_transaction_session_timeout = 0;\n"
                                          "SET transaction_timeout = 0;"))
