@@ -34,6 +34,7 @@ Request:
               "host": str, "url": str, "title": str, "variant_title": str|null, "brand": str|null,
               "price": number|null, "currency": str|null, "image_url": str|null, "gtin": str|null,
               "product_id": str|null, "variant_id": str|null}
+    host and url may be absent or null on a `partner_input` listing, and only there.
     The body is strict UTF-8 JSON with no duplicate key. Every string is at most 2000 characters
     and must encode as UTF-8 (a lone surrogate is refused); market is two upper-case letters; an
     unknown member is refused; deadline_ms is a positive integer, capped at 2500 by the server. gtin, product_id, variant_id, source and
@@ -77,7 +78,7 @@ from typing_extensions import Annotated
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr,
-                      ValidationError, field_validator)
+                      ValidationError, field_validator, model_validator)
 
 from routes import agent_auth
 from routes.agent_auth import AgentContext, get_agent_context
@@ -119,8 +120,10 @@ class Listing(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source: Source
-    host: Text
-    url: Text
+    # A `partner_input` listing is a partner's own line: it may have no host and no link (its model view is the
+    # allow-list only, so neither would reach a prompt). Every other listing names both.
+    host: Optional[Text] = None
+    url: Optional[Text] = None
     title: Text
     variant_title: Optional[Text] = None
     brand: Optional[Text] = None
@@ -137,6 +140,12 @@ class Listing(BaseModel):
         if v is not None and not math.isfinite(float(v)):
             raise ValueError("not a finite number")
         return v
+
+    @model_validator(mode="after")
+    def _host_and_url(self) -> "Listing":
+        if self.source != "partner_input" and (self.host is None or self.url is None):
+            raise ValueError("host and url are required unless the listing is partner_input")
+        return self
 
 
 class JudgeBody(BaseModel):
