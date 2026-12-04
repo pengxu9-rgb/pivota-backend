@@ -15,6 +15,12 @@
 #                                 Never on argv: split into PG* env vars and a 0600 passfile.
 #   SANDBOX_SCHEMA_GCS_URI        gs://pivota-sandbox-catalog-drop/<prefix> (the bucket is pinned)
 #   STAMP                         optional, YYYYmmddTHHMMZ (default: now, UTC)
+#   SCHEMA_DUMP_EXPECT_DATABASE   the live database:owner (the app's login), given when the run is armed (in no file)
+#   SCHEMA_DUMP_LEDGER_FLOOR      schema_migrations=<rows>@<newest UTC>;startup_sql_migrations=... : never older than this
+#   SCHEMA_DUMP_EXCLUDE_SCHEMAS   schemas that are not the sandbox's, reviewed and given when the run is armed (in no file):
+#                                 names separated by one space, or the word none. A schema that is neither public, nor
+#                                 the server's, nor one of these stops the dump, and so does anything dumped that depends
+#                                 on one. The manifest holds the list's sha256, not the names.
 #   SCHEMA_DUMP_LOCK_WAIT         optional, default 10s: pg_dump --lock-wait-timeout
 #   SCHEMA_DUMP_DEADLINE_SECONDS  optional, default 600: hard cap on each pg_dump / psql call
 #   SCHEMA_DUMP_LOCAL_OUT_DIR     tests only: write <dir>/<stamp>/... instead of uploading
@@ -32,7 +38,8 @@
 # not carried): schema_migrations(id, applied_at) and startup_sql_migrations(filename, checksum, applied_at).
 #
 # CREDENTIAL: RUNBOOK 10a-role's read-only sandbox_schema_dump. Refused before any pg_dump (exit 3): a
-# superuser or a role that can create roles or databases; a member of ANY role (NOINHERIT does not stop
+# grant of the role's in any OTHER database of the instance, or here beyond CONNECT, USAGE on public and SELECT on public's
+# tables; a superuser or a role that can create roles or databases; a member of ANY role (NOINHERIT does not stop
 # SET ROLE, pg_write_all_data included); a role that owns, or may INSERT/UPDATE (any column)/DELETE/TRUNCATE,
 # any table, view, foreign table or materialized view, or may USAGE/UPDATE (nextval/setval) a sequence; CREATE
 # on the database or any schema; EXECUTE on a SECURITY DEFINER function outside pg_catalog.
@@ -95,6 +102,8 @@ if [ "${1:-}" = "check" ]; then  # tests and the human read: run only the refusa
 fi
 
 # --- environment -----------------------------------------------------------------------------------------
+# libpq reads these too, and some outrank the DSN (PGHOSTADDR, PGSERVICE): only what is set below may be there.
+unset ${!PG@}
 [ "${PIVOTA_ENV:-}" = "production" ] || die "runs only where PIVOTA_ENV=production"
 [ -n "${DATABASE_URL:-}" ] || die "DATABASE_URL is not set"
 STAMP="${STAMP:-$(date -u +%Y%m%dT%H%MZ)}"
@@ -113,10 +122,36 @@ else
   [ "$BUCKET" = "$SANDBOX_DROP_BUCKET" ] || die "SANDBOX_SCHEMA_GCS_URI must name the sandbox drop bucket"
   case "$PREFIX" in *..*) die "SANDBOX_SCHEMA_GCS_URI prefix may not contain '..'" ;; esac
 fi
+# WHICH DATABASE: the instance holds others, and a dump of one that is no longer live is complete, consistent
+# and OLD. Nobody but the server says where we are: its current_database() must be the name given when the run
+# is armed, and it must have the LIVE_FLOOR tables, owned by the app's login (typed by no one: the same list as
+# jobs/sandbox_source_identity.LIVE_FLOOR). And its migration ledgers may not be behind the floor: the heads read on
+# the app's own connection, or the previous drop's manifest's, whichever is newer.
+EXPECT_DATABASE="${SCHEMA_DUMP_EXPECT_DATABASE:-}"
+LEDGER_FLOOR="${SCHEMA_DUMP_LEDGER_FLOOR:-}"
+LIVE_FLOOR="a2a_rail_manual_resolution_audit merchant_agent_checkout_facts partner_agent_merchant_blocks"
+[[ "$EXPECT_DATABASE" =~ ^([A-Za-z0-9_-]{1,63}):([A-Za-z0-9_.@-]{1,63})$ ]] || die "SCHEMA_DUMP_EXPECT_DATABASE is not set (the live database:owner, given when the run is armed)"
+EXPECT_OWNER="${BASH_REMATCH[2]}"; EXPECT_DATABASE="${BASH_REMATCH[1]}"
+# A row count of at least 1 and a real time: 0@- and the like prove nothing, so they are no floor.
+FLOOR_TIME='20[0-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z'
+FLOOR_ONE="(schema_migrations|startup_sql_migrations)=[1-9][0-9]{0,5}@$FLOOR_TIME"
+[[ "$LEDGER_FLOOR" =~ ^$FLOOR_ONE(\;$FLOOR_ONE)?$ ]] \
+  || die "SCHEMA_DUMP_LEDGER_FLOOR must look like schema_migrations=71@2026-11-01T00:00:00Z;startup_sql_migrations=..."
+EXCLUDED_SCHEMAS="${SCHEMA_DUMP_EXCLUDE_SCHEMAS:-}"
+[[ "$EXCLUDED_SCHEMAS" =~ ^[a-z_][a-z0-9_]{0,62}(\ [a-z_][a-z0-9_]{0,62})*$ ]] \
+  || die "SCHEMA_DUMP_EXCLUDE_SCHEMAS must be plain names separated by one space, or none"
+EXCLUDED_NAMES="$EXCLUDED_SCHEMAS"
+[ "$EXCLUDED_SCHEMAS" != none ] || EXCLUDED_SCHEMAS=""
+for s in $EXCLUDED_SCHEMAS; do
+  case "$s" in public|none|pg_*|information_schema) die "SCHEMA_DUMP_EXCLUDE_SCHEMAS may not name public, none or a schema of the server's" ;; esac
+done
+sql_list() { local out="" w; for w in $1; do out="$out${out:+,}'$w'"; done; printf '%s' "$out"; }  # nothing: array[], not array[NULL], which compares as unknown
 if command -v timeout >/dev/null; then
   capped() { timeout --signal=TERM "$DEADLINE" "$@"; }
+  capped_holder() { timeout --signal=TERM "$((DEADLINE * 3))" "$@"; }  # open while all the others run
 elif [ "$MODE" = local ]; then
   capped() { "$@"; }  # tests on a laptop without coreutils
+  capped_holder() { "$@"; }
 else
   die "coreutils timeout is required: every prod call has a deadline"
 fi
@@ -154,12 +189,103 @@ SERVER_NUM=$(capped psql -XAtc "SHOW server_version_num")
   || die "pg_dump ${PG_DUMP_VERSION%%.*} is not the server's major version $((SERVER_NUM / 10000))" 3
 echo "dump_prod_schema: pg_dump $PG_DUMP_VERSION server_version_num=$SERVER_NUM stamp=$STAMP mode=$MODE lock_wait=$LOCK_WAIT deadline=${DEADLINE}s"
 
+# --- the database must be the expected, live one, and hold no schema we have not reviewed --------------------------
+source_verdict() {  # asked of the holder itself, whose snapshot all the others read
+  ask "select case
+    when pg_catalog.current_database()::pg_catalog.text is distinct from '$EXPECT_DATABASE' then 'database'
+    when exists (select 1 from pg_catalog.unnest(array[$(sql_list "$LIVE_FLOOR")]) t
+                  where not exists (select 1 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+                    join pg_catalog.pg_roles r on r.oid = c.relowner where n.nspname = 'public' and c.relname = t and c.relkind = 'r'
+                      and r.rolname = '$EXPECT_OWNER')) then 'floor'
+    when exists (select 1 from pg_catalog.pg_namespace n where n.nspname not in ('pg_catalog', 'information_schema', 'public')
+                  and n.nspname !~ '^pg_(toast|temp_[0-9]+|toast_temp_[0-9]+)\$'
+                  and n.nspname::pg_catalog.text <> all (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])) then 'schema'
+    else 'ok' end;"
+}
+# --- one snapshot, in one session that has been checked, for everything that is read ---------------------------------
+# Each psql and pg_dump is a connection of its own, and between two of them a name can come to mean another database (a
+# rename, a pooler). So one session proves where it is, exports its snapshot and stays open; every other connection
+# imports it, which the server refuses in any other database. It also makes every read one point in time.
+mkfifo "$WORK/ask" "$WORK/answer"
+capped_holder psql -XAtq -v ON_ERROR_STOP=1 < "$WORK/ask" > "$WORK/answer" 2>"$WORK/holder.err" & HOLDER=$!
+disown "$HOLDER"  # its end is not a message of this script's
+exec 3>"$WORK/ask" 4<"$WORK/answer"
+trap 'exec 3>&- 4<&-; kill "$HOLDER" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+# The answer is one line; a holder that failed, or was ended by its cap, answers nothing, and that is a refusal.
+ask() {
+  trap '' PIPE  # a holder that is gone must be this script's refusal, not its death
+  printf '%s\n' "$1" >&3 2>/dev/null || true
+  trap - PIPE
+  IFS= read -r ANSWER <&4 || ANSWER=""
+}
+printf '%s\n' "begin isolation level repeatable read read only; set local idle_in_transaction_session_timeout = 0;" >&3
+ask "select pg_catalog.pg_export_snapshot();"; SNAPSHOT="$ANSWER"
+[[ "$SNAPSHOT" =~ ^[0-9A-F]+-[0-9A-F]+-[0-9]+$ ]] || die "could not open the session every other one reads with" 3
+query() {  # query <sql>: in the holder's snapshot, so in its database
+  capped psql -XAtq -v ON_ERROR_STOP=1 -c "begin isolation level repeatable read read only" -c "set transaction snapshot '$SNAPSHOT'" -c "$1" \
+    || die "a read in the checked session's snapshot failed (the session is gone, or this connection is in another database)" 3
+}
+must_be_the_source() {
+  source_verdict
+  case "$ANSWER" in
+    ok) ;;
+    database) die "this connection is not in the expected database" 3 ;;
+    floor) die "this database lacks what the live one has, owned by the app's login ($LIVE_FLOOR)" 3 ;;
+    schema) die "the database has a schema that is neither public nor on the reviewed exclusion list; review it first" 3 ;;
+    *) die "could not check which database this is" 3 ;;
+  esac
+}
+must_be_the_source
+# Nothing that is dumped may depend on an excluded schema. An object's schema is its own, or that of the table its
+# constraint, default, rule, trigger, policy or column belongs to; one we cannot place counts as dumped (refused).
+DEPENDENTS=$(query "
+with excluded as (select oid from pg_catalog.pg_namespace where nspname::pg_catalog.text = any (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])),
+at(classid, objid, ns) as (
+  select 'pg_catalog.pg_class'::regclass::oid, oid, relnamespace from pg_catalog.pg_class
+  union all select 'pg_catalog.pg_type'::regclass, oid, typnamespace from pg_catalog.pg_type
+  union all select 'pg_catalog.pg_proc'::regclass, oid, pronamespace from pg_catalog.pg_proc
+  union all select 'pg_catalog.pg_operator'::regclass, oid, oprnamespace from pg_catalog.pg_operator
+  union all select 'pg_catalog.pg_opclass'::regclass, oid, opcnamespace from pg_catalog.pg_opclass
+  union all select 'pg_catalog.pg_opfamily'::regclass, oid, opfnamespace from pg_catalog.pg_opfamily
+  union all select 'pg_catalog.pg_collation'::regclass, oid, collnamespace from pg_catalog.pg_collation
+  union all select 'pg_catalog.pg_ts_config'::regclass, oid, cfgnamespace from pg_catalog.pg_ts_config
+  union all select 'pg_catalog.pg_ts_dict'::regclass, oid, dictnamespace from pg_catalog.pg_ts_dict
+  union all select 'pg_catalog.pg_statistic_ext'::regclass, oid, stxnamespace from pg_catalog.pg_statistic_ext
+  union all select 'pg_catalog.pg_constraint'::regclass, oid, connamespace from pg_catalog.pg_constraint
+  union all select 'pg_catalog.pg_default_acl'::regclass, oid, defaclnamespace from pg_catalog.pg_default_acl
+  union all select 'pg_catalog.pg_namespace'::regclass, oid, oid from pg_catalog.pg_namespace
+  union all select 'pg_catalog.pg_attrdef'::regclass, d.oid, c.relnamespace from pg_catalog.pg_attrdef d join pg_catalog.pg_class c on c.oid = d.adrelid
+  union all select 'pg_catalog.pg_rewrite'::regclass, r.oid, c.relnamespace from pg_catalog.pg_rewrite r join pg_catalog.pg_class c on c.oid = r.ev_class
+  union all select 'pg_catalog.pg_trigger'::regclass, t.oid, c.relnamespace from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid = t.tgrelid
+  union all select 'pg_catalog.pg_policy'::regclass, p.oid, c.relnamespace from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid = p.polrelid)
+select count(*) from pg_catalog.pg_depend d
+  join at r on r.classid = d.refclassid and r.objid = d.refobjid and r.ns in (select oid from excluded)
+  left join at o on o.classid = d.classid and o.objid = d.objid
+ where coalesce(o.ns not in (select oid from excluded), true)
+   and coalesce(o.ns <> 'pg_toast'::regnamespace, true)
+   and not (d.classid = 'pg_catalog.pg_trigger'::regclass and exists (
+     select 1 from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid = t.tgrelid
+      where t.oid = d.objid and t.tgisinternal and t.tgconstraint <> 0 and exists (
+        select 1 from pg_catalog.pg_constraint k where k.oid = t.tgconstraint and k.connamespace in (select oid from excluded))))")
+[[ "$DEPENDENTS" =~ ^[0-9]+$ ]] || die "could not check what depends on an excluded schema" 3
+[ "$DEPENDENTS" = 0 ] || die "$DEPENDENTS dumped objects depend on an excluded schema; it cannot be left out" 3
+# The other way round a dependency is the excluded schema's own business (a foreign key out of it), but for one: a child
+# or partition in it of a table outside it would be left out without a word.
+CHILDREN=$(query "select count(*) from pg_catalog.pg_inherits h join pg_catalog.pg_class c on c.oid = h.inhrelid
+  join pg_catalog.pg_class p on p.oid = h.inhparent where (c.relnamespace in (select oid from pg_catalog.pg_namespace
+    where nspname::pg_catalog.text = any (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])))
+  is distinct from (p.relnamespace in (select oid from pg_catalog.pg_namespace
+    where nspname::pg_catalog.text = any (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])))")
+[[ "$CHILDREN" =~ ^[0-9]+$ ]] || die "could not check what an excluded schema inherits" 3
+[ "$CHILDREN" = 0 ] || die "$CHILDREN tables inherit across an excluded schema's border; it cannot be left out" 3
+
 # --- the credential must be READ-ONLY (infra T6: the second lock behind the dedicated role) ------------------
 # RUNBOOK 10a-role's sandbox_schema_dump has SELECT only. default_transaction_read_only is only a default and
 # TEMP comes in via PUBLIC, so THIS check is what makes a wrong credential (prod's full DATABASE_URL, say)
 # fail closed: a superuser, or a role that owns or may write any table, never dumps. Read-only query.
-WRITABLE=$(capped psql -XAtc "select case
-    when pg_catalog.current_setting('transaction_read_only') <> 'on' then 'rw'
+WRITABLE=$(query "select case
+    when pg_catalog.current_setting('transaction_read_only') <> 'on'
+      or pg_catalog.current_setting('default_transaction_read_only') <> 'on' then 'rw'
     when (select rolsuper or rolcreaterole or rolcreatedb or rolreplication or rolbypassrls
             from pg_catalog.pg_roles where rolname = current_user) then 'role'
     when exists (select 1 from pg_catalog.pg_auth_members m join pg_catalog.pg_roles r on r.oid = m.member
@@ -211,10 +337,29 @@ WRITABLE=$(capped psql -XAtc "select case
     when exists (select 1 from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
                   where p.prosecdef and n.nspname not in ('pg_catalog', 'information_schema')
                     and has_function_privilege(current_user, p.oid, 'EXECUTE')) then 'definer'
+    -- the role's grants, in EVERY database of the instance (jobs/sandbox_source_identity's rule, inside the dump itself):
+    -- none elsewhere, none on a shared object; here CONNECT, USAGE on public and SELECT on public's tables, none
+    -- grantable, no column, nothing of any other kind (default privileges, a type, a policy, ...). PUBLIC's are not here.
+    when exists (select 1 from pg_catalog.pg_shdepend d, pg_catalog.pg_database me where me.datname = current_database()
+                  and d.refclassid = 'pg_catalog.pg_authid'::regclass and d.deptype <> 'o'
+                  and d.refobjid = (select oid from pg_catalog.pg_roles where rolname = current_user)
+                  and not (d.dbid = me.oid and d.deptype = 'a' and d.classid in ('pg_catalog.pg_class'::regclass, 'pg_catalog.pg_namespace'::regclass))
+                  and not (d.dbid = 0 and d.deptype = 'a' and d.classid = 'pg_catalog.pg_database'::regclass and d.objid = me.oid))
+      or (select coalesce(array_agg(a.privilege_type::text || a.is_grantable::text), '{}') from pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a
+           where d.datname = current_database() and a.grantee = (select oid from pg_catalog.pg_roles where rolname = current_user)) <> array['CONNECTfalse']
+      or (select coalesce(array_agg(n.nspname::text || a.privilege_type::text || a.is_grantable::text), '{}') from pg_catalog.pg_namespace n, pg_catalog.aclexplode(n.nspacl) a
+           where a.grantee = (select oid from pg_catalog.pg_roles where rolname = current_user)) <> array['publicUSAGEfalse']
+      or exists (select 1 from pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) a
+                  where a.grantee = (select oid from pg_catalog.pg_roles where rolname = current_user)
+                    and (a.privilege_type <> 'SELECT' or a.is_grantable or c.relkind not in ('r', 'p')
+                         or c.relnamespace <> 'public'::regnamespace))
+      or exists (select 1 from pg_catalog.pg_attribute t, pg_catalog.aclexplode(t.attacl) a
+                  where a.grantee = (select oid from pg_catalog.pg_roles where rolname = current_user)) then 'grants'
     else 'none' end") || die "could not check the credential's privileges" 3
 case "$WRITABLE" in
   none) ;;
   rw) die "the dump's session is not read-only (default_transaction_read_only did not take effect)" 3 ;;
+  grants) die "the dump credential's grants, over the whole instance, are not CONNECT here, USAGE on public and SELECT on public's tables" 3 ;;
   settings) die "the dump credential has per-role settings (ALTER ROLE ... SET) besides default_transaction_read_only=on" 3 ;;
   owns) die "the dump credential owns a function, type, schema, large object or other object; use RUNBOOK 10a-role's read-only role" 3 ;;
   priv) die "the dump credential may create a trigger or a foreign key, MAINTAIN a table, use a foreign server or set a parameter" 3 ;;
@@ -228,13 +373,42 @@ case "$WRITABLE" in
 esac
 
 # --- the schema --------------------------------------------------------------------------------------------
-capped pg_dump --lock-wait-timeout="$LOCK_WAIT" --schema-only --no-owner --no-privileges --no-comments \
-  --no-publications --no-subscriptions --no-security-labels --no-tablespaces --format=plain > "$WORK/schema.sql"
+EXCLUDE_ARGS=(); for s in $EXCLUDED_SCHEMAS; do EXCLUDE_ARGS+=("--exclude-schema=$s"); done
+capped pg_dump --snapshot="$SNAPSHOT" --lock-wait-timeout="$LOCK_WAIT" --schema-only --no-owner --no-privileges --no-comments \
+  ${EXCLUDE_ARGS[@]+"${EXCLUDE_ARGS[@]}"} \
+  --no-publications --no-subscriptions --no-security-labels --no-tablespaces --format=plain > "$WORK/schema.sql" \
+  || die "pg_dump failed (its own message is above); nothing was uploaded" 3
 
 # --- the ledgers, explicit columns, one INSERT per line ------------------------------------------------------
-LEDGERS=$(capped psql -XAtc "select coalesce(string_agg(c.relname, ' ' order by c.relname), '') from pg_catalog.pg_class c
-  join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r'
+# A function's body is a string, so pg_depend cannot say whether it uses an excluded schema. So its name may not be in
+# the dump AT ALL: as a whole word, in any case (an unquoted name folds), dot or no dot (a blank or a comment may stand
+# before it, and a name in a literal or in a function's SET search_path has none). A table, column, enum value, path or
+# comment in a body with that word is refused too. And no U&"..." or U&'...', and no E'...' with \x, \u, \U or an octal
+# escape, which spell a name without its letters (E'...' with \\, \n and the like is how a backslash is printed).
+# What this CANNOT see: a name a body puts together when it runs ('a' || 'b', chr(), format() over parts, a name read
+# from a row, decode()), or spells with an escape in a plain '...' under its own standard_conforming_strings = off.
+# `env LC_ALL=C`, never a bare `LC_ALL=C` inside $( ): bash 3.2 crashes at the next [[ =~ ]] after one (about 1 run in 20).
+for s in $EXCLUDED_SCHEMAS; do
+  n=$(env LC_ALL=C grep -ciE "(^|[^A-Za-z0-9_])$s([^A-Za-z0-9_]|\$)" "$WORK/schema.sql" || true)
+  [[ "$n" =~ ^[0-9]+$ ]] || die "could not look for an excluded schema's name in the dump" 3
+  [ "$n" = 0 ] || die "the dump names an excluded schema on $n lines; it cannot be left out" 3
+done
+if [ -n "$EXCLUDED_SCHEMAS" ]; then
+  n=$(env LC_ALL=C grep -ciE "(^|[^A-Za-z0-9_])U&[\"']" "$WORK/schema.sql" || true)
+  [ "$n" = 0 ] || die "the dump has a U& name or string on $n lines, which could spell an excluded schema's name" 3
+  # one line of it all: such a string may go over a line's end
+  env LC_ALL=C tr '\n' ' ' < "$WORK/schema.sql" > "$WORK/one_line"
+  n=$(env LC_ALL=C grep -cE "(^|[^A-Za-z0-9_])[Ee]'([^'\\\\]|''|\\\\[^xuU0-7])*\\\\[xuU0-7]" "$WORK/one_line" || true)
+  [ "$n" = 0 ] || die "the dump has an E'' string with a character escape, which could spell an excluded schema's name" 3
+  rm -f "$WORK/one_line"
+fi
+# a relation of a ledger's name that is no ledger (a view, or applied_at without a time zone) is not left out: it stops
+LEDGERS=$(query "select coalesce(string_agg(case when c.relkind = 'r' and exists (select 1 from pg_catalog.pg_attribute a
+      where a.attrelid = c.oid and a.attname = 'applied_at' and not a.attisdropped and a.atttypid = 'timestamptz'::regtype)
+    then c.relname::text else 'odd' end, ' ' order by c.relname), '') from pg_catalog.pg_class c
+  join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public'
   and c.relname in ('startup_sql_migrations', 'schema_migrations')")
+case " $LEDGERS " in *" odd "*) die "a migration ledger is not an ordinary table whose applied_at has a time zone" 3 ;; esac
 : > "$WORK/ledgers.sql"
 for t in $LEDGERS; do
   case "$t" in
@@ -242,29 +416,55 @@ for t in $LEDGERS; do
     startup_sql_migrations) q="select format('INSERT INTO public.startup_sql_migrations (filename, checksum, applied_at) VALUES (%L, %L, %L);', filename, checksum, applied_at) from public.startup_sql_migrations order by filename" ;;
     *) die "unexpected ledger $t" ;;
   esac
-  capped psql -XAtc "$q" >> "$WORK/ledgers.sql"
+  query "$q" >> "$WORK/ledgers.sql"
 done
 printf -- '-- sandbox ledger dump complete\n' >> "$WORK/ledgers.sql"
+
+# --- the ledgers are not behind the floor ---------------------------------------------------------------------
+HEADS=""
+for t in $LEDGERS; do
+  head=$(query "select count(*) || '@' || coalesce(to_char(max(applied_at) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '-') from public.$t")
+  [[ "$head" =~ ^[0-9]+@([0-9T:Z-]{20}|-)$ ]] || die "could not read the head of $t" 3
+  HEADS="$HEADS${HEADS:+;}$t=$head"
+  [[ ";$LEDGER_FLOOR;" == *";$t="* ]] || die "the ledger floor does not name $t" 3
+done
+IFS=';' read -ra FLOORS <<< "$LEDGER_FLOOR"
+for f in "${FLOORS[@]}"; do
+  t="${f%%=*}"; want="${f#*=}"; have=""
+  IFS=';' read -ra GOT <<< "$HEADS"
+  for g in ${GOT[@]+"${GOT[@]}"}; do [ "${g%%=*}" = "$t" ] && have="${g#*=}"; done
+  [ -n "$have" ] || die "the ledger $t is not there; the floor says it must be" 3
+  # both timestamps are UTC to the second, so text order is time order; "-" (no row) is before all of them
+  if [ "${have%%@*}" -lt "${want%%@*}" ] || [[ "${want#*@}" != "-" && ( "${have#*@}" == "-" || "${have#*@}" < "${want#*@}" ) ]]; then
+    die "the ledger $t is behind the floor: this is not the live database, or an old copy of it" 3
+  fi
+done
 
 check_files "$WORK/schema.sql" "$WORK/ledgers.sql"
 
 # --- completeness: no fewer tables than the live source -----------------------------------------------------
 DUMPED=$(grep -c '^CREATE TABLE ' "$WORK/schema.sql" || true)
-LIVE=$(capped psql -XAtc "select count(*) from information_schema.tables where table_schema not in
-  ('pg_catalog','information_schema') and table_schema not like 'pg_toast%' and table_type='BASE TABLE'")
-[[ "$LIVE" =~ ^[0-9]+$ ]] || die "could not count the source's tables" 3
+LIVE=$(query "select count(*) from information_schema.tables where table_schema not in
+  ('pg_catalog','information_schema') and table_schema not like 'pg_toast%' and table_type='BASE TABLE'
+  and table_schema::pg_catalog.text <> all (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])")
+[[ "$LIVE" =~ ^[1-9][0-9]*$ ]] || die "could not count the source's tables" 3  # none is not a count either
 [ "$DUMPED" -ge "$LIVE" ] || die "schema dump has fewer tables ($DUMPED) than the source ($LIVE)" 3
 LEDGER_ROWS=$(grep -c '^INSERT INTO ' "$WORK/ledgers.sql" || true)
+
+must_be_the_source   # again: every query above and the dump itself went where this one goes
 
 gzip -n -9 "$WORK/schema.sql"; gzip -n -9 "$WORK/ledgers.sql"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'; }
 SHA_S=$(sha256 "$WORK/schema.sql.gz")
 SHA_L=$(sha256 "$WORK/ledgers.sql.gz")
+printf '%s' "$EXPECT_DATABASE" > "$WORK/name"; SOURCE_SHA=$(sha256 "$WORK/name")
+printf '%s' "$EXCLUDED_NAMES" > "$WORK/name"; EXCLUDED_SHA=$(sha256 "$WORK/name"); rm -f "$WORK/name"
 cat > "$WORK/_MANIFEST.json" <<EOF
 {"format_version": 2, "kind": "schema", "stamp": "$STAMP",
  "exported_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
  "pg_dump_version": "$PG_DUMP_VERSION", "server_version_num": $SERVER_NUM,
  "tables_in_dump": $DUMPED, "tables_live": $LIVE, "ledger_tables": "$LEDGERS", "ledger_rows": $LEDGER_ROWS,
+ "ledger_heads": "$HEADS", "source_database_sha256": "$SOURCE_SHA", "excluded_schemas_sha256": "$EXCLUDED_SHA",
  "files": {"schema": {"file": "$STAMP/schema.sql.gz", "sha256": "$SHA_S"},
            "ledgers": {"file": "$STAMP/ledgers.sql.gz", "sha256": "$SHA_L"}}}
 EOF

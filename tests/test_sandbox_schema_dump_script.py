@@ -36,7 +36,26 @@ cat "$FAKE_SCHEMA"
 """
 FAKE_PSQL = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_LOG/psql.argv"
+env | grep -E '^PG' | sort >> "$FAKE_LOG/psql.env"
+case "$*" in *" -c "*|*SHOW*) ;; *)  # the session that stays open: one answer for each question on stdin
+  sql=""
+  while IFS= read -r line; do
+    printf '%s\\n' "$line" >> "$FAKE_LOG/psql.argv"
+    sql="$sql $line"
+    case "$sql" in
+      *"pg_export_snapshot();"*) sql=""; echo "$FAKE_SNAPSHOT" ;;
+      *"is distinct from"*"end;"*) sql=""
+        if [ -e "$FAKE_LOG/asked" ]; then echo "${FAKE_SOURCE_LATER-$FAKE_SOURCE}"; else echo "$FAKE_SOURCE"; fi; : > "$FAKE_LOG/asked"
+        [ -z "${FAKE_HOLDER_DIES:-}" ] || exit 1 ;;
+    esac
+  done
+  exit 0 ;;
+esac
+case "$*" in *SHOW*) ;; *"set transaction snapshot '$FAKE_SNAPSHOT'"*) ;; *) echo "NOT IN THE SNAPSHOT: $*" >> "$FAKE_LOG/outside"; exit 1 ;; esac
 case "$*" in
+  *"pg_inherits"*) echo "$FAKE_CHILDREN" ;;
+  *"with excluded as"*) echo "$FAKE_DEPENDENTS" ;;
+  *"count(*) || '@'"*) echo "$FAKE_HEAD" ;;
   *has_table_privilege*) echo "$FAKE_WRITABLE" ;;
   *server_version_num*) echo "$FAKE_SERVER_NUM" ;;
   *string_agg*) echo "$FAKE_LEDGERS" ;;
@@ -66,7 +85,10 @@ def harness(tmp_path):
                "FAKE_LOG": str(log), "FAKE_SCHEMA": str(tmp_path / "schema.sql"),
                "FAKE_LEDGER_ROWS": str(tmp_path / "rows.sql"), "FAKE_LIVE": live, "FAKE_LEDGERS": ledgers,
                "FAKE_PG_DUMP_VERSION": "pg_dump (PostgreSQL) 17.6 (Debian 17.6-1.pgdg120+1)",
-               "FAKE_SERVER_NUM": "170006", "FAKE_WRITABLE": "none"}
+               "FAKE_SERVER_NUM": "170006", "FAKE_WRITABLE": "none", "FAKE_SOURCE": "ok", "FAKE_DEPENDENTS": "0", "FAKE_CHILDREN": "0", "FAKE_SNAPSHOT": "00000004-0000001A-1",
+               "SCHEMA_DUMP_EXCLUDE_SCHEMAS": "other_app",
+               "FAKE_HEAD": "1@2026-01-01T00:00:00Z", "SCHEMA_DUMP_EXPECT_DATABASE": "live_db-1:app.login@x",
+               "SCHEMA_DUMP_LEDGER_FLOOR": "schema_migrations=1@2026-01-01T00:00:00Z"}
         env.update(env_extra)
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
 
@@ -88,6 +110,107 @@ def test_a_good_dump_is_written_with_the_dsn_never_on_argv(harness):
     assert "PGAPPNAME=sandbox-schema-dump" in env and "statement_timeout=120s" in env
     assert PASSWORD not in env  # only in the passfile
     assert (harness.log / "pgpass").read_text().strip().endswith(":" + PASSWORD)
+
+
+@pytest.mark.parametrize("answer,match", [("database", "not in the expected database"), ("floor", "lacks what the live one has"),
+                                          ("schema", "reviewed exclusion list"), ("", "could not check which database")])
+def test_which_database_is_asked_before_anything_is_read_and_again_after_the_dump(harness, answer, match):
+    done = harness(FAKE_SOURCE=answer)
+    assert done.returncode == 3 and match in done.stderr and not harness.drop.exists()
+    asked = (harness.log / "psql.argv").read_text()
+    assert "with excluded as" not in asked and "has_table_privilege" not in asked and "schema_migrations" not in asked
+    assert "--schema-only" not in (harness.log / "pg_dump.argv").read_text()
+    (harness.log / "asked").unlink()
+    done = harness(FAKE_SOURCE_LATER=answer)
+    assert done.returncode == 3 and match in done.stderr and not harness.drop.exists()
+    assert "--schema-only" in (harness.log / "pg_dump.argv").read_text()
+
+
+def test_everything_is_read_in_the_checked_sessions_snapshot(harness):
+    assert harness().returncode == 0 and not (harness.log / "outside").exists()
+    assert "--snapshot=00000004-0000001A-1 " in (harness.log / "pg_dump.argv").read_text()
+    asked = (harness.log / "psql.argv").read_text()
+    assert asked.index("begin isolation level repeatable read read only; set local idle_in_transaction_session_timeout = 0;") \
+        < asked.index("pg_export_snapshot") < asked.index("is distinct from") < asked.index("with excluded as")
+
+
+@pytest.mark.parametrize("env,match", [({"FAKE_SNAPSHOT": ""}, "could not open the session"), ({"FAKE_SNAPSHOT": "x'; drop"}, "could not open the session"),
+                                       ({"FAKE_HOLDER_DIES": "1"}, "could not check which database"),  # the second time it is asked
+                                       ({"FAKE_DEPENDENTS": ""}, "could not check what depends"), ({"FAKE_DEPENDENTS": "x"}, "could not check what depends"),
+                                       ({"FAKE_CHILDREN": ""}, "could not check what an excluded schema inherits"),
+                                       ({"FAKE_CHILDREN": "2"}, "2 tables inherit across"), ({"FAKE_DEPENDENTS": "3"}, "3 dumped objects depend"),
+                                       ({"FAKE_HEAD": "x"}, "could not read the head"), ({"FAKE_HEAD": "1@"}, "could not read the head"),
+                                       ({"FAKE_HEAD": "1@-"}, "is behind the floor"), ({"FAKE_LEDGERS": "odd"}, "is not an ordinary table"),
+                                       ({"FAKE_LEDGERS": "odd schema_migrations"}, "is not an ordinary table"),
+                                       ({"FAKE_WRITABLE": "grants"}, "grants, over the whole instance")])
+def test_what_could_not_be_checked_never_leaves_prod(harness, env, match):
+    done = harness(**env)
+    assert done.returncode == 3 and match in done.stderr, done.stderr
+    assert not harness.drop.exists()
+
+
+def test_libpqs_own_variables_redirect_nothing(harness):
+    done = harness(PGHOSTADDR="192.0.2.66", PGSERVICE="other", PGSERVICEFILE="/tmp/x", PGDATABASE="other", PGOPTIONS="-c x=y", PGPASSWORD="x", PGTZ="x")
+    assert done.returncode == 0, done.stderr
+    for name in ("psql.env", "pg_dump.env"):
+        seen = {line.split("=")[0] for line in (harness.log / name).read_text().splitlines()}
+        assert seen <= {"PGUSER", "PGHOST", "PGPORT", "PGDATABASE", "PGPASSFILE", "PGSSLMODE", "PGAPPNAME", "PGOPTIONS"}
+        assert "PGDATABASE=pivota" in (harness.log / name).read_text() and "x=y" not in (harness.log / name).read_text()
+
+
+@pytest.mark.parametrize("line,refused", [
+    ("-- nothing of it", False), ("SELECT 'another_app', other_apps, myother_app, otherapp", False), ("SELECT other_app.t", True), ("OTHER_APP.t", True),
+    ("Other_App.t", True), ("other_app . t", True), ("other_app/**/.t", True), ("other_app\n.t", True), ("format('%I.t', 'other_app')", True),
+    ('"other_app".t', True), ("SET search_path TO 'other_app', 'public'", True), ("DEFAULT 'other_app'", True), ("other_app", True),
+    ('U&"other\\005fapp".t', True), ("u&'x'", True),
+    ("E'select 1 from \\x6fther_app.t'", True), ("e'\\u006fther'", True), ("E'\\U0000006f'", True), ("E'other\\137app'", True),
+    ("E'a\\\\\\x6f'", True), ("E'it''s \\x6f'", True), ("E'two\nlines \\x6f'", True), ("E'\\n\\t\\\\ \\' \\x6f'", True),
+    ("E'a\\\\d+\\\\x\\\\1'", False), ("E'line\\n'", False), ("'a\\x6f'", False), ("E'plain' || 'a\\x6f'", False), ("E'' || '\\1'", False),
+    ("somethingE'\\x6f'", False), ("decode('6f', 'hex')", False), ("menu&'x'", False), ("'other_' || 'app.t'", False),  # the limit, said in the script
+])
+def test_an_excluded_schemas_name_is_looked_for_as_a_word_anywhere(harness, line, refused):
+    body = "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS $$ %s $$;" % line
+    done = harness(schema=GOOD_SCHEMA.replace("\\unrestrict k1", body + "\n\\unrestrict k1"))
+    assert (done.returncode == 3 and any(w in done.stderr for w in ("names an excluded schema", "U& name", "E'' string"))) is refused, done.stderr
+    assert harness.drop.exists() is not refused and "other_app" not in done.stderr
+    if not refused:
+        assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("which,match", [("other_app", "could not look for an excluded schema's name"), ("U&", "U& name or string on "), ("xuU0-7", "E'' string")])
+def test_a_search_that_failed_is_a_refusal(harness, tmp_path, which, match):
+    """grep that cannot read (exit 2, no count) is not a count of 0."""
+    import shutil
+
+    fake = tmp_path / "bin" / "grep"
+    fake.write_text('#!/bin/bash\ncase "$*" in *-c*"%s"*) exit 2 ;; esac\nexec "%s" "$@"\n' % (which, shutil.which("grep")))
+    fake.chmod(0o755)
+    done = harness()
+    assert done.returncode == 3 and match in done.stderr and not harness.drop.exists(), done.stderr
+
+
+def test_with_nothing_excluded_the_word_is_nothing_special(harness):
+    import json
+
+    body = "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS $$ SELECT none, other_app.t, U&'x', E'\\x6f' $$;"
+    done = harness(schema=GOOD_SCHEMA.replace("\\unrestrict k1", body + "\n\\unrestrict k1"), SCHEMA_DUMP_EXCLUDE_SCHEMAS="none")
+    assert done.returncode == 0, done.stderr
+    assert "--exclude-schema" not in (harness.log / "pg_dump.argv").read_text() and "array[]::pg_catalog.text[]" in (harness.log / "psql.argv").read_text()
+    import hashlib
+
+    manifest = json.loads((harness.drop / STAMP / "_MANIFEST.json").read_text())
+    assert manifest["excluded_schemas_sha256"] == hashlib.sha256(b"none").hexdigest()
+
+
+def test_the_armed_list_is_what_is_left_out(harness):
+    import hashlib
+    import json
+
+    assert harness(SCHEMA_DUMP_EXCLUDE_SCHEMAS="app_a app_b2").returncode == 0
+    assert "--exclude-schema=app_a --exclude-schema=app_b2 " in (harness.log / "pg_dump.argv").read_text()
+    assert "array['app_a','app_b2']" in (harness.log / "psql.argv").read_text()
+    manifest = json.loads((harness.drop / STAMP / "_MANIFEST.json").read_text())
+    assert manifest["excluded_schemas_sha256"] == hashlib.sha256(b"app_a app_b2").hexdigest() and "app_" not in json.dumps(manifest)
 
 
 @pytest.mark.parametrize("statement", [
@@ -131,8 +254,9 @@ def test_a_table_shortfall_never_leaves_prod(harness):
 
 
 def test_an_unreadable_live_count_is_a_refusal(harness):
-    done = harness(live="")
-    assert done.returncode == 3 and "count the source" in done.stderr
+    for live in ("", "0", "00", "x", "-1"):
+        done = harness(live=live)
+        assert done.returncode == 3 and "count the source" in done.stderr and not harness.drop.exists()
 
 
 @pytest.mark.parametrize("row", [
@@ -308,7 +432,7 @@ def test_the_privilege_check_runs_before_the_dump_and_is_read_only(harness):
                    "transaction_read_only", "pg_db_role_setting", "pg_shdepend", "proowner", "typowner",
                    "nspowner", "lomowner", "lomacl", "lo_compat_privileges",
                    # unreachable while PGOPTIONS forces read-only; pinned so it is not lost
-                   "when pg_catalog.current_setting('transaction_read_only') <> 'on' then 'rw'",
+                   "or pg_catalog.current_setting('default_transaction_read_only') <> 'on' then 'rw'",
                    # the d66c349c9 review: TRIGGER/REFERENCES/MAINTAIN, foreign servers, parameters; catalogs qualified
                    "'TRIGGER', 'REFERENCES', 'MAINTAIN'", "pg_catalog.aclexplode(t.attacl)", "pg_catalog.pg_foreign_server",
                    "pg_catalog.pg_foreign_data_wrapper", "pg_catalog.pg_parameter_acl", "from pg_catalog.pg_db_role_setting s",

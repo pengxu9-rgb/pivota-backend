@@ -2,8 +2,11 @@
 # RUNBOOK 10c-prod, the catalog export's role design R5: ONE catalog export as a PROD one-off
 # (program and image reviewed by the PR controller, the owner's go in its session).
 #
-#   infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number>            # dry run
-#   APPLY=1 infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number>    # the gated run
+#   infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number> <database:owner>            # dry run
+#   APPLY=1 infra/gcp/sandbox/catalog_export_prod.sh <backend image by digest> <secret version number> <database:owner>    # the gated run
+#
+# <database:owner> is the live database's name and the app's login, as the controller gives it when the run is armed (it is in no file): the
+# export refuses unless the SERVER says it is in that one, and that one has what only the live database has.
 #
 # Before it: R3 (`python -m jobs.sandbox_catalog_export_role grant`, as the tables' owner) and R4 (the
 # owner sets the role's password and LOGIN, and adds the DSN as a NEW version of the secret; its NUMBER
@@ -30,10 +33,13 @@ STATEMENT_TIMEOUT=30min
 TASK_TIMEOUT=5400s
 IMG="${1:-}"
 VERSION="${2:-}"
+EXPECT_DB="${3:-}"
 [[ "$IMG" =~ ^us-west1-docker\.pkg\.dev/pivota-shared/pivota/backend@sha256:[0-9a-f]{64}$ ]] \
-  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:<digest> <secret version number>" >&2; exit 2; }
+  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:<digest> <secret version number> <database:owner>" >&2; exit 2; }
 [[ "$VERSION" =~ ^[1-9][0-9]{0,5}$ ]] \
   || { echo "the secret version must be the NUMBER R4 printed (never latest); got '$VERSION'" >&2; exit 2; }
+[[ "$EXPECT_DB" =~ ^[A-Za-z0-9_-]{1,63}:[A-Za-z0-9_.@-]{1,63}$ ]] \
+  || { echo "the third argument is the live database:owner, as the controller gave it when the run was armed" >&2; exit 2; }
 say "catalog export in $PROD -> gs://$DROP_BUCKET/catalog (secret $SECRET version $VERSION)"
 if [ "$APPLY" = 1 ]; then   # every call below goes to pivota-prod, not the sandbox project
   echo "APPLY=1: changes WILL be made in project $PROD"
@@ -102,7 +108,7 @@ JOB_DEPLOYED=1   # set before the deploy: a deploy that half-created the job is 
 run "$GCLOUD" run jobs deploy "$JOB" --project "$PROD" --region "$REGION" --image "$IMG" \
   --service-account "$PROD_EXPORT_SA" \
   --network default --subnet default --vpc-egress all-traffic --max-retries 0 --task-timeout "$TASK_TIMEOUT" \
-  --set-env-vars "PIVOTA_ENV=production,CATALOG_COPY_GCS_URI=gs://$DROP_BUCKET/catalog,CATALOG_EXPORT_DEADLINE_SECONDS=$DEADLINE_SECONDS,CATALOG_EXPORT_STATEMENT_TIMEOUT=$STATEMENT_TIMEOUT" \
+  --set-env-vars "PIVOTA_ENV=production,CATALOG_COPY_GCS_URI=gs://$DROP_BUCKET/catalog,CATALOG_EXPORT_DEADLINE_SECONDS=$DEADLINE_SECONDS,CATALOG_EXPORT_STATEMENT_TIMEOUT=$STATEMENT_TIMEOUT,CATALOG_EXPORT_EXPECT_DATABASE=$EXPECT_DB" \
   --set-secrets "DATABASE_URL=$SECRET:$VERSION" \
   --command python --args=-m,jobs.sandbox_catalog_copy,export --quiet
 EXECUTE_STARTED=1

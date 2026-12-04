@@ -53,6 +53,8 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   not stop SET ROLE; pg_write_all_data included); it owns nothing and may not INSERT/UPDATE (any column)/
   DELETE/TRUNCATE any table, view, foreign table or materialized view, nor USAGE/UPDATE a sequence; no
   CREATE on the database or any schema; no EXECUTE on a SECURITY DEFINER function outside pg_catalog;
+  the grants made to it by name are, over the WHOLE instance (`pg_shdepend`) and privilege by privilege, CONNECT on
+  this database, USAGE on public and SELECT on public's tables, none grantable; it
   owns no function, type, schema, large object or other object (`pg_shdepend`, so ALTER FUNCTION ...
   SECURITY DEFINER is out of reach); may write no large object (an ACL, or `lo_compat_privileges` on); no
   per-role setting but `default_transaction_read_only=on`; holds no TRIGGER, REFERENCES (table or column)
@@ -62,7 +64,9 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   per-role or per-database `search_path` plus a look-alike view cannot blind it.
 * **Every session is READ ONLY**: `PGOPTIONS` carries `default_transaction_read_only=on` and
   `search_path=pg_catalog,pg_temp`, which outrank the role's and the database's own settings, and the check
-  above refuses a session where `transaction_read_only` is not on. That stops the dump's OWN sessions from
+  above refuses a session where either default or `transaction_read_only` is not on. Every `PG*` variable of the
+  environment is dropped first (`PGHOSTADDR` and `PGSERVICE` outrank the DSN).
+  That stops the dump's OWN sessions from
   writing rows, CREATE or ALTER. It is not a property of the credential: a client that connects with it
   can `BEGIN READ WRITE`, which is why the check refuses every privilege that could change state.
   **Accepted trade-off: `lo_create`.** A READ ONLY transaction still allows it on PG15 (measured;
@@ -73,6 +77,17 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   not part of this job. The sandbox side counts large objects in its audit (any owner: must be 0).
   NOTE: if prod's `public` schema still grants CREATE to PUBLIC (a pre-15 default carried by a restore),
   this refuses even the right role; the fix is a gated prod REVOKE, never a weaker check.
+* **One snapshot.** One session proves which database it is in, exports its snapshot and stays open; every read and
+  `pg_dump --snapshot` import it, which the server refuses in any other database. So nothing is dumped from a database
+  other than the checked one, and everything is one point in time.
+* **Schemas to leave out** are given when the run is armed (`SCHEMA_DUMP_EXCLUDE_SCHEMAS`: names, or `none`; the
+  manifest holds the list's sha256). Nothing dumped may depend on one, inherit across its border, or NAME it: a whole
+  word, any case, anywhere in the dump (an enum value, a path in a literal and a comment in a body too), and no `U&` name
+  or string, and no `E''` string with a character escape. What that cannot see: a name a function's body puts together
+  when it runs (concatenation, `chr()`, `format()` over parts, `decode()`, a name read from a row), or spells with an
+  escape in a plain string under its own `standard_conforming_strings = off`.
+* **The ledger floor** takes a row count of at least 1 and a real time for each ledger there is, and a ledger that is a
+  view, or whose `applied_at` has no time zone, stops the dump.
 * These are a COARSE line-based filter. `dump_prod_schema.sh check <schema.sql> <ledgers.sql>` runs only
   them; the authoritative offline check is `python -m jobs.sandbox_schema_apply check` (below).
 * **The first dump gets a human read before its upload is approved** (controller + the owner).
@@ -121,7 +136,8 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   SA: `objectViewer` on the drop, that one secret.
 * Refuses unless: the role passes the check above; the dump's `pg_dump_version` major equals this
   server's; the database is **empty** (no table in any non-system schema, read from `pg_class`); every
-  `CREATE EXTENSION` in the dump names an extension the admin already installed.
+  `CREATE EXTENSION` in the dump names an extension the admin already installed, but for pg_dump's one line
+  for `pg_stat_statements`, which is left out and named in the result (`skipped`); any other form of it is refused.
 * Re-checks the manifest (format 2), sha256 per file, and every statement with **PostgreSQL's own
   parser** (`pglast` 7.22 = the PostgreSQL 17 parser, imported lazily by this job only). The allowlist
   is over parse-tree node types with their fields checked: pg_dump's exact preamble SETs only (the
