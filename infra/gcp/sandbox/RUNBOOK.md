@@ -530,6 +530,18 @@ role_job(){ # create|retire|drop
    confirm the dump creates no schema besides `public` (none known today); any other schema is
    created by the admin first, with USAGE, CREATE granted on it, or the apply fails and rolls back.
    **Check:** `DONE create`.
+   **Before the FIRST real apply (own go, reads only):** the apply refuses a database that holds a function or operator
+   outside `pg_catalog`, or a cast, that a migration's CHECK function could pick instead of a built-in (extension members
+   aside). Ask the empty database now, with the apply's own query, so a leftover is found before a dump is blamed for it:
+```bash
+STAND_INS="$(python3 -c 'from jobs.sandbox_schema_functions import _STAND_INS_SQL as q; print(q)')"
+gcloud --project "$SANDBOX_PROJECT" run jobs deploy sandbox-stand-ins --image "$PG_IMG" $VPC_FLAGS \
+  --service-account "sa-sandbox-ops@$SANDBOX_PROJECT.iam.gserviceaccount.com" --set-secrets DATABASE_URL=DATABASE_URL:latest \
+  --command bash --args="^@@^-c@@set -e; export PGOPTIONS='-c default_transaction_read_only=on -c search_path=pg_catalog,pg_temp'; found=\$(psql \"\$DATABASE_URL\" -X -v ON_ERROR_STOP=1 -At -c \"\$1\"); echo \"STAND_INS [\$found]\"; test -z \"\$found\"@@stand_ins@@$STAND_INS" --task-timeout 300s
+gcloud --project "$SANDBOX_PROJECT" run jobs execute sandbox-stand-ins --region us-west1 --wait
+gcloud --project "$SANDBOX_PROJECT" run jobs delete sandbox-stand-ins --region us-west1 --quiet
+```
+   **Check:** exit 0 and `STAND_INS []` (no rows). Anything it lists is explained, and removed or reviewed, first.
 2. **Apply (own go):** on `$BE_IMG` as `sa-catalog-import`, with the full web profile as env (the
    sandbox guard runs first) plus `SANDBOX_SCHEMA_GCS_URI`, and the APPLY role's DSN mounted as
    `DATABASE_URL` (`secrets/schema-apply.list`). It refuses unless the database is empty and the
