@@ -405,15 +405,35 @@ def _sql_endings(sql_set: str, sql: str) -> List[Tuple[str, str]]:
 
 
 #: SQL that ends rows on a database that is never production, with the guard that makes it so (pinned below).
-STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_PURCHASES")}
+#: Its Reap statement is NOT here: it carries the proof itself, and is judged below like any other.
+STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_A2A_LIVE")}
 
 
 def test_the_staging_scrub_is_staging_only():
-    # It refuses every live Reap row (`staging_preflight_scrub`) of a restored copy of production, and its
-    # target check aborts unless PIVOTA_ENV is staging and the host is the job env's EXPECTED_DB_PRIVATE_HOST.
+    # It ends the live rows (`staging_preflight_scrub`) of a restored copy of production that carry no sign of a
+    # dispatch, and its target check aborts unless PIVOTA_ENV is staging and the host is the job env's
+    # EXPECTED_DB_PRIVATE_HOST.
     source = (REPO / "scripts/ops/reap_staging_preflight.py").read_text(encoding="utf-8")
     assert 'EXPECTED_ENV = "staging"' in source and 'EXPECTED_HOST_ENV = "EXPECTED_DB_PRIVATE_HOST"' in source
     assert "THE TARGET CHECK RUNS FIRST AND ABORTS" in source
+    # The A2A one still needs the rail's own proof that no money moved, staging or not (the rail is read off the
+    # file's name there, so the check below would judge it as a Reap statement).
+    a2a = source[source.index("_SCRUB_A2A_LIVE = ("):source.index("_SCRUB_A2A_CONTACT = (")]
+    for predicate in NO_EVIDENCE["a2a"]["awaiting_authorization"]:
+        assert predicate in a2a, predicate
+    assert "'paying'" not in a2a
+    # Its Reap statement is judged below with 'quoting' taken as pre-dispatch, which the rail itself does not grant a
+    # 'quoting' row without version-1 tracking, nor one parked because its checkout may exist. Read from the rail:
+    # the codes it parks under, and its own quoting clause (tests/test_reap_staging_preflight_postgres.py runs the
+    # statement against both on Postgres).
+    import db.reap_agentic_ledger as reap_ledger
+
+    reap = source[source.index("_SCRUB_PURCHASES = ("):source.index("_SCRUB_ENROLLMENTS = (")]
+    service = (REPO / "services/reap_agentic_purchase.py").read_text(encoding="utf-8")
+    codes = re.findall(r'^CHECKOUT_(?:DISPATCH_UNRESOLVED|CREATED_HOSTED_URL_REFUSED) = "(\w+)"$', service, re.M)
+    assert len(codes) == 2 and all(f"'{code}'" in reap for code in codes), codes
+    assert "NOT (state = 'quoting' AND COALESCE(dispatch_tracking_version,0) <> 1)" in reap_ledger._FAIL_EXHAUSTED_SQL
+    assert "state NOT IN ('quoting', 'awaiting_approval')" in reap and "dispatch_tracking_version = 1" in reap
 
 
 def test_every_sql_ending_is_pre_dispatch_or_proves_no_dispatch_evidence():

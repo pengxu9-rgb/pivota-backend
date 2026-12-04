@@ -700,6 +700,12 @@ print the URL. A staging worker pointed at prod's URL would bring the poaching h
 
 ### Staging pre-flight (MANDATORY before `REAP_AGENTIC_ENABLED=1` on staging, and after EVERY staging restore)
 
+> **THE OWNER DECIDES `scrub --apply`, EVERY TIME.** Not the operator, not the session running it, not the PR
+> that changed it. It empties staging of buyer data in about 140 tables: orders, checkouts, accounts, logins,
+> reviews, webhooks, clicks and the gateway's own tables, **staging's own test data included**, and it ends
+> every live purchase, queue entry, login and token of the kinds listed below. Show the owner the dry run
+> (`scrub`) first. It cannot be undone without another restore.
+
 **Re-run it after every restore of the staging database.** A restore brings back whatever was
 live in production at that moment — purchases mid-payment, buyers' emails and addresses, live Reap
 approval links — and the poller, if armed, claims them on its next tick. A CLEAR from before the
@@ -707,52 +713,179 @@ restore says nothing about the database after it. (Only claiming rows created af
 timestamp would make this structural; that is not built — it needs a claim-SQL change in both
 dialects — so the census after each restore is the control.)
 
+**It covers every buyer, not only Reap's.** The program carries a registry of every table and column of this
+database (the backend's and the gateway's). Columns that can hold a buyer's contact, card display data, page
+links, request fingerprints, secrets, health or preference data, or free text or JSON with any of them in it,
+are marked; each marked column is counted. Which columns are marked is a judgement somebody made, and a wrong
+one is a miss: what cannot be missed silently is a NEW table or column, because the live catalog is compared
+with the registry and an unlisted one is a STOP. A PR that adds a table or column adds its line
+(`tests/test_reap_staging_preflight_registry.py` fails until it does, and prints the line to paste).
+
 Both steps are ONE program, `scripts/ops/reap_staging_preflight.py`, run as a one-off Cloud Run job
 in the **staging** project. The database is on a private VPC address; `run_oneoff_job.sh` is the
-way in, and it is run inline (`-c "$(cat …)"`) because the program need not be in any deployed
-image yet.
+way in. It is run inline because the program need not be in any deployed image yet, and through
+`pack_inline_program.py` because with its registry it is too long for one plain argument.
 
 > **`run_oneoff_job.sh` DEFAULTS TO PRODUCTION** — `PROJECT=pivota-prod`, prod's `DATABASE_URL`,
 > `PIVOTA_ENV=production`. The staging block below is not optional, and the program does not trust
 > it: before it reads or writes a single Reap row it ABORTS (exit 2) unless `PIVOTA_ENV` is
-> exactly `staging` (no surrounding whitespace, no other case), the job env's `EXPECTED_DB_NAME` is
-> exactly `pivota` and its `EXPECTED_DB_PRIVATE_HOST` is an IP address in normalized text (staging's
-> `<staging-sql-private-ip>`; the repo is public, so the program does not hold it), the `DATABASE_URL`
-> names ONE host, exactly that address, with no `host` / `hostaddr` / `service` query parameter, and
-> the server's `current_database()` is exactly `pivota`. It then connects with that host passed
-> explicitly, so nothing in the URL can redirect it. Any doubt — an unset target or an unreadable
-> identity included — is an abort. The target is mounted by secret NAME, never typed: run in prod's
-> project by mistake, it mounts prod's `EXPECTED_DB_NAME` (not `pivota`) and prod's `PIVOTA_ENV`, and
-> either aborts.
+> exactly `staging` (no surrounding whitespace, no other case); the job env's `EXPECTED_DB_NAME` is exactly
+> `pivota` and its `EXPECTED_DB_PRIVATE_HOST` is an IP address in normalized text (staging's
+> `<staging-sql-private-ip>`: the repo is public, so the program does not hold it); the `DATABASE_URL` names
+> ONE host, exactly that address, the database `pivota`, and no query parameter but `sslmode`; the
+> platform's METADATA SERVER answers that this job runs in the staging project; and the DATABASE SERVER
+> answers `current_database()` = `pivota` (never `pivota_<digits>`, the form of production's live
+> database), has the role `pivota_env_staging`, and is not a replica. The name alone proves nothing:
+> production's instance still has an old database named `pivota`. No answer from the metadata server is an
+> abort too, so the program runs in a job of the staging project and nowhere else. It then connects with
+> each part passed by name, never the URL, so nothing else in it can redirect the connection or change its
+> `search_path`. Any doubt — an unset target or an unreadable identity included — is an abort. The target is
+> mounted by secret NAME, never typed. Run in prod's project by mistake (`PIVOTA_ENV=staging` still comes from
+> `ENV_VARS`, so it does not stop it), three checks do: prod's `EXPECTED_DB_NAME` is not `pivota`, the URL's
+> host and database must equal the mounted ones, and the metadata server answers a project that is not
+> `pivota-staging`. Nothing from the URL or the environment is ever
+> printed: the host is named by the setting it matched.
+
+**The marker role, once, before the first run.** Nothing on staging's database server tells it apart from
+production's today: same engine, instance name, login and database name. The program therefore requires a
+role that only staging has, and aborts until it exists. Creating it is a WRITE to staging: its own go, through
+the controller, by a login with CREATEROLE, and NEVER on production:
+
+```
+CREATE ROLE pivota_env_staging NOLOGIN;
+```
+
+A role belongs to the server, not to a database: a restored dump cannot bring it, `--wipe` cannot lose it, and
+any login can see it. Restoring another environment's INSTANCE backup onto staging takes it away, and the
+program aborts until someone has looked and created it again. Restoring staging's instance backup onto
+production would carry it there: do not, and drop it first if it must be done.
 
 Read the `DATABASE_URL` secretKeyRef off the staging worker rather than trusting the name below:
 
 ```
 PROJECT=pivota-staging \
-ENV_VARS=PIVOTA_ENV=staging,DB_STATEMENT_TIMEOUT_SECONDS=30,DB_COMMAND_TIMEOUT_SECONDS=600 \
+ENV_VARS=PIVOTA_ENV=staging \
+TASK_TIMEOUT=3600s \
 SECRETS=DATABASE_URL=<staging worker's DATABASE_URL secret>:latest,EXPECTED_DB_PRIVATE_HOST=EXPECTED_DB_PRIVATE_HOST:latest,EXPECTED_DB_NAME=EXPECTED_DB_NAME:latest \
-  scripts/ops/run_oneoff_job.sh -c "$(cat scripts/ops/reap_staging_preflight.py)" census
+  scripts/ops/run_oneoff_job.sh -c "$(python3 scripts/ops/pack_inline_program.py scripts/ops/reap_staging_preflight.py)" census
 ```
 
-**a. Count** — `census`. Read-only (the session is `READ ONLY`). Prints the host, database name and
-counts only: non-terminal purchases by state (with how many carry an email and an approval link)
-and pending/active enrollments. **The exit code is the verdict:** 0 = CLEAR, 3 = STOP (live rows),
-2 = ABORT (not staging, or bad arguments). A non-zero exit from the runner can also be a failed
-job — read its output before concluding anything.
+The packer prints the sha256 of the file it packed, local edits included: compare it with the reviewed
+commit's before running. The program sets its own timeouts (statement 300 s, lock wait 10 s, idle in a
+transaction 120 s); the app's `DB_*_TIMEOUT_SECONDS` are not read. Run it as the role that owns the tables:
+it locks them and refreshes their statistics.
 
-**b. Scrub, or STOP.** Either stop here, or — with the rail owner's explicit go, announced before
-it runs — run the SAME block with `scrub` (a dry run: the census plus what would change, writes
-nothing), then `scrub --apply`. `--apply` runs BOTH updates in ONE transaction, so either every
-live row is scrubbed or none is:
+**a. Count** — `census`. Read-only (the session is `READ ONLY`), in ONE snapshot. Prints the host, the
+database, table and column names, plain state words and counts, never another value. **The exit code is the
+verdict:** 0 = CLEAR, 3 = STOP, 2 = ABORT. A non-zero exit from the runner can also be a failed job: read its
+output before concluding anything. Every reason for a STOP has its own line:
 
-* purchases not in a terminal state -> `refused`, `last_error_code = 'staging_preflight_scrub'`,
-  with `buyer_email`, `shipping_address`, `offer_code`, **`hosted_url`, `hosted_url_expires_at`**
-  (a restored row's link is a live Reap approval URL for a real production checkout), the claim
-  and `next_poll_at` nulled, and `terminal_at` stamped — the terminal transition's own scrub;
-* `pending`/`active` enrollments -> `dead`, with their `hosted_url` and expiry nulled.
+| line | what it is | what settles it |
+|---|---|---|
+| `non-terminal purchase`, `live enrollment`, `live a2a purchase`, `pending purchase event`, `undelivered ...`, `order sync job`, `review invitation`, `booking notification` | a row a worker would act on by itself, and that belongs to nothing that is held | `scrub --apply` |
+| `open ...`, `unused ...` | a shopper's login, sign-in code, password reset, shop link, save challenge, mandate or payment token that still works | `scrub --apply` |
+| `buyer data <table>.<column>` | a value in a marked column | `scrub --apply` |
+| `STALE statistics of <table>` | the planner's statistics (of a column, an index, or extended ones) quote a value that no row has any more | `scrub --apply` (it runs ANALYZE) |
+| `HELD <table>.<column>` | a value this program must not change; the line says why | **nothing here**: a person decides (below) |
+| `HELD <table> rows in state ...` | rows whose payment is not known to be over, and every row that belongs to one | the rail's or the provider's own answer, or an operator close with evidence |
+| `UNKNOWN table` / `column` | not in the registry | a PR that classifies it; until then `--apply` writes nothing |
+| `MISSING table` | a rail table is not there | wrong or empty database |
+| `UNREADABLE` | a table that could not be counted, row security included | fix the grant or the query; `--apply` writes nothing |
+| `NOT COVERED database` / `large objects` | a leftover database on the server, by name and size (`restore_to_cloudsql.sh --new-db` leaves `pivota_<stamp>` ones): possibly a whole second copy; or a large object | the owner decides: drop it, or name it as known in a reviewed PR |
 
-It prints the two row counts and re-runs the census; exit 0 means CLEAR. Never point it at
-production — and if you do, it aborts.
+CLEAR means exactly: no row of the kinds in that table, no value in a marked column, every table and column
+recognised. It is not a claim about kinds of work the program does not list (inbound-only states, catalog and
+merchant jobs).
+
+Every error, on every path, is ONE fixed line: the step, the error's type, and one of `nothing was written`,
+`the scrub COMMITTED, what came after it did not finish: run census`, or `UNKNOWN whether it committed: run
+census` (the connection was lost, or the job stopped, while the COMMIT was on its way). Never a traceback, a
+server message, or a value.
+
+**b. Scrub, or STOP.** Either stop here, or — with the owner's explicit go, announced before it runs — run
+the SAME block with `scrub` (a dry run: the census plus what would change, writes nothing), then
+`scrub --apply`. Everything is in ONE transaction. It first locks every table it knows, so nobody else can
+write the ones it changes or the ones a hold reads, or alter the shape of any; a lock it cannot get in 10 s is an
+abort. It reads the catalog and finds the held rows under the locks. Before COMMIT it reads every held row again
+and the catalog again, and any difference writes nothing: a held row that moved or changed (a trigger, a rule, a
+cascade) is a refusal, not a write. (A table created in the
+moment between that last read and COMMIT is not seen by it: the scrub commits, and the count after it ends
+in UNKNOWN, exit 3.) Every table but the three rail tables is written by ONE update. It then:
+
+* Reap purchases before any dispatch, with no evidence of one: a subset of what the rail's own sweeps would
+  end (`quoting` and `awaiting_approval` need version-1 tracking, and a row parked as
+  `checkout_dispatch_unresolved` or `checkout_created_hosted_url_refused` is held whatever its state) ->
+  `refused`, `last_error_code = 'staging_preflight_scrub'`, with `buyer_email`, `shipping_address`,
+  `offer_code`, **`hosted_url`, `hosted_url_expires_at`** (a restored row's link is a live Reap approval URL
+  for a real production checkout), the claim and `next_poll_at` nulled, and `terminal_at` stamped;
+* `pending`/`active` Reap enrollments -> `dead`, with their `hosted_url` and expiry nulled;
+* A2A purchases before any money -> `expired`, the four states and the two exclusions of the rail's own
+  expiry sweep;
+* purchases of either rail where money may be moving: **only** the email and address are cleared. Reap:
+  `processing`, a dispatch key, a checkout or order id, a dispatch on record, an approval without the
+  no-dispatch proof, a `quoting` row without version-1 tracking, either of the two park codes. A2A: `paying`, a
+  pending write, a seen money result. The rest is HELD: the purchase's hosted approval link, and its enrollment,
+  which stays `active` with **its own hosted link and the card's last 4**. Both links are live at Reap: **do not
+  arm a poller while one is there**;
+* pending purchase events, webhook deliveries (agent, merchant, outbox), order sync jobs, review invitations
+  and booking notifications -> ended, never delivered empty. Any status word that is not a known end counts
+  as pending;
+* shop links, shopper sessions, login codes, sign-in tokens, mandates and unused payment tokens -> ended;
+* nothing of a row that is HELD, nor of anything linked to one, followed **both ways** to the end: a held payment,
+  session, refund or dispute holds the order it names, and a held order holds every row that names it (every
+  `order_id` column, the quote it consumed or claimed, its sessions, decisions, attribution, review links, sync jobs
+  and events; a `quote_id`, `payment_id`, `intent_id` or `checkout_id` column is followed the same way). Likewise a
+  refund behind a due retry, the auth decisions of a live card, the buyer reference and identity link of a moving
+  purchase, a held checkout's tokens, a session an outbox row of a held order names, a held purchase's enrollment
+  and every other enrollment of the same buyer (the rail finds the active one by `buyer_ref`), its parent, events,
+  webhooks and merchant blocks. **This is the normal state of every ACP capture**: the order id is written on the session before the
+  charge, while the order still says `pending`. A row that names a table this database does not have is held
+  too. (What only a payload names cannot be followed: a merchant webhook and a Stripe event of a held order are
+  judged by their own status.);
+* every other marked column -> NULL, or `'{}'` / `''` where the column is NOT NULL, or `scrubbed:<hash of the id>` where it
+  is also unique (both read from the live catalog). Where a CHECK needs a value, the registry says which.
+  Tables shared with staff (`auth_identities` and its two neighbours, `users`, `password_reset_tokens`): only
+  rows that are not clearly staff's.
+
+After COMMIT it runs ANALYZE on those tables (the old values are also in the planner's statistics) and counts
+again; exit 0 means CLEAR. No row is ever deleted, and no trigger is disabled. Never point it at production —
+and if you do, it aborts.
+
+**HELD values stay, and the exit code stays 3.** Request keys (`reap_agentic_purchase_keys`, whose
+`request_hash` is an unsalted hash of a request that includes the email and address, and the three
+`*idempotency_keys` tables) are what stops a second purchase; the rows of the first are never deleted.
+`commerce_kv` is the gateway's money ledger: orders, idempotency, quote claims and confirmations.
+`a2a_rail_manual_resolution_audit` and `reap_checkout_dispatch_events` refuse a write by trigger; the other
+audits (`employee_audit_logs` copies whole rows, reviews included), the consents, the hash-chained logs and
+`funnel_events` are append-only by rule. Orders, payments, transactions, checkouts, refunds, returns, disputes,
+deposits, issued cards, payment-provider events and shop completions whose end is not recorded are held whole,
+email included: a status word that is not a known end counts as not over.
+A staging database that holds any of them still holds data from buyers (its own test purchases write keys too,
+which the program cannot tell apart), so it will rarely be CLEAR. Whether to use it anyway, or not to restore
+those tables at all, is the owner's decision, not this program's.
+
+**What it cannot see:** a link that is only inside a payload (a merchant webhook's or a payment-provider event's
+order), other databases on the instance, other projects' and environments' copies, backups and
+point-in-time recovery, dump files in the bucket, Cloud Logging, `pg_stat_statements` texts, and dead row
+versions in tables and indexes until Postgres vacuums them.
+
+**What it does not count, on purpose.** Opaque ids Pivota mints (member, buyer, account and session ids). Public
+reviews crawled from brand sites, with their authors' public names (`external_product_seeds.seed_data`,
+`catalog_products.product_payload`, `pdp_identity_listing`, `external_seed_corrections`, `seed_data_proposals`):
+product data, not Pivota's buyers. What a merchant or an employee pasted into a product page
+(`pdp_module_versions.payload`, `merchant_pdp_contributions`), and audit reports about brands. The gateway's
+knowledge caches keyed on what a shopper typed (`aurora_dupe_kb`, `aurora_product_intel_kb`,
+`aurora_travel_context_kb`) ARE counted, and HELD: their key cannot be cleared.
+
+**What can stop it for good, if staging's schema drifts from this repo's** (it then aborts, named, with nothing
+written): a trigger that is not BEFORE ROW, or a rule, on a table it writes (`REFUSES trigger|rule <table>.<name>`;
+the repo's own triggers are all BEFORE ROW `updated_at` ones or append-only guards on tables it never writes); a
+column a hold or a live-row rule reads and staging does not have (`UNREADABLE column <table>.<column>`); a NOT NULL
+marked column under an expression unique index or an exclusion constraint, or with a
+CHECK that refuses an empty value; a NOT NULL `char(n)` marked column, which stays STALE. ANALYZE also leaves
+an EMPTY table's old statistics alone, so a table whose last row was deleted stays STALE until it has a row
+again. The repo's schema has
+none of these (a test lists every CHECK on a marked column). The fix is a mark that says what to write.
 
 **c. Sandbox only.** `REAP_API_BASE_URL` must be exactly one of `https://sandbox.api.reap.global`,
 `https://sg.sandbox.api.reap.global` (verified live for cart-link quotes 2026-09-28; the SG demo
