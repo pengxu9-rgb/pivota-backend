@@ -90,7 +90,12 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   view, or whose `applied_at` has no time zone, stops the dump.
 * These are a COARSE line-based filter. `dump_prod_schema.sh check <schema.sql> <ledgers.sql>` runs only
   them; the authoritative offline check is `python -m jobs.sandbox_schema_apply check` (below).
-* **The first dump gets a human read before its upload is approved** (controller + the owner).
+* **The first dump gets a human read before it reaches the sandbox** (controller + the owner). It is written to the
+  HOLD, a bucket in prod that only prod's project Owners read (`infra/gcp/sandbox/setup_schema_hold.sh`), never to the
+  drop, which is in the sandbox project. `schema_hold_promote.sh fetch` downloads it and checks it for the read;
+  `schema_hold_promote.sh promote`, given the two sha256 the reader approved, uploads exactly those bytes to the drop,
+  create-only, the manifest last (RUNBOOK 10a-hold, 10a-prod). `schema_dump_prod.sh` takes `hold` or `drop` with no
+  default; the first run is `hold`.
 
 ## 10a-sandbox: `jobs/sandbox_schema_apply.py`
 

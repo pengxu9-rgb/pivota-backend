@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Prod's SCHEMA (no rows) plus its two migration ledgers, into the sandbox drop. Q15, runbook 10a (prod half).
+# Prod's SCHEMA (no rows) plus its two migration ledgers, into the sandbox drop or prod's hold. Q15, runbook 10a (prod half).
 #
 # Runs IN PROD as a gated one-off Cloud Run job (VPC egress to the private Cloud SQL), on an image that has
 # pg_dump/psql matching the server's major version, coreutils `timeout` and curl, e.g. FROM postgres:17 +
 # curl. The backend image has neither. The checks below are a COARSE first
 # filter (line-based, no SQL parser). The authoritative check is the sandbox half's parser,
 # jobs/sandbox_schema_apply.py, also offline: `python -m jobs.sandbox_schema_apply check <schema.sql>
-# <ledgers.sql>` (the human read of the first dump runs it). The FIRST dump also gets a human read before its upload is
-# approved (controller + the owner).
+# <ledgers.sql>` (the human read of the first dump runs it). The FIRST dump also gets a human read before it reaches the
+# sandbox (controller + the owner): it is written to the HOLD, a bucket in prod that only prod's owners read, and
+# infra/gcp/sandbox/schema_hold_promote.sh copies exactly the files that were read into the drop. This script writes to
+# one of the two and never reads either.
 #
 # Env:
 #   PIVOTA_ENV=production         required: this script runs nowhere else
 #   DATABASE_URL                  prod's (from its secret): postgresql://user[:password]@<ip-or-host>[:port]/db[?sslmode=...]
 #                                 Never on argv: split into PG* env vars and a 0600 passfile.
-#   SANDBOX_SCHEMA_GCS_URI        gs://pivota-sandbox-catalog-drop/<prefix> (the bucket is pinned)
+#   SANDBOX_SCHEMA_GCS_URI        gs://pivota-sandbox-catalog-drop/<prefix>, the sandbox's drop, or
+#                                 gs://pivota-prod-sandbox-schema-hold/<prefix>, prod's hold (both buckets are pinned)
 #   STAMP                         optional, YYYYmmddTHHMMZ (default: now, UTC)
 #   SCHEMA_DUMP_EXPECT_DATABASE   the live database:owner (the app's login), given when the run is armed (in no file)
 #   SCHEMA_DUMP_LEDGER_FLOOR      schema_migrations=<rows>@<newest UTC>;startup_sql_migrations=... : never older than this
@@ -54,6 +57,7 @@
 set -euo pipefail
 
 SANDBOX_DROP_BUCKET="pivota-sandbox-catalog-drop"   # == config.sandbox_identity.SANDBOX_DROP_BUCKET (tested)
+SCHEMA_HOLD_BUCKET="pivota-prod-sandbox-schema-hold"  # == infra/gcp/sandbox/config.sh HOLD_BUCKET (tested): in prod, owners read
 
 die() { echo "dump_prod_schema REFUSED: $1" >&2; exit "${2:-2}"; }  # $1 = the message, $2 = the exit code
 
@@ -113,13 +117,16 @@ DEADLINE="${SCHEMA_DUMP_DEADLINE_SECONDS:-600}"
 [[ "$LOCK_WAIT" =~ ^[0-9]+(ms|s)$ ]] || die "SCHEMA_DUMP_LOCK_WAIT must look like 10s or 500ms"
 [[ "$DEADLINE" =~ ^[0-9]+$ ]] || die "SCHEMA_DUMP_DEADLINE_SECONDS must be a whole number"
 if [ -n "${SCHEMA_DUMP_LOCAL_OUT_DIR:-}" ]; then
-  MODE=local
+  MODE=local; WHERE=local
 else
-  MODE=gcs
   URI="${SANDBOX_SCHEMA_GCS_URI:-}"
-  [[ "$URI" =~ ^gs://([a-z0-9._-]+)(/([A-Za-z0-9._/-]*))?$ ]] || die "SANDBOX_SCHEMA_GCS_URI must be gs://$SANDBOX_DROP_BUCKET/<prefix>"
+  [[ "$URI" =~ ^gs://([a-z0-9._-]+)(/([A-Za-z0-9._/-]*))?$ ]] || die "SANDBOX_SCHEMA_GCS_URI must be gs://$SANDBOX_DROP_BUCKET/<prefix> or gs://$SCHEMA_HOLD_BUCKET/<prefix>"
   BUCKET="${BASH_REMATCH[1]}"; PREFIX="${BASH_REMATCH[3]%/}"
-  [ "$BUCKET" = "$SANDBOX_DROP_BUCKET" ] || die "SANDBOX_SCHEMA_GCS_URI must name the sandbox drop bucket"
+  case "$BUCKET" in
+    "$SANDBOX_DROP_BUCKET") MODE=gcs; WHERE=drop ;;
+    "$SCHEMA_HOLD_BUCKET") MODE=gcs; WHERE=hold ;;
+    *) die "SANDBOX_SCHEMA_GCS_URI must name the sandbox drop bucket or prod's hold bucket" ;;
+  esac
   case "$PREFIX" in *..*) die "SANDBOX_SCHEMA_GCS_URI prefix may not contain '..'" ;; esac
 fi
 # WHICH DATABASE: the instance holds others, and a dump of one that is no longer live is complete, consistent
@@ -493,4 +500,7 @@ put() {  # put <local file> <object name relative to the prefix>
 put "$WORK/schema.sql.gz" "$STAMP/schema.sql.gz"
 put "$WORK/ledgers.sql.gz" "$STAMP/ledgers.sql.gz"
 put "$WORK/_MANIFEST.json" "$STAMP/_MANIFEST.json"
-echo "dump_prod_schema DONE stamp=$STAMP tables=$DUMPED live=$LIVE ledger_rows=$LEDGER_ROWS"
+echo "dump_prod_schema DONE stamp=$STAMP tables=$DUMPED live=$LIVE ledger_rows=$LEDGER_ROWS dest=$WHERE"
+if [ "$WHERE" = hold ]; then
+  echo "dump_prod_schema HELD in gs://$BUCKET/${PREFIX:+$PREFIX/}$STAMP/: nothing reaches the sandbox until it is read and promoted"
+fi

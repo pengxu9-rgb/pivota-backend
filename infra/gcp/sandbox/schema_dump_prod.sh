@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # RUNBOOK step 10a-prod: run the prod schema dump once, as a PROD one-off (controller + owner go).
 #
-#   infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas>            # dry run
-#   APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas>    # the gated run
+#   infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas> hold|drop          # dry run
+#   APPLY=1 infra/gcp/sandbox/schema_dump_prod.sh <dump image by digest> <database:owner> <ledger floor> <excluded schemas> hold|drop  # the gated run
+#
+# hold|drop says where the dump goes, and nothing else does. `hold` writes it to prod's hold bucket (RUNBOOK 10a-hold),
+# where it waits for its human read and reaches the sandbox only through schema_hold_promote.sh; the FIRST dump is
+# always `hold`. `drop` writes it straight to the sandbox's drop, for a run the controller and the owner have said needs
+# no read. There is no default: a missing or other word stops the run before any call.
 #
 # <database:owner> is the live database's name and the app's login, and <ledger floor> its migration ledgers' heads, both as
 # `python -m jobs.sandbox_source_identity read` printed them on the APP's own connection in the same slot (or the heads
@@ -24,7 +29,7 @@ PROD=pivota-prod
 SECRET=SANDBOX_SCHEMA_DUMP_DATABASE_URL
 DUMP_IMG="${1:-}"
 [[ "$DUMP_IMG" =~ ^us-west1-docker\.pkg\.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:[0-9a-f]{64}$ ]] \
-  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:<digest> <database:owner> <ledger floor> <excluded schemas>" >&2; exit 2; }
+  || { echo "usage: $0 us-west1-docker.pkg.dev/pivota-shared/pivota/sandbox-schema-dump@sha256:<digest> <database:owner> <ledger floor> <excluded schemas> hold|drop" >&2; exit 2; }
 EXPECT_DB="${2:-}"
 LEDGER_FLOOR="${3:-}"
 [[ "$EXPECT_DB" =~ ^[A-Za-z0-9_-]{1,63}:[A-Za-z0-9_.@-]{1,63}$ ]] \
@@ -36,7 +41,13 @@ FLOOR_ONE="(schema_migrations|startup_sql_migrations)=[1-9][0-9]{0,5}@$FLOOR_TIM
 EXCLUDE="${4:-}"
 [[ "$EXCLUDE" =~ ^[a-z_][a-z0-9_]{0,62}(\ [a-z_][a-z0-9_]{0,62})*$ ]] \
   || { echo "the fourth argument is the reviewed schemas to leave out, separated by one space, or the word none" >&2; exit 2; }
-say "schema dump in $PROD -> gs://$DROP_BUCKET/schema"
+case "${5:-}" in
+  hold) DEST="gs://$HOLD_BUCKET/schema" ;;
+  drop) DEST="gs://$DROP_BUCKET/schema" ;;
+  *) echo "the fifth argument is where the dump goes: hold (prod's hold, read before it reaches the sandbox; always the first run) or drop" >&2; exit 2 ;;
+esac
+[ "$#" -eq 5 ] || { echo "five arguments, no more: $0 <image> <database:owner> <ledger floor> <excluded schemas> hold|drop" >&2; exit 2; }
+say "schema dump in $PROD -> $DEST"
 if [ "$APPLY" = 1 ]; then   # every call below goes to pivota-prod, not the sandbox project
   echo "APPLY=1: changes WILL be made in project $PROD"
 else
@@ -70,7 +81,10 @@ run "$GCLOUD" secrets add-iam-policy-binding "$SECRET" --project "$PROD" \
 run "$GCLOUD" run jobs deploy sandbox-schema-dump --project "$PROD" --region "$REGION" --image "$DUMP_IMG" \
   --service-account "$PROD_EXPORT_SA" \
   --network default --subnet default --vpc-egress all-traffic --max-retries 0 --task-timeout 1800s \
-  --set-env-vars "PIVOTA_ENV=production,SANDBOX_SCHEMA_GCS_URI=gs://$DROP_BUCKET/schema,SCHEMA_DUMP_EXPECT_DATABASE=$EXPECT_DB,SCHEMA_DUMP_LEDGER_FLOOR=$LEDGER_FLOOR,SCHEMA_DUMP_EXCLUDE_SCHEMAS=$EXCLUDE" \
+  --set-env-vars "PIVOTA_ENV=production,SANDBOX_SCHEMA_GCS_URI=$DEST,SCHEMA_DUMP_EXPECT_DATABASE=$EXPECT_DB,SCHEMA_DUMP_LEDGER_FLOOR=$LEDGER_FLOOR,SCHEMA_DUMP_EXCLUDE_SCHEMAS=$EXCLUDE" \
   --set-secrets "DATABASE_URL=$SECRET:latest" --quiet
 run "$GCLOUD" run jobs execute sandbox-schema-dump --project "$PROD" --region "$REGION" --wait
-echo "  dump executed; the EXIT trap now removes the grant"
+echo "  dump executed into $DEST; the EXIT trap now removes the grant"
+if [ "$5" = hold ]; then
+  echo "  HELD: nothing reaches the sandbox until infra/gcp/sandbox/schema_hold_promote.sh fetch, the human read, and promote"
+fi

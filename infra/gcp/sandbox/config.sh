@@ -149,6 +149,11 @@ if [ -n "${DROP_BUCKET:-}" ] && [ "$DROP_BUCKET" != "$_sbx_drop" ]; then
 fi
 DROP_BUCKET="$_sbx_drop"; unset _sbx_drop
 PROD_EXPORT_SA="sa-sandbox-export@pivota-prod.iam.gserviceaccount.com"
+# The schema dump's HOLD (RUNBOOK 10a-hold): a bucket IN PROD, where a dump waits for its human read before
+# schema_hold_promote.sh copies the files that were read into the drop. Only pivota-prod's project Owners read it;
+# the dump job may only create in it. Pinned, like the drop (== scripts/sandbox/dump_prod_schema.sh, tested), and
+# setup_schema_hold.sh checks its project NUMBER before changing anything.
+HOLD_BUCKET="pivota-prod-sandbox-schema-hold"
 
 # Service accounts, one per workload, so each secret can be granted to exactly who reads it.
 SA_GATEWAY="sa-gateway@${SANDBOX_PROJECT}.iam.gserviceaccount.com"
