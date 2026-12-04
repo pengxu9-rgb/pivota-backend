@@ -532,3 +532,11 @@ def test_a_row_finished_only_by_the_failed_rules_does_not_clear_a_reference(rule
     assert gate.execution_finished(row)  # the row itself counts as ended...
     with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
         evaluate(jobs=stale_reference_jobs(), executions=[execution("example-done"), row])  # ...the reference stays
+
+
+@pytest.mark.parametrize("value", ["garbage", True, {"a": 1}, "2026-01-02 07:00:00"])
+def test_an_unreadable_completion_time_does_not_clear_a_reference(value):
+    row = named(execution(CRON), CRON + "-x")
+    row["status"]["completionTime"] = value
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), executions=[execution("example-done"), row])

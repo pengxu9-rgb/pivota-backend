@@ -209,7 +209,7 @@ def running_executions(executions: list, jobs: dict, per_job: dict,
     for e in later:
         metadata = e.get("metadata") or {}
         job_label, exec_name = metadata.get("labels", {}).get("run.googleapis.com/job"), metadata.get("name")
-        if job_label and exec_name and (e.get("status") or {}).get("completionTime"):
+        if job_label and exec_name and parse_time((e.get("status") or {}).get("completionTime")) is not None:
             ended_later.add((job_label, exec_name))
     running = []
     for name, job in jobs.items():
