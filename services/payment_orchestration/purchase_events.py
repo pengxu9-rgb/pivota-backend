@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from collections import Counter
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import db.agent_purchase_events as events_db
 import db.agent_purchase_ledger as purchases_db
@@ -85,7 +85,7 @@ async def detect(*, lookback_hours: int = 24, limit: int = 200) -> Dict[str, int
     candidates = []
     # Each rail's read on its own: one rail's table being unreadable must not silence the other rail's
     # events (nor, in the job, the hand-over of events already recorded).
-    for rail, read in (("reap", events_db.reap_candidates), ("a2a", events_db.a2a_candidates)):
+    for rail, read in (("reap", events_db.reap_candidates), ("a2a", _a2a_candidates)):
         try:
             candidates += await read(lookback_hours=lookback_hours, limit=limit)
         except Exception as exc:  # noqa: BLE001
@@ -100,6 +100,19 @@ async def detect(*, lookback_hours: int = 24, limit: int = 200) -> Dict[str, int
             outcome = "error"
         counts[outcome] += 1
     return dict(counts)
+
+
+async def _a2a_candidates(*, lookback_hours: int, limit: int) -> List[Dict[str, Any]]:
+    """The A2A rail's read. With the consent gate on, the purchases that wait for the card step's terms too; if THAT read fails,
+    the plain one: the agent of every other purchase is still told. Off, the plain one, as it always was. Each read is
+    a statement of its own (no transaction here, as everywhere in this module)."""
+    if purchase_consent.gate_on():
+        try:
+            return await events_db.a2a_candidates(lookback_hours=lookback_hours, limit=limit, card_consent_wait=True)
+        except Exception as exc:  # noqa: BLE001 - the other purchases' events go on
+            logger.warning("agent_purchase_events: a2a candidate read without the consent waits error_type=%s",
+                           type(exc).__name__)
+    return await events_db.a2a_candidates(lookback_hours=lookback_hours, limit=limit)
 
 
 async def _detect_one(parent: Dict[str, Any]) -> str:
@@ -128,6 +141,10 @@ async def _detect_one(parent: Dict[str, Any]) -> str:
         # or died in between. Telling the agent "act" with nowhere to send the buyer helps
         # nobody. Recorded as skipped `no_action`, which is re-checked every few minutes: the
         # rail can re-publish the page in this same state, and then the event goes out.
+        # But a purchase with no page YET is read again at the next run (30 s), not minutes later: it waits for the card
+        # step's terms, which were accepted before its event was written, and its page is on its way.
+        if parent.get("no_page") and rail_state == "needs_payment_method" and parent["rail"] == "a2a":
+            return "no_action"
         await _record_skip(parent, rail_state, state, event_type, "no_action")
         return "no_action"
     await events_db.record_event(

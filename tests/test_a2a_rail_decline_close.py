@@ -705,7 +705,8 @@ def test_nothing_outside_jobs_imports_the_close():
         rel = path.relative_to(_REPO).as_posix()
         if rel.startswith(("tests/", "jobs/", ".venv", "venv/")) or "/site-packages/" in rel:
             continue
-        if rel == "services/payment_orchestration/a2a_rail_decline_close.py":
+        if rel in ("services/payment_orchestration/a2a_rail_decline_close.py",
+                   "services/payment_orchestration/a2a_rail_held_wait_close.py"):  # the other close: the job only, as pinned there
             continue
         text = path.read_text("utf-8", errors="ignore")
         if re.search(r"^\s*(from|import)\s[^\n]*a2a_rail_decline_close", text, re.M):
@@ -725,15 +726,25 @@ _HOLDER_FENCED = {
     "_PARK_FOR_CARD_CHOICE_SQL", "_END_CARD_CHOICE_WAIT_SQL",
     # The new card from the card choice (migration 301): the held binding row, its own card, once.
     "_CONFIRM_NEW_CARD_SQL",
+    # The card-consent wait: the held pageless `needs_payment_method` row; the page only over its own pending write.
+    "_MARK_BINDING_WITH_CONSENT_SQL", "_STORE_BINDING_PAGE_SQL", "_RELEASE_REFUSED_BINDING_SQL",
+    # The token request and the new card's page with the consent gate on: the held `quoting` row, its approval consent.
+    "_MARK_WITH_APPROVAL_CONSENT_SQL", "_END_WITHOUT_APPROVAL_CONSENT_SQL",
+    # A held consent wait's contact: the held pageless row, its own pending write, contact columns only.
+    "_CLEAR_HELD_WAIT_CONTACT_SQL",
 }
 _REVIEWED_UNFENCED = {
     "_OPERATOR_FAIL_HELD_CHECKOUT_SQL": "paying only, never a closed row",
     "_SUBMIT_SHIPPING_ADDRESS_SQL": "opened only",
     "_CONFIRM_CARD_CHOICE_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, the cards as read",
     "_REQUEST_NEW_CARD_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, a card list offered",
+    "_HOLD_CARD_CONSENT_WAIT_SQL": "changes nothing: a row lock on a pageless needs_payment_method row",
+    "_ACCEPT_CARD_CONSENT_SQL": "needs_payment_method without a page only; the deadline, and next_poll_at when unheld, nothing pending",
     "_CLAIM_SQL": "claimed_by IS NULL and a non-terminal state",
     "_REQUEUE_STALE_SQL": "claimed_by IS NOT NULL (a close NULLs it)",
+    "_CLOSE_HELD_WAIT_SQL": "a held consent wait only, by its exact code, times and pending write; nothing else on the row",
     "_EXPIRE_SQL": "pre-paying states only",
+    "_EXPIRE_WITH_CONSENT_SQL": "pre-paying states only (the same statement with one branch more)",
     "_PURGE_CONTACT_SQL": "contact columns only; a close NULLs them",
     "_FORGET_ORPHAN_TOKEN_SQL": "the orphan pass: list_orphan_tokens holds a close back 72 h",
 }
@@ -743,7 +754,7 @@ def test_every_ledger_update_of_a_purchase_is_fenced_or_reviewed():
     source = (_REPO / "db/a2a_rail_ledger.py").read_text("utf-8")
     found = {}
     for m in re.finditer(r'^(_[A-Z0-9_]+_SQL)\s*=\s*"""(.*?)"""', source, re.S | re.M):
-        if re.search(r"\bUPDATE\s+a2a_rail_purchases\b", m.group(2)):
+        if re.search(r"\bUPDATE\s+(?:(?:public|main)\.)?a2a_rail_purchases\b", m.group(2)):  # qualified too: a schema is no way round the review
             found[m.group(1)] = m.group(2)
     for name in _HOLDER_FENCED:
         assert re.search(r"claimed_by = :(holder|worker_id)", found[name]), name

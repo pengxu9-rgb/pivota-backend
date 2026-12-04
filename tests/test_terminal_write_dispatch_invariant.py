@@ -410,9 +410,9 @@ STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_PURCHASES")}
 
 def test_the_staging_scrub_is_staging_only():
     # It refuses every live Reap row (`staging_preflight_scrub`) of a restored copy of production, and its
-    # target check aborts unless PIVOTA_ENV is staging and the host is staging's private IP.
+    # target check aborts unless PIVOTA_ENV is staging and the host is the job env's EXPECTED_DB_PRIVATE_HOST.
     source = (REPO / "scripts/ops/reap_staging_preflight.py").read_text(encoding="utf-8")
-    assert 'EXPECTED_ENV = "staging"' in source and 'EXPECTED_HOST = "10.122.0.3"' in source
+    assert 'EXPECTED_ENV = "staging"' in source and 'EXPECTED_HOST_ENV = "EXPECTED_DB_PRIVATE_HOST"' in source
     assert "THE TARGET CHECK RUNS FIRST AND ABORTS" in source
 
 

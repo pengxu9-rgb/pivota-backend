@@ -87,6 +87,7 @@ _RUNNABLE_JOB_IDS = frozenset(
         "agent_purchase_events",   # idempotent: detection is unique per state, hand-over is claimed
         "a2a_rail_purchase_poll",  # idempotent: every step is claimed and every write is write-ahead
         "a2a_rail_contact_purge",  # idempotent: NULLs contact on rows past the age, nothing else
+        "login_otp_purge",  # idempotent: deletes tagged login codes past their expiry, nothing else
         "reap_agentic_purchase_poll",
     }
 )

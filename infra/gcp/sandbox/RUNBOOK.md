@@ -145,18 +145,22 @@ Creates the DB user and `pivota-db-password`, `DATABASE_URL`, `DATABASE_URL_NOVE
 `sandbox-pg`; mints the 18 internal keys inside the project (`PIVOTA_API_KEY` as `ak_test_<64 hex>`,
 the format the gateway's boot check and its MCP loopback require); creates `REAP_API_KEY` **empty**.
 
-The key is the Reap **sandbox** key that production frees when it moves to the real production
-key (Q1, decided). No second key is requested from Reap. Order:
-1. Production is confirmed working on the live key first. Until then, stop here: step 4's check
-   and every step from 11 on need the key, so they wait.
-2. Then **the owner only** types the key into a version, from the Reap sandbox dashboard, without
-   it touching a file, a chat or a log:
+The key is the Reap **sandbox** key (Q1, decided; order changed 2026-12-02 by the owner). No second
+key is requested from Reap. Order:
+1. **The owner only** types the key into a version now, from the Reap sandbox dashboard, without
+   it touching a file, a chat or a log. It does not wait for Reap's production key:
 ```bash
 gcloud --project "$SANDBOX_PROJECT" secrets versions add REAP_API_KEY --data-file=-
 # paste the key, press Enter, then Ctrl-D
 ```
-3. Then, as its own owner + controller go, the key's old version in `pivota-prod`'s `REAP_API_KEY`
-   is disabled, so production holds no usable copy. Disable it by its version number
+2. Then the check below. Until step 3 is done, the same sandbox key can also sit in
+   `pivota-prod` (and staging, if it is the same key); that is accepted (Q1).
+3. Later, when Reap's production key arrives: the owner adds it as a new version of
+   `pivota-prod`'s `REAP_API_KEY` (its own owner + controller go). Production is then
+   confirmed working on it (a deploy that reads the new version, then a Reap call that
+   succeeds) before anything is disabled. Only then, as its own owner + controller go, the
+   version in `pivota-prod`'s `REAP_API_KEY` that holds the sandbox key is disabled, so
+   production holds no usable copy. Disable it by its version number
    (`gcloud --project pivota-prod secrets versions list REAP_API_KEY` shows numbers and states;
    metadata only), never `latest`.
 
@@ -177,11 +181,14 @@ APPLY=1 infra/gcp/sandbox/bootstrap_sandbox.sh iam
 `verify_sandbox.sh iam`. In prod, staging and shared it reads the project policy AND, through
 Cloud Asset search, every resource-level policy (buckets, secrets, repos, ...). None may name a
 sandbox principal: its own service accounts, its service agents (`service-<N>@...`), its default
-Compute SA or its Cloud Build SA. The one allowance is `artifactregistry.reader` on the two image
-repos in pivota-shared. In the sandbox's own policy, nothing may be public, there is no
+Compute SA or its Cloud Build SA. The one allowance is `artifactregistry.reader` on the image repo
+`pivota` in pivota-shared, the only one there (`pivota-gateway` was never created; if
+`infra/gcp/setup_gateway_image_build_identity.sh` creates it later, it copies `pivota`'s readers,
+the sandbox's included, and reader there is allowed too). In the sandbox's own policy, nothing may be public, there is no
 project-wide secret access, no service account holds editor/owner (this phase removes the default
 Compute SA's automatic editor; Google's APIs agent `<N>@cloudservices` keeps its own by design),
-and no other project's service account appears. A failed or disabled Asset search FAILS the
+and no other project's service account appears. The project's own policy is judged by that
+project-policy check (with `SANDBOX_ALLOWED_OWNERS`), not again by the resource-level scan. A failed or disabled Asset search FAILS the
 check rather than passing it. Prerequisite: the Cloud Asset API must be usable for those scopes;
 enabling it anywhere in prod is its own controller step. Then `verify_sandbox.sh secrets`: each
 secret's policy is exactly secretAccessor for the service accounts its lists name
@@ -189,7 +196,7 @@ secret's policy is exactly secretAccessor for the service accounts its lists nam
 **Rollback:** delete the 6 SAs in the sandbox project (`gcloud --project "$SANDBOX_PROJECT" iam service-accounts delete <email> --quiet`),
 then remove their registry grants in pivota-shared:
 ```bash
-for repo in pivota pivota-gateway; do for m in $(gcloud artifacts repositories get-iam-policy $repo --location us-west1 --project pivota-shared --format=json | P="$SANDBOX_PROJECT" python3 -c 'import json,os,sys; p=os.environ["P"]; [print(m) for b in json.load(sys.stdin).get("bindings",[]) for m in b["members"] if m.endswith("@"+p+".iam.gserviceaccount.com") or "service-<SANDBOX_PROJECT_NUMBER>@serverless-robot-prod" in m]'); do
+for repo in pivota; do for m in $(gcloud artifacts repositories get-iam-policy $repo --location us-west1 --project pivota-shared --format=json | P="$SANDBOX_PROJECT" python3 -c 'import json,os,sys; p=os.environ["P"]; [print(m) for b in json.load(sys.stdin).get("bindings",[]) for m in b["members"] if m.endswith("@"+p+".iam.gserviceaccount.com") or "service-<SANDBOX_PROJECT_NUMBER>@serverless-robot-prod" in m]'); do
   gcloud artifacts repositories remove-iam-policy-binding $repo --location us-west1 --project pivota-shared --member="$m" --role=roles/artifactregistry.reader --quiet; done; done
 ```
 
@@ -551,6 +558,18 @@ role_job(){ # create|retire|drop
    confirm the dump creates no schema besides `public` (none known today); any other schema is
    created by the admin first, with USAGE, CREATE granted on it, or the apply fails and rolls back.
    **Check:** `DONE create`.
+   **Before the FIRST real apply (own go, reads only):** the apply refuses a database that holds a function or operator
+   outside `pg_catalog`, or a cast, that a migration's CHECK function could pick instead of a built-in (extension members
+   aside). Ask the empty database now, with the apply's own query, so a leftover is found before a dump is blamed for it:
+```bash
+STAND_INS="$(python3 -c 'from jobs.sandbox_schema_functions import _STAND_INS_SQL as q; print(q)')"
+gcloud --project "$SANDBOX_PROJECT" run jobs deploy sandbox-stand-ins --image "$PG_IMG" $VPC_FLAGS \
+  --service-account "sa-sandbox-ops@$SANDBOX_PROJECT.iam.gserviceaccount.com" --set-secrets DATABASE_URL=DATABASE_URL:latest \
+  --command bash --args="^@@^-c@@set -e; export PGOPTIONS='-c default_transaction_read_only=on -c search_path=pg_catalog,pg_temp'; found=\$(psql \"\$DATABASE_URL\" -X -v ON_ERROR_STOP=1 -At -c \"\$1\"); echo \"STAND_INS [\$found]\"; test -z \"\$found\"@@stand_ins@@$STAND_INS" --task-timeout 300s
+gcloud --project "$SANDBOX_PROJECT" run jobs execute sandbox-stand-ins --region us-west1 --wait
+gcloud --project "$SANDBOX_PROJECT" run jobs delete sandbox-stand-ins --region us-west1 --quiet
+```
+   **Check:** exit 0 and `STAND_INS []` (no rows). Anything it lists is explained, and removed or reviewed, first.
 2. **Apply (own go):** on `$BE_IMG` as `sa-catalog-import`, with the full web profile as env (the
    sandbox guard runs first) plus `SANDBOX_SCHEMA_GCS_URI`, and the APPLY role's DSN mounted as
    `DATABASE_URL` (`secrets/schema-apply.list`). It refuses unless the database is empty and the
@@ -835,13 +854,16 @@ The prod-side export job adds well under 1/month to pivota-prod.
 
 ## Open questions
 
-**Q1. Reap key: decided (2026-11-26, the owner).** The sandbox reuses the Reap sandbox key that
-production frees when it moves to the real production key. No second key is requested from Reap.
-- **Order** (step 4): the key moves only after production is confirmed working on the live key.
-  The owner pastes it into the sandbox's `REAP_API_KEY` by hand. Then, on its own owner +
-  controller go, its version in `pivota-prod`'s Secret Manager is disabled by number, so the
-  sandbox holds the only copy outside staging. Nobody reads or copies the value out of prod's
-  secrets.
+**Q1. Reap key: decided (2026-11-26, the owner; order changed 2026-12-02).** The sandbox uses the
+Reap sandbox key. No second key is requested from Reap.
+- **Order** (step 4, as changed 2026-12-02): the owner pastes the key into the sandbox's
+  `REAP_API_KEY` by hand now, without waiting for Reap's production key. When that key arrives,
+  the owner adds it as a new version of `pivota-prod`'s `REAP_API_KEY`; production is confirmed
+  working on it (a deploy that reads the new version, then a Reap call that succeeds); only
+  then, on its own owner + controller go, the version there that holds the sandbox key is
+  disabled by number, so the sandbox holds
+  the only copy outside staging. Until then the same key can sit in prod too; accepted at v0
+  volume. Nobody reads or copies the value out of prod's or staging's secrets.
 - **Shared with staging, if it is the same key.** Then staging and partner sandbox traffic share
   one key, its logs at Reap and its rate limits, and revoking it cuts off both. That is accepted
   at v0 volume. A second key becomes the option only if the two need separating later.

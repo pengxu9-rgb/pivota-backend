@@ -2669,6 +2669,10 @@ async def _apply_ingest_plan(
     from db.database import database as _global_db
 
     _refuse_offer_market_currency_mismatch(plan)  # pure: before the connection, before any write
+    if plan.get("pdps"):  # ADR-032 M11 item 2: warn only; the plan is written exactly as before
+        from services.intake_identity import DOOR_CATALOG_ENRICHMENT as _DOOR, warn_if_door_off_in_production
+
+        warn_if_door_off_in_production(_DOOR, writer="apply_ingest_plan")
     if retire_offers and batch:
         # The retire must share the offers' transaction; the batched executor has none to share.
         raise ValueError("retire_offers needs the per-row executor (batch=False)")

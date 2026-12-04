@@ -11,6 +11,7 @@ import importlib.util
 import socket
 
 import pytest
+from tests.rfc1918 import rfc1918
 
 
 def _load():
@@ -188,7 +189,7 @@ def test_dns_reports_the_clients_refusal_not_is_global(mod, monkeypatch):
     assert out["client_refuses"] is False
 
     monkeypatch.setattr(mod.socket, "getaddrinfo",
-                        lambda *a, **kw: [(2, 1, 6, "", ("10.25.0.2", 443))])
+                        lambda *a, **kw: [(2, 1, 6, "", (rfc1918(10, 5), 443))])
     assert mod._dns("shop.example")["client_refuses"] is True
 
 

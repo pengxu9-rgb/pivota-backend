@@ -35,6 +35,7 @@ import db.a2a_rail_ledger as ledger  # noqa: E402
 from services.payment_orchestration import a2a_purchase_view as view  # noqa: E402
 from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 # The SQLite arm; tests/test_a2a_rail_checkout_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -979,12 +980,65 @@ def test_the_ceiling_allowances_and_cap_are_config_and_a_bad_value_falls_back(mo
     ({"currency": "USD", "our_price_minor": 0, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": True, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": 4650, "quantity": None}, "checkout_price_missing", False),
-    ({"currency": "USD", "our_price_minor": 18000, "quantity": 1}, "checkout_ceiling_over_cap", True),
 ])
 def test_no_ceiling_is_guessed(row, code, refused):
     with pytest.raises(worker.CeilingRefused) as raised:
         worker.checkout_ceiling(row)
     assert (raised.value.code, raised.value.refused) == (code, refused)
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("currency,price", [("USD", 18000), ("USD", 5_000_000), ("JPY", 2_000_000)])
+def test_the_ceiling_cap_is_optional_unset_there_is_none(monkeypatch, raw, currency, price):
+    # The owner's decision: the target is no spending cap of ours. Unset or blank, both caps are off.
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        if raw is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, raw)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    bps, shipping = (1500, 1000) if currency == "USD" else (1000, 1500)
+    expected = price + -(-price * bps // 10000) + shipping
+    assert worker.checkout_ceiling({"currency": currency, "our_price_minor": price, "quantity": 1}) == (
+        expected, worker.CEILING_SOURCE_ALLOWANCE_V1)
+
+
+@pytest.mark.parametrize("raw,currency,code", [
+    ("20000", "USD", "checkout_ceiling_over_cap"),      # set: the cap holds, as before
+    ("x", "USD", "checkout_ceiling_over_cap"),          # set but unusable for USD: its default 20000, as before
+    ("20000", "JPY", "checkout_ceiling_unconfigured"),  # set: another currency needs its own entry, as before
+])
+def test_while_the_ceiling_cap_is_set_it_holds_as_before(monkeypatch, raw, currency, code):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, raw)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": currency, "our_price_minor": 18000, "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == (code, True)
+
+
+def test_a_ceiling_that_cannot_be_a_price_is_refused_with_no_cap_set(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": "USD", "our_price_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                                 "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == ("checkout_ceiling_over_rail_limit", True)
+
+
+async def test_with_no_cap_set_a_purchase_over_the_old_caps_is_not_refused(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    pid = await _unlocked(our_price_minor=18000)
+    rail = _lock_rail()
+    assert await _step(rail, pid) != "refused"
+    row = await _row(pid)
+    assert row["refusal_reason"] is None and row["state"] != "refused"
+    assert row["quoted_total_minor"] == 18000 + 2700 + 1000  # the ceiling the token is minted for
 
 
 def test_a_ceiling_above_the_rails_own_cap_is_refused(monkeypatch):
@@ -1047,7 +1101,8 @@ async def test_a_second_tick_never_relocks_or_moves_the_ceiling(monkeypatch):
     assert rail.payload("payment.token-setup#submit")["amount_cents"] == ceiling
 
 
-async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent():
+async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "20000")  # while the cap is set
     pid = await _unlocked(our_price_minor=18000)
     rail = _lock_rail()
     assert await _step(rail, pid) == "refused"
@@ -3649,7 +3704,7 @@ async def test_resolve_held_shows_an_unbound_answers_safe_fields_labelled_and_st
     assert worker.CHECKOUT_LOOKUP_UNBOUND_LABEL == preview["lookup"]["label"]
     _lookup_only(rail, pid)
     text = json.dumps(preview, default=str)
-    assert "4399" not in text and '"1001"' not in text  # never card_last4, never the order id
+    assert not says_number(text, "4399") and '"1001"' not in text  # never card_last4, never the order id
     assert dict(await _held_row_for_preview(pid)) == before  # nothing written, not even the lookup count
 
 
@@ -3693,7 +3748,7 @@ def consent_gate_on(monkeypatch):
     """Shipping capture needs its own dial, the AgenPas consent gate on and a consent that can be given
     (a2a_shipping_address.capture_enabled). Test values."""
     for name, value in {
-        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1",
+        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1", "AGENPAS_CARD_PICKER_ENABLED": "1",
         "AGENPAS_TERMS_URL": "https://legal.example/terms", "AGENPAS_TERMS_VERSION": "terms-test",
         "AGENPAS_PRIVACY_URL": "https://legal.example/privacy", "AGENPAS_PRIVACY_VERSION": "privacy-test",
         "AGENPAS_CONSENT_OFFER_SECRET": "offer_secret_for_capture_tests_0123456789",
@@ -3927,7 +3982,7 @@ async def test_with_the_checkout_path_off_an_emailless_purchase_ends_before_any_
 
 
 @pytest.mark.usefixtures("consent_gate_on")
-def test_the_view_names_the_missing_fields_and_never_a_stored_value():
+def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     deadline = datetime.now(timezone.utc) + timedelta(minutes=20)
@@ -3937,16 +3992,25 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value():
            "buyer_action_expires_at": deadline, "last_error_code": worker.SHIPPING_ADDRESS_REQUIRED,
            "currency": "USD", "our_price_minor": 4650, "merchant_domain": "merchant.example"}
     detail = view.build_view(row)
-    assert detail["shipping_address_required"] == {"fields_missing": ["city"], "expires_at": deadline}
+    assert detail["shipping_address_required"] == {"fields_missing": ["city"], "country": "US", "expires_at": deadline}
     parent = {"id": "pp_" + "0" * 24, "rail": "a2a", "executor": "rail_managed", "rail_purchase_id": row["id"]}
     body = unified_view.unified_body(parent, detail)
     assert body["state"] == "routing"
-    assert body["next_action"] == {"kind": "shipping_address", "fields_missing": ["city"], "expires_at": deadline}
+    assert body["next_action"] == {"kind": "shipping_address", "fields_missing": ["city"], "country": "US",
+                                   "expires_at": deadline}
+    # The country is the purchase's own market (G2: the form offers exactly it); none when no one market has the currency.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK,KR,TW,JP")  # those markets on: their form names their country
+    for currency, country in (("HKD", "HK"), ("KRW", "KR"), ("TWD", "TW"), ("JPY", "JP")):
+        assert view.build_view({**row, "currency": currency})["shipping_address_required"]["country"] == country
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")  # HK switched off: no form is offered for its purchase any more
+    assert "shipping_address_required" not in view.build_view({**row, "currency": "HKD"})
+    assert "country" not in view.build_view({**row, "currency": "EUR"})["shipping_address_required"]
     assert "url" not in body["next_action"] and "prefill" not in body["next_action"]
     text = json.dumps(body, default=str)
     for value in (EMAIL, *partial.values()):
         if len(value) > 3:  # not "US" / "TX", which "USD" and other words contain
-            assert value not in text, value
+            # A digits-only value (the postcode) through says_number: a time's microseconds can hold it by chance.
+            assert not (says_number(text, value) if value.isdigit() else value in text), value
     # No deadline yet (the worker has not looked): no `expires_at`. Complete, or past `opened`: no action.
     assert "expires_at" not in view.build_view({**row, "buyer_action_expires_at": None})["shipping_address_required"]
     assert "shipping_address_required" not in view.build_view({**row, "shipping_address": ADDRESS})
@@ -4810,6 +4874,8 @@ def test_a_ceiling_outside_usd_needs_its_own_three_entries_and_is_in_its_minor_u
     for name in (worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV,
                  worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV):
         for value in ("1500", "", "JPY:x", "JPY:-1", "USD:1000"):  # a bare value is USD's, never JPY's
+            if value == "" and name == worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV:
+                continue  # the cap blank is no cap (test_the_ceiling_cap_is_optional)
             monkeypatch.setenv(name, value)
             with pytest.raises(worker.CeilingRefused) as raised:
                 worker.checkout_ceiling(row)
@@ -5060,9 +5126,99 @@ def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, r
     ("add 2 all", False), ("3 top picks", False), ("Ship to 3 台中市", False), ("香港 2 號", False),
     # A spaced 蚊 is money only when no Han character follows it (蚊帳 a mosquito net, 蚊子街 a street).
     ("1 蚊帳", False), ("No. 5 蚊子街", False), ("100 蚊", True), ("100 蚊 total", True), ("5蚊帳", True),
+    # F3 (before KR / TW / HK go on): 塊 / 块, a spaced bare word before any other Han character, Han numerals, NT.
+    ("330塊", True), ("330 块", True), ("330塊錢", True), ("100 元整", True), ("100 蚊一件", True),
+    ("二百蚊", True), ("港幣一百元", True), ("兩千円", True), ("新台幣三百", True), ("十一円", True),
+    ("NT 330", True), ("NT330", True),
+    ("3-1-2 元麻布", False), ("1 蚊香", False), ("関東一円にお届け", False), ("Darwin NT 0800", False),
+    ("NTUC 5", False), ("3丁目1-2", False),
+    # B1: another country's currency word after or before a number.
+    ("100美元", True), ("100 美元", True), ("100韓元", True), ("100 韩元", True), ("15000韓幣", True),
+    ("15000 韓圜", True), ("100日元", True), ("100人民幣", True), ("100欧元", True), ("100澳元", True), ("100加元", True),
+    ("100新加坡元", True), ("100新幣", True), ("100紐元", True), ("100美金", True), ("美金100", True), ("港紙100", True),
+    ("100港紙", True), ("美元 100", True), ("韓元15000", True),
+    ("3單元", False), ("2次元", False), ("公元2026年", False), ("多元 3", False),
+    # B2: Hangul numerals before 원 (a magnitude in the run), and kana yen.
+    ("만원", True), ("만 원", True), ("천원", True), ("오만원", True), ("삼만 오천 원", True), ("만원이에요", True),
+    ("1500 えん", True), ("1500えん", True),
+    ("사원", False), ("구원", False), ("지원 3", False), ("3えんぴつ", False),
+    # Bare Han numerals with no currency word are counts as often as money: not read (the owner's call).
+    ("3萬", False), ("二千五百", False),
+    # B3, accepted as fail-closed refusals (the owner's call): words that begin like money, and 塊 as a counter.
+    ("2 円形", True), ("3 円筒", True), ("5 蚊取線香", True), ("2 元気", True), ("1 元旦", True), ("百元店", True),
+    ("NT 330ml", True), ("3塊蛋糕", True), ("6塊", True),
+    # P3: currency words in Hangul and katakana, spaced Han words, Han numerals before another country's word.
+    ("100달러", True), ("100 위안", True), ("15000 원화", True), ("100불", True), ("100ドル", True), ("100ウォン", True),
+    ("100ユーロ", True), ("100 美 元", True), ("一百美元", True), ("五千韓元", True), ("100美刀", True), ("100英镑", True),
+    ("3 單 元", False), ("三單元", False),
+    # Before KR / TW / HK go on: 弗 (the older dollar), the Cantonese euro, and "nt" in any case on either side.
+    ("100 弗", True), ("100弗", True), ("二百弗", True), ("100 歐羅", True), ("100欧罗", True), ("歐羅 100", True),
+    ("100 nt", True), ("100nt", True), ("330 NT", True), ("nt 330", True), ("Nt330", True), ("1,500 nt", True),
+    ("nt 0800", False), ("Darwin 0800 NT", False), ("Darwin nt 0800", False), ("2 ntuc", False), ("NTUC 5", False),
+    ("can't 5", False), ("3 nth", False), ("plant 3", False), ("Grant 5", False), ("Mount 2", False),
 ])
 def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
     assert amounts.text_amount_shaped(text) is shaped
+
+
+@pytest.mark.parametrize("probe", ["만 " * 10000, "1美" * 10000, "만 " * 995, "1美" * 995, "1" * 50000])
+def test_outside_usd_every_scan_is_bounded(probe):
+    # P1: no reader runs on unbounded text (one provider answer may be 1 MiB); a longer part is refused unread.
+    import time
+
+    started = time.monotonic()
+    shaped = amounts.text_amount_shaped(probe)
+    assert time.monotonic() - started < 0.5
+    if len(probe) > amounts.TEXT_SCAN_MAX_CHARS:
+        assert shaped is True
+    started = time.monotonic()
+    assert amounts.confirm_card_refused_outside_usd({"items": [probe] * 50}) is True  # over the card cap: refused
+    assert time.monotonic() - started < 0.5
+
+
+def test_outside_usd_the_cards_of_one_answer_are_capped_together():
+    # Each card under its own cap, the answer's cards over the total: refused unread, before any card is scanned.
+    card = {"items": ["Your order is on its way."] * 600}  # ~16,800 JSON characters, no amount
+    size = len(json.dumps(card, ensure_ascii=False))
+    assert size < amounts.CARD_SCAN_MAX_JSON_CHARS and not amounts.confirm_card_refused_outside_usd(card)
+    fit = amounts.CARDS_SCAN_MAX_TOTAL_JSON_CHARS // size
+    assert fit >= 2
+    assert amounts.cards_refused_outside_usd([card] * fit) is False
+    assert amounts.cards_refused_outside_usd([card] * (fit + 1)) is True
+    assert worker.setup_answer_refused(_setup_with(*[card] * fit), 5000, "HKD") is False
+    assert worker.setup_answer_refused(_setup_with(*[card] * (fit + 1)), 5000, "HKD") is True
+    assert amounts.cards_refused_outside_usd([]) is True  # no card: refused, as before
+    assert worker.setup_answer_refused(_setup_with(), 5000, "HKD") is True
+
+
+def test_the_card_total_cap_is_exact():
+    # Four cards of short prose parts (no amount, each part under the text cap), padded to exactly a quarter of the cap.
+    quarter = amounts.CARDS_SCAN_MAX_TOTAL_JSON_CHARS // 4
+    items = ["on its way"] * ((quarter - 20) // 14)
+    pad = quarter - len(json.dumps({"items": items + [""]}, ensure_ascii=False))
+    at = {"items": items + ["x" * pad]}
+    assert len(json.dumps(at, ensure_ascii=False)) == quarter and not amounts.confirm_card_refused_outside_usd(at)
+    assert amounts.cards_refused_outside_usd([at] * 4) is False  # exactly at the cap
+    over = {"items": items + ["x" * (pad + 1)]}
+    assert amounts.cards_refused_outside_usd([at] * 3 + [over]) is True  # one character over
+
+
+def test_outside_usd_many_cards_are_measured_before_any_is_scanned(monkeypatch):
+    scanned = []
+    monkeypatch.setattr(amounts, "confirm_card_refused_outside_usd", lambda d: scanned.append(d) or False)
+    assert amounts.cards_refused_outside_usd([{"n": "x" * 15000}] * 3) is True
+    assert scanned == []
+
+
+def test_outside_usd_prose_over_the_total_cap_is_refused_unread():
+    part = "Your order is on its way. " * 70  # ~1820 characters, no amount
+    assert not amounts.text_amount_shaped(part)
+    assert a2a_rail._text_parts_refused(_text_only(part), None, 5000, "HKD") is False
+    four = _task(*[{"kind": "text", "text": part}] * 4)  # ~7300 characters in all: under the total cap
+    assert a2a_rail._text_parts_refused(four, None, 5000, "HKD") is False
+    five = _task(*[{"kind": "text", "text": part}] * 5)  # each part under its cap, ~9100 in all: refused unread
+    assert a2a_rail._text_parts_refused(five, None, 5000, "HKD") is True
+    assert a2a_rail._text_parts_refused(five, None, 5000, "USD") is False  # USD keeps its own (measured) reading
 
 
 def test_the_relay_carries_a_region_and_postcode_as_the_buyer_gave_them():
