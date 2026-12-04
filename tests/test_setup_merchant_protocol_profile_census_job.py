@@ -129,7 +129,7 @@ INITIAL = {
 
 
 def _run(tmp_path: Path, *args: str, state: Optional[dict] = None, env: Optional[Dict[str, str]] = None,
-         bash: str = "bash") -> Tuple[subprocess.CompletedProcess, List[List[str]], dict]:
+         bash: str = "bash", script: Path = SCRIPT) -> Tuple[subprocess.CompletedProcess, List[List[str]], dict]:
     fake = tmp_path / "fake-gcloud"
     fake.write_text(FAKE_GCLOUD.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
     fake.chmod(0o755)
@@ -138,7 +138,7 @@ def _run(tmp_path: Path, *args: str, state: Optional[dict] = None, env: Optional
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state if state is not None else INITIAL["absent"]))
     proc = subprocess.run(
-        [bash, str(SCRIPT), *args],
+        [bash, str(script), *args],
         capture_output=True, text=True, cwd=str(REPO),
         env={**os.environ, "GCLOUD": str(fake), "GCLOUD_LOG": str(log), "GCLOUD_STATE": str(state_file),
              "GATE_NAME": GATE, "PYTHON": sys.executable, **(env or {})},
@@ -317,6 +317,54 @@ def test_the_two_switches_never_disagree_silently(tmp_path, initial, mode, fail)
         assert "MISMATCH" in proc.stderr, (fail, _pair(state), proc.stderr)
     if fail.get("READ_FAIL"):
         assert proc.returncode != 0, "a pair that cannot be read back is not a success"
+
+
+_BARE_RETURN = re.compile(r"\breturn(?=[ \t]*(?:;|\}|\)|\||&|#|$))", re.M)
+
+
+def _as_if_bare_returns_answer_the_status_before_the_trap(tmp_path: Path) -> Path:
+    """A copy of the script in which every bare `return` inside on_exit's calls answers the status from
+    before the trap. Some bashes do that by themselves (the manual's rule for `return`); GitHub's
+    runners do not, so this is how the rule is tested on every bash."""
+    text = SCRIPT.read_text()
+    head, sep, tail = text.partition("  local rc=$? gate trig\n")
+    assert sep and "on_exit(){" in head
+    code = "\n".join(line if line.lstrip().startswith("#") else
+                     _BARE_RETURN.sub('return "${BEFORE_TRAP:-0}"', line) for line in head.split("\n"))
+    copy = tmp_path / "script.sh"
+    copy.write_text(code + sep + "  BEFORE_TRAP=$rc\n" + tail)
+    return copy
+
+
+@pytest.mark.parametrize("line, hit", [
+    ("f || { echo absent; return; }", True), ("  return", True), ("f && return || g", True), ("( return )", True),
+    ("return 0", False), ("return $rc", False), ("  return 1 ;;", False), ("returned; x", False)])
+def test_the_bare_return_pattern_finds_a_bare_return_and_nothing_else(line, hit):
+    assert bool(_BARE_RETURN.search(line)) is hit
+
+
+@pytest.mark.parametrize("rule", ["this bash", "status before the trap"])
+@pytest.mark.parametrize("state, env, pair, says", [
+    # trigger_state: the trigger could not be created, so it is absent while the gate is on -> goes dark
+    ({"job": None, "trigger": None}, {"FAIL_KEYS": "scheduler jobs create"}, ("false", "absent"), None),
+    # job_gate: no job while an old trigger is live, and the job could not be created -> pauses it
+    # (updating a job that does not exist fails for real; the fake would create it)
+    ({"job": None, "trigger": "ENABLED"}, {"FAIL_KEYS": "run jobs create;run jobs update"},
+     ("absent", "PAUSED"), None),
+    # job_gate: neither switch can be read -> says so, and has gone dark
+    ({"job": None, "trigger": None}, {"READ_FAIL": "1"}, ("false", "PAUSED"), "gate=unknown"),
+], ids=["trigger_absent", "job_absent", "unreadable"])
+def test_the_exit_check_survives_the_failure_it_is_handling(tmp_path, state, env, pair, says, rule):
+    """on_exit runs with the failed command's status behind it. Reading the switches must not end it:
+    each case exits 1 with the pair dark, or with MISMATCH naming what could not be read."""
+    script = SCRIPT if rule == "this bash" else _as_if_bare_returns_answer_the_status_before_the_trap(tmp_path)
+    proc, _calls, after = _run(tmp_path, "prod", TAG, "--enable", state=dict(state), env=env, script=script)
+    assert proc.returncode == 1, proc.stderr
+    assert _pair(after) == pair, proc.stderr
+    if says:
+        assert "MISMATCH" in proc.stderr and says in proc.stderr
+    else:
+        assert "MISMATCH" not in proc.stderr
 
 
 def test_a_failed_resume_puts_the_gate_back(tmp_path):

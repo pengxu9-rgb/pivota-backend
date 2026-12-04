@@ -72,12 +72,15 @@ def foreign_policy(policy: dict, project: str, number: str, **_) -> list[str]:
     return [f"{role} names sandbox principal {m}" for role, m in _members(policy) if is_sandbox_principal(m, project, number)]
 
 
+# `pivota-gateway` does not exist today; it stays allowed because, if it is ever created,
+# setup_gateway_image_build_identity.sh copies `pivota`'s readers (the sandbox's included) onto it.
 REGISTRY_READ_OK = re.compile(r"/projects/pivota-shared/locations/us-west1/repositories/(pivota|pivota-gateway)$")
 
 
 def asset_search(results, project: str, number: str, allow_registry_read: bool = False, **_) -> list[str]:
     """Resource-level grants to sandbox principals. In pivota-shared, the ONE expected kind is
-    artifactregistry.reader on the two image repos (bootstrap phase iam); anything else is a finding."""
+    artifactregistry.reader on the image repo `pivota` (bootstrap phase iam), or on `pivota-gateway` if
+    it is ever created with `pivota`'s readers copied; anything else is a finding."""
     out = []
     for r in results or []:
         resource = r.get("resource", "?")
@@ -145,8 +148,15 @@ def sandbox_resources(results, project: str, number: str, drop_bucket: str = "",
     services; no principal of another project except the prod export SA creating objects in the
     drop bucket."""
     out = []
+    # The project's OWN policy also comes back from the search. It is judged by sandbox_policy (which
+    # applies SANDBOX_ALLOWED_OWNERS), so here it would only report the allowed owners as findings.
+    own_project = {f"//cloudresourcemanager.googleapis.com/projects/{project}"}
+    if number:
+        own_project.add(f"//cloudresourcemanager.googleapis.com/projects/{number}")
     for r in results or []:
         resource = r.get("resource", "?")
+        if resource in own_project:
+            continue
         for role, m in _members(r.get("policy", {})):
             if role in IMPERSONATION_ROLES or role in ("roles/owner", "roles/editor"):
                 out.append(f"{resource}: {role} for {m}")

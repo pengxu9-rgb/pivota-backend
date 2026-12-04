@@ -64,11 +64,25 @@ def _readable_sql() -> str:
             "OR has_any_column_privilege($1, c.oid, 'SELECT'))" % (_USER_SCHEMAS, _RELKINDS))
 
 
+def _large_objects_sql(privilege: str) -> str:
+    """Every large object the role may read ('SELECT') or write ('UPDATE'), from the owner and the ACL
+    themselves: PostgreSQL has has_largeobject_privilege only from 18 and prod is 17, and this reads the
+    same on 15, 17 and 18. Its owner may always do both (it can grant itself whatever its ACL lacks); a
+    NULL ACL is the owner's alone; grantee 0 is PUBLIC; a role it is a MEMBER of counts even NOINHERIT,
+    because it can SET ROLE to it."""
+    if privilege not in ("SELECT", "UPDATE"):
+        raise ValueError(privilege)
+    return ("SELECT 'large object ' || l.oid FROM pg_largeobject_metadata l "
+            "WHERE pg_has_role($1::text::name, l.lomowner, 'MEMBER') "
+            "OR EXISTS (SELECT 1 FROM aclexplode(l.lomacl) a WHERE a.privilege_type = '%s' "
+            "AND (a.grantee = 0 OR pg_has_role($1::text::name, a.grantee, 'MEMBER')))" % privilege)
+
+
 async def grant(conn, tables: Sequence[str], *, role: str = ROLE, schema: str = SCHEMA,
                 require_pg17: bool = True) -> None:
     pg17 = int(await conn.fetchval("SHOW server_version_num")) >= 170000
     if require_pg17 and not pg17:
-        raise Stop("server is older than PostgreSQL 17 (checks 2, 7 and 8b need it)")
+        raise Stop("server is older than PostgreSQL 17 (check 2 needs its MAINTAIN)")
     names = list(tables)
     if not await conn.fetchval("SELECT count(*) FROM pg_roles WHERE rolname = $1", role):
         raise Stop("role %s does not exist (R1 first)" % role)
@@ -143,18 +157,15 @@ async def _checks(conn, role: str, schema: str, names: Sequence[str], present: S
         "UNION ALL SELECT 'pg_type', oid::text FROM pg_type WHERE typowner = $1::text::regrole "
         "UNION ALL SELECT 'pg_largeobject_metadata', oid::text FROM pg_largeobject_metadata WHERE lomowner = $1::text::regrole",
         role)
-    if pg17:
-        await _must_be_empty(
-            conn, "CHECK_7 large_object_write",
-            "SELECT 'large object ' || oid FROM pg_largeobject_metadata WHERE has_largeobject_privilege($1, oid, 'UPDATE') "
-            "UNION ALL SELECT 'lo_compat_privileges=on' WHERE current_setting('lo_compat_privileges')::boolean", role)
-        await _must_be_empty(
-            conn, "CHECK_8B large_object_read",
-            "SELECT oid::text FROM pg_largeobject_metadata WHERE has_largeobject_privilege($1, oid, 'SELECT')", role)
-    else:
-        await _must_be_empty(conn, "CHECK_7 lo_compat_privileges (large-object ACLs need PG17: SKIPPED)",
-                             "SELECT 'lo_compat_privileges=on' WHERE current_setting('lo_compat_privileges')::boolean")
-        _say("CHECK_8B SKIPPED (needs PG17)")
+    await _must_be_empty(
+        conn, "CHECK_7 large_object_write",
+        _large_objects_sql("UPDATE")
+        + " UNION ALL SELECT 'lo_compat_privileges=on' WHERE current_setting('lo_compat_privileges')::boolean", role)
+    await _must_be_empty(  # the contents' own table too: a SELECT on it bypasses every large object's ACL
+        conn, "CHECK_8B large_object_read",
+        _large_objects_sql("SELECT")
+        + " UNION ALL SELECT 'pg_catalog.pg_largeobject' "
+          "WHERE has_any_column_privilege($1::text::name, 'pg_catalog.pg_largeobject'::regclass, 'SELECT')", role)
     await _must_be_empty(
         conn, "CHECK_8 readable_outside_the_list",
         _readable_sql() + " AND NOT (n.nspname = $2 AND c.relname = ANY ($3::text[]))", role, schema, list(names))

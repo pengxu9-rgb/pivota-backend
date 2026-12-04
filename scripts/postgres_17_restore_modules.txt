@@ -1,0 +1,32 @@
+# The modules the Postgres 17 Restore Check runs: `<file> | <why it is here>`, one a line. Keep it short:
+# a module earns a line when a server major could change its answer. Read by postgres_17_restore_check.py.
+# A data file, not Python: tests/test_migration_260_catalog_products_own_name_norm.py lets no .py under
+# scripts/ name that column, and one module's filename contains it.
+
+# dump, restore, copy
+tests/test_sandbox_schema_apply_postgres.py | real pg_dump of one database restored into another, dumps compared
+tests/test_sandbox_schema_functions_postgres.py | 303's CHECK functions in a real dump; which DDL statements run one
+tests/test_sandbox_catalog_copy_postgres.py | rows, sequences and locks of an export and its import
+tests/test_sandbox_catalog_export_role_postgres.py | the export role's grants and refusals; check 2's MAINTAIN exists from 17
+
+# the migration runner and the boot's DDL
+tests/test_sql_migrations_runner_postgres.py | the db/migrations runner: transactions, CONCURRENTLY, ledger
+tests/test_startup_ddl_race_postgres.py | first boot on an empty database; the race was seen on 17
+tests/test_schema_guard_boot_ddl_lock_postgres.py | boot DDL: guards read the catalog, heals rebuild what the bare DDL built
+tests/test_schema_guard_boot_lock_postgres.py | boot column heals and their lock_timeout
+tests/test_schema_guard_reap_audit_tables_postgres.py | self-heal of the audit tables when a neighbouring statement fails
+
+# triggers
+tests/test_a2a_rail_decline_close_postgres.py | 296 up and down; pg_trigger state, append-only audit
+tests/test_offer_price_checked_at_postgres.py | 246's trigger, and the boot heal that installs the same one
+tests/test_catalog_products_own_name_norm_postgres.py | 260's trigger and its pg_trgm index
+tests/test_drain_structured_image_gallery_postgres.py | 138's content-change trigger under the real upserts
+tests/test_gmv_rollup_stale_day_sweep_postgres.py | the production updated_at trigger; 237 up and down
+
+# up and down files
+tests/test_deal_lane_storage_postgres.py | 275 and 276 up and down, against create_all
+tests/test_shop_account_links_storage_postgres.py | 277 up and down, against create_all
+tests/test_admin_merchant_is_test_postgres.py | 282 up and down, and the boot heal
+tests/test_agent_pdp_view_market_prices_postgres.py | the market price columns' down file
+tests/test_catalog_products_category_path_index_postgres.py | 243 up, down and again; the planner serves its index
+tests/test_intake_identity_barcode_lookup_postgres.py | 262's partial index up, down and again

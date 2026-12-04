@@ -1010,6 +1010,8 @@ def _text_parts_refused(body: Any, network_token: Any, ceiling: Optional[int], c
         if ceiling is None:
             return True
         contains, exact = _scrub_needles(network_token) if isinstance(network_token, Mapping) else ((), frozenset())
+        if str(currency or "").upper() != "USD" and sum(len(t) for t in texts) > checkout_amounts.TEXT_SCAN_MAX_TOTAL_CHARS:
+            return True  # bounded scan (fails closed): this much prose outside USD is refused unread
         for text in texts:
             text = _scrub_prose(text, contains, exact)
             if str(currency or "").upper() != "USD":

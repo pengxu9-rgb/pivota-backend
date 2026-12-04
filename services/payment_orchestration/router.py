@@ -27,7 +27,8 @@ the answer.
                               default; the rail's amount has no currency field)
      currency_market_mismatch the shown currency is not the market's own (a2a_markets.currency_for): a CA
                               purchase shown in USD never takes the rail
-     amount_limit_unset       A2A_RAIL_MAX_TOTAL_MINOR names no cap at all: no cap, no rail
+     amount_limit_unset       A2A_RAIL_MAX_TOTAL_MINOR is SET but names no usable cap ("lots", "USD:0"): what
+                              was meant cannot be told, so no rail. Unset or blank is no cap, not this.
      agent_run_condition_unmet  only while PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`: the merchant
                               does not meet ADR-030 D11's run condition for this rail's checkout agent
                               (no fresh stored "publishes an agentic checkout" fact, or an open
@@ -35,8 +36,12 @@ the answer.
                               (services/payment_orchestration/agent_run_condition.py) only for a request
                               that passes every filter above, and passes the answer in
    The amount itself is checked by the route once OUR catalog has priced the item (`amount_ok`),
-   because the price is never the caller's. Caps are PER CURRENCY (`USD:10000,SGD:13500`): a minor
-   unit is not one risk bound across currencies, and a currency with no cap is refused.
+   because the price is never the caller's. THE CAP IS OPTIONAL (the owner's decision: the buyer approves the
+   amount and the card issuer authorises it, so the target is no cap of ours). `amount_ok` always refuses a
+   number that cannot be a price (not a positive whole amount, or over AMOUNT_SANITY_MAX_MINOR) or a currency
+   whose market is not on. While A2A_RAIL_MAX_TOTAL_MINOR is set, its per-currency cap still applies on top
+   (`USD:3000,SGD:4000`; a currency with no entry is refused); unset or blank, there is none. Removing the
+   value is the owner's flip.
 2. AN EXPLICIT CHOICE WINS, and is never silently changed. `payment_preference.rail` = "a2a" on a
    request the A2A rail cannot take is REFUSED with that rail's reason, not sent to Reap; "reap" goes
    to Reap, whose route applies its own gates.
@@ -68,6 +73,7 @@ PAYMENT_ORCHESTRATOR_ENABLED_ENV = "PAYMENT_ORCHESTRATOR_ENABLED"
 A2A_RAIL_CREATE_ENABLED_ENV = "A2A_RAIL_CREATE_ENABLED"
 A2A_RAIL_PILOT_AGENT_IDS_ENV = "A2A_RAIL_PILOT_AGENT_IDS"
 A2A_RAIL_MERCHANTS_ENV = "A2A_RAIL_MERCHANTS"
+#: OPTIONAL per-currency cap (THE RULES, 1): unset or blank is no cap of ours.
 A2A_RAIL_MAX_TOTAL_MINOR_ENV = "A2A_RAIL_MAX_TOTAL_MINOR"
 #: The rails whose checkout agent must meet ADR-030 D11's run condition: a comma-separated list of
 #: names from RAILS (`a2a`, `reap`, `reap,a2a`). Unset or empty: no rail, and nothing is read.
@@ -154,7 +160,16 @@ def proven_merchants() -> FrozenSet[Tuple[str, str]]:
     return frozenset(out)
 
 
+#: NOT A SPENDING LIMIT: a bound against a broken number only, far above any real price in any market's currency,
+#: in its minor units (yen and won are whole units): USD 10,000,000.00, JPY / KRW 1,000,000,000.
+AMOUNT_SANITY_MAX_MINOR = 10 ** 9
+
 _CAP_RE = re.compile(r"^([A-Z]{3}):([1-9][0-9]{0,11})$")
+
+
+def cap_set() -> bool:
+    """Whether A2A_RAIL_MAX_TOTAL_MINOR is set to anything but blank: then its caps apply (`max_total_minor`)."""
+    return bool((os.getenv(A2A_RAIL_MAX_TOTAL_MINOR_ENV) or "").strip())
 
 
 def max_total_minor() -> Dict[str, int]:
@@ -168,10 +183,17 @@ def max_total_minor() -> Dict[str, int]:
 
 
 def amount_ok(total_minor: int, currency: str) -> bool:
-    """True when `total_minor` (OUR price x quantity) is within the A2A rail's cap for `currency`.
-    No cap for that currency: False."""
-    cap = max_total_minor().get(str(currency or "").upper())
-    return cap is not None and type(total_minor) is int and 0 < total_minor <= cap
+    """True when `total_minor` is a positive whole amount in minor units, at most AMOUNT_SANITY_MAX_MINOR, in the
+    currency of a market switched on (a2a_markets.enabled_currencies), and, only while A2A_RAIL_MAX_TOTAL_MINOR is
+    set, within its cap for that currency (none for the currency: False). Unset: no spending cap of ours."""
+    code = str(currency or "").upper()
+    if not (type(total_minor) is int and 0 < total_minor <= AMOUNT_SANITY_MAX_MINOR
+            and code in a2a_markets.enabled_currencies()):
+        return False
+    if not cap_set():
+        return True
+    cap = max_total_minor().get(code)
+    return cap is not None and total_minor <= cap
 
 
 @dataclass(frozen=True)
@@ -231,7 +253,7 @@ def a2a_unavailable_reason(
         return "currency_unsupported"
     if a2a_markets.currency_for(market_country) != str(currency or "").upper():
         return "currency_market_mismatch"
-    if not max_total_minor():
+    if cap_set() and not max_total_minor():
         return "amount_limit_unset"
     if agent_may_run is not True and run_condition_enforced("a2a"):
         return "agent_run_condition_unmet"

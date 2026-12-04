@@ -65,8 +65,9 @@ plus prod's two migration ledgers. Code: `scripts/sandbox/dump_prod_schema.sh` (
   above refuses a session where `transaction_read_only` is not on. That stops the dump's OWN sessions from
   writing rows, CREATE or ALTER. It is not a property of the credential: a client that connects with it
   can `BEGIN READ WRITE`, which is why the check refuses every privilege that could change state.
-  **Accepted trade-off: `lo_create`.** A READ ONLY transaction still allows it (measured on PG15; not yet
-  measured on 17), and PUBLIC may EXECUTE it, so any prod role can create a large object. The dump's SQL is
+  **Accepted trade-off: `lo_create`.** A READ ONLY transaction still allows it on PG15 (measured;
+  `test_lo_create_in_the_dumps_session` pins what each major does), a credential can BEGIN READ WRITE on
+  any, and PUBLIC may EXECUTE it, so any prod role can create a large object. The dump's SQL is
   fixed and never calls it. Closing it is a prod-wide `REVOKE EXECUTE ON FUNCTION lo_create(oid),
   lo_creat(integer), lo_from_bytea(oid, bytea) FROM PUBLIC`, a prod change with its own gate and go,
   not part of this job. The sandbox side counts large objects in its audit (any owner: must be 0).
@@ -140,7 +141,19 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   real dump's `check` names any prod has, each added only after review that it is an extension's). Since a
   domain's constraints obey the same rule, the input function of every type the dump can create runs
   built-in code only, so even a bare literal coerced into a domain or composite column reaches no
-  dump-defined function. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
+  dump-defined function. **One exception, by definition AND by position**
+  (`jobs/sandbox_schema_functions.py`): migration 303's two CHECKs call its own key functions. A listed
+  function may be named only in its listed constraint, in pg_dump's `ALTER TABLE ... ADD CONSTRAINT ...
+  CHECK (...) NOT VALID` form, every argument a bare column of exactly the listed type; there the server
+  does not run it (measured per statement in `tests/test_sandbox_schema_functions_postgres.py`; a constant
+  argument does run at a later VALIDATE, so it is refused). Its CREATE FUNCTION, and those of what it
+  calls, must equal a reviewed definition on every field (the body by sha256), with no overload. After the
+  load the catalog must agree: pg_proc the same, pg_depend the listed constraints (their text too) and nothing
+  else, and nothing outside pg_catalog that a body whose text and search_path did not change would pick instead of a
+  built-in: no function of a pg_catalog name (a range type's constructors included), no operator, no cast; an
+  extension's members are the admin's. It does not re-read every expression the dump made: that is the parser's
+  rule. **A listed function is never replaced** (303's own rule): a change is a new name and a new CHECK, and its
+  entry must be in the sandbox image BEFORE that migration is applied to prod; until then every dump is refused. Refused outright: CREATE OPERATOR, CREATE CAST, an ALTER DOMAIN other than pg_dump's
   named NOT VALID CHECK (which still runs on every new value coerced to the domain, during the apply too:
   tested; the expression rule above is what makes it safe), CREATE AGGREGATE
   unless reviewed by name (`AGGREGATES_ALLOWED`, empty), a range type with a canonical or subtype_diff
@@ -157,9 +170,15 @@ CREATE EXTENSION IF NOT EXISTS vector   WITH SCHEMA public;   -- gateway migrati
   CLIENT-side deadlines a statement cannot change: 120s per statement and 900s for the whole apply. Each statement runs ALONE through
   the extended protocol (the server refuses a string with two commands). Then: no ledger table may run
   code on INSERT (trigger, rule, expression/partial index, CHECK/FK, domain or generated column, row
-  security, a default other than now()); `standard_conforming_strings` re-asserted; the
-  ledger rows; then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
-  ledgers (read with row security off, and past a declared FORCE inside a rolled-back savepoint, so a
+  security, a default other than now()) or at the next ANALYZE (a statistics object with an expression, autovacuum
+  settings of its own; the settings table below is held to both); `standard_conforming_strings` re-asserted; the
+  ledger rows; then, where `seller_admission_settings` is there and empty, migration 303's own default row
+  (id TRUE, `admission_mode` off, `marking` FALSE, nothing else) from constants in this job, never read from
+  prod (307's triggers treat no settings row as an error. An INSERT evaluates the default of every column it does
+  not name, generated columns, domains, CHECKs, index expressions and triggers, and there VOLATILE built-ins
+  would run; so it names every column, and the table must be 303's exactly as the catalogs spell it, plus at
+  most nullable plain columns without a default and plain indexes); then a POST-APPLY AUDIT, the catch-all behind the parser: no rows in any table but the
+  ledgers and exactly that row in that one (read with row security off, and past a declared FORCE inside a rolled-back savepoint, so a
   policy can neither hide a row nor run); no GRANT on any table, column, function, type or schema the role
   owns; no default privileges; no SECURITY DEFINER function; no large object at all; no per-role setting
   (`pg_db_role_setting`); no temporary object; no rule but views' `_RETURN`; exactly the dump's triggers

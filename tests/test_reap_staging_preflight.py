@@ -16,18 +16,25 @@ from pathlib import Path
 
 import pytest
 
+from tests.sandbox_test_addresses import STAGING_DB_IP
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "reap_staging_preflight.py"
 _spec = importlib.util.spec_from_file_location("reap_staging_preflight_under_test", SCRIPT)
 P = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(P)
 
-STAGING_URL = "postgresql://u:pw" + chr(64) + "10.122.0.3:5432/pivota?sslmode=require"
-PROD_URL = "postgresql://u:pw" + chr(64) + "10.25.0.2:5432/pivota?sslmode=require"
+#: RFC 5737 stand-ins (tests/sandbox_test_addresses.py): the repo is public, so staging's and prod's
+#: real private IPs are not written here; the script reads staging's from the job env.
+STAGING_HOST = STAGING_DB_IP
+STAGING_URL = "postgresql://u:pw" + chr(64) + "192.0.2.3:5432/pivota?sslmode=require"
+PROD_URL = "postgresql://u:pw" + chr(64) + "192.0.2.25:5432/pivota?sslmode=require"
 STAGING_ENV = {"PIVOTA_ENV": "staging", "DATABASE_URL": STAGING_URL}
+#: The target the one-off job mounts by secret name; `_main` adds it unless a test sets its own.
+TARGET_ENV = {"EXPECTED_DB_PRIVATE_HOST": STAGING_HOST, "EXPECTED_DB_NAME": "pivota"}
 
 
 class FakeConn:
-    def __init__(self, *, database="pivota", server_addr="10.122.0.3", live=True, fail_on=None):
+    def __init__(self, *, database="pivota", server_addr="192.0.2.3", live=True, fail_on=None):
         self.connected_with = None
         self.args = []
         self.database = database
@@ -97,7 +104,7 @@ async def _main(argv, env, conn, **kw):
         conn.connected_with = (url, connect_kw)
         return conn
 
-    code = await P.main(argv, env, connect=connect, out=lines.append, **kw)
+    code = await P.main(argv, {**TARGET_ENV, **env}, connect=connect, out=lines.append, **kw)
     return code, lines
 
 
@@ -117,7 +124,7 @@ def _touched_reap_rows(conn):
     (STAGING_ENV, {"database": "pivota_prod_copy"}, "current_database()"),
     (STAGING_ENV, {"database": RuntimeError("x")}, "could not read current_database()"),
     ({"PIVOTA_ENV": "staging",
-      "DATABASE_URL": "postgresql://u:pw" + chr(64) + "10.122.0.30:5432/pivota"}, {}, "host"),
+      "DATABASE_URL": "postgresql://u:pw" + chr(64) + "203.0.113.11:5432/pivota"}, {}, "host"),
 ])
 async def test_anything_but_staging_aborts_before_touching_a_reap_row(argv, env, conn_kw, reason):
     conn = FakeConn(**conn_kw)
@@ -141,11 +148,58 @@ async def test_unknown_arguments_abort(argv):
     assert code == P.EXIT_ABORT and conn.statements == []
 
 
-def test_the_target_cannot_be_overridden_from_the_environment_or_argv():
-    """The expected host and database are constants; only a test can pass others to `main`."""
+def test_the_target_comes_from_the_job_env_and_the_database_name_is_pinned():
+    """The host is never written in the repo (it is public): only the job env names it. The database
+    name must still be exactly staging's, and `main` takes no target argument."""
+    import inspect
+
     src = SCRIPT.read_text()
-    assert 'EXPECTED_HOST = "10.122.0.3"' in src and 'EXPECTED_DB = "pivota"' in src
-    assert "getenv(\"EXPECTED" not in src and "environ[\"EXPECTED" not in src
+    assert 'EXPECTED_HOST_ENV = "EXPECTED_DB_PRIVATE_HOST"' in src and 'EXPECTED_DB_ENV = "EXPECTED_DB_NAME"' in src
+    assert 'EXPECTED_DB = "pivota"' in src
+    assert not {"expected_host_sha256", "expected_db", "expected_host"} & set(inspect.signature(P.main).parameters)
+
+
+@pytest.mark.parametrize("target,reason", [
+    ({"EXPECTED_DB_PRIVATE_HOST": ""}, "EXPECTED_DB_PRIVATE_HOST is not set"),
+    ({"EXPECTED_DB_PRIVATE_HOST": None}, "EXPECTED_DB_PRIVATE_HOST is not set"),
+    ({"EXPECTED_DB_NAME": ""}, "EXPECTED_DB_NAME is not set"),
+    ({"EXPECTED_DB_NAME": None}, "EXPECTED_DB_NAME is not set"),
+    ({"EXPECTED_DB_NAME": "pivota_prod_copy"}, "EXPECTED_DB_NAME is 'pivota_prod_copy'"),
+    ({"EXPECTED_DB_NAME": "pivota "}, "EXPECTED_DB_NAME is 'pivota '"),
+    ({"EXPECTED_DB_PRIVATE_HOST": "192.0.2.03"}, "not an IP address in normalized text"),
+    ({"EXPECTED_DB_PRIVATE_HOST": " 192.0.2.3"}, "not an IP address in normalized text"),
+    ({"EXPECTED_DB_PRIVATE_HOST": "db.internal"}, "not an IP address in normalized text"),
+])
+async def test_a_missing_or_malformed_target_aborts_before_connecting(target, reason):
+    env = {**TARGET_ENV, **STAGING_ENV, **target}
+    env = {k: v for k, v in env.items() if v is not None}
+    lines = []
+    conn = FakeConn()
+
+    async def connect(url, **kw):
+        conn.connected_with = (url, kw)
+        return conn
+
+    code = await P.main(["scrub", "--apply"], env, connect=connect, out=lines.append)
+    assert code == P.EXIT_ABORT and conn.connected_with is None
+    assert any(reason in ln for ln in lines), lines
+
+
+async def test_the_url_must_name_the_env_target_host():
+    other = {"EXPECTED_DB_PRIVATE_HOST": "192.0.2.4"}
+    conn = FakeConn()
+    code, lines = await _main(["census"], {**STAGING_ENV, **other}, conn)
+    assert code == P.EXIT_ABORT and conn.connected_with is None
+    assert any("not EXPECTED_DB_PRIVATE_HOST" in ln for ln in lines), lines
+
+
+@pytest.mark.parametrize("spelled", ["192.0.2.03", "192.000.2.3", "0xc0.0.2.3", "3221225987", "192.0.2.3."])
+async def test_another_spelling_of_the_staging_host_aborts(spelled):
+    url = "postgresql://u:pw" + chr(64) + spelled + ":5432/pivota"
+    conn = FakeConn()
+    code, lines = await _main(["census"], {"PIVOTA_ENV": "staging", "DATABASE_URL": url}, conn)
+    assert code == P.EXIT_ABORT and conn.connected_with is None
+    assert any("DATABASE_URL host" in ln for ln in lines), lines
 
 
 # --- on staging -----------------------------------------------------------------------------
@@ -210,7 +264,7 @@ def test_the_program_is_self_contained_and_has_no_at_sign():
     stdlib + asyncpg only, and no at-sign so the runner's --args delimiter choice is stable."""
     src = SCRIPT.read_text()
     assert chr(64) not in src
-    allowed = {"__future__", "asyncio", "os", "sys", "typing", "urllib.parse", "asyncpg"}
+    allowed = {"__future__", "asyncio", "ipaddress", "os", "sys", "typing", "urllib.parse", "asyncpg"}
     for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Import):
             assert {a.name for a in node.names} <= allowed
@@ -226,13 +280,13 @@ _AT = chr(64)
 @pytest.mark.parametrize("url,reason", [
     # multi-host: the specific reason is asserted, because the host and port checks would also
     # abort some of these and would otherwise hide a missing multi-host check.
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432,10.25.0.2:5432/pivota", "more than one host"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3,10.25.0.2/pivota", "more than one host"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432/pivota?host=10.25.0.2", "query sets host"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432/pivota?hostaddr=10.25.0.2", "query sets hostaddr"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432/pivota?service=prod", "query sets service"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432/pivota?sslmode=require&HOST=10.25.0.2", "query sets host"),
-    ("postgresql://u:pw" + _AT + "10.122.0.3:5432/pivota?host=", "query sets host"),  # blank counts
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432,192.0.2.25:5432/pivota", "more than one host"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3,192.0.2.25/pivota", "more than one host"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432/pivota?host=192.0.2.25", "query sets host"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432/pivota?hostaddr=192.0.2.25", "query sets hostaddr"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432/pivota?service=prod", "query sets service"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432/pivota?sslmode=require&HOST=192.0.2.25", "query sets host"),
+    ("postgresql://u:pw" + _AT + "192.0.2.3:5432/pivota?host=", "query sets host"),  # blank counts
 ])
 async def test_a_url_that_could_redirect_the_connection_aborts_before_connecting(url, reason):
     conn = FakeConn()
@@ -244,7 +298,7 @@ async def test_a_url_that_could_redirect_the_connection_aborts_before_connecting
 
 
 async def test_a_comma_in_the_password_is_not_read_as_multi_host():
-    url = "postgresql://u:p,w" + _AT + "10.122.0.3:5432/pivota?sslmode=require"
+    url = "postgresql://u:p,w" + _AT + "192.0.2.3:5432/pivota?sslmode=require"
     conn = FakeConn(live=False)
     code, _ = await _main(["census"], {"PIVOTA_ENV": "staging", "DATABASE_URL": url}, conn)
     assert code == P.EXIT_OK
@@ -254,18 +308,18 @@ async def test_the_connection_is_pinned_to_the_expected_host():
     conn = FakeConn(live=False)
     await _main(["census"], STAGING_ENV, conn)
     # host AND port: a `host=` keyword alone makes asyncpg drop the DSN port (measured, 0.31).
-    assert conn.connected_with[1] == {"host": "10.122.0.3", "port": 5432}
+    assert conn.connected_with[1] == {"host": "192.0.2.3", "port": 5432}
 
 
 async def test_the_urls_port_is_passed_with_the_pinned_host():
-    url = "postgresql://u:pw" + _AT + "10.122.0.3:6543/pivota"
+    url = "postgresql://u:pw" + _AT + "192.0.2.3:6543/pivota"
     conn = FakeConn(live=False)
     await _main(["census"], {"PIVOTA_ENV": "staging", "DATABASE_URL": url}, conn)
-    assert conn.connected_with[1] == {"host": "10.122.0.3", "port": 6543}
+    assert conn.connected_with[1] == {"host": "192.0.2.3", "port": 6543}
 
 
 async def test_a_garbage_port_aborts_before_connecting():
-    url = "postgresql://u:pw" + _AT + "10.122.0.3:54x2/pivota"
+    url = "postgresql://u:pw" + _AT + "192.0.2.3:54x2/pivota"
     conn = FakeConn()
     code, _ = await _main(["census"], {"PIVOTA_ENV": "staging", "DATABASE_URL": url}, conn)
     assert code == P.EXIT_ABORT and conn.connected_with is None

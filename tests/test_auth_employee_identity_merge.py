@@ -1,10 +1,15 @@
 import hashlib
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from routes import auth as auth_module
 from utils.auth import decode_token, hash_password
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 
 def _client():
@@ -402,3 +407,50 @@ def test_api_auth_login_backfills_users_row_for_legacy_employee_only(monkeypatch
     assert sync_values[0]["email"] == "employee@example.com"
     assert sync_values[0]["role"] == "employee"
     assert sync_values[0]["password_hash"].startswith("$2")
+
+
+# --- the comparisons of both lanes, in the file that stubs the counting ------------------------------------------
+
+
+@pytest.mark.parametrize("password,ok", [("Right1password", True), ("Wrong1password", False), ("", False)])
+def test_the_legacy_employee_comparison_accepts_only_the_password(password, ok):
+    stored = hashlib.sha256("Right1passwordpivota_employee_salt_v1".encode()).hexdigest()
+    assert auth_module._verify_legacy_employee_password(password, {"password": stored}) is ok
+    assert auth_module._verify_legacy_employee_password(password, {"password": None}) is False
+    assert auth_module._verify_legacy_employee_password(password, None) is False
+
+
+@pytest.mark.parametrize("path", ["/api/auth/login", "/auth/signin"])
+@pytest.mark.parametrize("lane", ["users", "employees"])
+@pytest.mark.parametrize("password,ok", [("Right1password", True), ("Wrong1password", False)])
+def test_each_lane_signs_in_with_its_password_and_no_other(monkeypatch, path, lane, password, ok):
+    from routes import auth_routes
+
+    stored = hashlib.sha256("Right1passwordpivota_employee_salt_v1".encode()).hexdigest()
+    hashed = hash_password("Right1password")
+
+    async def one(query, values=None):
+        if lane == "employees" and "FROM employees" in query:
+            return {"employee_id": "e1", "name": "E", "email": "e@example.com", "password": stored, "role": "employee",
+                    "status": "active", "permissions": None}
+        if lane == "users" and "FROM users" in query:
+            return {"id": 1, "email": "e@example.com", "password_hash": hashed, "full_name": "U", "role": "merchant",
+                    "active": True, "merchant_id": "m1", "created_at": None}
+        return None
+
+    async def none(*_a, **_k):
+        return None
+
+    class Db:
+        fetch_one = staticmethod(one)
+
+    monkeypatch.setattr(auth_module, "_auth_fetch_one", one)
+    monkeypatch.setattr(auth_routes, "database", Db)
+    for name in ("_ensure_auth_database_ready", "_auth_execute", "_safe_verify_identity_password", "_safe_upsert_membership",
+                 "_safe_get_active_membership", "_sync_employee_auth_user", "_safe_record_identity_event"):
+        monkeypatch.setattr(auth_module, name, none)
+    app = FastAPI()
+    app.include_router(auth_module.router)
+    app.include_router(auth_routes.router)
+    resp = TestClient(app).post(path, json={"email": "e@example.com", "password": password})
+    assert resp.status_code == (200 if ok else 401), resp.text

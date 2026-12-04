@@ -36,6 +36,7 @@ from config.settings import settings
 from utils.logger import logger
 from services.dispute_records_service import stripe_dispute_pack_status
 from services.shopify_webhook_ingest import verify_shopify_hmac, ingest_shopify_webhook
+from services.shopify_webhook_payload_rule import minimize_webhook_payload
 from services.shopify_commerce_event_ingest import (
     apply_shopify_refund_to_attribution_edges,
     ingest_shopify_commerce_event_best_effort,
@@ -2401,21 +2402,6 @@ async def handle_stripe_webhook(
 # Shopify GDPR Webhooks (static endpoint for Partner Dashboard configuration)
 # ============================================================================
 
-# PII keys stripped when scrubbing webhook-event payloads during redaction. Kept
-# in sync with services/shopify_webhook_ingest._PII_KEYS (fix #6); duplicated here
-# to scrub historical rows persisted BEFORE fix #6 landed.
-_GDPR_SCRUB_KEYS = (
-    "customer",
-    "email",
-    "contact_email",
-    "phone",
-    "billing_address",
-    "shipping_address",
-    "customer_locale",
-    "browser_ip",
-    "customer_url",
-)
-
 _REDACTED_NAME = "[REDACTED]"
 
 
@@ -2430,20 +2416,11 @@ def _redacted_email(original: Optional[str]) -> str:
     return f"redacted+{digest}@redacted.invalid"
 
 
-def _scrub_webhook_event_payload(payload_json: Any) -> Any:
-    """Strip PII keys from a stored webhook-event payload (dict-in, dict-out)."""
+def _scrub_webhook_event_payload(payload_json: Any, topic: str) -> Any:
+    """Reduce a stored webhook-event payload to what its topic may keep."""
     if not isinstance(payload_json, dict):
         return payload_json
-    for key in _GDPR_SCRUB_KEYS:
-        payload_json.pop(key, None)
-    line_items = payload_json.get("line_items")
-    if isinstance(line_items, list):
-        for item in line_items:
-            if isinstance(item, dict):
-                item.pop("destination_location", None)
-                item.pop("origin_location", None)
-    payload_json["pii_stripped"] = True
-    return payload_json
+    return minimize_webhook_payload(topic, payload_json)
 
 
 async def _record_gdpr_request(
@@ -2494,7 +2471,7 @@ async def _scrub_webhook_events_for_email(
 
     rows = await database.fetch_all(
         """
-        SELECT id, payload_json
+        SELECT id, topic, payload_json
         FROM pcs_shopify_webhook_events
         WHERE lower(shop_domain) = :shop_domain
           AND topic LIKE 'orders/%'
@@ -2514,7 +2491,7 @@ async def _scrub_webhook_events_for_email(
             continue
         if target not in json.dumps(payload, ensure_ascii=False, default=str).lower():
             continue
-        cleaned = _scrub_webhook_event_payload(payload)
+        cleaned = _scrub_webhook_event_payload(payload, row["topic"])
         await database.execute(
             "UPDATE pcs_shopify_webhook_events SET payload_json = CAST(:p AS jsonb) WHERE id = :id",
             {"p": json.dumps(cleaned, ensure_ascii=False, default=str), "id": row["id"]},
@@ -2531,7 +2508,7 @@ async def _scrub_webhook_events_for_shop(*, shop_domain: Optional[str]) -> int:
 
     rows = await database.fetch_all(
         """
-        SELECT id, payload_json
+        SELECT id, topic, payload_json
         FROM pcs_shopify_webhook_events
         WHERE lower(shop_domain) = :shop_domain
           AND topic LIKE 'orders/%'
@@ -2548,7 +2525,7 @@ async def _scrub_webhook_events_for_shop(*, shop_domain: Optional[str]) -> int:
                 continue
         if not isinstance(payload, dict):
             continue
-        cleaned = _scrub_webhook_event_payload(payload)
+        cleaned = _scrub_webhook_event_payload(payload, row["topic"])
         await database.execute(
             "UPDATE pcs_shopify_webhook_events SET payload_json = CAST(:p AS jsonb) WHERE id = :id",
             {"p": json.dumps(cleaned, ensure_ascii=False, default=str), "id": row["id"]},
@@ -3036,7 +3013,8 @@ async def _process_shopify_webhook_event(
                 connector="shopify",
                 event_type="inventory_webhook" if topic == "inventory_levels/update" else "product_webhook",
                 topic=topic,
-                payload_json=data if isinstance(data, dict) else {"raw": data},
+                # Reduced like the stored event: no code reads this copy, the job re-pulls.
+                payload_json=minimize_webhook_payload(topic, data),
                 source_ref=x_shopify_webhook_id or f"{merchant_id}:{topic}",
                 occurred_at=occurred_at,
             )

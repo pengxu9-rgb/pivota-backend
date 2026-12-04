@@ -1,8 +1,10 @@
 """Stand-in addresses for the sandbox tests.
 
-The repo is public: prod's and staging's private IPs and the sandbox's private range are held only
-as sha256 digests (config/sandbox_guard.py, config/sandbox_identity.py). The tests swap in digests of
-documentation-range addresses (RFC 5737) and use those, so no real address is written in a test.
+The repo is public: prod's and staging's private IPs are not held anywhere in it (the sandbox guard
+refuses every private address outside the sandbox's own range, so it needs no list of prod's), and the
+sandbox's private range is held as a sha256 digest (config/sandbox_identity.py). The tests swap in the
+digest of a documentation-range network (RFC 5737) and use addresses in and around it, so no real
+address is written in a test. (Python counts the RFC 5737 ranges as private, as it does RFC 1918.)
 Import ``stand_in_addresses`` into a test module to apply it to every test there (autouse)."""
 
 from __future__ import annotations
@@ -12,11 +14,9 @@ import ipaddress
 
 import pytest
 
-from config import sandbox_guard as _guard
 from config import sandbox_identity as _identity
 
-#: The REAL digests, read before any test swaps them (for the shape and the no-real-address checks).
-REAL_PROD_IP_SHA256 = _guard._PROD_PRIVATE_IP_SHA256
+#: The REAL digest, read before any test swaps it (for the shape and the no-real-address checks).
 REAL_SANDBOX_DB_NETWORKS_SHA256 = _identity.SANDBOX_DB_NETWORKS_SHA256
 
 #: The stand-in sandbox range: a /25 inside TEST-NET-2, so an address can sit just outside it.
@@ -43,8 +43,6 @@ def network_sha256(network: str) -> str:
 def use_stand_ins(monkeypatch) -> None:
     net = ipaddress.ip_network(SANDBOX_NETWORK)
     monkeypatch.setattr(_identity, "SANDBOX_DB_NETWORKS_SHA256", ((net.prefixlen, network_sha256(SANDBOX_NETWORK)),))
-    monkeypatch.setattr(_guard, "_PROD_PRIVATE_IP_SHA256",
-                        frozenset(ip_sha256(ip) for ip in (PROD_DB_IP, PROD_REDIS_IP, STAGING_DB_IP)))
 
 
 @pytest.fixture(autouse=True)

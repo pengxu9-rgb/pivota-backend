@@ -128,7 +128,7 @@ gcloud run jobs execute audit-domainless-offer-currency --region us-west1 --proj
 
 It was `.github/workflows/derive-offer-market-currency.yml` until 2026-08-26, and
 that lane cannot come back. Cloud SQL `pivota-pg` has no public IP
-(`ipv4Enabled=false`, private `10.25.0.2` only), so a GitHub-hosted runner has no
+(`ipv4Enabled=false`, private `<prod-sql-private-ip>` (value: infra/gcp/README.md, Private addresses) only), so a GitHub-hosted runner has no
 route to it — there is no value the `DATABASE_URL` repo secret could hold that
 would work. It only ever ran because that secret pointed at Railway's public
 proxy, and Railway was decommissioned 2026-08-25. The workflow last ran 08-24,

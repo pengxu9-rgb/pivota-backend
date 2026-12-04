@@ -502,9 +502,11 @@ async def test_an_extension_the_admin_did_not_install_is_refused_even_u_escaped(
 
 MARK = "rv_pwned_role"
 #: With the parser's allowlist SWITCHED OFF, each bypass's statements are executed as the apply role.
-#: None of them may create a role or change who the session is: the role is the gate on its own.
+#: None of them may create a role or change who the session is: the role is the gate on its own. Every name
+#: is qualified (the apply pins an empty search_path, and "no schema has been selected" is not the role's
+#: refusal), and RAW_REFUSALS says WHICH refusal each must meet, so none passes for another reason.
 RAW_BYPASSES = {
-    "cr_line_comment": ["CREATE TABLE t1 (a int)", "CREATE ROLE %s" % MARK],
+    "cr_line_comment": ["CREATE TABLE public.t1 (a int)", "CREATE ROLE %s" % MARK],
     "ctas_runs_function": [
         "CREATE FUNCTION public.f() RETURNS int LANGUAGE plpgsql AS $$BEGIN EXECUTE 'CREATE ROLE %s'; RETURN 1; END$$" % MARK,
         "CREATE TABLE public.t AS SELECT public.f() AS x"],
@@ -516,10 +518,31 @@ RAW_BYPASSES = {
     "set_session_authorization": ["SET session_authorization = 'postgres'"],
     "language_c": ["CREATE FUNCTION public.g(int) RETURNS int LANGUAGE \"c\" AS 'int4inc', 'int4inc'"],
     "language_internal": ["CREATE FUNCTION public.g(int) RETURNS int LANGUAGE \"internal\" AS 'int4inc'"],
-    "extension_dblink": ['CREATE EXTENSION U&"dbl\\0069nk"'],
+    "extension_dblink": ['CREATE EXTENSION U&"dbl\\0069nk" SCHEMA public'],
     "alter_sequence_owner": ["CREATE SEQUENCE public.s", "ALTER SEQUENCE public.s OWNER TO pg_monitor"],
-    "two_commands_in_one": ["CREATE TABLE a1 (x int); CREATE ROLE %s" % MARK],
+    "two_commands_in_one": ["CREATE TABLE public.a1 (x int); CREATE ROLE %s" % MARK],
 }
+
+
+#: SQLSTATE and message (15 and 17 wordings).
+RAW_REFUSALS = {
+    "cr_line_comment": ("42501", "permission denied to create role"),
+    "ctas_runs_function": ("42501", "permission denied to create role"),
+    "matview_runs_function": ("42501", "permission denied to create role"),
+    "create_schema_grant": ("42501", "permission denied for database"),
+    "set_config_role": ("42501", "permission denied to set role"),
+    "set_session_authorization": ("42501", "permission denied to set session authorization"),
+    "language_c": ("42501", "permission denied for language c$"),
+    "language_internal": ("42501", "permission denied for language internal"),
+    "extension_dblink": ("42501", 'permission denied to create extension "dblink"'),
+    "alter_sequence_owner": ("42501", "must be (member of role|able to SET ROLE)"),
+    # not the role: the apply prepares each statement, and the protocol takes one command per statement
+    "two_commands_in_one": ("42601", "cannot insert multiple commands into a prepared statement"),
+}
+
+
+def test_every_raw_bypass_names_its_own_refusal():
+    assert set(RAW_BYPASSES) == set(RAW_REFUSALS)
 
 
 @pytest.mark.parametrize("name", sorted(RAW_BYPASSES))
@@ -531,8 +554,10 @@ async def test_with_the_parser_switched_off_the_role_still_stops_every_bypass(db
         store = _hand_drop(tmp_path, "CREATE TABLE public.x (a int);", pg_dump_version="%d.1" % await _server_major(dst))
         monkeypatch.setattr(A, "validate_schema_sql",
                             lambda text: A.SchemaPlan(tuple(RAW_BYPASSES[name]), frozenset(), len(RAW_BYPASSES[name])))
-        with pytest.raises((asyncpg.exceptions.PostgresError, A.SchemaRefused)):
+        sqlstate, match = RAW_REFUSALS[name]
+        with pytest.raises(asyncpg.exceptions.PostgresError, match=match) as refused:
             await A.apply_schema(dst, store)
+        assert refused.value.sqlstate == sqlstate
         assert await dst.fetchval("SELECT current_user") == APPLY_ROLE
         assert await A._user_table_count(dst) == 0  # all of it rolled back
     finally:
@@ -1011,9 +1036,8 @@ async def test_a_dump_credential_that_owns_or_may_alter_anything_never_dumps(dbs
 
 
 async def test_the_dump_is_read_only_even_when_the_role_is_not(dbs, tmp_path):
-    """The client option, not the role's default: writes, CREATE and ALTER ROLE SET all fail. lo_create does
-    NOT (measured on PG15: a READ ONLY transaction allows it); PUBLIC may run it on every role, the dump's
-    SQL never calls it, and closing it is a prod-wide REVOKE (docs/sandbox/schema_bootstrap.md)."""
+    """The client option, not the role's default: writes, CREATE and ALTER ROLE SET all fail. lo_create is
+    its own test below."""
     import asyncpg
 
     await dbs.execute('ALTER ROLE "%s" RESET default_transaction_read_only' % DUMP_ROLE)
@@ -1023,10 +1047,58 @@ async def test_the_dump_is_read_only_even_when_the_role_is_not(dbs, tmp_path):
     try:
         for statement in ('ALTER ROLE "%s" SET work_mem = \'2MB\'' % DUMP_ROLE, "CREATE TEMP TABLE tt (a int)",
                           "CREATE FUNCTION pg_temp.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"):
-            with pytest.raises(asyncpg.exceptions.PostgresError):
+            with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
                 await session.execute(statement)
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("call", ["pg_catalog.lo_create(0)", "pg_catalog.lo_creat(-1)", "pg_catalog.lo_from_bytea(0, 'x')"])
+async def test_lo_create_in_the_dumps_session(dbs, call):
+    """What the accepted trade-off (RUNBOOK 10a-role, docs/sandbox/schema_bootstrap.md) rests on, per major: 15
+    lets a READ ONLY transaction create a large object, 16 and later refuse. A session that says READ WRITE
+    may on every major, so read-only is not what keeps the credential from it. Rolled back each time."""
+    import asyncpg
+
+    session = await asyncpg.connect(DUMPER, server_settings={"default_transaction_read_only": "on"})
+    try:
+        async def create():
+            assert await session.fetchval("SELECT " + call) > 0
+
+        await session.execute("BEGIN")
+        assert await session.fetchval("SHOW transaction_read_only") == "on"
+        if await _server_major(session) >= 16:
+            with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
+                await create()
+        else:
+            await create()
+        await session.execute("ROLLBACK")
+        await session.execute("BEGIN READ WRITE")
+        await create()
+        await session.execute("ROLLBACK")
+    finally:
+        await session.close()
+
+
+async def test_a_dump_credential_that_may_maintain_a_table_never_dumps(dbs, tmp_path):
+    """17's MAINTAIN, next to F_CASES. An older server has no such privilege to grant."""
+    import asyncpg
+
+    maintain = 'GRANT MAINTAIN ON public.offers TO "%s"' % DUMP_ROLE
+    src_admin = await asyncpg.connect(SRC)
+    try:
+        if await _server_major(src_admin) < 17:
+            with pytest.raises(asyncpg.exceptions.PostgresSyntaxError):
+                await src_admin.execute(maintain)
+            return
+        await src_admin.execute(maintain)
+        done = _dump(tmp_path)
+        assert done.returncode == 3 and "may create a trigger" in done.stderr, done.stderr
+        assert not (tmp_path / "drop").exists()
+        await src_admin.execute('REVOKE MAINTAIN ON public.offers FROM "%s"' % DUMP_ROLE)
+        assert _dump(tmp_path).returncode == 0  # it was MAINTAIN alone
+    finally:
+        await src_admin.close()
 
 
 async def test_a_not_valid_domain_check_still_runs_so_the_expression_rule_is_what_makes_it_safe(dbs, tmp_path, monkeypatch):

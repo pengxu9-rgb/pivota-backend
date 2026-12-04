@@ -31,6 +31,7 @@ from services.payment_orchestration import a2a_purchase_view, a2a_rail, purchase
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 from tests.fake_provider_vic import HOSTED_HOST, FakeProviderVic  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
 
@@ -404,13 +405,15 @@ async def test_the_client_strips_every_leaked_field_and_reads_only_the_contracts
     fake.buyer("ap_" + "a" * 24, "approved")
     answer = await client.order_status("ap_" + "a" * 24)
     assert answer.ok and answer.credential_fields_stripped == 3 * LEAK_FIELDS  # + checkout
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(answer)
+    assert not says_number(repr(answer), DCVV)
     quote = await client.quote_order({"client_reference": "ap_" + "a" * 24, "currency": "USD",
                                       "items": [{"unit_amount_minor": 100, "quantity": 1}]})
     assert quote.ok and quote.credential_fields_stripped == LEAK_FIELDS and quote.total_minor == 940
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(quote)
+    assert not says_number(repr(quote), DCVV)
 
 
 def test_dynamic_cvv_keys_are_credentials_to_the_shared_stripper():
@@ -620,6 +623,31 @@ async def test_the_rails_cap_bounds_the_all_in_quote_not_only_the_items(a2a, fak
         assert fake.submits() == []
     else:
         assert [o["amount_minor"] for o in fake.submits()] == [QUOTED]
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+async def test_with_no_cap_set_shipping_far_above_the_items_goes_to_the_buyer_all_in(a2a, fake, monkeypatch, raw):
+    # The target is no spending cap of ours: unset, the buyer approves the all-in total, the issuer authorises it.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    total = 9300 + 930000 + 340
+    fake.quote_override = {"shipping_minor": 930000, "total_minor": total}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "approval_page_issued"
+    assert [o["amount_minor"] for o in fake.submits()] == [total]
+
+
+async def test_with_no_cap_set_a_quote_total_that_cannot_be_a_price_ends_the_purchase(a2a, fake, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    fake.quote_override = {"shipping_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                           "total_minor": 9300 + rail_router.AMOUNT_SANITY_MAX_MINOR + 340}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "failed"
+    row = await _row(pid)
+    assert (row["last_error_code"], row["quoted_total_minor"]) == ("vic_quote_over_limit", None)
+    assert fake.submits() == []
 
 
 async def test_shipping_far_above_the_items_is_held_to_the_cap(a2a, fake):
