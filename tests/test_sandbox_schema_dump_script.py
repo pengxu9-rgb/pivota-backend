@@ -475,6 +475,21 @@ def test_anything_but_the_exact_fold_is_still_refused_by_the_dump_and_by_the_app
     with pytest.raises(A.SchemaRefused, match="secret or a person"):
         A.validate_schema_sql(_with(statement))
 
+@pytest.mark.parametrize("shell", ["bash", "/bin/bash"])
+def test_a_dump_full_of_hits_is_refused_with_its_reason_every_time(tmp_path, shell):
+    """Enough hits that the scan's output overflows a pipe buffer: a reader that stopped early would SIGPIPE
+    the fold's sed, and pipefail + set -e would exit 141 with no reason instead of the refusal (controller,
+    23e2b8dce review)."""
+    body = "".join("CREATE INDEX i%d ON public.a USING btree (id) WHERE (id = '%s');\n" % (n, "QUJD" * 11)
+                   for n in range(50000))
+    (tmp_path / "s.sql").write_text(GOOD_SCHEMA.replace("\\unrestrict k1", body + "\\unrestrict k1"))
+    (tmp_path / "l.sql").write_text(LEDGER_ROWS + "\n-- sandbox ledger dump complete\n")
+    for _ in range(5):
+        done = subprocess.run([shell, str(SCRIPT), "check", str(tmp_path / "s.sql"), str(tmp_path / "l.sql")],
+                              capture_output=True, text=True)
+        assert done.returncode == 3 and "looks like a secret or a person" in done.stderr, (done.returncode, done.stderr)
+        assert "QUJD" not in done.stdout + done.stderr
+
 @pytest.mark.parametrize("answer,match", [
     ("role", "superuser or can create roles"),
     ("table", "owns or may write a table"),

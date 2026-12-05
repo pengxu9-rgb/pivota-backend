@@ -98,9 +98,13 @@ check_files() {  # check_files <schema.sql> <ledgers.sql>; dies with exit 3 on a
   [ -z "$meta" ] || die "dump carries a psql meta-command other than \\restrict/\\unrestrict" 3
   # Literal secrets: the kind of the hit only, never the hit.
   # Comments and pg_dump's own \restrict/\unrestrict lines (a random 64-character key) are not scanned.
+  # Counted to the end, never cut short (no head): a reader that stops early SIGPIPEs sed, which has no
+  # `|| true` (a sed error must stop the script, never read as "no hits"), and pipefail + set -e would then
+  # exit 141 with no reason. wc prints a byte count only, never a hit.
   hits=$( { grep -Ev '^(--|\\(restrict|unrestrict) )' "$schema" || true; } | sed "s/$IDENTITY_FOLD_LITERAL/''/g" \
-    | { grep -Eo "$SECRETS" || true; } | head -c 1 )
-  [ -z "$hits" ] || die "schema dump carries a literal that looks like a secret or a person (email, key, token, password, phone, long hex/base64); a human must read it" 3
+    | { grep -Eo "$SECRETS" || true; } | wc -c | tr -d ' ' )
+  case "$hits" in ''|*[!0-9]*) die "could not scan the schema dump for secret-like literals" 3 ;; esac
+  [ "$hits" -eq 0 ] || die "schema dump carries a literal that looks like a secret or a person (email, key, token, password, phone, long hex/base64); a human must read it" 3
   bad=$( { grep -Ev "$LEDGER_LINE" "$ledgers" || true; } )
   [ -z "$bad" ] || die "ledger dump carries a line that is not an explicit-column ledger INSERT" 3
 }
