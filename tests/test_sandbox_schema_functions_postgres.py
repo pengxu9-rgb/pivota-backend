@@ -142,7 +142,7 @@ async def test_none_of_the_listed_functions_runs_during_the_apply(dbs, tmp_path,
 
 
 def _drop(tmp_path, text, major):
-    tables = len(re.findall(r"(?m)^CREATE TABLE ", text))
+    tables = len(re.findall(r"(?m)^CREATE (UNLOGGED )?TABLE ", text))  # pg_dump writes an UNLOGGED one so
     return _hand_drop(tmp_path, text, tables_live=tables, pg_dump_version="%d.1" % major)
 
 

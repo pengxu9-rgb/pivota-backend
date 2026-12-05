@@ -130,6 +130,8 @@ INSERT INTO schema_migrations (id) VALUES ('001_taxonomy.sql'), ('052_commerce_k
 CREATE TABLE a2a_rail_manual_resolution_audit (id int);
 CREATE TABLE merchant_agent_checkout_facts (id int);
 CREATE TABLE partner_agent_merchant_blocks (id int);
+-- pg_dump writes this one as CREATE UNLOGGED TABLE: the dump counts it, the apply keeps it unlogged
+CREATE UNLOGGED TABLE call_counters (k TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);
 COMMENT ON TABLE merchants IS 'comment-that-must-never-leave';
 GRANT SELECT ON merchants TO PUBLIC;
 INSERT INTO merchants VALUES ('m1', 'Brand', 'owner@person.example');
@@ -291,8 +293,15 @@ async def test_the_sandbox_gets_prods_schema_exactly_and_no_rows(dbs, tmp_path):
         assert row["title_lower"] == "tint" and row["price_checked_at"] is None
         with pytest.raises(asyncpg.exceptions.CheckViolationError):
             await dst.execute("INSERT INTO offers (merchant_id, title, price, currency) VALUES ('s1', 'x', 1, 'usd')")
+        # the UNLOGGED table: dumped as one, counted on both sides, and still unlogged in the sandbox
+        assert await dst.fetchval("SELECT relpersistence::text FROM pg_class WHERE oid = 'public.call_counters'::regclass") == "u"
     finally:
         await dst.close()
+    text = gzip.decompress((tmp_path / "drop" / STAMP / "schema.sql.gz").read_bytes()).decode()
+    manifest = json.loads((tmp_path / "drop" / STAMP / "_MANIFEST.json").read_text())
+    assert text.count("\nCREATE UNLOGGED TABLE ") == 1 and "CREATE UNLOGGED TABLE public.call_counters" in text
+    assert manifest["tables_in_dump"] == manifest["tables_live"] == report["tables"] \
+        == text.count("\nCREATE TABLE ") + text.count("\nCREATE UNLOGGED TABLE ")
     assert _schema_of(SRC) == _schema_of(DST)
 
 

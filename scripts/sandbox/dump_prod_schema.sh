@@ -468,13 +468,31 @@ done
 
 check_files "$WORK/schema.sql" "$WORK/ledgers.sql"
 
-# --- completeness: no fewer tables than the live source -----------------------------------------------------
-DUMPED=$(env LC_ALL=C grep -c '^CREATE TABLE ' "$WORK/schema.sql" || true)
-LIVE=$(query "select count(*) from information_schema.tables where table_schema not in
-  ('pg_catalog','information_schema') and table_schema not like 'pg_toast%' and table_type='BASE TABLE'
-  and table_schema::pg_catalog.text <> all (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])")
-[[ "$LIVE" =~ ^[1-9][0-9]*$ ]] || die "could not count the source's tables" 3  # none is not a count either
-[ "$DUMPED" -ge "$LIVE" ] || die "schema dump has fewer tables ($DUMPED) than the source ($LIVE)" 3
+# --- completeness: no fewer tables than the live source, kind by kind ------------------------------------------
+# pg_dump writes a permanent table (partitioned or a partition too) as `CREATE TABLE` and an UNLOGGED one as
+# `CREATE UNLOGGED TABLE`; it never dumps a TEMP one (another session's, and pg_temp is not dumped). The live side
+# is the same set as before (information_schema's base tables outside the excluded schemas) split by
+# pg_class.relpersistence, so each kind is counted on both sides: an extra table of one kind never covers a
+# missing one of the other.
+DUMPED_P=$(env LC_ALL=C grep -c '^CREATE TABLE ' "$WORK/schema.sql" || true)
+DUMPED_U=$(env LC_ALL=C grep -c '^CREATE UNLOGGED TABLE ' "$WORK/schema.sql" || true)
+LIVE_PU=$(query "select (count(*) filter (where c.relpersistence = 'p'))::pg_catalog.text || ' '
+    || (count(*) filter (where c.relpersistence = 'u'))::pg_catalog.text || ' ' || count(*)::pg_catalog.text
+  from information_schema.tables t
+  join pg_catalog.pg_namespace n on n.nspname::pg_catalog.text = t.table_schema::pg_catalog.text
+  join pg_catalog.pg_class c on c.relnamespace = n.oid and c.relname::pg_catalog.text = t.table_name::pg_catalog.text
+  where t.table_schema not in ('pg_catalog','information_schema') and t.table_schema not like 'pg_toast%'
+  and t.table_type='BASE TABLE'
+  and t.table_schema::pg_catalog.text <> all (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])")
+# "<permanent> <unlogged> <all>": all == the two, so no base table of a third kind goes uncounted
+[[ "$LIVE_PU" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]] || die "could not count the source's tables" 3
+LIVE_P=${BASH_REMATCH[1]}; LIVE_U=${BASH_REMATCH[2]}
+LIVE=$((10#$LIVE_P + 10#$LIVE_U))
+[ "$LIVE" = "$((10#${BASH_REMATCH[3]}))" ] || die "could not count the source's tables (a base table that is neither permanent nor unlogged)" 3
+[ "$LIVE" -ge 1 ] || die "could not count the source's tables" 3  # none is not a count either
+[ "$DUMPED_P" -ge "$LIVE_P" ] && [ "$DUMPED_U" -ge "$LIVE_U" ] \
+  || die "schema dump has fewer tables ($DUMPED_P permanent, $DUMPED_U unlogged) than the source ($LIVE_P permanent, $LIVE_U unlogged)" 3
+DUMPED=$((DUMPED_P + DUMPED_U))
 LEDGER_ROWS=$(env LC_ALL=C grep -c '^INSERT INTO ' "$WORK/ledgers.sql" || true)
 
 must_be_the_source   # again: every query above and the dump itself went where this one goes

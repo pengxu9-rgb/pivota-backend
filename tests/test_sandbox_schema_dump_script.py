@@ -7,6 +7,7 @@ the tests see that the password never reaches argv and that --lock-wait-timeout 
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -24,6 +25,12 @@ GOOD_SCHEMA = (
     "--\n-- PostgreSQL database dump\n--\n\\restrict k1\nSET statement_timeout = 0;\n"
     "CREATE TABLE public.a (id integer);\nCREATE TABLE public.b (id integer);\n\\unrestrict k1" + TRAILER
 )
+
+
+def _with(statement):
+    return GOOD_SCHEMA.replace("\\unrestrict k1", statement + "\n\\unrestrict k1")
+
+
 LEDGER_ROWS = ("INSERT INTO public.schema_migrations (id, applied_at) VALUES ('001_taxonomy.sql', "
                "'2026-01-01 00:00:00+00');")
 
@@ -77,7 +84,7 @@ def harness(tmp_path):
     log = tmp_path / "log"
     log.mkdir()
 
-    def run(schema=GOOD_SCHEMA, ledger_rows=LEDGER_ROWS, live="2", ledgers="schema_migrations", **env_extra):
+    def run(schema=GOOD_SCHEMA, ledger_rows=LEDGER_ROWS, live="2 0 2", ledgers="schema_migrations", **env_extra):
         (tmp_path / "schema.sql").write_text(schema)
         (tmp_path / "rows.sql").write_text(ledger_rows + ("\n" if ledger_rows else ""))
         env = {"PATH": "%s:/usr/bin:/bin" % bin_dir, "HOME": str(tmp_path), "PIVOTA_ENV": "production",
@@ -258,15 +265,48 @@ def test_a_truncated_schema_never_leaves_prod(harness):
 
 
 def test_a_table_shortfall_never_leaves_prod(harness):
-    done = harness(live="3")  # the dump has 2 CREATE TABLEs, the "source" 3
+    done = harness(live="3 0 3")  # the dump has 2 CREATE TABLEs, the "source" 3
     assert done.returncode == 3 and "fewer tables" in done.stderr
     assert not harness.drop.exists()
 
 
 def test_an_unreadable_live_count_is_a_refusal(harness):
-    for live in ("", "0", "00", "x", "-1"):
+    for live in ("", "0", "2", "00", "x", "-1", "0 0 0", "2 0", "2 x 2", "2 0 x", "2 0 2 1", " 2 0 2", "2  0 2",
+                 "2 0 3"):  # the last: a base table that is neither permanent nor unlogged
         done = harness(live=live)
-        assert done.returncode == 3 and "count the source" in done.stderr and not harness.drop.exists()
+        assert done.returncode == 3 and "count the source" in done.stderr and not harness.drop.exists(), live
+
+
+#: pg_dump's own shape for an UNLOGGED table (with its primary key, as pg_dump writes it after the tables).
+UNLOGGED = ("CREATE UNLOGGED TABLE public.u (k text NOT NULL, n integer DEFAULT 0 NOT NULL);\n"
+            "ALTER TABLE ONLY public.u\n    ADD CONSTRAINT u_pkey PRIMARY KEY (k);")
+
+
+def test_an_unlogged_table_is_counted_as_dumped(harness):
+    done = harness(schema=_with(UNLOGGED), live="2 1 3")
+    assert done.returncode == 0, done.stderr
+    manifest = json.loads((harness.drop / STAMP / "_MANIFEST.json").read_text())
+    assert manifest["tables_in_dump"] == 3 and manifest["tables_live"] == 3
+
+
+@pytest.mark.parametrize("schema,live", [
+    (GOOD_SCHEMA, "2 1 3"),                                                       # the unlogged one is missing
+    (_with("CREATE TABLE public.c (id integer);"), "2 1 3"),                      # ... and a permanent extra does not cover it
+    (_with(UNLOGGED).replace("CREATE TABLE public.b (id integer);\n", ""), "2 1 3"),  # a permanent one is missing
+    (_with(UNLOGGED + "\nCREATE UNLOGGED TABLE public.v (k text);"), "3 0 3"),     # unlogged extras do not cover it
+])
+def test_a_missing_table_of_either_kind_is_still_refused(harness, schema, live):
+    done = harness(schema=schema, live=live)
+    assert done.returncode == 3 and "fewer tables" in done.stderr and not harness.drop.exists(), done.stderr
+
+
+def test_an_unlogged_table_passes_the_apply_and_stays_unlogged():
+    """The sandbox keeps it UNLOGGED, as pg_dump wrote it: the sandbox's schema is the source's, and an unlogged
+    table there behaves as it does in the source (a crash empties it)."""
+    from jobs import sandbox_schema_apply as A
+
+    plan = A.validate_schema_sql(_with(UNLOGGED))
+    assert any(sql.lstrip().startswith("CREATE UNLOGGED TABLE public.u") for sql in plan.statements)
 
 
 @pytest.mark.parametrize("row", [
@@ -421,9 +461,6 @@ FOLD_STATEMENTS = (
     "CREATE TABLE public.c (a text DEFAULT '%s');" % FOLD,
 )
 
-
-def _with(statement):
-    return GOOD_SCHEMA.replace("\\unrestrict k1", statement + "\n\\unrestrict k1")
 
 
 def test_the_identity_fold_constant_is_the_same_in_both_scanners_and_in_the_code_that_writes_it():
