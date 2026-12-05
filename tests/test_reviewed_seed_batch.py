@@ -286,8 +286,6 @@ def gate_at(observed, **changes):
 @pytest.mark.parametrize(("gate", "now", "message"), [
     (None, NOW, "not GATE_OPEN"), (gate_at(NOW, verdict="GATE_CLOSED"), NOW, "not GATE_OPEN"),
     (gate_at(NOW - timedelta(seconds=181)), NOW, "stale"), (gate_at(NOW + timedelta(seconds=1)), NOW, "stale"),
-    (gate_at(datetime(2026, 1, 2, 5, 20, tzinfo=timezone.utc)), datetime(2026, 1, 2, 5, 21, tzinfo=timezone.utc),
-     "closed one-off window"),
     # A bare GATE_OPEN is not enough: the reviewed core's field rules apply.
     ({"verdict": "GATE_OPEN", "observed_at": NOW.isoformat()}, NOW, "CPU and running-job readings"),
     (gate_at(NOW, cpu_peak_5m=0.2), NOW, "CPU and running-job readings"),
@@ -304,6 +302,14 @@ def test_gate_refusals(gate, now, message):
 
 def test_gate_accepts_a_fresh_open_read_from_the_gate_script():
     assert job.check_gate(json.dumps(gate_at(NOW)), NOW)["verdict"] == "GATE_OPEN"
+
+
+@pytest.mark.parametrize(("hour", "minute"), [(5, 20), (10, 45)])
+def test_gate_has_no_clock_window_of_its_own(hour, minute):
+    """The old 05:15-06:15Z / 10:30-11:20Z windows are gone (oneoff_gate.py has none either): a fresh GATE_OPEN
+    with the gate's readings passes at any hour."""
+    now = datetime(2026, 1, 2, hour, minute, 30, tzinfo=timezone.utc)
+    assert job.check_gate(json.dumps(gate_at(now - timedelta(seconds=30))), now)["verdict"] == "GATE_OPEN"
 
 
 def test_plan_refuses_any_write_switch_value(job_env, monkeypatch):
