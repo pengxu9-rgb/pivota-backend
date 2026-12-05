@@ -4,7 +4,7 @@ Prints a summary line and then the literal line `GATE_OPEN` (exit 0) only when A
 `GATE_CLOSED: <reason>` and exits 3. Any API error, timeout, empty or unreadable answer closes the gate.
 
   - pivota-pg CPU utilization is below 0.20 at every point of the last 5 minutes (Cloud Monitoring), with at
-    least 3 finite points spanning at least 3 minutes, no executionErrors, and every page read;
+    least 3 finite points spanning at least 2 minutes, no executionErrors, and every page read;
   - no Cloud Run job execution is running, except jobs on the reviewed NON_DB_JOBS list (empty). Read three
     ways: every job's latest execution, ALL executions (no --limit), and per job for relgraph-sync and
     retailer-ingest-drain. The jobs list must contain those two, and the execution list must not be empty;
@@ -47,7 +47,7 @@ DATABASE_ID = "pivota-prod:pivota-pg"
 CPU_LIMIT = 0.20
 LOOKBACK = timedelta(minutes=5)
 MIN_CPU_POINTS = 3
-MIN_CPU_SPAN = timedelta(minutes=3)
+MIN_CPU_SPAN = timedelta(minutes=2)  # Cloud SQL samples every 60 s: 3 points span 120 s
 MAX_CPU_PAGES = 5
 TIMEOUT_SECONDS = 30
 DEADLINE_SECONDS = 300
@@ -158,7 +158,8 @@ def cpu_peak(pages: list[dict]) -> float:
                 values.append(value)
                 times.append(parse_time(point.get("interval", {}).get("endTime")))
     # Three rules, each named when it fails. (One message, "too few CPU points (N)", used to stand for all three, so
-    # 3 points spanning 2 minutes printed "too few CPU points (3)" with MIN_CPU_POINTS = 3.)
+    # 3 points spanning 2 minutes printed "too few CPU points (3)" with MIN_CPU_POINTS = 3, under the old 3-minute
+    # MIN_CPU_SPAN that 3 one-minute samples can never meet.)
     if len(values) < MIN_CPU_POINTS:
         raise GateClosed(f"too few CPU points in the last 5 min ({len(values)}, need {MIN_CPU_POINTS})")
     if None in times:

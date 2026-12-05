@@ -100,7 +100,7 @@ def test_a_non_finite_point_after_a_valid_one_closes(bad):
 
 @pytest.mark.parametrize(("cpu", "message"), [
     ([], "too few CPU points"), (pages(0.05), "too few CPU points"), (pages(0.05, 0.05), "too few CPU points"),
-    (pages(0.05, 0.05, 0.05, span_minutes=2), "CPU points span 120 s"),
+    (pages(0.05, 0.05, 0.05, span_minutes=1), "CPU points span 60 s"),
     ([{"timeSeries": [{"points": [{"value": {}}]}]}], "unreadable CPU point"),
 ])
 def test_too_few_or_unreadable_points_close(cpu, message):
@@ -108,31 +108,36 @@ def test_too_few_or_unreadable_points_close(cpu, message):
         evaluate(cpu=cpu)
 
 
-def every_minute(count, *, newest_lag=timedelta(minutes=1)):
-    """`count` points one minute apart, as Cloud SQL samples cpu/utilization (every 60 s), the newest `newest_lag`
-    old."""
-    points = [{"value": {"doubleValue": 0.05},
-               "interval": {"endTime": stamp(QUIET - newest_lag - timedelta(minutes=i))}} for i in range(count)]
+def every_minute(*values, newest_lag=timedelta(minutes=1)):
+    """One point per value, one minute apart, as Cloud SQL samples cpu/utilization (every 60 s), the newest
+    `newest_lag` old."""
+    points = [{"value": {"doubleValue": v},
+               "interval": {"endTime": stamp(QUIET - newest_lag - timedelta(minutes=i))}} for i, v in enumerate(values)]
     return [{"timeSeries": [{"points": points}]}]
 
 
+def test_the_cpu_span_rule_is_what_3_one_minute_samples_cover():
+    """12-05: reads of 3 points closed as "too few CPU points (3)" with MIN_CPU_POINTS = 3. It was the span rule:
+    three one-minute samples span 120 s, and MIN_CPU_SPAN was 180 s. It is now 120 s."""
+    assert gate.MIN_CPU_POINTS == 3 and gate.MIN_CPU_SPAN == timedelta(minutes=2)
+    assert evaluate(cpu=every_minute(0.05, 0.06, 0.07)).startswith("cpu_peak_5m=0.07 ")
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=every_minute(0.05, 0.25, 0.07))
+    assert str(caught.value) == "pivota-pg CPU peak 0.25 >= 0.2"
+
+
 def test_each_cpu_rule_names_itself_when_it_fails():
-    """12-05: "too few CPU points in the last 5 min (3)" was printed with MIN_CPU_POINTS = 3. It was the span rule:
-    three one-minute samples span 2 minutes, under MIN_CPU_SPAN (3 min). Not an off-by-one in the count."""
-    assert gate.MIN_CPU_POINTS == 3 and gate.MIN_CPU_SPAN == timedelta(minutes=3)
     with pytest.raises(gate.GateClosed) as caught:
-        evaluate(cpu=every_minute(3))
-    assert str(caught.value) == "CPU points span 120 s of the last 5 min (3 points), need 180 s"
-    with pytest.raises(gate.GateClosed) as caught:
-        evaluate(cpu=every_minute(2))
+        evaluate(cpu=every_minute(0.05, 0.05))
     assert str(caught.value) == "too few CPU points in the last 5 min (2, need 3)"
-    undated = every_minute(4)
+    undated = every_minute(0.05, 0.05, 0.05)
     undated[0]["timeSeries"][0]["points"][1]["interval"] = {}
     with pytest.raises(gate.GateClosed) as caught:
         evaluate(cpu=undated)
     assert str(caught.value) == "a CPU point has no readable endTime"
-    # Four one-minute samples span 3 minutes: the least that opens.
-    assert evaluate(cpu=every_minute(4)).startswith("cpu_peak_5m=0.05 ")
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=pages(0.05, 0.05, 0.05, span_minutes=1.5))
+    assert str(caught.value) == "CPU points span 90 s of the last 5 min (3 points), need 120 s"
 
 
 def test_cpu_points_on_two_pages_are_all_read():
