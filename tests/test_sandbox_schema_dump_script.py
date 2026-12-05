@@ -490,6 +490,126 @@ def test_a_dump_full_of_hits_is_refused_with_its_reason_every_time(tmp_path, she
         assert done.returncode == 3 and "looks like a secret or a person" in done.stderr, (done.returncode, done.stderr)
         assert "QUJD" not in done.stdout + done.stderr
 
+#: The three text tools in the script that read a tool's own output, not the dump; every other grep, sed, tr,
+#: sort and awk reads the dump and must run under `env LC_ALL=C`.
+NOT_OVER_THE_DUMP = (
+    "PG_DUMP_VERSION=$(pg_dump --version | sed -nE ",
+    "sha256() { if command -v sha256sum >/dev/null; then sha256sum \"$1\"; else shasum -a 256 \"$1\"; fi | awk ",
+    "| sed -E 's/.*\"access_token\" *: *\"([^\"]+)\".*/\\1/')\" > \"$WORK/auth.h\" )",
+)
+
+
+def test_every_text_tool_over_the_dump_runs_in_the_c_locale():
+    """A UTF-8 locale widens grep's [A-Za-z] to accented letters (the dump image's LANG did), so every scan of
+    the dump runs as bytes, the way the apply's ASCII ranges read it (controller, 6941f4ad3's image)."""
+    import re
+
+    outside, allowed = [], set()
+    for line in SCRIPT.read_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for m in re.finditer(r"(?<![\w./-])(grep|sed|tr|sort|awk)(?![\w-])", line):
+            if line[:m.start()].endswith("env LC_ALL=C "):
+                continue
+            hit = [a for a in NOT_OVER_THE_DUMP if a in line]
+            if hit:
+                allowed.update(hit)
+            else:
+                outside.append(line.strip())
+    assert outside == []
+    assert allowed == set(NOT_OVER_THE_DUMP)
+    body = SCRIPT.read_text().split("check_files() {", 1)[1].split("\n}\n", 1)[0]
+    assert body.count("env LC_ALL=C grep -Eo \"$SECRETS\"") == 1 and body.count("env LC_ALL=C sed \"s/$IDENTITY_FOLD_LITERAL") == 1
+    assert "export LC_ALL" not in SCRIPT.read_text()  # pg_dump's and psql's encoding handling is left alone
+
+
+#: A grep that widens ranges outside the C locale, the way GNU grep does in a UTF-8 locale: each Latin-1
+#: letter (two UTF-8 bytes, C3 80..BF) reads as an ASCII letter unless LC_ALL=C. It lets every machine run
+#: what a widening locale does, whatever its own grep and locales.
+WIDENING_GREP = r'''#!/usr/bin/env python3
+import os, re, subprocess, sys, tempfile
+real, args = os.environ["REAL_GREP"], sys.argv[1:]
+if os.environ.get("LC_ALL") == "C":
+    os.execv(real, [real] + args)
+widen = lambda b: re.sub(rb"\xc3[\x80-\xbf]", b"A", b)
+i = 0
+while i < len(args) and args[i].startswith("-") and args[i] != "--":
+    i += 1
+i += 1 + (i < len(args) and args[i] == "--")
+opts, files = args[:i], args[i:]
+with tempfile.TemporaryDirectory() as d:
+    if files:
+        copies = []
+        for n, f in enumerate(files):
+            copies.append(os.path.join(d, str(n)))
+            with open(f, "rb") as src, open(copies[-1], "wb") as dst:
+                dst.write(widen(src.read()))
+        sys.exit(subprocess.run([real] + opts + copies).returncode)
+    sys.exit(subprocess.run([real] + opts, input=widen(sys.stdin.buffer.read())).returncode)
+'''
+ACCENTED_RUN = "CREATE TABLE public.c (a text DEFAULT '%s');" % ACCENTED
+
+
+@pytest.fixture
+def widening(tmp_path):
+    import shutil
+
+    real = shutil.which("grep")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "grep").write_text(WIDENING_GREP)
+    (shim / "grep").chmod(0o755)
+    env = dict(os.environ, PATH="%s:%s" % (shim, os.environ["PATH"]), REAL_GREP=real,
+               LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+    # the shim does widen: without LC_ALL=C the accented letters are a long base64 run
+    probe = subprocess.run(["grep", "-Eo", "[A-Za-z0-9+/]{40,}"], input=ACCENTED + "\n", env=env,
+                           capture_output=True, text=True)
+    assert probe.returncode == 0 and probe.stdout.strip(), probe
+    return env
+
+
+def _check(tmp_path, statement, env):
+    (tmp_path / "s.sql").write_text(_with(statement))
+    (tmp_path / "l.sql").write_text(LEDGER_ROWS + "\n-- sandbox ledger dump complete\n")
+    return subprocess.run(["bash", str(SCRIPT), "check", str(tmp_path / "s.sql"), str(tmp_path / "l.sql")],
+                          capture_output=True, text=True, env=env)
+
+
+@pytest.mark.parametrize("statement", FOLD_STATEMENTS + (ACCENTED_RUN,))
+def test_the_fold_and_accented_letters_pass_where_grep_widens_ranges(tmp_path, widening, statement):
+    """Accented letters are no secret kind on either side: the apply's ranges are ASCII code points."""
+    from jobs import sandbox_schema_apply as A
+
+    done = _check(tmp_path, statement, widening)
+    assert done.returncode == 0 and "CHECK OK" in done.stdout, done.stderr
+    A.validate_schema_sql(_with(statement))
+
+
+@pytest.mark.parametrize("statement", FOLD_NEAR_MISSES[:3] + (
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % ("QUJD" * 11),))
+def test_a_real_hit_is_still_refused_where_grep_widens_ranges(tmp_path, widening, statement):
+    done = _check(tmp_path, statement, widening)
+    assert done.returncode == 3 and "looks like a secret or a person" in done.stderr, done.stderr
+
+
+def _widening_locale():
+    for loc in ("en_US.UTF-8", "en_US.utf8", "C.UTF-8", "C.utf8"):
+        probe = subprocess.run(["grep", "-Eo", "[A-Za-z0-9+/]{40,}"], input=ACCENTED + "\n", capture_output=True,
+                               text=True, env=dict(os.environ, LANG=loc, LC_ALL=loc))
+        if probe.returncode == 0 and probe.stdout.strip():
+            return loc
+    return None
+
+
+@pytest.mark.parametrize("statement", FOLD_STATEMENTS[:2] + (ACCENTED_RUN,))
+def test_the_fold_passes_in_a_real_locale_whose_grep_widens_ranges(tmp_path, statement):
+    loc = _widening_locale()
+    if loc is None:
+        pytest.skip("no installed locale makes this machine's grep widen [A-Za-z] to accented letters "
+                    "(BSD grep or ugrep; GNU grep needs a UTF-8 locale such as en_US.UTF-8)")
+    done = _check(tmp_path, statement, dict(os.environ, LANG=loc, LC_ALL=loc))
+    assert done.returncode == 0 and "CHECK OK" in done.stdout, (loc, done.stderr)
+
 @pytest.mark.parametrize("answer,match", [
     ("role", "superuser or can create roles"),
     ("table", "owns or may write a table"),
