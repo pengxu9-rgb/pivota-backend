@@ -406,6 +406,75 @@ def test_every_secret_kind_is_refused_by_the_dump_and_by_the_apply(harness, samp
         A.validate_schema_sql(GOOD_SCHEMA.replace("\\unrestrict k1", statement + "\n\\unrestrict k1"))
 
 
+#: The identity fold's translate() target: a public code constant whose 49 letters match the long-base64 kind.
+FOLD = "AAAAAAEEEEIIIIOOOOOUUUUYaaaaaaeeeeiiiiooooouuuuyy"
+ACCENTED = "ÀÁÂÃÄÅÈÉÊËÌÍÎÏÒÓÔÕÖÙÚÛÜÝàáâãäåèéêëìíîïòóôõöùúûüýÿ"
+#: The shapes a dump carries it in: a function body as written (migration 260), an expression index as
+#: pg_get_indexdef prints one, a plain DEFAULT.
+FOLD_STATEMENTS = (
+    "CREATE FUNCTION public.catalog_products_identity_fold(expression text) RETURNS text\n"
+    "    LANGUAGE sql IMMUTABLE PARALLEL SAFE\n    AS $$\n  SELECT trim(regexp_replace(lower(translate("
+    "regexp_replace(coalesce(expression, ''), '[·•]', '', 'g'), '%s', '%s')), '[^[:alnum:]]+', ' ', 'g'))\n$$;"
+    % (ACCENTED, FOLD),
+    "CREATE INDEX i ON public.a USING btree (TRIM(BOTH FROM regexp_replace(lower(translate((id)::text, "
+    "'%s'::text, '%s'::text)), '[^[:alnum:]]+'::text, ' '::text, 'g'::text)));" % (ACCENTED, FOLD),
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % FOLD,
+)
+
+
+def _with(statement):
+    return GOOD_SCHEMA.replace("\\unrestrict k1", statement + "\n\\unrestrict k1")
+
+
+def test_the_identity_fold_constant_is_the_same_in_both_scanners_and_in_the_code_that_writes_it():
+    from jobs import sandbox_schema_apply as A
+
+    assert A._IDENTITY_FOLD_LITERAL == "'%s'" % FOLD
+    assert SCRIPT.read_text().count('\nIDENTITY_FOLD_LITERAL="\'%s\'"\n' % FOLD) == 1
+    assert "'%s', '%s'" % (ACCENTED, FOLD) in (
+        ROOT / "db/migrations/260_catalog_products_own_name_norm.sql.disabled").read_text()
+
+
+@pytest.mark.parametrize("statement", FOLD_STATEMENTS)
+def test_the_identity_fold_passes_the_dump_and_the_apply(harness, tmp_path, statement):
+    from jobs import sandbox_schema_apply as A
+
+    done = harness(schema=_with(statement))
+    assert done.returncode == 0, done.stderr
+    A.validate_schema_sql(_with(statement))
+    (tmp_path / "s.sql").write_text(_with(statement))  # the `check` that the human read and promote run
+    (tmp_path / "l.sql").write_text(LEDGER_ROWS + "\n-- sandbox ledger dump complete\n")
+    checked = subprocess.run(["bash", str(SCRIPT), "check", str(tmp_path / "s.sql"), str(tmp_path / "l.sql")],
+                             capture_output=True, text=True)
+    assert checked.returncode == 0 and "CHECK OK" in checked.stdout, checked.stderr
+
+
+#: Near the fold but not it, each still refused by both: one letter changed, all lower case, one letter more
+#: or less, the fold run on into another base64 run (either side), the fold beside a real one, a doubled
+#: fold, and a translate() over another long run of plain letters (two shapes).
+FOLD_NEAR_MISSES = (
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % FOLD.replace("UUUUY", "UUUUZ"),
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % FOLD.lower(),
+    "CREATE TABLE public.c (a text DEFAULT '%sy');" % FOLD,
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % FOLD[1:],
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % (FOLD + "QUJD" * 11),
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % ("QUJD" * 11 + FOLD),
+    "CREATE TABLE public.c (a text DEFAULT ('%s' || '%s'));" % (FOLD, "QUJD" * 11),
+    "CREATE TABLE public.c (a text DEFAULT '%s');" % (FOLD * 2),
+    "CREATE TABLE public.c (a text DEFAULT translate('x', '%s', '%s'));" % (ACCENTED, "B" * 49),
+    "CREATE TABLE public.c (a text DEFAULT translate('x', 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP', 'x'));",
+)
+
+
+@pytest.mark.parametrize("statement", FOLD_NEAR_MISSES)
+def test_anything_but_the_exact_fold_is_still_refused_by_the_dump_and_by_the_apply(harness, statement):
+    from jobs import sandbox_schema_apply as A
+
+    done = harness(schema=_with(statement))
+    assert done.returncode == 3 and "looks like a secret or a person" in done.stderr, (statement, done.stderr)
+    with pytest.raises(A.SchemaRefused, match="secret or a person"):
+        A.validate_schema_sql(_with(statement))
+
 @pytest.mark.parametrize("answer,match", [
     ("role", "superuser or can create roles"),
     ("table", "owns or may write a table"),

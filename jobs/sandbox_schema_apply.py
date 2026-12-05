@@ -137,6 +137,12 @@ _SECRET_LITERAL = re.compile(
     r"|\+[1-9][0-9]{7,14}\b|\(?\b[0-9]{3}\)?[ .-][0-9]{3}[ .-][0-9]{4}\b"  # a phone number
     r"|[0-9a-fA-F]{32,}|[A-Za-z0-9+/]{40,}={0,2}"                       # long hex / base64
 )
+#: The one literal _SECRET_LITERAL lets through, blanked to '' (quotes kept, so nothing on either side joins)
+#: before the search: the identity fold's translate() target, a public code constant (migration 260's
+#: catalog_products_identity_fold, the gateway's IDENTITY_FOLDED) whose 49 letters match the long-base64 kind.
+#: Only this exact quoted string; == the dump's IDENTITY_FOLD_LITERAL (tested).
+_IDENTITY_FOLD_LITERAL = "'AAAAAAEEEEIIIIOOOOOUUUUYaaaaaaeeeeiiiiooooouuuuyy'"
+
 
 
 def _pglast():
@@ -499,7 +505,7 @@ def validate_schema_sql(text: str) -> SchemaPlan:
             if printed not in executed:
                 raise SchemaRefused("schema file carries a SET or SELECT outside pg_dump's preamble (%s)"
                                     % " ".join(printed.split()[:2]))
-        if _SECRET_LITERAL.search(printed):
+        if _SECRET_LITERAL.search(printed.replace(_IDENTITY_FOLD_LITERAL, "''")):
             raise SchemaRefused("schema file carries a literal that looks like a secret or a person")
         if kind == "CreateExtensionStmt" and node.extname in _SKIPPED_EXTENSIONS:
             line = _COMMENT_LINES_BEFORE.sub("", sql)  # pg_dump's own "-- Name: ..." lines
