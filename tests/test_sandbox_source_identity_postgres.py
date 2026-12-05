@@ -863,7 +863,7 @@ async def test_a_reviewed_schema_is_left_out_without_any_privilege_on_it(dbs, tm
     assert done.returncode == 0, done.stderr
     text = gzip.decompress((tmp_path / "drop" / STAMP / "schema.sql.gz").read_bytes()).decode()
     assert "other_app" not in text and "CREATE TABLE public.a_pk" in text
-    assert json.loads((tmp_path / "drop" / STAMP / "_MANIFEST.json").read_text())["tables_live"] == text.count("\nCREATE TABLE ")
+    assert json.loads((tmp_path / "drop" / STAMP / "_MANIFEST.json").read_text())["tables_live"] == text.count("\nCREATE TABLE ") + text.count("\nCREATE UNLOGGED TABLE ")
 
 
 @pytest.mark.parametrize("statement", [
