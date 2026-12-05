@@ -169,8 +169,16 @@ def cpu_peak(pages: list[dict]) -> float:
                     raise GateClosed("non-finite CPU point")
                 values.append(value)
                 times.append(parse_time(point.get("interval", {}).get("endTime")))
-    if len(values) < MIN_CPU_POINTS or None in times or max(times) - min(times) < MIN_CPU_SPAN:
-        raise GateClosed(f"too few CPU points in the last 5 min ({len(values)})")
+    # Three rules, each named when it fails. (One message, "too few CPU points (N)", used to stand for all three, so
+    # 3 points spanning 2 minutes printed "too few CPU points (3)" with MIN_CPU_POINTS = 3.)
+    if len(values) < MIN_CPU_POINTS:
+        raise GateClosed(f"too few CPU points in the last 5 min ({len(values)}, need {MIN_CPU_POINTS})")
+    if None in times:
+        raise GateClosed("a CPU point has no readable endTime")
+    span = max(times) - min(times)
+    if span < MIN_CPU_SPAN:
+        raise GateClosed(f"CPU points span {int(span.total_seconds())} s of the last 5 min ({len(values)} points), "
+                         f"need {int(MIN_CPU_SPAN.total_seconds())} s")
     return max(values)
 
 
