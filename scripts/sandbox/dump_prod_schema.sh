@@ -68,6 +68,12 @@ die() { echo "dump_prod_schema REFUSED: $1" >&2; exit "${2:-2}"; }  # $1 = the m
 FORBIDDEN='^(CREATE[[:space:]]+(SERVER|USER|GROUP|ROLE|DATABASE|SUBSCRIPTION|PUBLICATION|FOREIGN[[:space:]]+TABLE|EVENT[[:space:]]+TRIGGER)|ALTER[[:space:]]+(ROLE|USER|GROUP|SYSTEM|SERVER|DATABASE|DEFAULT[[:space:]]+PRIVILEGES|FOREIGN[[:space:]]+TABLE)|GRANT[[:space:]]|REVOKE[[:space:]]|SET[[:space:]]+(ROLE|SESSION)|DO[[:space:]]|DO$|COPY[[:space:]]|INSERT[[:space:]]|SECURITY[[:space:]]+LABEL)'
 # The same kinds as jobs/sandbox_schema_apply._SECRET_LITERAL (a test feeds both the same samples).
 SECRETS='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]*[A-Za-z]{2,}|(sk|rk|ak|pk)_(live|test)_[A-Za-z0-9]|sk-[A-Za-z0-9_-]{16,}|shpat_|ghp_|github_pat_|xox[abposr]-|whsec_|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.|://[^/[:space:]:@'"'"']+:[^@[:space:]/'"'"']+@|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=[[:space:]]*[^[:space:],;'"'"')]|\+[1-9][0-9]{7,14}|[0-9]{3}[ .-][0-9]{3}[ .-][0-9]{4}|[0-9a-fA-F]{32,}|[A-Za-z0-9+/]{40,}={0,2}'
+# The one literal the secret scan lets through, blanked to '' (quotes kept, so nothing on either side joins)
+# before it runs: the identity fold's translate() target, a public code constant (migration 260's
+# catalog_products_identity_fold, the gateway's IDENTITY_FOLDED) whose 49 letters match the long-base64 kind.
+# Only this exact quoted string: one letter more, less or different, or any other long run, still refuses.
+# == jobs/sandbox_schema_apply._IDENTITY_FOLD_LITERAL (tested).
+IDENTITY_FOLD_LITERAL="'AAAAAAEEEEIIIIOOOOOUUUUYaaaaaaeeeeiiiiooooouuuuyy'"
 LEDGER_LINE="^(-- .*|INSERT INTO public\\.schema_migrations \\(id, applied_at\\) VALUES \\('[^';\\\\]*', '[^';\\\\]*'\\);|INSERT INTO public\\.startup_sql_migrations \\(filename, checksum, applied_at\\) VALUES \\('[^';\\\\]*', '[^';\\\\]*', '[^';\\\\]*'\\);)$"
 
 check_files() {  # check_files <schema.sql> <ledgers.sql>; dies with exit 3 on a refusal
@@ -92,8 +98,13 @@ check_files() {  # check_files <schema.sql> <ledgers.sql>; dies with exit 3 on a
   [ -z "$meta" ] || die "dump carries a psql meta-command other than \\restrict/\\unrestrict" 3
   # Literal secrets: the kind of the hit only, never the hit.
   # Comments and pg_dump's own \restrict/\unrestrict lines (a random 64-character key) are not scanned.
-  hits=$( { grep -Ev '^(--|\\(restrict|unrestrict) )' "$schema" || true; } | { grep -Eo "$SECRETS" || true; } | head -c 1 )
-  [ -z "$hits" ] || die "schema dump carries a literal that looks like a secret or a person (email, key, token, password, phone, long hex/base64); a human must read it" 3
+  # Counted to the end, never cut short (no head): a reader that stops early SIGPIPEs sed, which has no
+  # `|| true` (a sed error must stop the script, never read as "no hits"), and pipefail + set -e would then
+  # exit 141 with no reason. wc prints a byte count only, never a hit.
+  hits=$( { grep -Ev '^(--|\\(restrict|unrestrict) )' "$schema" || true; } | sed "s/$IDENTITY_FOLD_LITERAL/''/g" \
+    | { grep -Eo "$SECRETS" || true; } | wc -c | tr -d ' ' )
+  case "$hits" in ''|*[!0-9]*) die "could not scan the schema dump for secret-like literals" 3 ;; esac
+  [ "$hits" -eq 0 ] || die "schema dump carries a literal that looks like a secret or a person (email, key, token, password, phone, long hex/base64); a human must read it" 3
   bad=$( { grep -Ev "$LEDGER_LINE" "$ledgers" || true; } )
   [ -z "$bad" ] || die "ledger dump carries a line that is not an explicit-column ledger INSERT" 3
 }
