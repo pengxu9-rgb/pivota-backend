@@ -84,8 +84,7 @@ SCOPE: --market US (default), --limit-groups N, and EXACTLY ONE of
                    by name, and the run prints a WARN line.
 
 SAFETY. pivota-pg has 2 vCPU and serves live search: start only while CPU is under 35%, never while a
-database job (a drain, an index build) is running or scheduled to start soon -- the one-off gate checks
-both. One prod one-off at a time, through scripts/ops/run_oneoff_job.sh. No merchant page is fetched.
+database job (a drain, an index build) is running -- the one-off gate checks both. One prod one-off at a time, through scripts/ops/run_oneoff_job.sh. No merchant page is fetched.
 
     bash scripts/ops/run_oneoff_job.sh scripts/ops/propose_cross_merchant_matches.py --market US \\
         --brands laneige,cosrx --out gs://<bucket>/cross_merchant/2026-10-17

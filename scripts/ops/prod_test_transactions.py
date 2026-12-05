@@ -735,7 +735,7 @@ def run_all(cases: list[Case], transport: Transport, run_id: str, targets: Targe
 
 def check_gate(raw: str | None, now: datetime) -> dict:
     """The launcher's gate observation: oneoff_gate.py's readings, CPU under 0.20, no database job running, at most
-    GATE_MAX_AGE_SECONDS old. No clock window of its own: oneoff_gate.py closes on database jobs running or due."""
+    GATE_MAX_AGE_SECONDS old. No clock window of its own: oneoff_gate.py has none either."""
     try:
         gate = json.loads(raw or "null")
     except ValueError:

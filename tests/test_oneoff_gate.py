@@ -39,254 +39,45 @@ def required_jobs():
     return {name: job(name) for name in gate.REQUIRED_JOBS}
 
 
-DAILY_DB_JOB = "example-daily-db-job"
-
-
-def trigger(job_name, *, due_in=timedelta(hours=3), schedule="37 10 * * *", state="ENABLED", uri=None,
-            schedule_time=None, now=QUIET):
-    """One row of `gcloud scheduler jobs list --location <region> --format=json`, in the shape gcloud prints it."""
-    return {
-        "attemptDeadline": "1800s",
-        "httpTarget": {
-            "headers": {"User-Agent": "Google-Cloud-Scheduler"},
-            "httpMethod": "POST",
-            "oauthToken": {"scope": "https://www.googleapis.com/auth/cloud-platform",
-                           "serviceAccountEmail": "invoker@example.iam.gserviceaccount.com"},
-            "uri": uri if uri is not None else ("https://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/"
-                                                f"namespaces/pivota-prod/jobs/{job_name}:run"),
-        },
-        "lastAttemptTime": stamp(now - timedelta(hours=20)),
-        "name": f"projects/pivota-prod/locations/us-west1/jobs/{job_name}-cron",
-        "retryConfig": {"maxBackoffDuration": "3600s", "maxDoublings": 5, "maxRetryDuration": "0s",
-                        "minBackoffDuration": "5s"},
-        "schedule": schedule,
-        "scheduleTime": schedule_time if schedule_time is not None else stamp(now + due_in),
-        "state": state,
-        "status": {},
-        "timeZone": "Etc/UTC",
-        "userUpdateTime": "2026-01-01T00:00:00Z",
-    }
-
-
-def quiet_triggers():
-    """A daily database job hours away and a minute cron firing in 30 s: nothing due."""
-    return [trigger(DAILY_DB_JOB), trigger(CRON, due_in=timedelta(seconds=30), schedule="* * * * *")]
-
-
-def evaluate(now=QUIET, *, cpu=None, executions=None, jobs=None, per_job=None, triggers=None):
+def evaluate(now=QUIET, *, cpu=None, executions=None, jobs=None, per_job=None):
     return gate.evaluate(now, pages=cpu if cpu is not None else pages(0.05, 0.06, 0.07),
                          executions=executions if executions is not None else [execution("example-done")],
-                         jobs=jobs if jobs is not None else required_jobs(), per_job=per_job or {},
-                         triggers=triggers if triggers is not None else quiet_triggers())
+                         jobs=jobs if jobs is not None else required_jobs(), per_job=per_job or {})
 
 
-# ------------------------------------------------------------------ no clock window; database jobs about to start
+# ------------------------------------------------------------------ no clock window, no look-ahead (2026-12-05)
 
-@pytest.mark.parametrize(("hour", "minute"), [(5, 15), (5, 45), (10, 30), (11, 0)])
+@pytest.mark.parametrize(("hour", "minute"), [(5, 15), (5, 45), (6, 14), (10, 30), (11, 0), (11, 19)])
 def test_the_old_clock_windows_no_longer_close(hour, minute):
     now = datetime(2026, 1, 2, hour, minute, tzinfo=timezone.utc)
     assert not hasattr(gate, "CLOSED_WINDOWS_UTC") and not hasattr(gate, "require_outside_window")
-    assert evaluate(now, triggers=[trigger(DAILY_DB_JOB, now=now)]).startswith("cpu_peak_5m=")
+    assert evaluate(now).startswith("cpu_peak_5m=")
 
 
-def test_the_lookahead_is_15_minutes():
-    assert gate.SCHEDULED_LOOKAHEAD == timedelta(minutes=15)
-
-
-@pytest.mark.parametrize("due_in", [timedelta(minutes=14, seconds=59), timedelta(minutes=1), timedelta(0),
-                                    -timedelta(seconds=20)])  # in the past: firing now, or overdue
-def test_a_database_job_scheduled_within_the_lookahead_closes(due_in):
-    with pytest.raises(gate.GateClosed) as caught:
-        evaluate(triggers=[*quiet_triggers(), trigger(DAILY_DB_JOB, due_in=due_in)])
-    assert not isinstance(caught.value, gate.ShortRunClosed)
-    expected = f"database job(s) scheduled within 15 min: {DAILY_DB_JOB} at {(QUIET + due_in).strftime('%H:%MZ')}"
-    assert str(caught.value) == expected
-
-
-@pytest.mark.parametrize("due_in", [timedelta(minutes=15), timedelta(minutes=16), timedelta(hours=23)])
-def test_a_database_job_scheduled_beyond_the_lookahead_opens(due_in):
-    assert evaluate(triggers=[*quiet_triggers(), trigger(DAILY_DB_JOB, due_in=due_in)]).startswith("cpu_peak_5m=")
-
-
-@pytest.mark.parametrize("value", [
-    "2026-01-02T07:05:00Z",                 # no fraction
-    "2026-01-02T07:05:00.123456Z",          # microseconds
-    "2026-01-02T07:05:00.123456789Z",       # nanoseconds
-    "2026-01-02T08:05:00+01:00",            # an offset
-])
-def test_every_rfc3339_spelling_of_the_next_run_is_read(value):
-    with pytest.raises(gate.GateClosed, match=f"{DAILY_DB_JOB} at 07:05Z"):
-        evaluate(triggers=[trigger(DAILY_DB_JOB, schedule_time=value)])
-
-
-@pytest.mark.parametrize("state", ["PAUSED", "DISABLED"])
-def test_a_paused_or_disabled_scheduler_job_is_ignored(state):
-    # Even one whose (stale) scheduleTime is due, and one whose target or time is unreadable.
-    rows = [trigger(DAILY_DB_JOB, due_in=timedelta(minutes=2), state=state),
-            trigger("example-odd", due_in=timedelta(minutes=2), state=state, uri="https://example.com/x"),
-            trigger("example-undated", state=state, schedule_time="")]
-    assert evaluate(triggers=[*quiet_triggers(), *rows]).startswith("cpu_peak_5m=")
-
-
-@pytest.mark.parametrize("state", ["UPDATE_FAILED", "STATE_UNSPECIFIED", None, "enabled"])
-def test_any_other_state_is_judged_as_able_to_fire(state):
-    row = trigger(DAILY_DB_JOB, due_in=timedelta(minutes=2), state=state)
-    if state is None:
-        row.pop("state")
-    with pytest.raises(gate.GateClosed, match=f"scheduled within 15 min: {DAILY_DB_JOB}"):
-        evaluate(triggers=[row])
-
-
-def test_an_allowlisted_no_database_job_scheduled_soon_does_not_close(monkeypatch):
-    monkeypatch.setattr(gate, "NON_DB_JOBS", {"example-probe": "reviewed: no database access"})
-    assert evaluate(triggers=[*quiet_triggers(), trigger("example-probe", due_in=timedelta(minutes=1))]
-                    ).startswith("cpu_peak_5m=")
-    # The allowlist is the gate's one list, by exact job name: another job due as soon still closes.
-    with pytest.raises(gate.GateClosed, match="example-probe2"):
-        evaluate(triggers=[trigger("example-probe2", due_in=timedelta(minutes=1))])
-
-
-@pytest.mark.parametrize("schedule", ["* * * * *", "*/5 * * * *", "*/10 * * * *", "*/15 * * * *",
-                                      "0,10,20,30,40,50 * * * *", "0-59/10 * * * *", "*/5 9-17 * * 1-5"])
-def test_crons_firing_at_least_every_15_minutes_are_left_to_the_running_reads(schedule):
-    # Their next run is ALWAYS within the lookahead: judging them here would close every read. Their runs are seen
-    # by the running-execution reads, as a minute cron's are (short: re-read; long: closed).
-    row = trigger(CRON, due_in=timedelta(seconds=40), schedule=schedule)
-    assert evaluate(triggers=[trigger(DAILY_DB_JOB), row]).startswith("cpu_peak_5m=")
-    with pytest.raises(gate.ShortRunClosed, match=CRON):
-        evaluate(triggers=[trigger(DAILY_DB_JOB), row], executions=[execution(CRON, done=False)])
-
-
-@pytest.mark.parametrize("schedule", ["*/20 * * * *", "0,30 * * * *", "10-20 * * * *", "52 */6 * * *",
-                                      "7 0-1,5-23 * * *", "5/15 * * * *", "@hourly", "every 5 minutes", "", None])
-def test_slower_or_unreadable_schedules_are_judged_like_a_daily_job(schedule):
-    row = trigger(CRON, due_in=timedelta(minutes=3), schedule=schedule)
-    if schedule is None:
-        row.pop("schedule")
-    with pytest.raises(gate.GateClosed, match=f"scheduled within 15 min: {CRON} at "):
-        evaluate(triggers=[row])
-
-
-@pytest.mark.parametrize("uri", [
-    "https://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/pivota-prod/jobs/x:run",
-    "https://run.googleapis.com/v2/projects/pivota-prod/locations/us-west1/jobs/example-v2-job:run",
-])
-def test_both_run_job_url_forms_name_their_job(uri):
-    name = uri.rsplit("/", 1)[-1][:-len(":run")]
-    with pytest.raises(gate.GateClosed, match=f"scheduled within 15 min: {name} at "):
-        evaluate(triggers=[trigger(DAILY_DB_JOB, due_in=timedelta(minutes=5), uri=uri)])
-
-
-@pytest.mark.parametrize("target", [
-    {"uri": "https://example-service-abc-uw.a.run.app/internal/cron/tick"},      # a service, not a job
-    {"uri": "https://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/p/jobs/x:run?y=1"},
-    {"uri": "http://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/p/jobs/x:run"},
-    {"uri": "https://run.googleapis.com.example.com/v2/projects/p/locations/r/jobs/x:run"},
-    {"uri": "https://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/p/jobs/x"},
-    {"uri": "https://us-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/p/jobs/Bad_Name:run"},
-    {"uri": "https://[bad"},
-    {"uri": None}, {}, None,
-])
-def test_a_due_trigger_whose_target_is_not_a_readable_run_job_closes(target):
-    row = trigger(DAILY_DB_JOB, due_in=timedelta(minutes=5))
-    if target is None:
-        row.pop("httpTarget")                                   # a Pub/Sub or App Engine trigger
-        row["pubsubTarget"] = {"topicName": "projects/pivota-prod/topics/example"}
-    else:
-        row["httpTarget"] = target
-    with pytest.raises(gate.GateClosed, match=f"scheduler job {DAILY_DB_JOB}-cron is due and its target is not"):
-        evaluate(triggers=[*quiet_triggers(), row])
-    # A frequent schedule does not excuse it either: the running reads cannot see what is not a Cloud Run job.
-    row["schedule"] = "* * * * *"
-    with pytest.raises(gate.GateClosed, match="its target is not a readable Cloud Run job"):
-        evaluate(triggers=[row])
-
-
-@pytest.mark.parametrize("value", ["", "2026-01-02 07:05:00", "soon", 1767337500])
-def test_an_unreadable_next_run_closes_even_far_from_due(value):
-    row = trigger(DAILY_DB_JOB, schedule_time=value)
-    with pytest.raises(gate.GateClosed, match=f"scheduler job {DAILY_DB_JOB}-cron has no readable scheduleTime"):
-        evaluate(triggers=[*quiet_triggers(), row])
-    row.pop("scheduleTime")
-    with pytest.raises(gate.GateClosed, match="has no readable scheduleTime"):
-        evaluate(triggers=[row])
-
-
-@pytest.mark.parametrize(("triggers", "message"), [
-    ([], "scheduler job list is empty"), ({}, "scheduler job list is empty"),
-    ({"jobs": []}, "scheduler job list is empty"), ([None], "unreadable scheduler job"),
-    (["text"], "unreadable scheduler job"),
-])
-def test_an_empty_or_unreadable_scheduler_list_closes(triggers, message):
-    with pytest.raises(gate.GateClosed, match=message):
-        evaluate(triggers=triggers)
-
-
-@pytest.mark.parametrize(("returncode", "stdout", "error"), [
-    (1, "[]", None), (0, "not json", None), (0, "", subprocess.TimeoutExpired("gcloud", 1)), (0, "[]", None),
-])
-def test_a_failed_scheduler_read_closes_through_check_once(monkeypatch, returncode, stdout, error):
-    scheduler_reads = []
-
-    def run(argv, **kwargs):
-        """The real gcloud_json over a fake gcloud: the run reads answer, the scheduler read fails."""
-        if argv[1:4] == ["scheduler", "jobs", "list"]:
-            scheduler_reads.append(argv)
-            if error:
-                raise error
-            return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr="")
-        rows = list(required_jobs().values()) if argv[1:4] == ["run", "jobs", "list"] else [execution("example-done")]
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows), stderr="")
-
-    monkeypatch.setattr(gate.subprocess, "run", run)
-    monkeypatch.setattr(gate, "access_token", lambda: "t")
-    monkeypatch.setattr(gate, "fetch_cpu_series", lambda now, token: pages(0.01, 0.01, 0.01))
-    with pytest.raises(gate.GateClosed, match="gcloud scheduler jobs list|scheduler job list is empty"):
-        gate.check_once(lambda: QUIET)
-    assert scheduler_reads == [["gcloud", "scheduler", "jobs", "list", "--location", gate.REGION,
-                                "--project", gate.PROJECT, "--format=json"]]
-
-
-def test_a_due_job_closes_before_a_short_run_is_retried():
-    """A job about to start is a plain closure: no 25 s re-read."""
-    with pytest.raises(gate.GateClosed) as caught:
-        evaluate(executions=[execution(CRON, done=False)],
-                 triggers=[*quiet_triggers(), trigger(DAILY_DB_JOB, due_in=timedelta(minutes=2))])
-    assert not isinstance(caught.value, gate.ShortRunClosed) and "scheduled within" in str(caught.value)
-
-
-def test_check_once_judges_the_next_runs_again_after_the_slow_cpu_read(monkeypatch):
-    """The very last step: a job 15 min 30 s away when the reads end is due once a 60 s CPU read is over."""
-    now = {"t": QUIET}
-    rows = [trigger(DAILY_DB_JOB, due_in=timedelta(minutes=15, seconds=30))]
+def test_check_once_reads_only_cloud_run_and_monitoring_at_any_hour(monkeypatch):
+    """No clock read decides anything and no scheduler is read: inside the old 10:30-11:20Z window the gate opens
+    on a clean read, and still closes on a job that is running (here the daily one the window stood for)."""
+    calls = []
+    inside_old_window = datetime(2026, 1, 2, 10, 45, tzinfo=timezone.utc)
 
     def gcloud(args, timeout=180):
-        if args[:3] == ["scheduler", "jobs", "list"]:
-            return rows
+        calls.append(args)
         return list(required_jobs().values()) if args[:3] == ["run", "jobs", "list"] else [execution("example-done")]
-
-    def slow_cpu(when, token):
-        now["t"] += timedelta(seconds=60)
-        return pages(0.01, 0.01, 0.01)
 
     monkeypatch.setattr(gate, "gcloud_json", gcloud)
     monkeypatch.setattr(gate, "access_token", lambda: "t")
-    monkeypatch.setattr(gate, "fetch_cpu_series", slow_cpu)
-    with pytest.raises(gate.GateClosed, match=f"scheduled within 15 min: {DAILY_DB_JOB}"):
-        gate.check_once(lambda: now["t"])
-    now["t"] = QUIET
-    rows[:] = [trigger(DAILY_DB_JOB, due_in=timedelta(minutes=16, seconds=30))]
-    assert gate.check_once(lambda: now["t"]).startswith("cpu_peak_5m=0.01")
+    monkeypatch.setattr(gate, "fetch_cpu_series", lambda now, token: pages(0.01, 0.01, 0.01))
+    assert gate.check_once(lambda: inside_old_window).startswith("cpu_peak_5m=0.01")
+    assert calls and all(a[0] == "run" for a in calls)
+    running = execution(gate.REQUIRED_JOBS[0], done=False, started=stamp(inside_old_window - timedelta(minutes=15)))
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {gate.REQUIRED_JOBS[0]}"):
+        evaluate(inside_old_window, executions=[execution("example-done"), running])
 
 
-def test_main_prints_a_due_job_as_gate_closed(monkeypatch, capsys):
-    def once(clock):
-        raise gate.GateClosed(f"database job(s) scheduled within 15 min: {DAILY_DB_JOB} at 07:05Z")
-
-    monkeypatch.setattr(gate, "check_once", once)
-    assert gate.main(sleep=lambda _: pytest.fail("retried"), clock=lambda: QUIET) == 3
-    out = capsys.readouterr().out
-    assert out == f"GATE_CLOSED: database job(s) scheduled within 15 min: {DAILY_DB_JOB} at 07:05Z\n"
+def test_main_has_no_last_step_clock_check(monkeypatch, capsys):
+    monkeypatch.setattr(gate, "check_once", lambda clock: "summary")
+    assert gate.main(clock=lambda: datetime(2026, 1, 2, 5, 15, 1, tzinfo=timezone.utc)) == 0
+    assert capsys.readouterr().out.splitlines() == ["summary", "GATE_OPEN"]
 
 
 # ------------------------------------------------------------------ CPU
@@ -518,8 +309,6 @@ def test_check_once_reads_all_executions_and_each_required_job(monkeypatch):
         calls.append(args)
         if args[:3] == ["run", "jobs", "list"]:
             return list(required_jobs().values())
-        if args[:3] == ["scheduler", "jobs", "list"]:
-            return quiet_triggers()
         return [execution("example-done")]
 
     monkeypatch.setattr(gate, "gcloud_json", gcloud)
@@ -530,7 +319,6 @@ def test_check_once_reads_all_executions_and_each_required_job(monkeypatch):
     assert every == [["run", "jobs", "executions", "list", "--region", gate.REGION]]
     per_job = sorted(a[a.index("--job") + 1] for a in calls if "--job" in a)
     assert per_job == sorted(gate.REQUIRED_JOBS)
-    assert [a for a in calls if a[0] == "scheduler"] == [["scheduler", "jobs", "list", "--location", gate.REGION]]
 
 
 @pytest.mark.parametrize(("value", "expected"), [
@@ -658,7 +446,7 @@ def test_a_short_run_seen_by_the_jobs_list_is_short_even_after_a_slow_read():
     # With them it is 10 s old at the read that saw it: a short run, re-read (and still CLOSED).
     with pytest.raises(gate.ShortRunClosed, match=CRON):
         gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
-                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET}, triggers=quiet_triggers())
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
 
 
 def test_a_run_long_at_the_read_that_saw_it_still_closes_at_once():
@@ -667,7 +455,7 @@ def test_a_run_long_at_the_read_that_saw_it_still_closes_at_once():
     jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
     with pytest.raises(gate.GateClosed, match="long-running") as caught:
         gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
-                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET}, triggers=quiet_triggers())
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
     assert not isinstance(caught.value, gate.ShortRunClosed)
 
 
@@ -683,12 +471,10 @@ def test_each_read_ages_its_own_rows(where):
         kwargs["per_job"] = {gate.REQUIRED_JOBS[0]: [row]}
         seen = {"jobs": read, "executions": QUIET, f"per_job:{gate.REQUIRED_JOBS[0]}": read}
     with pytest.raises(gate.ShortRunClosed):
-        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen=seen,
-                      triggers=quiet_triggers(), **kwargs)
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen=seen, **kwargs)
     # The same row aged at another read's time (here `now`) is long: each read's own time is what counts.
     with pytest.raises(gate.GateClosed, match="long-running"):
-        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen={},
-                      triggers=quiet_triggers(), **kwargs)
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen={}, **kwargs)
 
 
 @pytest.mark.parametrize("later_read", ["executions", "per_job"])
@@ -721,19 +507,16 @@ def test_a_latest_execution_not_shown_finished_by_name_still_counts(other):
 def test_check_once_records_when_each_read_started(monkeypatch):
     """Each read's time is taken BEFORE it runs: the fake reads move the clock on, as prod's slow reads do."""
     now = {"t": QUIET - timedelta(seconds=300)}
-    took = {"jobs": 3, "executions": 77, "per_job": 2, "scheduler": 4}
+    took = {"jobs": 3, "executions": 77, "per_job": 2}
     seen_by_evaluate = {}
 
-    def fake_evaluate(when, *, pages, executions, jobs, per_job, triggers, seen=None):
+    def fake_evaluate(when, *, pages, executions, jobs, per_job, seen=None):
         seen_by_evaluate.update(now=when, seen=dict(seen))
         return "summary"
 
     def gcloud(args, timeout=180):
-        kind = ("jobs" if args[:3] == ["run", "jobs", "list"] else "scheduler" if args[0] == "scheduler"
-                else "per_job" if "--job" in args else "executions")
+        kind = "jobs" if args[:3] == ["run", "jobs", "list"] else ("per_job" if "--job" in args else "executions")
         now["t"] += timedelta(seconds=took[kind])
-        if kind == "scheduler":
-            return [trigger(DAILY_DB_JOB, now=now["t"])]
         return list(required_jobs().values()) if kind == "jobs" else [execution("example-done")]
 
     monkeypatch.setattr(gate, "gcloud_json", gcloud)
@@ -743,7 +526,7 @@ def test_check_once_records_when_each_read_started(monkeypatch):
     start = now["t"]
     assert gate.check_once(lambda: now["t"]) == "summary"
     s = lambda seconds: start + timedelta(seconds=seconds)
-    assert seen_by_evaluate == {"now": s(3 + 77 + 2 + 2 + 4), "seen": {
+    assert seen_by_evaluate == {"now": s(3 + 77 + 2 + 2), "seen": {
         "jobs": s(0), "executions": s(3),
         f"per_job:{gate.REQUIRED_JOBS[0]}": s(3 + 77), f"per_job:{gate.REQUIRED_JOBS[1]}": s(3 + 77 + 2)}}
 

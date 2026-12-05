@@ -16,17 +16,12 @@ Prints a summary line and then the literal line `GATE_OPEN` (exit 0) only when A
     latest execution that the jobs list shows unfinished, but that a LATER read shows completed (same job,
     same execution name, a completionTime), has ended. Taking the read's START understates an age by up to
     that read's length (the permissive direction), but only for choosing re-read or close: anything running
-    in any read still keeps the gate closed;
-  - no database job is about to start: no Cloud Scheduler job in the region that is not PAUSED or DISABLED, and
-    whose target is a Cloud Run job not on NON_DB_JOBS, has its next run (scheduleTime) less than 15 minutes
-    away. Judged after the reads AND again against the clock after the last read. A trigger that fires at least
-    every 15 minutes (a minute cron, a */5 or */10 lane) is left to the running-execution reads above, as its
-    short runs are: its next run is always that close, so judging it here would close every read. A trigger that
-    can fire with an unreadable scheduleTime closes; so does one that is due soon and whose target is not a
-    readable Cloud Run job URL, and so do a failed or empty scheduler list.
+    in any read still keeps the gate closed.
 
-There is no clock window. The fixed 05:15-06:15Z and 10:30-11:20Z windows stood for two daily database jobs: the
-running-execution reads see them while they run, and the scheduler read sees them before they start.
+THERE IS NO CLOCK WINDOW AND NO LOOK-AHEAD. The fixed 05:15-06:15Z and 10:30-11:20Z windows (dropped 2026-12-05,
+owner's decision) stood for two daily database jobs; the running-execution reads and the CPU check close on them
+while they run. The gate judges only the moment it reads: it promises nothing about a job that starts after it
+opens (beyond those two windows it never did).
 
 THE GATE IS NOT A LOCK: two callers can both read OPEN. A launcher that must not overlap another takes its own
 lock (the seed batch launcher creates a GCS object with ifGenerationMatch=0).
@@ -64,13 +59,6 @@ NON_DB_JOBS: dict[str, str] = {}
 SHORT_RUN = timedelta(seconds=60)
 RUNNING_RETRIES = 3
 RUNNING_RETRY_SECONDS = 25
-# A database job due to start within this much of the verdict closes the gate. 15 minutes = the launchers' longest
-# accepted gate age (300 s: arm-deploy + execute + cold start before the one-off's first statement) plus ten
-# minutes of the one-off's own first, usually heaviest, minutes. A one-off that runs longer can still overlap a
-# later start: the gate promises a clean start, not a clean run (it is not a lock either).
-SCHEDULED_LOOKAHEAD = timedelta(minutes=15)
-# Scheduler states that never fire. Every other state (ENABLED, UPDATE_FAILED, unspecified, missing) is judged.
-IDLE_SCHEDULER_STATES = frozenset({"PAUSED", "DISABLED"})
 
 
 class GateClosed(Exception):
@@ -240,100 +228,7 @@ def running_executions(executions: list, jobs: dict, per_job: dict,
     return [(name, started, seen_at) for name, started, seen_at in running if name not in NON_DB_JOBS]
 
 
-# The Cloud Run job a scheduler job's http target runs: the v1 (namespaces) and v2 (projects/locations) run URLs.
-_JOB_NAME = r"([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)"
-_RUN_JOB_PATHS = (re.compile(r"/apis/run\.googleapis\.com/v1/namespaces/[^/]+/jobs/" + _JOB_NAME + r":run"),
-                  re.compile(r"/v2/projects/[^/]+/locations/[^/]+/jobs/" + _JOB_NAME + r":run"))
-_RUN_HOST = re.compile(r"(?:[a-z0-9-]+-)?run\.googleapis\.com")
-
-
-def scheduled_run_job(trigger: dict) -> str | None:
-    """The Cloud Run job a scheduler job runs, read from httpTarget.uri
-    (https://<region>-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/<project>/jobs/<name>:run, or the v2
-    form). None for anything else: no httpTarget (Pub/Sub, App Engine), a service URL, a query, an odd host."""
-    target = trigger.get("httpTarget")
-    uri = target.get("uri") if isinstance(target, dict) else None
-    if not isinstance(uri, str):
-        return None
-    try:
-        parts = urllib.parse.urlsplit(uri)
-        host = parts.hostname or ""
-    except ValueError:
-        return None
-    if parts.scheme != "https" or not _RUN_HOST.fullmatch(host) or parts.query or parts.fragment:
-        return None
-    for path in _RUN_JOB_PATHS:
-        match = path.fullmatch(parts.path)
-        if match:
-            return match.group(1)
-    return None
-
-
-_CRON_MINUTE_PART = re.compile(r"(\*|\d{1,2}|\d{1,2}-\d{1,2})(?:/(\d{1,2}))?")
-
-
-def cron_minutes(field: str) -> set[int] | None:
-    """The minutes a unix-cron minute field fires at: comma-joined `*`, `a`, `a-b`, `*/n`, `a-b/n`. None for
-    anything else (including `a/n`, which cron dialects read differently)."""
-    minutes: set[int] = set()
-    for part in field.split(","):
-        match = _CRON_MINUTE_PART.fullmatch(part)
-        if not match:
-            return None
-        span, step = match.group(1), match.group(2)
-        if step is not None and span != "*" and "-" not in span:
-            return None
-        low, high = (0, 59) if span == "*" else (int(span.split("-")[0]), int(span.split("-")[-1]))
-        stride = int(step) if step is not None else 1
-        if stride < 1 or not 0 <= low <= high <= 59:
-            return None
-        minutes.update(range(low, high + 1, stride))
-    return minutes
-
-
-def fires_within_lookahead(trigger: dict) -> bool:
-    """Does this trigger, in every hour it is active, fire at least every SCHEDULED_LOOKAHEAD (the widest gap between
-    its minutes, around the hour)? Read from the minute field of its 5-field `schedule` only: hours, days and time
-    zone say WHEN it is active, not how often. Anything unreadable is False, i.e. judged like a daily job."""
-    schedule = trigger.get("schedule")
-    fields = schedule.split() if isinstance(schedule, str) else []
-    minutes = cron_minutes(fields[0]) if len(fields) == 5 else None
-    if not minutes:
-        return False
-    ordered = sorted(minutes)
-    widest = max(b - a for a, b in zip(ordered, ordered[1:] + [ordered[0] + 60]))
-    return timedelta(minutes=widest) <= SCHEDULED_LOOKAHEAD
-
-
-def require_no_database_job_due(triggers: list, now: datetime) -> None:
-    """Close when a scheduler job that can fire will start a database job before now + SCHEDULED_LOOKAHEAD. A next
-    run already in the past (firing now, or overdue) counts as due."""
-    if not isinstance(triggers, list) or not triggers:
-        raise GateClosed("scheduler job list is empty")
-    due = set()
-    for trigger in triggers:
-        if not isinstance(trigger, dict):
-            raise GateClosed("unreadable scheduler job")
-        label = str(trigger.get("name") or "?").rsplit("/", 1)[-1]
-        if trigger.get("state") in IDLE_SCHEDULER_STATES:
-            continue
-        next_run = parse_time(trigger.get("scheduleTime"))
-        if next_run is None:
-            raise GateClosed(f"scheduler job {label} has no readable scheduleTime")
-        if next_run - now >= SCHEDULED_LOOKAHEAD:
-            continue
-        job_name = scheduled_run_job(trigger)
-        if job_name is None:
-            raise GateClosed(f"scheduler job {label} is due and its target is not a readable Cloud Run job")
-        if job_name in NON_DB_JOBS or fires_within_lookahead(trigger):
-            continue
-        due.add(f"{job_name} at {next_run.strftime('%H:%MZ')}")
-    if due:
-        minutes = int(SCHEDULED_LOOKAHEAD.total_seconds() // 60)
-        raise GateClosed(f"database job(s) scheduled within {minutes} min: {', '.join(sorted(due))}")
-
-
-def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, per_job: dict, triggers: list,
+def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, per_job: dict,
              seen: dict | None = None) -> str:
     missing = [name for name in REQUIRED_JOBS if name not in jobs]
     if missing:
@@ -350,8 +245,6 @@ def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, 
                    if started is None or (seen_at or now) - started > SHORT_RUN})
     if long:
         raise GateClosed(f"long-running database job execution(s): {', '.join(long)}")
-    # Before the short-run retry: a job about to start is not something a re-read 25 s later clears.
-    require_no_database_job_due(triggers, now)
     names = sorted({name for name, _, _ in running})
     if names:
         raise ShortRunClosed(f"{len(names)} database job execution(s) running: {', '.join(names)}")
@@ -368,14 +261,10 @@ def check_once(clock=None) -> str:
     for name in REQUIRED_JOBS:
         seen[f"per_job:{name}"] = clock()
         per_job[name] = gcloud_json(["run", "jobs", "executions", "list", "--job", name, "--region", REGION, "--limit", "20"])
-    triggers = gcloud_json(["scheduler", "jobs", "list", "--location", REGION])
     # CPU is read last so its 5-minute window ends as close to the verdict as possible.
     later = clock()
-    summary = evaluate(later, pages=fetch_cpu_series(later, access_token()), executions=executions, jobs=jobs,
-                       per_job=per_job, triggers=triggers, seen=seen)
-    # The very last step: the CPU read can take minutes, so the next runs are judged again on the clock after it.
-    require_no_database_job_due(triggers, clock())
-    return summary
+    return evaluate(later, pages=fetch_cpu_series(later, access_token()), executions=executions, jobs=jobs,
+                    per_job=per_job, seen=seen)
 
 
 def main(sleep=None, clock=None, monotonic=None) -> int:
