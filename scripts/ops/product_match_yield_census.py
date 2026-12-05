@@ -35,7 +35,8 @@ pollution and tier keys from the same module as this census (services/product_ma
 SAFETY. ONE transaction, READ ONLY, `SET LOCAL statement_timeout = '60s'`, three SELECTs (the
 third, variant titles, runs in a savepoint and is optional). Everything else is computed in
 Python, off the database. pivota-pg has 2 vCPU and serves live search: start it only while CPU
-is under 35%, never 05:15-06:15Z, 10:30-11:20Z, or during a drain or index build.
+is under 35%, never while a database job (a drain, an index build) is running -- the one-off gate
+checks both.
 
 RUN IT (after this file and services/product_match_normalizer.py are in the deployed image):
 

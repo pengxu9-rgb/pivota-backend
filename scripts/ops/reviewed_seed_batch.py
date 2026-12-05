@@ -129,7 +129,8 @@ GATE_SOURCE = "scripts/ops/oneoff_gate.py"
 
 def check_gate(raw: str | None, now: datetime) -> dict:
     """The launcher's gate observation, held to the reviewed core's field rules: produced by oneoff_gate.py, CPU under
-    0.20, no database job running, <= 180 s old, outside the closed windows. A bare GATE_OPEN is not enough."""
+    0.20, no database job running, <= 180 s old. A bare GATE_OPEN is not enough. No clock window of its own:
+    oneoff_gate.py has none either (dropped 2026-12-05)."""
     gate = json.loads(raw or "null")
     batch.require(isinstance(gate, dict) and gate.get("verdict") == "GATE_OPEN", "launcher gate is not GATE_OPEN")
     cpu, running = gate.get("cpu_peak_5m"), gate.get("db_job_executions_running")
@@ -139,8 +140,6 @@ def check_gate(raw: str | None, now: datetime) -> dict:
     observed = datetime.fromisoformat(gate["observed_at"])
     batch.require(observed.tzinfo is not None and 0 <= (now - observed).total_seconds() <= GATE_MAX_AGE_SECONDS,
                   "launcher gate is stale")
-    minute = now.hour * 60 + now.minute
-    batch.require(not (315 <= minute < 375 or 630 <= minute < 680), "inside a closed one-off window")
     return gate
 
 
