@@ -127,6 +127,8 @@ _LEDGER_COLUMNS = {"schema_migrations": ("id", "applied_at"),
                    "startup_sql_migrations": ("filename", "checksum", "applied_at")}
 #: Text that looks like a secret or a person, searched in each statement as the PARSER deparses it (so no
 #: comment, and every literal and function body included). Same rule as the dump's (D-5 widened).
+#: Its ranges are ASCII code points, so accented letters never match one; the dump scans in the C locale for
+#: the same reason (a UTF-8 locale widens grep's [A-Za-z] to them).
 _SECRET_LITERAL = re.compile(
     r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]*[A-Za-z]{2,}"      # an email
     r"|\b(sk|rk|ak|pk)_(live|test)_[A-Za-z0-9]|\bsk-[A-Za-z0-9_-]{16,}"  # Stripe, Pivota, OpenAI/Anthropic

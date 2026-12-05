@@ -78,34 +78,40 @@ LEDGER_LINE="^(-- .*|INSERT INTO public\\.schema_migrations \\(id, applied_at\\)
 
 check_files() {  # check_files <schema.sql> <ledgers.sql>; dies with exit 3 on a refusal
   local schema="$1" ledgers="$2" hits meta bad rc=0
+  # Every grep, sed, tr and sort here runs under `env LC_ALL=C` (never a bare LC_ALL=C inside $( ), see the
+  # bash 3.2 note below): bytes, as the apply's ASCII-range regexes see them. In a UTF-8 locale (the dump
+  # image's LANG) GNU grep's [A-Za-z] also matches accented letters, so the identity fold's accented source
+  # letters read as a long base64 run.
+  # Not exported for the whole script: pg_dump's and psql's encoding handling stays as it is.
   # A bare CR ends a -- comment for PostgreSQL but not for a line-based reader: refused outright. A plain
   # command with its status kept, no pipeline: bash 5.3's `$( { grep || true; } | awk )` under pipefail
   # failed 5% of runs here (measured), which set -e turns into a silent exit.
-  LC_ALL=C grep -q $'\r' "$schema" "$ledgers" || rc=$?
+  env LC_ALL=C grep -q $'\r' "$schema" "$ledgers" || rc=$?
   case "$rc" in
     0) die "dump carries a carriage return" 3 ;;
     1) ;;
     *) die "could not scan the dump for carriage returns" 3 ;;
   esac
-  tail -5 "$schema" | grep -q 'PostgreSQL database dump complete' || die "schema dump has no completion trailer" 3
-  tail -1 "$ledgers" | grep -qx -- '-- sandbox ledger dump complete' || die "ledger dump has no completion trailer" 3
+  tail -5 "$schema" | env LC_ALL=C grep -q 'PostgreSQL database dump complete' || die "schema dump has no completion trailer" 3
+  tail -1 "$ledgers" | env LC_ALL=C grep -qx -- '-- sandbox ledger dump complete' || die "ledger dump has no completion trailer" 3
   # Case-insensitive: a hand-written `create user mapping` is as forbidden as pg_dump's upper-case one.
-  hits=$( { grep -Eio "$FORBIDDEN" "$schema" || true; } | tr '[:lower:]' '[:upper:]' | tr -s '[:space:]' ' ' | sort -u | tr '\n' ',')
+  hits=$( { env LC_ALL=C grep -Eio "$FORBIDDEN" "$schema" || true; } | env LC_ALL=C tr '[:lower:]' '[:upper:]' \
+    | env LC_ALL=C tr -s '[:space:]' ' ' | env LC_ALL=C sort -u | env LC_ALL=C tr '\n' ',')
   [ -z "$hits" ] || die "schema dump carries a forbidden statement: $hits" 3
   # Captured, never `| grep -q`: under pipefail an early-exiting grep -q can SIGPIPE the writer and turn a
   # FOUND line into a non-zero pipeline, i.e. a check that silently passes.
-  meta=$( { grep -Eh '^\\' "$schema" "$ledgers" || true; } | { grep -Ev '^\\(restrict|unrestrict) [A-Za-z0-9]+$' || true; } )
+  meta=$( { env LC_ALL=C grep -Eh '^\\' "$schema" "$ledgers" || true; } | { env LC_ALL=C grep -Ev '^\\(restrict|unrestrict) [A-Za-z0-9]+$' || true; } )
   [ -z "$meta" ] || die "dump carries a psql meta-command other than \\restrict/\\unrestrict" 3
   # Literal secrets: the kind of the hit only, never the hit.
   # Comments and pg_dump's own \restrict/\unrestrict lines (a random 64-character key) are not scanned.
   # Counted to the end, never cut short (no head): a reader that stops early SIGPIPEs sed, which has no
   # `|| true` (a sed error must stop the script, never read as "no hits"), and pipefail + set -e would then
   # exit 141 with no reason. wc prints a byte count only, never a hit.
-  hits=$( { grep -Ev '^(--|\\(restrict|unrestrict) )' "$schema" || true; } | sed "s/$IDENTITY_FOLD_LITERAL/''/g" \
-    | { grep -Eo "$SECRETS" || true; } | wc -c | tr -d ' ' )
+  hits=$( { env LC_ALL=C grep -Ev '^(--|\\(restrict|unrestrict) )' "$schema" || true; } \
+    | env LC_ALL=C sed "s/$IDENTITY_FOLD_LITERAL/''/g" | { env LC_ALL=C grep -Eo "$SECRETS" || true; } | wc -c | env LC_ALL=C tr -d ' ' )
   case "$hits" in ''|*[!0-9]*) die "could not scan the schema dump for secret-like literals" 3 ;; esac
   [ "$hits" -eq 0 ] || die "schema dump carries a literal that looks like a secret or a person (email, key, token, password, phone, long hex/base64); a human must read it" 3
-  bad=$( { grep -Ev "$LEDGER_LINE" "$ledgers" || true; } )
+  bad=$( { env LC_ALL=C grep -Ev "$LEDGER_LINE" "$ledgers" || true; } )
   [ -z "$bad" ] || die "ledger dump carries a line that is not an explicit-column ledger INSERT" 3
 }
 
@@ -463,13 +469,13 @@ done
 check_files "$WORK/schema.sql" "$WORK/ledgers.sql"
 
 # --- completeness: no fewer tables than the live source -----------------------------------------------------
-DUMPED=$(grep -c '^CREATE TABLE ' "$WORK/schema.sql" || true)
+DUMPED=$(env LC_ALL=C grep -c '^CREATE TABLE ' "$WORK/schema.sql" || true)
 LIVE=$(query "select count(*) from information_schema.tables where table_schema not in
   ('pg_catalog','information_schema') and table_schema not like 'pg_toast%' and table_type='BASE TABLE'
   and table_schema::pg_catalog.text <> all (array[$(sql_list "$EXCLUDED_SCHEMAS")]::pg_catalog.text[])")
 [[ "$LIVE" =~ ^[1-9][0-9]*$ ]] || die "could not count the source's tables" 3  # none is not a count either
 [ "$DUMPED" -ge "$LIVE" ] || die "schema dump has fewer tables ($DUMPED) than the source ($LIVE)" 3
-LEDGER_ROWS=$(grep -c '^INSERT INTO ' "$WORK/ledgers.sql" || true)
+LEDGER_ROWS=$(env LC_ALL=C grep -c '^INSERT INTO ' "$WORK/ledgers.sql" || true)
 
 must_be_the_source   # again: every query above and the dump itself went where this one goes
 
