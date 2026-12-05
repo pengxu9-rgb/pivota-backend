@@ -75,7 +75,6 @@ USER_TOKEN_SECONDS = 300
 USER_SUBJECT = "ptt-test-buyer"
 GATE_SOURCE = "scripts/ops/oneoff_gate.py"
 GATE_MAX_AGE_SECONDS = 300      # arm-deploy + execute + cold start must fit; the seed batch's 180 s refuses too often
-CLOSED_WINDOWS_UTC = ((5 * 60 + 15, 6 * 60 + 15), (10 * 60 + 30, 11 * 60 + 20))
 GATEWAY_BASE = "https://gateway.pivota.cc"        # never mcp.pivota.cc (the public-read policy host)
 ALLOWED_HOSTS = frozenset({"gateway.pivota.cc"})
 MAX_CALLS_PER_RUN = 40
@@ -736,7 +735,7 @@ def run_all(cases: list[Case], transport: Transport, run_id: str, targets: Targe
 
 def check_gate(raw: str | None, now: datetime) -> dict:
     """The launcher's gate observation: oneoff_gate.py's readings, CPU under 0.20, no database job running, at most
-    GATE_MAX_AGE_SECONDS old, outside the closed windows."""
+    GATE_MAX_AGE_SECONDS old. No clock window of its own: oneoff_gate.py closes on database jobs running or due."""
     try:
         gate = json.loads(raw or "null")
     except ValueError:
@@ -751,9 +750,6 @@ def check_gate(raw: str | None, now: datetime) -> dict:
         observed = None
     require(observed is not None and observed.tzinfo is not None
             and 0 <= (now - observed).total_seconds() <= GATE_MAX_AGE_SECONDS, "launcher gate is stale")
-    utc = now.astimezone(timezone.utc)
-    minute = utc.hour * 60 + utc.minute
-    require(not any(start <= minute < end for start, end in CLOSED_WINDOWS_UTC), "inside a closed one-off window")
     return gate
 
 

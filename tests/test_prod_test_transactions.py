@@ -592,11 +592,18 @@ def test_gate_rules():
     for raw, now, message in ((gate(observed=NOW - timedelta(seconds=301)), NOW, "stale"),
                               (gate(observed=NOW + timedelta(seconds=5)), NOW, "stale"),
                               (gate(cpu=0.2), NOW, "readings"), (gate(running=1), NOW, "readings"),
-                              (gate(cpu=1), NOW, "readings"), (None, NOW, "not GATE_OPEN"), ("{", NOW, "not GATE_OPEN"),
-                              (gate(observed=NOW.replace(hour=5, minute=20)), NOW.replace(hour=5, minute=20), "closed"),
-                              (gate(observed=NOW.replace(hour=10, minute=45)), NOW.replace(hour=10, minute=45), "closed")):
+                              (gate(cpu=1), NOW, "readings"), (None, NOW, "not GATE_OPEN"), ("{", NOW, "not GATE_OPEN")):
         with pytest.raises(job.CaseError, match=message):
             job.check_gate(raw, now)
+
+
+@pytest.mark.parametrize(("hour", "minute"), [(5, 20), (10, 45)])
+def test_no_clock_window_of_its_own(hour, minute):
+    """The old 05:15-06:15Z / 10:30-11:20Z windows are gone: oneoff_gate.py judges running and soon-due database
+    jobs, and a fresh GATE_OPEN with its readings is enough at any hour."""
+    now = NOW.replace(hour=hour, minute=minute)
+    assert not hasattr(job, "CLOSED_WINDOWS_UTC")
+    assert job.check_gate(gate(observed=now), now)["verdict"] == "GATE_OPEN"
 
 
 def armed_env(**over):
