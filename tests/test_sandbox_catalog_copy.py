@@ -564,7 +564,7 @@ async def test_the_export_query_and_its_count_both_carry_the_where(tmp_path):
 
     spec = (next(s for s in C.CATALOG_TABLES if s.name == "aurora_ingredient_research_kb"),)
     await C.export_catalog(FakeConn(), C.LocalDirStore(tmp_path), stamp="20261126T0100Z", specs=spec)
-    assert len(seen) == 2 and all(q.endswith("WHERE status = 'ready' AND char_length(query_norm) <= 64") for q in seen)
+    assert len(seen) == 2 and all(q.endswith("WHERE (status = 'ready' AND char_length(query_norm) <= 64)") for q in seen)
 
 
 # --- review of c91b5a209: value false positives (V1, V2), keys (V3), duplicates (V4), V5, V7 ----------

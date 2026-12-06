@@ -55,10 +55,11 @@ import os
 import re
 import secrets
 import sys
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from jobs.sandbox_source_identity import EXPECT_RE, LIVE_FLOOR, grants_refusal, identity_refusal, name_sha256, pin_search_path
 
@@ -86,6 +87,12 @@ EXPORT_DEADLINE_SECONDS = 45 * 60
 #: there, so a session the deadline terminated stops even inside a long scan that sends nothing.
 EXPORT_CLIENT_CHECK_INTERVAL = "5s"
 MAX_EXPORT_DEADLINE_SECONDS = 2 * 60 * 60
+#: A plain table bigger than this (heap + TOAST, on disk) is read in ctid ranges of about this size,
+#: each its own COPY statement (and count) in the same transaction, so the same snapshot: every
+#: statement stays far inside statement_timeout however big the table grows (10c retry 2: one
+#: table's single COPY ran past 30 min). Needs PostgreSQL 14+ (TID Range Scan); before 14 a ctid
+#: range would be a full scan per chunk, so each table stays one statement there.
+EXPORT_CHUNK_BYTES = 128 << 20
 _STAMP_RE = re.compile(r"^\d{8}T\d{4}Z$")
 
 
@@ -1232,6 +1239,58 @@ def utc_stamp(now: Optional[_dt.datetime] = None) -> str:
     return now.astimezone(_dt.timezone.utc).strftime("%Y%m%dT%H%MZ")
 
 
+def _progress_line(line: str) -> None:
+    """The export's progress, on stderr (Cloud Run keeps it): table names, counts, sizes and seconds,
+    never a value. The module's logger is not configured in the job, so it would print nothing."""
+    print("sandbox_catalog_copy export: %s" % line, file=sys.stderr, flush=True)
+
+
+async def _say(progress: Callable[[str], Any], line: str) -> None:
+    result = progress(line)
+    if asyncio.iscoroutine(result):
+        await result
+
+
+async def _chunk_pages(conn, schema: str, table: str, chunk_bytes: int) -> List[Tuple[int, Optional[int]]]:
+    """[(first page, end page or None)] covering the whole table: one range when the table fits in
+    ``chunk_bytes`` (heap + TOAST) or is not a plain table (a partitioned parent has no ctid space of
+    its own). The last range has no end, so pages added after this read are covered too (their rows
+    are newer than the snapshot, so invisible to it, but nothing is left to chance). Vacuum cannot
+    move or remove a row version the export's snapshot still sees, so the ranges hold every row the
+    snapshot sees exactly once."""
+    row = await conn.fetchrow(
+        """
+        SELECT c.relkind::text AS relkind,
+               pg_catalog.pg_relation_size(c.oid) / pg_catalog.current_setting('block_size')::pg_catalog.int8 AS pages,
+               pg_catalog.pg_relation_size(c.oid)
+                 + CASE WHEN c.reltoastrelid = 0 THEN 0 ELSE pg_catalog.pg_total_relation_size(c.reltoastrelid) END AS bytes
+          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = $1 AND c.relname = $2
+        """,
+        schema, table,
+    )
+    if row is None or row["relkind"] != "r":
+        return [(0, None)]
+    pages, size = int(row["pages"]), int(row["bytes"])
+    chunks = -(-size // chunk_bytes)
+    if chunks <= 1 or pages <= 1:
+        return [(0, None)]
+    step = -(-pages // chunks)
+    starts = list(range(0, pages, step))
+    return [(lo, starts[i + 1] if i + 1 < len(starts) else None) for i, lo in enumerate(starts)]
+
+
+def _row_filter(spec: TableSpec, relation: str, first: int, end: Optional[int]) -> str:
+    """The WHERE of one chunk's COPY and its count: the spec's own predicate (in parentheses, so an
+    OR in it cannot escape the range) AND the chunk's ctid range."""
+    terms = ["(%s)" % spec.where] if spec.where else []
+    if first > 0:
+        terms.append("%s.ctid >= '(%d,0)'::pg_catalog.tid" % (relation, first))
+    if end is not None:
+        terms.append("%s.ctid < '(%d,0)'::pg_catalog.tid" % (relation, end))
+    return " WHERE %s" % " AND ".join(terms) if terms else ""
+
+
 class _ExportSink:
     """One table's COPY output, streamed (S5): whole records -> the scrub -> its own check -> gzip ->
     the store's writer. Holds one unfinished record, the gzip window and one upload chunk at most.
@@ -1307,7 +1366,9 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
                          idle_timeout: str = EXPORT_IDLE_IN_TRANSACTION_TIMEOUT,
                          deadline_seconds: float = EXPORT_DEADLINE_SECONDS,
                          expected_database: Optional[str] = None,
-                         floor: Sequence[str] = LIVE_FLOOR) -> Dict[str, Any]:
+                         floor: Sequence[str] = LIVE_FLOOR,
+                         chunk_bytes: int = EXPORT_CHUNK_BYTES,
+                         progress: Callable[[str], Any] = _progress_line) -> Dict[str, Any]:
     """Prod's load (S5): one READ ONLY snapshot, each table streamed (memory stays flat whatever the
     table's size), every statement under statement_timeout and lock_timeout, idle_in_transaction
     capped, and the whole export under a client-side deadline that terminates the connection.
@@ -1320,7 +1381,11 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
     session, snapshot and locks end on time. It does not bound when this function returns: a worker
     thread cannot be interrupted, so the function returns once the block being scrubbed finishes (one
     COPY chunk's records, at most one MAX_RECORD_BYTES record), writing nothing more after the
-    deadline, and then refuses."""
+    deadline, and then refuses.
+
+    A table bigger than ``chunk_bytes`` is read in ctid ranges, each its own COPY and count in the
+    same transaction (the same snapshot), and still lands as one file. ``progress`` gets a line as
+    each table starts and ends and as each chunk ends: names, counts, sizes, seconds, never a value."""
     if not _STAMP_RE.match(stamp):
         raise CopyRefused("stamp must look like YYYYmmddTHHMMZ")
     for setting, value in (("statement_timeout", statement_timeout), ("lock_timeout", lock_timeout),
@@ -1329,6 +1394,8 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
             raise CopyRefused("%s must look like 30s, 500ms or 20min" % setting)
     if not 0 < deadline_seconds <= MAX_EXPORT_DEADLINE_SECONDS:
         raise CopyRefused("the export deadline must be between 0 and %d seconds" % MAX_EXPORT_DEADLINE_SECONDS)
+    if not isinstance(chunk_bytes, int) or chunk_bytes < 1:
+        raise CopyRefused("the export's chunk size must be a positive number of bytes")
     _assert_no_never_copy((s.name for s in specs), "the export's table list")
     writers: List[Any] = []
     # The deadline TERMINATES the connection: the server ends the session, its transaction and its
@@ -1346,7 +1413,8 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
             tables, absent = await _export_tables(
                 conn, store, stamp, specs, schema, writers,
                 (("statement_timeout", statement_timeout), ("lock_timeout", lock_timeout),
-                 ("idle_in_transaction_session_timeout", idle_timeout)), expired, expected_database, floor)
+                 ("idle_in_transaction_session_timeout", idle_timeout)), expired, expected_database, floor,
+                chunk_bytes, progress)
         except Exception as exc:
             if expired:
                 raise CopyRefused("the export passed its %gs deadline; nothing was written" % deadline_seconds) from None
@@ -1383,19 +1451,23 @@ async def export_catalog(conn, store, *, stamp: str, commit: Optional[str] = Non
         "absent_optional_tables": absent,
     }
     store.put("%s/%s" % (stamp, MANIFEST_NAME), json.dumps(manifest, indent=1, sort_keys=True).encode())
+    await _say(progress, "manifest written: %d table(s), %d absent optional" % (len(tables), len(absent)))
     return manifest
 
 
 async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], schema: str,
                          writers: List[Any], limits,
                          expired: Sequence[bool] = (), expected_database: Optional[str] = None,
-                         floor: Sequence[str] = LIVE_FLOOR) -> Tuple[List[Dict[str, Any]], List[str]]:
+                         floor: Sequence[str] = LIVE_FLOOR, chunk_bytes: int = EXPORT_CHUNK_BYTES,
+                         progress: Callable[[str], Any] = _progress_line) -> Tuple[List[Dict[str, Any]], List[str]]:
     tables: List[Dict[str, Any]] = []
     absent: List[str] = []
+    started = time.monotonic()
     async with conn.transaction(isolation="repeatable_read", readonly=True):
         version = getattr(conn, "get_server_version", None)
         extra: Tuple[Tuple[str, str], ...] = (("application_name", "sandbox_catalog_export"),)
-        if version is not None and version().major >= 14:
+        pg14 = version is not None and version().major >= 14
+        if pg14:
             extra += (("client_connection_check_interval", EXPORT_CLIENT_CHECK_INTERVAL),)
         for setting, value in limits + extra:
             # set_config(..., true) is SET LOCAL: it ends with this transaction.
@@ -1418,16 +1490,19 @@ async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], sc
         if gaps:
             raise CopyRefused("%d column(s) the export would refuse; classify or drop each: %s"
                               % (len(gaps), "; ".join(gaps)))
+        await _say(progress, "preflight passed: %d table(s) to read in one snapshot" % len(specs))
         for spec in specs:
             existing = await _source_columns(conn, schema, spec.name)
             if not existing:
                 if spec.optional:
                     absent.append(spec.name)
+                    await _say(progress, "table %s: absent (optional), skipped" % spec.name)
                     continue
                 raise CopyRefused("table %s does not exist in the source" % spec.name)
             plan = plan_columns(spec, existing, await _table_column_types(conn, schema, spec.name))
-            where = " WHERE %s" % spec.where if spec.where else ""
-            query = "SELECT %s FROM %s.%s%s" % (", ".join(e for _, e in plan), _q(schema), _q(spec.name), where)
+            relation = "%s.%s" % (_q(schema), _q(spec.name))
+            select = "SELECT %s FROM %s" % (", ".join(e for _, e in plan), relation)
+            ranges = await _chunk_pages(conn, schema, spec.name, chunk_bytes) if pg14 else [(0, None)]
             planned = [c for c, _ in plan]
             fname = "%s/%s.csv.gz" % (stamp, spec.name)
             writer = await asyncio.to_thread(store.open_writer, fname)
@@ -1435,11 +1510,26 @@ async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], sc
             # The scrub (S3) runs in the sink, on every JSON and text column, before anything is sent.
             sink = _ExportSink(spec.name, planned, "__sandbox_copy_null_%s__" % secrets.token_hex(16), writer,
                                expired)
-            await conn.copy_from_query(query, output=sink, format="csv", null=sink.null_token)
+            table_started = time.monotonic()
+            await _say(progress, "table %s: start, %d chunk(s)" % (spec.name, len(ranges)))
+            rows = 0
+            for number, (first, end) in enumerate(ranges, 1):
+                where = _row_filter(spec, relation, first, end)
+                before = sink.records
+                await conn.copy_from_query(select + where, output=sink, format="csv", null=sink.null_token)
+                if sink.error is not None:  # a refusal the sink kept (see _ExportSink): raise it now
+                    raise sink.error
+                count = await conn.fetchval("SELECT count(*) FROM %s%s" % (relation, where))
+                if sink.records - before != count:
+                    raise CopyRefused("table %s: CSV record count differs from the snapshot's (chunk %d of %d)"
+                                      % (spec.name, number, len(ranges)))
+                rows += count
+                if len(ranges) > 1:
+                    await _say(progress, "table %s: chunk %d/%d read, %d rows so far, %.1fs"
+                               % (spec.name, number, len(ranges), rows, time.monotonic() - table_started))
             await sink.finish()
-            rows = await conn.fetchval("SELECT count(*) FROM %s.%s%s" % (_q(schema), _q(spec.name), where))
-            if sink.records != rows:
-                raise CopyRefused("table %s: CSV record count differs from the snapshot's" % spec.name)
+            await _say(progress, "table %s: done, %d rows, %d gz bytes, %.1fs (export %.1fs)"
+                       % (spec.name, rows, sink.size, time.monotonic() - table_started, time.monotonic() - started))
             tables.append({
                 "name": spec.name,
                 "columns": planned,

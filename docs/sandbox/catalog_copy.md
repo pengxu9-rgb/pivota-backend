@@ -167,11 +167,27 @@ limits, which end with it:
 
 | Setting | Default | Why |
 |---|---|---|
-| `statement_timeout` | 20min (prod run: 30min, from `CATALOG_EXPORT_STATEMENT_TIMEOUT`) | bounds each table's COPY (and its count) |
+| `statement_timeout` | 20min (prod run: 30min, from `CATALOG_EXPORT_STATEMENT_TIMEOUT`) | bounds each chunk's COPY (and its count); a table under 128 MiB is one chunk |
 | `lock_timeout` | 5s | never queue behind a migration's `ACCESS EXCLUSIVE` request, which would stall every query queued behind it |
 | `idle_in_transaction_session_timeout` | 2min | a stalled job gives its snapshot back |
 | `client_connection_check_interval` (PG 14+) | 5s | a terminated session stops even inside a scan that sends nothing |
 | `application_name` | `sandbox_catalog_export` | visible in `pg_stat_activity` |
+
+**Chunks.** A plain table bigger than `EXPORT_CHUNK_BYTES` (128 MiB of heap plus TOAST on disk) is read
+in ctid ranges of about that size: each range is its own `COPY (SELECT ... WHERE ctid >= '(a,0)' AND
+ctid < '(b,0)')` and its own `count(*)` over the same range, in the same transaction, so every chunk
+reads the same snapshot. The ranges cover the table from page 0, and the last one has no end. A row
+version the snapshot sees cannot be moved or removed by vacuum while the snapshot is held, so each
+such row is read exactly once. A spec's `where` is put in parentheses and ANDed with the range. The
+chunks of a table still land in one file, so the manifest and the import do not change. This needs
+PostgreSQL 14+ (TID Range Scan); on an older server, and for a partitioned parent, each table stays
+one statement. Chunking bounds each statement, not the whole run: the deadline below still bounds
+the total.
+
+**Progress.** The export writes a line to stderr (`sandbox_catalog_copy export: ...`) when the
+preflight passes, as each table starts (with its chunk count) and ends (rows, gzip bytes, seconds),
+as each chunk of a chunked table ends, and when the manifest is written. The lines hold table names,
+counts, sizes and seconds, never a value, so a refusal's last line names the table it was reading.
 
 A client-side deadline (45 min by default, at most 2 h; `CATALOG_EXPORT_DEADLINE_SECONDS` sets it, and the prod run script sets
 75 min with a 90 min Cloud Run task timeout, from the 11-27 sizing) **terminates** the connection, which ends the session,

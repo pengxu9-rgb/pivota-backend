@@ -16,6 +16,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -1102,3 +1103,129 @@ async def test_blocker_detail_keeps_only_the_gateway_s_serving_marker(db):
     await db.execute("UPDATE %s.ips_probe SET blocker_detail = %s" % (SRC, expr))
     assert sorted(r[0] or "" for r in await db.fetch("SELECT blocker_detail FROM %s.ips_probe" % SRC)) == \
         ["", "", "", "no quality snapshot found"]
+
+
+# --- chunked reads (10c retry 2: one table's single COPY ran past statement_timeout) ---------------
+
+
+def _recording_copies(monkeypatch, conn):
+    """The COPY statements the export sends on ``conn``, in order."""
+    queries = []
+    cls = type(conn)  # asyncpg's Connection has __slots__: patch the class for this test only
+    real = cls.copy_from_query
+
+    async def recording(self, query, *a, **kw):
+        if self is conn:
+            queries.append(query)
+        return await real(self, query, *a, **kw)
+
+    monkeypatch.setattr(cls, "copy_from_query", recording)
+    return queries
+
+
+async def test_a_big_table_is_read_in_ctid_ranges_of_one_snapshot(db, tmp_path, monkeypatch):
+    """Each chunk is its own COPY (and count) in the export's one transaction: rows another session
+    inserts, updates and deletes while the export is between chunks are not seen, and the copy is
+    exactly the table as it stood when the snapshot was taken."""
+    await _big_products(db)
+    cols = "product_id, merchant_id, title, description, tags, attrs, updated_at, title_lower"
+    before = await _rows(db, SRC, "catalog_products", [cols], "product_id")
+    other = await _connect()
+    lines = []
+
+    async def progress(line):
+        lines.append(line)
+        if line.startswith("table catalog_products: chunk 1/"):  # between chunk 1 and chunk 2
+            await other.execute(
+                "INSERT INTO %s.catalog_products (product_id, merchant_id, title) VALUES ('late-1', 'm1', 'Late');"
+                "UPDATE %s.catalog_products SET title = 'changed' WHERE product_id = 'big-3999';"
+                "DELETE FROM %s.catalog_products WHERE product_id IN ('big-3998', 'big-2');" % (SRC, SRC, SRC))
+
+    queries = _recording_copies(monkeypatch, db)
+    store = C.LocalDirStore(tmp_path)
+    try:
+        manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=SPECS, schema=SRC,
+                                          chunk_bytes=1 << 18, progress=progress)
+    finally:
+        await other.close()
+    product_copies = [q for q in queries if '"catalog_products"' in q.split(" FROM ")[-1]]
+    assert len(product_copies) >= 5
+    # contiguous ranges from page 0 to the end, the last one open
+    bounds = [(re.search(r"ctid >= '\((\d+),0\)'", q), re.search(r"ctid < '\((\d+),0\)'", q)) for q in product_copies]
+    assert bounds[0][0] is None and bounds[-1][1] is None
+    assert all(int(bounds[i][1].group(1)) == int(bounds[i + 1][0].group(1)) for i in range(len(bounds) - 1))
+    assert next(t for t in manifest["tables"] if t["name"] == "catalog_products")["rows"] == len(before) == 4002
+    await _import(db, store)
+    assert await _rows(db, DST, "catalog_products", [cols], "product_id") == before
+    # the lines name tables, counts, sizes and seconds, never a value
+    assert "table catalog_products: start, %d chunk(s)" % len(product_copies) in lines
+    assert any(line.startswith("table catalog_products: done, 4002 rows, ") for line in lines)
+    assert sum(line.startswith("table catalog_products: chunk ") for line in lines) == len(product_copies)
+    assert lines[0].startswith("preflight passed") and lines[-1].startswith("manifest written: ")
+    assert not [line for line in lines if any(v in line for v in ("big-", "Tint", "line,", "Brand", "m1"))]
+
+
+async def test_an_or_in_a_spec_s_where_cannot_escape_a_chunk(db, tmp_path):
+    await _big_products(db)
+    where = "product_id LIKE 'big-1%' OR product_id = 'p1'"
+    specs = _with_where("catalog_products", where)
+    expected = await db.fetchval("SELECT count(*) FROM %s.catalog_products WHERE %s" % (SRC, where))
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=specs, schema=SRC,
+                                      chunk_bytes=1 << 20, progress=lambda line: None)
+    entry = next(t for t in manifest["tables"] if t["name"] == "catalog_products")
+    assert entry["rows"] == expected
+    assert len(csv_records(gzip.decompress(store.get(entry["file"])))) == expected
+
+
+def csv_records(data):
+    import csv as _csv
+    import io as _io
+
+    return list(_csv.reader(_io.StringIO(data.decode("utf-8"))))
+
+
+async def test_a_refusal_in_a_late_chunk_is_named_and_the_connection_stays_usable(db, tmp_path):
+    await _big_products(db)
+    await db.execute("ALTER TABLE %s.catalog_products DROP CONSTRAINT catalog_products_merchant_id_fkey" % SRC)
+    await db.execute("UPDATE %s.catalog_products SET merchant_id = 'mailto:owner@realbrand.example' "
+                     "WHERE product_id = 'big-3990'" % SRC)
+    import asyncio
+
+    lines = []
+    with pytest.raises(C.CopyRefused, match="catalog_products column merchant_id holds an email-shaped value"):
+        await asyncio.wait_for(C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=SPECS,
+                                                schema=SRC, chunk_bytes=1 << 20, progress=lines.append), timeout=60)
+    assert sum(line.startswith("table catalog_products: chunk ") for line in lines) >= 1
+    assert await db.fetchval("SELECT 1") == 1 and not db.is_in_transaction()
+    assert _files(tmp_path) == []
+
+
+async def test_before_postgres_14_each_table_stays_one_statement(db, tmp_path, monkeypatch):
+    import types
+
+    await _big_products(db)
+    monkeypatch.setattr(type(db), "get_server_version", lambda self: types.SimpleNamespace(major=13))
+    queries = _recording_copies(monkeypatch, db)
+    lines = []
+    await C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=SPECS, schema=SRC,
+                           chunk_bytes=1 << 20, progress=lines.append)
+    assert len(queries) == len(SPECS) and not [q for q in queries if "ctid" in q]
+    assert "table catalog_products: start, 1 chunk(s)" in lines
+
+
+async def test_a_timeout_s_last_progress_line_names_the_table(db, tmp_path):
+    specs = _with_where("catalog_offers", "(SELECT true FROM pg_sleep(2))")
+    lines = []
+    with pytest.raises(C.CopyRefused, match="hit its statement_timeout on the source"):
+        await C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=specs,
+                               schema=SRC, statement_timeout="200ms", progress=lines.append)
+    assert lines[-1] == "table catalog_offers: start, 1 chunk(s)"
+    assert _files(tmp_path) == []
+
+
+async def test_the_default_progress_goes_to_stderr(db, tmp_path, capsys):
+    await _export(db, C.LocalDirStore(tmp_path))
+    err = capsys.readouterr().err.splitlines()
+    assert err[0].startswith("sandbox_catalog_copy export: preflight passed")
+    assert "sandbox_catalog_copy export: table catalog_merchants: start, 1 chunk(s)" in err
