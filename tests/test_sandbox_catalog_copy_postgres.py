@@ -483,6 +483,82 @@ async def test_a_column_prod_gains_unclassified_stops_the_export(db, tmp_path):
     assert store.list("") == []
 
 
+async def test_the_export_names_every_unclassified_column_at_once(db, tmp_path):
+    """10c refused on one column per try. The export's preflight (column_census) names them all."""
+    await db.execute("ALTER TABLE %s.catalog_products ADD COLUMN shiny_a TEXT, ADD COLUMN shiny_c JSONB" % SRC)
+    await db.execute("ALTER TABLE %s.external_product_seeds ADD COLUMN shiny_b TIMESTAMPTZ" % SRC)
+    await db.execute("ALTER TABLE %s.catalog_merchants ADD COLUMN support_phone TEXT" % SRC)
+    gaps = await C.column_census(db, SRC, SPECS)
+    assert [g.split(":")[0] for g in gaps] == ["catalog_merchants.support_phone", "catalog_products.shiny_a",
+                                               "catalog_products.shiny_c", "external_product_seeds.shiny_b"]
+    store = C.LocalDirStore(tmp_path)
+    with pytest.raises(C.CopyRefused, match="4 column") as excinfo:
+        await _export(db, store)
+    for gap in gaps:
+        assert gap in str(excinfo.value)
+    assert store.list("") == []
+
+
+#: PIVOTA-Agent src/db/migrations/058_catalog_products_recall_doc.sql, the statement as it runs.
+_GATEWAY_058 = """
+    ALTER TABLE {s}.catalog_products
+      ADD COLUMN IF NOT EXISTS recall_doc text,
+      ADD COLUMN IF NOT EXISTS recall_market text,
+      ADD COLUMN IF NOT EXISTS recall_tool text,
+      ADD COLUMN IF NOT EXISTS recall_availability text,
+      ADD COLUMN IF NOT EXISTS recall_doc_updated_at timestamptz
+"""
+#: Columns no migration of either repo declares, as prod's schema has them.
+_UNDECLARED = """
+    ALTER TABLE {s}.catalog_products ADD COLUMN name_norm text, ADD COLUMN own_name_norm text;
+    ALTER TABLE {s}.external_product_seeds ADD COLUMN last_page_read_at timestamp with time zone;
+"""
+#: The seed's search projection (the gateway's trigger-maintained search_text) and its source JSON.
+_SEED_SEARCH = "ALTER TABLE {s}.external_product_seeds ADD COLUMN seed_data jsonb, ADD COLUMN search_text text"
+#: Values under keys the JSON scrub redacts (*tokens), which both derived texts carry lower()ed.
+_TOKEN_MARKERS = ("ingredient-token-marker", "alias-token-marker")
+
+
+async def test_the_recall_projection_and_the_undeclared_columns_copy_as_classified(db, tmp_path):
+    for schema in (SRC, DST):  # the sandbox's schema is prod's (runbook 10a)
+        await db.execute(_GATEWAY_058.format(s=schema))
+        await db.execute(_UNDECLARED.format(s=schema))
+        await db.execute(_SEED_SEARCH.format(s=schema))
+    ing, alias = _TOKEN_MARKERS
+    await db.execute(f"""UPDATE {SRC}.external_product_seeds SET seed_data = '{{"derived": {{"recall":
+        {{"ingredient_tokens": "{ing}", "alias_tokens": ["{alias}"], "retrieval_title": "lip tint"}}}},
+        "review_summary": {{"previews": [{{"author_label": "reviewer-name-marker", "rating": 5}}]}}}}',
+        search_text = E'lip tint\n{ing}\n{alias}'""")
+    await db.execute(f"""UPDATE {SRC}.catalog_products SET recall_doc = E'recall-doc-marker\n{ing}\n{alias}',
+        recall_market = 'US', recall_tool = 'creator_agents', recall_availability = 'in_stock',
+        recall_doc_updated_at = '2026-11-25T01:00:00Z', name_norm = 'name-norm-marker',
+        own_name_norm = 'own-name-norm-marker' WHERE product_id = 'p1';
+        UPDATE {SRC}.external_product_seeds SET last_page_read_at = '2026-11-25T02:00:00Z'
+         WHERE url = 'https://shop.example/x'""")
+    assert await C.column_census(db, SRC, SPECS) == []
+    store = C.LocalDirStore(tmp_path)
+    manifest = await _export(db, store)
+    copied = next(t for t in manifest["tables"] if t["name"] == "catalog_products")["columns"]
+    assert {"recall_market", "recall_tool", "recall_availability", "recall_doc_updated_at"} <= set(copied)
+    assert not {"recall_doc", "name_norm", "own_name_norm"} & set(copied)
+    blob = b"".join(gzip.decompress(store.get(n)) for n in store.list("") if n.endswith(".gz"))
+    for marker in (b"recall-doc-marker", b"name-norm-marker", b"own-name-norm-marker", b"reviewer-name-marker") + tuple(
+            m.encode() for m in _TOKEN_MARKERS):
+        assert marker not in blob, marker
+    assert b"lip tint" in blob  # the seed's unredacted recall fields still travel, in seed_data
+    seeds = next(t for t in manifest["tables"] if t["name"] == "external_product_seeds")["columns"]
+    assert "seed_data" in seeds and "search_text" not in seeds
+    await _import(db, store)
+    row = await db.fetchrow("SELECT * FROM %s.catalog_products WHERE product_id = 'p1'" % DST)
+    assert (row["recall_market"], row["recall_tool"], row["recall_availability"]) == ("US", "creator_agents", "in_stock")
+    assert row["recall_doc_updated_at"] is not None
+    # The gateway's reconciler re-projects a NULL recall_doc; in the sandbox the dumped schema's BEFORE
+    # INSERT trigger stamps the two norms (this stand-in schema has none, so they stay NULL here).
+    assert row["recall_doc"] is None and row["name_norm"] is None and row["own_name_norm"] is None
+    assert await db.fetchval("SELECT count(*) FROM %s.external_product_seeds WHERE last_page_read_at IS NOT NULL"
+                             % DST) == 1
+
+
 async def test_a_json_column_classified_as_text_is_refused(db, tmp_path, _stand_in_classes):
     _stand_in_classes["catalog_merchants"]["metadata_json"] = _COLS.TEXT
     store = C.LocalDirStore(tmp_path)
@@ -1009,3 +1085,20 @@ async def test_a_generated_column_is_still_left_out_of_the_copy(db):
     assert await C._source_columns(db, SRC, "catalog_products") == await C._table_columns(db, SRC, "catalog_products")
     assert "title_lower" not in await C._source_columns(db, SRC, "catalog_products")
     assert await C._source_columns(db, SRC, "no_such_table") == []
+
+
+async def test_blocker_detail_keeps_only_the_gateway_s_serving_marker(db):
+    """One gateway writer fills index_pipeline_state.blocker_detail from a seed hold contract's
+    free-text reason; the gateway's serving gate tests the detail for one marker only. The export's
+    replacement keeps that marker and nothing else, and re-applying it (the import does) is a no-op."""
+    spec = next(s for s in C.CATALOG_TABLES if s.name == "index_pipeline_state")
+    expr = spec.replace["blocker_detail"]
+    rows = [("no quality snapshot found (content_quality_score IS NULL) - rescore",),
+            ("held by reviewer note: call the brand owner",), ("source_unavailable",), (None,)]
+    await db.execute("CREATE TABLE %s.ips_probe (blocker_detail TEXT)" % SRC)
+    await db.executemany("INSERT INTO %s.ips_probe VALUES ($1)" % SRC, rows)
+    once = [r[0] for r in await db.fetch("SELECT %s AS blocker_detail FROM %s.ips_probe" % (expr, SRC))]
+    assert once == ["no quality snapshot found", None, None, None]
+    await db.execute("UPDATE %s.ips_probe SET blocker_detail = %s" % (SRC, expr))
+    assert sorted(r[0] or "" for r in await db.fetch("SELECT blocker_detail FROM %s.ips_probe" % SRC)) == \
+        ["", "", "", "no quality snapshot found"]

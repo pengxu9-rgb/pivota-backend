@@ -13,7 +13,8 @@ copy. The classes are a review record; only two change what is copied:
             import checks it again. Each JSON column carries the reason it is catalog data; a column
             of product data may keep PRODUCT_KEYS (a product's or option's name, a handle).
   TEXT      email- and phone-shaped parts are redacted the same way.
-  REPLACED  the TableSpec selects a placeholder instead (contact_email, realtime_enabled, reason).
+  REPLACED  the TableSpec selects a placeholder instead (contact_email, realtime_enabled, reason,
+            blocker_detail).
 
 KEY ids of catalog rows (products, SKUs, offers, merchants; never a person), TEXT catalog text and
 enums, URL product/store URLs and domains, NUM numbers, FLAG booleans, TIME timestamps.
@@ -22,7 +23,13 @@ WHERE THE LIST COMES FROM. The DDL of both repos, parsed with PostgreSQL's own p
 CREATE TABLE, ALTER TABLE ADD COLUMN, column renames), plus the SQLAlchemy tables of db/products.py and
 db/product_quality.py: pivota-backend main 9481578ec, and the gateway (PIVOTA-Agent) main e62b57681,
 which creates 18 of the copied tables. Prod may hold columns neither repo declares (drift); the export
-then refuses, naming them, before any data leaves prod.
+then refuses, naming them, before any data leaves prod. Since then: the gateway's recall projection
+(PIVOTA-Agent migration 058: recall_market, recall_tool, recall_availability, recall_doc_updated_at;
+recall_doc is dropped), and three columns no migration in either repo declares, found by a census of
+prod's schema: catalog_products.name_norm and own_name_norm (dropped) and
+external_product_seeds.last_page_read_at.
+column_census() lists every unclassified column of a database at once (the export's preflight, and the
+schema apply's report).
 """
 
 from __future__ import annotations
@@ -106,6 +113,10 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'rating_count': NUM,
         'rating_value': NUM,
         'readiness_tier': TEXT,
+        'recall_availability': TEXT,
+        'recall_doc_updated_at': TIME,
+        'recall_market': TEXT,
+        'recall_tool': TEXT,
         'resolved_vertical': TEXT,
         'seed_kind': TEXT,
         'seller_ref': KEY,
@@ -335,11 +346,11 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'image_url': URL,
         'last_crawl_attempt_at': TIME,
         'last_crawled_at': TIME,
+        'last_page_read_at': TIME,
         'market': TEXT,
         'partner_type': TEXT,
         'price_amount': NUM,
         'price_currency': TEXT,
-        'search_text': TEXT,
         'seed_data': (JSON, 'the reviewed listing as served', PRODUCT_KEYS),
         'seed_kind': TEXT,
         'seller_ref': KEY,
@@ -466,7 +477,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
     },
     'index_pipeline_state': {
         'blocker_code': KEY,
-        'blocker_detail': TEXT,
+        'blocker_detail': REPLACED,
         'consolidation_version': TEXT,
         'content_key': KEY,
         'content_quality_score': NUM,
@@ -680,7 +691,6 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'prefilter_reasons': TEXT,
         'price_evidence': (JSON, 'price evidence'),
         'provenance': (JSON, 'how the label was produced'),
-        'reason_flags': TEXT,
         'relation_type': TEXT,
         'review_priority': NUM,
         'reviewed_at': TIME,
