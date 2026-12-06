@@ -777,3 +777,98 @@ def test_the_postgres_gate_runs_when_the_suites_it_imports_change():
     paths = (doc.get("on") or doc.get(True))["pull_request"]["paths"]
     for suite in ("tests/test_tierb_cart_link_eligibility.py", "tests/test_tierb_cart_link_eligibility_job.py"):
         assert suite in paths, suite
+
+
+# --- the sandbox-only freshness window (TIERB_CART_LINK_MAX_AGE_HOURS) -----------------------------
+
+
+@pytest.fixture
+def fresh_max_age_cache():
+    elig._resolved_max_age.cache_clear()
+    yield
+    elig._resolved_max_age.cache_clear()
+
+
+def test_the_default_window_is_48_hours_everywhere(fresh_max_age_cache):
+    assert elig.DEFAULT_MAX_AGE_HOURS == 48
+    for env in ({}, {"PIVOTA_ENV": "production"}, {"PIVOTA_ENV": "staging"}, {"PIVOTA_ENV": "sandbox"},
+                {"PIVOTA_ENV": "sandbox", elig.MAX_AGE_ENV: ""}, {"PIVOTA_ENV": "sandbox", elig.MAX_AGE_ENV: "  "}):
+        assert elig.effective_max_age_hours(env) == 48, env
+
+
+@pytest.mark.parametrize("pivota_env", ["production", "staging", "", "Sandboxed", "development"])
+def test_the_setting_is_ignored_outside_the_sandbox(pivota_env, caplog, fresh_max_age_cache):
+    env = {"PIVOTA_ENV": pivota_env, elig.MAX_AGE_ENV: "720"}
+    with caplog.at_level("WARNING", logger=elig.logger.name):
+        assert elig.effective_max_age_hours(env) == 48
+        assert elig.effective_max_age_hours(env) == 48
+    lines = [r for r in caplog.records if "outside the sandbox" in r.getMessage()]
+    assert len(lines) == 1  # once, not per request
+
+
+@pytest.mark.parametrize("raw,hours", [("720", 720), (" 720 ", 720), ("1", 1), ("8760", 8760), ("48", 48)])
+def test_the_sandbox_value_applies(raw, hours, fresh_max_age_cache):
+    assert elig.effective_max_age_hours({"PIVOTA_ENV": "sandbox", elig.MAX_AGE_ENV: raw}) == hours
+
+
+@pytest.mark.parametrize("raw", ["0", "-5", "8761", "100000", "abc", "48.5", "1e3", "720h", "0x2d0", "+720", "٧٢٠"])
+def test_a_bad_sandbox_value_falls_back_to_48_with_a_log_line(raw, caplog, fresh_max_age_cache):
+    with caplog.at_level("WARNING", logger=elig.logger.name):
+        assert elig.effective_max_age_hours({"PIVOTA_ENV": "sandbox", elig.MAX_AGE_ENV: raw}) == 48
+    assert [r for r in caplog.records if "is not a whole number of hours" in r.getMessage()]
+
+
+async def test_the_gate_reads_the_window_when_its_caller_passes_none(monkeypatch, fresh_max_age_cache):
+    await elig.record_result("judydoll.com", "US", res("ELIGIBLE"))
+    await _set("judydoll.com", "US", "checked_at", 24 * 20)  # a copy 20 days old
+    monkeypatch.delenv(elig.MAX_AGE_ENV, raising=False)
+    assert await elig.is_cart_link_eligible("judydoll.com", "US") is False
+    monkeypatch.setenv(elig.MAX_AGE_ENV, "720")
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    assert await elig.is_cart_link_eligible("judydoll.com", "US") is False
+    monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    assert await elig.is_cart_link_eligible("judydoll.com", "US") is True
+    await _set("judydoll.com", "US", "checked_at", 24 * 31)
+    assert await elig.is_cart_link_eligible("judydoll.com", "US") is False
+    # an explicit window still wins, and is still validated
+    assert await elig.is_cart_link_eligible("judydoll.com", "US", max_age_hours=24 * 32) is True
+    with pytest.raises(ValueError):
+        await elig.is_cart_link_eligible("judydoll.com", "US", max_age_hours=None)
+
+
+def test_the_freshness_clock_uses_the_same_window(monkeypatch, fresh_max_age_cache):
+    from services import freshness_clock_check as fcc
+
+    monkeypatch.delenv(elig.MAX_AGE_ENV, raising=False)
+    assert fcc._tierb_limit() == timedelta(hours=48)
+    monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    monkeypatch.setenv(elig.MAX_AGE_ENV, "720")
+    assert fcc._tierb_limit() == timedelta(hours=720)
+
+
+def test_the_sandbox_profiles_set_30_days_on_web_and_worker_only():
+    from pathlib import Path
+
+    env_dir = Path(__file__).resolve().parents[1] / "infra" / "gcp" / "sandbox" / "env"
+    for name in ("web", "worker"):
+        assert '\nTIERB_CART_LINK_MAX_AGE_HOURS: "720"\n' in (env_dir / ("%s.yaml" % name)).read_text()
+    for name in ("gateway", "agenpaz"):
+        assert "TIERB_CART_LINK_MAX_AGE_HOURS" not in (env_dir / ("%s.yaml" % name)).read_text()
+
+
+@pytest.mark.parametrize("pivota_env", ["sandbox", "production"])
+@pytest.mark.parametrize("raw", ["", "  "])
+def test_an_empty_setting_is_unset_and_logs_nothing(raw, pivota_env, caplog, fresh_max_age_cache):
+    with caplog.at_level("DEBUG", logger=elig.logger.name):
+        assert elig.effective_max_age_hours({"PIVOTA_ENV": pivota_env, elig.MAX_AGE_ENV: raw}) == 48
+    assert not [r for r in caplog.records if elig.MAX_AGE_ENV in r.getMessage()]
+
+
+def test_an_unreadable_platform_env_is_not_the_sandbox(monkeypatch, fresh_max_age_cache):
+    import config.platform
+
+    def boom(env=None):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(config.platform, "is_sandbox", boom)
+    assert elig.effective_max_age_hours({"PIVOTA_ENV": "sandbox", elig.MAX_AGE_ENV: "720"}) == 48

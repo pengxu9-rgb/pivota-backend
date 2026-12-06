@@ -762,9 +762,11 @@ requires of it:
 manifest. **Rollback for all of step 10:** re-create the database
 (`gcloud --project "$SANDBOX_PROJECT" sql databases delete pivota --instance sandbox-pg`, then
 `bootstrap_sandbox.sh sql`), and start again at 10a.
-The daily schedule (Cloud Scheduler → import job) is sandbox-backend's step and its own go. It
-must stay daily: Tier B cart-link verdicts expire after 48 h (db/tierb_cart_link_eligibility.py),
-so a missed day can make copied offers unbuyable.
+No daily schedule (decided 2026-12-06): the copy is refreshed by hand, by running 10c again. In
+the sandbox a Tier B cart-link verdict stays fresh for 30 days (`TIERB_CART_LINK_MAX_AGE_HOURS=720`
+in the web/worker profiles, ENV_PROFILE.md; 48 h everywhere else, db/tierb_cart_link_eligibility.py),
+counted from when prod last checked the store. So run 10c again within about four weeks of the last
+copy, or the copied merchants leave the cart-link path.
 
 ## Step 11. Deploy the release (web → worker → gateway → agenpaz)
 
