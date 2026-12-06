@@ -877,9 +877,21 @@ def _web_memory(calls):
 
 def _set_web_memory(tree: Path, mem: str) -> None:
     p = tree / "deploy_sandbox.sh"
-    old = 'web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 1 2 1 2Gi'
+    old = 'web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 0 2 1 2Gi'
     assert old in p.read_text()
     p.write_text(p.read_text().replace(old, old.replace(" 2Gi", f" {mem}"), 1))
+
+
+def test_web_gateway_and_agenpaz_scale_to_zero_and_the_worker_stays_at_one(tmp_path):
+    """Cold starts are accepted in the sandbox (2026-12-06). The worker keeps exactly one instance:
+    it runs the Reap purchase poll in-process, and Reap's sandbox completes checkouts only by poll."""
+    res, calls = _deploy(tmp_path, "existing", services="web worker gateway agenpaz")
+    assert res.returncode == 0, res.stdout + res.stderr
+    got = {}
+    for svc in ("web", "worker", "gateway", "agenpaz"):
+        argv = next(c for c in _named(calls, "run", "deploy", svc) if "jobs" not in c)
+        got[svc] = (argv[argv.index("--min-instances") + 1], argv[argv.index("--max-instances") + 1])
+    assert got == {"web": ("0", "2"), "worker": ("1", "1"), "gateway": ("0", "2"), "agenpaz": ("0", "2")}
 
 
 def test_s4_a_change_only_in_the_working_tree_is_not_deployed(tmp_path):

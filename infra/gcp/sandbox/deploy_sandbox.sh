@@ -199,13 +199,16 @@ python3 "$HERE_SANDBOX/check_profile.py" --render "$RENDER" --web-url "$WEB_URL"
 # svc        image          sa           ingress                              public min max cpu mem  conc throttle
 shape(){
   case "$1" in
-    web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 1 2 1 2Gi 20 no" ;;
+    web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 0 2 1 2Gi 20 no" ;;
     worker)  echo "$BACKEND_PIN $SA_WORKER  internal                          0 1 1 1 1Gi 10 no" ;;
-    gateway) echo "$GATEWAY_PIN $SA_GATEWAY internal-and-cloud-load-balancing 1 1 2 1 2Gi 40 no" ;;
+    gateway) echo "$GATEWAY_PIN $SA_GATEWAY internal-and-cloud-load-balancing 1 0 2 1 2Gi 40 no" ;;
     agenpaz) echo "$GATEWAY_PIN $SA_AGENPAZ internal-and-cloud-load-balancing 1 0 2 1 1Gi 40 yes" ;;
     *) echo "unknown service $1" >&2; exit 2 ;;
   esac
 }
+# min instances (the 5th column): web, gateway and agenpaz scale to zero (cold starts accepted for
+# the sandbox, 2026-12-06; RUNBOOK.md "Cost estimate"). worker stays at exactly 1: it runs the Reap
+# purchase poll in-process, and Reap's sandbox completes checkouts only by being polled.
 # web is invokable by allUsers but ingress=internal, as on staging: the gateway calls the
 # introspect route without an ID token (infra/gcp/deploy_backend.sh). Only the VPC can reach it.
 

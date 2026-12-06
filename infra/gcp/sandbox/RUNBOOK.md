@@ -913,7 +913,9 @@ gcloud --project "$SANDBOX_PROJECT" run jobs execute sandbox-register-gateway-ag
 ```
 Then, on its own go, the same job with `--apply` appended to `--args`, executed again.
 **Check:** the `--apply` run prints `DONE` (exit 0). A second `--apply` is a no-op. A call through
-`https://sandbox.mcp.pivota.cc` that needs the gateway's own key now authenticates.
+`https://sandbox.mcp.pivota.cc` that needs the gateway's own key now authenticates. After idle,
+the first call can get `503 AUTH_INTROSPECT_UNAVAILABLE` while `web` cold-starts ("Cost
+estimate"): retry once before reading it as a failure.
 **Rollback:** deactivate the `api_keys` row for that agent in the sandbox DB (a one-off, own go).
 
 **14b. Partners.** Per partner: create the agent and its `ak_test_` key (hash stored), and register
@@ -939,20 +941,32 @@ a controller go. Rollback = the printed `update-traffic` lines, or redeploy `san
 
 | item | sizing | ≈ USD/month |
 |---|---|---|
-| Cloud Run `web` | 1 vCPU, 2 GiB, min 1, CPU always allocated | 58 |
+| Cloud Run `web` | 1 vCPU, 2 GiB, min 0, CPU allocated while an instance is up | 0-5 |
 | Cloud Run `worker` | 1 vCPU, 1 GiB, min=max 1, CPU always allocated | 53 |
-| Cloud Run `gateway` | 1 vCPU, 2 GiB, min 1, CPU always allocated | 58 |
+| Cloud Run `gateway` | 1 vCPU, 2 GiB, min 0, CPU allocated while an instance is up | 0-5 |
 | Cloud Run `agenpaz` | 1 vCPU, 1 GiB, min 0, request-billed | 0-2 |
 | Cloud SQL | db-g1-small + 20 GB SSD + 7 backups | 31 |
 | Load balancer | 2 forwarding rules (one charge for the first 5) | 18 |
 | Cloud NAT + reserved egress IP | low traffic | 5-7 |
 | Secret Manager, GCS drop (7-day), Scheduler, import job, logging (within free 50 GiB) | | 2-4 |
-| **total** | | **≈ 225-230** |
+| **total** | | **≈ 115** |
 
-Cheaper: `web` and `gateway` at min 0 saves about 115 (≈ 115/month total) at the price of 10-20 s
-cold starts on a partner's first call. Dearer: Memorystore basic 1 GB +36; `db-custom-1-3840`
+`web` and `gateway` scale to zero (decided 2026-12-06, Q2). An instance that wakes is billed until
+Cloud Run retires it after idling (up to about 15 minutes), so the 0-5 assumes low partner traffic;
+steady traffic moves each toward the 58 of an always-on instance. Dearer: `web` and `gateway` at
+min 1 +115 (≈ 225-230/month), no cold starts; Memorystore basic 1 GB +36; `db-custom-1-3840`
 (staging's tier) +25. The billing account carries the Google for Startups credit (infra/gcp/README.md).
 The prod-side export job adds well under 1/month to pivota-prod.
+
+**What a cold start does.** The first partner call after idle waits for the gateway to start, then
+for `web` (the gateway introspects the key on `web`). The gateway's introspect call gives up after
+`AGENT_AUTH_INTROSPECT_TIMEOUT_MS` (2.5 s when unset), so that first call can be refused with
+`503 AUTH_INTROSPECT_UNAVAILABLE` while `web` is still starting; a retry a few seconds later
+succeeds, so partner guides should say to retry a 503 once. The gateway's searches on `web` have
+their own 3.5-12 s timeouts, so the first search after idle can come back degraded. The deploy's
+in-VPC probe (step 11) runs right after the deploy, while the new revision is warm. `worker` is
+unaffected: it stays at exactly one instance, because it runs the Reap purchase poll and Reap's
+sandbox completes checkouts only by being polled.
 
 ## Open questions
 
@@ -984,7 +998,8 @@ Reap sandbox key. No second key is requested from Reap.
     confirms it.
 Reap's sandbox completes checkouts by polling, so the sandbox needs no callback URL.
 
-**Q2. Cost:** ≈ 225-230/month as sized above; ≈ 115 with cold starts. Owner to pick.
+**Q2. Cost: decided (2026-12-06, the owner).** Cold starts are accepted: `web`, `gateway` and
+`agenpaz` run at min 0, ≈ 115/month as sized above. `worker` stays at min=max 1 (Reap poll).
 
 **Q3. Catalog copy path.** Defined here: bucket, layout, the two grants (steps 7-8,
 `setup_catalog_drop.sh`). Recommendation for sandbox-backend's export: give the export job a
