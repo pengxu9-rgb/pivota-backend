@@ -181,10 +181,23 @@ if [ -z "$PN" ]; then
   [ "$APPLY" = 1 ] && { echo "project $SANDBOX_PROJECT not found" >&2; exit 1; }
   PN=000000000000; echo "  [dry-run] project not created yet; using project number $PN for the plan"
 fi
+# Only the secrets this run's services mount must have an enabled version. The other lists
+# (schema-apply, catalog-import, ops) are one-off jobs' and not deployed here: 10a's retire disables
+# the schema-apply secrets by design, so requiring them would stop every release after 10a. They
+# are still listed, for information, and never fail the run.
+mounted=""
+for svc in $SERVICES; do
+  [ -f "$HERE_SANDBOX/secrets/$svc.list" ] || { echo "unknown service $svc (no secrets/$svc.list)" >&2; exit 2; }
+  mounted+="$(sed 's/^[^=]*=//' "$HERE_SANDBOX/secrets/$svc.list")"$'\n'
+done
 missing=0
 for s in $(cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//' | sort -u); do
   if ! grep -q . <<<"$(g secrets versions list "$s" --filter='state=ENABLED' --limit=1 --format='value(name)' 2>/dev/null)"; then
-    echo "  secret $s has no enabled version"; missing=1
+    if grep -qx "$s" <<<"$mounted"; then
+      echo "  secret $s has no enabled version"; missing=1
+    else
+      echo "  secret $s has no enabled version (no service in this run mounts it: not required)"
+    fi
   fi
 done
 [ "$missing" = 0 ] || [ "$APPLY" != 1 ] || { echo "secrets missing (REAP_API_KEY is added by the owner, runbook step 4)" >&2; exit 1; }

@@ -37,6 +37,9 @@ judge(){ # label check [extra args...] < json
 sa_for_list(){ case "$1" in web) echo "$SA_BACKEND";; worker) echo "$SA_WORKER";; gateway) echo "$SA_GATEWAY";;
   agenpaz) echo "$SA_AGENPAZ";; catalog-import|schema-apply) echo "$SA_IMPORT";; ops) echo "$SA_OPS";; esac; }
 
+# The secrets a deployed service mounts. Only these must hold an enabled version: the one-off
+# jobs' lists (schema-apply, catalog-import, ops) include secrets 10a's retire disables by design.
+service_secrets(){ for l in web worker gateway agenpaz; do sed 's/^[^=]*=//' "$HERE_SANDBOX/secrets/$l.list"; done | sort -u; }
 expected_secrets(){ { cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//'; echo pivota-db-password; } | sort -u; }
 
 if want project; then
@@ -108,7 +111,10 @@ if want secrets; then
       *) bad "$s labels '$lab' (expected env=sandbox and an origin)";;
     esac
     n=$(g secrets versions list "$s" --filter='state=ENABLED' --format='value(name)' 2>/dev/null | wc -l | tr -d ' ' || true)
-    [ "$n" -ge 1 ] || bad "$s has no enabled version"
+    if [ "$n" -ge 1 ]; then :
+    elif grep -qx "$s" <<<"$(service_secrets)"; then bad "$s has no enabled version"
+    else ok "$s has no enabled version (a one-off job's secret, no service mounts it: retired is expected)"
+    fi
     # Exactly the accessors the secrets lists imply (pivota-db-password: none; it is read by humans only).
     exp=()
     for lst in "$HERE_SANDBOX"/secrets/*.list; do

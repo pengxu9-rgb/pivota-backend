@@ -802,6 +802,10 @@ not against code you do not trust: run the deploy from a checkout you would run 
 command from. `config.local.sh` is parsed, never run, so it cannot change any of this.
 
 **Check:**
+- The deploy stops before creating anything if a secret that a service in this run mounts
+  (`secrets/<service>.list`) has no enabled version. The one-off jobs' secrets (`schema-apply`,
+  `catalog-import`, `ops` lists) are only listed: 10a's retire disables the schema-apply ones by
+  design, and `verify_sandbox.sh secrets` accepts them disabled too.
 - The deploy itself refuses to promote a revision that does not read back `PIVOTA_ENV=sandbox` and
   `GOOGLE_CLOUD_PROJECT=$SANDBOX_PROJECT` from its own spec.
 - `verify_sandbox.sh run`: 4 services, digest-pinned images, `PIVOTA_ENV=sandbox`, no `A2A_*`,
