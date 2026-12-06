@@ -702,9 +702,12 @@ drops the role; a missing role is a no-op), then re-create the database (below),
 10a-sandbox again from part 1 (with the same two secrets, or both re-minted together).
 
 **10b. Gateway schema.** The gateway has its own migrations (PIVOTA-Agent `src/db/migrations`,
-ledger `schema_migrations`, so no clash with the backend's). Prod and staging apply them by hand;
+ledger `schema_migrations`; the backend's own ledger is `startup_sql_migrations`, so the two never
+clash). `schema_migrations` is also one of the dump's ledger tables: 10a copied its rows from the
+source, so this run applies only the files the source has not applied, and when the source is current
+it applies none. Prod and staging apply them by hand;
 the sandbox services never do (`DB_AUTO_MIGRATE=false` and `SKIP_DB_MIGRATIONS=true`, enforced by
-`check_profile.py`), so this is the one deliberate run, applying every file in order under the
+`check_profile.py`), so this is the one deliberate run, applying every pending file in order under the
 CLI's advisory lock:
 ```bash
 gcloud --project "$SANDBOX_PROJECT" run jobs deploy sandbox-gateway-migrate --image "$GW_IMG" $VPC_FLAGS \
@@ -725,9 +728,14 @@ reason). Run sandbox-gateway's read-only checker **v2**, `gw_migrations_read_v2.
 controller approved and armed; held with the controller, sha256
 `d58a1eb11db96388caffc66165d9349e23143e273cf89d789e7f9124686b4711`, passed to `node -e`; v2 adds
 the 060 count, so v1 `a359233f…` is not used) on the SAME image, with the sandbox `DATABASE_URL` and `PIVOTA_ENV=sandbox`. It
-compares `schema_migrations` with the image's own files in one READ ONLY transaction. Pass =
-its `COUNTS` line with `files` equal to `rows`, `pending=0` and `applied_only=0`, then
-`MIGRATIONS_READ_DONE`.
+compares `schema_migrations` with the image's own files in one READ ONLY transaction. Because 10a
+copied the source's ledger, `rows` is not `files`: the source's ledger keeps the ids its older
+migrations were applied under before they were renumbered or renamed in the gateway repository, and no
+file in the image has those ids. So pass = its `COUNTS` line with `pending=0` and
+`rows` = `files` + `applied_only`, the ids it lists as applied-only being EXACTLY the reviewed list of
+the source's historical ids (held with the controller, next to the checker's sha256: an id that is
+missing from that list, or one of that list that is not printed, is a stop, because the ledger then did not
+come from the source the dump checked), then `MIGRATIONS_READ_DONE`.
 **Rollback:** the job is idempotent and forward-only. To undo, re-create the database (below).
 
 **10c. First catalog copy** (sandbox-backend's `jobs.sandbox_catalog_copy`). What the infra
