@@ -183,19 +183,40 @@ fi
 WORK="$(mktemp -d)"; chmod 700 "$WORK"; trap 'rm -rf "$WORK"' EXIT
 
 # The DSN never goes on argv: libpq env vars plus a 0600 passfile.
-urldecode() { local s="${1//+/ }"; printf '%b' "${s//%/\\x}"; }
+# The user and password are RFC 3986 userinfo: only %XX is decoded, and '+' and '\' are themselves (no form
+# decoding, and never printf %b over the value, which would read a backslash as an escape). A '%' without two hex
+# digits after it, or a control byte decoded or plain (%00-%1F, %7F: a shell value cannot hold NUL and a newline
+# would end the passfile's line), is refused. Pure bash: the dump image has no python.
+urldecode() {
+  local s="$1" out="" hex chunk
+  while [ -n "$s" ]; do
+    case "$s" in
+      %[0-9A-Fa-f][0-9A-Fa-f]*)
+        hex="${s:1:2}"
+        case "$hex" in [01][0-9A-Fa-f]|7[Ff]) return 1 ;; esac
+        out="$out$(printf "\\x$hex")"; s="${s:3}" ;;
+      %*) return 1 ;;
+      *) chunk="${s%%\%*}"  # everything up to the next '%', as it is, but no control byte typed in plain either
+         case "$chunk" in *[[:cntrl:]]*) return 1 ;; esac
+         out="$out$chunk"; s="${s#"$chunk"}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 DSN="${DATABASE_URL/postgresql+asyncpg:\/\//postgresql://}"
 re='^postgres(ql)?://([^:@/?]+)(:([^@/?]*))?@([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(:([0-9]{1,5}))?/([A-Za-z0-9_.-]+)(\?(sslmode=[a-z-]+))?$'
 [[ "$DSN" =~ $re ]] || die "DATABASE_URL is not of the form postgresql://user:password@host[:port]/db[?sslmode=...]"
 export PGUSER PGHOST PGPORT PGDATABASE PGPASSFILE PGSSLMODE
-PGUSER="$(urldecode "${BASH_REMATCH[2]}")"; PGHOST="${BASH_REMATCH[5]}"; PGPORT="${BASH_REMATCH[7]:-5432}"
+PGUSER="$(urldecode "${BASH_REMATCH[2]}")" || die "DATABASE_URL's user has a control byte or a % that is not a %XX of a printable byte"
+PGHOST="${BASH_REMATCH[5]}"; PGPORT="${BASH_REMATCH[7]:-5432}"
 PGDATABASE="${BASH_REMATCH[8]}"; PGSSLMODE="${BASH_REMATCH[10]#sslmode=}"; PGSSLMODE="${PGSSLMODE:-prefer}"
 PGPASSFILE="$WORK/pgpass"
 PASSWORD_RAW="${BASH_REMATCH[4]:-}"
+PASSWORD="$(urldecode "$PASSWORD_RAW")" || die "DATABASE_URL's password has a control byte or a % that is not a %XX of a printable byte"
 ( umask 077; esc() { local v="${1//\\/\\\\}"; printf '%s' "${v//:/\\:}"; }
   printf '%s:%s:%s:%s:%s\n' "$(esc "$PGHOST")" "$PGPORT" "$(esc "$PGDATABASE")" "$(esc "$PGUSER")" \
-    "$(esc "$(urldecode "$PASSWORD_RAW")")" > "$PGPASSFILE" )
-unset DATABASE_URL DSN PASSWORD_RAW
+    "$(esc "$PASSWORD")" > "$PGPASSFILE" )
+unset DATABASE_URL DSN PASSWORD_RAW PASSWORD
 # Every psql and pg_dump below is -w (--no-password): one that the passfile does not answer fails at once, and never
 # prompts, so no call can wait on a terminal (a pooler that routes it to another database, a changed password).
 export PGAPPNAME=sandbox-schema-dump

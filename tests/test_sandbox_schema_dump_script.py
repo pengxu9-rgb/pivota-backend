@@ -104,6 +104,56 @@ def harness(tmp_path):
     return run
 
 
+def _dsn(user="dumper", password=PASSWORD):
+    return "postgresql://%s:%s@192.0.2.25:5432/pivota?sslmode=require" % (user, password)
+
+
+def _pgpass_field(value: bytes) -> bytes:  # the passfile's own escaping of one field
+    return value.replace(b"\\", b"\\\\").replace(b":", b"\\:")
+
+
+#: userinfo is RFC 3986: only %XX decodes; '+' and '\' are themselves (controller, after the 4th prod attempt).
+@pytest.mark.parametrize("raw,decoded", [
+    ("pw+plus", b"pw+plus"),          # '+' is itself, never a space
+    ("pw\\back", b"pw\\back"),        # a backslash is itself
+    ("pw\\x41", b"pw\\x41"),          # ... and never read as an escape
+    ("pw%2Bplus", b"pw+plus"),        # %2B is '+'
+    ("pw%5Cback", b"pw\\back"),       # %5C is '\'
+    ("pw%3Acolon", b"pw:colon"),      # %3A is ':'
+    ("pw%2541", b"pw%41"),            # %25 is '%', decoded once
+    ("pw%c3%A9", "pwé".encode()),     # either case of hex, a byte at a time
+])
+def test_the_passfile_holds_the_passwords_exact_bytes(harness, raw, decoded):
+    done = harness(DATABASE_URL=_dsn(password=raw))
+    assert done.returncode == 0, done.stderr
+    line = (harness.log / "pgpass").read_bytes().rstrip(b"\n").split(b"\n")[-1]
+    assert line.endswith(b":" + _pgpass_field(decoded)), line
+    assert line.split(b":")[0] == b"192.0.2.25"
+
+
+@pytest.mark.parametrize("raw,decoded", [("dump+er", "dump+er"), ("dump%2Ber", "dump+er"), ("dump\\er", "dump\\er"),
+                                         ("dump%5Cer", "dump\\er")])
+def test_the_user_is_its_exact_bytes(harness, raw, decoded):
+    done = harness(DATABASE_URL=_dsn(user=raw))
+    assert done.returncode == 0, done.stderr
+    assert "PGUSER=%s\n" % decoded in (harness.log / "pg_dump.env").read_text()
+    line = (harness.log / "pgpass").read_bytes().rstrip(b"\n").split(b"\n")[-1]
+    assert line.endswith(b":" + _pgpass_field(decoded.encode()) + b":" + PASSWORD.encode()), line
+
+
+@pytest.mark.parametrize("field,raw", [
+    ("password", "pw%zz"), ("password", "pw%4"), ("password", "pw%"), ("password", "pw%0A"), ("password", "pw%00"),
+    ("password", "pw%7f"), ("password", "pw%1F"), ("password", "pw\tx"), ("user", "du%G1"), ("user", "du%0d"),
+    ("user", "du\x7fx"),
+])
+def test_a_bad_escape_or_a_control_byte_is_refused_before_any_call(harness, field, raw):
+    done = harness(DATABASE_URL=_dsn(**{field: raw}))
+    assert done.returncode == 2 and "DATABASE_URL's %s has a control byte" % field in done.stderr, done.stderr
+    assert raw not in done.stdout + done.stderr
+    assert not (harness.log / "pg_dump.argv").exists() and not (harness.log / "psql.argv").exists()
+    assert not harness.drop.exists()
+
+
 def test_a_good_dump_is_written_with_the_dsn_never_on_argv(harness):
     done = harness()
     assert done.returncode == 0, done.stderr
