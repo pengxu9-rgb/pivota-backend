@@ -106,6 +106,14 @@ to 0 on gateway and agenpaz (`UCP_LIVE_OFFER_READ`, `UCP_LIVE_SEARCH_READ`, `UCP
 agenpaz also the image-cache and live-price switches); web/worker `LEGACY_SETTLEMENT_LIVE`,
 `SETTLEMENT_TRANSFER_ALLOWED_ON_STAGING`, `ENABLE_INTERNAL_DEMO_FIXTURES` (all false).
 
+web/worker carry `TIERB_CART_LINK_MAX_AGE_HOURS=720` (30 days; the code default is 48 h and the
+setting is ignored anywhere but `PIVOTA_ENV=sandbox`, db/tierb_cart_link_eligibility.py). The Tier B
+cart-link verdicts reach the sandbox with the catalog copy, which is refreshed by hand, and no job
+re-checks stores there, so at 48 h every copied merchant would leave the cart-link path two days
+after each copy. 30 days keeps one copy buyable between refreshes; a copy older than that is due
+for a refresh on prices and stock anyway, and checkout here is simulated (Reap sandbox), so a
+verdict that has gone stale cannot send money anywhere.
+
 web/worker also carry `ISSUING_AGENT_EXCLUDED_AGENT_IDS` and `ISSUING_ASSERTION_VOUCHER_AGENT_IDS`,
 both `agent_388a63cd97b4fb54`: the sandbox gateway's own service agent (RUNBOOK.md step 14). The code
 hard-codes prod's gateway agent for both roles; these settings only ADD ids, so the sandbox's must be

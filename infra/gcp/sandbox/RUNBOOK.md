@@ -762,9 +762,11 @@ requires of it:
 manifest. **Rollback for all of step 10:** re-create the database
 (`gcloud --project "$SANDBOX_PROJECT" sql databases delete pivota --instance sandbox-pg`, then
 `bootstrap_sandbox.sh sql`), and start again at 10a.
-The daily schedule (Cloud Scheduler → import job) is sandbox-backend's step and its own go. It
-must stay daily: Tier B cart-link verdicts expire after 48 h (db/tierb_cart_link_eligibility.py),
-so a missed day can make copied offers unbuyable.
+No daily schedule (decided 2026-12-06): the copy is refreshed by hand, by running 10c again. In
+the sandbox a Tier B cart-link verdict stays fresh for 30 days (`TIERB_CART_LINK_MAX_AGE_HOURS=720`
+in the web/worker profiles, ENV_PROFILE.md; 48 h everywhere else, db/tierb_cart_link_eligibility.py),
+counted from when prod last checked the store. So run 10c again within about four weeks of the last
+copy, or the copied merchants leave the cart-link path.
 
 ## Step 11. Deploy the release (web → worker → gateway → agenpaz)
 
@@ -800,6 +802,10 @@ not against code you do not trust: run the deploy from a checkout you would run 
 command from. `config.local.sh` is parsed, never run, so it cannot change any of this.
 
 **Check:**
+- The deploy stops before creating anything if a secret that a service in this run mounts
+  (`secrets/<service>.list`) has no enabled version. The one-off jobs' secrets (`schema-apply`,
+  `catalog-import`, `ops` lists) are only listed: 10a's retire disables the schema-apply ones by
+  design, and `verify_sandbox.sh secrets` accepts them disabled too.
 - The deploy itself refuses to promote a revision that does not read back `PIVOTA_ENV=sandbox` and
   `GOOGLE_CLOUD_PROJECT=$SANDBOX_PROJECT` from its own spec.
 - `verify_sandbox.sh run`: 4 services, digest-pinned images, `PIVOTA_ENV=sandbox`, no `A2A_*`,
@@ -911,7 +917,8 @@ gcloud --project "$SANDBOX_PROJECT" run jobs execute sandbox-register-gateway-ag
 ```
 Then, on its own go, the same job with `--apply` appended to `--args`, executed again.
 **Check:** the `--apply` run prints `DONE` (exit 0). A second `--apply` is a no-op. A call through
-`https://sandbox.mcp.pivota.cc` that needs the gateway's own key now authenticates.
+`https://sandbox.mcp.pivota.cc` that needs the gateway's own key now authenticates (after idle,
+the first call is slower while the gateway starts).
 **Rollback:** deactivate the `api_keys` row for that agent in the sandbox DB (a one-off, own go).
 
 **14b. Partners.** Per partner: create the agent and its `ak_test_` key (hash stored), and register
@@ -939,18 +946,24 @@ a controller go. Rollback = the printed `update-traffic` lines, or redeploy `san
 |---|---|---|
 | Cloud Run `web` | 1 vCPU, 2 GiB, min 1, CPU always allocated | 58 |
 | Cloud Run `worker` | 1 vCPU, 1 GiB, min=max 1, CPU always allocated | 53 |
-| Cloud Run `gateway` | 1 vCPU, 2 GiB, min 1, CPU always allocated | 58 |
+| Cloud Run `gateway` | 1 vCPU, 2 GiB, min 0, CPU allocated while an instance is up | 0-5 |
 | Cloud Run `agenpaz` | 1 vCPU, 1 GiB, min 0, request-billed | 0-2 |
 | Cloud SQL | db-g1-small + 20 GB SSD + 7 backups | 31 |
 | Load balancer | 2 forwarding rules (one charge for the first 5) | 18 |
 | Cloud NAT + reserved egress IP | low traffic | 5-7 |
 | Secret Manager, GCS drop (7-day), Scheduler, import job, logging (within free 50 GiB) | | 2-4 |
-| **total** | | **≈ 225-230** |
+| **total** | | **≈ 170-180** |
 
-Cheaper: `web` and `gateway` at min 0 saves about 115 (≈ 115/month total) at the price of 10-20 s
-cold starts on a partner's first call. Dearer: Memorystore basic 1 GB +36; `db-custom-1-3840`
-(staging's tier) +25. The billing account carries the Google for Startups credit (infra/gcp/README.md).
+The backend is always on and `gateway` scales to zero (decided 2026-12-06, Q2). A gateway instance
+that wakes is billed until Cloud Run retires it after idling (up to about 15 minutes), so its 0-5
+assumes low partner traffic; steady traffic moves it toward the 58 of an always-on instance.
+Cheaper: `web` at min 0 too saves about 55, but then the first call after idle can be refused while
+`web` starts (the gateway's key introspection gives up after 2.5 s). Dearer: `gateway` at min 1 +58,
+no cold start at all; Memorystore basic 1 GB +36; `db-custom-1-3840` (staging's tier) +25. The billing account carries the Google for Startups credit (infra/gcp/README.md).
 The prod-side export job adds well under 1/month to pivota-prod.
+
+**What a cold start does.** The first partner call after idle is slower while the gateway starts;
+`web` and `worker` are always on, so nothing else changes.
 
 ## Open questions
 
@@ -982,7 +995,9 @@ Reap sandbox key. No second key is requested from Reap.
     confirms it.
 Reap's sandbox completes checkouts by polling, so the sandbox needs no callback URL.
 
-**Q2. Cost:** ≈ 225-230/month as sized above; ≈ 115 with cold starts. Owner to pick.
+**Q2. Cost: decided (2026-12-06, the owner).** The backend is always on (`web` min 1, `worker`
+min=max 1 for the Reap poll); `gateway` and `agenpaz` run on demand (min 0). ≈ 170-180/month as
+sized above.
 
 **Q3. Catalog copy path.** Defined here: bucket, layout, the two grants (steps 7-8,
 `setup_catalog_drop.sh`). Recommendation for sandbox-backend's export: give the export job a

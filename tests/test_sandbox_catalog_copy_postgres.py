@@ -16,6 +16,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -1102,3 +1103,267 @@ async def test_blocker_detail_keeps_only_the_gateway_s_serving_marker(db):
     await db.execute("UPDATE %s.ips_probe SET blocker_detail = %s" % (SRC, expr))
     assert sorted(r[0] or "" for r in await db.fetch("SELECT blocker_detail FROM %s.ips_probe" % SRC)) == \
         ["", "", "", "no quality snapshot found"]
+
+
+# --- chunked reads (10c retry 2: one table's single COPY ran past statement_timeout) ---------------
+
+
+def _recording_copies(monkeypatch, conn):
+    """The COPY statements the export sends on ``conn``, in order."""
+    queries = []
+    cls = type(conn)  # asyncpg's Connection has __slots__: patch the class for this test only
+    real = cls.copy_from_query
+
+    async def recording(self, query, *a, **kw):
+        if self is conn:
+            queries.append(query)
+        return await real(self, query, *a, **kw)
+
+    monkeypatch.setattr(cls, "copy_from_query", recording)
+    return queries
+
+
+async def test_a_big_table_is_read_in_ctid_ranges_of_one_snapshot(db, tmp_path, monkeypatch):
+    """Each chunk is its own COPY (and count) in the export's one transaction: rows another session
+    inserts, updates and deletes while the export is between chunks are not seen, and the copy is
+    exactly the table as it stood when the snapshot was taken."""
+    await _big_products(db)
+    cols = "product_id, merchant_id, title, description, tags, attrs, updated_at, title_lower"
+    before = await _rows(db, SRC, "catalog_products", [cols], "product_id")
+    other = await _connect()
+    lines = []
+
+    async def progress(line):
+        lines.append(line)
+        if line.startswith("table catalog_products: chunk 1/"):  # between chunk 1 and chunk 2
+            await other.execute(
+                "INSERT INTO %s.catalog_products (product_id, merchant_id, title) VALUES ('late-1', 'm1', 'Late');"
+                "UPDATE %s.catalog_products SET title = 'changed' WHERE product_id = 'big-3999';"
+                "DELETE FROM %s.catalog_products WHERE product_id IN ('big-3998', 'big-2');" % (SRC, SRC, SRC))
+
+    queries = _recording_copies(monkeypatch, db)
+    store = C.LocalDirStore(tmp_path)
+    try:
+        manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=SPECS, schema=SRC,
+                                          chunk_bytes=1 << 18, progress=progress)
+    finally:
+        await other.close()
+    product_copies = [q for q in queries if '"catalog_products"' in q.split(" FROM ")[-1]]
+    assert len(product_copies) >= 5
+    # contiguous ranges from page 0 to the end, the last one open
+    bounds = [(re.search(r"ctid >= '\((\d+),0\)'", q), re.search(r"ctid < '\((\d+),0\)'", q)) for q in product_copies]
+    assert bounds[0][0] is None and bounds[-1][1] is None
+    assert all(int(bounds[i][1].group(1)) == int(bounds[i + 1][0].group(1)) for i in range(len(bounds) - 1))
+    assert next(t for t in manifest["tables"] if t["name"] == "catalog_products")["rows"] == len(before) == 4002
+    await _import(db, store)
+    assert await _rows(db, DST, "catalog_products", [cols], "product_id") == before
+    # the lines name tables, counts, sizes and seconds, never a value
+    assert "table catalog_products: start, %d chunk(s)" % len(product_copies) in lines
+    assert any(line.startswith("table catalog_products: done, 4002 rows, ") for line in lines)
+    assert sum(line.startswith("table catalog_products: chunk ") for line in lines) == len(product_copies)
+    assert lines[0].startswith("preflight passed") and lines[-1].startswith("manifest written: ")
+    assert not [line for line in lines if any(v in line for v in ("big-", "Tint", "line,", "Brand", "m1"))]
+
+
+async def test_an_or_in_a_spec_s_where_cannot_escape_a_chunk(db, tmp_path):
+    await _big_products(db)
+    where = "product_id LIKE 'big-1%' OR product_id = 'p1'"
+    specs = _with_where("catalog_products", where)
+    expected = await db.fetchval("SELECT count(*) FROM %s.catalog_products WHERE %s" % (SRC, where))
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=specs, schema=SRC,
+                                      chunk_bytes=1 << 20, progress=lambda line: None)
+    entry = next(t for t in manifest["tables"] if t["name"] == "catalog_products")
+    assert entry["rows"] == expected
+    assert len(csv_records(gzip.decompress(store.get(entry["file"])))) == expected
+
+
+def csv_records(data):
+    import csv as _csv
+    import io as _io
+
+    return list(_csv.reader(_io.StringIO(data.decode("utf-8"))))
+
+
+async def test_a_refusal_in_a_late_chunk_is_named_and_the_connection_stays_usable(db, tmp_path):
+    await _big_products(db)
+    await db.execute("ALTER TABLE %s.catalog_products DROP CONSTRAINT catalog_products_merchant_id_fkey" % SRC)
+    await db.execute("UPDATE %s.catalog_products SET merchant_id = 'mailto:owner@realbrand.example' "
+                     "WHERE product_id = 'big-3990'" % SRC)
+    import asyncio
+
+    lines = []
+    with pytest.raises(C.CopyRefused, match="catalog_products column merchant_id holds an email-shaped value"):
+        await asyncio.wait_for(C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=SPECS,
+                                                schema=SRC, chunk_bytes=1 << 20, progress=lines.append), timeout=60)
+    assert sum(line.startswith("table catalog_products: chunk ") for line in lines) >= 1
+    assert await db.fetchval("SELECT 1") == 1 and not db.is_in_transaction()
+    assert _files(tmp_path) == []
+
+
+async def test_before_postgres_14_each_table_stays_one_statement(db, tmp_path, monkeypatch):
+    import types
+
+    await _big_products(db)
+    monkeypatch.setattr(type(db), "get_server_version", lambda self: types.SimpleNamespace(major=13))
+    queries = _recording_copies(monkeypatch, db)
+    lines = []
+    await C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=SPECS, schema=SRC,
+                           chunk_bytes=1 << 20, progress=lines.append)
+    assert len(queries) == len(SPECS) and not [q for q in queries if "ctid" in q]
+    assert "table catalog_products: start, 1 chunk(s)" in lines
+
+
+async def test_a_timeout_s_last_progress_line_names_the_table(db, tmp_path):
+    specs = _with_where("catalog_offers", "(SELECT true FROM pg_sleep(2))")
+    lines = []
+    with pytest.raises(C.CopyRefused, match="hit its statement_timeout on the source"):
+        await C.export_catalog(db, C.LocalDirStore(tmp_path), stamp="20261206T0100Z", specs=specs,
+                               schema=SRC, statement_timeout="200ms", progress=lines.append)
+    assert lines[-1] == "table catalog_offers: start, 1 chunk(s)"
+    assert _files(tmp_path) == []
+
+
+async def test_the_default_progress_goes_to_stderr(db, tmp_path, capsys):
+    await _export(db, C.LocalDirStore(tmp_path))
+    err = capsys.readouterr().err.splitlines()
+    assert err[0].startswith("sandbox_catalog_copy export: preflight passed")
+    assert "sandbox_catalog_copy export: table catalog_merchants: start, 1 chunk(s)" in err
+
+
+# --- relationship_candidate_labels: the serving view still answers from the slimmed copy ----------
+
+#: The table as the gateway's migrations 046/048/050/051 leave it (columns in prod's order).
+_RCL_DDL = """
+CREATE TABLE {s}.relationship_candidate_labels (
+  id text PRIMARY KEY, edge_id text, anchor_type text NOT NULL, anchor_ref text NOT NULL,
+  anchor_snapshot jsonb DEFAULT '{{}}'::jsonb NOT NULL, candidate_product_ref text NOT NULL,
+  candidate_snapshot jsonb DEFAULT '{{}}'::jsonb NOT NULL, relation_type text NOT NULL, display_label text,
+  market text NOT NULL, vertical text DEFAULT 'beauty'::text NOT NULL, category_taxonomy jsonb DEFAULT '[]'::jsonb NOT NULL,
+  use_case text, label_state text NOT NULL, score_total double precision, score_breakdown jsonb, price_evidence jsonb,
+  source_refs jsonb, evidence_grade text, why_candidate jsonb, tradeoffs jsonb, watchouts jsonb, human_review jsonb,
+  reason_flags text[], source_report text, provenance jsonb, reviewed_at timestamp with time zone,
+  last_verified_at timestamp with time zone, expires_at timestamp with time zone,
+  created_at timestamp with time zone DEFAULT now() NOT NULL, updated_at timestamp with time zone DEFAULT now() NOT NULL,
+  prefilter_reasons text[], review_priority numeric)
+"""
+
+#: The serving view, verbatim from gateway migration 051 (and prod's definition), in schema {s}.
+_RCL_VIEW = """
+CREATE OR REPLACE VIEW {s}.product_relationship_edges AS
+SELECT
+  id, edge_id, anchor_type, anchor_ref, anchor_snapshot, candidate_product_ref, candidate_snapshot,
+  relation_type, display_label, market, vertical, category_taxonomy, use_case,
+  'approved'::text AS review_status,
+  score_total, score_breakdown, price_evidence, source_refs, evidence_grade,
+  why_candidate, tradeoffs, watchouts, provenance, last_verified_at, expires_at, created_at, updated_at,
+  label_state
+FROM {s}.relationship_candidate_labels
+WHERE (label_state = ANY (ARRAY['human_approved', 'ai_approved']))
+  AND (expires_at IS NULL OR expires_at > now())
+"""
+
+#: The serving read, verbatim from the gateway's listApprovedRelationshipEdgesForAnchor (no relation filter).
+_RCL_SERVING_READ = """
+        SELECT
+          id, anchor_type, anchor_ref, anchor_snapshot, candidate_product_ref, candidate_snapshot,
+          relation_type, display_label, market, vertical, category_taxonomy, use_case,
+          score_total, score_breakdown, price_evidence, source_refs, evidence_grade,
+          review_status, label_state, why_candidate, tradeoffs, watchouts, provenance,
+          last_verified_at, expires_at, created_at, updated_at
+        FROM product_relationship_edges
+        WHERE anchor_type = $1
+          AND lower(anchor_ref) = ANY($2::text[])
+          AND lower(market) = $3
+          AND vertical = 'beauty'
+          AND review_status = 'approved'
+          AND last_verified_at IS NOT NULL
+          AND expires_at > now()
+        ORDER BY score_total DESC, updated_at DESC
+        LIMIT $4
+"""
+
+_RCL_MARKERS = ("reviewer-block-marker", "source-report-marker", "prefilter-marker", "flag-marker")
+
+
+async def _rcl_seed(db):
+    for schema in (SRC, DST):
+        await db.execute(_RCL_DDL.format(s=schema))
+        await db.execute(_RCL_VIEW.format(s=schema))
+    rows = [  # (id, label_state, expires_at, last_verified_at)
+        ("rcl-human", "human_approved", "now() + interval '30 days'", "now()"),
+        ("rcl-ai", "ai_approved", "now() + interval '20 days'", "now()"),
+        ("rcl-ai-no-expiry", "ai_approved", "NULL", "now()"),
+        ("rcl-ai-expired", "ai_approved", "now() - interval '1 day'", "now() - interval '40 days'"),
+        ("rcl-generated", "generated", "NULL", "NULL"),
+        ("rcl-prefilter", "prefilter_rejected", "NULL", "NULL"),
+        ("rcl-review-ready", "review_ready", "NULL", "NULL"),
+        ("rcl-rejected", "human_rejected", "NULL", "now()"),
+        ("rcl-needs-evidence", "needs_evidence", "NULL", "NULL"),
+    ]
+    for n, (rid, state, expires, verified) in enumerate(rows):
+        await db.execute(
+            "INSERT INTO %s.relationship_candidate_labels (id, edge_id, anchor_type, anchor_ref, anchor_snapshot, "
+            "candidate_product_ref, candidate_snapshot, relation_type, display_label, market, category_taxonomy, "
+            "use_case, label_state, score_total, score_breakdown, price_evidence, source_refs, evidence_grade, "
+            "why_candidate, tradeoffs, watchouts, human_review, reason_flags, source_report, provenance, reviewed_at, "
+            "last_verified_at, expires_at, prefilter_reasons, review_priority) VALUES ($1, 'edge-' || $1, 'product', "
+            "'product:anchor-1', '{\"title\": \"Lip Tint\", \"name\": \"Lip Tint\"}', 'product:cand-' || $1, "
+            "'{\"title\": \"Lip Stain\", \"brand\": \"Brand Two\"}', 'dupe', 'Similar tint', 'US', '[\"lips\"]', "
+            "'daily', $2, $3, '{\"price\": 0.4}', '{\"delta\": 2}', '[{\"url\": \"https://shop.example/x\"}]', 'B', "
+            "'[\"same finish\"]', '[\"lighter\"]', '[\"patch test\"]', "
+            "'{\"decision\": \"approve\", \"note\": \"reviewer-block-marker\"}', ARRAY['flag-marker'], "
+            "'source-report-marker', '{\"model\": \"m\"}', now(), %s, %s, ARRAY['prefilter-marker'], 0.5)"
+            % (SRC, verified, expires), rid, state, 0.9 - n * 0.01)
+    return [r[0] for r in rows]
+
+
+async def _rcl_serving(db, schema):
+    async with db.transaction():
+        await db.execute("SET LOCAL search_path TO %s" % schema)
+        return [dict(r) for r in await db.fetch(_RCL_SERVING_READ, "product", ["product:anchor-1"], "us", 240)]
+
+
+async def _rcl_view(db, schema):
+    return [dict(r) for r in await db.fetch("SELECT * FROM %s.product_relationship_edges ORDER BY id" % schema)]
+
+
+async def test_the_serving_view_answers_the_same_from_the_slimmed_relationship_labels(db, tmp_path):
+    """Real producer -> real consumer: the export and the import as they run, then the gateway's own
+    view and its own serving read in the sandbox schema. The answer equals the source's; only the rows
+    the view returns and the columns it selects travel."""
+    await _rcl_seed(db)
+    spec = [s for s in C.CATALOG_TABLES if s.name == "relationship_candidate_labels"]
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=spec, schema=SRC,
+                                      progress=lambda line: None)
+    entry = manifest["tables"][0]
+    assert entry["rows"] == 3  # human_approved, ai_approved, ai_approved without an expiry
+    assert sorted(entry["columns"]) == sorted(C.RELATIONSHIP_EDGE_VIEW_COLUMNS)  # in the table's own order
+    blob = gzip.decompress(store.get(entry["file"]))
+    assert not [m for m in _RCL_MARKERS if m.encode() in blob]
+    for rid in ("rcl-ai-expired", "rcl-generated", "rcl-prefilter", "rcl-review-ready", "rcl-rejected",
+                "rcl-needs-evidence"):
+        assert rid.encode() not in blob
+    await C.import_catalog(db, store, specs=spec, schema=DST)
+    served = await _rcl_serving(db, DST)
+    assert [r["id"] for r in served] == ["rcl-human", "rcl-ai"]
+    assert served == await _rcl_serving(db, SRC)
+    assert await _rcl_view(db, DST) == await _rcl_view(db, SRC)
+    left_out = await db.fetchrow(
+        "SELECT count(*) FILTER (WHERE human_review IS NOT NULL OR reason_flags IS NOT NULL OR source_report IS NOT NULL "
+        "OR reviewed_at IS NOT NULL OR prefilter_reasons IS NOT NULL OR review_priority IS NOT NULL) AS kept, count(*) AS n "
+        "FROM %s.relationship_candidate_labels" % DST)
+    assert (left_out["kept"], left_out["n"]) == (0, 3)
+
+
+async def test_the_relationship_labels_where_is_the_view_s_own_predicate(db):
+    """The copy's row filter and the gateway's view pick the same rows from the same table."""
+    await _rcl_seed(db)
+    picked = await db.fetch("SELECT id FROM %s.relationship_candidate_labels WHERE %s ORDER BY id"
+                            % (SRC, C.RELATIONSHIP_EDGE_VIEW_ROWS))
+    assert [r["id"] for r in picked] == [r["id"] for r in await _rcl_view(db, SRC)]
+    view_columns = [r["attname"] for r in await db.fetch(
+        "SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 ORDER BY attnum",
+        "%s.product_relationship_edges" % SRC)]
+    assert [c for c in view_columns if c != "review_status"] == list(C.RELATIONSHIP_EDGE_VIEW_COLUMNS)

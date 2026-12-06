@@ -435,9 +435,11 @@ def test_the_classification_agrees_with_the_specs():
 
 
 def test_the_json_columns_the_review_named_are_scrubbed():
-    for table, column in (("product_evidence", "claims"), ("agent_pdp_view", "evidence_profile"),
-                          ("relationship_candidate_labels", "human_review")):
+    for table, column in (("product_evidence", "claims"), ("agent_pdp_view", "evidence_profile")):
         assert COLS.column_class(table, column) == COLS.JSON, (table, column)
+    # the reviewers' block is not copied at all now: only the serving view's columns are
+    labels = {s.name: s for s in C.CATALOG_TABLES}["relationship_candidate_labels"]
+    assert "human_review" not in labels.keep and COLS.column_class("relationship_candidate_labels", "human_review") is None
 
 
 def test_two_names_that_are_not_tables_are_not_copied():
@@ -564,7 +566,7 @@ async def test_the_export_query_and_its_count_both_carry_the_where(tmp_path):
 
     spec = (next(s for s in C.CATALOG_TABLES if s.name == "aurora_ingredient_research_kb"),)
     await C.export_catalog(FakeConn(), C.LocalDirStore(tmp_path), stamp="20261126T0100Z", specs=spec)
-    assert len(seen) == 2 and all(q.endswith("WHERE status = 'ready' AND char_length(query_norm) <= 64") for q in seen)
+    assert len(seen) == 2 and all(q.endswith("WHERE (status = 'ready' AND char_length(query_norm) <= 64)") for q in seen)
 
 
 # --- review of c91b5a209: value false positives (V1, V2), keys (V3), duplicates (V4), V5, V7 ----------
@@ -687,7 +689,7 @@ def test_the_recall_projection_and_the_undeclared_columns_are_classified_or_drop
     assert COLS.column_class("index_pipeline_state", "blocker_detail") == COLS.REPLACED
     assert spec["index_pipeline_state"].replace["blocker_detail"] == C.BLOCKER_DETAIL_EXPR
     # reviewer-set flags lifted out of human_review.reviewer_decisions, which the scrub nulls
-    assert "reason_flags" in spec["relationship_candidate_labels"].drop
+    assert "reason_flags" not in spec["relationship_candidate_labels"].keep
     columns = ["product_key", "recall_doc", "recall_market", "recall_tool", "recall_availability",
                "recall_doc_updated_at", "name_norm", "own_name_norm"]
     planned = C.plan_columns(spec["catalog_products"], columns, {c: "text" for c in columns})

@@ -32,6 +32,9 @@ REAP_AGENTIC_ENABLED: "1"
 REAP_AGENTIC_CREATE_ENABLED: "1"
 REAP_AGENTIC_RECONCILE_ENABLED: "1"
 REAP_AGENTIC_CART_LINK_ENABLED: "1"
+# Tier B cart-link verdicts arrive with the hand-refreshed catalog copy and nothing re-checks them
+# here, so a verdict stays fresh for 30 days instead of 48 h (read only under PIVOTA_ENV=sandbox).
+TIERB_CART_LINK_MAX_AGE_HOURS: "720"
 REAP_AGENTIC_CART_LINK_ENRICHMENT_ENABLED: "0"
 REAP_AGENTIC_PREFLIGHT_MODE: "off"
 REAP_AGENTIC_PRICE_WRITEBACK: "off"

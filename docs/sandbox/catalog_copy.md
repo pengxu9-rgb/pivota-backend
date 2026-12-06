@@ -106,7 +106,8 @@ characters (it is built from a user's ingredient query).
 | pdp_identity_listing (optional) | the PDP identity graph | `matched_by_rule` classified (a rule name) |
 | pdp_identity_override (optional) | identity overrides | drops `created_by` |
 | product_beauty_attributes (optional) | beauty attributes | drops `audit_notes` |
-| relationship_candidate_labels, relgraph_reviewed_ingredient_evidence, relgraph_reviewed_seller_evidence (optional) | the relationship graph | `human_review` and the other JSON scrubbed |
+| relationship_candidate_labels (optional) | the relationship graph, as the serving view returns it | only the rows and columns `product_relationship_edges` returns (approved, unexpired; no `human_review`, `reason_flags`, `source_report`, `reviewed_at`, `prefilter_reasons`, `review_priority`); JSON scrubbed |
+| relgraph_reviewed_ingredient_evidence, relgraph_reviewed_seller_evidence (optional) | the relationship graph's reviewed evidence | JSON scrubbed |
 | aurora_product_intel_kb, aurora_ingredient_research_kb, aurora_travel_context_kb (optional) | product KBs | |
 | aurora_dupe_kb (optional) | dupe KB | drops `verified_by` |
 | taxonomy_view, taxonomy_view_category, canonical_category, category_localization (optional) | category taxonomy | `replaced_by_id` classified |
@@ -114,7 +115,11 @@ characters (it is built from a user's ingredient query).
 
 Two names on the gateway's list are not copied: `product_relationship_edges` is a VIEW over
 `relationship_candidate_labels` (gateway migrations 046/051; it arrives with them, and an import
-cannot write a view), and `brands` is a CTE name inside one gateway query, not a table.
+cannot write a view), and `brands` is a CTE name inside one gateway query, not a table. Serving reads
+`relationship_candidate_labels` only through that view (every direct reader of the table is a
+relationship-graph producer or audit job, which the sandbox does not run), so the copy holds the
+view's rows, by the view's own predicate at the export's snapshot, and the view's columns. Copied
+labels expire in the sandbox on their own schedule: nothing there renews them.
 
 `agent_pdp_view.refreshed_by_proposal_id` is classified (a proposal id); a DDL-wide check found it.
 
@@ -167,11 +172,27 @@ limits, which end with it:
 
 | Setting | Default | Why |
 |---|---|---|
-| `statement_timeout` | 20min (prod run: 30min, from `CATALOG_EXPORT_STATEMENT_TIMEOUT`) | bounds each table's COPY (and its count) |
+| `statement_timeout` | 20min (prod run: 30min, from `CATALOG_EXPORT_STATEMENT_TIMEOUT`) | bounds each chunk's COPY (and its count); a table under 128 MiB is one chunk |
 | `lock_timeout` | 5s | never queue behind a migration's `ACCESS EXCLUSIVE` request, which would stall every query queued behind it |
 | `idle_in_transaction_session_timeout` | 2min | a stalled job gives its snapshot back |
 | `client_connection_check_interval` (PG 14+) | 5s | a terminated session stops even inside a scan that sends nothing |
 | `application_name` | `sandbox_catalog_export` | visible in `pg_stat_activity` |
+
+**Chunks.** A plain table bigger than `EXPORT_CHUNK_BYTES` (128 MiB of heap plus TOAST on disk) is read
+in ctid ranges of about that size: each range is its own `COPY (SELECT ... WHERE ctid >= '(a,0)' AND
+ctid < '(b,0)')` and its own `count(*)` over the same range, in the same transaction, so every chunk
+reads the same snapshot. The ranges cover the table from page 0, and the last one has no end. A row
+version the snapshot sees cannot be moved or removed by vacuum while the snapshot is held, so each
+such row is read exactly once. A spec's `where` is put in parentheses and ANDed with the range. The
+chunks of a table still land in one file, so the manifest and the import do not change. This needs
+PostgreSQL 14+ (TID Range Scan); on an older server, and for a partitioned parent, each table stays
+one statement. Chunking bounds each statement, not the whole run: the deadline below still bounds
+the total.
+
+**Progress.** The export writes a line to stderr (`sandbox_catalog_copy export: ...`) when the
+preflight passes, as each table starts (with its chunk count) and ends (rows, gzip bytes, seconds),
+as each chunk of a chunked table ends, and when the manifest is written. The lines hold table names,
+counts, sizes and seconds, never a value, so a refusal's last line names the table it was reading.
 
 A client-side deadline (45 min by default, at most 2 h; `CATALOG_EXPORT_DEADLINE_SECONDS` sets it, and the prod run script sets
 75 min with a 90 min Cloud Run task timeout, from the 11-27 sizing) **terminates** the connection, which ends the session,

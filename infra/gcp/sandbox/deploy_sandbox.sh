@@ -181,10 +181,23 @@ if [ -z "$PN" ]; then
   [ "$APPLY" = 1 ] && { echo "project $SANDBOX_PROJECT not found" >&2; exit 1; }
   PN=000000000000; echo "  [dry-run] project not created yet; using project number $PN for the plan"
 fi
+# Only the secrets this run's services mount must have an enabled version. The other lists
+# (schema-apply, catalog-import, ops) are one-off jobs' and not deployed here: 10a's retire disables
+# the schema-apply secrets by design, so requiring them would stop every release after 10a. They
+# are still listed, for information, and never fail the run.
+mounted=""
+for svc in $SERVICES; do
+  [ -f "$HERE_SANDBOX/secrets/$svc.list" ] || { echo "unknown service $svc (no secrets/$svc.list)" >&2; exit 2; }
+  mounted+="$(sed 's/^[^=]*=//' "$HERE_SANDBOX/secrets/$svc.list")"$'\n'
+done
 missing=0
 for s in $(cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//' | sort -u); do
   if ! grep -q . <<<"$(g secrets versions list "$s" --filter='state=ENABLED' --limit=1 --format='value(name)' 2>/dev/null)"; then
-    echo "  secret $s has no enabled version"; missing=1
+    if grep -qx "$s" <<<"$mounted"; then
+      echo "  secret $s has no enabled version"; missing=1
+    else
+      echo "  secret $s has no enabled version (no service in this run mounts it: not required)"
+    fi
   fi
 done
 [ "$missing" = 0 ] || [ "$APPLY" != 1 ] || { echo "secrets missing (REAP_API_KEY is added by the owner, runbook step 4)" >&2; exit 1; }
@@ -201,11 +214,15 @@ shape(){
   case "$1" in
     web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 1 2 1 2Gi 20 no" ;;
     worker)  echo "$BACKEND_PIN $SA_WORKER  internal                          0 1 1 1 1Gi 10 no" ;;
-    gateway) echo "$GATEWAY_PIN $SA_GATEWAY internal-and-cloud-load-balancing 1 1 2 1 2Gi 40 no" ;;
+    gateway) echo "$GATEWAY_PIN $SA_GATEWAY internal-and-cloud-load-balancing 1 0 2 1 2Gi 40 no" ;;
     agenpaz) echo "$GATEWAY_PIN $SA_AGENPAZ internal-and-cloud-load-balancing 1 0 2 1 1Gi 40 yes" ;;
     *) echo "unknown service $1" >&2; exit 2 ;;
   esac
 }
+# min instances (the 5th column), decided 2026-12-06 (RUNBOOK.md "Cost estimate", Q2): the backend
+# is always on. web keeps one instance, so the gateway's key introspection and searches never wait
+# for it; worker stays at exactly 1: it runs the Reap purchase poll in-process, and Reap's sandbox
+# completes checkouts only by being polled. gateway and agenpaz scale to zero (cold starts accepted).
 # web is invokable by allUsers but ingress=internal, as on staging: the gateway calls the
 # introspect route without an ID token (infra/gcp/deploy_backend.sh). Only the VPC can reach it.
 
