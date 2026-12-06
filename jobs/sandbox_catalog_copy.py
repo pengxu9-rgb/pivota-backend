@@ -122,6 +122,18 @@ class TableSpec:
     optional: bool = False
     #: A SQL predicate: only matching rows are copied (the export's SELECT and its count both use it).
     where: Optional[str] = None
+    #: Columns of ``replace`` the IMPORT writes, with that same placeholder, when the export file does
+    #: not carry them: a NOT NULL column an older export dropped. Applied only to a column absent from
+    #: the file and present in the sandbox table; a file that carries the column keeps the re-applied
+    #: ``replace`` as before. Each placeholder must be a constant string literal.
+    fill_when_absent: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for column in self.fill_when_absent:
+            literal = self.replace.get(column)
+            if literal is None or not re.fullmatch(r"'[^']*'", literal):
+                raise ValueError("TableSpec %s: fill_when_absent column %s needs a constant string "
+                                 "placeholder in replace" % (self.name, column))
 
 
 #: relationship_candidate_labels, slimmed to what sandbox serving reads. The gateway serves it only
@@ -203,9 +215,12 @@ CATALOG_TABLES: Tuple[TableSpec, ...] = (
     #     gateway's own migrations or has no DDL in either repo: absent in prod = recorded. -----
     TableSpec("content_canonical_election", "which listing is canonical per content key (search, PDP route ids)"),
     TableSpec("catalog_source_quarantine", "quarantined sources the serving lanes keep hidden",
-              drop=("created_by", "revoked_by"),
-              # ops' free-text reason: a placeholder keeps a NOT NULL column satisfied.
-              replace={"reason": "'withheld in the sandbox copy'"}),
+              drop=("revoked_by",),
+              # Placeholders: reason is ops' free text; created_by is a staff identity and NOT NULL
+              # (migration 134). An export made before created_by was replaced does not carry it at
+              # all, so the import fills it with the same placeholder.
+              replace={"reason": "'withheld in the sandbox copy'", "created_by": "'sandbox copy'"},
+              fill_when_absent=("created_by",)),
     TableSpec("merchant_product_overlay", "approved PDP content overlays", drop=("approved_by",)),
     TableSpec("product_evidence", "product claims and required disclaimers per market"),
     TableSpec("pdp_identity_listing", "the PDP identity graph's listings (search, discovery, recommendations)",
@@ -1772,6 +1787,8 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
     report: Dict[str, Any] = {"stamp": stamp, "commit": manifest.get("commit"), "tables": {}}
     async with conn.transaction():
         staged: Dict[str, str] = {}
+        #: per table, the spec's fill_when_absent columns this file lacks and the sandbox table has
+        filled: Dict[str, List[str]] = {}
         for name in order:
             columns = entries[name]["columns"]
             target = await _table_columns(conn, schema, name, copyable_only=False)
@@ -1794,6 +1811,7 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
             for column, expr in spec.replace.items():
                 if column in columns:
                     await conn.execute("UPDATE %s SET %s = %s" % (_q(stage), _q(column), expr))
+            filled[name] = [c for c in spec.fill_when_absent if c not in columns and c in target]
             staged[name] = stage
         # Delete what the new copy no longer has, children first.
         for name in reversed(order):
@@ -1813,11 +1831,13 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
         for name in order:
             pk = await _primary_key(conn, schema, name)
             columns = entries[name]["columns"]
-            col_sql = ", ".join(_q(c) for c in columns)
+            spec = _spec_by_name(specs)[name]
+            written_columns = list(columns) + filled[name]
+            select_sql = ", ".join([_q(c) for c in columns] + [spec.replace[c] for c in filled[name]])
             sql = "INSERT INTO %s.%s (%s) OVERRIDING SYSTEM VALUE SELECT %s FROM %s" % (
-                _q(schema), _q(name), col_sql, col_sql, _q(staged[name]))
+                _q(schema), _q(name), ", ".join(_q(c) for c in written_columns), select_sql, _q(staged[name]))
             if pk and all(c in columns for c in pk):
-                rest = [c for c in columns if c not in pk]
+                rest = [c for c in written_columns if c not in pk]
                 conflict = ", ".join(_q(c) for c in pk)
                 if rest:
                     sql += " ON CONFLICT (%s) DO UPDATE SET %s" % (

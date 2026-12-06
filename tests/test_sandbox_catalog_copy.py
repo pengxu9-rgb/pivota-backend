@@ -275,7 +275,8 @@ def test_every_copied_table_s_known_columns_pass_the_export_rules():
 
 def test_the_staff_and_free_text_columns_found_in_review_stay_dropped():
     spec = {s.name: s for s in C.CATALOG_TABLES}
-    assert {"created_by", "revoked_by"} <= set(spec["catalog_source_quarantine"].drop)
+    assert "revoked_by" in spec["catalog_source_quarantine"].drop
+    assert spec["catalog_source_quarantine"].replace["created_by"] == "'sandbox copy'"  # NOT NULL: a placeholder
     assert "approved_by" in spec["merchant_product_overlay"].drop
     assert "created_by" in spec["pdp_identity_override"].drop
     assert "audit_notes" in spec["product_beauty_attributes"].drop
@@ -695,3 +696,23 @@ def test_the_recall_projection_and_the_undeclared_columns_are_classified_or_drop
     planned = C.plan_columns(spec["catalog_products"], columns, {c: "text" for c in columns})
     assert [c for c, _ in planned] == ["product_key", "recall_market", "recall_tool", "recall_availability",
                                        "recall_doc_updated_at"]
+
+
+def test_quarantine_created_by_is_a_placeholder_the_import_also_fills_when_a_file_lacks_it():
+    spec = {s.name: s for s in C.CATALOG_TABLES}["catalog_source_quarantine"]
+    assert "created_by" not in spec.drop and spec.fill_when_absent == ("created_by",)
+    assert [c for c, _ in C.plan_columns(spec, ["quarantine_id", "created_by", "revoked_by"])] == [
+        "quarantine_id", "created_by"]
+    assert dict(C.plan_columns(spec, ["quarantine_id", "created_by"]))["created_by"] == "'sandbox copy' AS \"created_by\""
+
+
+@pytest.mark.parametrize("replace", [{}, {"created_by": "current_user"}, {"created_by": "'a' || created_by"},
+                                     {"created_by": "NULL"}])
+def test_fill_when_absent_needs_a_constant_placeholder_in_replace(replace):
+    with pytest.raises(ValueError, match="fill_when_absent column created_by"):
+        C.TableSpec("catalog_source_quarantine", "x", replace=replace, fill_when_absent=("created_by",))
+
+
+def test_only_declared_specs_fill_absent_columns():
+    assert {s.name: s.fill_when_absent for s in C.CATALOG_TABLES if s.fill_when_absent} == {
+        "catalog_source_quarantine": ("created_by",)}

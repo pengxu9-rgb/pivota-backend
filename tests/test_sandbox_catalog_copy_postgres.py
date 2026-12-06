@@ -13,6 +13,7 @@ rules under test are the ones prod will run.
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import json
 import os
@@ -1367,3 +1368,62 @@ async def test_the_relationship_labels_where_is_the_view_s_own_predicate(db):
         "SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 ORDER BY attnum",
         "%s.product_relationship_edges" % SRC)]
     assert [c for c in view_columns if c != "review_status"] == list(C.RELATIONSHIP_EDGE_VIEW_COLUMNS)
+
+
+# ── catalog_source_quarantine: created_by is NOT NULL (migration 134) ─────────────────────────────
+
+MIGRATION_134 = Path(__file__).resolve().parents[1] / "db" / "migrations" / "134_catalog_source_quarantine.sql"
+QUARANTINE = next(s for s in C.CATALOG_TABLES if s.name == "catalog_source_quarantine")
+#: The spec as the export before the placeholder had it: created_by dropped, so absent from the file.
+QUARANTINE_DROPPED = dataclasses.replace(QUARANTINE, drop=("created_by", "revoked_by"),
+                                         replace={"reason": QUARANTINE.replace["reason"]}, fill_when_absent=())
+
+
+async def _quarantine_tables(conn):
+    for schema in (SRC, DST):
+        async with conn.transaction():
+            await conn.execute("SET LOCAL search_path TO %s, pg_catalog" % schema)
+            await conn.execute(MIGRATION_134.read_text())
+    await conn.execute(
+        "INSERT INTO %s.catalog_source_quarantine (match_type, match_value, reason, created_by, revoked_by, metadata) "
+        "VALUES ('domain', 'shop.example', 'internal note SECRET', 'staff-42', NULL, '{\"source\": \"audit\"}'), "
+        "('merchant_platform', 'm1:shopify', NULL, 'staff-43', 'staff-44', NULL)" % SRC)
+
+
+async def _quarantine_rows(conn):
+    return [tuple(r) for r in await conn.fetch(
+        "SELECT quarantine_id, match_value, reason, created_by, revoked_by FROM %s.catalog_source_quarantine "
+        "ORDER BY quarantine_id" % DST)]
+
+
+async def test_an_export_without_created_by_imports_into_the_not_null_column(db, tmp_path):
+    import asyncpg
+
+    await _quarantine_tables(db)
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=[QUARANTINE_DROPPED], schema=SRC)
+    assert "created_by" not in manifest["tables"][0]["columns"]
+    # Without the fill the column stays NULL: the import is refused by migration 134's NOT NULL.
+    with pytest.raises(asyncpg.NotNullViolationError):
+        await C.import_catalog(db, store, specs=[QUARANTINE_DROPPED], schema=DST)
+    assert await db.fetchval("SELECT count(*) FROM %s.catalog_source_quarantine" % DST) == 0
+    await C.import_catalog(db, store, specs=[QUARANTINE], schema=DST)
+    rows = await _quarantine_rows(db)
+    assert rows == [(1, "shop.example", "withheld in the sandbox copy", "sandbox copy", None),
+                    (2, "m1:shopify", "withheld in the sandbox copy", "sandbox copy", None)]
+    # A second import of the same file updates the rows it already wrote.
+    await db.execute("UPDATE %s.catalog_source_quarantine SET created_by = 'changed in the sandbox'" % DST)
+    await C.import_catalog(db, store, specs=[QUARANTINE], schema=DST)
+    assert await _quarantine_rows(db) == rows
+
+
+async def test_an_export_with_the_placeholder_carries_no_staff_identity_and_imports(db, tmp_path):
+    await _quarantine_tables(db)
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0200Z", specs=[QUARANTINE], schema=SRC)
+    entry = manifest["tables"][0]
+    assert "created_by" in entry["columns"] and "revoked_by" not in entry["columns"]
+    data = gzip.decompress(store.get(entry["file"])).decode("utf-8")
+    assert "staff-4" not in data and "internal note SECRET" not in data and data.count('"sandbox copy"') == 2
+    await C.import_catalog(db, store, specs=[QUARANTINE], schema=DST)
+    assert [r[3] for r in await _quarantine_rows(db)] == ["sandbox copy", "sandbox copy"]

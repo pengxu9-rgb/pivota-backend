@@ -767,6 +767,13 @@ the sandbox a Tier B cart-link verdict stays fresh for 30 days (`TIERB_CART_LINK
 in the web/worker profiles, ENV_PROFILE.md; 48 h everywhere else, db/tierb_cart_link_eligibility.py),
 counted from when prod last checked the store. So run 10c again within about four weeks of the last
 copy, or the copied merchants leave the cart-link path.
+**Known limit of a re-run (not yet fixed):** `relgraph_reviewed_ingredient_evidence` and
+`relgraph_reviewed_seller_evidence` are append-only in the schema (row triggers refuse UPDATE and
+DELETE, a statement trigger refuses TRUNCATE). The first import only inserts, so it passes. A second
+import updates the rows it already wrote and deletes the ones prod no longer has, so while either
+table holds rows a re-run of 10c FAILS on those triggers. The import is one transaction: it rolls back
+whole and the sandbox keeps the previous copy. Until the import handles these two tables, refresh by
+re-creating the database and starting again at 10a (the rollback above), not by re-running 10c.
 
 ## Step 11. Deploy the release (web → worker → gateway → agenpaz)
 
