@@ -106,7 +106,8 @@ characters (it is built from a user's ingredient query).
 | pdp_identity_listing (optional) | the PDP identity graph | `matched_by_rule` classified (a rule name) |
 | pdp_identity_override (optional) | identity overrides | drops `created_by` |
 | product_beauty_attributes (optional) | beauty attributes | drops `audit_notes` |
-| relationship_candidate_labels, relgraph_reviewed_ingredient_evidence, relgraph_reviewed_seller_evidence (optional) | the relationship graph | `human_review` and the other JSON scrubbed |
+| relationship_candidate_labels (optional) | the relationship graph, as the serving view returns it | only the rows and columns `product_relationship_edges` returns (approved, unexpired; no `human_review`, `reason_flags`, `source_report`, `reviewed_at`, `prefilter_reasons`, `review_priority`); JSON scrubbed |
+| relgraph_reviewed_ingredient_evidence, relgraph_reviewed_seller_evidence (optional) | the relationship graph's reviewed evidence | JSON scrubbed |
 | aurora_product_intel_kb, aurora_ingredient_research_kb, aurora_travel_context_kb (optional) | product KBs | |
 | aurora_dupe_kb (optional) | dupe KB | drops `verified_by` |
 | taxonomy_view, taxonomy_view_category, canonical_category, category_localization (optional) | category taxonomy | `replaced_by_id` classified |
@@ -114,7 +115,11 @@ characters (it is built from a user's ingredient query).
 
 Two names on the gateway's list are not copied: `product_relationship_edges` is a VIEW over
 `relationship_candidate_labels` (gateway migrations 046/051; it arrives with them, and an import
-cannot write a view), and `brands` is a CTE name inside one gateway query, not a table.
+cannot write a view), and `brands` is a CTE name inside one gateway query, not a table. Serving reads
+`relationship_candidate_labels` only through that view (every direct reader of the table is a
+relationship-graph producer or audit job, which the sandbox does not run), so the copy holds the
+view's rows, by the view's own predicate at the export's snapshot, and the view's columns. Copied
+labels expire in the sandbox on their own schedule: nothing there renews them.
 
 `agent_pdp_view.refreshed_by_proposal_id` is classified (a proposal id); a DDL-wide check found it.
 

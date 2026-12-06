@@ -124,6 +124,25 @@ class TableSpec:
     where: Optional[str] = None
 
 
+#: relationship_candidate_labels, slimmed to what sandbox serving reads. The gateway serves it only
+#: through the product_relationship_edges view (gateway migration 051; server.js ->
+#: listApprovedRelationshipEdgesForAnchor); every direct reader of the table is a relationship-graph
+#: producer or audit job, which the sandbox does not run. So the copy holds the view's rows (its own
+#: predicate, at the export's snapshot) and the view's columns. Left out: the labels the view never
+#: returns (generated, prefilter_rejected, review_ready, human_rejected, needs_evidence, and expired
+#: ones), and the columns it never selects: human_review (the reviewers' block), reason_flags (copied
+#: out of it), source_report, reviewed_at, prefilter_reasons and review_priority. A sandbox column
+#: that is not copied keeps its default.
+RELATIONSHIP_EDGE_VIEW_COLUMNS = (
+    "id", "edge_id", "anchor_type", "anchor_ref", "anchor_snapshot", "candidate_product_ref",
+    "candidate_snapshot", "relation_type", "display_label", "market", "vertical", "category_taxonomy",
+    "use_case", "score_total", "score_breakdown", "price_evidence", "source_refs", "evidence_grade",
+    "why_candidate", "tradeoffs", "watchouts", "provenance", "last_verified_at", "expires_at", "created_at",
+    "updated_at", "label_state",
+)
+RELATIONSHIP_EDGE_VIEW_ROWS = ("label_state = ANY (ARRAY['human_approved', 'ai_approved']) "
+                               "AND (expires_at IS NULL OR expires_at > pg_catalog.now())")
+
 #: The one blocker_detail text the gateway's serving gate tests for (server.js
 #: shouldAllowPublishedPdpMissingQualitySnapshot: blockerDetail.includes(...)).
 BLOCKER_DETAIL_MARKER = "no quality snapshot found"
@@ -194,10 +213,8 @@ CATALOG_TABLES: Tuple[TableSpec, ...] = (
     TableSpec("pdp_identity_override", "identity graph overrides", drop=("created_by",), optional=True),
     TableSpec("product_beauty_attributes", "beauty attributes on PDP and recommendations", drop=("audit_notes",),
               optional=True),
-    TableSpec("relationship_candidate_labels", "relationship graph labels", optional=True,
-              # reason_flags: the flags reviewers set, copied out of human_review.reviewer_decisions
-              # (which the JSON scrub nulls); no serving path reads the column.
-              drop=("reason_flags",)),
+    TableSpec("relationship_candidate_labels", "relationship graph labels the serving view returns", optional=True,
+              keep=RELATIONSHIP_EDGE_VIEW_COLUMNS, where=RELATIONSHIP_EDGE_VIEW_ROWS),
     TableSpec("relgraph_reviewed_ingredient_evidence", "reviewed ingredient evidence for the graph", optional=True),
     TableSpec("relgraph_reviewed_seller_evidence", "reviewed seller evidence for the graph", optional=True),
     TableSpec("aurora_product_intel_kb", "product intelligence KB the serving index reads", optional=True),

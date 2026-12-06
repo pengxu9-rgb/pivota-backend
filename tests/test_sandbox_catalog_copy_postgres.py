@@ -1229,3 +1229,141 @@ async def test_the_default_progress_goes_to_stderr(db, tmp_path, capsys):
     err = capsys.readouterr().err.splitlines()
     assert err[0].startswith("sandbox_catalog_copy export: preflight passed")
     assert "sandbox_catalog_copy export: table catalog_merchants: start, 1 chunk(s)" in err
+
+
+# --- relationship_candidate_labels: the serving view still answers from the slimmed copy ----------
+
+#: The table as the gateway's migrations 046/048/050/051 leave it (columns in prod's order).
+_RCL_DDL = """
+CREATE TABLE {s}.relationship_candidate_labels (
+  id text PRIMARY KEY, edge_id text, anchor_type text NOT NULL, anchor_ref text NOT NULL,
+  anchor_snapshot jsonb DEFAULT '{{}}'::jsonb NOT NULL, candidate_product_ref text NOT NULL,
+  candidate_snapshot jsonb DEFAULT '{{}}'::jsonb NOT NULL, relation_type text NOT NULL, display_label text,
+  market text NOT NULL, vertical text DEFAULT 'beauty'::text NOT NULL, category_taxonomy jsonb DEFAULT '[]'::jsonb NOT NULL,
+  use_case text, label_state text NOT NULL, score_total double precision, score_breakdown jsonb, price_evidence jsonb,
+  source_refs jsonb, evidence_grade text, why_candidate jsonb, tradeoffs jsonb, watchouts jsonb, human_review jsonb,
+  reason_flags text[], source_report text, provenance jsonb, reviewed_at timestamp with time zone,
+  last_verified_at timestamp with time zone, expires_at timestamp with time zone,
+  created_at timestamp with time zone DEFAULT now() NOT NULL, updated_at timestamp with time zone DEFAULT now() NOT NULL,
+  prefilter_reasons text[], review_priority numeric)
+"""
+
+#: The serving view, verbatim from gateway migration 051 (and prod's definition), in schema {s}.
+_RCL_VIEW = """
+CREATE OR REPLACE VIEW {s}.product_relationship_edges AS
+SELECT
+  id, edge_id, anchor_type, anchor_ref, anchor_snapshot, candidate_product_ref, candidate_snapshot,
+  relation_type, display_label, market, vertical, category_taxonomy, use_case,
+  'approved'::text AS review_status,
+  score_total, score_breakdown, price_evidence, source_refs, evidence_grade,
+  why_candidate, tradeoffs, watchouts, provenance, last_verified_at, expires_at, created_at, updated_at,
+  label_state
+FROM {s}.relationship_candidate_labels
+WHERE (label_state = ANY (ARRAY['human_approved', 'ai_approved']))
+  AND (expires_at IS NULL OR expires_at > now())
+"""
+
+#: The serving read, verbatim from the gateway's listApprovedRelationshipEdgesForAnchor (no relation filter).
+_RCL_SERVING_READ = """
+        SELECT
+          id, anchor_type, anchor_ref, anchor_snapshot, candidate_product_ref, candidate_snapshot,
+          relation_type, display_label, market, vertical, category_taxonomy, use_case,
+          score_total, score_breakdown, price_evidence, source_refs, evidence_grade,
+          review_status, label_state, why_candidate, tradeoffs, watchouts, provenance,
+          last_verified_at, expires_at, created_at, updated_at
+        FROM product_relationship_edges
+        WHERE anchor_type = $1
+          AND lower(anchor_ref) = ANY($2::text[])
+          AND lower(market) = $3
+          AND vertical = 'beauty'
+          AND review_status = 'approved'
+          AND last_verified_at IS NOT NULL
+          AND expires_at > now()
+        ORDER BY score_total DESC, updated_at DESC
+        LIMIT $4
+"""
+
+_RCL_MARKERS = ("reviewer-block-marker", "source-report-marker", "prefilter-marker", "flag-marker")
+
+
+async def _rcl_seed(db):
+    for schema in (SRC, DST):
+        await db.execute(_RCL_DDL.format(s=schema))
+        await db.execute(_RCL_VIEW.format(s=schema))
+    rows = [  # (id, label_state, expires_at, last_verified_at)
+        ("rcl-human", "human_approved", "now() + interval '30 days'", "now()"),
+        ("rcl-ai", "ai_approved", "now() + interval '20 days'", "now()"),
+        ("rcl-ai-no-expiry", "ai_approved", "NULL", "now()"),
+        ("rcl-ai-expired", "ai_approved", "now() - interval '1 day'", "now() - interval '40 days'"),
+        ("rcl-generated", "generated", "NULL", "NULL"),
+        ("rcl-prefilter", "prefilter_rejected", "NULL", "NULL"),
+        ("rcl-review-ready", "review_ready", "NULL", "NULL"),
+        ("rcl-rejected", "human_rejected", "NULL", "now()"),
+        ("rcl-needs-evidence", "needs_evidence", "NULL", "NULL"),
+    ]
+    for n, (rid, state, expires, verified) in enumerate(rows):
+        await db.execute(
+            "INSERT INTO %s.relationship_candidate_labels (id, edge_id, anchor_type, anchor_ref, anchor_snapshot, "
+            "candidate_product_ref, candidate_snapshot, relation_type, display_label, market, category_taxonomy, "
+            "use_case, label_state, score_total, score_breakdown, price_evidence, source_refs, evidence_grade, "
+            "why_candidate, tradeoffs, watchouts, human_review, reason_flags, source_report, provenance, reviewed_at, "
+            "last_verified_at, expires_at, prefilter_reasons, review_priority) VALUES ($1, 'edge-' || $1, 'product', "
+            "'product:anchor-1', '{\"title\": \"Lip Tint\", \"name\": \"Lip Tint\"}', 'product:cand-' || $1, "
+            "'{\"title\": \"Lip Stain\", \"brand\": \"Brand Two\"}', 'dupe', 'Similar tint', 'US', '[\"lips\"]', "
+            "'daily', $2, $3, '{\"price\": 0.4}', '{\"delta\": 2}', '[{\"url\": \"https://shop.example/x\"}]', 'B', "
+            "'[\"same finish\"]', '[\"lighter\"]', '[\"patch test\"]', "
+            "'{\"decision\": \"approve\", \"note\": \"reviewer-block-marker\"}', ARRAY['flag-marker'], "
+            "'source-report-marker', '{\"model\": \"m\"}', now(), %s, %s, ARRAY['prefilter-marker'], 0.5)"
+            % (SRC, verified, expires), rid, state, 0.9 - n * 0.01)
+    return [r[0] for r in rows]
+
+
+async def _rcl_serving(db, schema):
+    async with db.transaction():
+        await db.execute("SET LOCAL search_path TO %s" % schema)
+        return [dict(r) for r in await db.fetch(_RCL_SERVING_READ, "product", ["product:anchor-1"], "us", 240)]
+
+
+async def _rcl_view(db, schema):
+    return [dict(r) for r in await db.fetch("SELECT * FROM %s.product_relationship_edges ORDER BY id" % schema)]
+
+
+async def test_the_serving_view_answers_the_same_from_the_slimmed_relationship_labels(db, tmp_path):
+    """Real producer -> real consumer: the export and the import as they run, then the gateway's own
+    view and its own serving read in the sandbox schema. The answer equals the source's; only the rows
+    the view returns and the columns it selects travel."""
+    await _rcl_seed(db)
+    spec = [s for s in C.CATALOG_TABLES if s.name == "relationship_candidate_labels"]
+    store = C.LocalDirStore(tmp_path)
+    manifest = await C.export_catalog(db, store, stamp="20261206T0100Z", specs=spec, schema=SRC,
+                                      progress=lambda line: None)
+    entry = manifest["tables"][0]
+    assert entry["rows"] == 3  # human_approved, ai_approved, ai_approved without an expiry
+    assert sorted(entry["columns"]) == sorted(C.RELATIONSHIP_EDGE_VIEW_COLUMNS)  # in the table's own order
+    blob = gzip.decompress(store.get(entry["file"]))
+    assert not [m for m in _RCL_MARKERS if m.encode() in blob]
+    for rid in ("rcl-ai-expired", "rcl-generated", "rcl-prefilter", "rcl-review-ready", "rcl-rejected",
+                "rcl-needs-evidence"):
+        assert rid.encode() not in blob
+    await C.import_catalog(db, store, specs=spec, schema=DST)
+    served = await _rcl_serving(db, DST)
+    assert [r["id"] for r in served] == ["rcl-human", "rcl-ai"]
+    assert served == await _rcl_serving(db, SRC)
+    assert await _rcl_view(db, DST) == await _rcl_view(db, SRC)
+    left_out = await db.fetchrow(
+        "SELECT count(*) FILTER (WHERE human_review IS NOT NULL OR reason_flags IS NOT NULL OR source_report IS NOT NULL "
+        "OR reviewed_at IS NOT NULL OR prefilter_reasons IS NOT NULL OR review_priority IS NOT NULL) AS kept, count(*) AS n "
+        "FROM %s.relationship_candidate_labels" % DST)
+    assert (left_out["kept"], left_out["n"]) == (0, 3)
+
+
+async def test_the_relationship_labels_where_is_the_view_s_own_predicate(db):
+    """The copy's row filter and the gateway's view pick the same rows from the same table."""
+    await _rcl_seed(db)
+    picked = await db.fetch("SELECT id FROM %s.relationship_candidate_labels WHERE %s ORDER BY id"
+                            % (SRC, C.RELATIONSHIP_EDGE_VIEW_ROWS))
+    assert [r["id"] for r in picked] == [r["id"] for r in await _rcl_view(db, SRC)]
+    view_columns = [r["attname"] for r in await db.fetch(
+        "SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 ORDER BY attnum",
+        "%s.product_relationship_edges" % SRC)]
+    assert [c for c in view_columns if c != "review_status"] == list(C.RELATIONSHIP_EDGE_VIEW_COLUMNS)
