@@ -275,6 +275,7 @@ DYNAMIC_TABLE_WRITES: Dict[str, FrozenSet[str]] = {
     "jobs/click_buyer_data_retention.py": frozenset(),  # outbound/surface click event tables
     "scripts/denoise_evidence_claims.py": frozenset(),  # agent_pdp_view, beauty_product_profiles
     "scripts/sandbox/register_gateway_service_agent.py": frozenset(),  # agent key tables in the sandbox
+    "scripts/sandbox/register_partner_agent.py": frozenset(),  # agent key tables in the sandbox
     "services/agent_decision_event_store.py": frozenset(),  # agent decision event tables (_SPEC)
 }
 

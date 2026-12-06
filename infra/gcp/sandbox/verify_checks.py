@@ -20,6 +20,8 @@ Checks:
                    sandbox or is a Google-managed agent of the sandbox's own project number
   secret-policy    one secret's policy: only roles/secretmanager.secretAccessor, held exactly by the
                    --expect-member set (derived from secrets/*.list)
+  partner-secret-policy  a SANDBOX_PARTNER_KEY_<agent> secret: only secretVersionAdder and viewer, each
+                   held exactly by the --expect-member set (the 14b job's account); no accessor
   registry-policy  a pivota-shared repo policy: sandbox principals hold artifactregistry.reader only
   run-service      a Cloud Run service spec: runs as --service-account, image digest-pinned from
                    pivota-shared, env contract, every secret reference resolves to THIS project
@@ -189,6 +191,28 @@ def secret_policy(policy: dict, expect: list[str], **_) -> list[str]:
     return out
 
 
+PARTNER_SECRET_ROLES = ("roles/secretmanager.secretVersionAdder", "roles/secretmanager.viewer")
+
+
+def partner_secret_policy(policy: dict, expect: list[str], **_) -> list[str]:
+    """A SANDBOX_PARTNER_KEY_<agent> secret (RUNBOOK 14b): the job that mints the key may add a version
+    and read metadata, nothing else, and nobody holds secretAccessor (the owner reads it with owner
+    rights). Each of the two roles is held by exactly the --expect-member set."""
+    out, seen = [], {role: set() for role in PARTNER_SECRET_ROLES}
+    for role, m in _members(policy):
+        if role in seen:
+            seen[role].add(m)
+        else:
+            out.append(f"unexpected role {role} for {m}")
+    want = set(expect)
+    for role in PARTNER_SECRET_ROLES:
+        for m in sorted(seen[role] - want):
+            out.append(f"unexpected {role} holder {m}")
+        for m in sorted(want - seen[role]):
+            out.append(f"missing {role} for {m}")
+    return out
+
+
 def registry_policy(policy: dict, project: str, number: str, **_) -> list[str]:
     return [f"sandbox principal {m} holds {role} (reader only)" for role, m in _members(policy)
             if is_sandbox_principal(m, project, number) and role != "roles/artifactregistry.reader"]
@@ -263,7 +287,8 @@ def run_invoker(policy: dict, project: str, number: str, svc: str, **_) -> list[
 
 CHECKS = {"foreign-policy": foreign_policy, "asset-search": asset_search, "sandbox-policy": sandbox_policy,
           "sandbox-resources": sandbox_resources,
-          "secret-policy": secret_policy, "registry-policy": registry_policy, "run-service": run_service,
+          "secret-policy": secret_policy, "partner-secret-policy": partner_secret_policy,
+          "registry-policy": registry_policy, "run-service": run_service,
           "run-invoker": run_invoker}
 CLAIMS = {
     "foreign-policy": "project-level policy names no sandbox principal (SAs, service agents, default Compute SA, Cloud Build)",
@@ -271,6 +296,7 @@ CLAIMS = {
     "sandbox-resources": "sandbox resource policies: no impersonation/owner grant, allUsers only on public run services, no foreign principal but the export SA",
     "sandbox-policy": "sandbox project policy: no public grant, no project-wide secret access/admin or impersonation, no editor/owner SA, owners allowlisted, no foreign SA or WIF pool",
     "secret-policy": "only secretAccessor, held by exactly the service accounts its secrets list names",
+    "partner-secret-policy": "a partner key secret: only secretVersionAdder and viewer, each held by exactly the minting job's account",
     "registry-policy": "sandbox principals hold artifactregistry.reader only",
     "run-service": "service account, digest-pinned image, env contract, every secret from this project and named in its list",
     "run-invoker": "only run.invoker; allUsers only on a public service; every other invoker a sandbox principal",

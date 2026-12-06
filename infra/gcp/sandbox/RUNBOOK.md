@@ -767,6 +767,13 @@ the sandbox a Tier B cart-link verdict stays fresh for 30 days (`TIERB_CART_LINK
 in the web/worker profiles, ENV_PROFILE.md; 48 h everywhere else, db/tierb_cart_link_eligibility.py),
 counted from when prod last checked the store. So run 10c again within about four weeks of the last
 copy, or the copied merchants leave the cart-link path.
+**Known limit of a re-run (not yet fixed):** `relgraph_reviewed_ingredient_evidence` and
+`relgraph_reviewed_seller_evidence` are append-only in the schema (row triggers refuse UPDATE and
+DELETE, a statement trigger refuses TRUNCATE). The first import only inserts, so it passes. A second
+import updates the rows it already wrote and deletes the ones prod no longer has, so while either
+table holds rows a re-run of 10c FAILS on those triggers. The import is one transaction: it rolls back
+whole and the sandbox keeps the previous copy. Until the import handles these two tables, refresh by
+re-creating the database and starting again at 10a (the rollback above), not by re-running 10c.
 
 ## Step 11. Deploy the release (web → worker → gateway → agenpaz)
 
@@ -921,9 +928,55 @@ Then, on its own go, the same job with `--apply` appended to `--args`, executed 
 the first call is slower while the gateway starts).
 **Rollback:** deactivate the `api_keys` row for that agent in the sandbox DB (a one-off, own go).
 
-**14b. Partners.** Per partner: create the agent and its `ak_test_` key (hash stored), and register
-its buyer-token issuer for the sandbox. Our own partner-style driver is the first (design step
-10). The sandbox backend accepts only `ak_test_` keys (sandbox-backend, 04145cd09).
+**14b. Partners** (sandbox-backend's `scripts/sandbox/register_partner_agent.py`). Per partner: an
+agent and its `ak_test_` key (hash stored), and later, if the partner uses its own buyer tokens,
+its issuer. Our own partner-style driver is the first (design step 10); real partners get keys
+only after the proof run passes. The sandbox backend accepts only `ak_test_` keys (04145cd09).
+
+First the owner picks the id and pre-creates the EMPTY secret that will hold the key, and lets the
+job's account add one version and read the secret's metadata, on that one secret only (no
+`secretAccessor` for anyone; the owner reads it with owner rights):
+```bash
+AGENT_ID="agent_$(openssl rand -hex 8)"; SECRET="SANDBOX_PARTNER_KEY_$AGENT_ID"; echo "$AGENT_ID"
+gcloud --project "$SANDBOX_PROJECT" secrets create "$SECRET" --replication-policy=automatic \
+  --labels=env=sandbox,origin=minted-in-sandbox
+for role in roles/secretmanager.secretVersionAdder roles/secretmanager.viewer; do
+  gcloud --project "$SANDBOX_PROJECT" secrets add-iam-policy-binding "$SECRET" \
+    --member="serviceAccount:sa-sandbox-ops@$SANDBOX_PROJECT.iam.gserviceaccount.com" --role="$role"
+done
+```
+Then the job, with the web profile as env (rendered as in 14a), dry run first:
+```bash
+gcloud --project "$SANDBOX_PROJECT" run jobs deploy sandbox-register-partner --image "$BE_IMG" $VPC_FLAGS \
+  --service-account "sa-sandbox-ops@$SANDBOX_PROJECT.iam.gserviceaccount.com" \
+  --env-vars-file /tmp/sbx-env/web.yaml --set-secrets DATABASE_URL=DATABASE_URL:latest \
+  --command python --args="^@@^-m@@scripts.sandbox.register_partner_agent@@--agent-id@@$AGENT_ID@@--secret@@$SECRET@@--agent-name@@<partner name>"
+gcloud --project "$SANDBOX_PROJECT" run jobs execute sandbox-register-partner --region us-west1 --wait   # DRY_RUN line
+```
+Then, on its own go, the same job with `@@--apply` appended to `--args`, executed again. It mints
+the key in-process, writes the `agents` and `api_keys` rows (hash only) and adds the key as version 1
+of `$SECRET` in one transaction; the output is one JSON line with no key, hash or prefix. It refuses
+outside the sandbox DB, an id on `A2A_RAIL_PILOT_AGENT_IDS` or either service-agent list, a secret
+not named for the id, without both labels or already holding a version, and an id that exists.
+The owner reads the key to hand it over (`gcloud secrets versions access 1 --secret "$SECRET"`),
+never into a file, chat or log.
+**Issuer (optional, later):** the same job with `--issuer-only --agent-id $AGENT_ID --issuer <iss>
+--jwks-url https://... --audience <aud>` (optionally `--alg`, `--authorized-party`,
+`--required-scope`), dry run then `--apply`. It applies the checks of the portal's
+`PUT /agents/{id}/identity-issuers` (shape, reserved issuers, a public https JWKS that is fetched and
+holds an asymmetric key, one active owner per issuer) and the same upsert.
+**Check:** `DONE` (exit 0); a call through `https://sandbox.mcp.pivota.cc` with the key
+authenticates as `$AGENT_ID`; `verify_sandbox.sh secrets` passes (a partner secret: those two
+roles, held by `sa-sandbox-ops` only, at most one enabled version).
+**Rollback:** deactivate the agent's `api_keys` row in the sandbox DB (a one-off, own go), then
+disable the secret's version.
+**A failed `--apply` after the key was stored** (the output names a failed commit, or the job failed
+and `gcloud secrets versions list "$SECRET"` shows version 1): the transaction rolled back, so no
+`agents` or `api_keys` row exists and the stored key authenticates nothing. Disable it anyway
+(`gcloud --project "$SANDBOX_PROJECT" secrets versions disable 1 --secret "$SECRET"`). Do not re-run
+with the same id: the job refuses a secret that holds any version, disabled ones included. Start 14b
+again with a NEW `AGENT_ID` and its own new secret; the old secret stays, disabled, until the owner
+deletes it.
 
 ## Step 15. Proof run (design step 10)
 

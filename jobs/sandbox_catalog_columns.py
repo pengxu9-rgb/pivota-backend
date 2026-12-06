@@ -14,7 +14,7 @@ copy. The classes are a review record; only two change what is copied:
             of product data may keep PRODUCT_KEYS (a product's or option's name, a handle).
   TEXT      email- and phone-shaped parts are redacted the same way.
   REPLACED  the TableSpec selects a placeholder instead (contact_email, realtime_enabled, reason,
-            blocker_detail).
+            blocker_detail, created_by).
 
 KEY ids of catalog rows (products, SKUs, offers, merchants; never a person), TEXT catalog text and
 enums, URL product/store URLs and domains, NUM numbers, FLAG booleans, TIME timestamps.
@@ -566,6 +566,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
     },
     'catalog_source_quarantine': {
         'created_at': TIME,
+        'created_by': REPLACED,
         'expires_at': TIME,
         'match_type': TEXT,
         'match_value': TEXT,

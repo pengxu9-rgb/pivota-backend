@@ -3,8 +3,9 @@
     DATABASE_URL=postgresql://postgres@localhost:5432/pivota_sandbox_copy_test \\
         .venv/bin/python -m pytest tests/test_register_gateway_service_agent_postgres.py
 
-Does not import `main`. The tables are built from the shapes db/agents.py and routes/agent_keys.py
-write, and the lookup is the api_keys join db.agents._lookup_agent_from_key_table runs.
+Does not import `main`. agents and api_keys are built as the sandbox database has them
+(tests/sandbox_prod_shaped_agents.py: the app's model plus migration 018's agent_type CHECK), and the
+lookup is the api_keys join db.agents._lookup_agent_from_key_table runs.
 """
 
 from __future__ import annotations
@@ -35,19 +36,10 @@ AGENT = "agent_982b1ea2df866206"
 async def conn():
     import asyncpg
 
+    from tests import sandbox_prod_shaped_agents as shape
+
     c = await asyncpg.connect(DATABASE_URL)
-    await c.execute(f"""
-        DROP SCHEMA IF EXISTS {S} CASCADE; CREATE SCHEMA {S};
-        CREATE TABLE {S}.agents (
-          id SERIAL PRIMARY KEY, agent_id VARCHAR(50) UNIQUE NOT NULL, agent_name VARCHAR(255) NOT NULL,
-          agent_type VARCHAR(50) NOT NULL, description TEXT, api_key VARCHAR(100) UNIQUE NOT NULL,
-          api_key_hash VARCHAR(255) NOT NULL, is_active BOOLEAN DEFAULT TRUE, allowed_merchants JSON,
-          owner_email VARCHAR(255), metadata JSON, created_at TIMESTAMPTZ DEFAULT now());
-        CREATE TABLE {S}.api_keys (
-          id SERIAL PRIMARY KEY, agent_id VARCHAR(255) NOT NULL, name VARCHAR(255) NOT NULL,
-          key_hash VARCHAR(255) NOT NULL, key_prefix VARCHAR(20) NOT NULL, status VARCHAR(50) DEFAULT 'active',
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, last_used TIMESTAMP, usage_count INTEGER DEFAULT 0,
-          UNIQUE(key_hash));""")
+    await shape.build(c, S)
     try:
         yield c
     finally:
@@ -83,12 +75,24 @@ async def test_apply_registers_the_hash_and_the_auth_join_finds_the_agent(conn):
     result = await _register(conn)
     assert result["done"] is True and result["agent_row"] == "create" and result["key_row"] == "create"
     agent = await _lookup(conn, KEY)
-    assert agent["agent_id"] == AGENT and agent["agent_type"] == "service" and agent["is_active"] is True
+    assert agent["agent_id"] == AGENT and agent["agent_type"] == "basic" and agent["is_active"] is True
     # The key itself is stored nowhere; the legacy plaintext column holds a non-key placeholder.
     assert KEY not in await _everything(conn)
     assert agent["api_key"] == "hashed-only:" + AGENT
     assert not agent["api_key"].startswith("ak_")
     assert await _lookup(conn, OTHER_KEY) is None
+
+
+async def test_the_table_refuses_what_the_script_wrote_before(conn):
+    import asyncpg
+
+    from tests import sandbox_prod_shaped_agents as shape
+
+    assert "'basic'" in await shape.agent_type_check(conn, S) and "'premium'" in await shape.agent_type_check(conn, S)
+    for old in ("service", "custom"):
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(f"INSERT INTO {S}.agents (agent_id, agent_name, agent_type, api_key, api_key_hash, "
+                               f"is_active) VALUES ('agent_y', 'y', $1, 'k', 'h', TRUE)", old)
 
 
 async def test_the_result_never_carries_the_key_or_its_hash(conn):
@@ -111,17 +115,17 @@ async def test_a_key_bound_to_another_agent_is_refused(conn):
 
 async def test_an_existing_agent_gets_the_key_without_being_rewritten(conn):
     await conn.execute(f"INSERT INTO {S}.agents (agent_id, agent_name, agent_type, api_key, api_key_hash) "
-                       f"VALUES ($1, 'Existing', 'custom', 'x', 'y')", AGENT)
+                       f"VALUES ($1, 'Existing', 'premium', 'x', 'y')", AGENT)
     result = await _register(conn)
     assert result["agent_row"] == "exists" and result["key_row"] == "create"
     row = await conn.fetchrow(f"SELECT agent_name, agent_type FROM {S}.agents WHERE agent_id = $1", AGENT)
-    assert dict(row) == {"agent_name": "Existing", "agent_type": "custom"}
+    assert dict(row) == {"agent_name": "Existing", "agent_type": "premium"}
     assert (await _lookup(conn, KEY))["agent_id"] == AGENT
 
 
 async def test_an_inactive_agent_is_refused(conn):
     await conn.execute(f"INSERT INTO {S}.agents (agent_id, agent_name, agent_type, api_key, api_key_hash, is_active) "
-                       f"VALUES ($1, 'Off', 'custom', 'x', 'y', FALSE)", AGENT)
+                       f"VALUES ($1, 'Off', 'basic', 'x', 'y', FALSE)", AGENT)
     with pytest.raises(R.Refused, match="inactive"):
         await _register(conn)
 

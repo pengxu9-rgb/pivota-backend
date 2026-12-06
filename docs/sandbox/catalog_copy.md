@@ -100,7 +100,7 @@ characters (it is built from a user's ingredient query).
 | table | why | dropped / classified |
 |---|---|---|
 | content_canonical_election | canonical listing per content key | |
-| catalog_source_quarantine | quarantined sources stay hidden | drops `created_by`, `revoked_by`; `reason` (ops free text) = a placeholder |
+| catalog_source_quarantine | quarantined sources stay hidden | drops `revoked_by`; `reason` (ops free text) and `created_by` (staff, NOT NULL) = placeholders; the import fills `created_by` when an older export lacks it |
 | merchant_product_overlay | approved PDP content overlays | drops `approved_by` |
 | product_evidence | claims and required disclaimers | |
 | pdp_identity_listing (optional) | the PDP identity graph | `matched_by_rule` classified (a rule name) |
