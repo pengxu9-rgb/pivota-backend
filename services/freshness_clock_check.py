@@ -52,7 +52,7 @@ read from that job's own code, never from a predicate restated here:
   tierb_cart_link  tierb_cart_link_eligibility, ONLY for a pair with an ELIGIBLE row that is BOTH in
                    the sweep's cart-link lane and on the Tier B job's own merchant list
                    (`services.tierb_cart_link_merchants.load_merchants`, what that job checks):
-                   older than `db.tierb_cart_link_eligibility.DEFAULT_MAX_AGE_HOURS` (48 h, what
+                   older than `db.tierb_cart_link_eligibility.effective_max_age_hours()` (48 h but in the sandbox, what
                    the routes pass; the gate is inclusive, so exactly 48 h is fresh) is `stale`.
                    Another definite verdict is the store's own answer (`negative`, counted, never
                    warned on). A row no job refreshes (off the list, or never given a verdict) is
@@ -119,9 +119,9 @@ def _aware(value: Any) -> Optional[datetime]:
 
 def _tierb_limit() -> timedelta:
     # Imported per tick, not at module import, so the flag-off import set stays what it was.
-    from db.tierb_cart_link_eligibility import DEFAULT_MAX_AGE_HOURS
+    from db.tierb_cart_link_eligibility import effective_max_age_hours
 
-    return timedelta(hours=DEFAULT_MAX_AGE_HOURS)
+    return timedelta(hours=effective_max_age_hours())  # what the routes' gate applies: 48 h but in the sandbox
 
 
 def _line(result: Dict[str, Any]) -> str:

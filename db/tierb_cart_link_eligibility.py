@@ -44,7 +44,10 @@ under, is refused: that is a caller mixing up two merchants, and the row would b
 
 from __future__ import annotations
 
+import functools
 import logging
+import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, Optional
 from urllib.parse import urlsplit
@@ -58,6 +61,8 @@ __all__ = [
     "DEFINITE_VERDICTS",
     "INDEFINITE_VERDICTS",
     "DEFAULT_MAX_AGE_HOURS",
+    "MAX_AGE_ENV",
+    "effective_max_age_hours",
     "unclassified_verdicts",
     "ensure_schema",
     "normalize_domain",
@@ -70,8 +75,46 @@ TABLE = "tierb_cart_link_eligibility"
 DEFAULT_MAX_AGE_HOURS = 48
 MIN_MAX_AGE_HOURS = 1
 MAX_MAX_AGE_HOURS = 8760  # a year: beyond that "fresh" means nothing
+#: How long an ELIGIBLE verdict stays fresh, in whole hours, IN THE PARTNER SANDBOX ONLY. There no
+#: job re-checks stores (the sandbox never fetches a store's site) and the verdicts arrive with a
+#: catalog copy refreshed by hand, so 48 h would close Tier B two days after each copy. Anywhere
+#: but PIVOTA_ENV=sandbox it is ignored (logged once): prod and staging stay at 48 h whatever the
+#: environment holds. A value that is not a whole number in 1..8760 is ignored too (logged once).
+MAX_AGE_ENV = "TIERB_CART_LINK_MAX_AGE_HOURS"
+_MAX_AGE_RE = re.compile(r"^[0-9]{1,5}$")
+_UNSET: Any = object()  # is_cart_link_eligible's "not passed" (an explicit None stays a ValueError)
 
 logger = logging.getLogger(__name__)
+
+
+def effective_max_age_hours(env: Optional[Any] = None) -> int:
+    """The freshness window `is_cart_link_eligible` applies when its caller passes none: 48 h,
+    unless PIVOTA_ENV=sandbox and MAX_AGE_ENV holds a whole number of hours in 1..8760."""
+    env = os.environ if env is None else env
+    raw = env.get(MAX_AGE_ENV)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_MAX_AGE_HOURS
+    try:
+        from config.platform import is_sandbox
+
+        sandbox = is_sandbox(env)
+    except Exception:  # noqa: BLE001 - an unreadable PIVOTA_ENV is not the sandbox
+        sandbox = False
+    return _resolved_max_age(str(raw).strip(), sandbox)
+
+
+@functools.lru_cache(maxsize=16)
+def _resolved_max_age(text: str, sandbox: bool) -> int:
+    """Cached per (value, sandbox), so each refusal is logged once, not on every request."""
+    if not sandbox:
+        logger.warning("%s is set outside the sandbox; ignored, %d h applies", MAX_AGE_ENV, DEFAULT_MAX_AGE_HOURS)
+        return DEFAULT_MAX_AGE_HOURS
+    if not _MAX_AGE_RE.match(text) or not MIN_MAX_AGE_HOURS <= int(text) <= MAX_MAX_AGE_HOURS:
+        logger.warning("%s=%.16r is not a whole number of hours in %d..%d; ignored, %d h applies",
+                       MAX_AGE_ENV, text, MIN_MAX_AGE_HOURS, MAX_MAX_AGE_HOURS, DEFAULT_MAX_AGE_HOURS)
+        return DEFAULT_MAX_AGE_HOURS
+    logger.info("%s=%d applies (sandbox)", MAX_AGE_ENV, int(text))
+    return int(text)
 
 DEFINITE_VERDICTS: FrozenSet[Verdict] = frozenset({
     Verdict.ELIGIBLE,
@@ -382,10 +425,11 @@ def _host_for_log(value: Any) -> str:
 
 
 async def is_cart_link_eligible(
-    domain: str, market: str, *, max_age_hours: int = DEFAULT_MAX_AGE_HOURS
+    domain: str, market: str, *, max_age_hours: Any = _UNSET
 ) -> bool:
     """True ONLY when the last definite verdict is ELIGIBLE and it was observed within
-    `max_age_hours` (measured on `checked_at`, by the database clock). No row, a NULL verdict,
+    `max_age_hours` (measured on `checked_at`, by the database clock); not passed means
+    `effective_max_age_hours()` (48 h everywhere but the sandbox). No row, a NULL verdict,
     any other verdict, or a stale ELIGIBLE -> False.
 
     A domain or market it cannot normalise (e.g. `https://judydoll.com/`) is NOT an error for a
@@ -395,6 +439,8 @@ async def is_cart_link_eligible(
     Database errors propagate: whether an outage should close Tier B or fail the request is the
     caller's decision, and a swallowed error here would be indistinguishable from "no".
     """
+    if max_age_hours is _UNSET:
+        max_age_hours = effective_max_age_hours()
     if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, int):
         raise ValueError("max_age_hours must be an int")
     if not MIN_MAX_AGE_HOURS <= max_age_hours <= MAX_MAX_AGE_HOURS:

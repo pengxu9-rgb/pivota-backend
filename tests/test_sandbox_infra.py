@@ -401,7 +401,16 @@ def fmt(): return next((a.split("=", 1)[1] for a in args if a.startswith("--form
 if has("projects", "describe"):
     print({PN!r}); sys.exit(0)
 if has("secrets", "versions", "list"):
-    print("1"); sys.exit(0)
+    off = set()
+    if "retired-schema-apply" in scenario.split("+"):
+        off |= {{"SCHEMA_APPLY_DATABASE_URL", "SCHEMA_APPLY_ROLE_VERIFIER"}}
+    if "no-gateway-secret" in scenario.split("+"):
+        off.add("DATABASE_URL_NOVERIFY")    # mounted by gateway (and the ops jobs), not by web
+    if "no-web-secret" in scenario.split("+"):
+        off.add("CHECKOUT_TOKEN_SECRET")    # mounted by web and worker
+    if args[args.index("list") + 1] not in off:
+        print("1")
+    sys.exit(0)
 if has("artifacts", "docker", "images", "describe"):
     print({DIGEST!r}); sys.exit(0)
 flags = set(scenario.split("+"))  # the drop tests combine scenarios, e.g. "owner-only+no-sa"
@@ -880,6 +889,74 @@ def _set_web_memory(tree: Path, mem: str) -> None:
     old = 'web)     echo "$BACKEND_PIN $SA_BACKEND internal                          1 1 2 1 2Gi'
     assert old in p.read_text()
     p.write_text(p.read_text().replace(old, old.replace(" 2Gi", f" {mem}"), 1))
+
+
+def test_the_backend_is_always_on_and_gateway_and_agenpaz_scale_to_zero(tmp_path):
+    """Decided 2026-12-06: web keeps one instance (the gateway introspects keys on it), the worker
+    exactly one (it runs the Reap purchase poll in-process, and Reap's sandbox completes checkouts
+    only by poll); gateway and agenpaz scale to zero."""
+    res, calls = _deploy(tmp_path, "existing", services="web worker gateway agenpaz")
+    assert res.returncode == 0, res.stdout + res.stderr
+    got = {}
+    for svc in ("web", "worker", "gateway", "agenpaz"):
+        argv = next(c for c in _named(calls, "run", "deploy", svc) if "jobs" not in c)
+        got[svc] = (argv[argv.index("--min-instances") + 1], argv[argv.index("--max-instances") + 1])
+    assert got == {"web": ("1", "2"), "worker": ("1", "1"), "gateway": ("0", "2"), "agenpaz": ("0", "2")}
+
+
+@pytest.mark.parametrize("scenario,services,passes", [
+    ("existing+retired-schema-apply", "web worker gateway agenpaz", True),   # after 10a's retire
+    ("existing+no-gateway-secret", "web", True),                             # not deployed this run
+    ("existing+no-gateway-secret", "gateway", False),
+    ("existing+no-gateway-secret+retired-schema-apply", "web worker gateway agenpaz", False),
+    ("existing+no-web-secret", "web", False),
+    ("existing+no-web-secret", "gateway agenpaz", True),
+])
+def test_apply_requires_an_enabled_version_only_for_the_secrets_this_run_mounts(tmp_path, scenario, services, passes):
+    res, calls = _deploy(tmp_path, scenario, services=services)
+    out = res.stdout + res.stderr
+    assert (res.returncode == 0) is passes, out
+    if "retired-schema-apply" in scenario:
+        assert "secret SCHEMA_APPLY_DATABASE_URL has no enabled version (no service in this run mounts it" in out
+    if not passes:
+        assert "secrets missing" in out and not _named(calls, "run", "deploy"), out
+
+
+def test_an_unknown_service_is_refused_before_any_deploy(tmp_path):
+    res, calls = _deploy(tmp_path, "existing", services="web nosuch")
+    assert res.returncode == 2 and "unknown service nosuch" in res.stderr, res.stdout + res.stderr
+    assert not _named(calls, "run", "deploy")
+
+
+def _verify_secrets_gcloud(tmp_path, disabled):
+    fake = tmp_path / "gcloud"
+    fake.write_text(f"""#!{sys.executable}
+import sys
+a = sys.argv[1:]; disabled = {sorted(disabled)!r}
+def has(*w): return all(x in a for x in w)
+names = sorted({{l.split("=", 1)[1].strip() for p in {sorted(str(x) for x in (SANDBOX / "secrets").glob("*.list"))!r}
+                 for l in open(p) if "=" in l}} | {{"pivota-db-password"}})
+if has("projects", "describe"): print({N!r}); sys.exit(0)
+if has("secrets", "versions", "list"):
+    if a[a.index("list") + 1] not in disabled: print("projects/x/secrets/s/versions/1")
+    sys.exit(0)
+if has("secrets", "list"): print("\\n".join(names)); sys.exit(0)
+if has("secrets", "describe"): print("sandbox\\tminted-in-sandbox"); sys.exit(0)
+if has("secrets", "get-iam-policy"): print("{{}}"); sys.exit(0)
+sys.exit(1)
+""")
+    fake.chmod(0o755)
+    res = subprocess.run(["bash", str(SANDBOX / "verify_sandbox.sh"), "secrets"], env={**os.environ, "GCLOUD": str(fake)},
+                         capture_output=True, text=True, timeout=120)
+    out = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout + res.stderr)
+    return [l for l in out.splitlines() if "has no enabled version" in l]
+
+
+def test_verify_accepts_retired_one_off_secrets_but_not_a_disabled_service_secret(tmp_path):
+    lines = _verify_secrets_gcloud(tmp_path, {"SCHEMA_APPLY_DATABASE_URL", "SCHEMA_APPLY_ROLE_VERIFIER"})
+    assert len(lines) == 2 and all(" ok " in l and "FAIL" not in l for l in lines), lines
+    lines = _verify_secrets_gcloud(tmp_path, {"DATABASE_URL_NOVERIFY"})
+    assert len(lines) == 1 and "FAIL" in lines[0], lines
 
 
 def test_s4_a_change_only_in_the_working_tree_is_not_deployed(tmp_path):

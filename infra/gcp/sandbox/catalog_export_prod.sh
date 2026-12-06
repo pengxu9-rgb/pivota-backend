@@ -26,7 +26,8 @@ SECRET=CATALOG_EXPORT_DATABASE_URL
 JOB=sandbox-catalog-export
 # Prod's size (the 11-27 sizing: 49 tables, ~6.3 GB of CSV, an estimated 35 min of scrub; the largest
 # table alone an estimated 17.9 min). The export's own deadline is 75 min (the plan needs 63), each
-# statement (one table's COPY) may take 30 min (1.5 x the largest), and the Cloud Run task outlives
+# statement may take 30 min (since 10c retry 2, where one table's single COPY ran past it, a statement
+# is one chunk: at most ~128 MiB of a table's heap+TOAST), and the Cloud Run task outlives
 # the deadline by 15 min so the export, not Cloud Run, is what ends a slow run, and its refusal is logged.
 DEADLINE_SECONDS=4500
 STATEMENT_TIMEOUT=30min
