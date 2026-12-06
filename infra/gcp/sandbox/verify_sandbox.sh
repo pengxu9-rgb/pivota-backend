@@ -37,6 +37,7 @@ judge(){ # label check [extra args...] < json
 sa_for_list(){ case "$1" in web) echo "$SA_BACKEND";; worker) echo "$SA_WORKER";; gateway) echo "$SA_GATEWAY";;
   agenpaz) echo "$SA_AGENPAZ";; catalog-import|schema-apply) echo "$SA_IMPORT";; ops) echo "$SA_OPS";; esac; }
 
+PARTNER_SECRET_RE='^SANDBOX_PARTNER_KEY_agent_[0-9a-f]{16}$'
 expected_secrets(){ { cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//'; echo pivota-db-password; } | sort -u; }
 
 if want project; then
@@ -97,7 +98,8 @@ fi
 if want secrets; then
   say "secrets: the inventory is exactly secrets/*.list + the DB password"
   have_list=$(g secrets list --format='value(name.basename())' 2>/dev/null | sort -u || true)
-  extra=$(comm -13 <(expected_secrets) <(printf '%s\n' "$have_list" | sed '/^$/d'))
+  # Partner key secrets (RUNBOOK 14b) are one per partner and named for the agent: allowed by name.
+  extra=$(comm -13 <(expected_secrets) <(printf '%s\n' "$have_list" | sed '/^$/d') | grep -Ev "$PARTNER_SECRET_RE" || true)
   absent=$(comm -23 <(expected_secrets) <(printf '%s\n' "$have_list" | sed '/^$/d'))
   [ -z "$extra" ] && ok "no unexpected secret" || bad "unexpected secret(s): $(echo $extra)"
   [ -z "$absent" ] && ok "every expected secret exists" || bad "missing secret(s): $(echo $absent)"
@@ -108,6 +110,13 @@ if want secrets; then
       *) bad "$s labels '$lab' (expected env=sandbox and an origin)";;
     esac
     n=$(g secrets versions list "$s" --filter='state=ENABLED' --format='value(name)' 2>/dev/null | wc -l | tr -d ' ' || true)
+    if grep -Eq "$PARTNER_SECRET_RE" <<<"$s"; then
+      # 0 versions: pre-created, not minted yet; 1: minted. More means a second key was added by hand.
+      [ "$n" -le 1 ] || bad "$s has $n enabled versions (a partner key is minted once)"
+      judge "secret $s" partner-secret-policy --expect-member "serviceAccount:$SA_OPS" \
+        < <(g secrets get-iam-policy "$s" --format=json 2>/dev/null)
+      continue
+    fi
     [ "$n" -ge 1 ] || bad "$s has no enabled version"
     # Exactly the accessors the secrets lists imply (pivota-db-password: none; it is read by humans only).
     exp=()
