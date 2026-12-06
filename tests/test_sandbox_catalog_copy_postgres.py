@@ -483,6 +483,68 @@ async def test_a_column_prod_gains_unclassified_stops_the_export(db, tmp_path):
     assert store.list("") == []
 
 
+async def test_the_export_names_every_unclassified_column_at_once(db, tmp_path):
+    """10c refused on one column per try. The export's preflight (column_census) names them all."""
+    await db.execute("ALTER TABLE %s.catalog_products ADD COLUMN shiny_a TEXT, ADD COLUMN shiny_c JSONB" % SRC)
+    await db.execute("ALTER TABLE %s.external_product_seeds ADD COLUMN shiny_b TIMESTAMPTZ" % SRC)
+    await db.execute("ALTER TABLE %s.catalog_merchants ADD COLUMN support_phone TEXT" % SRC)
+    gaps = await C.column_census(db, SRC, SPECS)
+    assert [g.split(":")[0] for g in gaps] == ["catalog_merchants.support_phone", "catalog_products.shiny_a",
+                                               "catalog_products.shiny_c", "external_product_seeds.shiny_b"]
+    store = C.LocalDirStore(tmp_path)
+    with pytest.raises(C.CopyRefused, match="4 column") as excinfo:
+        await _export(db, store)
+    for gap in gaps:
+        assert gap in str(excinfo.value)
+    assert store.list("") == []
+
+
+#: PIVOTA-Agent src/db/migrations/058_catalog_products_recall_doc.sql, the statement as it runs.
+_GATEWAY_058 = """
+    ALTER TABLE {s}.catalog_products
+      ADD COLUMN IF NOT EXISTS recall_doc text,
+      ADD COLUMN IF NOT EXISTS recall_market text,
+      ADD COLUMN IF NOT EXISTS recall_tool text,
+      ADD COLUMN IF NOT EXISTS recall_availability text,
+      ADD COLUMN IF NOT EXISTS recall_doc_updated_at timestamptz
+"""
+#: Columns no migration of either repo declares, as prod's schema has them.
+_UNDECLARED = """
+    ALTER TABLE {s}.catalog_products ADD COLUMN name_norm text, ADD COLUMN own_name_norm text;
+    ALTER TABLE {s}.external_product_seeds ADD COLUMN last_page_read_at timestamp with time zone;
+"""
+
+
+async def test_the_recall_projection_and_the_undeclared_columns_copy_as_classified(db, tmp_path):
+    for schema in (SRC, DST):  # the sandbox's schema is prod's (runbook 10a)
+        await db.execute(_GATEWAY_058.format(s=schema))
+        await db.execute(_UNDECLARED.format(s=schema))
+    await db.execute(f"""UPDATE {SRC}.catalog_products SET recall_doc = E'recall-doc-marker\nbrand one',
+        recall_market = 'US', recall_tool = 'creator_agents', recall_availability = 'in_stock',
+        recall_doc_updated_at = '2026-11-25T01:00:00Z', name_norm = 'name-norm-marker',
+        own_name_norm = 'own-name-norm-marker' WHERE product_id = 'p1';
+        UPDATE {SRC}.external_product_seeds SET last_page_read_at = '2026-11-25T02:00:00Z'
+         WHERE url = 'https://shop.example/x'""")
+    assert await C.column_census(db, SRC, SPECS) == []
+    store = C.LocalDirStore(tmp_path)
+    manifest = await _export(db, store)
+    copied = next(t for t in manifest["tables"] if t["name"] == "catalog_products")["columns"]
+    assert {"recall_market", "recall_tool", "recall_availability", "recall_doc_updated_at"} <= set(copied)
+    assert not {"recall_doc", "name_norm", "own_name_norm"} & set(copied)
+    blob = b"".join(gzip.decompress(store.get(n)) for n in store.list("") if n.endswith(".gz"))
+    for marker in (b"recall-doc-marker", b"name-norm-marker", b"own-name-norm-marker"):
+        assert marker not in blob
+    await _import(db, store)
+    row = await db.fetchrow("SELECT * FROM %s.catalog_products WHERE product_id = 'p1'" % DST)
+    assert (row["recall_market"], row["recall_tool"], row["recall_availability"]) == ("US", "creator_agents", "in_stock")
+    assert row["recall_doc_updated_at"] is not None
+    # The gateway's reconciler re-projects a NULL recall_doc; in the sandbox the dumped schema's BEFORE
+    # INSERT trigger stamps the two norms (this stand-in schema has none, so they stay NULL here).
+    assert row["recall_doc"] is None and row["name_norm"] is None and row["own_name_norm"] is None
+    assert await db.fetchval("SELECT count(*) FROM %s.external_product_seeds WHERE last_page_read_at IS NOT NULL"
+                             % DST) == 1
+
+
 async def test_a_json_column_classified_as_text_is_refused(db, tmp_path, _stand_in_classes):
     _stand_in_classes["catalog_merchants"]["metadata_json"] = _COLS.TEXT
     store = C.LocalDirStore(tmp_path)

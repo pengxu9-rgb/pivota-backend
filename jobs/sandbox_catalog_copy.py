@@ -120,7 +120,14 @@ class TableSpec:
 CATALOG_TABLES: Tuple[TableSpec, ...] = (
     # --- the catalog itself ---------------------------------------------------------------
     TableSpec("catalog_merchants", "sellers: name, platform, indexable flag; search joins it on every lane"),
-    TableSpec("catalog_products", "products: titles, brands, images, markets"),
+    TableSpec("catalog_products", "products: titles, brands, images, markets",
+              # Three DERIVED texts the sandbox rebuilds itself from what it does copy, so none carries
+              # a value past the scrub: recall_doc (the gateway's recall projection: lower()ed seed_data
+              # fields, some under keys the JSON scrub redacts; its reconciler re-projects every row
+              # whose recall_doc IS NULL), name_norm and own_name_norm (prod-only columns, no migration
+              # declares them; a BEFORE INSERT trigger in the dumped schema re-stamps both on every
+              # insert from title, product_type and product_payload).
+              drop=("recall_doc", "name_norm", "own_name_norm")),
     TableSpec("catalog_skus", "variants: options, GTINs; get_product and the Reap quote read them"),
     TableSpec("catalog_offers", "offers: price, currency, stock per seller; get_offers and the Reap quote"),
     TableSpec("catalog_payment_incentives", "payment-method incentives shown on offers",
@@ -1168,6 +1175,32 @@ async def _source_columns(conn, schema: str, table: str) -> List[str]:
     return list(row["columns"])
 
 
+async def column_census(conn, schema: str = "public", specs: Sequence[TableSpec] = CATALOG_TABLES) -> List[str]:
+    """Every column of every copied table in ``conn``'s database that the export would refuse, as
+    ``"table.column: why"`` (or ``"table: why"`` when the whole table would be refused), ALL of them
+    at once: the export stops at the first. Read through the export's own readers (_source_columns,
+    _table_column_types) and its own rule (plan_columns), one column at a time. A table that does not
+    exist is not listed (whether it may be absent is the export's call). Reads the catalog only."""
+    gaps: List[str] = []
+    for spec in specs:
+        try:
+            existing = await _source_columns(conn, schema, spec.name)
+        except CopyRefused as exc:
+            gaps.append("%s: %s" % (spec.name, exc))
+            continue
+        if not existing:
+            continue
+        types = await _table_column_types(conn, schema, spec.name)
+        for column in existing:
+            if column in spec.drop or (spec.keep is not None and column not in spec.keep):
+                continue
+            try:
+                plan_columns(spec, [column], {column: types.get(column)} if column in types else {})
+            except CopyRefused as exc:
+                gaps.append("%s.%s: %s" % (spec.name, column, exc))
+    return gaps
+
+
 # ---------------------------------------------------------------------------------------------
 # Export (prod)
 # ---------------------------------------------------------------------------------------------
@@ -1359,6 +1392,11 @@ async def _export_tables(conn, store, stamp: str, specs: Sequence[TableSpec], sc
                                        tables=[r[0] for r in oids], schema=schema)
             if why:
                 raise CopyRefused("the export's own role: %s" % why)
+        # Every gap at once, before anything is read: the loop below would stop at the first.
+        gaps = await column_census(conn, schema, specs)
+        if gaps:
+            raise CopyRefused("%d column(s) the export would refuse; classify or drop each: %s"
+                              % (len(gaps), "; ".join(gaps)))
         for spec in specs:
             existing = await _source_columns(conn, schema, spec.name)
             if not existing:

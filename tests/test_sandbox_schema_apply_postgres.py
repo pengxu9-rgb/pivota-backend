@@ -280,6 +280,7 @@ async def test_the_sandbox_gets_prods_schema_exactly_and_no_rows(dbs, tmp_path):
     try:
         report = await A.apply_schema(dst, LocalDirStore(tmp_path / "drop"))
         assert report["stamp"] == STAMP and report["ledger_rows"] == 5
+        assert report["catalog_unclassified"] == []  # no catalog table in this schema
         assert await dst.fetchval("SELECT count(*) FROM merchants") == 0
         assert await dst.fetchval("SELECT count(*) FROM offers") == 0
         assert await dst.fetchval("SELECT count(*) FROM schema_migrations") == 3
@@ -303,6 +304,42 @@ async def test_the_sandbox_gets_prods_schema_exactly_and_no_rows(dbs, tmp_path):
     assert manifest["tables_in_dump"] == manifest["tables_live"] == report["tables"] \
         == text.count("\nCREATE TABLE ") + text.count("\nCREATE UNLOGGED TABLE ")
     assert _schema_of(SRC) == _schema_of(DST)
+
+
+async def test_the_apply_lists_every_catalog_column_the_export_would_refuse(dbs, tmp_path):
+    """Through the real producer: prod's DDL -> the real dump script (real pg_dump) -> the real apply ->
+    column_census on the sandbox, which now has prod's schema. Classified columns (the gateway's
+    migration 058 included) pass, dropped ones are skipped, and every gap is listed at once."""
+    import asyncpg
+
+    src = await asyncpg.connect(SRC)
+    try:
+        await src.execute("""
+            CREATE TABLE catalog_products (product_key TEXT PRIMARY KEY, title TEXT, product_payload JSONB,
+                                           shiny_new_field TEXT, name_norm TEXT, own_name_norm TEXT);
+            ALTER TABLE catalog_products
+              ADD COLUMN IF NOT EXISTS recall_doc text,
+              ADD COLUMN IF NOT EXISTS recall_market text,
+              ADD COLUMN IF NOT EXISTS recall_tool text,
+              ADD COLUMN IF NOT EXISTS recall_availability text,
+              ADD COLUMN IF NOT EXISTS recall_doc_updated_at timestamptz;
+            CREATE TABLE external_product_seeds (id BIGINT PRIMARY KEY, seed_data JSONB,
+                                                 last_page_read_at TIMESTAMPTZ, search_text JSONB);
+        """)
+        await grant_dump(src)  # as the runbook's grant-dump step does for every table
+    finally:
+        await src.close()
+    done = _dump(tmp_path)
+    assert done.returncode == 0, done.stderr
+    dst = await _as_apply_role()
+    try:
+        report = await A.apply_schema(dst, LocalDirStore(tmp_path / "drop"))
+    finally:
+        await dst.close()
+    assert [g.split(":")[0] for g in report["catalog_unclassified"]] == [
+        "catalog_products.shiny_new_field", "external_product_seeds.search_text"]
+    assert "is not classified" in report["catalog_unclassified"][0]
+    assert "jsonb but not classified JSON" in report["catalog_unclassified"][1]
 
 
 async def test_a_populated_sandbox_is_never_touched(dbs, tmp_path):

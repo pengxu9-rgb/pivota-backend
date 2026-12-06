@@ -668,3 +668,19 @@ async def test_one_record_past_the_record_cap_is_refused_and_nothing_is_written(
         await C.export_catalog(FakeConn(), store, stamp="20261126T0100Z", specs=(C.TableSpec("catalog_merchants", "x"),))
     assert store.list("") == []
     assert [p for p in tmp_path.rglob("*") if p.is_file()] == []  # no unfinished upload left either
+
+
+def test_the_recall_projection_and_the_undeclared_columns_are_classified_or_dropped():
+    """10c: the gateway's migration 058 projection, and three columns prod's schema has that no
+    migration declares. The derived texts are dropped (the sandbox rebuilds them), the rest copy."""
+    spec = {s.name: s for s in C.CATALOG_TABLES}
+    assert {"recall_doc", "name_norm", "own_name_norm"} <= set(spec["catalog_products"].drop)
+    for column, cls in (("recall_market", COLS.TEXT), ("recall_tool", COLS.TEXT),
+                        ("recall_availability", COLS.TEXT), ("recall_doc_updated_at", COLS.TIME)):
+        assert COLS.column_class("catalog_products", column) == cls, column
+    assert COLS.column_class("external_product_seeds", "last_page_read_at") == COLS.TIME
+    columns = ["product_key", "recall_doc", "recall_market", "recall_tool", "recall_availability",
+               "recall_doc_updated_at", "name_norm", "own_name_norm"]
+    planned = C.plan_columns(spec["catalog_products"], columns, {c: "text" for c in columns})
+    assert [c for c, _ in planned] == ["product_key", "recall_market", "recall_tool", "recall_availability",
+                                       "recall_doc_updated_at"]

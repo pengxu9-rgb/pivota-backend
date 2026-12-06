@@ -58,7 +58,7 @@ from dataclasses import dataclass
 from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from jobs import sandbox_schema_functions as migration_functions
-from jobs.sandbox_catalog_copy import CopyRefused, GcsStore, LocalDirStore, newest_complete_stamp  # noqa: F401
+from jobs.sandbox_catalog_copy import CopyRefused, GcsStore, LocalDirStore, column_census, newest_complete_stamp  # noqa: F401
 
 FORMAT_VERSION = 2
 MANIFEST_NAME = "_MANIFEST.json"
@@ -694,10 +694,19 @@ async def apply_schema(conn, store, *, stamp: Optional[str] = None) -> Dict[str,
     # so the connection is handed back as it was found, whatever happens.
     search_path = await conn.fetchval("SELECT current_setting('search_path')")
     try:
-        return await asyncio.wait_for(_apply_in_one_transaction(conn, stamp, manifest, plan, ledger_sql, ledger_rows),
-                                      timeout=APPLY_DEADLINE_SECONDS)
+        report = await asyncio.wait_for(_apply_in_one_transaction(conn, stamp, manifest, plan, ledger_sql, ledger_rows),
+                                        timeout=APPLY_DEADLINE_SECONDS)
     except asyncio.TimeoutError:
         raise SchemaRefused("the apply passed a client-side deadline; nothing was committed") from None
+    else:
+        # Committed. Now prod's schema is here, list every column the catalog export (10c) would refuse,
+        # so the classification is fixed before the export runs, not one refusal per try. A report
+        # only: the schema stays applied either way.
+        try:
+            report["catalog_unclassified"] = await column_census(conn)
+        except Exception as exc:  # noqa: BLE001 - after the commit, never turn a census error into a refusal
+            report["catalog_unclassified"] = ["census failed: %s" % type(exc).__name__]
+        return report
     finally:
         try:  # best effort: after a cancelled statement the connection may be unusable; never mask the refusal
             await conn.execute("SELECT pg_catalog.set_config('search_path', $1, false)", search_path, timeout=10)
