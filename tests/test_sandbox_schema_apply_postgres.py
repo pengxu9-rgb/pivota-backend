@@ -324,7 +324,7 @@ async def test_the_apply_lists_every_catalog_column_the_export_would_refuse(dbs,
               ADD COLUMN IF NOT EXISTS recall_availability text,
               ADD COLUMN IF NOT EXISTS recall_doc_updated_at timestamptz;
             CREATE TABLE external_product_seeds (id BIGINT PRIMARY KEY, seed_data JSONB,
-                                                 last_page_read_at TIMESTAMPTZ, search_text JSONB);
+                                                 last_page_read_at TIMESTAMPTZ, title JSONB);
         """)
         await grant_dump(src)  # as the runbook's grant-dump step does for every table
     finally:
@@ -337,7 +337,7 @@ async def test_the_apply_lists_every_catalog_column_the_export_would_refuse(dbs,
     finally:
         await dst.close()
     assert [g.split(":")[0] for g in report["catalog_unclassified"]] == [
-        "catalog_products.shiny_new_field", "external_product_seeds.search_text"]
+        "catalog_products.shiny_new_field", "external_product_seeds.title"]
     assert "is not classified" in report["catalog_unclassified"][0]
     assert "jsonb but not classified JSON" in report["catalog_unclassified"][1]
 

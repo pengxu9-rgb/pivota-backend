@@ -463,6 +463,8 @@ def test_ops_free_text_reasons_are_placeholders():
     "actor_id", "owner_email", "author_name", "contact", "first_name", "last_name", "address", "ip",
     "ip_address", "card_number", "cvv", "pan", "iban", "notes", "note", "comments", "raw_payload", "headers",
     "webhook_url",
+    # reviewer identities in the gateway's stored review previews (seed_data review_summary)
+    "author_label", "authorLabel", "author_display_name", "authorNickname", "author_location", "nickname",
 ])
 def test_person_keys_are_recognised(key):
     assert C.PERSON_KEY_RE.match(key)
@@ -474,6 +476,7 @@ def test_person_keys_are_recognised(key):
     "display_name", "verdict", "category", "tier",
     # a prefix-matching mutant passed these as person keys (review): whole-key match only
     "panthenol", "ipa", "pantone", "thumbnail", "shade_name", "brand_name", "retail_price", "nail_polish",
+    "authority", "authenticity", "authorized_retailer",
 ])
 def test_catalog_keys_are_left_alone(key):
     assert not C.PERSON_KEY_RE.match(key)
@@ -679,6 +682,12 @@ def test_the_recall_projection_and_the_undeclared_columns_are_classified_or_drop
                         ("recall_availability", COLS.TEXT), ("recall_doc_updated_at", COLS.TIME)):
         assert COLS.column_class("catalog_products", column) == cls, column
     assert COLS.column_class("external_product_seeds", "last_page_read_at") == COLS.TIME
+    assert "search_text" in spec["external_product_seeds"].drop  # the seed's search projection, same shape
+    # prose a gateway writer fills from a seed hold contract's free-text reason: only the serving marker
+    assert COLS.column_class("index_pipeline_state", "blocker_detail") == COLS.REPLACED
+    assert spec["index_pipeline_state"].replace["blocker_detail"] == C.BLOCKER_DETAIL_EXPR
+    # reviewer-set flags lifted out of human_review.reviewer_decisions, which the scrub nulls
+    assert "reason_flags" in spec["relationship_candidate_labels"].drop
     columns = ["product_key", "recall_doc", "recall_market", "recall_tool", "recall_availability",
                "recall_doc_updated_at", "name_norm", "own_name_norm"]
     planned = C.plan_columns(spec["catalog_products"], columns, {c: "text" for c in columns})

@@ -13,7 +13,8 @@ copy. The classes are a review record; only two change what is copied:
             import checks it again. Each JSON column carries the reason it is catalog data; a column
             of product data may keep PRODUCT_KEYS (a product's or option's name, a handle).
   TEXT      email- and phone-shaped parts are redacted the same way.
-  REPLACED  the TableSpec selects a placeholder instead (contact_email, realtime_enabled, reason).
+  REPLACED  the TableSpec selects a placeholder instead (contact_email, realtime_enabled, reason,
+            blocker_detail).
 
 KEY ids of catalog rows (products, SKUs, offers, merchants; never a person), TEXT catalog text and
 enums, URL product/store URLs and domains, NUM numbers, FLAG booleans, TIME timestamps.
@@ -350,7 +351,6 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'partner_type': TEXT,
         'price_amount': NUM,
         'price_currency': TEXT,
-        'search_text': TEXT,
         'seed_data': (JSON, 'the reviewed listing as served', PRODUCT_KEYS),
         'seed_kind': TEXT,
         'seller_ref': KEY,
@@ -477,7 +477,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
     },
     'index_pipeline_state': {
         'blocker_code': KEY,
-        'blocker_detail': TEXT,
+        'blocker_detail': REPLACED,
         'consolidation_version': TEXT,
         'content_key': KEY,
         'content_quality_score': NUM,
@@ -691,7 +691,6 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'prefilter_reasons': TEXT,
         'price_evidence': (JSON, 'price evidence'),
         'provenance': (JSON, 'how the label was produced'),
-        'reason_flags': TEXT,
         'relation_type': TEXT,
         'review_priority': NUM,
         'reviewed_at': TIME,
