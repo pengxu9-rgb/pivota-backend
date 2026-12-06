@@ -13,7 +13,8 @@ KEY MODE (the default). The operator picks the id and pre-creates an EMPTY secre
 SANDBOX_PARTNER_KEY_<agent id> (labels env=sandbox, origin=minted-in-sandbox), and grants this job's
 service account secretVersionAdder and viewer on that one secret (RUNBOOK 14b). Then, with --apply,
 in one database transaction:
-  * an `agents` row: agent_type 'custom', is_active true, allowed_merchants left NULL (every
+  * an `agents` row: agent_type 'basic' (agents_agent_type_check, migration 018, allows only 'basic' and
+    'premium'; the tier changes no limit), is_active true, allowed_merchants left NULL (every
     merchant, as for the gateway's agent). The legacy NOT NULL unique `agents.api_key` holds a
     placeholder no key can match (`hashed-only:<agent id>`); `agents.api_key_hash` the sha256;
   * an `api_keys` row: key_hash = sha256(key), key_prefix = its first 10 characters, status
@@ -168,7 +169,7 @@ async def register_partner(conn, *, agent_id: str, agent_name: str, secret: str,
             return out
         await conn.execute(
             "INSERT INTO %s (agent_id, agent_name, agent_type, description, api_key, api_key_hash, is_active, "
-            "metadata) VALUES ($1, $2, 'custom', $3, $4, $5, TRUE, $6::json)" % agents,
+            "metadata) VALUES ($1, $2, 'basic', $3, $4, $5, TRUE, $6::json)" % agents,
             agent_id, name, "Sandbox partner agent (runbook step 14b)", "hashed-only:%s" % agent_id, key_hash,
             json.dumps({"registered_by": "register_partner_agent"}),
         )

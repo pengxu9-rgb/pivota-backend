@@ -6,7 +6,8 @@ Sandbox v0 runbook step 14. A one-off, run as a Cloud Run job in pivota-sandbox:
     python -m scripts.sandbox.register_gateway_service_agent --agent-id agent_982b1ea2df866206 --apply  # writes
 
 WHAT IT WRITES (only with --apply, in one transaction):
-  * an `agents` row for --agent-id, if none exists: agent_type 'service', is_active true. The legacy
+  * an `agents` row for --agent-id, if none exists: agent_type 'basic' (agents_agent_type_check, migration
+    018, allows only 'basic' and 'premium'; the tier changes no limit), is_active true. The legacy
     plaintext `agents.api_key` column is NOT NULL and unique, so it holds a non-key placeholder
     (`hashed-only:<agent_id>`) that no key can ever match; `agents.api_key_hash` holds the sha256.
   * an `api_keys` row: key_hash = sha256(key), key_prefix = the first 10 characters, status 'active'.
@@ -136,7 +137,7 @@ async def register(conn, *, agent_id: str, key: str, agent_name: str, apply: boo
         if agent is None:
             await conn.execute(
                 "INSERT INTO %s (agent_id, agent_name, agent_type, description, api_key, api_key_hash, is_active, "
-                "metadata) VALUES ($1, $2, 'service', $3, $4, $5, TRUE, $6::json)" % agents,
+                "metadata) VALUES ($1, $2, 'basic', $3, $4, $5, TRUE, $6::json)" % agents,
                 agent_id, agent_name, "Sandbox gateway service agent (runbook step 14)",
                 "hashed-only:%s" % agent_id, key_hash, json.dumps({"registered_by": "register_gateway_service_agent"}),
             )

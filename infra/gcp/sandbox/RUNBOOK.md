@@ -956,6 +956,13 @@ authenticates as `$AGENT_ID`; `verify_sandbox.sh secrets` passes (a partner secr
 roles, held by `sa-sandbox-ops` only, at most one enabled version).
 **Rollback:** deactivate the agent's `api_keys` row in the sandbox DB (a one-off, own go), then
 disable the secret's version.
+**A failed `--apply` after the key was stored** (the output names a failed commit, or the job failed
+and `gcloud secrets versions list "$SECRET"` shows version 1): the transaction rolled back, so no
+`agents` or `api_keys` row exists and the stored key authenticates nothing. Disable it anyway
+(`gcloud --project "$SANDBOX_PROJECT" secrets versions disable 1 --secret "$SECRET"`). Do not re-run
+with the same id: the job refuses a secret that holds any version, disabled ones included. Start 14b
+again with a NEW `AGENT_ID` and its own new secret; the old secret stays, disabled, until the owner
+deletes it.
 
 ## Step 15. Proof run (design step 10)
 

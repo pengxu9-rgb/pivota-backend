@@ -120,7 +120,7 @@ async def test_the_minted_key_authenticates_as_the_new_agent_and_only_its_hash_i
     agent = await get_agent_by_key(key)
     assert agent is not None and agent["agent_id"] == AGENT
     row = dict(await db.fetch_one("SELECT * FROM agents WHERE agent_id = :a", {"a": AGENT}))
-    assert row["agent_type"] == "custom" and row["is_active"] is True and row["allowed_merchants"] is None
+    assert row["agent_type"] == "basic" and row["is_active"] is True and row["allowed_merchants"] is None
     assert row["api_key"] == "hashed-only:" + AGENT and row["api_key_hash"] == hashlib.sha256(key.encode()).hexdigest()
     keys = [dict(r) for r in await db.fetch_all("SELECT * FROM api_keys WHERE agent_id = :a", {"a": AGENT})]
     assert len(keys) == 1 and keys[0]["status"] == "active" and keys[0]["key_prefix"] == key[:10]
@@ -269,3 +269,51 @@ async def test_the_issuer_mode_refuses_an_unreachable_jwks(db, monkeypatch):
     with pytest.raises(P.Refused, match="jwks_uri"):
         await P.register_issuer(agent_id=AGENT, body=_issuer_body(), apply=True)
     assert await store.find_active_owner("https://id.partner.example") is None
+
+
+# ── on agents as the sandbox database has it (the model + migration 018's CHECK) ─────────────────
+
+PROD_SHAPED = "sbx_partner_prod_shaped_t"
+
+
+@pytest.fixture
+async def prod_shaped(db):
+    import asyncpg
+
+    from tests import sandbox_prod_shaped_agents as shape
+
+    conn = await asyncpg.connect(_dsn())
+    try:
+        await shape.build(conn, PROD_SHAPED)
+        yield conn
+    finally:
+        await shape.drop(conn, PROD_SHAPED)
+        await conn.close()
+
+
+async def test_the_prod_shaped_agents_table_holds_018s_check_and_refuses_other_types(prod_shaped):
+    import asyncpg
+
+    from tests import sandbox_prod_shaped_agents as shape
+
+    assert "basic" in await shape.agent_type_check(prod_shaped, PROD_SHAPED)
+    for bad in ("custom", "service", "standard"):  # the scripts wrote the first two before
+        with pytest.raises(asyncpg.CheckViolationError):
+            await prod_shaped.execute(
+                "INSERT INTO %s.agents (agent_id, agent_name, agent_type, api_key, api_key_hash, is_active) "
+                "VALUES ('agent_x', 'x', $1, 'k', 'h', TRUE)" % PROD_SHAPED, bad)
+
+
+async def test_apply_writes_on_the_prod_shaped_tables(prod_shaped):
+    from scripts.sandbox import register_partner_agent as P
+
+    store = FakeStore()
+    out = await P.register_partner(prod_shaped, agent_id=AGENT, agent_name="Partner One", secret=SECRET, store=store,
+                                   apply=True, schema=PROD_SHAPED)
+    assert out["done"] is True
+    row = await prod_shaped.fetchrow("SELECT agent_type, is_active, api_key_hash FROM %s.agents WHERE agent_id = $1"
+                                     % PROD_SHAPED, AGENT)
+    assert row["agent_type"] == "basic" and row["is_active"] is True
+    assert row["api_key_hash"] == hashlib.sha256(store.added.encode()).hexdigest()
+    keys = await prod_shaped.fetch("SELECT status FROM %s.api_keys WHERE agent_id = $1" % PROD_SHAPED, AGENT)
+    assert [k["status"] for k in keys] == ["active"]
