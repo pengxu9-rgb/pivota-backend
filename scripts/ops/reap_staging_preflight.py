@@ -466,6 +466,12 @@ GENERIC = {
 }
 
 
+def in_public(table: str) -> bool:
+    """A key of live_schema / REGISTRY that names a table of `public`. Every statement this program builds names
+    `public.`, so a table outside it (keyed schema.table) is never planned, linked, held, locked or analyzed."""
+    return "." not in table
+
+
 def links() -> Tuple[Link, ...]:
     """_LINKS, and every GENERIC column, both ways. A table held whole is left out: nothing is written there
     whatever its rows name."""
@@ -473,7 +479,7 @@ def links() -> Tuple[Link, ...]:
     written = {(link.child, link.columns, link.parent) for link in _LINKS}
     generic = tuple(Link(t, (column,), parent, (key,)) for column, (parent, key) in sorted(GENERIC.items())
                     for t, columns in sorted(REGISTRY.items())
-                    if column in columns and t != parent and t not in whole and (t, (column,), parent) not in written)
+                    if in_public(t) and column in columns and t != parent and t not in whole and (t, (column,), parent) not in written)
     return tuple(link for link in _LINKS + generic if link.child not in whole and link.parent not in whole)
 
 
@@ -508,7 +514,7 @@ def own_predicate(table: str, schema: Mapping[str, Any]) -> Optional[str]:
 def held_tables(schema: Mapping[str, Any]) -> List[str]:
     """Every table of this database in which a row can be held."""
     names = set(ROW_HOLDS) | {t for link in links() for t in (link.child, link.parent)}
-    return sorted(t for t in names if t in schema)
+    return sorted(t for t in names if t in schema and in_public(t))
 
 
 def _is_row_id(text: Any) -> bool:
@@ -654,7 +660,7 @@ _MOVES = (
 
 def written_tables(schema: Mapping[str, Any], plans: Sequence["Plan"]) -> List[str]:
     return sorted(t for t in ({p.table for p in plans if p.update is not None} | {w.table for w in WORK}
-                              | set(RAIL_TABLES)) if t in schema)
+                              | set(RAIL_TABLES)) if t in schema and in_public(t))
 
 
 def named_columns(table: str, sql: str) -> List[str]:
@@ -1226,7 +1232,8 @@ def unknown(schema: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Mapp
 def make_plans(
     schema: Mapping[str, Mapping[str, Column]], held: Optional[Mapping[str, Mapping[str, str]]] = None,
 ) -> List[Plan]:
-    plans = [plan_table(t, marks, schema, held) for t, marks in sorted(REGISTRY.items()) if t in schema]
+    plans = [plan_table(t, marks, schema, held) for t, marks in sorted(REGISTRY.items())
+             if t in schema and in_public(t)]
     return [plan for plan in plans if plan is not None]
 
 
@@ -1405,7 +1412,7 @@ def lock_statements(schema: Mapping[str, Mapping[str, Any]], plans: Sequence[Pla
     COMMIT: the held rows are found once, under these locks, and named by their place in the table."""
     written = ({p.table for p in plans if p.update is not None} | {w.table for w in WORK} | set(RAIL_TABLES)
                | set(held_tables(schema)) | {"reap_checkout_dispatch_events"})
-    names = sorted(t for t in schema if t in REGISTRY)
+    names = sorted(t for t in schema if t in REGISTRY and in_public(t))
 
     def lock(tables: List[str], mode: str) -> List[str]:
         return ["LOCK TABLE " + ", ".join("ONLY public." + _ident(t) for t in tables) + " IN " + mode + " MODE"

@@ -638,6 +638,36 @@ def test_a_table_outside_public_is_known_only_by_its_exact_line_and_never_planne
     assert all("." not in plan.table for plan in P.make_plans({t: {} for t in P.REGISTRY}))
 
 
+def test_a_table_outside_public_is_left_out_even_where_a_line_would_plan_or_link_it(monkeypatch):
+    """Today no agent_center line has a mark or a column that links: these guards hold for the line that would."""
+    dotted = "other.t"
+    registry = dict(P.REGISTRY)
+    registry[dotted] = {"order_id": None, "buyer_email": P.Mark(False, "c", "")}
+    monkeypatch.setattr(P, "REGISTRY", registry)
+    column = P.Column(False, "S", "text", False)
+    schema = {t: {c: column for c in columns} for t, columns in registry.items()}
+    assert not [link for link in P.links() if dotted in (link.child, link.parent)]
+    assert dotted not in P.held_tables(schema)
+    assert dotted not in {plan.table for plan in P.make_plans(schema)}
+    assert not [sql for sql in P.lock_statements(schema, P.make_plans(schema)) if dotted in sql]
+
+
+def test_no_statement_names_a_table_outside_public():
+    """The staging scrub of 2026-12-08 aborted at its locks: they named public."agent_center.agent_center_..."."""
+    column = P.Column(False, "S", "text", False)
+    schema = {t: {c: column for c in columns} for t, columns in P.REGISTRY.items()}
+    dotted = sorted(t for t in schema if "." in t)
+    assert dotted and not any(P.in_public(t) for t in dotted)
+    plans = P.make_plans(schema)
+    statements = P.lock_statements(schema, plans) + [P.seed_sql(t, schema) or "" for t in P.held_tables(schema)]
+    statements += [sql for link in P.links() for sql in (P.step_sql(link, True), P.orphan_sql(link))]
+    statements += [sql for p in plans for sql, _ in P.count_sql(p)] + [p.update or "" for p in plans]
+    for name in dotted:
+        assert not [sql for sql in statements if name in sql], name
+    assert all(P.in_public(t) for t in P.held_tables(schema) + P.written_tables(schema, plans))
+    assert all(P.in_public(link.child) and P.in_public(link.parent) for link in P.links())
+
+
 @pytest.mark.parametrize("text", [
     "t: a b\nt: a", "t: a a", "t: a=", "t: a=z", "t: a!", "t: a=cq", "t:", "t", "t: a=c a", "t: =c", "t: a=cu",
 ])
