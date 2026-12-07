@@ -1363,7 +1363,7 @@ async def test_a_batch_that_would_cross_the_cap_is_rolled_back_on_postgres(pg, m
     assert status == "held_over_cap"
 
 
-# ── the length guards on 303's function (in 307) ─────────────────────────────────────────────────────────────
+# ── 303's length guards, through 307's database ────────────────────────────────────────────────────────────────
 
 
 async def test_the_registrable_domain_length_guards_in_sql(pg):

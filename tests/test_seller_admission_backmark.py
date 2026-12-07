@@ -98,8 +98,8 @@ async def _record(domain: str = DOMAIN, brand: str = "brand alpha", *, merchants
                   withdrawn: bool = False, expires_at: Any = None) -> int:
     values = {"d": domain, "b": brand, "m": merchants, "e": expires_at}
     rid = int(await database.fetch_val(
-        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, covered_merchant_ids, expires_at) "
-        "VALUES (:d, :b, '*', 'excluded', :m, :e) RETURNING id", values))
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, covered_merchant_ids, expires_at) "
+        "VALUES (:d, :b, '*', 'excluded', 'person', :m, :e) RETURNING id", values))
     if withdrawn:
         await _withdraw(rid)
     return rid
@@ -247,8 +247,8 @@ async def test_an_unknown_record_and_a_record_that_is_no_exclusion_are_refused(d
         await _run(987654321, apply=True)
     assert caught.value.code == "record_not_found"
     rid = int(await database.fetch_val(
-        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier) "
-        "VALUES (:d, 'brand alpha', 'US', 'verified_retailer') RETURNING id", {"d": DOMAIN}))
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin) "
+        "VALUES (:d, 'brand alpha', 'US', 'verified_retailer', 'person') RETURNING id", {"d": DOMAIN}))
     with pytest.raises(backmark.BackmarkRefused) as caught:
         await _run(rid, apply=True)
     assert caught.value.code == "not_an_exclusion"

@@ -4,8 +4,7 @@
 -- retried from that part). DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is otherwise
 -- changed. Nothing serves from the mark in phase 1 (P4 reads it), so serving is unchanged. Dropping a column drops
 -- its partial index and its foreign key with it. It leaves part 5's grants (SELECT on two tables 303 owns, SELECT on
--- the settings to PUBLIC, and SELECT on catalog_products) and the length guards on seller_registrable_domain_step in place: they refuse only inputs no
--- seller has, and 303's own down file removes the function.
+-- the settings to PUBLIC, and SELECT on catalog_products) in place.
 
 -- @part 1-triggers-and-functions transaction
 SET LOCAL lock_timeout = '3s';
