@@ -357,6 +357,52 @@ upsert_log_metric a2a_rail_checkout_held \
   "A2A rail checkouts held for a human (one line per new hold; money may have moved)" \
   "$A2A_CHECKOUT_HELD_FILTER"
 
+# The purchase EVENTS job (jobs/agent_purchase_events.py -> services/payment_orchestration/purchase_events.py), a scheduler
+# job on the worker that tells an agent its purchase moved. Nothing pages for it today: every failure below is a WARNING
+# through the module logger (the bare message on stderr, as for the Reap lines above), the run still counts as ok, and its
+# counts line is a module INFO that prod drops.
+#   FAILING    a candidate read that failed (`<rail> candidate read failed`), the consent-wait read that fell back to the
+#              plain one (`a2a candidate read without the consent waits`), a purchase whose judgement raised (`detect failed
+#              purchase=`), the whole detect raising (`detect failed error_type=`), and the A2A parent heal failing (`a2a
+#              parent heal failed`). One line alone is noise (a tick is 30 s by default); the policy needs 10 in 10 minutes.
+#   ABANDONED  `hand-over failed ... now=abandoned`: the event reached its attempt ceiling and will never be sent. One line
+#              is one lost push; it pages alone. `now=released` (a retry later) is not counted.
+#   RUNNER     the scheduler runner saying this job's run blew its deadline or would not unwind (the Reap filter's shape:
+#              repr() quotes the id, hence the `.` either side). `wrapper cancelled` is a deploy landing mid-run, not a
+#              failure. APScheduler's own `Job "..." raised an exception` is NOT matched, as for the Reap poller: the
+#              cancel at every shutdown writes it too.
+APE_FAILING_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"agent_purchase_events: " AND (textPayload:" candidate read failed " OR textPayload:" candidate read without the consent waits " OR textPayload:"agent_purchase_events: detect failed " OR textPayload:" parent heal failed ")'
+APE_ABANDONED_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"agent_purchase_events: hand-over failed " AND textPayload:" now=abandoned"'
+APE_RUNNER_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload=~"scheduler job .agent_purchase_events." AND NOT textPayload:"wrapper cancelled"'
+upsert_log_metric agent_purchase_events_failing \
+  "Purchase events job: a failed candidate read, a failed judgement or detect, or a failed A2A parent heal" \
+  "$APE_FAILING_FILTER"
+upsert_log_metric agent_purchase_events_abandoned \
+  "Purchase events job: an event given up on after its last hand-over attempt (one line = one lost push)" \
+  "$APE_ABANDONED_FILTER"
+upsert_log_metric agent_purchase_events_runner \
+  "Purchase events job: the scheduler runner cancelled a run at its deadline or could not unwind it" \
+  "$APE_RUNNER_FILTER"
+
+# The A2A rail's poller (jobs/a2a_rail_purchase_poll.py -> a2a_rail_worker.run_tick). Its counts line is a WARNING but a
+# quiet tick prints nothing, so it can carry a FAILING metric only, not a "went silent" one (silence is seen by the create
+# route's stale heartbeat, which refuses new A2A purchases; nothing pages for it).
+#   FAILING    one purchase's step raised (`step failed purchase=`), a sweep or the orphan-token pass failed, the
+#              heartbeat write failed (the create route then refuses new purchases), or the runner's deadline / zombie
+#              line for this job (`wrapper cancelled` excluded, as above).
+#   MONEY      the transport's own line for an answer that carried a money-result card (services/payment_orchestration/
+#              a2a_rail.py `_done`): "nothing may act on this answer". The worker parks such a purchase for a human and
+#              the held-checkout alert pages for it when the hold is written; this one counts the ANSWER itself, so a
+#              money-shaped answer on any action, the ones no hold follows included, is seen.
+A2A_POLL_FAILING_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND ((textPayload:"a2a_rail_worker: step failed " OR textPayload=~"a2a_rail_worker: [a-z_]+ sweep failed " OR textPayload:"a2a_rail_worker: orphan token pass failed " OR textPayload:"a2a_rail_purchase_poll: heartbeat write failed ") OR (textPayload=~"scheduler job .a2a_rail_purchase_poll." AND NOT textPayload:"wrapper cancelled"))'
+A2A_MONEY_RESULT_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"a2a_rail: a money-result card came back on "'
+upsert_log_metric a2a_rail_poll_failing \
+  "A2A rail poller failures: a step that raised, a failed sweep or orphan pass, a failed heartbeat, or its run deadline" \
+  "$A2A_POLL_FAILING_FILTER"
+upsert_log_metric a2a_rail_money_result \
+  "A2A rail answers that carried a money-result card (the transport's line; nothing may act on such an answer)" \
+  "$A2A_MONEY_RESULT_FILTER"
+
 echo "== alert policies"
 # Two replies used to be read as good news, and both now ABORT where the run previously went on:
 #   * an ERROR DOCUMENT from the list. `d.get("alertPolicies", [])` over {"error": ...} is an empty
@@ -842,6 +888,39 @@ upsert_on_new_metric "prod: A2A checkout held for a human" "$(policy \
   "prod: A2A checkout held for a human" \
   "An A2A rail checkout was held for a human: the worker logged 'a2a_rail_worker: checkout held for a human' (the purchase and its hold code are in that log line). Money MAY have moved, so the worker never retries, confirms again, cancels or fails it, and the buyer's AgenPaz page says it is checking with the store until a human ends it. 1) List the held checkouts: python -m jobs.a2a_rail_operator list-held, a read-only production one-off through the one-off gate. A line that ends unconfirmed, or a purchase the list does not show: its hold may not have been written and the worker may be going on with it. Look at that purchase at once; after a card request or a card read, turn the token dial off first (A2A_RAIL_TOKEN_STEP_ENABLED on the worker). 2) Code checkout_payment_reached_declined (the provider answered payment-reached, success false, no order id): the same day, the owner asks the provider for a written statement for THIS checkout. It must name our checkout task id or our external order reference, and say that the payment was declined, that no authorization was approved or captured, and that no order exists at the merchant. It must be dated at least 1 hour after the hold. Close it within one business day of the provider's reply, and never more than 7 days after it: python -m jobs.a2a_rail_operator close-declined, preview first, then --apply with the fence the preview printed, each a production one-off with the owner's go for that purchase (the go names the purchase, the statement's reference and whether --lookup runs). A2A_RAIL_OPERATOR_CLOSE_DECLINED_ENABLED is set only in that one-off's env, never on a service. Never re-run an apply: if its result is unclear, read the row with a preview instead. 3) Any other hold code (checkout_payment_reached_unconfirmed, a setup or confirm whose answer was never seen, and the rest): do not close, fail or retry it. It needs the provider's evidence and a bound lookup (close-declined --legacy-unconfirmed), or it stays held; resolve-held refuses every payment-reached hold. 4) A late order or a reversed authorization after a close: write an incident note, and the owner contacts the merchant and the provider; nothing is written to the ledger by hand. Runbook: docs/agent_purchases_routes.md, Held A2A checkouts (operator path) and A provider-confirmed decline (close-declined)." \
   'metric.type="logging.googleapis.com/user/a2a_rail_checkout_held" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+# The purchase events job and the A2A poller (metrics above). FAILING needs 10 lines in 10 minutes (about 5 minutes of
+# ticks that all fail); every other one pages on its first line. DURATION 0s, as everywhere here: a log counter writes no
+# points between matching lines.
+upsert_on_new_metric "prod: purchase events job failing" "$(policy \
+  "prod: purchase events job failing" \
+  "The purchase events job (agent_purchase_events, worker service) logged at least 10 failures in 10 minutes: a candidate read that failed, the A2A consent-wait read falling back, a purchase whose judgement raised, or the A2A parent heal failing. While it lasts, agents are told late, or not at all, that their purchase moved: a settled purchase is told once the job recovers if that is inside its lookback (72 h by default), but a buyer-must-act moment (a card page, an approval page) is lost once its page expires. No money moves through this job and get_order still answers. Read the lines: worker service logs, textPayload containing agent_purchase_events (exception TYPES and purchase ids only). One purchase failing on every tick is also listed there by id; candidates are read oldest first, 200 per rail, so enough such rows hide every newer purchase. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_failing" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 9 600s 0s 3600s)"
+
+upsert_on_new_metric "prod: purchase event given up" "$(policy \
+  "prod: purchase event given up" \
+  "The purchase events job gave up on an event after its last hand-over attempt: the worker logged 'agent_purchase_events: hand-over failed ... now=abandoned' (the event id is in that line). That agent will never receive that push; get_order still answers for the purchase. Look at the agent's webhook destination and the delivery attempts for that event before anything else; an event is not re-sent by hand. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_abandoned" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+upsert_on_new_metric "prod: purchase events job past its deadline" "$(policy \
+  "prod: purchase events job past its deadline" \
+  "The scheduler runner cancelled a run of agent_purchase_events at its run deadline, or a cancelled run would not unwind (the runner's 'scheduler job ... agent_purchase_events' line). A deploy landing mid-run does not count. Read /__scheduler_health and the worker's lines just before it: a slow candidate read or a hanging webhook send are the usual causes. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_runner" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+upsert_on_new_metric "prod: A2A purchase poller failing" "$(policy \
+  "prod: A2A purchase poller failing" \
+  "The A2A rail's poller (a2a_rail_purchase_poll, worker service) logged a failure: a purchase's step raised (a2a_rail_worker: step failed, with the purchase id and the exception type), a sweep or the orphan-token pass failed, the heartbeat write failed (the create route then refuses new A2A purchases until it is fresh again), or the scheduler cancelled its run at the deadline. A step that raised is retried on the next tick; one that keeps raising is the same purchase in every line. Do not edit the row, and never retry a checkout by hand: a held checkout pages through its own alert. Runbook: docs/agent_purchases_routes.md." \
+  'metric.type="logging.googleapis.com/user/a2a_rail_poll_failing" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 300s 0s 3600s)"
+
+upsert_on_new_metric "prod: A2A money-result answer" "$(policy \
+  "prod: A2A money-result answer" \
+  "The A2A rail answered with a money-result card ('a2a_rail: a money-result card came back on <component>#<action>'): an answer that says money moved. Nothing acts on such an answer; the worker parks the purchase for a human, and the held-checkout alert also pages when the hold is written. Look at the worker's lines next to it for the purchase id, then follow the held-checkout runbook (list-held first). If no hold follows, the answer came on an action no hold covers: turn the token dial off first (A2A_RAIL_TOKEN_STEP_ENABLED on the worker), then ask the provider about that conversation. Runbook: docs/agent_purchases_routes.md, Held A2A checkouts (operator path)." \
+  'metric.type="logging.googleapis.com/user/a2a_rail_money_result" AND resource.type="cloud_run_revision"' \
   ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
 
 # LAST, after every other policy and retirement, on purpose: hour() in a PromQL ALERT condition was

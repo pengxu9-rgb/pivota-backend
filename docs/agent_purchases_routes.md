@@ -1082,3 +1082,18 @@ worker service** (the job runs there; the ledger flag on `web` alone does not ar
   ends the event as `handed_over` / `failed`: watch `delivery_status`, and the agent delivery log.
 - An event the sender raised on ten times is `abandoned` (kept, visible). The job can be paused and
   run on demand from the admin scheduler routes.
+
+### Alerts (prod, `infra/gcp/setup_monitoring.sh`)
+
+Log metrics on the worker's own lines; each policy's text is its runbook.
+
+| Policy | Pages on |
+|---|---|
+| `prod: purchase events job failing` | 10 lines in 10 minutes of: a failed candidate read, the consent-wait read falling back, a judgement or detect that raised, a failed A2A parent heal |
+| `prod: purchase event given up` | one `hand-over failed ... now=abandoned` (one lost push) |
+| `prod: purchase events job past its deadline` | the scheduler runner's deadline or zombie line for `agent_purchase_events` (a deploy landing mid-run does not count) |
+| `prod: A2A purchase poller failing` | one A2A step that raised, a failed sweep, orphan-token pass or heartbeat write, or the poller's deadline line |
+| `prod: A2A money-result answer` | one transport line for an answer that carried a money-result card |
+
+None of them sees a job that stopped running: the A2A poller's silence shows only as the create route's stale
+heartbeat (new A2A purchases are refused), and the events job has no "went silent" policy.
