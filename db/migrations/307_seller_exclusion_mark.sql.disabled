@@ -107,6 +107,23 @@
 -- (jobs/seller_exclusion_backmark.py) for EVERY live exclusion record: its mark pass both sets the rows the record
 -- covers and clears the rows that still carry its mark but that it no longer covers.
 --
+-- RUNBOOK: A LIFT, BY HAND. A withdrawal (a lift, an expiry) runs at READ COMMITTED: 304 refuses it at any other
+-- level. The admin route and the sweep name the level themselves; a hand-written UPDATE must too.
+--
+-- RUNBOOK: A RECORD WHOSE KEY IS WRONG OR STALE. Its key never changes (304 keeps a person's record's key, tier and
+-- merchant ids fixed, and a mark stands for what its record covers). Write a new record under the right key, with
+-- the same covered merchant ids, run its back-mark, then lift the old one and run its clear pass. A stale DOMAIN key
+-- means the old exclusion has silently stopped matching new rows: do this at once.
+--
+-- HARD STOP: A CHANGE TO A KEY FUNCTION OR TO THE UNICODE OR ICU VERSION BEHIND IT. 303's key functions are never
+-- replaced. If a key ever changes anyway (a new function and a new CHECK, or a Postgres or ICU upgrade): BEFORE it,
+-- list every record and every exclusion whose key differs between the two versions; AFTER it, in the same session,
+-- write the new records under the new key with the same merchant ids and read back that every old exclusion is
+-- matched again, BEFORE any reader uses the new key. A silently unmatched exclusion shows a seller the owner hid.
+--
+-- RUNBOOK: AFTER A glibc (libc collation) CHANGE, REINDEX the text indexes, these included, as for every text index;
+-- the keys themselves and their CHECKs do not depend on it.
+--
 -- LOCKS FOR LATER DDL. With this file applied, every catalog INSERT or UPDATE that sets a mark takes ROW SHARE on
 -- seller_admissions (the foreign key's check) and every guarded write reads seller_admission_settings and
 -- seller_admissions in the trigger. So ANY future DDL on seller_admissions or seller_admission_settings must carry
