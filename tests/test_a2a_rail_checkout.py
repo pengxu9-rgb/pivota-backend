@@ -4019,6 +4019,133 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch)
     assert "shipping_address_required" not in view.build_view({**row, "state": "quoting"})
 
 
+# ── a claim of a purchase waiting on the buyer's address is not an attempt ────────────────────────
+#
+# The shipping-address park (code 'shipping_address_required', deadline in buyer_action_expires_at) is polled every
+# POLL_SHIPPING_ADDRESS for up to SHIPPING_ADDRESS_SECONDS: far more claims than MAX_OPENED_ATTEMPTS. The claim
+# (ledger._CLAIM_SQL) does not count them while the deadline is set and still ahead, on the DB's own clock; the
+# deadline, not the cap, ends the wait. A NULL or passed deadline counts as before.
+
+
+class CountingRail(Rail):
+    """Rail that counts EVERY request the client sends (the token call included)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def handler(self, request):
+        self.calls += 1
+        return await super().handler(request)
+
+
+async def _deadline_text(pid):
+    row = await database.fetch_one(
+        "SELECT CAST(buyer_action_expires_at AS TEXT) AS d, attempts, last_error_code, state "
+        "FROM a2a_rail_purchases WHERE id = :i", {"i": pid})
+    return row["d"], int(row["attempts"]), row["last_error_code"], row["state"]
+
+
+async def _set_deadline(pid, seconds_from_now):
+    """Move the deadline on the DB's clock (None: NULL), the park code kept."""
+    if seconds_from_now is None:
+        sql, values = "UPDATE a2a_rail_purchases SET buyer_action_expires_at = NULL WHERE id = :i", {"i": pid}
+    elif IS_POSTGRES:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "now() + (CAST(:s AS INTEGER) * INTERVAL '1 second') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    else:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "datetime('now', CAST(:s AS TEXT) || ' seconds') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    await database.execute(sql, values)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_wait_outlasts_the_attempt_cap_sending_nothing_until_its_deadline_ends_it():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    deadline, attempts, code, _ = await _deadline_text(pid)
+    assert (attempts, code) == (1, worker.SHIPPING_ADDRESS_REQUIRED) and deadline is not None
+    rail = CountingRail()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 10):
+        assert await _step(rail, pid) == worker.SHIPPING_ADDRESS_REQUIRED
+        assert rail.calls == 0  # not one request, not even the token
+        # The deadline is byte-identical after every claim, and the claim was not counted.
+        assert await _deadline_text(pid) == (deadline, 1, worker.SHIPPING_ADDRESS_REQUIRED, "opened")
+    # The deadline, not the cap, ends the wait.
+    await _set_deadline(pid, -5)
+    assert await _step(rail, pid) == "expired"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_landing_after_more_claims_than_the_cap_goes_on_to_the_card_step():
+    pid = await _open_without()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 5):
+        assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    assert (await _deadline_text(pid))[1] == 1
+    assert await ledger.submit_shipping_address(pid, "agent_w", OWNER, buyer_email=EMAIL, shipping_address=ADDRESS)
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)), pid) == "method_ready"
+    _, attempts, code, state = await _deadline_text(pid)
+    assert (attempts, state) == (2, "quoting") and code != "attempts_exhausted"  # the wait cost nothing
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_without_a_deadline_counts_and_fails_at_the_cap():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    rail, claims, outcome = CountingRail(), 0, None
+    while outcome != "failed":
+        await _set_deadline(pid, None)  # the park re-arms it; take it away before every claim
+        outcome = await _step(rail, pid)
+        claims += 1
+        assert claims <= worker.MAX_OPENED_ATTEMPTS, "a NULL deadline must not exempt a claim"
+    assert claims == worker.MAX_OPENED_ATTEMPTS  # attempts 1 -> 21: the 20th counted claim ends it
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == (
+        "failed", "attempts_exhausted", worker.MAX_OPENED_ATTEMPTS + 1)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_past_its_deadline_is_counted_and_ends_on_its_next_claim():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    await _set_deadline(pid, -5)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "expired"  # never another park
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED, 2)
+    assert rail.calls == 0
+
+
+@pytest.mark.parametrize("code", ["rail_unavailable", "card_choice_required_x", None])
+async def test_any_other_opened_row_still_fails_at_the_cap_even_with_a_deadline_ahead(code):
+    pid = await _open()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET attempts = :a, last_error_code = :c WHERE id = :i",
+        {"a": worker.MAX_OPENED_ATTEMPTS, "c": code, "i": pid})
+    await _set_deadline(pid, 600)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "attempts_exhausted")
+
+
+def test_the_address_wait_exemption_names_its_deadline_both_ways():
+    """`x > now()` alone is already false for a NULL deadline, so the IS NOT NULL is a guard a later rewrite
+    (an OR, a COALESCE) could silently need: it is pinned here as written, in both dialects."""
+    for sql in (ledger._CLAIM_SQL, ledger._CLAIM_SQL_SQLITE):
+        clause = " ".join(sql.split())
+        now = "clock_timestamp()" if sql is ledger._CLAIM_SQL else "CURRENT_TIMESTAMP"
+        assert (f"OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL "
+                f"AND buyer_action_expires_at > {now})") in clause
+
+
 # ── review of dc95b4357: --apply runs its own lookup; one "done"; --lookup with --apply; held rows only ──
 
 async def _aged_hold(task=None):
