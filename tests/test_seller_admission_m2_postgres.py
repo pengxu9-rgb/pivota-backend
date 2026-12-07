@@ -178,12 +178,14 @@ def _with_options(url: str, options: str) -> str:
     return f"{url}{'&' if '?' in url else '?'}options={quote(options)}"
 
 
-def _run_runner(url: str, *args: str, role: Optional[str] = None):
+def _run_runner(url: str, *args: str, role: Optional[str] = None, destroy_marks: bool = False):
     """(exit code, printed lines, the DONE summary) of one runner invocation, bounded (see above). `role`: the
     session runs as that role (libpq `options` -c role=...), as an applying role without some grant option would."""
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
     options = _RUNNER_SESSION_OPTIONS + (f" -c role={role}" if role else "")
+    if destroy_marks:  # 307's down file refuses to drop marks unless the session says so
+        options += " -c pivota.destroy_seller_exclusion_marks=yes"
     lines: List[str] = []
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(_runner().run, list(args), out=lines.append, url=_with_options(url, options))
@@ -475,7 +477,7 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
 
     raw = private.raw()
     try:
-        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply", destroy_marks=True)
         assert code == 0, "\n".join(lines)
         by_name = {name: (mode, statements) for name, mode, statements in parts}
         _apply_part(raw, *by_name["1a-seeds-column"])
@@ -1260,7 +1262,7 @@ def test_the_runner_stops_at_a_failed_part_and_resumes_from_it(private):
     raw = private.raw()
     blocker = private.raw()
     try:
-        assert _run_runner(private.url, str(_M307_DOWN), "--apply")[0] == 0
+        assert _run_runner(private.url, str(_M307_DOWN), "--apply", destroy_marks=True)[0] == 0
         blocker.autocommit = False
         with blocker.cursor() as cur:
             cur.execute("LOCK TABLE catalog_offers IN ACCESS SHARE MODE")
@@ -1680,3 +1682,70 @@ async def test_a_real_dump_and_restore_keeps_the_marks_and_keeps_marking(pg, pri
             cur.execute(f'DROP DATABASE IF EXISTS "{name}"')
         admin.close()
         await _marking(pg, False)
+
+
+# ── the down file refuses to drop marks; the settings row is required ───────────────────────────────────────
+
+
+def _columns(raw) -> List[str]:
+    with raw.cursor() as cur:
+        cur.execute("SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' "
+                    "AND column_name = 'excluded_by_admission_id' ORDER BY 1")
+        return [r[0] for r in cur.fetchall()]
+
+
+async def test_the_down_file_refuses_while_marking_is_on_or_a_row_is_marked(pg, private):
+    """Every part refuses: with marking on, and with marking off but a row still marked. Told to destroy the marks,
+    it goes. Plain psql -f without ON_ERROR_STOP, which goes on past each refusal, drops nothing either."""
+    rid = await _record(pg)
+    await _marking(pg, True)
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    raw = private.raw()
+    try:
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
+        assert code != 0 and any("marking is on" in line for line in lines), "\n".join(lines)
+        await _marking(pg, False)
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
+        assert code != 0 and any("are marked" in line for line in lines), "\n".join(lines)
+        assert _columns(raw) == ["catalog_offers", "catalog_products", "external_product_seeds"]
+        tools = _dump_tools(int(await pg.fetch_val("SHOW server_version_num")) // 10000)
+        if tools is not None:
+            done = subprocess.run([f"{tools}/psql", "-X", "-q", "-d", private.url, "-f", str(_M307_DOWN)],
+                                  capture_output=True, text=True, timeout=120)
+            assert "307 down refused" in done.stderr, done.stderr[-1000:]
+            assert _columns(raw) == ["catalog_offers", "catalog_products", "external_product_seeds"]
+            with raw.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
+                assert cur.fetchone() == (5,), "plain psql went on past each refusal and dropped nothing"
+        code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply", destroy_marks=True)
+        assert code == 0, "\n".join(lines)
+        assert _columns(raw) == []
+    finally:
+        raw.close()
+        _apply_307(private.url)
+
+
+async def test_a_missing_settings_row_is_an_error_never_marking_off(pg, private):
+    """303's switch gone: a guarded write fails by name instead of going unmarked (in a transaction rolled back)."""
+    import psycopg2
+
+    await _record(pg)
+    keys = await _write_plan_rows(pg, _plan())
+    raw = private.raw()
+    raw.autocommit = False
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE public.seller_admission_settings DISABLE TRIGGER USER")
+            cur.execute("DELETE FROM public.seller_admission_settings")
+            for table, key in keys.items():
+                column = {"external_product_seeds": "domain"}.get(table, "source_domain")
+                cur.execute("SAVEPOINT s")
+                with pytest.raises(psycopg2.Error) as caught:
+                    cur.execute(f"UPDATE public.{table} SET {column} = {column} WHERE {_KEY[table]} = %s", (key,))
+                assert "seller_admission_settings has no row" in str(caught.value), table
+                assert caught.value.pgcode == "55000", table
+                cur.execute("ROLLBACK TO SAVEPOINT s")
+    finally:
+        raw.rollback()
+        raw.close()

@@ -342,8 +342,17 @@ $fn$;
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_seed() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+DECLARE
+    v_marking pg_catalog.bool;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
+    -- The one settings row (303's). None is an error, never "marking off": a lost switch must not stop the marks
+    -- silently.
+    SELECT st.marking INTO v_marking FROM public.seller_admission_settings st WHERE st.id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seller_admission_settings has no row: migration 303''s switch is missing, so the exclusion mark cannot be decided'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF v_marking IS NOT TRUE THEN
         RETURN NEW;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
@@ -359,8 +368,17 @@ $fn$;
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_offer() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+DECLARE
+    v_marking pg_catalog.bool;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
+    -- The one settings row (303's). None is an error, never "marking off": a lost switch must not stop the marks
+    -- silently.
+    SELECT st.marking INTO v_marking FROM public.seller_admission_settings st WHERE st.id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seller_admission_settings has no row: migration 303''s switch is missing, so the exclusion mark cannot be decided'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF v_marking IS NOT TRUE THEN
         RETURN NEW;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
@@ -376,8 +394,17 @@ $fn$;
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_product() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+DECLARE
+    v_marking pg_catalog.bool;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
+    -- The one settings row (303's). None is an error, never "marking off": a lost switch must not stop the marks
+    -- silently.
+    SELECT st.marking INTO v_marking FROM public.seller_admission_settings st WHERE st.id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seller_admission_settings has no row: migration 303''s switch is missing, so the exclusion mark cannot be decided'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF v_marking IS NOT TRUE THEN
         RETURN NEW;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
@@ -398,8 +425,17 @@ CREATE TABLE IF NOT EXISTS public.seller_exclusion_remark_queue (
 CREATE OR REPLACE FUNCTION public.seller_exclusion_enqueue_remark() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+DECLARE
+    v_marking pg_catalog.bool;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
+    -- The one settings row (303's). None is an error, never "marking off": a lost switch must not stop the marks
+    -- silently.
+    SELECT st.marking INTO v_marking FROM public.seller_admission_settings st WHERE st.id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seller_admission_settings has no row: migration 303''s switch is missing, so the exclusion mark cannot be decided'
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    IF v_marking IS NOT TRUE THEN
         RETURN NULL;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
