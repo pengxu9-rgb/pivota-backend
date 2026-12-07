@@ -69,8 +69,18 @@ The rest carries those out as a reviewed design. Numbers marked as starting valu
      - One open order at a time, enforced by a unique index.
      - Each order is at most a trial cap (starting value USD 150, for the owner to confirm at the flip).
      - A trial order over the cap is shown as a link.
-   - **`proven` comes after 3 good orders** (owner). A good order is one the rail completes with the merchant's order number, and a charged total equal to the approved total. The trial limits then lift.
-   - **`blocked` follows** a failed or mismatched order, a refund by the merchant, or a pull. Only a person lifts it, through an admin route, with a typed reason and an audit row.
+   - **`proven` comes after 3 good orders** (owner). The trial limits then lift.
+     - A good order is the rail worker's terminal success, with the merchant's order number reported and a charged total equal to the approved total.
+     - Each purchase is counted once, by its id, so a retried terminal write cannot count twice.
+   - **`blocked` follows, in any state, `proven` included:**
+     - a charged total that differs from the approved total;
+     - a dispute or chargeback;
+     - a cancel or refund by the merchant that the buyer did not ask for;
+     - a pull;
+     - in `trial`, a failed order.
+
+     Only a person lifts it, through an admin route, with a typed reason and an audit row.
+   - **A refund from a return the buyer asked for** is normal commerce. It does not block the store and does not count against it. Inside the trial, that order does not count as good.
    - **Only the rail worker's terminal states write it.** An agent's input never does.
 7. **The launch window is widened to live sellers** (owner).
    - **Agents:** the current pilot agent and our own shopping agent. Never a partner or sandbox agent.
