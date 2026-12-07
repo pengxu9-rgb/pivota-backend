@@ -211,6 +211,28 @@ async def test_another_jobs_deadline_does_not(filters, monkeypatch):
     assert lines and _counts(filters, lines) == dict.fromkeys(METRICS, 0), lines
 
 
+@pytest.mark.parametrize("job_id", ["agent_purchase_events", "a2a_rail_purchase_poll"])
+async def test_a_deploy_cancelling_a_run_in_flight_does_not_page(filters, monkeypatch, job_id):
+    """Every deploy that lands mid-run cancels the WRAPPER; the runner's zombie line then names the job and says
+    `wrapper cancelled`. That is not a failure of the job, for either filter."""
+    monkeypatch.setattr(runner, "_REGISTRY", {})
+
+    async def _running():
+        await asyncio.sleep(30)
+
+    with worker_log() as lines:
+        wrapper = asyncio.ensure_future(
+            runner.run_isolated(job_id, _running, deadline_seconds=30, cancel_grace_seconds=0.05))
+        await asyncio.sleep(0.05)
+        wrapper.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wrapper
+        await asyncio.sleep(0.15)  # past the grace: the run has unwound
+    mine = [line for line in lines if f"scheduler job '{job_id}'" in line]
+    assert mine and all("wrapper cancelled" in line for line in mine), lines
+    assert _counts(filters, lines) == dict.fromkeys(METRICS, 0), lines
+
+
 # ── the A2A poller ────────────────────────────────────────────────────────────────────────────
 
 
