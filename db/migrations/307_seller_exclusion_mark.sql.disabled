@@ -5,7 +5,7 @@
 --
 -- 307: THE EXCLUSION MARK ON STORED ROWS (ADR-033 phase 1 P3; S6 "Exclusion, in stored state"; S11; Amendment 3).
 --
--- WHAT. A nullable `excluded_by_admission_id BIGINT REFERENCES seller_admissions(id) ON DELETE RESTRICT` on
+-- WHAT. A nullable `excluded_by_admission_id BIGINT REFERENCES public.seller_admissions(id) ON DELETE RESTRICT` on
 -- external_product_seeds, catalog_offers and catalog_products: the id of the live `excluded` record that covers
 -- the row, or NULL. It is its own column, apart from the offer's single suppression_reason, so lifting an
 -- exclusion clears only this mark and a row suppressed for another reason stays suppressed. Nothing serves from
@@ -13,9 +13,9 @@
 --
 -- THE ROW'S KEY is one function per table, each handing P1's `seller_exclusion_for_row` the row's domain, brand,
 -- market and merchant id (services/seller_admission/row_keys.py is the code copy and says what each reads):
---   seller_exclusion_for_seed(domain, canonical_url, destination_url, seed_data, price_currency, seller_ref)
---   seller_exclusion_for_offer(source_domain, offer_payload, currency, product_key, merchant_id)
---   seller_exclusion_for_product(source_domain, brand, merchant_id)
+--   public.seller_exclusion_for_seed(domain, canonical_url, destination_url, seed_data, price_currency, seller_ref)
+--   public.seller_exclusion_for_offer(source_domain, offer_payload, currency, product_key, merchant_id)
+--   public.seller_exclusion_for_product(source_domain, brand, merchant_id)
 -- The seed market is `services.seed_serving.seed_row_market_sql`, frozen below and pinned by
 -- tests/test_seller_admission_row_keys.py (a change to the generated SQL fails that test): never the `market`
 -- column, which is a storage partition. The offer market comes from `currency` (region_pricing), never
@@ -98,7 +98,7 @@
 -- roles depend on these tables. Parts 5 and 7 make a missing grant fail the apply instead. The marking-off path
 -- reads only seller_admission_settings, which PUBLIC may read, so it never breaks; a role given INSERT or UPDATE on
 -- one of the three tables later still needs parts 5 and 7 run again for the marking-on path (unless PUBLIC holds
--- that INSERT or UPDATE, in which case part 5 granted the rest to PUBLIC too). seller_exclusion_grants_missing()
+-- that INSERT or UPDATE, in which case part 5 granted the rest to PUBLIC too). public.seller_exclusion_grants_missing()
 -- lists what is missing at any time; phase 1 P9's daily check is to call it. The runner prints the server's
 -- notices for each part, so a GRANT's warning is never lost.
 --
@@ -118,84 +118,95 @@
 
 -- @part 1a-seeds-column transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+ALTER TABLE public.external_product_seeds ADD COLUMN IF NOT EXISTS excluded_by_admission_id pg_catalog.int8;
 
 DO $fk$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_external_product_seeds_excluded_by_admission') THEN
-        ALTER TABLE external_product_seeds
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = 'fk_external_product_seeds_excluded_by_admission'
+                   AND conrelid = pg_catalog.to_regclass('public.external_product_seeds')) THEN
+        ALTER TABLE public.external_product_seeds
             ADD CONSTRAINT fk_external_product_seeds_excluded_by_admission
-            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES public.seller_admissions (id) ON DELETE RESTRICT NOT VALID;
     END IF;
 END
 $fk$;
 
 -- @part 1b-offers-column transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE catalog_offers ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+ALTER TABLE public.catalog_offers ADD COLUMN IF NOT EXISTS excluded_by_admission_id pg_catalog.int8;
 
 DO $fk$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_catalog_offers_excluded_by_admission') THEN
-        ALTER TABLE catalog_offers
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = 'fk_catalog_offers_excluded_by_admission'
+                   AND conrelid = pg_catalog.to_regclass('public.catalog_offers')) THEN
+        ALTER TABLE public.catalog_offers
             ADD CONSTRAINT fk_catalog_offers_excluded_by_admission
-            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES public.seller_admissions (id) ON DELETE RESTRICT NOT VALID;
     END IF;
 END
 $fk$;
 
 -- @part 1c-products-column transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS excluded_by_admission_id BIGINT;
+ALTER TABLE public.catalog_products ADD COLUMN IF NOT EXISTS excluded_by_admission_id pg_catalog.int8;
 
 DO $fk$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_catalog_products_excluded_by_admission') THEN
-        ALTER TABLE catalog_products
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = 'fk_catalog_products_excluded_by_admission'
+                   AND conrelid = pg_catalog.to_regclass('public.catalog_products')) THEN
+        ALTER TABLE public.catalog_products
             ADD CONSTRAINT fk_catalog_products_excluded_by_admission
-            FOREIGN KEY (excluded_by_admission_id) REFERENCES seller_admissions (id) ON DELETE RESTRICT NOT VALID;
+            FOREIGN KEY (excluded_by_admission_id) REFERENCES public.seller_admissions (id) ON DELETE RESTRICT NOT VALID;
     END IF;
 END
 $fk$;
 
 -- @part 2a-seeds-validate transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE external_product_seeds VALIDATE CONSTRAINT fk_external_product_seeds_excluded_by_admission;
+ALTER TABLE public.external_product_seeds VALIDATE CONSTRAINT fk_external_product_seeds_excluded_by_admission;
 
 -- @part 2b-offers-validate transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE catalog_offers VALIDATE CONSTRAINT fk_catalog_offers_excluded_by_admission;
+ALTER TABLE public.catalog_offers VALIDATE CONSTRAINT fk_catalog_offers_excluded_by_admission;
 
 -- @part 2c-products-validate transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-ALTER TABLE catalog_products VALIDATE CONSTRAINT fk_catalog_products_excluded_by_admission;
+ALTER TABLE public.catalog_products VALIDATE CONSTRAINT fk_catalog_products_excluded_by_admission;
 
 -- @part 3a-seeds-index autocommit
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_external_product_seeds_excluded_by_admission
-    ON external_product_seeds (excluded_by_admission_id)
+    ON public.external_product_seeds (excluded_by_admission_id)
     WHERE excluded_by_admission_id IS NOT NULL;
 
 -- @part 3b-offers-index autocommit
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_offers_excluded_by_admission
-    ON catalog_offers (excluded_by_admission_id)
+    ON public.catalog_offers (excluded_by_admission_id)
     WHERE excluded_by_admission_id IS NOT NULL;
 
 -- @part 3c-products-index autocommit
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_catalog_products_excluded_by_admission
-    ON catalog_products (excluded_by_admission_id)
+    ON public.catalog_products (excluded_by_admission_id)
     WHERE excluded_by_admission_id IS NOT NULL;
 
 -- @part 4-functions transaction
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 -- The row's domain key: the first candidate whose registrable domain exists and is not an affiliate network's
 -- tracking host. row_keys.row_domain_key is the code copy.
-CREATE OR REPLACE FUNCTION seller_exclusion_domain_key(p_candidates text[]) RETURNS text
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_domain_key(p_candidates pg_catalog.text[]) RETURNS pg_catalog.text
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     affiliate_hosts CONSTANT text[] :=
         -- affiliate hosts set:begin (services.outbound_warm_handoff.AFFILIATE_HOST_SUFFIXES)
@@ -213,7 +224,7 @@ BEGIN
     END IF;
     FOREACH candidate IN ARRAY p_candidates LOOP
         IF candidate IS NOT NULL THEN
-            k := seller_registrable_domain(candidate);
+            k := public.seller_registrable_domain(candidate);
             IF k IS NOT NULL AND NOT (k = ANY (affiliate_hosts)) THEN
                 RETURN k;
             END IF;
@@ -225,8 +236,9 @@ $fn$;
 
 -- A seed's brand: the first non-empty STRING among these seed_data paths, the order the backend serves a seed
 -- product's brand in (routes/agent_api._build_external_seed_product). row_keys.seed_row_brand is the code copy.
-CREATE OR REPLACE FUNCTION seller_exclusion_seed_brand(p_seed_data jsonb) RETURNS text
-LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_seed_brand(p_seed_data pg_catalog.jsonb) RETURNS pg_catalog.text
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     path text;
     v jsonb;
@@ -251,8 +263,9 @@ $fn$;
 -- A seed's market: the market its own currency prices, never its `market` partition. The expression between the
 -- markers is services.seed_serving.seed_row_market_sql('s') as generated, frozen; the pin test fails when the
 -- generator's output changes, and then this function is replaced in a new migration.
-CREATE OR REPLACE FUNCTION seller_exclusion_seed_market(p_price_currency text, p_seed_data jsonb) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_seed_market(p_price_currency pg_catalog.text, p_seed_data pg_catalog.jsonb) RETURNS pg_catalog.text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT
         -- seed market sql:begin
         (CASE (CASE WHEN nullif(upper(trim(s.price_currency)), '') IS NULL THEN nullif(upper(trim(s.seed_data#>>'{snapshot,price_currency}')), '') ELSE (CASE coalesce(nullif(upper(trim(s.seed_data#>>'{snapshot,price_currency}')), ''), '') WHEN nullif(upper(trim(s.price_currency)), '') THEN nullif(upper(trim(s.price_currency)), '') WHEN '' THEN (CASE WHEN s.seed_data IS NULL OR (jsonb_typeof(s.seed_data) IN ('object', 'null') AND (s.seed_data->'snapshot' IS NULL OR jsonb_typeof(s.seed_data->'snapshot') IN ('object', 'null'))) THEN nullif(upper(trim(s.price_currency)), '') END) END) END) WHEN 'USD' THEN 'US' WHEN 'GBP' THEN 'GB' WHEN 'SEK' THEN 'SE' WHEN 'KRW' THEN 'KR' WHEN 'HKD' THEN 'HK' WHEN 'SGD' THEN 'SG' WHEN 'CAD' THEN 'CA' ELSE NULL END)
@@ -262,8 +275,9 @@ $fn$;
 
 -- An offer's market: the one market its currency prices (region_pricing.market_for_pricing_currency), never
 -- catalog_offers.market. Between the markers: row_keys.offer_market_sql('p_currency'), frozen and pinned.
-CREATE OR REPLACE FUNCTION seller_exclusion_offer_market(p_currency text) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_offer_market(p_currency pg_catalog.text) RETURNS pg_catalog.text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT
         -- offer market sql:begin
         (CASE nullif(upper(trim(p_currency)), '') WHEN 'USD' THEN 'US' WHEN 'GBP' THEN 'GB' WHEN 'JPY' THEN 'JP' WHEN 'AUD' THEN 'AU' WHEN 'SEK' THEN 'SE' WHEN 'KRW' THEN 'KR' WHEN 'HKD' THEN 'HK' WHEN 'SGD' THEN 'SG' WHEN 'CAD' THEN 'CA' ELSE NULL END)
@@ -271,110 +285,128 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
 $fn$;
 
 -- An offer's address in its payload, when the payload states one as a string.
-CREATE OR REPLACE FUNCTION seller_exclusion_offer_payload_url(p_offer_payload jsonb) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_offer_payload_url(p_offer_payload pg_catalog.jsonb) RETURNS pg_catalog.text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     SELECT CASE WHEN jsonb_typeof(p_offer_payload -> 'destination_url') = 'string'
                 THEN p_offer_payload ->> 'destination_url' END
 $fn$;
 
 -- ── the row functions: the live `excluded` record covering a row, or NULL ────────────────────────────────────
-CREATE OR REPLACE FUNCTION seller_exclusion_for_seed(
-    p_domain text, p_canonical_url text, p_destination_url text, p_seed_data jsonb, p_price_currency text,
-    p_seller_ref text
-) RETURNS bigint
-LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
-    SELECT seller_exclusion_for_row(
-        seller_exclusion_domain_key(ARRAY[p_domain, p_canonical_url, p_destination_url]),
-        seller_exclusion_seed_brand(p_seed_data),
-        seller_exclusion_seed_market(p_price_currency, p_seed_data),
+CREATE OR REPLACE FUNCTION public.seller_exclusion_for_seed(
+    p_domain pg_catalog.text,
+    p_canonical_url pg_catalog.text,
+    p_destination_url pg_catalog.text,
+    p_seed_data pg_catalog.jsonb,
+    p_price_currency pg_catalog.text,
+    p_seller_ref pg_catalog.text
+) RETURNS pg_catalog.int8
+LANGUAGE sql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT public.seller_exclusion_for_row(
+        public.seller_exclusion_domain_key(ARRAY[p_domain, p_canonical_url, p_destination_url]),
+        public.seller_exclusion_seed_brand(p_seed_data),
+        public.seller_exclusion_seed_market(p_price_currency, p_seed_data),
         nullif(btrim(p_seller_ref), '')
     )
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_exclusion_for_offer(
-    p_source_domain text, p_offer_payload jsonb, p_currency text, p_product_key text, p_merchant_id text
-) RETURNS bigint
-LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
-    SELECT seller_exclusion_for_row(
-        seller_exclusion_domain_key(ARRAY[p_source_domain, seller_exclusion_offer_payload_url(p_offer_payload)]),
-        (SELECT p.brand FROM catalog_products p WHERE p.product_key = p_product_key),
-        seller_exclusion_offer_market(p_currency),
+CREATE OR REPLACE FUNCTION public.seller_exclusion_for_offer(
+    p_source_domain pg_catalog.text,
+    p_offer_payload pg_catalog.jsonb,
+    p_currency pg_catalog.text,
+    p_product_key pg_catalog.text,
+    p_merchant_id pg_catalog.text
+) RETURNS pg_catalog.int8
+LANGUAGE sql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT public.seller_exclusion_for_row(
+        public.seller_exclusion_domain_key(ARRAY[p_source_domain, public.seller_exclusion_offer_payload_url(p_offer_payload)]),
+        (SELECT p.brand FROM public.catalog_products p WHERE p.product_key = p_product_key),
+        public.seller_exclusion_offer_market(p_currency),
         p_merchant_id
     )
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_exclusion_for_product(
-    p_source_domain text, p_brand text, p_merchant_id text
-) RETURNS bigint
-LANGUAGE sql STABLE PARALLEL SAFE AS $fn$
-    SELECT seller_exclusion_for_row(seller_exclusion_domain_key(ARRAY[p_source_domain]), p_brand, NULL, p_merchant_id)
+CREATE OR REPLACE FUNCTION public.seller_exclusion_for_product(
+    p_source_domain pg_catalog.text,
+    p_brand pg_catalog.text,
+    p_merchant_id pg_catalog.text
+) RETURNS pg_catalog.int8
+LANGUAGE sql STABLE PARALLEL SAFE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT public.seller_exclusion_for_row(public.seller_exclusion_domain_key(ARRAY[p_source_domain]), p_brand, NULL, p_merchant_id)
 $fn$;
 
 -- ── the trigger bodies ────────────────────────────────────────────────────────────────────────────────────────
-CREATE OR REPLACE FUNCTION seller_exclusion_mark_seed() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_seed() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
         RETURN NEW;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
         NEW.excluded_by_admission_id := NULL;
         RETURN NEW;
     END IF;
-    NEW.excluded_by_admission_id := seller_exclusion_for_seed(
+    NEW.excluded_by_admission_id := public.seller_exclusion_for_seed(
         NEW.domain, NEW.canonical_url, NEW.destination_url, NEW.seed_data, NEW.price_currency, NEW.seller_ref);
     RETURN NEW;
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_exclusion_mark_offer() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_offer() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
         RETURN NEW;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
         NEW.excluded_by_admission_id := NULL;
         RETURN NEW;
     END IF;
-    NEW.excluded_by_admission_id := seller_exclusion_for_offer(
+    NEW.excluded_by_admission_id := public.seller_exclusion_for_offer(
         NEW.source_domain, NEW.offer_payload, NEW.currency, NEW.product_key, NEW.merchant_id);
     RETURN NEW;
 END;
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_exclusion_mark_product() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_product() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
         RETURN NEW;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
         NEW.excluded_by_admission_id := NULL;
         RETURN NEW;
     END IF;
-    NEW.excluded_by_admission_id := seller_exclusion_for_product(NEW.source_domain, NEW.brand, NEW.merchant_id);
+    NEW.excluded_by_admission_id := public.seller_exclusion_for_product(NEW.source_domain, NEW.brand, NEW.merchant_id);
     RETURN NEW;
 END;
 $fn$;
 
 -- ── the brand re-mark queue ───────────────────────────────────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS seller_exclusion_remark_queue (
-    product_key TEXT PRIMARY KEY,
-    enqueued_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+CREATE TABLE IF NOT EXISTS public.seller_exclusion_remark_queue (
+    product_key pg_catalog.text PRIMARY KEY,
+    enqueued_at pg_catalog.timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE OR REPLACE FUNCTION seller_exclusion_enqueue_remark() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_enqueue_remark() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM seller_admission_settings WHERE id AND marking) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id AND marking) THEN
         RETURN NULL;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admissions WHERE tier = 'excluded' AND withdrawn_at IS NULL) THEN
         RETURN NULL;
     END IF;
     -- A key enqueued again moves its time, so a drain that read the older time does not remove it.
-    INSERT INTO seller_exclusion_remark_queue (product_key, enqueued_at)
+    INSERT INTO public.seller_exclusion_remark_queue (product_key, enqueued_at)
     VALUES (NEW.product_key, clock_timestamp())
     ON CONFLICT (product_key) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at;
     RETURN NULL;
@@ -382,18 +414,18 @@ END;
 $fn$;
 
 -- ── the back-mark checkpoint: one row per (record, pass, table) ───────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS seller_exclusion_backmark_runs (
-    admission_id BIGINT NOT NULL REFERENCES seller_admissions (id) ON DELETE RESTRICT,
-    pass TEXT NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_pass CHECK (pass IN ('mark', 'clear')),
-    table_name TEXT NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_table CHECK (table_name IN (
+CREATE TABLE IF NOT EXISTS public.seller_exclusion_backmark_runs (
+    admission_id pg_catalog.int8 NOT NULL REFERENCES public.seller_admissions (id) ON DELETE RESTRICT,
+    pass pg_catalog.text NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_pass CHECK (pass IN ('mark', 'clear')),
+    table_name pg_catalog.text NOT NULL CONSTRAINT ck_seller_exclusion_backmark_runs_table CHECK (table_name IN (
         'external_product_seeds', 'catalog_offers', 'catalog_products')),
-    last_key TEXT NOT NULL DEFAULT '',
-    rows_scanned BIGINT NOT NULL DEFAULT 0,
-    rows_changed BIGINT NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'running'
+    last_key pg_catalog.text NOT NULL DEFAULT '',
+    rows_scanned pg_catalog.int8 NOT NULL DEFAULT 0,
+    rows_changed pg_catalog.int8 NOT NULL DEFAULT 0,
+    status pg_catalog.text NOT NULL DEFAULT 'running'
         CONSTRAINT ck_seller_exclusion_backmark_runs_status CHECK (status IN ('running', 'done', 'held_over_cap')),
-    started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at pg_catalog.timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at pg_catalog.timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (admission_id, pass, table_name)
 );
 
@@ -413,33 +445,35 @@ CREATE TABLE IF NOT EXISTS seller_exclusion_backmark_runs (
 -- enqueue is INSERT ... ON CONFLICT DO UPDATE); a catalog_offers writer also SELECT on catalog_products (an offer's
 -- brand is its product's). Where PUBLIC itself holds INSERT or UPDATE on one of the tables (table- or
 -- column-level), PUBLIC must hold the same objects, so a role created later is covered too: role_name 'PUBLIC'.
-CREATE OR REPLACE FUNCTION seller_exclusion_public_holds(p_table text, p_privileges text[]) RETURNS boolean
-LANGUAGE sql STABLE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_public_holds(p_table pg_catalog.text, p_privileges pg_catalog.text[]) RETURNS pg_catalog.bool
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     -- A NULL ACL is the owner's default, which grants PUBLIC nothing on a table.
     SELECT EXISTS (
         SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-        WHERE c.oid = to_regclass(p_table) AND c.relacl IS NOT NULL
+        WHERE c.oid = pg_catalog.to_regclass('public.' || p_table) AND c.relacl IS NOT NULL
           AND a.grantee = 0 AND a.privilege_type = ANY (p_privileges))
     OR EXISTS (
         SELECT 1 FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
-        WHERE att.attrelid = to_regclass(p_table) AND att.attnum > 0 AND NOT att.attisdropped
+        WHERE att.attrelid = pg_catalog.to_regclass('public.' || p_table) AND att.attnum > 0 AND NOT att.attisdropped
           AND att.attacl IS NOT NULL AND a.grantee = 0 AND a.privilege_type = ANY (p_privileges))
 $fn$;
 
-CREATE OR REPLACE FUNCTION seller_exclusion_grants_missing()
-RETURNS TABLE (role_name text, object_name text, privilege text)
-LANGUAGE sql STABLE AS $fn$
+CREATE OR REPLACE FUNCTION public.seller_exclusion_grants_missing() RETURNS TABLE (role_name pg_catalog.text, object_name pg_catalog.text, privilege pg_catalog.text)
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
     WITH writers AS (
         SELECT r.oid, CAST(r.rolname AS text) AS role_name, w.t AS table_name
         FROM pg_roles r
         CROSS JOIN unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS w(t)
         WHERE r.rolname NOT LIKE 'pg\_%' AND NOT r.rolsuper
-          AND (has_any_column_privilege(r.oid, w.t, 'INSERT') OR has_any_column_privilege(r.oid, w.t, 'UPDATE'))
+          AND (has_any_column_privilege(r.oid, 'public.' || w.t, 'INSERT')
+               OR has_any_column_privilege(r.oid, 'public.' || w.t, 'UPDATE'))
     ),
     public_writers AS (
         SELECT w.t AS table_name
         FROM unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS w(t)
-        WHERE seller_exclusion_public_holds(w.t, ARRAY['INSERT', 'UPDATE'])
+        WHERE public.seller_exclusion_public_holds(w.t, ARRAY['INSERT', 'UPDATE'])
     ),
     needs(object_name, privilege, for_table) AS (
         VALUES ('seller_admissions', 'SELECT', '*'),
@@ -451,34 +485,35 @@ LANGUAGE sql STABLE AS $fn$
     )
     SELECT DISTINCT w.role_name, n.object_name, n.privilege
     FROM writers w JOIN needs n ON n.for_table IN ('*', w.table_name)
-    WHERE NOT has_table_privilege(w.oid, n.object_name, n.privilege)
+    WHERE NOT has_table_privilege(w.oid, 'public.' || n.object_name, n.privilege)
     UNION
     SELECT DISTINCT 'PUBLIC', n.object_name, n.privilege
     FROM public_writers p JOIN needs n ON n.for_table IN ('*', p.table_name)
-    WHERE NOT seller_exclusion_public_holds(n.object_name, ARRAY[n.privilege])
+    WHERE NOT public.seller_exclusion_public_holds(n.object_name, ARRAY[n.privilege])
     ORDER BY 1, 2, 3
 $fn$;
 
 -- @part 5-grants transaction
 -- THE TRIGGERS RUN AS THE ROLE THAT WRITES THE ROW (they are not SECURITY DEFINER; the header says why), so every
--- writer of the three tables needs what the trigger bodies read and write: seller_exclusion_grants_missing() lists
+-- writer of the three tables needs what the trigger bodies read and write: public.seller_exclusion_grants_missing() lists
 -- what is missing and this part grants each row of it. seller_admission_settings is granted to PUBLIC first: a
 -- one-row switch with nothing secret, so the marking-off path never breaks for a role created later. This part
 -- ENDS BY REFUSING when anything is still missing (a GRANT the applying role holds no grant option for only
 -- WARNS): it then fails, and part 6 never creates a trigger that would break that writer. Part 7 checks again.
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
-GRANT SELECT ON seller_admission_settings TO PUBLIC;
+GRANT SELECT ON public.seller_admission_settings TO PUBLIC;
 
 DO $grants$
 DECLARE
     r record;
 BEGIN
-    FOR r IN SELECT * FROM seller_exclusion_grants_missing() LOOP
+    FOR r IN SELECT * FROM public.seller_exclusion_grants_missing() LOOP
         IF r.role_name = 'PUBLIC' THEN
-            EXECUTE format('GRANT %s ON %I TO PUBLIC', r.privilege, r.object_name);
+            EXECUTE format('GRANT %s ON public.%I TO PUBLIC', r.privilege, r.object_name);
         ELSE
-            EXECUTE format('GRANT %s ON %I TO %I', r.privilege, r.object_name, r.role_name);
+            EXECUTE format('GRANT %s ON public.%I TO %I', r.privilege, r.object_name, r.role_name);
         END IF;
     END LOOP;
 END
@@ -489,7 +524,7 @@ DECLARE
     v_missing text;
 BEGIN
     SELECT string_agg(format('%s needs %s on %s', role_name, privilege, object_name), '; ') INTO v_missing
-    FROM seller_exclusion_grants_missing();
+    FROM public.seller_exclusion_grants_missing();
     IF v_missing IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 part 5: the trigger''s grants could not all be given (the applying role needs the grant option): %', v_missing;
     END IF;
@@ -498,6 +533,7 @@ $check$;
 
 -- @part 6-triggers transaction
 SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 
 -- 304's record rules first (see "the record's rules are 304's"): no trigger is created without them.
 DO $rules$
@@ -514,41 +550,42 @@ BEGIN
 END
 $rules$;
 
-DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON external_product_seeds;
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON public.external_product_seeds;
 CREATE TRIGGER zz_seller_exclusion_mark
     BEFORE INSERT OR UPDATE OF domain, canonical_url, destination_url, seed_data, price_currency, seller_ref,
         excluded_by_admission_id
-    ON external_product_seeds
-    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_seed();
+    ON public.external_product_seeds
+    FOR EACH ROW EXECUTE FUNCTION public.seller_exclusion_mark_seed();
 
-DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_offers;
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON public.catalog_offers;
 CREATE TRIGGER zz_seller_exclusion_mark
     BEFORE INSERT OR UPDATE OF source_domain, offer_payload, currency, product_key, merchant_id,
         excluded_by_admission_id
-    ON catalog_offers
-    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_offer();
+    ON public.catalog_offers
+    FOR EACH ROW EXECUTE FUNCTION public.seller_exclusion_mark_offer();
 
-DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON catalog_products;
+DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON public.catalog_products;
 CREATE TRIGGER zz_seller_exclusion_mark
     BEFORE INSERT OR UPDATE OF source_domain, brand, merchant_id, excluded_by_admission_id
-    ON catalog_products
-    FOR EACH ROW EXECUTE FUNCTION seller_exclusion_mark_product();
+    ON public.catalog_products
+    FOR EACH ROW EXECUTE FUNCTION public.seller_exclusion_mark_product();
 
-DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON catalog_products;
+DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON public.catalog_products;
 CREATE TRIGGER zz_seller_exclusion_remark_enqueue
-    AFTER UPDATE OF brand ON catalog_products
+    AFTER UPDATE OF brand ON public.catalog_products
     FOR EACH ROW
     WHEN (OLD.brand IS DISTINCT FROM NEW.brand)
-    EXECUTE FUNCTION seller_exclusion_enqueue_remark();
+    EXECUTE FUNCTION public.seller_exclusion_enqueue_remark();
 
-DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue_insert ON catalog_products;
+DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue_insert ON public.catalog_products;
 CREATE TRIGGER zz_seller_exclusion_remark_enqueue_insert
-    AFTER INSERT ON catalog_products
+    AFTER INSERT ON public.catalog_products
     FOR EACH ROW
-    EXECUTE FUNCTION seller_exclusion_enqueue_remark();
+    EXECUTE FUNCTION public.seller_exclusion_enqueue_remark();
 
 
 -- @part 7-verify transaction
+SET LOCAL search_path = pg_catalog, public, pg_temp;
 -- The apply is complete only when this passes: 304's record rules in force, the three indexes valid, the three
 -- foreign keys validated, and every role that writes one of the three tables holding the grants of part 5. It changes nothing; it RAISEs.
 -- Rerun parts 5 and 7 (scripts/ops/apply_parted_migration.py --only 5-grants --only 7-verify) whenever a new role
@@ -573,20 +610,21 @@ BEGIN
     SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
     FROM unnest(ARRAY['ix_external_product_seeds_excluded_by_admission', 'ix_catalog_offers_excluded_by_admission',
                       'ix_catalog_products_excluded_by_admission']) AS name
-    WHERE NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-                      WHERE c.relname = name AND i.indisvalid);
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+                      WHERE c.relname = name AND c.relnamespace = pg_catalog.to_regnamespace('public') AND i.indisvalid);
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 is not complete: index missing or not valid: % (drop the invalid index without blocking writers, then rerun its part 3)', v_bad;
     END IF;
     SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
     FROM unnest(ARRAY['fk_external_product_seeds_excluded_by_admission', 'fk_catalog_offers_excluded_by_admission',
                       'fk_catalog_products_excluded_by_admission']) AS name
-    WHERE NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = name AND convalidated);
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = name AND convalidated
+                      AND connamespace = pg_catalog.to_regnamespace('public'));
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 is not complete: foreign key missing or not validated: % (rerun its VALIDATE part)', v_bad;
     END IF;
     SELECT string_agg(format('%s needs %s on %s', role_name, privilege, object_name), '; ') INTO v_bad
-    FROM seller_exclusion_grants_missing();
+    FROM public.seller_exclusion_grants_missing();
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 is not complete: writers of the marked tables lack the trigger''s grants: % (rerun part 5-grants)', v_bad;
     END IF;

@@ -196,3 +196,20 @@ def test_the_check_reads_code_only():
     """An unqualified name in a comment, or inside a literal, is not a problem."""
     body = "    RETURN nullif(t, '');"
     assert _problems(_SQL.replace(body, "    -- FROM seller_admissions a, seller_brand_key(x)\n" + body, 1)) == []
+
+
+_M307 = (_REPO / "db/migrations/307_seller_exclusion_mark.sql.disabled").read_text("utf-8")
+
+
+def test_every_307_function_is_written_public_and_pinned():
+    """A first line for migration 307 too: each function it makes is named public.* and carries the three settings.
+    What the database made of it is asserted from its catalogue in tests/test_seller_admission_m2_postgres.py."""
+    made = re.findall(r"CREATE OR REPLACE FUNCTION\s+([\w.]+)\s*\(", _M307)
+    assert len(made) == 14 and all(name.startswith("public.seller_exclusion_") for name in made), made
+    headers = re.findall(r"CREATE OR REPLACE FUNCTION\s+public\.\w+\s*\((?:[^()]|\([^()]*\))*\)[^$]*?AS \$fn\$", _M307)
+    assert len(headers) == 14
+    for header in headers:
+        assert _PIN in header, header.splitlines()[0]
+    for statement in re.findall(r"(?m)^(?:ALTER TABLE|CREATE TABLE IF NOT EXISTS|DROP TRIGGER IF EXISTS \w+ ON|"
+                                r"GRANT SELECT ON)\s+([\w.]+)", _M307):
+        assert statement.startswith("public."), statement

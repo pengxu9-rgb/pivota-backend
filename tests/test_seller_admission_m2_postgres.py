@@ -41,8 +41,11 @@ import json
 import os
 import pkgutil
 import re
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -1556,3 +1559,124 @@ async def test_timing_of_real_writes_with_and_without_the_trigger(pg, private):
     # A generous bound: the dial-off path is one primary-key read per row.
     for shape, base in medians["no_trigger"].items():
         assert medians["marking_off"][shape] < base * 1.5 + 0.5, (shape, medians)
+
+
+# ── qualified names: a writer's path, temp tables, a real dump and restore ──────────────────────────────────
+
+
+_PINNED = ["search_path=pg_catalog, public, pg_temp", "standard_conforming_strings=on", "row_security=off"]
+
+
+async def test_every_307_function_is_public_and_pinned(pg):
+    """The catalogue, not the file's text: every function 307 makes is in public and carries the three settings, so a
+    body is never resolved by the caller's path, never reads its literals under the caller's quoting, and never sees a
+    row-security filter."""
+    rows = await pg.fetch_all(
+        "SELECT p.proname, n.nspname, p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE p.proname LIKE 'seller_exclusion%' AND p.proname <> 'seller_exclusion_for_row' ORDER BY 1")
+    assert len(rows) == 14, [r["proname"] for r in rows]
+    for r in rows:
+        assert r["nspname"] == "public", r["proname"]
+        assert list(r["proconfig"] or []) == _PINNED, r["proname"]
+    triggers = await pg.fetch_all(
+        "SELECT t.tgname, n.nspname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid "
+        "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE t.tgname LIKE 'zz_seller_exclusion%'")
+    assert len(triggers) == 5 and {r["nspname"] for r in triggers} == {"public"}
+
+
+async def test_a_writer_with_its_own_path_and_temp_tables_gets_the_same_mark(pg):
+    """A session whose temp tables are named like 303's (and come first on its path) still has its rows judged against
+    the real record and the real switch: the decoys say marking is off and no exclusion exists."""
+    rid = await _record(pg)
+    await _marking(pg, True)
+    async with pg.transaction():
+        await pg.execute("CREATE TEMP TABLE seller_admissions (id int8, tier text, withdrawn_at timestamptz, "
+                         "selling_domain text, brand_key text, market text, covered_merchant_ids text[]) "
+                         "ON COMMIT DROP")
+        await pg.execute("CREATE TEMP TABLE seller_admission_settings (id boolean, marking boolean) ON COMMIT DROP")
+        await pg.execute("INSERT INTO pg_temp.seller_admission_settings VALUES (true, false)")
+        await pg.execute("SET LOCAL search_path = pg_temp, public")
+        keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    await _marking(pg, False)
+
+
+def _dump_tools(major: int) -> Optional[str]:
+    which = shutil.which("pg_dump")
+    for d in ([os.environ["PG_BIN_DIR"]] if os.environ.get("PG_BIN_DIR") else []) + [
+            f"/usr/lib/postgresql/{major}/bin", f"/opt/homebrew/opt/postgresql@{major}/bin",
+            f"/usr/local/opt/postgresql@{major}/bin"] + ([os.path.dirname(which)] if which else []):
+        tools = [os.path.join(d, t) for t in ("pg_dump", "pg_restore", "psql")]
+        if all(os.path.exists(t) for t in tools) and f"(PostgreSQL) {major}." in subprocess.run(
+                [tools[0], "--version"], capture_output=True, text=True, timeout=10).stdout:
+            return d
+    return None
+
+
+@pytest.mark.parametrize("fmt", ["custom", "plain"])
+async def test_a_real_dump_and_restore_keeps_the_marks_and_keeps_marking(pg, private, fmt):
+    """pg_dump of the database with 303, 304 and 307 applied and rows marked, restored into an empty one: the rows keep
+    their marks, the functions their pins, the triggers their state, and a new row in the restored database is
+    marked by the restored functions (pg_restore runs the bodies under an empty search_path)."""
+    import psycopg2
+    from urllib.parse import urlsplit, urlunsplit
+
+    tools = _dump_tools(int(await pg.fetch_val("SHOW server_version_num")) // 10000)
+    if tools is None:
+        pytest.skip("needs pg_dump, pg_restore and psql of the server's major version (PG_BIN_DIR)")
+    rid = await _record(pg)
+    await _marking(pg, True)
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    name = f"seller_adm_m2_restore_{fmt}_{os.getpid()}_test"
+    url = urlunsplit(urlsplit(private.url)._replace(path=f"/{name}"))
+    admin = psycopg2.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    admin.autocommit = True
+    dump = Path(tempfile.mkdtemp()) / f"m2.{fmt}"
+    try:
+        with admin.cursor() as cur:
+            cur.execute(f'DROP DATABASE IF EXISTS "{name}"')
+            cur.execute(f'CREATE DATABASE "{name}" TEMPLATE template0 ENCODING \'UTF8\'')
+        flag = "-Fc" if fmt == "custom" else "-Fp"
+        done = subprocess.run([f"{tools}/pg_dump", flag, "--no-owner", "-f", str(dump), private.url],
+                              capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done.stderr[-2000:]
+        if fmt == "custom":
+            done = subprocess.run([f"{tools}/pg_restore", "--no-owner", "--exit-on-error", "-d", url, str(dump)],
+                                  capture_output=True, text=True, timeout=300)
+        else:
+            done = subprocess.run([f"{tools}/psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", url, "-f", str(dump)],
+                                  capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done.stderr[-2000:]
+        conn = psycopg2.connect(url)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                for table, key in keys.items():
+                    cur.execute(f"SELECT excluded_by_admission_id FROM public.{table} WHERE {_KEY[table]} = %s",
+                                (key,))
+                    assert cur.fetchone() == (rid,), table
+                cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%%' "
+                            "AND proname <> 'seller_exclusion_for_row' AND proconfig = %s", (_PINNED,))
+                assert cur.fetchone() == (14,)
+                cur.execute("SELECT tgname, tgenabled FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%%' "
+                            "ORDER BY 1, 2")
+                assert {r[1] for r in cur.fetchall()} == {"O"}
+        finally:
+            conn.close()
+        from databases import Database
+
+        restored = Database(url)
+        await restored.connect()
+        try:
+            fresh = await _write_plan_rows(restored, _plan())
+            assert await _marks(restored, fresh) == {t: rid for t in fresh}
+        finally:
+            await restored.disconnect()
+    finally:
+        with admin.cursor() as cur:
+            cur.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s "
+                        "AND pid <> pg_backend_pid()", (name,))
+            cur.execute(f'DROP DATABASE IF EXISTS "{name}"')
+        admin.close()
+        await _marking(pg, False)
