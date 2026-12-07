@@ -848,7 +848,7 @@ async def test_every_statement_of_the_program_runs_on_the_real_schema(db):
     for table in P.held_tables(schema):
         if P.seed_sql(table, schema):
             await db.fetch(P.seed_sql(table, schema))
-    links = [link for link in P.links() if link.child in schema and link.parent in schema]
+    links = [link for link in P.links_in(schema) if link.parent in schema]
     assert len(links) > 50
     for link in links:
         await db.fetch(P.step_sql(link, True), "(0,1) (0,2)")

@@ -376,6 +376,9 @@ ROW_HOLDS: Dict[str, RowHold] = {
     "checkout_sessions": RowHold(
         "(" + _not_over() + " AND (payment_token IS NOT NULL OR COALESCE(status, '') NOT IN "
         "('created', 'not_ready_for_payment', 'ready_for_payment')))", "status", _STARTED),
+    # Written by a session store outside this repo: its words are not known here, so any word that is not a known
+    # end of a payment holds the row.
+    "ucp_checkout_sessions": RowHold("(" + _not_over() + ")", "status", _STARTED),
     "readiness_checkout_sessions": RowHold(
         "(" + _not_over("status", "('order_created', 'state_synced', 'canceled', 'cancelled', 'expired', 'failed')")
         + ")", "status", _STARTED),
@@ -450,6 +453,7 @@ _LINKS = (
     Link("webhook_outbox", ("checkout_session_id",), "checkout_sessions", ("id",)),
     Link("webhook_outbox", ("checkout_session_id",), "acp_checkout_sessions", ("id",)),
     Link("readiness_order_sync_events", ("checkout_id",), "readiness_checkout_sessions", ("checkout_id",), up=False),
+    Link("ucp_order_webhook_deliveries", ("checkout_id",), "ucp_checkout_sessions", ("id",), up=False),
     Link("service_booking_notifications_outbox", ("booking_id",), "service_bookings", ("booking_id",), up=False),
     Link("shop_checkouts", ("link_id",), "shop_account_links", ("link_id",), down=False),
 )
@@ -471,6 +475,19 @@ def links() -> Tuple[Link, ...]:
                     for t, columns in sorted(REGISTRY.items())
                     if column in columns and t != parent and t not in whole and (t, (column,), parent) not in written)
     return tuple(link for link in _LINKS + generic if link.child not in whole and link.parent not in whole)
+
+
+#: GENERIC columns that one known schema has and another does not (staging has these, the repo's does not). Where a
+#: database lacks one, no row of it names that parent, so its link is not followed and the column is not missing.
+#: Every other column a link reads stays a stop when it is missing: it may have been renamed.
+ONLY_IN_SOME = frozenset({("checkout_intents", "order_id")})
+
+
+def links_in(schema: Mapping[str, Any]) -> Tuple[Link, ...]:
+    """links() whose child is in this database, less those whose only column is one of ONLY_IN_SOME that this
+    database does not have."""
+    return tuple(link for link in links() if link.child in schema and not any(
+        (link.child, c) in ONLY_IN_SOME and c not in schema[link.child] for c in link.columns))
 
 
 def own_predicate(table: str, schema: Mapping[str, Any]) -> Optional[str]:
@@ -560,7 +577,7 @@ async def held_rows(schema: Mapping[str, Any], read: Callable[..., Awaitable[Lis
         sql = seed_sql(table, schema)
         if sql:
             add(table, await read(table, sql), ROW_HOLDS[table].reason)
-    every = [link for link in links() if link.child in schema]
+    every = list(links_in(schema))
     for link in every:
         if link.down and link.parent not in schema:
             add(link.child, await read(link.child, orphan_sql(link)), _NO_PARENT)
@@ -650,15 +667,17 @@ def named_columns(table: str, sql: str) -> List[str]:
 
 def missing_columns(schema: Mapping[str, Any]) -> List[str]:
     """Every column a hold, a link or a live-row rule reads that this database does not have. (A scope's column is
-    optional: without it, every row is taken for a buyer's.)"""
+    optional: without it, every row is taken for a buyer's. So is one of ONLY_IN_SOME: see links_in.)"""
     needs: List[Tuple[str, str]] = []
+    present = set(links_in(schema))
     for table, hold in ROW_HOLDS.items():
         needs += [(table, c) for c in named_columns(table, hold.predicate)]
     for work in WORK:
         sets = " ".join(c + " " + v for c, v in work.sets)
         needs += [(work.table, c) for c in named_columns(work.table, work.state + " " + work.predicate + " " + sets)]
     for link in links():
-        needs += [(link.child, c) for c in link.columns] + [(link.parent, k) for k in link.keys]
+        if link in present or link.child not in schema:
+            needs += [(link.child, c) for c in link.columns] + [(link.parent, k) for k in link.keys]
     return sorted({t + "." + c for t, c in needs if t in schema and c not in schema[t]})
 
 
@@ -750,6 +769,10 @@ WORK: Tuple[Work, ...] = (
          "status NOT IN ('delivered', 'failed')", (("status", "'failed'"), ("next_retry_at", "NULL"))),
     Work("undelivered merchant webhook", "merchant_webhook_deliveries", "status",
          "status NOT IN ('delivered', 'failed')", (("status", "'failed'"), ("next_retry_at", "NULL"))),
+    # Written and sent outside this repo; its words are not known here. next_attempt_at is NOT NULL, so only the status
+    # is ended.
+    Work("undelivered UCP order webhook", "ucp_order_webhook_deliveries", "status",
+         "COALESCE(status, '') NOT IN ('sent', 'delivered', 'failed')", (("status", "'failed'"),)),
     Work("undelivered outbox webhook", "webhook_outbox", "status",
          "status NOT IN ('completed', 'failed')", (("status", "'failed'"), ("next_attempt_at", "NULL"))),
     Work("order sync job", "merchant_order_sync_jobs", "status", "status NOT IN ('done', 'failed')",
@@ -1050,6 +1073,9 @@ def parse_registry(text: str) -> Dict[str, Dict[str, Optional[Mark]]]:
             if not name or name in columns or (sign and (mark[:1] not in KINDS or mark[1:] not in _HOWS)):
                 raise ValueError("registry column is unreadable or repeated: " + table + "." + token)
             columns[name] = Mark(sign == "!", mark[:1], mark[1:]) if sign else None
+        if "." in table and any(columns.values()):
+            # Every statement here names `public`: a mark on another schema's table could never be counted or cleared.
+            raise ValueError("a table outside public cannot hold a mark: " + table)
         registry[table] = columns
     return registry
 
@@ -1171,7 +1197,9 @@ def count_sql(plan: Plan) -> List[Tuple[str, List[int]]]:
 
 
 async def live_schema(conn: Any) -> Dict[str, Dict[str, Column]]:
-    """Every table in every schema. A table outside `public` is keyed schema.table, so it is never recognised."""
+    """Every table in every schema. A table outside `public` is keyed schema.table: it is recognised only by a
+    registry line of that exact name, and such a line may hold no mark (parse_registry), because every statement
+    this program builds names `public`. So it is counted as known, and never counted, cleared or held."""
     schema: Dict[str, Dict[str, Column]] = {}
     for row in await conn.fetch(_LIVE_SCHEMA):
         table = row["table_name"] if row["schema_name"] == "public" else (
@@ -1604,6 +1632,8 @@ async def _main(argv, env, connect, expected_db, project_id, out, progress) -> i
 # it to the gateway adds its line here too, in the same week, or the first census after a restore names it UNKNOWN
 # and refuses to scrub anything until it is.
 _REGISTRY_TEXT = """
+_scrub_bak_runs_20260716: run_id merchant_id requested_at completed_at status product_keys verdict_labels visibility_score_avg attribution_score_avg category_visibility_score_avg audited_via_pivota_canonical report_jsonb error_message stage stage_updated_at partial_result_jsonb error_jsonb cost_summary_jsonb idempotency_key cancelled_at requested_by_user_id subject_type claimed_by_worker claimed_until content_keys content_key_basis
+_scrub_bak_tasks_20260716: task_id merchant_id parent_audit_run_id source_executor_run_id lever severity title body status assigned_to_agent assigned_to_human evidence_jsonb created_at updated_at completed_at dismissed_reason superseded_by_task_id parent_task_id
 a2a_rail_buyer_refs: member_id agent_id agent_user_ref_hash=f created_at
 a2a_rail_contact_purge_heartbeat: id ran_at
 a2a_rail_held_wait_close_audit: purchase_id from_state from_code from_state_entered_at from_pending_write from_pending_write_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind attests_no_authorization attests_no_charge attests_no_merchant_order provider_origin evidence_sha256 recorded_at
@@ -1611,6 +1641,7 @@ a2a_rail_manual_resolution_audit: purchase_id from_state from_code from_state_en
 a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at
 a2a_rail_worker_heartbeat: id ticked_at
 a9_4_backfill_checkpoint: phase ref_id observed_id previous_value status updated_at
+a9_4_barekey_restore_snapshot: seed_id current_apk restore_apk applied_at captured_at
 acp_checkout_sessions: id merchant_id agent_id platform status buyer=c items=xa fulfillment_address=c quote=x metadata=x currency total_cents order_id completion=x idempotency_key capture_attempt psp_idempotency_key created_at updated_at completed_at expires_at
 acp_delegate_allowances: token_id checkout_session_id merchant_id max_amount currency reason=x expires_at used used_at used_by_session created_at
 action_plan_items: action_id audit_run_id merchant_id product_key parent_finding_id severity lever title body owner kpi_to_track expected_outcome phase depends_on materialized_task_id idempotency_key created_at
@@ -1622,6 +1653,17 @@ agent_api_keys: id agent_id key_id key_hash key_prefix scopes ip_whitelist is_ac
 agent_beneficiaries: id agent_id method currency account_holder_name iban swift_bic bank_name bank_country account_number routing_number account_number_last4 iban_preview allow_share_with_merchants verify_status verified_at metadata created_at updated_at
 agent_card_auth_decisions: event_id card_id issuer_card_ref=k decision reason reason_code amount_minor currency channel merchant_name merchant_city merchant_country mcc merchant_verified latency_ms created_at
 agent_card_merchant_descriptors: id merchant_domain name_norm country city_norm source seen_count first_seen_at last_seen_at
+agent_center.agent_center_checkout_verification_diagnoses: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_demo_fixtures: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_gmv_assurance_snapshots: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_issue_resolution_plans: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_issues: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_merchant_stores: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_offer_execution_diagnoses: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_product_understanding_diagnoses: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_production_validation_runs: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_scan_targets: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
+agent_center.agent_center_usage_events: id merchant_id store_id scan_target_id issue_id fixture_id production_validation_run_id product_entity_id agent_type provider status idempotency_key workflow_type event_type billing_mode billing_status quantity environment preset cleanup_status readiness_level payload created_at updated_at deleted_at completed_at expires_at
 agent_center_demo_fixtures: id fixture_id preset environment cleanup_status status payload ttl_minutes expires_at created_at updated_at
 agent_center_issue_resolution_plans: id issue_id merchant_id store_id scan_target_id blocker_type source_agent status owner_type payload created_at updated_at deleted_at
 agent_center_issues: id merchant_id store_id scan_target_id issue_type severity status product_entity_id payload created_at updated_at deleted_at
@@ -1655,7 +1697,7 @@ agent_purchase_consents: id purchase_id rail rail_purchase_id!f agent_id step ap
 agent_purchase_events: event_id purchase_id agent_id rail rail_state unified_state event_type payload=x status attempts claimed_by claimed_at delivery_id delivery_status skip_reason created_at handed_over_at checked_at
 agent_purchases: id rail executor rail_purchase_id agent_id agent_user_ref_hash=f routing_plan=x created_at
 agent_ranking_log: id created_at agent_id endpoint query=x merchant_id platform platform_product_id ranking_score relevance_score quality_content_score quality_model_readiness quality_conversion_potential features=x
-agent_revenue_expectations: agent_type auto_accept_offers expected_commission_rate last_updated_by min_acceptable_rate notes
+agent_revenue_expectations: agent_type auto_accept_offers expected_commission_rate last_updated_by min_acceptable_rate notes active_period_end active_period_start agent_id created_at created_by currency id is_active max_transaction_amount merchant_id metadata min_transaction_amount split_ratio updated_at
 agent_revenue_logs: id tx_id routing_log_id agent_id merchant_id psp_used transaction_amount agent_earned_amount split_ratio_applied currency settlement_status settlement_batch_id settled_at metadata created_at matching_log_id
 agent_revenue_policies: id agent_id merchant_id split_ratio currency min_transaction_amount max_transaction_amount active_period_start active_period_end is_active created_by metadata created_at updated_at
 agent_settlements: agent_id calculation_details commission_rate_applied created_at id merchant_id notes payout_date payout_fee payout_method payout_net_amount payout_reference payout_transaction_id settlement_amount settlement_id settlement_period_end settlement_period_start status total_revenue total_transactions updated_at
@@ -1666,7 +1708,7 @@ agent_wallets: wallet_id agent_id network address custodian custodian_account_id
 agent_webhook_configs: id agent_id enabled destination_url subscribed_events signing_secret pending_signing_secret pending_secret_activates_at secret_revealed_at last_test_at last_test_status migration_source created_at updated_at
 agent_webhook_deliveries: id delivery_id agent_id event_id event_type status http_status attempt_count latency_ms created_at delivered_at next_retry_at request_id destination_url payload=x request_headers=x response_body=x last_error=x
 agent_webhook_managed_inbox_events: id delivery_id agent_id event_id event_type signature_valid received_at source_ip=c user_agent=c request_headers=x payload=x raw_body=x
-agents: id agent_id agent_name agent_type description api_key api_key_hash is_active allowed_merchants rate_limit daily_quota total_requests total_orders total_gmv success_rate owner_email webhook_url metadata created_at updated_at last_used_at routing_override_enabled public_key x402_enabled did buyer_display_name revenue_sharing_enabled
+agents: id agent_id agent_name agent_type description api_key api_key_hash is_active allowed_merchants rate_limit daily_quota total_requests total_orders total_gmv success_rate owner_email webhook_url metadata created_at updated_at last_used_at routing_override_enabled public_key x402_enabled did buyer_display_name revenue_sharing_enabled email
 aggregated_outcomes: subject_type subject_key window_key transacted_count paid_count refunded_count refund_rate gmv_cents aov_cents currency sample_size min_sample_met computed_at
 amazon_feeds: id merchant_id feed_type feed_id feed_document_id submission_data=x submission_result=x status processing_status related_orders=x submitted_at started_processing_at completed_at created_at updated_at
 ap2_transactions: id routing_log_id transaction_id order_id agent_id merchant_id status ap2_request=x ap2_response=x psp_used amount currency created_at updated_at
@@ -1713,6 +1755,7 @@ billing_run_items: id billing_run_id merchant_id source_type source_id stripe_in
 billing_runs: id period_start period_end idempotency_key status started_at completed_at error created_at updated_at
 brand_attestation_evidence: id merchant_id product_key content_key evidence_ref evidence_kind grading_status submitted_at graded_at graded_by notes
 brand_claims: claim_id merchant_id brand_domain content_key claim_method verification_status challenge_token proof_ref verified_at created_at created_by_user_id
+brand_display_names: raw_name display_name confidence source resolved_at
 buyer_addresses: id buyer_id recipient_name=c line1=c line2=c city=c region=c postal_code=c country=c phone=c is_default created_at updated_at
 buyer_agent_links: id buyer_id agent_id agent_scoped_buyer_ref=f created_at last_used_at
 buyer_audit_logs: id buyer_id agent_id action details=x ip_address=c user_agent=c created_at
@@ -1752,9 +1795,9 @@ category_localization: category_id locale display_name synonyms created_at updat
 category_taxonomy: path label is_leaf alias_of note updated_at
 channel_partners: id legal_name contact_email archetype stripe_connect_account_id connect_account_type commission_config_json status created_at updated_at term_start_date term_months term_auto_renew per_brand_tail_months churn_clawback_days nonpayment_clawback_days per_brand_subsidy_cap_cents gmv_take_rate_bp active_rate_scope gmv_take_definition prepaid_credits_supported monthly_overage_supported
 checkout_decisions: checkout_decision_id decision_id order_id merchant_id content_key catalog_offer_id purchase_route quote_context=x psp_context=x created_at protocol
-checkout_intents: intent_id agent_id buyer_ref=f agent_user_ref=f expires_at prefill=c requested_scopes checkout_token_hash=t prefill_read_count prefill_last_read_at linked_buyer_id used_at created_at updated_at
+checkout_intents: intent_id agent_id buyer_ref=f agent_user_ref=f expires_at prefill=c requested_scopes checkout_token_hash=t prefill_read_count prefill_last_read_at linked_buyer_id used_at created_at updated_at order_id
 checkout_preflight_observations: observation_id created_at source run_id mode outcome would_block reason merchant_id product_key sku_key offer_id live_status in_stock price_verified quoted_price quoted_currency live_price live_currency latency_ms detail
-checkout_sessions: id merchant_id platform status buyer=c items=xa fulfillment_address=c fulfillment_option_id quote=x payment_provider payment_token=k order_id order_permalink_url=l created_at updated_at completed_at expires_at
+checkout_sessions: id merchant_id platform status buyer=c items=xa fulfillment_address=c fulfillment_option_id quote=x payment_provider payment_token=k order_id order_permalink_url=l created_at updated_at completed_at expires_at metadata=x
 citation_action_outcomes: outcome_id action_id provider probed_at brand_cited source_cited merchant_cited_runs raw_jsonb
 citation_actions: action_id target_id merchant_id sku_key action_type draft_content draft_model draft_credits status posted_url posted_at next_check_at check_count idempotency_key created_at updated_at
 citation_observations: observation_id audit_run_id merchant_id content_key product_key provider query axis query_class cited_host host_type citation_role first_party is_competitor evidence_url content_key_basis destination_rank is_primary_destination observed_at idempotency_key
@@ -1774,6 +1817,7 @@ commerce_index_sources: source_id merchant_id provider integration_layer source_
 commerce_interaction_events: event_id interaction_id merchant_id platform store_id surface event_type occurred_at canonical_product_id canonical_variant_id trace_id brief_id session_id=f visitor_id=f cart_id payment_id order_ref source upstream_idempotency_key actor_type actor_id write_path authority agent_identity_confidence synthetic payload=x created_at
 commerce_interactions: interaction_id merchant_id platform store_id surface commerce_surface prompt_id result_id click_id recovery_key cart_id quote_id checkout_id payment_id order_id order_ref refund_id return_id canonical_product_id canonical_variant_id trace_id brief_id session_id=f visitor_id=f buyer_id source_channel source_family query_source agent_id protocol_name llm_provider llm_model caller_id latest_event_type status metadata=x first_occurred_at last_occurred_at created_at updated_at
 commerce_kv: ns k!f v!x expires_at created_at
+commissions: id order_id merchant_id agent_id amount currency type created_at metadata=x commission_id rate matched
 competitor_audit_runs: run_id parent_audit_run_id competitor_brand competitor_domain requested_at completed_at status product_keys verdict_labels visibility_score_avg attribution_score_avg category_visibility_score_avg report_jsonb error_message stage stage_updated_at partial_result_jsonb error_jsonb cost_summary_jsonb idempotency_key cancelled_at claimed_by_worker claimed_until
 connector_credentials: id merchant_id connector credential_label credentials_encrypted is_valid last_validation_result last_validated_at last_used_at created_at updated_at
 consent_audit_logs: log_id consent_id action admin_user agent_id details=x created_at
@@ -1781,6 +1825,9 @@ content_canonical_election: content_key canonical_sig_id election_reason elected
 conversion_click_claims: click_id claimed_by external_order_id claimed_at
 crawl_egress_pacer: bucket next_free_epoch leases updated_at
 creator_category_override: creator_id category_id pinned hidden display_name_override image_override priority_boost updated_by reason updated_at
+creator_looks: look_id creator_id content_id title tagged_product_ids style_tags key_items created_at updated_at
+creator_picks: creator_id product_id rank note tags updated_at
+creator_profiles: creator_id creator_name tone_style updated_at
 credit_ledger: id merchant_id operation_type operation_id credits_delta balance_after occurred_at reservation_id source_payment_intent_id metadata created_at source_type
 credit_reservations: id merchant_id operation_type operation_id credits_held status reserved_at finalized_at expires_at created_at updated_at metadata
 deal_code_refusals: refusal_hash reason refused_at
@@ -1839,7 +1886,7 @@ kyb_documents: id merchant_id document_type file_name file_path file_size upload
 layer1_bundle_samples_us: id session_id market locale preference_mode created_at bundle_json=x
 layer1_face_profile_samples_us: id session_id source market locale created_at face_profile_json=x
 layer1_similarity_report_samples_us: id session_id market locale preference_mode created_at ref_face_profile_sample_id user_face_profile_sample_id similarity_report_json=x
-llm_probe_runs: probe_run_id provider scan_mode merchant_id audit_run_id latency_ms input_tokens output_tokens cost_usd status error_message completed_at
+llm_probe_runs: probe_run_id provider scan_mode merchant_id audit_run_id latency_ms input_tokens output_tokens cost_usd status error_message completed_at model request_payload_jsonb response_jsonb
 look_replicator_jobs: job_id share_id=l status progress market locale reference_image_url=l selfie_image_url=l undertone=p result_json=x error_code error_message=x created_at updated_at tryon_image_url=l user_id
 look_replicator_users: user_id email=c password_hash=t created_at updated_at
 mandates: id buyer_id agent_id status constraints_json=x created_at expires_at revoked_at
@@ -1861,6 +1908,7 @@ merchant_credit_adjustments: merchant_id previous_version reason credits_before 
 merchant_credit_balance: merchant_id plan_tier updated_at version credits usd_cogs_internal allowance_credits allowance_period_start purchased_credits overage_pending_credits overage_charged_credits overage_blocked_until_payment overage_last_payment_intent_id overage_last_failed_at audit_credits execution_credits prompt_credits
 merchant_credits: id merchant_id balance tier_allowance period_start auto_topup_enabled auto_topup_threshold auto_topup_amount_credits last_updated created_at
 merchant_domain_attestations: merchant_id domain attested_by review_ref evidence attested_at revoked_at
+merchant_domains: id merchant_id host port scheme updated_at created_at note updated_by
 merchant_llm_operations: merchant_id operation_key operation_type result_jsonb usage_jsonb credits created_at
 merchant_metering_controls: policy_version enabled updated_at
 merchant_official_domains: merchant_id domain source verification_status liveness_status last_checked_at is_primary created_at updated_at
@@ -1872,8 +1920,11 @@ merchant_product_overlay: overlay_id product_key content_key module_key field_ke
 merchant_psps: psp_id merchant_id provider name api_key account_id secret_key environment provider_config validation_status validation_error last_validated_at capabilities status connected_at created_at
 merchant_purchasability: merchant_domain market_country vantage checked_at verdict card_available payment_methods landed_price_minor landed_currency expected_price_minor price_drift_minor variant_id evidence consecutive_failures positive_until
 merchant_purchasability_cart_mint_scans: scan_id scanned_at complete reason seeds_scanned cart_seeds elapsed_ms hosts
+merchant_readiness_source_data_decisions: merchant_id reason_code platform platform_product_id decision_state created_at updated_at
+merchant_security_policies: merchant_id require_ucp_request_signature note updated_at updated_by
 merchant_stores: store_id merchant_id platform name domain api_key status connected_at last_sync product_count is_primary order_writeback_status order_writeback_enabled_at order_writeback_canary_order_id order_writeback_last_canary_order_id order_writeback_last_verified_at order_writeback_last_error created_at realtime_enabled api_endpoint query_ttl_seconds support_email content_writeback_status content_writeback_enabled_at content_writeback_canary_product_id content_writeback_last_canary_product_id content_writeback_last_written_at content_writeback_last_error upstream_probe_at upstream_probe_status upstream_probe_http_status upstream_probe_failures
 merchant_tasks: task_id merchant_id parent_audit_run_id recovery_key source_executor_run_id parent_task_id lever severity title body status assigned_to_agent assigned_to_human evidence_jsonb created_at updated_at completed_at dismissed_reason superseded_by_task_id
+merchant_ucp_keys: id merchant_id purpose alg key_id secret_encrypted is_active note updated_by updated_at created_at
 merchant_wallets: wallet_id merchant_id network address custodian custodian_account_id status verified_at created_at updated_at metadata
 merchant_webhook_configs: id merchant_id enabled destination_url subscribed_events signing_secret last_test_at last_test_status created_at updated_at
 merchant_webhook_deliveries: id delivery_id merchant_id event_id event_type status http_status attempt_count latency_ms created_at delivered_at next_retry_at request_id destination_url payload=x request_headers=x response_body=x last_error=x
@@ -1935,6 +1986,7 @@ pdp_review_tasks: id pdp_id module_key version_id status assignee_actor_id assig
 pdp_subject_index: pdp_id subject_type subject_ref market product_group_id external_product_id representative_product_key title image_url seller_count external_only status created_at updated_at
 pg_singleton_backfill_checkpoint: product_key product_group_id status updated_at
 photo_uploads: upload_id agent_id user_id consented consented_at status qc_status qc_advice=x qc_details=x bucket object_key=l content_type byte_size created_at updated_at expires_at deleted_at
+pivota_sql_migrations: name sha256 applied_at
 platform_import_reports: id merchant_id report_type original_filename=x file_size_bytes rows_total raw_content=x storage_type s3_key=l import_task_id created_at created_by
 platform_import_tasks: id merchant_id source_type connector status counts error saga_id attempt next_run_at created_at updated_at
 platform_orders: id merchant_id platform order_id order_item_id data=x import_task_id created_at updated_at fulfillment_status shipment_data=x fulfilled_at
@@ -1981,6 +2033,7 @@ relgraph_reviewed_seller_evidence: evidence_id identity_key source_observed_at s
 report_projections: projection_id audit_run_id merchant_id audience payload_jsonb builder_version built_at
 retailer_ingest_jobs: id domain brand options scope_key status priority next_run_at attempts max_attempts lease_until last_run_id status_reason source approved_by approved_at created_at updated_at
 retailer_ingest_runs: id job_id stage outcome image_sha execution crawl plan checks flags applied readback error started_at finished_at
+retailer_offer_identity_review: id retailer_product_key retailer_offer_id retailer_domain brand brand_core title title_core candidate_product_key candidate_content_key candidate_title jaccard_score status created_at updated_at
 return_records: id merchant_id source source_return_id order_id platform_order_id status_raw status refund_status_raw items_json=xa raw_payload=x created_at updated_at
 revenue_matching_logs: actual_commission_rate agent_expected_rate agent_id agent_minimum_rate id match_source match_status matched_at merchant_id merchant_offered_rate metadata order_id platform_default_used routing_log_id
 review_featured: id group_id review_id rank score reason_tags generated_at is_pinned
@@ -1995,6 +2048,7 @@ routing_migration_log: id migration_type old_table new_table records_migrated mi
 routing_policies: id owner_type owner_id policy is_active priority created_by created_at updated_at
 scheduler_job_slots: job_id slot_date attempts first_started_at last_started_at completed_at
 schema_migrations: id applied_at
+schema_seeds: id applied_at
 seed_data_proposals: id seed_id external_product_id proposer source proposed_seed_data audit_summary quality_score status decision_reason field_decisions proposed_at reviewed_at merged_at notes
 seller_admission_seller_clears: id selling_domain cleared_by cleared_by_email reason owner_go_ref record_ids cleared_at
 seller_admission_settings: admission_mode cutoff_at id marking updated_at updated_by
@@ -2022,6 +2076,7 @@ shopify_oauth_states: state_sha256 merchant_id shop_domain created_at expires_at
 shopify_order_poc_log: id onboarding_id request_hash=f platform_product_id variant_id quantity buyer_email=c shopify_order_id shopify_order_name=x shopify_order_url=l raw_order=x created_at
 shopify_store_claim_tokens: jti_sha256 merchant_id shop_domain created_at expires_at used_at
 shopping_briefs: brief_id schema_version agent_id vertical market locale currency raw_intent=x brief_json=x status created_at updated_at
+startup_sql_migrations: filename checksum applied_at
 stripe_events: id event_id event_type payload_jsonb=x processed_at status error=x received_at created_at updated_at
 subscription_plans: id name stripe_price_id price_cents tier_level monthly_credit_allowance features_json status created_at updated_at stripe_mode
 surface_click_events: click_id merchant_id interaction_id surface commerce_surface canonical_product_id canonical_variant_id prompt_cluster rule_id job_id session_id=f source_channel source_family query_source agent_id protocol_name llm_provider llm_model caller_id destination_url=l dest_domain impression_count click_count first_impression_at last_impression_at first_click_at last_click_at user_agent=c ip=c context=x issued_at discount_code discount_carried created_at updated_at
@@ -2032,6 +2087,8 @@ taxonomy_view: view_id market status created_at updated_at
 taxonomy_view_category: view_id category_id visibility_override priority_override image_override display_name_override synonyms_override
 tierb_cart_link_eligibility: id shop_domain market verdict retryable variant_id variant_source product_title price_text detail checkout_country checked_at last_attempt_at last_error_code verdict_changed_at previous_verdict consecutive_same created_at
 transactions: id order_id merchant_id amount currency status psp psp_txn_id created_at meta=x
+ucp_checkout_sessions: id merchant_id status request_json=x request_hash=f idempotency_key continue_url=l order_id created_at updated_at ui_json=x seller_name seller_domain billing_descriptor platform_profile_url order_webhook_url
+ucp_order_webhook_deliveries: id checkout_id merchant_id webhook_url payload_json=x payload_hash=f status attempt_count next_attempt_at last_error=x created_at updated_at sent_at
 ugc_question_replies: id question_id user_id body=x risk_flags=x status created_at
 ugc_questions: id user_id subject_type subject_id question=x risk_flags=x status created_at
 user_subscriptions: id merchant_id plan_id stripe_subscription_id status started_at current_period_start current_period_end cancel_at_period_end canceled_at created_at updated_at
