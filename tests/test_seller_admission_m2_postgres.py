@@ -1584,7 +1584,7 @@ async def test_every_307_function_is_public_and_pinned(pg):
     rows = await pg.fetch_all(
         "SELECT p.proname, n.nspname, p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
         "WHERE p.proname LIKE 'seller_exclusion%' AND p.proname <> 'seller_exclusion_for_row' ORDER BY 1")
-    assert len(rows) == 14, [r["proname"] for r in rows]
+    assert len(rows) == 15, [r["proname"] for r in rows]
     for r in rows:
         assert r["nspname"] == "public", r["proname"]
         assert list(r["proconfig"] or []) == _PINNED, r["proname"]
@@ -1668,7 +1668,7 @@ async def test_a_real_dump_and_restore_keeps_the_marks_and_keeps_marking(pg, pri
                     assert cur.fetchone() == (rid,), table
                 cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%%' "
                             "AND proname <> 'seller_exclusion_for_row' AND proconfig = %s", (_PINNED,))
-                assert cur.fetchone() == (14,)
+                assert cur.fetchone() == (15,)
                 cur.execute("SELECT tgname, tgenabled FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%%' "
                             "ORDER BY 1, 2")
                 assert {r[1] for r in cur.fetchall()} == {"O"}
@@ -1940,3 +1940,104 @@ async def test_the_down_file_locks_before_it_checks_bounds_its_wait_and_runs_onl
         blocker.rollback()
         blocker.close()
         raw.close()
+
+
+# ── review LOW 2, 4, 6 ───────────────────────────────────────────────────────────────────────────────────────
+
+
+async def test_304s_record_rules_need_both_guards_whole_and_its_person_record_checks(pg, private):
+    """LOW 2: the one check (seller_exclusion_record_rules_in_force) is false when the update guard watches only some
+    columns, and when 304's CHECK that keeps agent rows off the exclusion tier is gone."""
+    import psycopg2  # noqa: F401
+
+    raw = private.raw()
+    raw.autocommit = False
+    try:
+        with raw.cursor() as cur:
+            cur.execute("SELECT public.seller_exclusion_record_rules_in_force()")
+            assert cur.fetchone() == (True,)
+            cur.execute("SAVEPOINT a")
+            cur.execute("DROP TRIGGER seller_admissions_guard_update ON public.seller_admissions")
+            cur.execute("CREATE TRIGGER seller_admissions_guard_update BEFORE UPDATE OF tier ON public.seller_admissions "
+                        "FOR EACH ROW EXECUTE FUNCTION public.seller_admissions_guard_update()")
+            cur.execute("SELECT public.seller_exclusion_record_rules_in_force()")
+            assert cur.fetchone() == (False,), "an update guard on one column only"
+            cur.execute("ROLLBACK TO SAVEPOINT a")
+            cur.execute("ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_origin_agent_tier")
+            cur.execute("SELECT public.seller_exclusion_record_rules_in_force()")
+            assert cur.fetchone() == (False,), "304's CHECK gone"
+    finally:
+        raw.rollback()
+        raw.close()
+
+
+def test_the_verification_part_refuses_a_same_named_index_on_another_column(private):
+    """LOW 6: part 7 checks the index by its table and column, not by its name alone."""
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            cur.execute("DROP INDEX public.ix_catalog_offers_excluded_by_admission")
+            cur.execute("CREATE INDEX ix_catalog_offers_excluded_by_admission ON public.catalog_offers (offer_id) "
+                        "WHERE excluded_by_admission_id IS NOT NULL")
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code == 1 and "ix_catalog_offers_excluded_by_admission" in done["error"], lines
+    finally:
+        with raw.cursor() as cur:
+            cur.execute("DROP INDEX IF EXISTS public.ix_catalog_offers_excluded_by_admission")
+            cur.execute("CREATE INDEX ix_catalog_offers_excluded_by_admission ON public.catalog_offers "
+                        "(excluded_by_admission_id) WHERE excluded_by_admission_id IS NOT NULL")
+        raw.close()
+    assert _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")[0] == 0
+
+
+async def test_a_locked_row_interrupts_the_pass_by_name_and_a_rerun_finishes_it(pg, private):
+    """LOW 4: a writer holding a covered row past the batch's lock timeout ends the pass `interrupted` (55P03), every
+    committed batch kept; once it lets go, the same run finishes."""
+    from services.seller_admission import backmark
+
+    await _marking(pg, False)
+    keys = await _write_plan_rows(pg, _plan())
+    rid = await _record(pg)
+    await _marking(pg, True)
+    blocker = private.raw()
+    blocker.autocommit = False
+    try:
+        with blocker.cursor() as cur:
+            cur.execute("SELECT 1 FROM public.catalog_offers WHERE offer_id = %s FOR UPDATE", (keys["catalog_offers"],))
+        summary = await backmark.run_backmark(rid, apply=True, db=pg, poke=_NoPoke(), sleep=_no_sleep)
+        assert summary["status"] == "interrupted" and summary["interrupted_at"] == "catalog_offers", summary
+        assert summary["tables"]["catalog_offers"]["sqlstate"] == "55P03"
+    finally:
+        blocker.rollback()
+        blocker.close()
+    again = await backmark.run_backmark(rid, apply=True, db=pg, poke=_NoPoke(), sleep=_no_sleep)
+    assert again["status"] == "done" and await _marks(pg, keys) == {t: rid for t in keys}
+    await _marking(pg, False)
+
+
+async def test_the_sweep_reports_a_locked_record_and_goes_on_with_the_next(pg, private):
+    """LOW 4: one expired record a writer holds is reported (its withdrawal's lock timeout, 55P03); the next expired
+    record is still withdrawn and cleared; the sweep says incomplete."""
+    from services.seller_admission import backmark
+
+    await _marking(pg, True)
+    ids = []
+    for domain in ("lockedstore.test", "freestore.test"):
+        ids.append(int(await pg.fetch_val(
+            "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, expires_at) "
+            "VALUES (:d, '*', '*', 'excluded', 'person', CURRENT_TIMESTAMP - interval '1 minute') RETURNING id",
+            {"d": domain})))
+    locked, free = ids
+    blocker = private.raw()
+    blocker.autocommit = False
+    try:
+        with blocker.cursor() as cur:
+            cur.execute("SELECT 1 FROM public.seller_admissions WHERE id = %s FOR UPDATE", (locked,))
+        swept = await backmark.expiry_sweep(apply=True, db=pg, poke=_NoPoke(), sleep=_no_sleep)
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert swept["errors"][locked] == {"step": "withdraw", "sqlstate": "55P03"}, swept
+    assert free in swept["withdrawn"] and swept["backmarks"][free]["status"] == "done"
+    assert swept["status"] == "incomplete" and locked in swept["incomplete"]
+    await _marking(pg, False)

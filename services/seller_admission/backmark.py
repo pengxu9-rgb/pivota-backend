@@ -131,14 +131,8 @@ _MARKING_SQL = "SELECT marking FROM seller_admission_settings WHERE id"
 #: skip them. A mark names a record and stands for what it covers, so nothing is marked or cleared while they are off.
 #: Postgres only: the SQLite suite has no triggers.
 _RECORD_RULES_SQL = """
-SELECT (
-    SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-    WHERE t.tgrelid = to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
-      AND p.pronamespace = to_regnamespace('public')
-      AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
-      AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
-                              'row_security=off']
-) AND current_setting('session_replication_role') <> 'replica' AS in_force
+SELECT public.seller_exclusion_record_rules_in_force() AND current_setting('session_replication_role') <> 'replica'
+    AS in_force
 """
 _LIVE_RECORDS_SQL = """
 SELECT id, selling_domain, brand_key, market, covered_merchant_ids
@@ -148,6 +142,11 @@ ORDER BY id
 """
 _STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '5s'"
 _LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '3s'"
+#: Every transaction of the job pins its path too: its statements name tables unqualified (the SQLite arm shares
+#: them), and a session's temp tables would otherwise come first.
+_PIN_PATH_SQL = "SET LOCAL search_path = pg_catalog, public, pg_temp"
+#: SQLSTATEs that end a batch without being a fault: a statement or lock timeout, a deadlock, a serialization failure.
+RETRYABLE_SQLSTATES = frozenset({"57014", "55P03", "40P01", "40001"})
 
 _CHECKPOINT_GET_SQL = """
 SELECT last_key, rows_scanned, rows_changed, status FROM seller_exclusion_backmark_runs
@@ -423,6 +422,9 @@ async def read_committed(db: Any) -> AsyncIterator[None]:
             yield
         return
     async with db.transaction(isolation="read_committed"):
+        # A withdrawal waits for a writer's lock on its record at most this long, then fails by SQLSTATE (55P03):
+        # the admin lift answers it, the sweep reports it and goes on with the next record.
+        await db.execute(_LOCK_TIMEOUT_SQL)
         yield
 
 
@@ -510,6 +512,7 @@ async def _count_table(db: Any, spec: _Table, rid: int, batch: int, changing: Se
         if _db_core.IS_POSTGRES:
             async with db.transaction():
                 await db.execute(_STATEMENT_TIMEOUT_SQL)
+                await db.execute(_PIN_PATH_SQL)
                 row = dict(await db.fetch_one(spec.count_sql, {"after": after, "n": batch, "rid": rid}))
             scanned = int(row["scanned"] or 0)
             for name in ("covered", "marked", "to_set", "to_clear"):
@@ -684,6 +687,7 @@ async def _walk_table(db: Any, run: _Run, table: str) -> str:
             async with db.transaction():
                 if _db_core.IS_POSTGRES:
                     await db.execute(_STATEMENT_TIMEOUT_SQL)
+                    await db.execute(_PIN_PATH_SQL)
                     await db.execute(_LOCK_TIMEOUT_SQL)
                 keys, changed = await _apply_batch(db, spec, run.rid, cp["last_key"], run.batch)
                 sets = sum(1 for _, _, is_set in changed if is_set)
@@ -703,6 +707,15 @@ async def _walk_table(db: Any, run: _Run, table: str) -> str:
             summary["status"] = "held_over_cap"
             run.progress({"table": table, "status": "held_over_cap", "last_key": cp["last_key"]})
             return "held_over_cap"
+        except Exception as exc:  # noqa: BLE001 - only the named SQLSTATEs end the pass; anything else is a fault
+            code = _sqlstate(exc)
+            if code not in RETRYABLE_SQLSTATES:
+                raise
+            # The batch rolled back; every batch before it is committed and checkpointed: a rerun resumes there.
+            summary["status"] = "interrupted"
+            summary["sqlstate"] = code
+            run.progress({"table": table, "status": "interrupted", "sqlstate": code, "last_key": cp["last_key"]})
+            return "interrupted"
         run.set_total += sets
         run.changed_total += len(changed)
         summary["scanned"] += len(keys)
@@ -781,11 +794,12 @@ async def run_backmark(
     summary["verify"] = []
     for round_ in range(1, VERIFY_ROUNDS + 1):
         for table in TABLES:
-            if await _walk_table(db, run, table) == "held_over_cap":
-                status = "held_over_cap"
-                summary["held_at"] = table
+            walked = await _walk_table(db, run, table)
+            if walked in ("held_over_cap", "interrupted"):
+                status = walked
+                summary["held_at" if walked == "held_over_cap" else "interrupted_at"] = table
                 break
-        if status == "held_over_cap":
+        if status in ("held_over_cap", "interrupted"):
             break
         # The verifying count: a finished checkpoint is never taken as proof that the marks are right.
         fresh = await count_backmark(rid, db=db, batch=count_batch)
@@ -883,6 +897,7 @@ async def drain_remark_queue(
             async with db.transaction():
                 if _db_core.IS_POSTGRES:
                     await db.execute(_STATEMENT_TIMEOUT_SQL)
+                    await db.execute(_PIN_PATH_SQL)
                     await db.execute(_LOCK_TIMEOUT_SQL)
                     row = await db.fetch_one(_QUEUE_CLAIM_SQL_POSTGRES, {"after": after})
                 else:
@@ -895,6 +910,11 @@ async def drain_remark_queue(
                 await db.execute(_QUEUE_DONE_SQL, {"pk": claimed["product_key"], "at": claimed["enqueued_at"]})
         except _Busy:
             out["skipped_busy"] += 1
+            continue
+        except Exception as exc:  # noqa: BLE001 - only the named SQLSTATEs; the product stays queued
+            if _sqlstate(exc) not in RETRYABLE_SQLSTATES:
+                raise
+            out["skipped_error"] = out.get("skipped_error", 0) + 1
             continue
         out["drained"] += 1
         out["offers_changed"] += n
@@ -928,6 +948,17 @@ async def _clear(db: Any, rid: int, backmark_kwargs: Mapping[str, Any], *, resta
         return {"status": "pending", "refused": exc.code, "message": exc.message, **backmark_commands(rid)}
 
 
+async def _clear_or_report(db: Any, rid: int, backmark_kwargs: Mapping[str, Any], out: Dict[str, Any], *,
+                           restart: bool = False) -> Dict[str, Any]:
+    try:
+        return await _clear(db, rid, backmark_kwargs, restart=restart)
+    except Exception as exc:  # noqa: BLE001 - only the named SQLSTATEs
+        if _sqlstate(exc) not in RETRYABLE_SQLSTATES:
+            raise
+        out["errors"][rid] = {"step": "clear", "sqlstate": _sqlstate(exc)}
+        return {"status": "pending", "sqlstate": _sqlstate(exc), **backmark_commands(rid)}
+
+
 async def expiry_sweep(
     *,
     apply: bool = False,
@@ -955,20 +986,29 @@ async def expiry_sweep(
         out["status"] = "dry_run"
         return out
     await _refuse_unless_record_rules(db)
+    out["errors"] = {}
     for r in expired:
         reason = f"expired at {_iso(r['expires_at'])} (ADR-033 S11 expiry sweep)"
-        async with read_committed(db):
-            row = await db.fetch_one(_EXPIRE_SQL, {"id": int(r["id"]), "reason": reason, "now": _db_time(now)})
+        # One record at a time: a timeout or a deadlock on one is reported and the sweep goes on with the rest.
+        try:
+            async with read_committed(db):
+                row = await db.fetch_one(_EXPIRE_SQL, {"id": int(r["id"]), "reason": reason, "now": _db_time(now)})
+        except Exception as exc:  # noqa: BLE001 - only the named SQLSTATEs
+            if _sqlstate(exc) not in RETRYABLE_SQLSTATES:
+                raise
+            out["errors"][int(r["id"])] = {"step": "withdraw", "sqlstate": _sqlstate(exc)}
+            continue
         if row is None:
             continue  # withdrawn by someone else meanwhile
         rid = int(row["id"])
         out["withdrawn"].append(rid)
-        out["backmarks"][rid] = await _clear(db, rid, backmark_kwargs)
+        out["backmarks"][rid] = await _clear_or_report(db, rid, backmark_kwargs, out)
     for rid in uncleared:
         if rid not in out["backmarks"]:
             # A retry walks the record's clear pass from the start: its checkpoint may say done while marks remain.
-            out["backmarks"][rid] = await _clear(db, rid, backmark_kwargs, restart=True)
-    incomplete = [rid for rid, result in out["backmarks"].items() if result.get("status") != "done"]
+            out["backmarks"][rid] = await _clear_or_report(db, rid, backmark_kwargs, out, restart=True)
+    incomplete = sorted(set(rid for rid, result in out["backmarks"].items() if result.get("status") != "done")
+                        | set(out["errors"]))
     out["incomplete"] = incomplete
     out["status"] = "incomplete" if incomplete else "done"
     return out

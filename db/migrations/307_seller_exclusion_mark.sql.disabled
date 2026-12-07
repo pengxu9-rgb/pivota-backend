@@ -488,6 +488,30 @@ CREATE TABLE IF NOT EXISTS public.seller_exclusion_backmark_runs (
 -- seller_admissions are there, enabled and pinned; the back-mark, the drain and the expiry sweep ask the same before
 -- they mark or clear anything (services.seller_admission.backmark.record_rules_in_force).
 
+-- 304's record rules, in force: its BEFORE INSERT and BEFORE UPDATE row guards on seller_admissions (each exactly once,
+-- the update one on every column, enabled, pinned) and its CHECKs that keep an exclusion a person's record with no
+-- agent tier and an agent row with no merchant ids. Parts 6 and 7 and the back-mark ask it; one definition.
+CREATE OR REPLACE FUNCTION public.seller_exclusion_record_rules_in_force() RETURNS pg_catalog.bool
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT (
+        SELECT count(DISTINCT t.oid) = 2 AND count(DISTINCT p.proname) = 2
+        FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+        WHERE t.tgrelid = pg_catalog.to_regclass('public.seller_admissions') AND NOT t.tgisinternal
+          AND t.tgenabled IN ('O', 'A')
+          AND p.pronamespace = pg_catalog.to_regnamespace('public')
+          AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
+                                  'row_security=off']
+          AND ((p.proname = 'seller_admissions_guard_insert' AND t.tgtype = 7)
+               OR (p.proname = 'seller_admissions_guard_update' AND t.tgtype = 19
+                   AND pg_catalog.cardinality(CAST(t.tgattr AS pg_catalog.int2[])) = 0))
+    ) AND (
+        SELECT count(*) = 2 FROM pg_constraint c
+        WHERE c.conrelid = pg_catalog.to_regclass('public.seller_admissions') AND c.contype = 'c'
+          AND c.conname IN ('ck_seller_admissions_origin_agent_tier', 'ck_seller_admissions_origin_agent_no_merchant_ids')
+    )
+$fn$;
+
 -- ── the grants the trigger bodies need, as data: part 5 grants from it, part 5 and part 7 refuse on it, and phase 1
 -- P9's daily check can call it. The trigger bodies run as the writing role, any role, including one given INSERT or
 -- UPDATE on a catalog table after this file was applied. So what they need is granted to PUBLIC, and only that:
@@ -600,14 +624,8 @@ SET LOCAL search_path = pg_catalog, public, pg_temp;
 -- 304's record rules first (see "the record's rules are 304's"): no trigger is created without them.
 DO $rules$
 BEGIN
-    IF NOT (
-        SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-        WHERE t.tgrelid = pg_catalog.to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
-          AND p.pronamespace = pg_catalog.to_regnamespace('public')
-          AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
-          AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
-                                  'row_security=off']) THEN
-        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions, there, enabled and pinned (apply 304 first)';
+    IF NOT public.seller_exclusion_record_rules_in_force() THEN
+        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions (BEFORE INSERT and BEFORE UPDATE, for each row, enabled, pinned) and its person-record CHECKs (apply 304 first)';
     END IF;
 END
 $rules$;
@@ -654,14 +672,8 @@ SET LOCAL search_path = pg_catalog, public, pg_temp;
 -- is given INSERT or UPDATE on one of the three tables.
 DO $rules$
 BEGIN
-    IF NOT (
-        SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-        WHERE t.tgrelid = pg_catalog.to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
-          AND p.pronamespace = pg_catalog.to_regnamespace('public')
-          AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
-          AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
-                                  'row_security=off']) THEN
-        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions, there, enabled and pinned (apply 304 first)';
+    IF NOT public.seller_exclusion_record_rules_in_force() THEN
+        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions (BEFORE INSERT and BEFORE UPDATE, for each row, enabled, pinned) and its person-record CHECKs (apply 304 first)';
     END IF;
 END
 $rules$;
@@ -669,21 +681,28 @@ DO $verify$
 DECLARE
     v_bad text;
 BEGIN
-    SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
-    FROM unnest(ARRAY['ix_external_product_seeds_excluded_by_admission', 'ix_catalog_offers_excluded_by_admission',
-                      'ix_catalog_products_excluded_by_admission']) AS name
-    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
-                      WHERE c.relname = name AND c.relnamespace = pg_catalog.to_regnamespace('public') AND i.indisvalid);
+    -- By table and column, not by name alone: the partial index on excluded_by_admission_id of each table, valid; the
+    -- foreign key from that column to seller_admissions (id), validated.
+    SELECT string_agg('ix_' || t || '_excluded_by_admission', ', ' ORDER BY t) INTO v_bad
+    FROM unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS u(t)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attname = 'excluded_by_admission_id'
+        WHERE i.indrelid = pg_catalog.to_regclass('public.' || t) AND c.relname = 'ix_' || t || '_excluded_by_admission'
+          AND i.indisvalid AND i.indnatts = 1 AND i.indkey[0] = a.attnum AND i.indpred IS NOT NULL);
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'migration 307 is not complete: index missing or not valid: % (drop the invalid index without blocking writers, then rerun its part 3)', v_bad;
+        RAISE EXCEPTION 'migration 307 is not complete: index missing, not valid or not the partial index on excluded_by_admission_id of its table: % (drop an invalid index without blocking writers, then rerun its part 3)', v_bad;
     END IF;
-    SELECT string_agg(name, ', ' ORDER BY name) INTO v_bad
-    FROM unnest(ARRAY['fk_external_product_seeds_excluded_by_admission', 'fk_catalog_offers_excluded_by_admission',
-                      'fk_catalog_products_excluded_by_admission']) AS name
-    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conname = name AND convalidated
-                      AND connamespace = pg_catalog.to_regnamespace('public'));
+    SELECT string_agg('fk_' || t || '_excluded_by_admission', ', ' ORDER BY t) INTO v_bad
+    FROM unnest(ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products']) AS u(t)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint k
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attname = 'excluded_by_admission_id'
+        WHERE k.conrelid = pg_catalog.to_regclass('public.' || t) AND k.contype = 'f' AND k.convalidated
+          AND k.confrelid = pg_catalog.to_regclass('public.seller_admissions') AND k.conkey = ARRAY[a.attnum]
+          AND k.conname = 'fk_' || t || '_excluded_by_admission');
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'migration 307 is not complete: foreign key missing or not validated: % (rerun its VALIDATE part)', v_bad;
+        RAISE EXCEPTION 'migration 307 is not complete: foreign key missing, not validated or not from excluded_by_admission_id to seller_admissions (id): % (rerun its VALIDATE part)', v_bad;
     END IF;
     SELECT string_agg(pg_catalog.format('PUBLIC needs %s%s on %s', privilege,
                                         CASE WHEN column_name IS NULL THEN '' ELSE ' (' || column_name || ')' END,

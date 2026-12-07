@@ -543,6 +543,15 @@ async def test_dry_run_refuses_a_key_it_cannot_form(db, monkeypatch):
     await _refuses_before_counting(monkeypatch, "examplestore.com.pe", BRAND, "unregistrable_domain")
 
 
+@pytest.mark.parametrize("host", ["linksynergy.com", "https://click.linksynergy.com/deeplink?id=1", "prf.hn"])
+def test_an_affiliate_tracking_host_is_refused_by_name(host):
+    """The exclusion mark never takes an affiliate network's tracking host as a row's domain, so a record on one would
+    cover nothing and its dry run would say 0: refused instead (307 review LOW 3)."""
+    with pytest.raises(exclusions.ExclusionRefused) as refused:
+        exclusions.exclusion_key(host, "Brand Alpha")
+    assert refused.value.code == "affiliate_tracking_host"
+
+
 def test_a_bad_domain_is_refused_before_a_version_dependent_brand():
     """The domain refusals come first, whatever the brand holds."""
     for domain, code in (("b\u00fccher-alpha.test", "international_domain"), ("examplestore.com.pe", "unregistrable_domain"),

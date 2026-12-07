@@ -5,11 +5,17 @@
 -- otherwise changed. Dropping a column drops its partial index and its foreign key with it. It leaves part 5's grants
 -- (SELECT on two tables 303 owns, SELECT on the settings to PUBLIC, and SELECT on catalog_products) in place.
 --
--- IT REFUSES while marking is on or any row is marked, unless the session says so:
---         SET pivota.destroy_seller_exclusion_marks = 'yes';
--- (a mark is a stop P4 serves from; dropping it would show a seller the owner hid). EVERY PART asks again, in the
+-- IT REFUSES while marking is on or any row is marked, unless the session says so, for that session only:
+--         PGOPTIONS='-c pivota.destroy_seller_exclusion_marks=yes' scripts/ops/apply_parted_migration.py <this file> --apply
+-- (or SET pivota.destroy_seller_exclusion_marks = 'yes' in the psql session that runs it). NEVER ALTER ROLE or ALTER
+-- DATABASE ... SET it: every later session of that role or database would then drop marks without being asked.
+--
+-- A mark is a stop P4 serves from: dropping it would show a seller the owner hid. EVERY PART asks again, in the
 -- same statement as its drops (one DO block each), so a caller that goes on past a refusal (plain psql -f without
 -- ON_ERROR_STOP) drops nothing in the parts after it either. A marked row is found through the partial index.
+--
+-- ORDER: 307's down, then 304's, then 303's. 304's down file does not refuse while 307 is applied, so this order is
+-- the runbook's to keep: never run 304's down with 307's marks or triggers in place.
 
 -- @part 1-triggers-and-functions transaction
 SET LOCAL lock_timeout = '3s';
@@ -73,7 +79,7 @@ BEGIN
         'public.seller_exclusion_offer_market(pg_catalog.text), '
         'public.seller_exclusion_seed_market(pg_catalog.text, pg_catalog.jsonb), '
         'public.seller_exclusion_seed_brand(pg_catalog.jsonb), public.seller_exclusion_domain_key(pg_catalog.text[]), '
-        'public.seller_exclusion_grants_missing(), '
+        'public.seller_exclusion_grants_missing(), public.seller_exclusion_record_rules_in_force(), '
         'public.seller_exclusion_public_holds(pg_catalog.text, pg_catalog.text, pg_catalog.text)';
     EXECUTE 'DROP TABLE IF EXISTS public.seller_exclusion_backmark_runs, public.seller_exclusion_remark_queue';
 END

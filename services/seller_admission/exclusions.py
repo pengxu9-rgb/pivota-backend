@@ -56,9 +56,10 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import db.database as _db_core
 from db.database import database
@@ -111,6 +112,7 @@ EXCLUSION_REFUSALS = (
     "invalid_host",  # not a well-formed public host name (and so no wildcard can reach a LIKE)
     "shared_platform_host",  # a public suffix or a shared hosting platform given alone: no seller
     "unregistrable_domain",  # S1: no registrable domain, no key
+    "affiliate_tracking_host",  # an affiliate network's tracking host is never a row's domain: it would match nothing
     "version_dependent_brand",  # the code copies give no key: the copies' Unicode versions can read it differently
     "empty_brand_key",  # S1: an empty brand key is never written
     "brand_normalises_to_wildcard",  # only a literal '*' means every brand
@@ -172,6 +174,12 @@ def exclusion_key(domain: Any, brand: Any) -> ExclusionKey:
     selling_domain = seller_registrable_domain(domain)
     if selling_domain is None:
         raise ExclusionRefused("unregistrable_domain", "the domain has no registrable domain to key the record on")
+    if selling_domain in row_keys.AFFILIATE_HOSTS:
+        raise ExclusionRefused(
+            "affiliate_tracking_host",
+            "the host is an affiliate network's tracking host, which the exclusion mark never takes as a row's domain: "
+            "the record would cover nothing; exclude the seller's own host",
+        )
     if brand == WILDCARD_BRAND:
         return ExclusionKey(selling_domain, WILDCARD_BRAND)
     if is_version_dependent(brand):
@@ -439,6 +447,22 @@ MARKED_ROW_TABLES = {
 }
 
 
+#: Each count runs under its own statement timeout inside the admin request: a count that takes longer is reported as
+#: unavailable (and the write then refuses `counts_unavailable`), never left running behind the request.
+COUNT_STATEMENT_TIMEOUT = "10s"
+_COUNT_TIMEOUT_SET = "SET LOCAL statement_timeout = '10s'"
+
+
+@asynccontextmanager
+async def _bounded_count() -> AsyncIterator[None]:
+    if not _db_core.IS_POSTGRES:
+        yield
+        return
+    async with database.transaction():
+        await database.execute(_COUNT_TIMEOUT_SET)
+        yield
+
+
 async def count_touched(key: ExclusionKey, as_of: datetime) -> Dict[str, Any]:
     """What an exclusion on `key` would touch, as of `as_of`. Read-only."""
     counts: Dict[str, Optional[int]] = {}
@@ -446,7 +470,8 @@ async def count_touched(key: ExclusionKey, as_of: datetime) -> Dict[str, Any]:
     unavailable: List[str] = []
     for name in COUNT_KEYS:
         try:
-            value = await _COUNTERS[name](key, as_of)
+            async with _bounded_count():
+                value = await _COUNTERS[name](key, as_of)
         except Exception:  # noqa: BLE001 - a table this host cannot read is reported, never read as zero
             logger.warning("seller exclusion dry run: %s could not be counted", name, exc_info=True)
             value = None

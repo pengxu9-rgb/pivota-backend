@@ -25,8 +25,9 @@ nothing kept the marks, and the mark pass both sets the rows a record covers and
 mark but that it no longer covers. An `out_of_line` run: run it again; if it stays, a writer keeps rewriting the rows.
 
 THE EXIT CODE IS THE VERDICT: 0 done or dry run; 2 refused (the record does not exist, is not an exclusion, or
-marking is off); 3 held for review over BACKMARK_CAP_ROWS (nothing written when the count held it), or out of line
-after VERIFY_ROUNDS walks. The last line
+marking is off); 3 held for review over BACKMARK_CAP_ROWS (nothing written when the count held it), out of line
+after VERIFY_ROUNDS walks, or interrupted by a statement or lock timeout or a deadlock (`sqlstate` says which; every
+committed batch is kept, and a rerun resumes after the last one). The last line
 printed is `SELLER_EXCLUSION_BACKMARK_DONE <json>` (DONE_MARKER for scripts/ops/run_oneoff_job.sh); each batch
 prints a `SELLER_EXCLUSION_BACKMARK_PROGRESS <json>` line.
 """
@@ -77,7 +78,7 @@ async def run(argv: Optional[Sequence[str]] = None, *, db: Any = None, **kwargs:
         _print("SELLER_EXCLUSION_BACKMARK_DONE", {"status": "refused", "refused": exc.code, "message": exc.message})
         return EXIT_REFUSED
     _print("SELLER_EXCLUSION_BACKMARK_DONE", summary)
-    return EXIT_HELD if summary.get("status") in ("held_over_cap", "out_of_line") else EXIT_OK
+    return EXIT_HELD if summary.get("status") in ("held_over_cap", "out_of_line", "interrupted") else EXIT_OK
 
 
 async def _main(argv: Optional[Sequence[str]] = None) -> int:
