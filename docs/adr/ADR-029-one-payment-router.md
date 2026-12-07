@@ -1,6 +1,6 @@
 # ADR-029: One purchase router for agent-paid orders on merchants not connected to Pivota
 
-**Status:** Proposed (rev 3), 2026-11-08, after three adversarial review passes. Acceptance waits on the owner's questions at the end. Nothing here is built or switched on by this ADR. **Amended 2026-11-23 (amendment 1)** with two decisions of the decision owner: the order among payment partners (D6, order rule 3) and an agent-set preference for agents that are not test agents (D2). See "Amendment 1" below. **Amended 2026-11-26 (amendment 2):** agent-paid checkout at a seller first seen in the request (D6). See "Amendment 2" below.
+**Status:** Proposed (rev 3), 2026-11-08, after three adversarial review passes. Acceptance waits on the owner's questions at the end. Nothing here is built or switched on by this ADR. **Amended 2026-11-23 (amendment 1)** with two decisions of the decision owner: the order among payment partners (D6, order rule 3) and an agent-set preference for agents that are not test agents (D2). See "Amendment 1" below. **Amended 2026-11-26 (amendment 2):** agent-paid checkout at a seller first seen in the request (D6). See "Amendment 2" below. **Amended 2026-12-07 (amendment 3):** buying a live seller inside the agent, on a signed offer reference, with an automatic buyable rule. See "Amendment 3" below.
 
 **Decision owner:** Founder. **Runtime owner of the router:** the payment orchestration code owner (to be named at acceptance).
 
@@ -11,6 +11,74 @@
 - **ADR-016:** Pivota is non-custodial.
 - **ADR-028:** Pivota completes the order on the merchant's checkout, D1 to D9. Unchanged, except where D6 below says how its rules are applied before any quote exists. Its D2 would be amended only if question 3 is answered yes.
 - **Payment orchestration P0 to P2c** (`services/payment_orchestration/`): the router (`router.choose_rail`), the unified purchase states (`rails.py`) and the parent ledger (`db/agent_purchase_ledger.py`).
+
+## Amendment 3 (owner, 2026-12-07): buying a live seller inside the agent
+
+*Decided by the owner on 2026-12-07; this ADR stays Proposed. Where it conflicts with Amendments 1 and 2 or the text below, this amendment governs. Companions: ADR-031 Amendment 4, ADR-033 Amendment 5. Nothing here is built or switched on, and nothing in it serves or is bought before ADR-031's open dependency 1 is answered.*
+
+**What the owner decided:**
+- buying inside the agent is the main path for a live seller, so the buyer is not sent out to a store;
+- a `likely` match is bought only after the buyer approves it;
+- the first rail is whichever provider is ready now, and a routing rule comes later;
+- no hand-kept list decides which live sellers are buyable;
+- the launch window widens to live sellers, with no per-purchase cap and no daily total of ours;
+- a seller is proven after 3 good orders.
+
+The rest carries those out as a reviewed design. Numbers marked as starting values may be changed when it is built.
+
+1. **The path.**
+   - A live seller is bought through a rail whose provider completes the store's checkout (executor `rail_managed`).
+   - The first is the rail that is ready: today, the A2A rail. A routing rule across rails is added when a second one is ready.
+   - A new payment method is its own design.
+   - Amendment 2 still applies.
+2. **The item is a signed offer reference, never a raw store variant.** The backend mints one for each served live offer, in the serving call. `start_purchase` accepts a live item only as that reference.
+   - **Format:** the existing v1 signed-claim format, with its own purpose label. That is HMAC-SHA256 over the claims, checked in constant time before parsing.
+   - **Key:** a new kept secret of the backend, under one name, and not on the gateway. The owner creates its value, and no session reads it.
+   - **Claims:**
+     - the agent id and the anchor;
+     - the seller domain, and the store's product and variant ids;
+     - the fingerprint;
+     - the market and the currency;
+     - the served unit price and the match level;
+     - the served time, the issue time and the expiry.
+   - **Lifetime:** 15 minutes (starting value).
+   - **At purchase, every check is made again:**
+     - the signature and the lifetime;
+     - the calling agent is the bound one, and is still on the serve list;
+     - the switches;
+     - the pair is active and not pulled;
+     - the seller is admitted and buyable (item 5);
+     - a fresh door read's fingerprint equals the bound one.
+   - **Any failure** gives one public code, `offer_no_longer_available`. The detail goes to the log only.
+   - This is a new contract between the gateway and the backend.
+3. **The price** comes from the fresh door read at purchase. The rail's quote must match it and the approved total, or the purchase is refused, on the existing refuse-on-mismatch path, with no tolerance.
+4. **The buyer approves the store's own item.** This is ADR-028 D7's confirmation, for a `likely` match.
+   - **The approval page shows** the store's title and variant from that door read, and its image by the store's own URL, never re-hosted.
+   - **The page's image policy** admits one platform image host and no other, and a test pins it. An image on any other host is not shown.
+   - **The record under the purchase's consent keeps** the match level, the bound fingerprint, and a hash of the shown title and variant.
+5. **Which live sellers are buyable: an automatic rule, with no hand-kept list** (owner). On the A2A rail, a seller is buyable in a market when all of these hold:
+   - it is admitted (ADR-033), not pulled, and its pair is active;
+   - it has a fresh eligible cart-link verdict for that domain and market (ADR-033 Amendment 5, item 2);
+   - it meets ADR-030 D11's run condition, where that is enforced;
+   - its proof state is not `blocked` (item 6);
+   - at buy time, the rail's quote matches what the buyer approved.
+
+   The rail's existing list stays, for merchants proven by hand.
+6. **The proof state is written by the purchase path, not by a person.** There is one row per (canonical domain, market), beside the rail's ledger (migration 310).
+   - **`trial` comes first.**
+     - One open order at a time, enforced by a unique index.
+     - Each order is at most a trial cap (starting value USD 150, for the owner to confirm at the flip).
+     - A trial order over the cap is shown as a link.
+   - **`proven` comes after 3 good orders** (owner). A good order is one the rail completes with the merchant's order number, and a charged total equal to the approved total. The trial limits then lift.
+   - **`blocked` follows** a failed or mismatched order, a refund by the merchant, or a pull. Only a person lifts it, through an admin route, with a typed reason and an audit row.
+   - **Only the rail worker's terminal states write it.** An agent's input never does.
+7. **The launch window is widened to live sellers** (owner).
+   - **Agents:** the current pilot agent and our own shopping agent. Never a partner or sandbox agent.
+   - **Market:** US and USD first.
+   - **Caps:** no per-purchase cap and no daily total of ours. Only the trial limits apply.
+   - **The bounds** are confirmed at the flip. Each widening, to a market or an agent, is the owner's go.
+8. **After the order.** It is not yet checked what order status, cancel, refund and returns support for a rail-completed order at an observed seller. Whatever is partial is told to the buyer before paying.
+9. **Text this amendment overrides:** for a live seller only, the A2A rail's rule that a merchant is routable only once it is on the hand-kept list of proven merchants. Item 6's proof state answers it instead.
 
 ## Amendment 2 (owner, 2026-11-26): agent-paid checkout at a seller first seen in the request
 
