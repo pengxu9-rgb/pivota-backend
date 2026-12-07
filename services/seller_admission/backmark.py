@@ -403,11 +403,19 @@ def _out_of_line(rid: int, fresh: Optional[int], cur: Optional[int]) -> bool:
 async def read_committed(db: Any) -> AsyncIterator[None]:
     """A transaction at READ COMMITTED, named rather than the role's default: migration 304 refuses a withdrawal (a
     lift, an expiry) and a hold at any other level, because a snapshot older than its lock would misread the seller's
-    records. SQLite has no levels: the statement runs as it is."""
-    if _db_core.IS_POSTGRES:
-        async with db.transaction(isolation="read_committed"):
+    records. SQLite has no levels: the statement runs as it is.
+
+    Inside a transaction the caller already opened, the level is the caller's (a nested transaction is a savepoint and
+    cannot change it): the statement then runs in a savepoint, and 304 answers a wrong level with its own named refusal.
+    (databases 0.7 keeps a connection's open transactions in `_transaction_stack`.)"""
+    if not _db_core.IS_POSTGRES:
+        yield
+        return
+    if getattr(db.connection(), "_transaction_stack", None):
+        async with db.transaction():
             yield
-    else:
+        return
+    async with db.transaction(isolation="read_committed"):
         yield
 
 
