@@ -76,14 +76,14 @@ The rest carries those out as a reviewed design. Numbers marked as starting valu
      - a charged total that differs from the approved total;
      - a dispute or chargeback;
      - a cancel or refund by the merchant that the buyer did not ask for;
-     - a pull;
-     - in `trial`, a failed order.
+     - a failed order;
+     - a pull.
 
      Only a person lifts it, through an admin route, with a typed reason and an audit row.
    - **A refund from a return the buyer asked for** is normal commerce. It does not block the store and does not count against it. Inside the trial, that order does not count as good.
    - **Only the rail worker's terminal states write it.** An agent's input never does.
 7. **The launch window is widened to live sellers** (owner).
-   - **Agents:** the current pilot agent and our own shopping agent. Never a partner or sandbox agent.
+   - **Agents:** the pilot agent, which is our own shopping agent. Never a partner or sandbox agent.
    - **Market:** US and USD first.
    - **Caps:** no per-purchase cap and no daily total of ours. Only the trial limits apply.
    - **The bounds** are confirmed at the flip. Each widening, to a market or an agent, is the owner's go.

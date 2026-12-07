@@ -10,7 +10,7 @@
 
 **What the owner decided.** Open dependency 1 is not answered in writing (item 1); this amendment is written now and records it as open. Every admitted seller is served, whether or not a credit program covers it (item 7). A `likely` match is served, labelled (item 5). The first agent served is our own shopping agent (item 5). A live seller no rail can complete is shown last, as a link to the store (item 8). The rest carries those out as a reviewed design; numbers marked as starting values may be changed when it is built.
 
-1. **Open dependency 1 is still open. A correction.** The catalog operator's answer of 2026-11-26, which Amendment 2 item 2 calls written, was given to the owner but is not in writing (owner, 2026-12-07). A written answer has been requested. The same request asks for the request limit, and how the operator itself completes purchases at sellers its catalog returns.
+1. **Open dependency 1 is still open. A correction.** The catalog operator's answer of 2026-11-26, which Amendment 2 item 2 calls written, was given to the owner but is not in writing (owner, 2026-12-07). A written answer is being requested by the owner. The same request asks for the request limit, and how the operator itself completes purchases at sellers its catalog returns.
    - **Until a written answer is on file:**
      - nothing found through the catalog is kept: no pointer and no match decision;
      - no live seller is served or bought;
