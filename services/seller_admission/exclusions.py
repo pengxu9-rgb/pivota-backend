@@ -62,6 +62,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import db.database as _db_core
 from db.database import database
+from services.seller_admission.backmark import read_committed
 from services.offer_seller_identity import is_known_retailer
 from services.seller_admission import backmark, row_keys
 from services.seller_admission.brand_key import WILDCARD_BRAND, is_version_dependent, seller_brand_key
@@ -609,7 +610,8 @@ async def write_exclusion(
     }
     try:
         if _db_core.IS_POSTGRES:
-            row = await database.fetch_one(_INSERT_SQL_POSTGRES, values)
+            async with read_committed(database):
+                row = await database.fetch_one(_INSERT_SQL_POSTGRES, values)
         else:
             row = await database.fetch_one(_INSERT_SQL_SQLITE, values)
     except Exception as exc:  # noqa: BLE001 - the table's own refusals are named; anything else propagates
@@ -652,7 +654,9 @@ SELECT id, selling_domain, brand_key, market, tier, withdrawn_at FROM seller_adm
 
 async def lift_exclusion(*, record_id: int, owner_go_ref: str, reason: str, actor: str) -> Dict[str, Any]:
     try:
-        row = await database.fetch_one(_LIFT_SQL, {"id": record_id, "by": actor, "reason": reason, "go": owner_go_ref})
+        async with read_committed(database):
+            row = await database.fetch_one(_LIFT_SQL, {"id": record_id, "by": actor, "reason": reason,
+                                                       "go": owner_go_ref})
     except Exception as exc:  # noqa: BLE001 - the table's own refusals are named; anything else propagates
         if _is_integrity_violation(exc):
             raise _database_refusal(exc) from exc

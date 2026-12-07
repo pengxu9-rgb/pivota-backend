@@ -1749,3 +1749,45 @@ async def test_a_missing_settings_row_is_an_error_never_marking_off(pg, private)
     finally:
         raw.rollback()
         raw.close()
+
+
+# ── READ COMMITTED, named: a role whose default is another level can still lift and expire ───────────────────
+
+
+@pytest.mark.parametrize("level", ["repeatable read", "serializable"])
+async def test_the_lift_and_the_expiry_sweep_name_read_committed_whatever_the_roles_default(private, monkeypatch, level):
+    """Migration 304 refuses a withdrawal outside READ COMMITTED. With the role's default set to another level, the
+    admin lift and the expiry sweep still withdraw (each names READ COMMITTED for its own statement), and the record
+    is withdrawn; without the named level they were refused (record_refused_by_database)."""
+    from databases import Database
+
+    from services.seller_admission import backmark, exclusions
+
+    raw = private.raw()
+    with raw.cursor() as cur:
+        cur.execute("SELECT current_user")
+        role = cur.fetchone()[0]
+        cur.execute(f'ALTER ROLE "{role}" SET default_transaction_isolation = %s', (level,))
+    db = Database(private.url)
+    await db.connect()
+    try:
+        assert await db.fetch_val("SHOW default_transaction_isolation") == level
+        await _reset(db)
+        lifted = await _record(db, domain="liftstore.test")
+        expiring = int(await db.fetch_val(
+            "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, expires_at) "
+            "VALUES ('expirestore.test', '*', '*', 'excluded', 'person', CURRENT_TIMESTAMP - interval '1 minute') "
+            "RETURNING id"))
+        monkeypatch.setattr(exclusions, "database", db)
+        out = await exclusions.lift_exclusion(record_id=lifted, owner_go_ref="go-1", reason="lifted", actor="reviewer")
+        assert out["record_id"] == lifted
+        swept = await backmark.expiry_sweep(apply=True, db=db, poke=_NoPoke(), sleep=_no_sleep)
+        assert expiring in swept["withdrawn"], swept
+        rows = await db.fetch_all("SELECT id, withdrawn_at FROM seller_admissions WHERE id IN (:a, :b)",
+                                  {"a": lifted, "b": expiring})
+        assert all(r["withdrawn_at"] is not None for r in rows) and len(rows) == 2
+    finally:
+        await db.disconnect()
+        with raw.cursor() as cur:
+            cur.execute(f'ALTER ROLE "{role}" RESET default_transaction_isolation')
+        raw.close()

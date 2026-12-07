@@ -71,9 +71,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Set
 
 import db.database as _db_core
 from db.database import database
@@ -396,6 +397,18 @@ def _out_of_line(rid: int, fresh: Optional[int], cur: Optional[int]) -> bool:
 
 
 # ── small reads ────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+@asynccontextmanager
+async def read_committed(db: Any) -> AsyncIterator[None]:
+    """A transaction at READ COMMITTED, named rather than the role's default: migration 304 refuses a withdrawal (a
+    lift, an expiry) and a hold at any other level, because a snapshot older than its lock would misread the seller's
+    records. SQLite has no levels: the statement runs as it is."""
+    if _db_core.IS_POSTGRES:
+        async with db.transaction(isolation="read_committed"):
+            yield
+    else:
+        yield
 
 
 async def record_rules_in_force(db: Any = None) -> bool:
@@ -907,7 +920,8 @@ async def expiry_sweep(
     await _refuse_unless_record_rules(db)
     for r in expired:
         reason = f"expired at {_iso(r['expires_at'])} (ADR-033 S11 expiry sweep)"
-        row = await db.fetch_one(_EXPIRE_SQL, {"id": int(r["id"]), "reason": reason, "now": _db_time(now)})
+        async with read_committed(db):
+            row = await db.fetch_one(_EXPIRE_SQL, {"id": int(r["id"]), "reason": reason, "now": _db_time(now)})
         if row is None:
             continue  # withdrawn by someone else meanwhile
         rid = int(row["id"])
