@@ -86,7 +86,7 @@ def test_the_seed_brand_paths_are_the_order_serving_reads_a_seeds_brand_in():
 
 def test_the_trigger_watches_no_heartbeat_column():
     text = MIGRATION.read_text(encoding="utf-8")
-    lists = re.findall(r"BEFORE INSERT OR UPDATE OF (.*?)\n\s*ON (\w+)", text, re.S)
+    lists = re.findall(r"BEFORE INSERT OR UPDATE OF (.*?)\n\s*ON public\.(\w+)", text, re.S)
     assert {table for _, table in lists} == {"external_product_seeds", "catalog_offers", "catalog_products"}
     for columns, table in lists:
         names = {c.strip() for c in columns.replace("\n", " ").split(",")}
