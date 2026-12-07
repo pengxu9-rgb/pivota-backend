@@ -987,6 +987,38 @@ async def test_307_holds_no_record_rule_and_304s_keeps_a_marked_records_key(pg):
     assert "withdrawal is final" in str(caught.value)
 
 
+async def test_a_stale_brand_key_on_an_exclusion_cannot_be_moved_even_to_its_own_functions_value(private):
+    """An exclusion whose stored brand key a later function would refuse (planted here with the CHECK dropped and put
+    back NOT VALID, in a transaction rolled back) keeps it: an UPDATE to exactly seller_brand_key(brand_key) is refused
+    by 304, by its constraint name, because a mark stands for what its record covers. The runbook says: write a new
+    record under the right key."""
+    import psycopg2
+
+    raw = private.raw()
+    raw.autocommit = False
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE public.seller_admissions DROP CONSTRAINT ck_seller_admissions_brand_key_normal_form")
+            cur.execute("INSERT INTO public.seller_admissions (selling_domain, brand_key, market, tier, origin) "
+                        "VALUES ('stalestore.test', 'Brand Alpha', '*', 'excluded', 'person') RETURNING id")
+            rid = cur.fetchone()[0]
+            cur.execute("ALTER TABLE public.seller_admissions ADD CONSTRAINT ck_seller_admissions_brand_key_normal_form "
+                        "CHECK (brand_key = '*' OR brand_key IS NOT DISTINCT FROM public.seller_brand_key(brand_key)) "
+                        "NOT VALID")
+            cur.execute("SELECT public.seller_brand_key(brand_key) FROM public.seller_admissions WHERE id = %s", (rid,))
+            assert cur.fetchone() == ("brand alpha",), "the planted key is stale: its own function maps it elsewhere"
+            cur.execute("SAVEPOINT s")
+            with pytest.raises(psycopg2.Error) as caught:
+                cur.execute("UPDATE public.seller_admissions SET brand_key = public.seller_brand_key(brand_key) "
+                            "WHERE id = %s", (rid,))
+            assert caught.value.pgcode == "23514"
+            assert caught.value.diag.constraint_name == "seller_admissions_live_record_kept", caught.value
+            cur.execute("ROLLBACK TO SAVEPOINT s")
+    finally:
+        raw.rollback()
+        raw.close()
+
+
 async def test_without_304s_record_rules_nothing_is_marked_and_the_apply_is_not_complete(pg, private):
     """With 304's update guard disabled, the back-mark refuses `record_rules_off` and part 7 refuses to call the apply
     complete; enabled again, both go on."""
@@ -1721,7 +1753,17 @@ async def test_the_down_file_refuses_while_marking_is_on_or_a_row_is_marked(pg, 
         code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply", destroy_marks=True)
         assert code == 0, "\n".join(lines)
         assert _columns(raw) == []
+        # Then the order the files were applied in, backwards: 307, 304, 303.
+        with raw.cursor() as cur:
+            cur.execute("SET pivota.destroy_seller_admissions = 'yes'")
+        _apply_file_in_one_transaction(raw, _M304_DOWN)
+        _apply_file_in_one_transaction(raw, _M303_DOWN)
+        with raw.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.seller_admissions'), to_regclass('public.seller_admission_seller_clears')")
+            assert cur.fetchone() == (None, None)
     finally:
+        _apply_file_in_one_transaction(raw, _M303)
+        _apply_304(raw)
         raw.close()
         _apply_307(private.url)
 
