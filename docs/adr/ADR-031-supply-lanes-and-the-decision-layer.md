@@ -4,6 +4,60 @@
 
 **Decision owner:** Founder. **Runtime owners:** the gateway owner (request-time lanes, the price cache), the backend owner (identity, seller facts, records, scheduled lanes).
 
+## Amendment 4 (owner, 2026-12-07): a live seller is served from kept pointers, and what is kept
+
+*Decided by the owner on 2026-12-07; this ADR stays Proposed. Where it conflicts with Amendments 1 to 3 or the text below, this amendment governs. Companions: ADR-029 Amendment 3, ADR-033 Amendment 5. Nothing here is built or switched on, and nothing in it serves or is bought before open dependency 1 is answered (item 1).*
+
+**What the owner decided.** Open dependency 1 is not answered in writing (item 1); this amendment is written now and records it as open. Every admitted seller is served, whether or not a credit program covers it (item 7). A `likely` match is served, labelled (item 5). The first agent served is our own shopping agent (item 5). A live seller no rail can complete is shown last, as a link to the store (item 8). The rest carries those out as a reviewed design; numbers marked as starting values may be changed when it is built.
+
+1. **Open dependency 1 is still open. A correction.** The catalog operator's answer of 2026-11-26, which Amendment 2 item 2 calls written, was given to the owner but is not in writing (owner, 2026-12-07). A written answer is being requested by the owner. The same request asks for the request limit, and how the operator itself completes purchases at sellers its catalog returns.
+   - **Until a written answer is on file:**
+     - nothing found through the catalog is kept: no pointer and no match decision;
+     - no live seller is served or bought;
+     - `IDENTITY_LANE_INTAKE_CATALOG_FOUND` stays off.
+   - A shadow run that keeps nothing may go on.
+   - **When it arrives,** its date and scope are recorded here in our own words, with no quote and no names. Only then may the sub-switch go on.
+   - **Open for the owner:** Amendment 2 item 2's rule, that a listing goes to a model vendor only where its source allows it, rested on the same answer. Whether that use also waits for the written answer is the owner's question.
+2. **Serving reads kept pointers. It does not search.**
+   - **The first call.** A listed agent's `get_offers` answers at once with stored offers, plus a `live_search` status: `running`, `done` or `not_run`, with a retry hint and a reason.
+   - **After the answer,** search, the request judge and lane intake run, and write pointers.
+   - **A later call** for the same product reads those pointers. For each seller it serves, at most the per-call store cap:
+     - it reads that seller's own door in that request;
+     - it checks that the fresh read's identity fingerprint equals the pointer's;
+     - it makes one admission call;
+     - it builds the offer from that read.
+   - No catalog search and no judge run on the serving path.
+   - This narrows Amendment 1 item 1: a seller found by search is served from a later call, not in the answer that found it.
+3. **What is kept (D1, for this lane).** Pointers, admission records, an in-flight lease, operator pulls (item 6), and the purchase proof state (ADR-029 Amendment 3, item 6).
+   - **A pointer holds:**
+     - the anchor: our product key, or a partner's line by its fingerprint;
+     - the seller domain, and the store's product and variant ids;
+     - the market, the verdict, the grain and the judge version;
+     - a one-way fingerprint of the identity fields: sha256 of one canonical form;
+     - when it was last judged, and why it was reverted, if it was.
+   - **The lease holds** an anchor key, a market and a time. It lives for seconds (starting value 30 s).
+   - **No price, stock, link, title, image or description is kept.** A served live offer is built fresh in each request from that request's door read, and is never stored (Amendment 1 item 7).
+4. **A pointer is served only while all of these hold:**
+   - its judge version is the current one;
+   - it was judged within 30 days (starting value);
+   - the fresh door read's fingerprint equals the kept one;
+   - the seller's admission answers "show" in that request.
+
+   Otherwise it is not served, and it goes back to the judge after the answer.
+5. **Who is served.**
+   - Only agents on a serve allow list (`LIVE_LANE_SERVE_AGENTS`). Every switch is re-read at serve time.
+   - The first agent is our own shopping agent, proven on staging first. Each further agent is added one at a time, on the owner's go.
+   - `match` is `confirmed` or `likely`, labelled. Today every served offer is `likely`, because the request judge reads no image.
+6. **A person can pull a pair.** An admin route records an operator pull, with a reason that stays (migration 309). A pulled pair stops serving from the next call, and a later judge run does not restore it.
+7. **Credit is not a condition** (owner). Every admitted seller is served, credited or not.
+   - Its link goes only through the signed redirect, to the door's own URL.
+   - A credit program's wrapper is added program by program, after its transform entry is reviewed.
+8. **A live seller no rail can complete** is shown last, as a link to the store through the signed redirect. It never has a buy option (owner). A seller a rail can complete is bought inside the agent (ADR-029 Amendment 3).
+9. **Text this amendment overrides:**
+   - Amendment 2 item 2's "by its written answer to the owner of 26 November" (item 1);
+   - Amendment 1 item 1's serving in the same answer, for this build (item 2);
+   - Amendment 1 item 3's list of what is kept from a door, which item 3 restates.
+
 ## Amendment 3 (owner, 2026-12-01): feeds a source grants us, and the copy we keep of them
 
 *Decided by the owner on 2026-12-01; this ADR stays Proposed. Where it conflicts with Amendments 1 and 2 or the text below, this amendment governs. Companions: ADR-032 Amendment 3, ADR-033 Amendment 4, ADR-034 Amendment 3.*
@@ -599,7 +653,7 @@ Each phase ships alone, behind its switch. None depends on the payment work, and
 
 ## Open dependencies
 
-1. A written answer from the catalog's operator: may Pivota keep bare product and variant ids as join keys beside its own match decisions, and show its offers beside offers from other sources. The same request asks whether field values derived from a listing's content (size, shade, identifiers) may be kept beside those ids (ADR-032 question 5).
+1. A written answer from the catalog's operator: may Pivota keep bare product and variant ids as join keys beside its own match decisions, and show its offers beside offers from other sources. The same request asks whether field values derived from a listing's content (size, shade, identifiers) may be kept beside those ids (ADR-032 question 5). **Still open on 2026-12-07:** the answer of 2026-11-26 is not in writing (Amendment 4, item 1).
 2. A direct re-read of each source's rules. Done on 2026-11-23 for the catalog operator's caching and use rules, which cover its store endpoints too; its two pages no longer disagree on caching. Still owed for its request limit and for every other source.
 3. For each further store platform: which calls of D2 it offers a buyer-side platform, under what identity and terms.
 4. The ADR-030 D8 profile facts, which spec negotiation and the terms record read.
