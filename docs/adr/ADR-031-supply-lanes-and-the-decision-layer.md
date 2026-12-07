@@ -35,11 +35,12 @@
    - integrated merchants' stored offers come after live sellers. They still serve (owner), but they fall outside the cap when the groups before them fill it;
    - within each group, D6's order holds;
    - how the gateway tells an integrated merchant from an observed seller, from stored facts, is set in the change that builds this;
-   - **open for the owner:** Amendment 4 item 8 shows a live seller that no rail can complete last, as a link. It is not decided whether integrated merchants' stored offers rank before or after that link.
+   - integrated merchants' stored offers also rank after a live seller that no rail can complete, which Amendment 4 item 8 shows as a link (owner, 2026-12-08: "After the link"). So they are the last group. That link is last among live sellers, and comes before them.
 5. **Text this amendment overrides:**
    - Amendment 4 item 1's "Open for the owner" bullet (item 1);
    - D6's "This ADR adds no rank input and removes none", for item 4's groups only;
    - Amendment 3 item 12.3's "Stored offers are taken first", for integrated merchants' stored offers (item 4).
+   - Amendment 4 item 8's "shown last": that link is last among live sellers, and integrated merchants' stored offers come after it (item 4).
 
    Amendment 2 item 2's rule that a source is added only when its terms allow it is not overridden (item 3).
 
