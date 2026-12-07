@@ -22,8 +22,8 @@
 3. **The next platform is Cafe24, read through its stores' own UCP doors** (owner, 2026-12-08). This sets the order of platforms only. A Cafe24 listing is judged in the request, and shown live, only once all of these hold:
    - **Its terms allow it.** Cafe24's terms are read for this use and allow it. Amendment 2 item 2 stands: each further source is added when its terms allow it. They have not been read yet.
    - **A store's door answers our reads.** On staging (2026-12-07):
-     - a store's door was reachable only through the merchant door relay;
-     - its catalog search refused our agent profile, because the store speaks only UCP 2026-08-25 and our profile declares 2026-04-08.
+     - a store's door was read through the merchant door relay; the direct path from staging timed out;
+     - its catalog search refused our agent profile (`invalid_profile_url`). The cause is not yet known: the store lists only UCP 2026-08-25, our profile declares 2026-04-08, and the store did not fetch our profile before refusing.
 
      The agent profile is shared by every door we read, Shopify's included, so changing it is its own reviewed change.
    - **The judge and lane intake take a Cafe24 door as a source.** Migration 305 allows only `shopify_door`, so this needs a migration.
