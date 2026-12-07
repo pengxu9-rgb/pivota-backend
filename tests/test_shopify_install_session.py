@@ -364,3 +364,44 @@ async def test_guard_refuses_the_install_session_on_sensitive_routes_only(env) -
     # A forged token that only claims install_session is not decoded as one: the route answers.
     forged = jwt.encode({"install_session": True, "sub": "x", "email": "x", "role": "merchant"}, "wrong-key-0123456789abcdef0123456789")
     assert call("GET", "/merchant/api-credentials", forged).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_path_variants_of_a_guarded_route_never_reach_the_handler(env, monkeypatch) -> None:
+    """Through the live app: a trailing slash, a case change, a doubled slash or a
+    percent-encoded letter on a guarded route gets a redirect, a 404 or the 403, never the
+    handler. The redirect is followed too, with the bearer header still on it."""
+    import main
+    import routes.merchant_dashboard_routes as dashboard
+
+    module, _ = env
+    token = (await _exchange(module, (await _callback(module))["session_code"]))["token"]
+
+    reached: list = []
+
+    async def handler_reached(*args, **kwargs):
+        reached.append(args)
+        raise AssertionError("the guarded handler ran")
+
+    monkeypatch.setattr(dashboard, "_resolve_merchant_id", handler_reached)
+    client = TestClient(main.app, raise_server_exceptions=False)  # no lifespan: no DB startup
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # The plain path proves the request crosses the whole middleware stack to the guard.
+    plain = client.get("/merchant/api-credentials", headers=headers)
+    # The app's error handler re-wraps every 403 in its standard envelope; the message survives.
+    assert plain.status_code == 403
+    assert "Finish account setup first" in plain.text
+
+    for path in (
+        "/merchant/api-credentials/",
+        "/Merchant/api-credentials",
+        "/merchant/API-credentials",
+        "//merchant/api-credentials",
+        "/merchant/api%2Dcredentials",
+    ):
+        direct = client.get(path, headers=headers, follow_redirects=False)
+        assert direct.status_code in (307, 308, 403, 404), (path, direct.status_code)
+        followed = client.get(path, headers=headers, follow_redirects=True)
+        assert followed.status_code in (403, 404), (path, followed.status_code)
+    assert reached == []

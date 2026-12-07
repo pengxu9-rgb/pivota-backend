@@ -16,7 +16,9 @@ from middleware.install_session_guard import _RULES, is_refused_for_install_sess
 
 _KEYWORDS = re.compile(
     r"password|api[-_]?key|credential|secret|bank|payout|billing|invite|token|refresh"
-    r"|kyc|kyb|psp|profile|/delete|/users|team|member",
+    r"|kyc|kyb|psp|profile|/delete|/users|team|member"
+    r"|email|domain|connect|permission|override|owner|transfer|withdraw|capture|charge"
+    r"|subscription|plan|uninstall",
     re.I,
 )
 # Prefixes an install session (role merchant) cannot use anyway: staff, agent, buyer,
@@ -56,7 +58,25 @@ REVIEWED_OPEN = {
     ("GET", "/api/billing/plans"): "public plan list",
     ("POST", "/orders/{order_id}/refund-observability/refresh"): "recomputes a view",
     ("DELETE", "/merchant/products/{product_id}"): "the merchant's own catalog, normal dashboard work",
+    ("GET", "/integrations/stores/support-email"): "read only",
+    ("POST", "/integrations/shopify/connect-employee"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/integrations/wix/connect-employee"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/mcp/test-connection"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/api/operations/send-welcome-email"): "needs the MANAGE_OPERATIONS permission",
+    ("GET", "/platform-connectors/analytics"): "EMPLOYEE_STAFF_ROLES only",
+    ("GET", "/platform-connectors/logs"): "EMPLOYEE_STAFF_ROLES only",
+    ("GET", "/platform-connectors/merchants"): "EMPLOYEE_STAFF_ROLES only",
+    ("GET", "/platform-connectors/status"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/platform-connectors/sync-all"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/platform-connectors/test-connection"): "EMPLOYEE_STAFF_ROLES only",
+    ("POST", "/platform-connectors/test/{merchant_id}"): "tests the caller's own merchant connection (assert_merchant_scope)",
+    ("POST", "/v1/catalog/connectors/shopify/webhooks"): "writes only the caller's own catalog (_require_catalog_scope)",
 }
+# Also named in review and outside the walk above, by prefix: the routing-governance writes
+# (/employee/routing/policies/..., /employee/routing/agents/{id}/override-permission) need
+# get_current_employee; DELETE /agents/{id}/routing/policies/{id} needs assert_agent_scope (a
+# merchant token has no agent_id); /internal/reviews/v1/invitation/send-email-from-order needs
+# the X-Internal-Key header.
 
 
 def _concrete(path: str) -> str:

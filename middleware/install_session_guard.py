@@ -3,7 +3,8 @@
 POST /integrations/shopify/session gives whoever completed an App Store install a 1-hour
 merchant session with no users row behind it (claim `install_session: true`). It opens the
 dashboard, but nothing that makes a lasting credential, moves money, reads bank details,
-changes who the account belongs to, or deletes it. Those wait until the installer finishes
+changes who the account belongs to, attaches another store's credentials, makes a lasting
+contact or brand-domain claim, or deletes it. Those wait until the installer finishes
 setup through /integrations/shopify/claim and signs in with their own email and password.
 
 Pure ASGI and path-based, so a route is covered whichever auth dependency it uses. The token
@@ -53,6 +54,12 @@ _RULES: Tuple[Tuple[Optional[frozenset], "re.Pattern[str]"], ...] = tuple(
         # Identity documents (KYC/KYB).
         (_ANY, r"/merchant/onboarding/(kyc|kyb)(/.*)?"),
         (_ANY, r"/merchant/onboarding/(upload|document/download)/.*"),
+        # Attaching other stores' credentials: connect more stores after setup.
+        (_ANY, r"/integrations/[^/]+/connect(-legacy|-sync)?"),
+        (_ANY, r"/merchant/integrations/store/connect"),
+        # Lasting contact and brand-identity claims.
+        ({"POST", "PUT", "PATCH", "DELETE"}, r"/integrations/stores/support-email"),
+        (_ANY, r"/api/brands/official-domains/declare"),
         # Deleting the merchant or its stores.
         ({"DELETE"}, r"/merchants/[^/]+"),
         (_ANY, r"/merchant/onboarding/delete/[^/]+"),
