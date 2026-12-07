@@ -15,6 +15,11 @@ Postgres can show:
     every record, constraint and trigger back.
   * The exclusion write's own statements, and its key check against the SQL copies (Amendment 3 item 7).
 
+WHAT CI RUNS, AND WHAT IT DOES NOT. CI runs this module on ONE database, with the job's own locale: the dialect gate
+on Postgres 15 and the restore check (.github/workflows/postgres-17-restore-check.yml) on 17, both en_US. Neither makes
+a C-locale database. The C-locale run is by hand (create the database with LC_COLLATE and LC_CTYPE 'C' and point
+DATABASE_URL at it); the C-collated-input test below covers the part of it a single en_US database can.
+
 This suite drops and rebuilds migration 303's objects, so it runs only against a throwaway database:
 
     DATABASE_URL=postgresql://postgres@localhost:5432/pivota_seller_admission_m1_test \\
@@ -184,8 +189,9 @@ async def test_the_key_functions_are_immutable_and_the_lookup_stable(m303):
 
 
 async def test_the_key_functions_lower_case_with_icu_whatever_the_database_locale(m303):
-    """Amendment 3 item 7 with ICU: the key does not follow this database's LC_CTYPE. Run on a C-locale database
-    too (see the module docstring); there lower() alone leaves every non-ASCII letter as it is."""
+    """Amendment 3 item 7 with ICU: the key does not follow this database's LC_CTYPE. On a C-locale database lower()
+    alone leaves every non-ASCII letter as it is; CI's database is en_US, so that case is a run by hand (see the
+    module docstring) and the next test covers it with C-collated input."""
     row = await m303.fetch_one(
         "SELECT seller_brand_key('\u0411\u0440\u0435\u043d\u0434') AS cyrillic, "
         "seller_brand_key('\u0391\u039b\u03a6\u0391\u03a3') AS greek, "
