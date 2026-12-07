@@ -1185,7 +1185,13 @@ _APP_MIDDLEWARE = {
     # SELLER_HOLD_CLEAR_WRITE is off and for /internal/sellers/v1* while SELLER_ADMISSION_AGENT is off, and passes every
     # other request through untouched; it reads no body and writes nothing.
     "SellerHoldClearDarkMiddleware", "SellerLiveAdmissionDarkMiddleware",
+    # Reviewed (Shopify install session, 2026-12-07): middleware/install_session_guard.py is a path deny-list
+    # for install-session tokens; it refuses no order-create route (asserted in the test below), reads no
+    # body and writes nothing.
+    "InstallSessionGuardMiddleware",
 }
+#: The order-create routes this contract walks. The install-session guard must pass them through.
+_ORDER_CREATE_ROUTES = (("POST", "/agent/v1/orders/create"), ("POST", "/agent/v2/orders"))
 _APP_HTTP_MIDDLEWARE_FUNCTIONS = {"add_service_version_headers", "cors_preflight_passthrough"}
 
 
@@ -1218,6 +1224,9 @@ def test_c1_no_router_or_app_dependency_and_only_the_reviewed_middleware_around_
         if isinstance(n, ast.Call) and _call_key(n) == "app.add_middleware" and n.args
     }
     assert added == _APP_MIDDLEWARE, f"middleware to review: {sorted(added ^ _APP_MIDDLEWARE)}"
+    from middleware.install_session_guard import is_refused_for_install_session
+
+    assert [r for r in _ORDER_CREATE_ROUTES if is_refused_for_install_session(*r)] == []
     http = {
         n.name for n in ast.walk(main)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
