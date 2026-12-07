@@ -389,9 +389,16 @@ async def test_path_variants_of_a_guarded_route_never_reach_the_handler(env, mon
 
     # The plain path proves the request crosses the whole middleware stack to the guard.
     plain = client.get("/merchant/api-credentials", headers=headers)
-    # The app's error handler re-wraps every 403 in its standard envelope; the message survives.
+    # ErrorHandlerMiddleware wraps the guard and re-wraps every 403 in the app's standard error
+    # envelope (error.code FORBIDDEN), so the guard's own INSTALL_SESSION_SETUP_REQUIRED code does
+    # not reach the client through the live app. The message survives, so this asserts on it.
     assert plain.status_code == 403
     assert "Finish account setup first" in plain.text
+
+    oauth = client.get(
+        "/integrations/shopify/oauth/start?shop=other-shop.myshopify.com", headers=headers, follow_redirects=False
+    )
+    assert oauth.status_code == 403 and "Finish account setup first" in oauth.text
 
     for path in (
         "/merchant/api-credentials/",

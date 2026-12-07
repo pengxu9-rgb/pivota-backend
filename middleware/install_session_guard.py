@@ -3,7 +3,7 @@
 POST /integrations/shopify/session gives whoever completed an App Store install a 1-hour
 merchant session with no users row behind it (claim `install_session: true`). It opens the
 dashboard, but nothing that makes a lasting credential, moves money, reads bank details,
-changes who the account belongs to, attaches another store's credentials, makes a lasting
+changes who the account belongs to, attaches another store's credentials or OAuth account, makes a lasting
 contact or brand-domain claim, or deletes it. Those wait until the installer finishes
 setup through /integrations/shopify/claim and signs in with their own email and password.
 
@@ -57,6 +57,11 @@ _RULES: Tuple[Tuple[Optional[frozenset], "re.Pattern[str]"], ...] = tuple(
         # Attaching other stores' credentials: connect more stores after setup.
         (_ANY, r"/integrations/[^/]+/connect(-legacy|-sync)?"),
         (_ANY, r"/merchant/integrations/store/connect"),
+        # OAuth starts are the same door: each binds a third-party account (another shop, a
+        # Google Search Console property) to the caller's merchant_id. Their callbacks stay
+        # open: unauthenticated, and bound to the state whoever started them got.
+        (_ANY, r"/integrations/[^/]+/oauth/start"),
+        (_ANY, r"/api/gsc/oauth/start"),
         # Lasting contact and brand-identity claims.
         ({"POST", "PUT", "PATCH", "DELETE"}, r"/integrations/stores/support-email"),
         (_ANY, r"/api/brands/official-domains/declare"),

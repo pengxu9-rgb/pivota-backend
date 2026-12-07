@@ -18,7 +18,7 @@ _KEYWORDS = re.compile(
     r"password|api[-_]?key|credential|secret|bank|payout|billing|invite|token|refresh"
     r"|kyc|kyb|psp|profile|/delete|/users|team|member"
     r"|email|domain|connect|permission|override|owner|transfer|withdraw|capture|charge"
-    r"|subscription|plan|uninstall",
+    r"|subscription|plan|uninstall|oauth|authorize|install|start",
     re.I,
 )
 # Prefixes an install session (role merchant) cannot use anyway: staff, agent, buyer,
@@ -71,6 +71,15 @@ REVIEWED_OPEN = {
     ("POST", "/platform-connectors/test-connection"): "EMPLOYEE_STAFF_ROLES only",
     ("POST", "/platform-connectors/test/{merchant_id}"): "tests the caller's own merchant connection (assert_merchant_scope)",
     ("POST", "/v1/catalog/connectors/shopify/webhooks"): "writes only the caller's own catalog (_require_catalog_scope)",
+    ("GET", "/integrations/shopify/install"): "the unauthenticated App Store entry: Shopify calls it with no Pivota JWT",
+    ("GET", "/integrations/shopify/oauth/callback"): "unauthenticated; bound to the OAuth state its starter got",
+    ("GET", "/integrations/wix/oauth/callback"): "unauthenticated stub (501)",
+    ("GET", "/integrations/cafe24/oauth/callback"): "unauthenticated; bound to its signed state",
+    ("GET", "/api/gsc/oauth/callback"): "unauthenticated; bound to its signed state (_verify_state)",
+    ("GET", "/api/gsc/oauth/status"): "read only",
+    ("POST", "/api/agent-center/bd/cold-start-audit"): "get_current_employee",
+    ("POST", "/api/agent-center/bd/cold-start-audit/export"): "get_current_employee",
+    ("POST", "/api/merchant-center/audit/actions/start"): "starts a dashboard audit action on the caller's own merchant",
 }
 # Also named in review and outside the walk above, by prefix: the routing-governance writes
 # (/employee/routing/policies/..., /employee/routing/agents/{id}/override-permission) need
