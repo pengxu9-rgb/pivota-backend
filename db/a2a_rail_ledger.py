@@ -1987,8 +1987,10 @@ def _listed(rows: Iterable[Any]) -> List[Dict[str, Any]]:
 # House style (db/reap_agentic_ledger): an advisory SELECT of due candidates, then ONE conditional
 # UPDATE per candidate that re-checks the state, the lease and the due time. Waiting on the buyer is
 # not a failed attempt, so `attempts` does not move in the two buyer states, nor while a row waits for the buyer's card
-# (the card choice's park code, only ever written on a `quoting` row and replaced by every transition): a long wait
-# must not leave a later write no reconcile attempts.
+# (the card choice's park code, only ever written on a `quoting` row and replaced by every transition), nor while an
+# `opened` row waits for the buyer's address (its park code, with its deadline set and still ahead on the DB's clock:
+# the deadline ends that wait; a NULL or passed deadline counts as before): a long wait must not leave a later write
+# no reconcile attempts, nor end a purchase before its own deadline.
 
 _SELECT_DUE_SQL = """
     SELECT id FROM a2a_rail_purchases
@@ -2006,6 +2008,8 @@ _CLAIM_SQL = """
            claimed_at = clock_timestamp(),
            attempts = CASE WHEN state IN ('needs_payment_method', 'awaiting_authorization')
                 OR last_error_code = 'card_choice_required'
+                OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL
+                    AND buyer_action_expires_at > clock_timestamp())
                 THEN attempts ELSE attempts + 1 END,
            updated_at = clock_timestamp()
      WHERE id = :id

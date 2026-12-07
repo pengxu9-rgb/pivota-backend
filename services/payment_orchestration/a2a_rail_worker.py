@@ -350,8 +350,10 @@ TOKEN_CURRENCIES = a2a_rail.TOKEN_CURRENCIES
 PAY_STEP_UNAVAILABLE = "pay_step_unavailable"
 
 PARKED_STATES = frozenset({"paying"})
-#: Claims of an `opened` purchase before it fails. Waiting on the buyer is not counted (the ledger),
-#: and `paying` is never capped (money may be moving; only the rail's answer ends it).
+#: Claims of an `opened` purchase before it fails. The ledger's claim (db/a2a_rail_ledger._CLAIM_SQL) does not
+#: count a claim of a row waiting on the buyer: `needs_payment_method` / `awaiting_authorization`, the card
+#: choice's park, and the shipping-address park while its deadline is set and still ahead (the deadline, not
+#: this cap, ends that wait). `paying` is never capped (money may be moving; only the rail's answer ends it).
 MAX_OPENED_ATTEMPTS = 20
 #: Requeue a claim only after this long: longer than the job's 300 s run deadline.
 STALE_LEASE_SECONDS = 600
