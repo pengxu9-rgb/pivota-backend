@@ -73,13 +73,14 @@ The rest carries those out as a reviewed design. Numbers marked as starting valu
      - A good order is the rail worker's terminal success, with the merchant's order number reported and a charged total equal to the approved total.
      - Each purchase is counted once, by its id, so a retried terminal write cannot count twice.
    - **`blocked` follows, in any state, `proven` included:**
-     - a charged total that differs from the approved total;
+     - the store's answer contradicts what the buyer approved: a total above the approved total, or another currency (`checkout_total_over_approved`, `vic_total_over_approved`, `vic_currency_mismatch`). The proof state is written when the worker holds the purchase on one of these codes, not only at a terminal state;
      - a dispute or chargeback;
      - a cancel or refund by the merchant that the buyer did not ask for;
-     - a failed order;
      - a pull.
-
-     Only a person lifts it, through an admin route, with a typed reason and an audit row.
+   - **`blocked` follows, in `trial` only:** a failure of the store's own checkout after our credential went in (`vic_checkout_failed`). Unchecked: whether the provider's "failed" can also mean a fault of its own; until that is known, the code counts.
+   - **Never blocks, and never counts against a store:** a buyer's or an issuer's decline (`card_declined`, `payment_declined`, `vic_authorization_declined`, `checkout_payment_reached_declined`); an approval or consent that expired; our own refusals and allowances (`checkout_confirm_total_refused`, `shipping_market_mismatch`, `merchant_check_unavailable`); and any fault of the rail, its provider or our worker (`http_error`, `auth_failed`, `protocol_error`, `rail_read_failed`, `worker_error`, the `token_*` codes, an enrollment that is no longer usable). None of these is a good order either.
+   - The build keeps the list of blocking codes in one place, with a test that every code the worker can write is in exactly one of the three groups.
+   - Only a person lifts `blocked`, through an admin route, with a typed reason and an audit row.
    - **A refund from a return the buyer asked for** is normal commerce. It does not block the store and does not count against it. Inside the trial, that order does not count as good.
    - **Only the rail worker's terminal states write it.** An agent's input never does.
 7. **The launch window is widened to live sellers** (owner).
