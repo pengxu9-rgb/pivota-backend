@@ -512,6 +512,27 @@ async def test_without_held_rows_the_scrub_ends_clear_and_is_idempotent(db):
     assert await _snapshot(db) == once
 
 
+@on_one_loop
+async def test_a_known_table_outside_public_does_not_stop_the_scrub_and_is_not_touched(db):
+    """Staging has agent_center.* tables with registry lines. scrub --apply locked them as public."schema.table" and
+    aborted (2026-12-08). They are known, and never planned, locked, held or analyzed."""
+    name = "agent_center.agent_center_demo_fixtures"
+    columns = list(P.REGISTRY[name])
+    await db.execute("CREATE SCHEMA agent_center")
+    await db.execute('CREATE TABLE agent_center.agent_center_demo_fixtures ('
+                     + ", ".join(f'"{c}" text' for c in columns) + ")")
+    await db.execute("INSERT INTO agent_center.agent_center_demo_fixtures (" + ", ".join(f'"{c}"' for c in columns)
+                     + ") VALUES (" + ", ".join(f"'{BUYER}{i}'" for i in range(len(columns))) + ")")
+    before = [tuple(r) for r in await db.fetch("SELECT * FROM agent_center.agent_center_demo_fixtures")]
+    await _fill(db, "orders", payment_status="'paid'")
+    code, lines = await _run(db, "census")
+    assert not [ln for ln in lines if ln.startswith(("UNKNOWN", "UNREADABLE"))], lines
+    code, lines = await _run(db, "scrub", "--apply")
+    assert code == P.EXIT_OK and lines[-1].startswith("CLEAR"), lines
+    assert BUYER not in str(await db.fetchval("SELECT customer_email FROM public.orders"))  # the scrub did run
+    assert [tuple(r) for r in await db.fetch("SELECT * FROM agent_center.agent_center_demo_fixtures")] == before
+
+
 @pytest.mark.parametrize("table", HELD)
 @on_one_loop
 async def test_one_held_row_alone_is_a_stop_that_names_it(db, table):
