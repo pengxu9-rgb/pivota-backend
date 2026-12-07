@@ -2,8 +2,8 @@
 -- checkpoint table reference seller_admissions. In PARTS, through scripts/ops/apply_parted_migration.py like 307
 -- itself: each part one transaction under SET LOCAL lock_timeout (a part that times out rolls back alone and is
 -- retried from that part). It DESTROYS every mark, the re-mark queue and the back-mark checkpoints; no row is
--- otherwise changed. Dropping a column drops its partial index and its foreign key with it. It leaves part 5's grants
--- (SELECT on two tables 303 owns, SELECT on the settings to PUBLIC, and SELECT on catalog_products) in place.
+-- otherwise changed. Dropping a column drops its partial index and its foreign key with it. 307 grants nothing on a
+-- table (its trigger bodies are SECURITY DEFINER), so there is nothing to revoke.
 --
 -- IT REFUSES while marking is on or any row is marked, unless the session says so, for that session only:
 --         PGOPTIONS='-c pivota.destroy_seller_exclusion_marks=yes' scripts/ops/apply_parted_migration.py <this file> --apply
@@ -79,8 +79,7 @@ BEGIN
         'public.seller_exclusion_offer_market(pg_catalog.text), '
         'public.seller_exclusion_seed_market(pg_catalog.text, pg_catalog.jsonb), '
         'public.seller_exclusion_seed_brand(pg_catalog.jsonb), public.seller_exclusion_domain_key(pg_catalog.text[]), '
-        'public.seller_exclusion_grants_missing(), public.seller_exclusion_record_rules_in_force(), '
-        'public.seller_exclusion_public_holds(pg_catalog.text, pg_catalog.text, pg_catalog.text)';
+        'public.seller_exclusion_grants_missing(), public.seller_exclusion_record_rules_in_force()';
     EXECUTE 'DROP TABLE IF EXISTS public.seller_exclusion_backmark_runs, public.seller_exclusion_remark_queue';
 END
 $down$;

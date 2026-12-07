@@ -78,26 +78,26 @@
 --             A failed build leaves an INVALID index: DROP INDEX CONCURRENTLY it and rerun the part (part 7 says so)
 --   4         functions (new ones only: 303's key functions are never replaced), the re-mark queue and the
 --             back-mark checkpoint table (new objects only)
---   5         the GRANTS the trigger bodies need, to PUBLIC and column by column (so a writer of now or later has
---             them, and nothing more); it ends by RAISING if any grant is still missing, so a GRANT that only warned
---             (no grant option) stops the apply before part 6 creates a trigger
+--   5         the trigger bodies made SECURITY DEFINER and taken from PUBLIC; it ends by RAISING if their owner lacks a
+--             privilege a body uses, before part 6 creates a trigger
 --   6         the triggers, in one transaction (SHARE ROW EXCLUSIVE on each table for an instant)
 --   7         the verification: RAISEs unless 304's record rules are in force, the three indexes are valid, the three
---             foreign keys validated and PUBLIC holds part 5's grants. The apply is complete only when part 7 passes
+--             foreign keys validated and the trigger bodies able to run as their owner. The apply is complete only
+--             when part 7 passes
 -- The trigger obeys seller_admission_settings.marking, which migration 303 creates FALSE: applying this file
 -- changes no row until a person sets marking on. The down file
 -- (db/migrations/down/307_seller_exclusion_mark_down.sql, also in parts, through the same runner) reverts it, and
 -- runs before 303's.
 --
--- GRANTS, NOT SECURITY DEFINER. The trigger bodies run as the writing role, which may be a gateway role with only
--- INSERT/SELECT/UPDATE on a catalog table, and may be given that after this file is applied. SECURITY DEFINER
--- trigger functions would avoid the grants; they are not used because then every writer would run the whole row-key
--- chain with the owner's rights, and a definer function hides which roles depend on these tables. Instead part 5
--- grants PUBLIC exactly what the bodies read and write, column by column: the record columns the lookup reads (not
--- reviewer, evidence, owner_go_ref or the withdrawal's words), the settings' switch, the re-mark queue's two columns,
--- catalog_products' key and brand, and EXECUTE on every function in the chain. A role created or granted later needs
--- nothing more. public.seller_exclusion_grants_missing() lists what PUBLIC lacks at any time; phase 1 P9's daily check
--- is to call it. The runner prints the server's notices for each part, so a GRANT's warning is never lost.
+-- SECURITY DEFINER, NOT GRANTS. The four trigger bodies are SECURITY DEFINER: they read the record and the switch and
+-- write the re-mark queue as their owner (the role that applies this file). So no writing role needs any grant on those
+-- tables, a role given INSERT or UPDATE on a catalog table later works at once, and no role, PUBLIC included, is given
+-- read access to the exclusion list or write access to the queue. A definer body is safe here because each one, and
+-- every function it calls, is public.*-qualified and pinned (search_path = pg_catalog, public, pg_temp, with pg_temp
+-- last; standard_conforming_strings; row_security), so a caller's path or temp tables cannot reach it; PUBLIC may not
+-- call the bodies directly. public.seller_exclusion_grants_missing() lists anything wrong at any time (a body not
+-- definer or not pinned, an owner without a privilege its body uses); parts 5 and 7 refuse on it; phase 1 P9's daily
+-- check is to call it.
 --
 -- RUNBOOK: TURNING MARKING FROM OFF TO ON. While marking is off nothing maintains the marks, so a row written or
 -- re-pointed in that time keeps whatever mark it had. After marking goes back on, run the back-mark
@@ -355,7 +355,7 @@ $fn$;
 
 -- ── the trigger bodies ────────────────────────────────────────────────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_seed() RETURNS pg_catalog.trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_marking pg_catalog.bool;
@@ -381,7 +381,7 @@ END;
 $fn$;
 
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_offer() RETURNS pg_catalog.trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_marking pg_catalog.bool;
@@ -407,7 +407,7 @@ END;
 $fn$;
 
 CREATE OR REPLACE FUNCTION public.seller_exclusion_mark_product() RETURNS pg_catalog.trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_marking pg_catalog.bool;
@@ -438,7 +438,7 @@ CREATE TABLE IF NOT EXISTS public.seller_exclusion_remark_queue (
 );
 
 CREATE OR REPLACE FUNCTION public.seller_exclusion_enqueue_remark() RETURNS pg_catalog.trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
 DECLARE
     v_marking pg_catalog.bool;
@@ -512,44 +512,29 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
     )
 $fn$;
 
--- ── the grants the trigger bodies need, as data: part 5 grants from it, part 5 and part 7 refuse on it, and phase 1
--- P9's daily check can call it. The trigger bodies run as the writing role, any role, including one given INSERT or
--- UPDATE on a catalog table after this file was applied. So what they need is granted to PUBLIC, and only that:
--- SELECT on the record columns the lookup reads (not reviewer, evidence, owner_go_ref or the withdrawal's words),
--- SELECT on the settings' switch, the re-mark queue's two columns, SELECT on catalog_products' key and brand (an
--- offer's brand is its product's), and EXECUTE on every function the chain calls (a database whose default revokes
--- EXECUTE from PUBLIC would break it otherwise). One row per (object, privilege, column or function) PUBLIC lacks.
-CREATE OR REPLACE FUNCTION public.seller_exclusion_public_holds(p_table pg_catalog.text, p_column pg_catalog.text, p_privilege pg_catalog.text) RETURNS pg_catalog.bool
+-- ── what the trigger bodies need, as data: part 5 refuses on it, part 7 checks it, and phase 1 P9's daily check can
+-- call it. The four trigger functions are SECURITY DEFINER: they read the record and the switch and write the re-mark
+-- queue as their OWNER, so no writing role (of now or later) needs any grant on those tables, and PUBLIC holds none.
+-- One row per thing wrong: a trigger function that is not SECURITY DEFINER or not pinned, or that PUBLIC may call
+-- directly; or an owner that lacks a privilege its body uses (SELECT on the record, the settings and catalog_products;
+-- SELECT, INSERT and UPDATE on the queue; EXECUTE on every function of the chain).
+CREATE OR REPLACE FUNCTION public.seller_exclusion_grants_missing() RETURNS TABLE (role_name pg_catalog.text, object_name pg_catalog.text, privilege pg_catalog.text)
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
-    -- On the table or on that column. A NULL ACL is the owner's default, which grants PUBLIC nothing on a table.
-    SELECT EXISTS (
-        SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-        WHERE c.oid = pg_catalog.to_regclass('public.' || p_table) AND c.relacl IS NOT NULL
-          AND a.grantee = 0 AND a.privilege_type = p_privilege)
-    OR EXISTS (
-        SELECT 1 FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
-        WHERE att.attrelid = pg_catalog.to_regclass('public.' || p_table) AND att.attname = p_column
-          AND NOT att.attisdropped AND att.attacl IS NOT NULL AND a.grantee = 0 AND a.privilege_type = p_privilege)
-$fn$;
-
-CREATE OR REPLACE FUNCTION public.seller_exclusion_grants_missing() RETURNS TABLE (role_name pg_catalog.text, object_name pg_catalog.text, privilege pg_catalog.text, column_name pg_catalog.text)
-LANGUAGE sql STABLE
-SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
-    WITH needs(object_name, privilege, column_name) AS (
-        VALUES ('seller_admissions', 'SELECT', 'id'), ('seller_admissions', 'SELECT', 'selling_domain'),
-               ('seller_admissions', 'SELECT', 'brand_key'), ('seller_admissions', 'SELECT', 'market'),
-               ('seller_admissions', 'SELECT', 'tier'), ('seller_admissions', 'SELECT', 'withdrawn_at'),
-               ('seller_admissions', 'SELECT', 'covered_merchant_ids'),
-               ('seller_admission_settings', 'SELECT', 'id'), ('seller_admission_settings', 'SELECT', 'marking'),
-               ('seller_exclusion_remark_queue', 'SELECT', 'product_key'),
-               ('seller_exclusion_remark_queue', 'SELECT', 'enqueued_at'),
-               ('seller_exclusion_remark_queue', 'INSERT', 'product_key'),
-               ('seller_exclusion_remark_queue', 'INSERT', 'enqueued_at'),
-               ('seller_exclusion_remark_queue', 'UPDATE', 'enqueued_at'),
-               ('catalog_products', 'SELECT', 'product_key'), ('catalog_products', 'SELECT', 'brand')
+    WITH bodies(signature) AS (
+        VALUES ('public.seller_exclusion_mark_seed()'), ('public.seller_exclusion_mark_offer()'),
+               ('public.seller_exclusion_mark_product()'), ('public.seller_exclusion_enqueue_remark()')
     ),
-    functions(signature) AS (
+    body AS (
+        SELECT b.signature, p.oid, p.prosecdef, p.proconfig, p.proacl, p.proowner
+        FROM bodies b LEFT JOIN pg_proc p ON p.oid = pg_catalog.to_regprocedure(b.signature)
+    ),
+    needs(object_name, privilege) AS (
+        VALUES ('seller_admissions', 'SELECT'), ('seller_admission_settings', 'SELECT'),
+               ('catalog_products', 'SELECT'), ('seller_exclusion_remark_queue', 'SELECT'),
+               ('seller_exclusion_remark_queue', 'INSERT'), ('seller_exclusion_remark_queue', 'UPDATE')
+    ),
+    chain(signature) AS (
         VALUES ('public.seller_registrable_domain(pg_catalog.text)'),
                ('public.seller_registrable_domain_step(pg_catalog.text)'),
                ('public.seller_brand_key(pg_catalog.text)'), ('public.seller_brand_key_step(pg_catalog.text)'),
@@ -561,44 +546,48 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
                ('public.seller_exclusion_offer_payload_url(pg_catalog.jsonb)'),
                ('public.seller_exclusion_for_seed(pg_catalog.text, pg_catalog.text, pg_catalog.text, pg_catalog.jsonb, pg_catalog.text, pg_catalog.text)'),
                ('public.seller_exclusion_for_offer(pg_catalog.text, pg_catalog.jsonb, pg_catalog.text, pg_catalog.text, pg_catalog.text)'),
-               ('public.seller_exclusion_for_product(pg_catalog.text, pg_catalog.text, pg_catalog.text)'),
-               ('public.seller_exclusion_mark_seed()'), ('public.seller_exclusion_mark_offer()'),
-               ('public.seller_exclusion_mark_product()'), ('public.seller_exclusion_enqueue_remark()')
+               ('public.seller_exclusion_for_product(pg_catalog.text, pg_catalog.text, pg_catalog.text)')
     )
-    SELECT 'PUBLIC', n.object_name, n.privilege, n.column_name
-    FROM needs n
-    WHERE NOT public.seller_exclusion_public_holds(n.object_name, n.column_name, n.privilege)
+    SELECT 'function', signature, 'missing' FROM body WHERE oid IS NULL
     UNION ALL
-    SELECT 'PUBLIC', f.signature, 'EXECUTE', NULL
-    FROM functions f
-    LEFT JOIN pg_proc p ON p.oid = pg_catalog.to_regprocedure(f.signature)
-    -- A NULL ACL is a function's default: EXECUTE to PUBLIC. A function that is not there counts as missing.
-    WHERE p.oid IS NULL OR NOT (p.proacl IS NULL OR EXISTS (
-        SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'))
-    ORDER BY 2, 3, 4
+    SELECT 'function', signature, 'SECURITY DEFINER' FROM body WHERE oid IS NOT NULL AND NOT prosecdef
+    UNION ALL
+    SELECT 'function', signature, 'pinned' FROM body WHERE oid IS NOT NULL AND proconfig IS DISTINCT FROM
+        ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on', 'row_security=off']
+    UNION ALL
+    -- A NULL ACL is a function's default: EXECUTE to PUBLIC. No one calls a trigger body directly.
+    SELECT 'function', signature, 'PUBLIC may call it' FROM body
+    WHERE oid IS NOT NULL AND (proacl IS NULL OR EXISTS (
+        SELECT 1 FROM aclexplode(proacl) a WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'))
+    UNION ALL
+    SELECT DISTINCT CAST(pg_catalog.pg_get_userbyid(b.proowner) AS pg_catalog.text), n.object_name, n.privilege
+    FROM body b CROSS JOIN needs n
+    WHERE b.oid IS NOT NULL AND pg_catalog.to_regclass('public.' || n.object_name) IS NOT NULL
+      AND NOT has_table_privilege(b.proowner, pg_catalog.to_regclass('public.' || n.object_name), n.privilege)
+    UNION ALL
+    SELECT DISTINCT CAST(pg_catalog.pg_get_userbyid(b.proowner) AS pg_catalog.text), c.signature, 'EXECUTE'
+    FROM body b CROSS JOIN chain c
+    WHERE b.oid IS NOT NULL AND (pg_catalog.to_regprocedure(c.signature) IS NULL
+          OR NOT has_function_privilege(b.proowner, pg_catalog.to_regprocedure(c.signature), 'EXECUTE'))
+    ORDER BY 1, 2, 3
 $fn$;
 
 -- @part 5-grants transaction
--- THE TRIGGERS RUN AS THE ROLE THAT WRITES THE ROW (they are not SECURITY DEFINER; the header says why). This part
--- grants to PUBLIC each row public.seller_exclusion_grants_missing() lists, so every writer, of now or later, has what
--- the trigger bodies read and write, and nothing more. It ENDS BY REFUSING when anything is still missing (a GRANT the
--- applying role holds no grant option for only WARNS): it then fails, and part 6 never creates a trigger that would
--- break a writer. Part 7 checks again.
+-- THE TRIGGER BODIES RUN AS THEIR OWNER (SECURITY DEFINER; the header says why). This part takes EXECUTE on them
+-- from PUBLIC (a trigger fires without it; no one calls a body directly) and ENDS BY REFUSING when
+-- public.seller_exclusion_grants_missing() lists anything (an owner without a privilege its body uses, a body not
+-- definer or not pinned): part 6 then never creates a trigger that would fail a writer. Part 7 checks again. No
+-- table or column is granted to anyone.
 SET LOCAL lock_timeout = '3s';
 SET LOCAL search_path = pg_catalog, public, pg_temp;
 
 DO $grants$
 DECLARE
-    r record;
+    f pg_catalog.text;
 BEGIN
-    FOR r IN SELECT * FROM public.seller_exclusion_grants_missing() LOOP
-        IF r.privilege = 'EXECUTE' THEN
-            IF pg_catalog.to_regprocedure(r.object_name) IS NOT NULL THEN
-                EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC', pg_catalog.to_regprocedure(r.object_name));
-            END IF;
-        ELSE
-            EXECUTE pg_catalog.format('GRANT %s (%I) ON public.%I TO PUBLIC', r.privilege, r.column_name, r.object_name);
-        END IF;
+    FOREACH f IN ARRAY ARRAY['public.seller_exclusion_mark_seed()', 'public.seller_exclusion_mark_offer()',
+                             'public.seller_exclusion_mark_product()', 'public.seller_exclusion_enqueue_remark()'] LOOP
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', pg_catalog.to_regprocedure(f));
     END LOOP;
 END
 $grants$;
@@ -607,12 +596,10 @@ DO $check$
 DECLARE
     v_missing text;
 BEGIN
-    SELECT string_agg(pg_catalog.format('PUBLIC needs %s%s on %s', privilege,
-                                        CASE WHEN column_name IS NULL THEN '' ELSE ' (' || column_name || ')' END,
-                                        object_name), '; ') INTO v_missing
+    SELECT string_agg(pg_catalog.format('%s: %s %s', role_name, object_name, privilege), '; ') INTO v_missing
     FROM public.seller_exclusion_grants_missing();
     IF v_missing IS NOT NULL THEN
-        RAISE EXCEPTION 'migration 307 part 5: the trigger''s grants could not all be given (the applying role needs the grant option): %', v_missing;
+        RAISE EXCEPTION 'migration 307 part 5: the trigger bodies cannot run as their owner: % (the owner needs these privileges; the bodies need SECURITY DEFINER and their pins)', v_missing;
     END IF;
 END
 $check$;
@@ -704,12 +691,10 @@ BEGIN
     IF v_bad IS NOT NULL THEN
         RAISE EXCEPTION 'migration 307 is not complete: foreign key missing, not validated or not from excluded_by_admission_id to seller_admissions (id): % (rerun its VALIDATE part)', v_bad;
     END IF;
-    SELECT string_agg(pg_catalog.format('PUBLIC needs %s%s on %s', privilege,
-                                        CASE WHEN column_name IS NULL THEN '' ELSE ' (' || column_name || ')' END,
-                                        object_name), '; ') INTO v_bad
+    SELECT string_agg(pg_catalog.format('%s: %s %s', role_name, object_name, privilege), '; ') INTO v_bad
     FROM public.seller_exclusion_grants_missing();
     IF v_bad IS NOT NULL THEN
-        RAISE EXCEPTION 'migration 307 is not complete: PUBLIC lacks the trigger''s grants: % (rerun part 5-grants)', v_bad;
+        RAISE EXCEPTION 'migration 307 is not complete: the trigger bodies cannot run as their owner: % (rerun parts 4-functions and 5-grants)', v_bad;
     END IF;
 END
 $verify$;

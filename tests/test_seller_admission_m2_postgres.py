@@ -1111,10 +1111,21 @@ def _drop_roles(raw, *names: str) -> None:
                 cur.execute(f'DROP ROLE "{role}"')
 
 
-async def test_a_role_given_catalog_writes_after_the_apply_needs_nothing_more_and_reads_no_private_column(pg, private):
-    """Review M3: a role created and given INSERT/SELECT/UPDATE on the three tables AFTER the apply writes with marking
-    off and on, its rows marked and the queue written, with no part run again (PUBLIC holds the column grants). It still
-    cannot read the record's private columns or the settings' author (LOW 1)."""
+_BODIES = ("seller_exclusion_mark_seed", "seller_exclusion_mark_offer", "seller_exclusion_mark_product",
+           "seller_exclusion_enqueue_remark")
+
+
+async def _denied(pg, role: str, query: str) -> None:
+    with pytest.raises(Exception) as caught:
+        await _as_role(pg, role, lambda: pg.fetch_all(query))
+    assert "permission denied" in str(caught.value), (query, str(caught.value))
+
+
+async def test_a_role_given_catalog_writes_after_the_apply_needs_nothing_more_and_reads_nothing_of_the_record(pg, private):
+    """Review M3 and N1: a role created and given INSERT/SELECT/UPDATE on the three tables AFTER the apply writes with
+    marking off and on, its rows marked and the queue written, with no part run again and NOTHING granted on the
+    record, the settings or the queue (the trigger bodies are SECURITY DEFINER). It cannot read the record or the
+    switch, write or read the queue, learn the list through 307's or 303's functions, or call a body itself."""
     pid = os.getpid()
     late = f"seller_m2_late_{pid}"
     raw = private.raw()
@@ -1131,12 +1142,19 @@ async def test_a_role_given_catalog_writes_after_the_apply_needs_nothing_more_an
         keys_on = await _as_role(pg, late, lambda: _write_plan_rows(pg, _plan()))
         assert await _marks(pg, keys_on) == {t: rid for t in keys_on}, "marked, the queue written, as the late role"
         assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") >= 1
-        for query in ("SELECT reviewer FROM seller_admissions", "SELECT evidence FROM seller_admissions",
-                      "SELECT owner_go_ref FROM seller_admissions", "SELECT withdraw_reason FROM seller_admissions",
-                      "SELECT updated_by FROM seller_admission_settings"):
-            with pytest.raises(Exception) as caught:
-                await _as_role(pg, late, lambda q=query: pg.fetch_all(q))
-            assert "permission denied" in str(caught.value), query
+        for query in ("SELECT id FROM seller_admissions", "SELECT selling_domain, brand_key FROM seller_admissions",
+                      "SELECT marking FROM seller_admission_settings",
+                      "SELECT product_key FROM seller_exclusion_remark_queue",
+                      "INSERT INTO seller_exclusion_remark_queue (product_key, enqueued_at) VALUES ('x', now()) "
+                      "RETURNING product_key",
+                      "UPDATE seller_exclusion_remark_queue SET enqueued_at = now() RETURNING product_key",
+                      f"SELECT seller_exclusion_for_row('{DOMAIN}', '{BRAND}', 'US', NULL)",
+                      f"SELECT seller_exclusion_for_product('{DOMAIN}', '{BRAND}', NULL)"):
+            await _denied(pg, late, query)
+        callable_bodies = await pg.fetch_all(  # a trigger-typed call cannot even be described; ask the catalogue
+            "SELECT proname FROM pg_proc WHERE proname = ANY(:b) AND has_function_privilege(:r, oid, 'EXECUTE')",
+            {"b": list(_BODIES), "r": late})
+        assert callable_bodies == [], [r["proname"] for r in callable_bodies]
         assert await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()") == []
     finally:
         _drop_roles(raw, late)
@@ -1146,7 +1164,8 @@ async def test_a_role_given_catalog_writes_after_the_apply_needs_nothing_more_an
 
 async def test_a_column_level_writer_and_an_offer_writer_without_products_write_as_they_are(pg, private):
     """A role with INSERT on some COLUMNS of the seeds, and a role that writes offers but cannot read catalog_products
-    (the offer trigger reads an offer's brand there): both write and are marked, with nothing granted to them."""
+    (the offer trigger reads an offer's brand there): both write and are marked, with nothing granted to them, and the
+    offer writer still reads nothing of catalog_products (no column is PUBLIC's)."""
     import services.catalog_enrichment_agent.apply as apply_mod
 
     pid = os.getpid()
@@ -1176,68 +1195,105 @@ async def test_a_column_level_writer_and_an_offer_writer_without_products_write_
         assert await _mark(pg, "catalog_offers", plan["offers"][0]["offer_id"]) == rid, "every brand: no product needed"
         assert await pg.fetch_val("SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id = :r",
                                   {"r": rid}) == 1
-        with pytest.raises(Exception) as caught:
-            await _as_role(pg, offers, lambda: pg.fetch_all("SELECT title FROM catalog_products"))
-        assert "permission denied" in str(caught.value), "only the key and the brand are PUBLIC"
+        for query in ("SELECT title FROM catalog_products", "SELECT product_key, brand FROM catalog_products"):
+            await _denied(pg, offers, query)
     finally:
         _drop_roles(raw, columns, offers)
         raw.close()
         await _marking(pg, False)
 
 
-async def test_a_revoked_execute_or_column_grant_is_listed_and_part_5_gives_it_back(pg, private):
-    """A database whose default revokes EXECUTE from PUBLIC, or a column grant taken back: the list names it, part 7
-    refuses, part 5 grants it again."""
+async def test_a_hostile_writer_path_and_temp_tables_cannot_steer_a_definer_body(pg, private):
+    """N1: a low-privilege writer puts temp tables named like the record, the switch and the queue first on its path
+    (PUBLIC may create temp tables). The definer bodies still read the real record and switch and write the real queue:
+    its rows are marked, its decoy queue stays empty, and its decoys never see a row written as the owner."""
+    pid = os.getpid()
+    hostile = f"seller_m2_hostile_{pid}"
+    raw = private.raw()
+    try:
+        _roles(raw, hostile)
+        with raw.cursor() as cur:
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON external_product_seeds, catalog_offers, catalog_products '
+                        f'TO "{hostile}"')
+        rid = await _record(pg)
+        await _marking(pg, True)
+
+        async def body():
+            await pg.execute("SET LOCAL search_path = pg_temp, public")
+            await pg.execute("CREATE TEMP TABLE seller_admissions (id int8, tier text, withdrawn_at timestamptz, "
+                             "selling_domain text, brand_key text, market text, covered_merchant_ids text[]) "
+                             "ON COMMIT DROP")
+            await pg.execute("CREATE TEMP TABLE seller_admission_settings (id boolean, marking boolean) "
+                             "ON COMMIT DROP")
+            await pg.execute("INSERT INTO pg_temp.seller_admission_settings VALUES (true, false)")
+            await pg.execute("CREATE TEMP TABLE seller_exclusion_remark_queue (product_key text PRIMARY KEY, "
+                             "enqueued_at timestamptz) ON COMMIT DROP")
+            keys = await _write_plan_rows(pg, _plan())
+            decoy = await pg.fetch_val("SELECT count(*) FROM pg_temp.seller_exclusion_remark_queue")
+            return keys, decoy
+
+        keys, decoy = await _as_role(pg, hostile, body)
+        assert decoy == 0
+        assert await _marks(pg, keys) == {t: rid for t in keys}
+        assert await pg.fetch_val("SELECT count(*) FROM public.seller_exclusion_remark_queue") >= 1
+    finally:
+        _drop_roles(raw, hostile)
+        raw.close()
+        await _marking(pg, False)
+
+
+async def test_a_body_made_invoker_or_given_to_public_is_listed_and_parts_4_and_5_put_it_back(pg, private):
+    """A body altered to SECURITY INVOKER, or given back to PUBLIC: the list names each, part 7 refuses, and parts 4
+    (CREATE OR REPLACE says SECURITY DEFINER again) and 5 (takes PUBLIC's EXECUTE again) put it right."""
     raw = private.raw()
     try:
         with raw.cursor() as cur:
-            cur.execute("REVOKE EXECUTE ON FUNCTION public.seller_exclusion_for_seed(text, text, text, jsonb, text, text) "
-                        "FROM PUBLIC")
-            cur.execute("REVOKE SELECT (brand) ON public.catalog_products FROM PUBLIC")
-        missing = {(r["object_name"], r["privilege"], r["column_name"])
+            cur.execute("ALTER FUNCTION public.seller_exclusion_mark_seed() SECURITY INVOKER")
+            cur.execute("GRANT EXECUTE ON FUNCTION public.seller_exclusion_enqueue_remark() TO PUBLIC")
+        missing = {(r["object_name"], r["privilege"])
                    for r in await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()")}
-        assert ("catalog_products", "SELECT", "brand") in missing
-        assert any(o.startswith("public.seller_exclusion_for_seed(") and p == "EXECUTE" for o, p, _ in missing)
+        assert missing == {("public.seller_exclusion_mark_seed()", "SECURITY DEFINER"),
+                           ("public.seller_exclusion_enqueue_remark()", "PUBLIC may call it")}, missing
         code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
-        assert code == 1 and "PUBLIC needs" in done["error"], lines
-        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
+        assert code == 1 and "cannot run as their owner" in done["error"], lines
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "4-functions",
+                                     "--only", "5-grants", "--only", "7-verify")
         assert code == 0, lines
         assert await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()") == []
     finally:
         raw.close()
 
 
-async def test_part_5_stops_the_apply_when_a_grant_only_warns(pg, private):
-    """The applying role holds no grant option on catalog_products, so its GRANT to an offer writer only WARNS. Part
-    5 must then fail, before part 6 creates any trigger, and the runner must print the warning."""
+async def test_part_5_stops_the_apply_when_a_bodys_owner_lacks_a_privilege(pg, private):
+    """The offer body is owned by a role that cannot read catalog_products (it reads an offer's brand there). Part 5
+    must fail, naming the owner and the privilege, before part 6 creates any trigger that would then fail a writer."""
     pid = os.getpid()
-    applier, offers = f"seller_m2_apply_{pid}", f"seller_m2_off2_{pid}"
+    owner = f"seller_m2_owner_{pid}"
     raw = private.raw()
     try:
-        _roles(raw, applier, offers)
+        _roles(raw, owner)
         with raw.cursor() as cur:
-            cur.execute(f'GRANT SELECT ON seller_admissions, seller_admission_settings TO "{applier}" WITH GRANT OPTION')
-            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON seller_exclusion_remark_queue TO "{applier}" '
-                        f'WITH GRANT OPTION')
-            cur.execute(f'GRANT SELECT ON catalog_products TO "{applier}"')  # no grant option
-            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON catalog_offers TO "{offers}"')
-            cur.execute("REVOKE SELECT (product_key, brand) ON public.catalog_products FROM PUBLIC")
+            cur.execute(f'GRANT SELECT ON seller_admissions, seller_admission_settings TO "{owner}"')
+            cur.execute(f'GRANT SELECT, INSERT, UPDATE ON seller_exclusion_remark_queue TO "{owner}"')
+            cur.execute(f'ALTER FUNCTION public.seller_exclusion_mark_offer() OWNER TO "{owner}"')
             for statement in _part("6-triggers"):  # back to between parts 4 and 5: no trigger yet
                 if statement.lstrip().startswith("DROP TRIGGER"):
                     cur.execute(statement)
             cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
             assert cur.fetchone() == (0,)
-        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants", role=applier)
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants")
         assert code == 1 and done["failed_part"] == "5-grants", lines
-        assert "PUBLIC needs SELECT (brand) on catalog_products" in done["error"], done["error"]
-        assert any(line.startswith("NOTICE 5-grants:") and "no privileges were granted" in line for line in lines), lines
-        assert done["notices"]["5-grants"]
+        assert f"{owner}: catalog_products SELECT" in done["error"], done["error"]
         with raw.cursor() as cur:
             cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
             assert cur.fetchone() == (0,), "part 6 never ran"
     finally:
-        _drop_roles(raw, offers, applier)  # the writer first: some of its grants are the applier's
+        with raw.cursor() as cur:
+            cur.execute("ALTER FUNCTION public.seller_exclusion_mark_offer() OWNER TO CURRENT_USER")
+        _drop_roles(raw, owner)
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants")
         raw.close()
+        assert code == 0, lines
         code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants")
         assert code == 0, lines
 
@@ -1580,14 +1636,17 @@ _PINNED = ["search_path=pg_catalog, public, pg_temp", "standard_conforming_strin
 async def test_every_307_function_is_public_and_pinned(pg):
     """The catalogue, not the file's text: every function 307 makes is in public and carries the three settings, so a
     body is never resolved by the caller's path, never reads its literals under the caller's quoting, and never sees a
-    row-security filter."""
+    row-security filter; the four trigger bodies, and only they, are SECURITY DEFINER."""
     rows = await pg.fetch_all(
         "SELECT p.proname, n.nspname, p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
         "WHERE p.proname LIKE 'seller_exclusion%' AND p.proname <> 'seller_exclusion_for_row' ORDER BY 1")
-    assert len(rows) == 15, [r["proname"] for r in rows]
+    assert len(rows) == 14, [r["proname"] for r in rows]
     for r in rows:
         assert r["nspname"] == "public", r["proname"]
         assert list(r["proconfig"] or []) == _PINNED, r["proname"]
+    definers = await pg.fetch_all("SELECT p.proname FROM pg_proc p WHERE p.proname LIKE 'seller_exclusion%' "
+                                  "AND p.prosecdef ORDER BY 1")
+    assert [r["proname"] for r in definers] == sorted(_BODIES), "the four trigger bodies, and only they, are definer"
     triggers = await pg.fetch_all(
         "SELECT t.tgname, n.nspname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid "
         "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE t.tgname LIKE 'zz_seller_exclusion%'")
@@ -1626,7 +1685,8 @@ def _dump_tools(major: int) -> Optional[str]:
 @pytest.mark.parametrize("fmt", ["custom", "plain"])
 async def test_a_real_dump_and_restore_keeps_the_marks_and_keeps_marking(pg, private, fmt):
     """pg_dump of the database with 303, 304 and 307 applied and rows marked, restored into an empty one: the rows keep
-    their marks, the functions their pins, the triggers their state, and a new row in the restored database is
+    their marks, the functions their pins, the trigger bodies SECURITY DEFINER and kept from PUBLIC, the triggers their
+    state, and a new row in the restored database is
     marked by the restored functions (pg_restore runs the bodies under an empty search_path)."""
     import psycopg2
     from urllib.parse import urlsplit, urlunsplit
@@ -1668,7 +1728,12 @@ async def test_a_real_dump_and_restore_keeps_the_marks_and_keeps_marking(pg, pri
                     assert cur.fetchone() == (rid,), table
                 cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%%' "
                             "AND proname <> 'seller_exclusion_for_row' AND proconfig = %s", (_PINNED,))
-                assert cur.fetchone() == (15,)
+                assert cur.fetchone() == (14,)
+                cur.execute("SELECT proname FROM pg_proc WHERE proname LIKE 'seller_exclusion%%' AND prosecdef "
+                            "AND NOT has_function_privilege('public', oid, 'EXECUTE') ORDER BY 1")
+                assert [r[0] for r in cur.fetchall()] == sorted(_BODIES), "definer, and PUBLIC still may not call them"
+                cur.execute("SELECT count(*) FROM public.seller_exclusion_grants_missing()")
+                assert cur.fetchone() == (0,)
                 cur.execute("SELECT tgname, tgenabled FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%%' "
                             "ORDER BY 1, 2")
                 assert {r[1] for r in cur.fetchall()} == {"O"}
