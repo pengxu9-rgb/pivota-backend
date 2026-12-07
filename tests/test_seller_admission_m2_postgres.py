@@ -1111,49 +1111,42 @@ def _drop_roles(raw, *names: str) -> None:
                 cur.execute(f'DROP ROLE "{role}"')
 
 
-async def test_a_role_that_only_writes_the_catalog_tables_can_write_with_marking_off_and_on(pg, private):
-    """The triggers run as the writing role. A role with only INSERT/SELECT/UPDATE on the three tables (a gateway
-    role) writes with marking off before part 5 ever saw it (the settings are PUBLIC-readable), is refused with
-    marking on until part 5 runs, and part 7 refuses the apply while it lacks a grant."""
+async def test_a_role_given_catalog_writes_after_the_apply_needs_nothing_more_and_reads_no_private_column(pg, private):
+    """Review M3: a role created and given INSERT/SELECT/UPDATE on the three tables AFTER the apply writes with marking
+    off and on, its rows marked and the queue written, with no part run again (PUBLIC holds the column grants). It still
+    cannot read the record's private columns or the settings' author (LOW 1)."""
     pid = os.getpid()
-    writer, late = f"seller_m2_w_{pid}", f"seller_m2_late_{pid}"
+    late = f"seller_m2_late_{pid}"
     raw = private.raw()
     try:
-        _roles(raw, writer, late)
+        _roles(raw, late)
         with raw.cursor() as cur:
             cur.execute(f'GRANT SELECT, INSERT, UPDATE ON external_product_seeds, catalog_offers, catalog_products '
-                        f'TO "{writer}"')
+                        f'TO "{late}"')
         await _marking(pg, False)
-        keys_off = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
-        assert await _marks(pg, keys_off) == {t: None for t in keys_off}, "marking off: only the settings are read"
+        keys_off = await _as_role(pg, late, lambda: _write_plan_rows(pg, _plan()))
+        assert await _marks(pg, keys_off) == {t: None for t in keys_off}
         await _marking(pg, True)
         rid = await _record(pg)
-        with pytest.raises(Exception) as caught:
-            await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
-        assert "permission denied for table seller_admission" in str(caught.value), str(caught.value)
-        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
-        assert code == 1 and done["failed_part"] == "7-verify" and writer in done["error"], lines
-        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
-        assert code == 0, lines
-        keys_on = await _as_role(pg, writer, lambda: _write_plan_rows(pg, _plan()))
-        assert await _marks(pg, keys_on) == {t: rid for t in keys_on}, "marked, the queue written, as the role"
+        keys_on = await _as_role(pg, late, lambda: _write_plan_rows(pg, _plan()))
+        assert await _marks(pg, keys_on) == {t: rid for t in keys_on}, "marked, the queue written, as the late role"
         assert await pg.fetch_val("SELECT count(*) FROM seller_exclusion_remark_queue") >= 1
-        # A role given INSERT later is caught by part 7 until part 5 runs again.
-        with raw.cursor() as cur:
-            cur.execute(f'GRANT INSERT ON external_product_seeds TO "{late}"')
-        code, _, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
-        assert code == 1 and late in done["error"] and writer not in done["error"]
-        assert _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")[0] == 0
+        for query in ("SELECT reviewer FROM seller_admissions", "SELECT evidence FROM seller_admissions",
+                      "SELECT owner_go_ref FROM seller_admissions", "SELECT withdraw_reason FROM seller_admissions",
+                      "SELECT updated_by FROM seller_admission_settings"):
+            with pytest.raises(Exception) as caught:
+                await _as_role(pg, late, lambda q=query: pg.fetch_all(q))
+            assert "permission denied" in str(caught.value), query
         assert await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()") == []
     finally:
-        _drop_roles(raw, writer, late)
+        _drop_roles(raw, late)
         raw.close()
+        await _marking(pg, False)
 
 
-async def test_a_column_level_writer_and_an_offer_writer_without_products_are_found_and_granted(pg, private):
-    """A role with INSERT on some COLUMNS of the seeds (has_table_privilege does not see it) and a role that writes
-    offers but cannot read catalog_products (the offer trigger reads an offer's brand there): both are refused with
-    marking on, both are listed by seller_exclusion_grants_missing(), and part 5 makes both work."""
+async def test_a_column_level_writer_and_an_offer_writer_without_products_write_as_they_are(pg, private):
+    """A role with INSERT on some COLUMNS of the seeds, and a role that writes offers but cannot read catalog_products
+    (the offer trigger reads an offer's brand there): both write and are marked, with nothing granted to them."""
     import services.catalog_enrichment_agent.apply as apply_mod
 
     pid = os.getpid()
@@ -1165,6 +1158,7 @@ async def test_a_column_level_writer_and_an_offer_writer_without_products_are_fo
             cur.execute(f'GRANT INSERT (id, market, destination_url, domain, price_currency, seed_data) '
                         f'ON external_product_seeds TO "{columns}"')
             cur.execute(f'GRANT SELECT, INSERT, UPDATE ON catalog_offers TO "{offers}"')
+        await _marking(pg, True)
         rid = await _record(pg)
         plan = _plan()
 
@@ -1177,58 +1171,39 @@ async def test_a_column_level_writer_and_an_offer_writer_without_products_are_fo
         async def offer_upsert():
             await pg.execute(apply_mod._OFFER_UPSERT_SQL, _bound(apply_mod._OFFER_UPSERT_SQL, plan["offers"][0]))
 
-        for role, body in ((columns, seed_insert), (offers, offer_upsert)):
-            with pytest.raises(Exception) as caught:
-                await _as_role(pg, role, body)
-            assert "permission denied" in str(caught.value), (role, str(caught.value))
-        missing = {(r["role_name"], r["object_name"], r["privilege"])
-                   for r in await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()")}
-        assert (columns, "seller_admissions", "SELECT") in missing
-        assert (offers, "seller_admissions", "SELECT") in missing
-        assert (offers, "catalog_products", "SELECT") in missing
-        assert not any(role == columns and obj == "catalog_products" for role, obj, _ in missing)
-        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
-        assert code == 0, lines
         await _as_role(pg, columns, seed_insert)
         await _as_role(pg, offers, offer_upsert)
         assert await _mark(pg, "catalog_offers", plan["offers"][0]["offer_id"]) == rid, "every brand: no product needed"
         assert await pg.fetch_val("SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id = :r",
                                   {"r": rid}) == 1
+        with pytest.raises(Exception) as caught:
+            await _as_role(pg, offers, lambda: pg.fetch_all("SELECT title FROM catalog_products"))
+        assert "permission denied" in str(caught.value), "only the key and the brand are PUBLIC"
     finally:
         _drop_roles(raw, columns, offers)
         raw.close()
+        await _marking(pg, False)
 
 
-async def test_when_public_writes_a_table_public_gets_the_triggers_grants_so_a_later_role_works(pg, private):
-    """PUBLIC holding INSERT on the seeds makes every role a writer, including roles created after the apply: part 5
-    then grants the rest to PUBLIC too, and a role created afterwards writes with marking on."""
-    later = f"seller_m2_pub_{os.getpid()}"
+async def test_a_revoked_execute_or_column_grant_is_listed_and_part_5_gives_it_back(pg, private):
+    """A database whose default revokes EXECUTE from PUBLIC, or a column grant taken back: the list names it, part 7
+    refuses, part 5 grants it again."""
     raw = private.raw()
     try:
         with raw.cursor() as cur:
-            cur.execute("GRANT SELECT, INSERT ON external_product_seeds TO PUBLIC")
-        missing = {(r["role_name"], r["object_name"], r["privilege"])
+            cur.execute("REVOKE EXECUTE ON FUNCTION public.seller_exclusion_for_seed(text, text, text, jsonb, text, text) "
+                        "FROM PUBLIC")
+            cur.execute("REVOKE SELECT (brand) ON public.catalog_products FROM PUBLIC")
+        missing = {(r["object_name"], r["privilege"], r["column_name"])
                    for r in await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()")}
-        assert ("PUBLIC", "seller_admissions", "SELECT") in missing
-        assert ("PUBLIC", "seller_admission_settings", "SELECT") not in missing, "part 5 already gave PUBLIC that"
+        assert ("catalog_products", "SELECT", "brand") in missing
+        assert any(o.startswith("public.seller_exclusion_for_seed(") and p == "EXECUTE" for o, p, _ in missing)
+        code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code == 1 and "PUBLIC needs" in done["error"], lines
         code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "5-grants", "--only", "7-verify")
         assert code == 0, lines
-        _roles(raw, later)  # created after the grants: it holds nothing of its own
-        rid = await _record(pg)
-
-        async def seed_insert():
-            await pg.execute("INSERT INTO external_product_seeds (id, market, destination_url, domain) "
-                             "VALUES (:i, 'US', :u, :d)",
-                             {"i": f"m2pub-{uuid.uuid4().hex[:8]}", "u": f"https://{DOMAIN}/p", "d": DOMAIN})
-
-        await _as_role(pg, later, seed_insert)
-        assert await pg.fetch_val("SELECT count(*) FROM external_product_seeds WHERE excluded_by_admission_id = :r",
-                                  {"r": rid}) == 1
+        assert await pg.fetch_all("SELECT * FROM seller_exclusion_grants_missing()") == []
     finally:
-        _drop_roles(raw, later)
-        with raw.cursor() as cur:
-            cur.execute("REVOKE SELECT, INSERT ON external_product_seeds FROM PUBLIC")
-            cur.execute("REVOKE SELECT ON seller_admissions FROM PUBLIC")
         raw.close()
 
 
@@ -1246,6 +1221,7 @@ async def test_part_5_stops_the_apply_when_a_grant_only_warns(pg, private):
                         f'WITH GRANT OPTION')
             cur.execute(f'GRANT SELECT ON catalog_products TO "{applier}"')  # no grant option
             cur.execute(f'GRANT SELECT, INSERT, UPDATE ON catalog_offers TO "{offers}"')
+            cur.execute("REVOKE SELECT (product_key, brand) ON public.catalog_products FROM PUBLIC")
             for statement in _part("6-triggers"):  # back to between parts 4 and 5: no trigger yet
                 if statement.lstrip().startswith("DROP TRIGGER"):
                     cur.execute(statement)
@@ -1253,7 +1229,7 @@ async def test_part_5_stops_the_apply_when_a_grant_only_warns(pg, private):
             assert cur.fetchone() == (0,)
         code, lines, done = _run_runner(private.url, str(_M307), "--apply", "--from-part", "5-grants", role=applier)
         assert code == 1 and done["failed_part"] == "5-grants", lines
-        assert f"{offers} needs SELECT on catalog_products" in done["error"]
+        assert "PUBLIC needs SELECT (brand) on catalog_products" in done["error"], done["error"]
         assert any(line.startswith("NOTICE 5-grants:") and "no privileges were granted" in line for line in lines), lines
         assert done["notices"]["5-grants"]
         with raw.cursor() as cur:

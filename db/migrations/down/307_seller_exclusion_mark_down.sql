@@ -74,7 +74,7 @@ BEGIN
         'public.seller_exclusion_seed_market(pg_catalog.text, pg_catalog.jsonb), '
         'public.seller_exclusion_seed_brand(pg_catalog.jsonb), public.seller_exclusion_domain_key(pg_catalog.text[]), '
         'public.seller_exclusion_grants_missing(), '
-        'public.seller_exclusion_public_holds(pg_catalog.text, pg_catalog.text[])';
+        'public.seller_exclusion_public_holds(pg_catalog.text, pg_catalog.text, pg_catalog.text)';
     EXECUTE 'DROP TABLE IF EXISTS public.seller_exclusion_backmark_runs, public.seller_exclusion_remark_queue';
 END
 $down$;
