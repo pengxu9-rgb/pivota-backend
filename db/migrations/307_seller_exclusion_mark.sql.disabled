@@ -397,36 +397,13 @@ CREATE TABLE IF NOT EXISTS seller_exclusion_backmark_runs (
     PRIMARY KEY (admission_id, pass, table_name)
 );
 
--- ── the record's update rules ─────────────────────────────────────────────────────────────────────────────────
--- A POSITIVE LIST, and nothing else is frozen: on a live record, tier, selling_domain, brand_key, market,
--- created_at and covered_merchant_ids never change (the marks name the record, so a record that changed what it
--- covers would mark the wrong rows). Every other column, including any added later, stays writable: migration
--- 304's writers update evidence, updated_at, checks_stage, expires_at and the held_* and withdrawn_* columns of live
--- rows. Once withdrawn, a record's withdrawal is final (304 holds the same rule, with its key).
-CREATE OR REPLACE FUNCTION seller_admissions_update_rules() RETURNS trigger
-LANGUAGE plpgsql AS $fn$
-BEGIN
-    IF OLD.withdrawn_at IS NULL AND (
-           NEW.tier IS DISTINCT FROM OLD.tier
-        OR NEW.selling_domain IS DISTINCT FROM OLD.selling_domain
-        OR NEW.brand_key IS DISTINCT FROM OLD.brand_key
-        OR NEW.market IS DISTINCT FROM OLD.market
-        OR NEW.created_at IS DISTINCT FROM OLD.created_at
-        OR NEW.covered_merchant_ids IS DISTINCT FROM OLD.covered_merchant_ids) THEN
-        RAISE EXCEPTION 'a live seller admission record keeps its tier, key, creation time and covered merchant ids (ADR-033): withdraw it and write a new one'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    IF OLD.withdrawn_at IS NOT NULL
-       AND (NEW.withdrawn_at IS DISTINCT FROM OLD.withdrawn_at
-            OR NEW.withdrawn_by IS DISTINCT FROM OLD.withdrawn_by
-            OR NEW.withdraw_reason IS DISTINCT FROM OLD.withdraw_reason
-            OR NEW.withdraw_owner_go_ref IS DISTINCT FROM OLD.withdraw_owner_go_ref) THEN
-        RAISE EXCEPTION 'a seller admission record''s withdrawal is final (ADR-033)'
-            USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END;
-$fn$;
+-- ── the record's rules are 304's ───────────────────────────────────────────────────────────────────────────────
+-- A mark names a record and stands for what it covers, so a marked record must keep its key, tier and covered merchant
+-- ids. Migration 304 is the one rule for that (an exclusion is always a person's record, and 304 keeps a person's
+-- record's key, tier, market and merchant ids fixed while it is live, and its withdrawal final). This file holds no
+-- copy of it: part 6 refuses to create a trigger, and part 7 to call the apply complete, unless 304's two guards on
+-- seller_admissions are there, enabled and pinned; the back-mark, the drain and the expiry sweep ask the same before
+-- they mark or clear anything (services.seller_admission.backmark.record_rules_in_force).
 
 -- ── the grants the trigger bodies need, as data: part 5 grants from it, part 5 and part 7 refuse on it, and phase 1
 -- P9's daily check can call it. One row per (role, object, privilege) missing. A writer is a role (not a pg_*
@@ -522,6 +499,21 @@ $check$;
 -- @part 6-triggers transaction
 SET LOCAL lock_timeout = '3s';
 
+-- 304's record rules first (see "the record's rules are 304's"): no trigger is created without them.
+DO $rules$
+BEGIN
+    IF NOT (
+        SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+        WHERE t.tgrelid = pg_catalog.to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
+          AND p.pronamespace = pg_catalog.to_regnamespace('public')
+          AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
+          AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
+                                  'row_security=off']) THEN
+        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions, there, enabled and pinned (apply 304 first)';
+    END IF;
+END
+$rules$;
+
 DROP TRIGGER IF EXISTS zz_seller_exclusion_mark ON external_product_seeds;
 CREATE TRIGGER zz_seller_exclusion_mark
     BEFORE INSERT OR UPDATE OF domain, canonical_url, destination_url, seed_data, price_currency, seller_ref,
@@ -555,16 +547,25 @@ CREATE TRIGGER zz_seller_exclusion_remark_enqueue_insert
     FOR EACH ROW
     EXECUTE FUNCTION seller_exclusion_enqueue_remark();
 
-DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;
-CREATE TRIGGER seller_admissions_update_rules
-    BEFORE UPDATE ON seller_admissions
-    FOR EACH ROW EXECUTE FUNCTION seller_admissions_update_rules();
 
 -- @part 7-verify transaction
--- The apply is complete only when this passes: the three indexes valid, the three foreign keys validated, and
--- every role that writes one of the three tables holding the grants of part 5. It changes nothing; it RAISEs.
+-- The apply is complete only when this passes: 304's record rules in force, the three indexes valid, the three
+-- foreign keys validated, and every role that writes one of the three tables holding the grants of part 5. It changes nothing; it RAISEs.
 -- Rerun parts 5 and 7 (scripts/ops/apply_parted_migration.py --only 5-grants --only 7-verify) whenever a new role
 -- is given INSERT or UPDATE on one of the three tables.
+DO $rules$
+BEGIN
+    IF NOT (
+        SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+        WHERE t.tgrelid = pg_catalog.to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
+          AND p.pronamespace = pg_catalog.to_regnamespace('public')
+          AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
+          AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
+                                  'row_security=off']) THEN
+        RAISE EXCEPTION 'migration 307 needs migration 304''s record rules: its two guards on seller_admissions, there, enabled and pinned (apply 304 first)';
+    END IF;
+END
+$rules$;
 DO $verify$
 DECLARE
     v_bad text;

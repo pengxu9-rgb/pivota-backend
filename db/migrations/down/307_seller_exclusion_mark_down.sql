@@ -23,9 +23,6 @@ BEGIN
         DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue ON catalog_products;
         DROP TRIGGER IF EXISTS zz_seller_exclusion_remark_enqueue_insert ON catalog_products;
     END IF;
-    IF to_regclass('seller_admissions') IS NOT NULL THEN
-        DROP TRIGGER IF EXISTS seller_admissions_update_rules ON seller_admissions;
-    END IF;
 END
 $down$;
 
@@ -33,7 +30,6 @@ DROP FUNCTION IF EXISTS seller_exclusion_mark_seed();
 DROP FUNCTION IF EXISTS seller_exclusion_mark_offer();
 DROP FUNCTION IF EXISTS seller_exclusion_mark_product();
 DROP FUNCTION IF EXISTS seller_exclusion_enqueue_remark();
-DROP FUNCTION IF EXISTS seller_admissions_update_rules();
 DROP FUNCTION IF EXISTS seller_exclusion_for_seed(text, text, text, jsonb, text, text);
 DROP FUNCTION IF EXISTS seller_exclusion_for_offer(text, jsonb, text, text, text);
 DROP FUNCTION IF EXISTS seller_exclusion_for_product(text, text, text);

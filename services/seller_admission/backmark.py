@@ -97,7 +97,7 @@ JOB_MODULE = "jobs.seller_exclusion_backmark"
 EXPIRY_WITHDRAWN_BY = "expiry"
 
 #: Every refusal of an apply run, by code.
-BACKMARK_REFUSALS = ("record_not_found", "not_an_exclusion", "marking_off")
+BACKMARK_REFUSALS = ("record_not_found", "not_an_exclusion", "marking_off", "record_rules_off")
 
 
 class BackmarkRefused(Exception):
@@ -121,6 +121,20 @@ class _Busy(Exception):
 
 _RECORD_SQL = "SELECT id, tier, withdrawn_at, expires_at FROM seller_admissions WHERE id = :id"
 _MARKING_SQL = "SELECT marking FROM seller_admission_settings WHERE id"
+#: Migration 304's record rules are the one rule for a record's key, tier and covered merchant ids (307 holds none of
+#: its own): its two guards on seller_admissions, there, enabled (O or A) and pinned, and no replica session that would
+#: skip them. A mark names a record and stands for what it covers, so nothing is marked or cleared while they are off.
+#: Postgres only: the SQLite suite has no triggers.
+_RECORD_RULES_SQL = """
+SELECT (
+    SELECT count(*) = 2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    WHERE t.tgrelid = to_regclass('public.seller_admissions') AND t.tgenabled IN ('O', 'A')
+      AND p.pronamespace = to_regnamespace('public')
+      AND p.proname IN ('seller_admissions_guard_insert', 'seller_admissions_guard_update')
+      AND p.proconfig = ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on',
+                              'row_security=off']
+) AND current_setting('session_replication_role') <> 'replica' AS in_force
+"""
 _LIVE_RECORDS_SQL = """
 SELECT id, selling_domain, brand_key, market, covered_merchant_ids
 FROM seller_admissions
@@ -382,6 +396,26 @@ def _out_of_line(rid: int, fresh: Optional[int], cur: Optional[int]) -> bool:
 
 
 # ── small reads ────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+async def record_rules_in_force(db: Any = None) -> bool:
+    """True when migration 304's record rules are on (see _RECORD_RULES_SQL). Unreadable is False."""
+    db = db or database
+    if not _db_core.IS_POSTGRES:
+        return True
+    try:
+        return (await db.fetch_val(_RECORD_RULES_SQL)) is True
+    except Exception:  # noqa: BLE001 - an unreadable catalog is "not in force"
+        return False
+
+
+async def _refuse_unless_record_rules(db: Any) -> None:
+    if not await record_rules_in_force(db):
+        raise BackmarkRefused(
+            "record_rules_off",
+            "migration 304's record rules are not in force (its guards on seller_admissions are missing, disabled or "
+            "unpinned, or the session skips triggers): nothing is marked or cleared",
+        )
 
 
 async def marking_state(db: Any = None) -> Optional[bool]:
@@ -706,6 +740,7 @@ async def run_backmark(
         return summary
     if marking is not True:
         raise BackmarkRefused("marking_off", "marking is off (seller_admission_settings.marking): nothing is marked")
+    await _refuse_unless_record_rules(db)
     if restart:
         await db.execute(_CHECKPOINT_RESET_SQL, {"id": rid, "pass": pass_})
     serving_poke = (poke or (lambda pks: poke_product_keys(pks, db=db))) if refresh_serving else None
@@ -788,6 +823,7 @@ async def drain_remark_queue(
         return out
     if await marking_state(db) is not True:
         raise BackmarkRefused("marking_off", "marking is off (seller_admission_settings.marking): nothing is marked")
+    await _refuse_unless_record_rules(db)
     serving_poke = (poke or (lambda pks: poke_product_keys(pks, db=db))) if refresh_serving else None
     after = ""
     while True:
@@ -868,6 +904,7 @@ async def expiry_sweep(
     if not apply:
         out["status"] = "dry_run"
         return out
+    await _refuse_unless_record_rules(db)
     for r in expired:
         reason = f"expired at {_iso(r['expires_at'])} (ADR-033 S11 expiry sweep)"
         row = await db.fetch_one(_EXPIRE_SQL, {"id": int(r["id"]), "reason": reason, "now": _db_time(now)})

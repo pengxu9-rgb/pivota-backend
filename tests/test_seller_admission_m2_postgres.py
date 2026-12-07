@@ -65,6 +65,7 @@ _M303 = _REPO / "db/migrations/303_seller_admissions.sql"
 _M303_DOWN = _REPO / "db/migrations/down/303_seller_admissions_down.sql"
 _M307 = _REPO / "db/migrations/307_seller_exclusion_mark.sql.disabled"
 _M307_DOWN = _REPO / "db/migrations/down/307_seller_exclusion_mark_down.sql"
+_M304_DOWN = _REPO / "db/migrations/down/304_seller_admissions_agent_rows_down.sql"
 _PRIVATE_DB = f"seller_adm_m2_{os.getpid()}_test"
 _TABLES = ("external_product_seeds", "catalog_offers", "catalog_products")
 _KEY = {"external_product_seeds": "id", "catalog_offers": "offer_id", "catalog_products": "product_key"}
@@ -511,7 +512,7 @@ def test_validate_and_concurrently_are_separate_steps_and_each_runs_where_it_mus
         raw.close()
 
 
-def test_the_down_file_reverts_it_and_then_303s_down_applies(private):
+def test_the_down_file_reverts_it_and_then_304s_and_303s_down_apply(private):
     raw = private.raw()
     try:
         code, lines, _ = _run_runner(private.url, str(_M307_DOWN), "--apply")
@@ -519,16 +520,17 @@ def test_the_down_file_reverts_it_and_then_303s_down_applies(private):
         with raw.cursor() as cur:
             cur.execute("SELECT count(*) FROM information_schema.columns WHERE column_name = 'excluded_by_admission_id'")
             assert cur.fetchone() == (0,)
-            cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%' "
-                        "OR proname = 'seller_admissions_update_rules'")
+            cur.execute("SELECT count(*) FROM pg_proc WHERE proname LIKE 'seller_exclusion%'")
             assert cur.fetchone() == (1,), "only 303's seller_exclusion_for_row is left"
-            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%' "
-                        "OR tgname = 'seller_admissions_update_rules'")
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
             assert cur.fetchone() == (0,)
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'seller_admissions_guard_%'")
+            assert cur.fetchone() == (2,), "304's record rules are 304's: 307's down file leaves them"
             cur.execute("SELECT to_regclass('seller_exclusion_remark_queue'), "
                         "to_regclass('seller_exclusion_backmark_runs')")
             assert cur.fetchone() == (None, None)
         assert _run_runner(private.url, str(_M307_DOWN), "--apply")[0] == 0  # a second run is a no-op
+        _apply_file_in_one_transaction(raw, _M304_DOWN)  # 307 first, then 304, then 303
         _apply_file_in_one_transaction(raw, _M303_DOWN)  # nothing references seller_admissions any more
         with raw.cursor() as cur:
             cur.execute("SELECT to_regclass('seller_admissions')")
@@ -958,27 +960,52 @@ async def test_every_postgres_statement_of_the_back_mark_prepares(pg):
 # ── the record's update rules ────────────────────────────────────────────────────────────────────────────────
 
 
-_FROZEN = "keeps its tier, key, creation time and covered merchant ids"
-
-
-async def test_a_live_record_freezes_exactly_six_columns_and_a_withdrawal_is_final(pg):
+async def test_307_holds_no_record_rule_and_304s_keeps_a_marked_records_key(pg):
+    """One rule in one place: the only update triggers on seller_admissions are 304's, and 304 refuses every change that
+    would alter what an exclusion covers (with its own constraint names), the withdrawal too."""
+    names = [r["tgname"] for r in await pg.fetch_all(
+        "SELECT tgname FROM pg_trigger WHERE tgrelid = 'public.seller_admissions'::regclass AND NOT tgisinternal "
+        "ORDER BY tgname")]
+    assert {"seller_admissions_guard_insert", "seller_admissions_guard_update"} <= set(names), names
+    assert not [n for n in names if "update_rules" in n or "exclusion" in n], names
     rid = await _record(pg, domain="examplestore-merchant.test", merchants=["merch_a"])
     for change in ("tier = 'established'", "selling_domain = 'otherstore.test'", "brand_key = 'brand alpha'",
                    "market = 'US'", "created_at = created_at - interval '1 day'",
                    "covered_merchant_ids = '{merch_a,merch_b}'", "covered_merchant_ids = '{}'"):
         with pytest.raises(Exception) as caught:
             await pg.execute(f"UPDATE seller_admissions SET {change} WHERE id = :id", {"id": rid})
-        assert _FROZEN in str(caught.value), change
-    with pytest.raises(Exception) as caught:  # nor in the same statement that withdraws it
-        await pg.execute("UPDATE seller_admissions SET covered_merchant_ids = '{}', withdrawn_at = now(), "
-                         "withdrawn_by = 'r', withdraw_reason = 'x' WHERE id = :id", {"id": rid})
-    assert _FROZEN in str(caught.value)
-    await _lift(pg, rid)  # the lift touches none of the six
-    assert await pg.fetch_val("SELECT covered_merchant_ids FROM seller_admissions WHERE id = :id",
-                              {"id": rid}) == ["merch_a"]
+        assert type(caught.value).__name__ == "CheckViolationError", (change, caught.value)
+        assert (caught.value.constraint_name or "").startswith("seller_admissions_"), (change, caught.value)
+    await _lift(pg, rid)
     with pytest.raises(Exception) as caught:
         await pg.execute("UPDATE seller_admissions SET withdrawn_at = NULL WHERE id = :id", {"id": rid})
     assert "withdrawal is final" in str(caught.value)
+
+
+async def test_without_304s_record_rules_nothing_is_marked_and_the_apply_is_not_complete(pg, private):
+    """With 304's update guard disabled, the back-mark refuses `record_rules_off` and part 7 refuses to call the apply
+    complete; enabled again, both go on."""
+    from services.seller_admission import backmark
+
+    rid = await _record(pg)
+    await _marking(pg, True)
+    raw = private.raw()
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE public.seller_admissions DISABLE TRIGGER seller_admissions_guard_update")
+        assert await backmark.record_rules_in_force(pg) is False
+        with pytest.raises(backmark.BackmarkRefused) as caught:
+            await _backmark(pg, rid)
+        assert caught.value.code == "record_rules_off"
+        code, lines, _ = _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")
+        assert code != 0 and any("304's record rules" in line for line in lines), "\n".join(lines)
+    finally:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE public.seller_admissions ENABLE TRIGGER seller_admissions_guard_update")
+        raw.close()
+    assert await backmark.record_rules_in_force(pg) is True
+    assert _run_runner(private.url, str(_M307), "--apply", "--only", "7-verify")[0] == 0
+    await _marking(pg, False)
 
 
 _AGENT_EVIDENCE = [{"check": "storefront_reachable", "source": "https://agentstore.test/", "read_at": "2026-11-29",
@@ -987,8 +1014,8 @@ _AGENT_EVIDENCE = [{"check": "storefront_reachable", "source": "https://agentsto
 
 async def test_migration_304s_update_shapes_run_on_live_rows_with_307_applied(pg, private):
     """304's writers (another session; applied 303 -> 304 -> 307) update live rows' evidence and updated_at,
-    checks_stage, expires_at and the held_* / withdrawn_* columns. 307 freezes only its six columns, so each shape
-    goes through, on an agent row (304's own guard allowing) and on a person row."""
+    checks_stage, expires_at and the held_* / withdrawn_* columns. 307 adds no rule of its own, so each shape 304
+    allows goes through: on an agent row, and on a person's exclusion (which 304 never lets be held)."""
     agent = int(await pg.fetch_val(
         "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, checks_stage, evidence, "
         "expires_at) VALUES ('agentstore.test', 'brand alpha', 'US', 'verified_retailer', 'lane_request', 'live', "
@@ -1007,17 +1034,18 @@ async def test_migration_304s_update_shapes_run_on_live_rows_with_307_applied(pg
                          "interval '72 hours' WHERE id = :id", {"id": agent})
     await pg.execute("UPDATE seller_admissions SET expires_at = CURRENT_TIMESTAMP + interval '90 days' "
                      "WHERE id = :id", {"id": person})
-    # 4. held_* then withdrawn_*
+    # 4. held_* (an agent row; an exclusion is never held, 304) then withdrawn_*
+    await pg.execute("UPDATE seller_admissions SET held_at = clock_timestamp(), held_by = 'reviewer', "
+                     "held_reason = 'review' WHERE id = :id", {"id": agent})
     for rid in (agent, person):
-        await pg.execute("UPDATE seller_admissions SET held_at = clock_timestamp(), held_by = 'reviewer', "
-                         "held_reason = 'review' WHERE id = :id", {"id": rid})
         await pg.execute("UPDATE seller_admissions SET withdrawn_at = clock_timestamp(), withdrawn_by = 'reviewer', "
                          "withdraw_reason = 'resolved', withdraw_owner_go_ref = 'go-1' WHERE id = :id", {"id": rid})
     rows = {r["id"]: dict(r) for r in await pg.fetch_all(
         "SELECT id, checks_stage, held_at, withdrawn_at, evidence FROM seller_admissions WHERE id IN (:a, :p)",
         {"a": agent, "p": person})}
     assert rows[agent]["checks_stage"] == "full"
-    assert all(r["held_at"] is not None and r["withdrawn_at"] is not None for r in rows.values())
+    assert rows[agent]["held_at"] is not None and rows[person]["held_at"] is None
+    assert all(r["withdrawn_at"] is not None for r in rows.values())
     print(f"\n[m2-304] {private.m304}")
 
 
