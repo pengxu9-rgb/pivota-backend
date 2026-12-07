@@ -105,7 +105,8 @@
 -- RUNBOOK: TURNING MARKING FROM OFF TO ON. While marking is off nothing maintains the marks, so a row written or
 -- re-pointed in that time keeps whatever mark it had. After marking goes back on, run the back-mark
 -- (jobs/seller_exclusion_backmark.py) for EVERY live exclusion record: its mark pass both sets the rows the record
--- covers and clears the rows that still carry its mark but that it no longer covers.
+-- covers and clears the rows that still carry its mark but that it no longer covers, and it ends with a verifying
+-- count that walks a table again while any of its rows is out of line (a finished checkpoint is not proof).
 --
 -- RUNBOOK: A LIFT, BY HAND. A withdrawal (a lift, an expiry) runs at READ COMMITTED: 304 refuses it at any other
 -- level. The admin route and the sweep name the level themselves; a hand-written UPDATE must too.

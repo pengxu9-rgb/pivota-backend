@@ -20,6 +20,18 @@ DECLARE
     v_on pg_catalog.bool;
     t pg_catalog.text;
 BEGIN
+    -- The block's own lock timeout (SET LOCAL does nothing outside a transaction, as under plain psql -f), READ
+    -- COMMITTED only (as 304's and 303's down files), and every table it drops from locked BEFORE the check: a mark
+    -- committed between the check and the drop is then impossible.
+    PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '307 down refused: run it at READ COMMITTED';
+    END IF;
+    FOREACH t IN ARRAY ARRAY['external_product_seeds', 'catalog_offers', 'catalog_products'] LOOP
+        IF pg_catalog.to_regclass('public.' || t) IS NOT NULL THEN
+            EXECUTE pg_catalog.format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', t);
+        END IF;
+    END LOOP;
     IF coalesce(pg_catalog.current_setting('pivota.destroy_seller_exclusion_marks', true), '') <> 'yes' THEN
         IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
             EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE marking)' INTO v_on;
@@ -76,6 +88,18 @@ DECLARE
     v_on pg_catalog.bool;
     t pg_catalog.text;
 BEGIN
+    -- The block's own lock timeout (SET LOCAL does nothing outside a transaction, as under plain psql -f), READ
+    -- COMMITTED only (as 304's and 303's down files), and every table it drops from locked BEFORE the check: a mark
+    -- committed between the check and the drop is then impossible.
+    PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '307 down refused: run it at READ COMMITTED';
+    END IF;
+    FOREACH t IN ARRAY ARRAY['external_product_seeds'] LOOP
+        IF pg_catalog.to_regclass('public.' || t) IS NOT NULL THEN
+            EXECUTE pg_catalog.format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', t);
+        END IF;
+    END LOOP;
     IF coalesce(pg_catalog.current_setting('pivota.destroy_seller_exclusion_marks', true), '') <> 'yes' THEN
         IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
             EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE marking)' INTO v_on;
@@ -110,6 +134,18 @@ DECLARE
     v_on pg_catalog.bool;
     t pg_catalog.text;
 BEGIN
+    -- The block's own lock timeout (SET LOCAL does nothing outside a transaction, as under plain psql -f), READ
+    -- COMMITTED only (as 304's and 303's down files), and every table it drops from locked BEFORE the check: a mark
+    -- committed between the check and the drop is then impossible.
+    PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '307 down refused: run it at READ COMMITTED';
+    END IF;
+    FOREACH t IN ARRAY ARRAY['catalog_offers'] LOOP
+        IF pg_catalog.to_regclass('public.' || t) IS NOT NULL THEN
+            EXECUTE pg_catalog.format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', t);
+        END IF;
+    END LOOP;
     IF coalesce(pg_catalog.current_setting('pivota.destroy_seller_exclusion_marks', true), '') <> 'yes' THEN
         IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
             EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE marking)' INTO v_on;
@@ -144,6 +180,18 @@ DECLARE
     v_on pg_catalog.bool;
     t pg_catalog.text;
 BEGIN
+    -- The block's own lock timeout (SET LOCAL does nothing outside a transaction, as under plain psql -f), READ
+    -- COMMITTED only (as 304's and 303's down files), and every table it drops from locked BEFORE the check: a mark
+    -- committed between the check and the drop is then impossible.
+    PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '307 down refused: run it at READ COMMITTED';
+    END IF;
+    FOREACH t IN ARRAY ARRAY['catalog_products'] LOOP
+        IF pg_catalog.to_regclass('public.' || t) IS NOT NULL THEN
+            EXECUTE pg_catalog.format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE', t);
+        END IF;
+    END LOOP;
     IF coalesce(pg_catalog.current_setting('pivota.destroy_seller_exclusion_marks', true), '') <> 'yes' THEN
         IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
             EXECUTE 'SELECT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE marking)' INTO v_on;

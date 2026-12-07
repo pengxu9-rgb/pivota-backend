@@ -1833,3 +1833,134 @@ async def test_the_lift_and_the_expiry_sweep_name_read_committed_whatever_the_ro
         with raw.cursor() as cur:
             cur.execute(f'ALTER ROLE "{role}" RESET default_transaction_isolation')
         raw.close()
+
+
+# ── a finished pass is verified, not trusted (review H1, M1) ─────────────────────────────────────────────────
+
+
+async def test_a_mark_changed_after_a_finished_pass_is_repaired_by_a_plain_apply(pg):
+    """H1 scenario A: R's mark pass finishes; marking goes off and a covered row loses its mark; marking back on, the
+    runbook's plain --apply (no --restart) puts it back: the verifying count walks the table again."""
+    from services.seller_admission import backmark
+
+    rid = await _record(pg)
+    await _marking(pg, True)
+    keys = await _write_plan_rows(pg, _plan())
+    assert (await _backmark(pg, rid))["status"] == "done"
+    await _marking(pg, False)
+    await pg.execute("UPDATE catalog_offers SET excluded_by_admission_id = NULL WHERE offer_id = :k",
+                     {"k": keys["catalog_offers"]})
+    await _marking(pg, True)
+    dry = await backmark.run_backmark(rid, apply=False, db=pg)
+    assert dry["rows_to_set"] == 1
+    again = await _backmark(pg, rid)
+    assert again["status"] == "done", again
+    assert again["verify"][0]["out_of_line"] == {"catalog_offers": 1} and again["verify"][-1]["out_of_line"] == {}
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    await _marking(pg, False)
+
+
+async def test_the_sweep_retry_clears_a_mark_left_after_its_clear_pass_finished(pg):
+    """H1 scenario B: an expired record's clear pass finishes; a mark of it is planted again; the next sweep finds the
+    record on its `uncleared` list and clears the mark (the retry restarts the pass)."""
+    from services.seller_admission import backmark
+
+    await _marking(pg, True)
+    rid = int(await pg.fetch_val(
+        "INSERT INTO seller_admissions (selling_domain, brand_key, market, tier, origin, expires_at) "
+        "VALUES (:d, '*', '*', 'excluded', 'person', CURRENT_TIMESTAMP + interval '1 hour') RETURNING id",
+        {"d": DOMAIN}))
+    keys = await _write_plan_rows(pg, _plan())
+    assert await _marks(pg, keys) == {t: rid for t in keys}
+    async with backmark.read_committed(pg):
+        await pg.execute("UPDATE seller_admissions SET withdrawn_at = CURRENT_TIMESTAMP, withdrawn_by = 'expiry', "
+                         "withdraw_reason = 'expired' WHERE id = :id", {"id": rid})
+    first = await backmark.expiry_sweep(apply=True, db=pg, poke=_NoPoke(), sleep=_no_sleep)
+    assert first["backmarks"][rid]["status"] == "done" and await _marks(pg, keys) == {t: None for t in keys}
+    await _marking(pg, False)  # nothing maintains marks now: plant one of the withdrawn record
+    await pg.execute("UPDATE catalog_products SET excluded_by_admission_id = :r WHERE product_key = :k",
+                     {"r": rid, "k": keys["catalog_products"]})
+    await _marking(pg, True)
+    second = await backmark.expiry_sweep(apply=True, db=pg, poke=_NoPoke(), sleep=_no_sleep)
+    assert rid in second["uncleared"] and second["backmarks"][rid]["status"] == "done", second
+    assert await _mark(pg, "catalog_products", keys["catalog_products"]) is None
+    await _marking(pg, False)
+
+
+async def test_a_writer_in_flight_behind_the_walk_is_caught_by_the_verifying_count(pg, private, monkeypatch):
+    """M1: a writer at REPEATABLE READ took its snapshot before R committed, so its trigger leaves its row unmarked; it
+    commits only after the walk has passed (here: just before the verifying count). The count finds the row out of
+    line, the table is walked again, and the row ends marked."""
+    from databases import Database
+
+    from services.seller_admission import backmark
+
+    await _marking(pg, True)
+    db2 = Database(private.url)
+    await db2.connect()
+    tx = None
+    try:
+        tx = db2.transaction(isolation="repeatable_read")
+        await tx.start()
+        await db2.fetch_val("SELECT count(*) FROM seller_admissions")  # the snapshot: no R in it
+        rid = await _record(pg)
+        keys = await _write_plan_rows(db2, _plan())  # its trigger reads the old snapshot: no record covers the row
+        calls = {"n": 0}
+        real = backmark.count_backmark
+
+        async def count_then_commit(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the first verifying count: the walk is over, now the writer commits
+                await tx.commit()
+            return await real(*a, **kw)
+
+        monkeypatch.setattr(backmark, "count_backmark", count_then_commit)
+        summary = await _backmark(pg, rid)
+        tx = None
+        assert summary["status"] == "done", summary
+        assert summary["verify"][0]["out_of_line"], "the row came in behind the walk"
+        assert await _marks(pg, keys) == {t: rid for t in keys}
+    finally:
+        if tx is not None:
+            await tx.rollback()
+        await db2.disconnect()
+        await _marking(pg, False)
+
+
+async def test_the_down_file_locks_before_it_checks_bounds_its_wait_and_runs_only_at_read_committed(pg, private):
+    """M2: under plain psql -f, where SET LOCAL does nothing, a part whose table a reader holds fails after its own
+    3 s lock timeout instead of queueing every catalog writer behind it; nothing is dropped. A session whose default
+    level is REPEATABLE READ is refused by name."""
+    import time
+
+    tools = _dump_tools(int(await pg.fetch_val("SHOW server_version_num")) // 10000)
+    if tools is None:
+        pytest.skip("needs psql of the server's major version (PG_BIN_DIR)")
+    await _marking(pg, False)
+    await pg.execute("UPDATE catalog_offers SET excluded_by_admission_id = NULL WHERE excluded_by_admission_id IS NOT NULL")
+    raw = private.raw()
+    blocker = private.raw()
+    try:
+        blocker.autocommit = False
+        with blocker.cursor() as cur:
+            cur.execute("LOCK TABLE public.catalog_offers IN ACCESS SHARE MODE")
+        start = time.perf_counter()
+        done = subprocess.run([f"{tools}/psql", "-X", "-q", "-d", private.url, "-f", str(_M307_DOWN)],
+                              capture_output=True, text=True, timeout=120)
+        elapsed = time.perf_counter() - start
+        assert "lock timeout" in done.stderr, done.stderr[-1500:]
+        assert elapsed < 20, f"the parts' own lock timeouts did not bound the wait ({elapsed:.1f} s)"
+        assert _columns(raw) == ["catalog_offers", "catalog_products", "external_product_seeds"]
+        with raw.cursor() as cur:
+            cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz_seller_exclusion%'")
+            assert cur.fetchone() == (5,)
+        blocker.rollback()
+        env = dict(os.environ, PGOPTIONS="-c default_transaction_isolation=repeatable\\ read")
+        done = subprocess.run([f"{tools}/psql", "-X", "-q", "-d", private.url, "-f", str(_M307_DOWN)],
+                              capture_output=True, text=True, timeout=120, env=env)
+        assert "run it at READ COMMITTED" in done.stderr, done.stderr[-1500:]
+        assert _columns(raw) == ["catalog_offers", "catalog_products", "external_product_seeds"]
+    finally:
+        blocker.rollback()
+        blocker.close()
+        raw.close()

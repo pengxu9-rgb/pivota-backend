@@ -9,19 +9,24 @@ command). The work is services/seller_admission/backmark.py; read its docstring 
     # the brand re-mark queue alone
     scripts/ops/run_oneoff_job.sh -m jobs.seller_exclusion_backmark --remark-queue [--apply]
 
---restart forgets this record's checkpoint for its pass and walks every table again (a finished pass is otherwise
-skipped; an interrupted one resumes after its last committed batch).
+A PASS ENDS WITH A VERIFYING COUNT. A checkpoint that says done is never taken as proof: after the walk the record's
+rows are counted again, and a table where any row is still out of line (a mark that changed while marking was off, a
+row a writer in flight wrote behind the walk) is walked again from the start, up to VERIFY_ROUNDS walks in all; then
+the run stops as `out_of_line` (exit 3). An interrupted pass resumes after its last committed batch. --restart forgets
+the record's checkpoints for its pass and walks every table from the start.
 
 --refresh-serving also rebuilds the stored product views and recomputes row trust for the products each batch
 changed. It is OFF by default: nothing serves from the mark in phase 1, so the refresh would only change what is
 served (phase 1 P4 turns it on). The dry run reports how many products and content keys it would touch.
 
 RUNBOOK: after seller_admission_settings.marking goes from off back to on, run this for EVERY live exclusion record
-(dry run, then --apply): while marking was off nothing kept the marks, and the mark pass both sets the rows a record
-covers and clears the rows that still carry its mark but that it no longer covers.
+(dry run, then --apply; no --restart needed, the verifying count walks again where it must): while marking was off
+nothing kept the marks, and the mark pass both sets the rows a record covers and clears the rows that still carry its
+mark but that it no longer covers. An `out_of_line` run: run it again; if it stays, a writer keeps rewriting the rows.
 
 THE EXIT CODE IS THE VERDICT: 0 done or dry run; 2 refused (the record does not exist, is not an exclusion, or
-marking is off); 3 held for review over BACKMARK_CAP_ROWS (nothing written when the count held it). The last line
+marking is off); 3 held for review over BACKMARK_CAP_ROWS (nothing written when the count held it), or out of line
+after VERIFY_ROUNDS walks. The last line
 printed is `SELLER_EXCLUSION_BACKMARK_DONE <json>` (DONE_MARKER for scripts/ops/run_oneoff_job.sh); each batch
 prints a `SELLER_EXCLUSION_BACKMARK_PROGRESS <json>` line.
 """
@@ -72,7 +77,7 @@ async def run(argv: Optional[Sequence[str]] = None, *, db: Any = None, **kwargs:
         _print("SELLER_EXCLUSION_BACKMARK_DONE", {"status": "refused", "refused": exc.code, "message": exc.message})
         return EXIT_REFUSED
     _print("SELLER_EXCLUSION_BACKMARK_DONE", summary)
-    return EXIT_HELD if summary.get("status") == "held_over_cap" else EXIT_OK
+    return EXIT_HELD if summary.get("status") in ("held_over_cap", "out_of_line") else EXIT_OK
 
 
 async def _main(argv: Optional[Sequence[str]] = None) -> int:

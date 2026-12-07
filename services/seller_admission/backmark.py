@@ -87,6 +87,10 @@ TABLES = ("external_product_seeds", "catalog_offers", "catalog_products")
 MARK = "mark"
 CLEAR = "clear"
 BATCH_ROWS = 500
+#: A pass ends with a fresh count of what the record covers. Out of line there (a row a writer in flight wrote under an
+#: older snapshot, behind the walk; a mark that changed while marking was off; a table a checkpoint called done), its
+#: table is walked again from the start, at most this many walks in all; then the run stops as `out_of_line`.
+VERIFY_ROUNDS = 3
 BATCH_SLEEP_SECONDS = 0.2
 COUNT_BATCH_ROWS = 5000
 CONTENT_KEY_BATCH = 1000
@@ -161,6 +165,9 @@ ON CONFLICT (admission_id, pass, table_name) DO UPDATE SET
     updated_at = CURRENT_TIMESTAMP
 """
 _CHECKPOINT_RESET_SQL = "DELETE FROM seller_exclusion_backmark_runs WHERE admission_id = :id AND pass = :pass"
+_CHECKPOINT_RESET_TABLE_SQL = """
+DELETE FROM seller_exclusion_backmark_runs WHERE admission_id = :id AND pass = :pass AND table_name = :t
+"""
 
 # external_product_seeds
 _SEED_KEYS_SQL = "SELECT id AS k FROM external_product_seeds WHERE id > :after ORDER BY id LIMIT :n"
@@ -771,11 +778,33 @@ async def run_backmark(
         valid_at_start=sum(c["covered"] - c["to_set"] for c in counts.values()),
     )
     status = "done"
-    for table in TABLES:
-        if await _walk_table(db, run, table) == "held_over_cap":
-            status = "held_over_cap"
-            summary["held_at"] = table
+    summary["verify"] = []
+    for round_ in range(1, VERIFY_ROUNDS + 1):
+        for table in TABLES:
+            if await _walk_table(db, run, table) == "held_over_cap":
+                status = "held_over_cap"
+                summary["held_at"] = table
+                break
+        if status == "held_over_cap":
             break
+        # The verifying count: a finished checkpoint is never taken as proof that the marks are right.
+        fresh = await count_backmark(rid, db=db, batch=count_batch)
+        fresh.pop("_pokes", None)
+        out_of_line = {t: c["to_set"] + c["to_clear"] for t, c in fresh.items() if c["to_set"] + c["to_clear"]}
+        summary["verify"].append({"round": round_, "out_of_line": out_of_line})
+        if not out_of_line:
+            break
+        if round_ == VERIFY_ROUNDS:
+            status = "out_of_line"
+            summary["out_of_line"] = out_of_line
+            progress({"status": "out_of_line", "out_of_line": out_of_line, "rounds": round_})
+            break
+        for table in out_of_line:
+            await db.execute(_CHECKPOINT_RESET_TABLE_SQL, {"id": rid, "pass": pass_, "t": table})
+            run.tables.pop(table, None)
+        run.valid_at_start = sum(c["covered"] - c["to_set"] for c in fresh.values())
+        run.set_total = 0
+        progress({"status": "walking_again", "out_of_line": out_of_line, "round": round_ + 1})
     summary["tables"] = run.tables
     summary["rows_changed"] = run.changed_total
     summary["rows_set"] = run.set_total
@@ -892,9 +921,9 @@ def _iso(moment: Any) -> str:
     return str(moment)
 
 
-async def _clear(db: Any, rid: int, backmark_kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+async def _clear(db: Any, rid: int, backmark_kwargs: Mapping[str, Any], *, restart: bool = False) -> Dict[str, Any]:
     try:
-        return await run_backmark(rid, apply=True, db=db, **backmark_kwargs)
+        return await run_backmark(rid, apply=True, db=db, restart=restart, **backmark_kwargs)
     except BackmarkRefused as exc:
         return {"status": "pending", "refused": exc.code, "message": exc.message, **backmark_commands(rid)}
 
@@ -937,7 +966,8 @@ async def expiry_sweep(
         out["backmarks"][rid] = await _clear(db, rid, backmark_kwargs)
     for rid in uncleared:
         if rid not in out["backmarks"]:
-            out["backmarks"][rid] = await _clear(db, rid, backmark_kwargs)
+            # A retry walks the record's clear pass from the start: its checkpoint may say done while marks remain.
+            out["backmarks"][rid] = await _clear(db, rid, backmark_kwargs, restart=True)
     incomplete = [rid for rid, result in out["backmarks"].items() if result.get("status") != "done"]
     out["incomplete"] = incomplete
     out["status"] = "incomplete" if incomplete else "done"
