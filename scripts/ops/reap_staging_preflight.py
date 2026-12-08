@@ -2058,7 +2058,7 @@ schema_migrations: id applied_at
 schema_seeds: id applied_at
 seed_data_proposals: id seed_id external_product_id proposer source proposed_seed_data audit_summary quality_score status decision_reason field_decisions proposed_at reviewed_at merged_at notes
 seller_admission_seller_clears: id selling_domain cleared_by cleared_by_email reason owner_go_ref record_ids cleared_at
-seller_admission_settings: admission_mode cutoff_at id marking updated_at updated_by
+seller_admission_settings: admission_mode cutoff_at id marking updated_at updated_by trust_exclusion_on_since
 seller_admissions: brand_key checks_stage covered_merchant_ids created_at decided_at decision_token_sha256 evidence expires_at held_at held_by held_reason id market origin owner_go_ref reviewer selling_domain tier updated_at withdraw_owner_go_ref withdraw_reason withdrawn_at withdrawn_by
 seller_exclusion_backmark_runs: admission_id last_key pass rows_changed rows_scanned started_at status table_name updated_at
 seller_exclusion_remark_queue: enqueued_at product_key
