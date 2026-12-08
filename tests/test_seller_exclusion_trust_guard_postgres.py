@@ -790,6 +790,36 @@ def test_the_preview_stays_callable_by_public_under_default_privileges_that_with
     assert _q(raw, "SELECT * FROM public.seller_exclusion_trust_guard_missing()") == []
 
 
+def test_part_4_reruns_behind_a_reader_and_reenables_a_replica_trigger(raw, private):
+    """A rerun of part 4 while the trigger exists: it takes no lock a reader of catalog_row_trust holds against it (a
+    DROP TRIGGER would wait for ACCESS EXCLUSIVE), and a trigger left at ENABLE REPLICA comes back enabled (origin)."""
+    from db.sql_migrations import split_parts
+
+    [statements] = [ss for n, _, ss in split_parts(_M310.read_text("utf-8")) if n == "4-trigger"]
+    _q(raw, "ALTER TABLE catalog_row_trust ENABLE REPLICA TRIGGER zz_catalog_row_trust_exclusion_guard")
+    reader = private.raw()
+    reader.autocommit = False
+    try:
+        with reader.cursor() as cur:
+            cur.execute("SELECT count(*) FROM catalog_row_trust")  # ACCESS SHARE until rollback
+            raw.autocommit = False
+            try:
+                with raw.cursor() as rcur:
+                    rcur.execute("SET LOCAL lock_timeout = '500ms'")
+                    for statement in statements:
+                        rcur.execute(statement)  # the part's own SET LOCAL lock_timeout = '3s' comes first
+                raw.commit()
+            finally:
+                raw.rollback()
+                raw.autocommit = True
+    finally:
+        reader.rollback()
+        reader.close()
+    assert _q(raw, "SELECT tgenabled::text, pg_get_triggerdef(oid) FROM pg_trigger "
+                   "WHERE tgname = 'zz_catalog_row_trust_exclusion_guard'") == [("O", TRIGGER_DEF)]
+    assert _q(raw, "SELECT * FROM public.seller_exclusion_trust_guard_missing()") == []
+
+
 def test_part_1_refuses_without_the_settings_row(raw):
     import psycopg2
 

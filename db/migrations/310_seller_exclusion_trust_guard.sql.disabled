@@ -63,8 +63,9 @@
 --
 -- LOCKS. Part 1 adds a column to seller_admission_settings, which 307's triggers read on every catalog write, so its
 -- ACCESS EXCLUSIVE is held for an instant under a 2 s lock_timeout: nullable, no default, no table rewrite. If it
--- times out the part rolls back and the runner stops, naming the part: run it again (--from-part). Part 4's CREATE
--- TRIGGER takes SHARE ROW EXCLUSIVE on catalog_row_trust for an instant (3 s lock_timeout). Nothing scans a table.
+-- times out the part rolls back and the runner stops, naming the part: run it again (--from-part). Part 4's CREATE OR
+-- REPLACE TRIGGER takes SHARE ROW EXCLUSIVE on catalog_row_trust for an instant (3 s lock_timeout), on a rerun too:
+-- writers wait for it, readers never do. Nothing scans a table.
 --
 -- HOW IT IS APPLIED: ONLY with scripts/ops/apply_parted_migration.py (dry run by default; --apply), as a gated one-off.
 -- Every part can run again. The order, which is the file's order:
@@ -254,8 +255,10 @@ BEGIN
 END
 $ready$;
 
-DROP TRIGGER IF EXISTS zz_catalog_row_trust_exclusion_guard ON public.catalog_row_trust;
-CREATE TRIGGER zz_catalog_row_trust_exclusion_guard
+-- CREATE OR REPLACE, not DROP + CREATE: DROP TRIGGER of a trigger that exists takes ACCESS EXCLUSIVE, so a rerun of
+-- this part would queue every reader of catalog_row_trust behind its lock wait. REPLACE takes SHARE ROW EXCLUSIVE
+-- (writers wait, readers do not) whether or not the trigger exists, and leaves it enabled (origin) as created.
+CREATE OR REPLACE TRIGGER zz_catalog_row_trust_exclusion_guard
     BEFORE INSERT OR UPDATE ON public.catalog_row_trust
     FOR EACH ROW
     WHEN (NEW.subject_type = 'product' AND NEW.serving_decision <> 'blocked')
