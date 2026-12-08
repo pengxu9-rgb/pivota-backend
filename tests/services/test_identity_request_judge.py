@@ -231,6 +231,27 @@ async def test_a_size_unknown_on_one_side_is_likely_at_family_grain():
     assert (r["verdict"], r["grain"], r["fields"]["size"]) == ("likely", "family", "unknown")
 
 
+async def test_a_shade_the_rules_cannot_read_and_an_agent_leaves_unknown_is_family_grain():
+    # "Rose" is no shade word the normaliser knows, so both sides read shade not_applicable and the
+    # rules alone would say variant. An agent that answers the one-sided shade unknown makes the
+    # pair likely at FAMILY grain, never variant.
+    a = shop_side("Lip Tint Rose 4g", price=20, currency="USD")
+    b = shop_side("Lip Tint 4g", host="store-b.invalid", price=22, currency="USD")
+    out = await run(judge(FakeAgent(), FakeAgent(answer(shade="unknown"))), [view(a, b)])
+    r = out["results"][0]
+    assert r["fields"]["shade"] == "not_applicable" and r["fields"]["size"] == "agree"
+    assert (r["verdict"], r["grain"]) == ("likely", "family")
+    assert "unknown:shade" in r["reasons"]
+    out = await run(judge(), [view(a, b)])  # both agents not_applicable: the rules' grain, unchanged
+    assert out["results"][0]["grain"] == "variant"
+
+
+def test_grain_is_family_whenever_an_agent_left_the_shade_unknown():
+    clean = {"size": "agree", "shade": "not_applicable"}
+    assert rj.grain(clean) == "variant" and rj.grain(clean, ["unknown:image"]) == "variant"
+    assert rj.grain(clean, ["unknown:image", "unknown:shade"]) == "family"
+
+
 async def test_a_vetoed_pair_makes_no_model_call():
     m, s = FakeAgent(), FakeAgent()
     out = await run(judge(m, s), [view(b=shop_side("Glow Serum 50ml", host="store-b.invalid")), view(pid="p1")])
@@ -1202,9 +1223,12 @@ def test_the_partner_notice_is_the_fence_notice_then_the_line_rule():
 
 def test_the_line_rule_frees_shade_and_size_and_keeps_format_count_and_edition():
     rule = rj.PARTNER_LINE_RULE
-    for words in ("replaces the rule above", "unknown, never differ", "no reason to answer same: false",
-                  "only when both listings name it", "shade", "colour", "scent", "size", "volume"):
+    for words in ("replaces the rule above", "never differ", "no reason to answer same: false",
+                  "only when both listings name it", "in its title or in its variant title",
+                  "fields.shade for a shade or colour", "fields.size for a size or", "mark that field unknown"):
         assert words in rule
+    # a fragrance's scent is often its own name (the product line): a scent stays a difference
+    assert "scent" not in rule
     for kept in ("refill", "mini", "travel size", "sample", "tester", "set", "duo", "kit", "a pack of N",
                  "limited", "new formula", "concentration or format"):
         assert kept in rule.split("still differ when only one listing has them:")[1]
@@ -1241,6 +1265,18 @@ async def test_a_line_anchor_against_one_shade_is_likely_at_family_grain_when_bo
     r = out["results"][0]
     assert (r["verdict"], r["grain"], r["view_version"]) == ("likely", "family", "pa2")
     assert {"unknown:shade", "unknown:size", "unknown:price"} <= set(r["reasons"])
+
+
+async def test_a_partner_line_with_a_size_against_a_store_shade_in_the_variant_title_is_family_grain():
+    # the controller's case: partner "Lip Tint 4g" (no shade), store "Lip Tint 4g" variant "Rose".
+    # Size agrees and the normaliser reads no shade, so without the agents' unknown it would be variant.
+    anchor = dict(PARTNER, title="Lip Tint 4g", price=None)
+    b = shop_side("Lip Tint 4g", host="store-b.invalid", variant_title="Rose", price=22, currency="USD")
+    out = await run(judge(FakeAgent(answer(shade="unknown")), FakeAgent(answer(shade="unknown"))),
+                    [partner_view(anchor=anchor, b=b)])
+    r = out["results"][0]
+    assert r["fields"]["shade"] == "not_applicable" and r["fields"]["size"] == "agree"
+    assert (r["verdict"], r["grain"], r["view_version"]) == ("likely", "family", "pa2")
 
 
 @pytest.mark.parametrize("role", lj.ROLES)
