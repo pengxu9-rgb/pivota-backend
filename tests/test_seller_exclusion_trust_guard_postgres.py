@@ -789,6 +789,31 @@ def test_copy_multi_row_insert_select_and_update_from_all_fire_it(raw):
         assert _stored(raw, pk)[:3] == ("blocked", BLOCKED_CODES, "quarantined"), pk
 
 
+def test_the_preview_stays_callable_by_public_under_default_privileges_that_withhold_execute(raw):
+    """Part 3 grants EXECUTE on the preview to PUBLIC explicitly: where ALTER DEFAULT PRIVILEGES takes EXECUTE from new
+    functions, parts 2 and 3 still leave the preview callable (and part 3 passes)."""
+    from db.sql_migrations import split_parts
+
+    parts = {n: ss for n, _, ss in split_parts(_M310.read_text("utf-8"))}
+    raw.autocommit = False
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC")
+            cur.execute("DROP FUNCTION public.seller_exclusion_trust_preview(text[])")
+            for name in ("2-functions", "3-grants"):
+                for statement in parts[name]:
+                    cur.execute(statement)
+            cur.execute("SELECT has_function_privilege('public', 'public.seller_exclusion_trust_preview(text[])', "
+                        "'EXECUTE')")
+            assert cur.fetchone() == (True,)
+            cur.execute("SELECT * FROM public.seller_exclusion_trust_guard_missing()")
+            assert cur.fetchall() == []
+    finally:
+        raw.rollback()
+        raw.autocommit = True
+    assert _q(raw, "SELECT * FROM public.seller_exclusion_trust_guard_missing()") == []
+
+
 def test_part_1_refuses_without_the_settings_row(raw):
     import psycopg2
 
