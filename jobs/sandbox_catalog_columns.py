@@ -67,6 +67,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'status': TEXT,
         'updated_at': TIME,
     },
+    # excluded_by_admission_id (migration 307) is DROPPED by its TableSpec, never copied: see EXCLUSION_MARK_COLUMN.
     'catalog_products': {
         'brand': TEXT,
         'canonical_url': URL,
@@ -161,6 +162,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'visible_attributes': (JSON, "the SKU's visible attributes", PRODUCT_KEYS),
         'visible_option_labels': (JSON, "the SKU's option labels", PRODUCT_KEYS),
     },
+    # excluded_by_admission_id (migration 307): dropped by its TableSpec, as on catalog_products.
     'catalog_offers': {
         'availability': TEXT,
         'catalog_track': TEXT,
@@ -325,6 +327,7 @@ COLUMNS: Mapping[str, Mapping[str, Column]] = {
         'updated_at': TIME,
         'verdict': TEXT,
     },
+    # excluded_by_admission_id (migration 307): dropped by its TableSpec, as on catalog_products.
     'external_product_seeds': {
         'attached_product_key': KEY,
         'attached_variant_id': KEY,

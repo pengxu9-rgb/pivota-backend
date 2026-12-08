@@ -273,6 +273,25 @@ def test_every_copied_table_s_known_columns_pass_the_export_rules():
     assert checked >= 25  # most copied tables have backend DDL; the gateway-created ones may not
 
 
+def test_the_exclusion_mark_is_dropped_from_the_three_tables_it_is_on():
+    """Migration 307 (hand-applied, so not in the glob above) adds excluded_by_admission_id to these tables. It
+    references seller_admissions, which is not exported, so the TableSpec drops it: the export plans the table
+    without it, and a manifest that carried it would be refused."""
+    from jobs.sandbox_catalog_columns import JSON, column_class
+
+    assert C.EXCLUSION_MARK_COLUMN == "excluded_by_admission_id"
+    specs = {s.name: s for s in C.CATALOG_TABLES}
+    ddl = _backend_ddl_columns()
+    for name in ("external_product_seeds", "catalog_offers", "catalog_products"):
+        spec = specs[name]
+        assert C.EXCLUSION_MARK_COLUMN in spec.drop, name
+        assert column_class(name, C.EXCLUSION_MARK_COLUMN) is None, "dropped, so not also classified"
+        columns = sorted(ddl.get(name, ())) + [C.EXCLUSION_MARK_COLUMN]
+        planned = [c for c, _ in C.plan_columns(spec, columns, {c: "jsonb" for c in columns
+                                                                 if column_class(name, c) == JSON})]
+        assert C.EXCLUSION_MARK_COLUMN not in planned and planned, name
+
+
 def test_the_staff_and_free_text_columns_found_in_review_stay_dropped():
     spec = {s.name: s for s in C.CATALOG_TABLES}
     assert "revoked_by" in spec["catalog_source_quarantine"].drop

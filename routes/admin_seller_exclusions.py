@@ -9,12 +9,17 @@
                                                 requested_by_brand}
          Writes one `excluded` record with the wildcard market and the reviewer taken from the token.
          `owner_go_ref` is the owner's go for this exclusion (Amendment 3 item 2); `as_of` and `confirm_counts`
-         are a dry run's, at most 15 minutes old, and every count must be readable and equal. Refusals:
+         are a dry run's, at most 15 minutes old, and every count must be readable and equal; more rows to mark
+         than BACKMARK_CAP_ROWS is refused (`over_backmark_cap`, 409). Refusals:
          services.seller_admission.exclusions.EXCLUSION_REFUSALS (409 for a state refusal, 422 otherwise).
-         It marks no stored row (phase 1 P3 does).
+         It marks no stored row and starts nothing: it answers `backmark: "pending"` with the record id and the
+         exact one-off commands (dry run, then `--apply`) of jobs/seller_exclusion_backmark.py, which runs as its
+         own gated one-off with the owner's go. `marking` says whether seller_admission_settings.marking is on;
+         when it is off the record is still stored and `marking_note` says that nothing is marked.
 
     POST /admin/seller-exclusions/{id}/lift    {owner_go_ref, reason}
-         Withdraws the record. Nothing is deleted.
+         Withdraws the record. Nothing is deleted. Answers `backmark: "pending"` the same way: the back-mark's
+         clear pass for this record is its own gated one-off.
 
 DIAL: SELLER_EXCLUSION_WRITE, default off, read per request. Off, every request whose path is PREFIX or below it
 gets the app's own 404 for an absent path ({"detail": "Not Found"}), for any method and any body, from
