@@ -511,6 +511,16 @@ def test_gateway_no_exclusion_and_not_a_product_are_left_as_written(raw):
         assert _stored(raw, "pk_excl", "offer")[:3] == ("public", ["PUBLIC_PASSTHROUGH"], "active")
 
 
+def test_a_hand_typed_update_back_to_public_is_blocked_again_with_the_code_once(raw):
+    _exclude(raw)
+    assert _product(raw, "pk_excl") is not None
+    with _gateway(raw):
+        _gw_upsert(raw, _trust("pk_excl"))
+    _q(raw, "UPDATE catalog_row_trust SET serving_decision = 'public', source_lifecycle_state = 'active' "
+            "WHERE subject_key = 'pk_excl'")
+    assert _stored(raw, "pk_excl")[:3] == ("blocked", BLOCKED_CODES, "quarantined")
+
+
 def test_no_settings_row_counts_as_in_force(raw):
     _exclude(raw)
     assert _product(raw, "pk_excl") is not None
