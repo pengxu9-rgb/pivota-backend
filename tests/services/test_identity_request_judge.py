@@ -28,10 +28,12 @@ def _fresh_process_state(monkeypatch):
     monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
     monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
     monkeypatch.delenv(rj.CALL_BUDGET_ENV, raising=False)
+    monkeypatch.delenv(rj.MAX_DEADLINE_ENV, raising=False)
     rj._reset_process_slots()
     rj._reset_call_budget()
     rj._intake_warned[0] = False
     rj._on_held_warned[0] = False
+    rj._deadline_env_warned[0] = False
     yield
     rj._reset_process_slots()
     rj._reset_call_budget()
@@ -163,6 +165,50 @@ def test_the_deadline_is_capped_by_the_server():
     assert rj.effective_deadline_ms(800) == 800
     assert rj.effective_deadline_ms(10 ** 6) == rj.MAX_DEADLINE_MS == 2500
     assert rj.effective_deadline_ms(-5) == 0
+
+
+@pytest.mark.parametrize("raw,expected,warns", [
+    (None, 2500, False), ("", 2500, False), ("   ", 2500, False),
+    ("10000", 10000, False), (" 10000 ", 10000, False), ("1", 1, False), ("1200", 1200, False), ("15000", 15000, False),
+    ("15001", 15000, True), ("999999999", 15000, True),
+    ("0", 2500, True), ("-1", 2500, True), ("10s", 2500, True), ("1e4", 2500, True), ("10000.5", 2500, True),
+])
+def test_the_server_cap_is_read_from_its_setting(monkeypatch, caplog, raw, expected, warns):
+    if raw is None:
+        monkeypatch.delenv(rj.MAX_DEADLINE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rj.MAX_DEADLINE_ENV, raw)
+    with caplog.at_level("WARNING", logger=rj.logger.name):
+        assert rj.max_deadline_ms() == expected
+        assert rj.effective_deadline_ms(10 ** 6) == expected
+        assert rj.effective_deadline_ms(800) == min(800, expected)
+    got = [r.getMessage() for r in caplog.records if rj.MAX_DEADLINE_ENV in r.getMessage()]
+    assert len(got) == (1 if warns else 0), got  # one warning per process, however often it is read
+    allowed = {f"{rj.LOG_EVENT}: {rj.MAX_DEADLINE_ENV} is above 15000; capped there",
+               f"{rj.LOG_EVENT}: {rj.MAX_DEADLINE_ENV} is not a positive integer; using 2500"}
+    assert set(got) <= allowed  # the setting is named, never its value
+
+
+def test_the_default_cap_and_its_ceiling_are_unchanged_numbers():
+    assert (rj.MAX_DEADLINE_MS, rj.MAX_DEADLINE_CEILING_MS, rj.MAX_DEADLINE_ENV) == (
+        2500, 15000, "IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS")
+
+
+async def test_a_raised_server_cap_lets_a_slow_pair_finish(monkeypatch):
+    # staging pass 4 (2026-12-08): real model calls ran past the 2500 ms cap on 51 of 57 runs
+    monkeypatch.setattr(rj, "MAX_DEADLINE_MS", 150)
+    monkeypatch.setenv(rj.MAX_DEADLINE_ENV, "1500")
+    out = await run(judge(FakeAgent(delay=0.4), FakeAgent(delay=0.4)), [view()], deadline_ms=10 ** 6)
+    assert out["deadline_hit"] is False and out["results"][0]["verdict"] == "likely"
+    monkeypatch.delenv(rj.MAX_DEADLINE_ENV)
+    out = await run(judge(FakeAgent(delay=0.4), FakeAgent(delay=0.4)), [view()], deadline_ms=10 ** 6)
+    assert out["deadline_hit"] is True and out["results"][0]["reasons"] == ["deadline"]
+
+
+async def test_a_raised_server_cap_never_lengthens_a_shorter_client_deadline(monkeypatch):
+    monkeypatch.setenv(rj.MAX_DEADLINE_ENV, "15000")
+    out = await run(judge(FakeAgent(delay=10)), [view()], deadline_ms=150)
+    assert out["results"][0]["reasons"] == ["deadline"] and out["results"][0]["elapsed_ms"] < 400
 
 
 # --- the runner -------------------------------------------------------------------------------
