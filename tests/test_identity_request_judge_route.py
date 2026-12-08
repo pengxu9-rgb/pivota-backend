@@ -402,7 +402,7 @@ async def test_a_partner_input_anchor_is_judged_as_product_text_only(client, age
     with caplog.at_level(logging.INFO, logger=rj.logger.name):
         res = await post(client, body(anchor=anchor))
     r0, r1 = res.json()["results"]
-    assert (r0["verdict"], r0["view_version"]) == ("likely", "pa1") and "unknown:price" in r0["reasons"]
+    assert (r0["verdict"], r0["view_version"]) == ("likely", "pa2") and "unknown:price" in r0["reasons"]
     assert r1["reasons"] == ["veto:size"]
     seen = agents["matcher"].calls[0]["a"]
     assert seen == {"brand": "Brand Alpha", "title": "Sentinelpartner Glow Serum 30ml", "variant_title": "Sentinelshade"}
@@ -422,7 +422,7 @@ async def test_a_partner_input_anchor_needs_no_host_and_no_link(client, agents, 
     res = await post(client, body(anchor=anchor))
     assert res.status_code == 200
     r0 = res.json()["results"][0]
-    assert r0["view_version"] == "pa1"
+    assert r0["view_version"] == "pa2"
     assert agents["matcher"].calls[0]["a"] == {"brand": "Brand Alpha", "title": "Sentinelpartner Glow Serum 30ml",
                                               "variant_title": "Sentinelshade"}
 
