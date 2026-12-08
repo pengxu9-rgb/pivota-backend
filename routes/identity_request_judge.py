@@ -12,7 +12,8 @@ read yet, so nothing is `confirmed` on this path: a confirmed pair is capped at 
 
 THE DEADLINE STARTS AT HANDLER ENTRY. The first dependency (_started_at) takes a monotonic time
 before the caller's key is checked, so auth and parsing count against the client's deadline_ms
-(capped at 2500 ms, less a 50 ms margin for the response).
+(capped at 2500 ms unless IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS sets another cap, at most 15000 ms; less a
+50 ms margin for the response).
 
 ORDER: the caller's key (get_agent_context: 401 without a valid key), then the caller must be one
 of Pivota's own services, the gateway (routes.agent_auth._is_service_caller, as
@@ -37,7 +38,7 @@ Request:
     host and url may be absent or null on a `partner_input` listing, and only there.
     The body is strict UTF-8 JSON with no duplicate key. Every string is at most 2000 characters
     and must encode as UTF-8 (a lone surrogate is refused); market is two upper-case letters; an
-    unknown member is refused; deadline_ms is a positive integer, capped at 2500 by the server. gtin, product_id, variant_id, source and
+    unknown member is refused; deadline_ms is a positive integer, capped by the server (2500, or IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS up to 15000). gtin, product_id, variant_id, source and
     market are validated and are not shown to the agents (the judge sees the citable fields only).
 
 Response 200:

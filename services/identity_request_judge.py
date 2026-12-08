@@ -56,7 +56,8 @@ judge's own (services/identity_live_judge), unchanged:
 
 The whole call is bounded by an ABSOLUTE deadline: the route takes it at handler entry (before the
 caller's key is checked), so auth and parsing count against it, and keeps DEADLINE_MARGIN_MS of the
-client's budget (capped at MAX_DEADLINE_MS) for the response. Each model call's timeout is the time
+client's budget (capped at max_deadline_ms(): MAX_DEADLINE_MS unless IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS
+raises or lowers it, never past MAX_DEADLINE_CEILING_MS) for the response. Each model call's timeout is the time
 left; a pair unfinished at the deadline, whose call ran out of time, or whose call could not get a
 process slot before the deadline, is not_shown with reason `deadline`.
 
@@ -116,6 +117,7 @@ SCEPTIC_MODEL_ENV = "IDENTITY_REQUEST_JUDGE_SCEPTIC_MODEL"
 CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_CONCURRENCY"
 PROCESS_CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_PROCESS_CONCURRENCY"
 CALL_BUDGET_ENV = "IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN"
+MAX_DEADLINE_ENV = "IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS"
 #: `on` serves only once the write-back (ADR-032 Am1 item 7) and the M11 fix-first items (item 8)
 #: exist. Until then `on` behaves as shadow, with one warning per process.
 REQUEST_JUDGE_ON_PERMITTED = False
@@ -130,7 +132,8 @@ DEFAULT_CALLS_PER_MIN = 120
 MAX_CALLS_PER_MIN = 2000
 CALLS_PER_PAIR = 2  # the matcher and the sceptic
 MAX_CANDIDATES = 8
-MAX_DEADLINE_MS = 2500  # the server's cap on the client's deadline_ms
+MAX_DEADLINE_MS = 2500  # the server's cap on the client's deadline_ms, unless MAX_DEADLINE_ENV sets another
+MAX_DEADLINE_CEILING_MS = 15000  # MAX_DEADLINE_ENV can never raise the cap past this
 DEADLINE_MARGIN_MS = 50  # kept from the budget for writing the response
 
 JUDGE_VERSION = f"rj.v2/{lj.JUDGE_VERSION}"
@@ -169,6 +172,7 @@ AsyncPost = Callable[[str, Dict[str, Any], float], Awaitable[Dict[str, Any]]]
 
 _intake_warned = [False]
 _on_held_warned = [False]
+_deadline_env_warned = [False]
 
 
 def lane_intake_on() -> bool:
@@ -240,9 +244,33 @@ def calls_per_min() -> int:
     return _clamped_env(CALL_BUDGET_ENV, DEFAULT_CALLS_PER_MIN, MAX_CALLS_PER_MIN)
 
 
+def max_deadline_ms() -> int:
+    """The server's cap on a client's deadline_ms: IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS, else MAX_DEADLINE_MS.
+
+    Unset or empty is MAX_DEADLINE_MS. A positive integer is taken as it is, up to MAX_DEADLINE_CEILING_MS; above
+    that it is the ceiling. Anything else (not an integer, zero, negative) is MAX_DEADLINE_MS. Both of those cases
+    log one warning per process, naming the setting and never its value."""
+    raw = str(os.getenv(MAX_DEADLINE_ENV) or "").strip()
+    if not raw:
+        return MAX_DEADLINE_MS
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if 0 < n <= MAX_DEADLINE_CEILING_MS:
+        return n
+    if not _deadline_env_warned[0]:
+        _deadline_env_warned[0] = True
+        if n > MAX_DEADLINE_CEILING_MS:
+            logger.warning(f"{LOG_EVENT}: {MAX_DEADLINE_ENV} is above {MAX_DEADLINE_CEILING_MS}; capped there")
+        else:
+            logger.warning(f"{LOG_EVENT}: {MAX_DEADLINE_ENV} is not a positive integer; using {MAX_DEADLINE_MS}")
+    return MAX_DEADLINE_CEILING_MS if n > MAX_DEADLINE_CEILING_MS else MAX_DEADLINE_MS
+
+
 def effective_deadline_ms(client_ms: int) -> int:
-    """The client's deadline, capped at MAX_DEADLINE_MS (never below 0)."""
-    return max(0, min(int(client_ms), MAX_DEADLINE_MS))
+    """The client's deadline, capped at max_deadline_ms() (never below 0)."""
+    return max(0, min(int(client_ms), max_deadline_ms()))
 
 
 def deadline_at(start: float, client_ms: int) -> float:
