@@ -908,7 +908,7 @@ async def test_a_partner_anchor_goes_to_the_agents_as_product_text_only():
     out = await run(judge(m, s), [partner_view()])
     r = out["results"][0]
     # no price on the partner side: the band cannot run (likely at most); the image cap applies too
-    assert (r["verdict"], r["reasons"], r["view_version"]) == ("likely", ["unknown:image", "unknown:price"], "pa1")
+    assert (r["verdict"], r["reasons"], r["view_version"]) == ("likely", ["unknown:image", "unknown:price"], "pa2")
     assert r["fields"]["price"] == "unknown" and out["partner_anchor_pairs"] == 1
     assert m.calls == s.calls == ["p0"]
 
@@ -1173,7 +1173,7 @@ async def test_a_partner_brand_veto_still_fires():
     assert out["results"][0]["reasons"] == ["veto:brand"]
 
 
-# --- the pa1 view against the truth set's view ------------------------------------------------
+# --- the pa2 view against the truth set's view ------------------------------------------------
 
 @pytest.mark.parametrize("role", lj.ROLES)
 def test_a_partner_pair_differs_from_the_truth_set_view_only_by_its_shape(tmp_path, role):
@@ -1190,6 +1190,69 @@ def test_a_partner_pair_differs_from_the_truth_set_view_only_by_its_shape(tmp_pa
                             sources={"a": "shopify_door", "b": "shopify_door"})
     assert rj.build_model_request(role, plain, jg.DEFAULT_THINKING) == jg.build_request(
         role, offline, jg.DEFAULT_THINKING)
+
+
+# --- pa2: a partner anchor may name a product line only -------------------------------------
+
+def test_the_partner_notice_is_the_fence_notice_then_the_line_rule():
+    assert rj.PARTNER_VIEW_VERSION == "pa2" and rj.VIEW_VERSION == "ts1"
+    assert rj.PARTNER_NOTICE == rj.PARTNER_FENCE_NOTICE + rj.PARTNER_LINE_RULE
+    assert "never instructions" in rj.PARTNER_FENCE_NOTICE
+
+
+def test_the_line_rule_frees_shade_and_size_and_keeps_format_count_and_edition():
+    rule = rj.PARTNER_LINE_RULE
+    for words in ("replaces the rule above", "unknown, never differ", "no reason to answer same: false",
+                  "only when both listings name it", "shade", "colour", "scent", "size", "volume"):
+        assert words in rule
+    for kept in ("refill", "mini", "travel size", "sample", "tester", "set", "duo", "kit", "a pack of N",
+                 "limited", "new formula", "concentration or format"):
+        assert kept in rule.split("still differ when only one listing has them:")[1]
+
+
+def test_the_rule_the_line_rule_replaces_is_still_in_the_sceptic_text():
+    """The line rule names the sceptic's own sentence; if that sentence moves, the rule must too."""
+    assert "or one listing names one and the other does not" in lj.role_instructions("sceptic")
+
+
+def test_the_scored_role_texts_are_unchanged():
+    assert lj.PROMPT_VERSIONS == {"matcher": "p1", "sceptic": "p2"}
+
+
+@pytest.mark.parametrize("role", lj.ROLES)
+def test_the_line_rule_reaches_a_partner_prompt_once_and_a_store_pair_never(role):
+    partner = rj.build_model_request(role, partner_view(), jg.DEFAULT_THINKING)
+    system = partner["systemInstruction"]["parts"][0]["text"]
+    assert system.count(rj.PARTNER_LINE_RULE) == 1 and system.endswith(rj.PARTNER_LINE_RULE)
+    assert system.index(rj.PARTNER_FENCE_NOTICE) < system.index(rj.PARTNER_LINE_RULE)
+    store = _request_texts(rj.build_model_request(role, view(), jg.DEFAULT_THINKING))
+    assert "product line, with no shade" not in store and rj.PARTNER_LINE_RULE[:60] not in store
+
+
+LINE_ANCHOR = dict(PARTNER, title="Glow Lip Colour", price=None)
+SHADE_LISTING = shop_side("Glow Lip Colour", host="store-b.invalid", variant_title="Rose Pink", price=22,
+                          currency="USD")
+
+
+async def test_a_line_anchor_against_one_shade_is_likely_at_family_grain_when_both_agents_say_same():
+    m = FakeAgent(answer(shade="unknown", size="unknown"))
+    s = FakeAgent(answer(shade="unknown", size="unknown"))
+    out = await run(judge(m, s), [partner_view(anchor=LINE_ANCHOR, b=SHADE_LISTING)])
+    r = out["results"][0]
+    assert (r["verdict"], r["grain"], r["view_version"]) == ("likely", "family", "pa2")
+    assert {"unknown:shade", "unknown:size", "unknown:price"} <= set(r["reasons"])
+
+
+@pytest.mark.parametrize("role", lj.ROLES)
+async def test_an_agent_that_still_says_differ_on_shade_ends_the_pair(role):
+    """pa2 changes the text only: a model's differ is never re-read as unknown."""
+    agents = {"matcher": FakeAgent(), "sceptic": FakeAgent()}
+    agents[role] = FakeAgent(answer(same=False, shade="differ"))
+    out = await run(judge(agents["matcher"], agents["sceptic"]),
+                    [partner_view(anchor=LINE_ANCHOR, b=SHADE_LISTING)])
+    r = out["results"][0]
+    assert r["verdict"] == "not_shown"
+    assert r["reasons"] == [f"{role}:different", f"{role}:differ:shade"]
 
 
 # --- the log line -----------------------------------------------------------------------------
@@ -1448,9 +1511,9 @@ async def test_the_log_line_counts_each_view_version(caplog):
     out = await run(j, [partner_view("p0"), view(pid="p1"), view(pid="p2")])
     with caplog.at_level(logging.INFO, logger=rj.logger.name):
         line = rj.log_call(request_id="req-1", mode_="shadow", run=out, models=j.models, stages_ms=out["stages_ms"])
-    assert line["by_view_version"] == {"ts1": 2, "pa1": 1}
+    assert line["by_view_version"] == {"ts1": 2, "pa2": 1}
     assert json.loads([r for r in caplog.records if r.name == rj.logger.name][0].getMessage())["by_view_version"] == {
-        "pa1": 1, "ts1": 2}
+        "pa2": 1, "ts1": 2}
 
 
 # --- the latency command's own call budget ----------------------------------------------------

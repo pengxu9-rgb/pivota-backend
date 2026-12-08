@@ -46,10 +46,10 @@ Response 200:
      "mode": "shadow" | "on", "deadline_hit": bool,
      "results": [{"index", "verdict": "confirmed" | "likely" | "not_shown", "reasons": [str],
                   "fields": {brand, line, size, shade, form, price: agree|differ|unknown|not_applicable},
-                  "grain": "variant" | "family", "view_version": "ts1" | "pa1", "elapsed_ms": int}]}
+                  "grain": "variant" | "family", "view_version": "ts1" | "pa2", "elapsed_ms": int}]}
     `index` is the candidate's position in `candidates`. `view_version` names the prompt view: ts1
-    is the truth set's shape (the offline prompt byte for byte), pa1 a `partner_input` anchor sent
-    as product text only with the partner notice (services/identity_request_judge). The log line
+    is the truth set's shape (the offline prompt byte for byte), pa2 a `partner_input` anchor sent
+    as product text only with the partner notice and its product-line rule (services/identity_request_judge). The log line
     counts `partner_anchor_pairs` and never carries partner text.
 
 Refusals (the app's error middleware wraps a 4xx/5xx body; the route's own content is `detail`):
