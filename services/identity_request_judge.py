@@ -689,7 +689,15 @@ class AgentTimeout(RuntimeError):
 
 
 class AgentHTTPError(RuntimeError):
-    """The model endpoint answered with a status other than 200. Never retried."""
+    """The model endpoint answered with a status other than 200. Never retried.
+
+    `http_status` is that status (an int), or None when the error was raised before any answer.
+    The judge's reason then names it, `<role>:error:AgentHTTPError_<status>` (see
+    identity_live_judge.error_token), so a 403 can be told from a 429 or a 5xx without the body."""
+
+    def __init__(self, message: str, *, http_status: Optional[int] = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 class PromptTooLong(lj.AnswerError):
@@ -710,7 +718,7 @@ async def vertex_post_async(model: str, request: Dict[str, Any], timeout_s: floa
     except httpx.TimeoutException as exc:
         raise AgentTimeout("timeout") from exc
     if resp.status_code != 200:
-        raise AgentHTTPError(f"http {resp.status_code}")
+        raise AgentHTTPError(f"http {resp.status_code}", http_status=resp.status_code)
     return resp.json()
 
 
