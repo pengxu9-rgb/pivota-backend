@@ -266,10 +266,17 @@ async def test_pairs_waiting_on_the_semaphore_at_the_deadline_are_not_shown():
 
 
 async def test_an_agent_error_is_not_shown_with_a_stable_reason():
-    out = await run(judge(FakeAgent(error=rj.AgentHTTPError("http 503")), FakeAgent(reply={"same": "yes"})), [view()])
+    out = await run(judge(FakeAgent(error=rj.AgentHTTPError("http 503 body text")), FakeAgent(reply={"same": "yes"})),
+                    [view()])
     r = out["results"][0]
     assert r["verdict"] == "not_shown"
     assert r["reasons"] == ["matcher:error:AgentHTTPError", "sceptic:dropped"]  # never the free text
+
+
+async def test_an_http_error_reason_names_its_status_and_never_the_message():
+    err = rj.AgentHTTPError("http 403 PERMISSION_DENIED on project x", http_status=403)
+    out = await run(judge(FakeAgent(error=err), FakeAgent(reply={"same": "yes"})), [view()])
+    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError_403", "sceptic:dropped"]
 
 
 async def test_an_agent_timeout_is_a_deadline():
@@ -326,11 +333,12 @@ async def test_the_agent_sends_the_offline_request_and_parses_the_answer(transpo
     assert transport["calls"] == [jg.build_request("matcher", view(), jg.DEFAULT_THINKING)]
 
 
-@pytest.mark.parametrize("status", [429, 500, 503, 400])
+@pytest.mark.parametrize("status", [429, 500, 503, 400, 403, 404])
 async def test_the_agent_never_retries_an_http_error(transport, status):
-    transport["reply"] = lambda r: httpx.Response(status, json={})
-    with pytest.raises(rj.AgentHTTPError):
+    transport["reply"] = lambda r: httpx.Response(status, json={"error": {"message": "secret-looking body"}})
+    with pytest.raises(rj.AgentHTTPError) as caught:
         await agent(transport)(view(), deadline=time.monotonic() + 2)
+    assert caught.value.http_status == status and str(caught.value) == f"http {status}"
     assert len(transport["calls"]) == 1
 
 
@@ -392,8 +400,19 @@ async def test_the_runner_with_real_agents_makes_one_call_per_role_on_a_5xx(tran
     transport["reply"] = lambda r: httpx.Response(503, json={})
     j = rj.RequestJudge.from_env(post=transport["post"], matcher_model="gemini-test-m", sceptic_model="gemini-test-s")
     out = await run(j, [view()])
-    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError", "sceptic:error:AgentHTTPError"]
+    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError_503", "sceptic:error:AgentHTTPError_503"]
     assert len(transport["calls"]) == 2
+
+
+async def test_the_runner_with_real_agents_names_a_refused_project_403(transport):
+    # staging pass 3 (2026-12-08): both roles refused by the model endpoint, the reason did not say which status
+    transport["reply"] = lambda r: httpx.Response(403, json={"error": {"status": "PERMISSION_DENIED"}})
+    j = rj.RequestJudge.from_env(post=transport["post"], matcher_model="gemini-test-m", sceptic_model="gemini-test-s")
+    out = await run(j, [view()])
+    r = out["results"][0]
+    assert r["verdict"] == "not_shown"
+    assert r["reasons"] == ["matcher:error:AgentHTTPError_403", "sceptic:error:AgentHTTPError_403"]
+    assert not any("PERMISSION_DENIED" in x for x in r["reasons"])
 
 
 # --- the log line -----------------------------------------------------------------------------

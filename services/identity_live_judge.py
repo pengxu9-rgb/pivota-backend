@@ -253,6 +253,18 @@ def judge(view: Mapping[str, Any], matcher: Agent, sceptic: Agent) -> Dict[str, 
     return _judge(view, matcher, sceptic, apply_vetoes=True)
 
 
+def error_token(exc: BaseException) -> str:
+    """An agent error as a reason token: its class name, and for an error that carries an HTTP
+    status as an int `http_status` (100-599), `_<status>` after it (`AgentHTTPError_403`). Never the
+    message, which could echo a response body. The token stays [A-Za-z][A-Za-z0-9_]*, the shape
+    the gateway's reason allowlists accept."""
+    name = type(exc).__name__
+    status = getattr(exc, "http_status", None)
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        return f"{name}_{status}"
+    return name
+
+
 def judge_agents_only(view: Mapping[str, Any], matcher: Agent, sceptic: Agent) -> Dict[str, Any]:
     """EVALUATION ONLY, never a live verdict: the vetoes are skipped, so the agents (with the
     verifier and the grounding, which stay on) are measured on the pairs the rules would have
@@ -284,7 +296,7 @@ def _judge(view: Mapping[str, Any], matcher: Agent, sceptic: Agent, *, apply_vet
             dropped[role] = f"{role}:dropped:{exc}"
         except Exception as exc:  # an agent that fails is an agent with no answer: not shown
             answers[role] = None
-            dropped[role] = f"{role}:error:{type(exc).__name__}"
+            dropped[role] = f"{role}:error:{error_token(exc)}"
     verdict, reasons = combine(answers, a, b)
     reasons = [dropped.get(r.split(":")[0], r) if r.endswith(":no_answer") else r for r in reasons]
     return {**out, "verdict": verdict, "reasons": reasons}

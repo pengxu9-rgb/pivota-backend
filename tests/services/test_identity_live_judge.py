@@ -132,6 +132,32 @@ def test_a_missing_or_failing_agent_is_not_shown():
     assert r["verdict"] == "not_shown" and r["reasons"] == ["matcher:error:TimeoutError"]
 
 
+class StatusError(RuntimeError):
+    def __init__(self, status):
+        super().__init__("body text that must not reach a reason")
+        self.http_status = status
+
+
+@pytest.mark.parametrize("status, token", [
+    (403, "StatusError_403"), (429, "StatusError_429"), (599, "StatusError_599"), (100, "StatusError_100"),
+    (None, "StatusError"), (99, "StatusError"), (600, "StatusError"), (True, "StatusError"),
+    ("403", "StatusError"), (403.0, "StatusError"),
+])
+def test_an_agent_error_token_names_an_http_status_only_when_it_is_one(status, token):
+    assert lj.error_token(StatusError(status)) == token
+    def boom(v):
+        raise StatusError(status)
+    r = lj.judge(view(SAME_A, SAME_B), const(answer()), boom)
+    assert r["verdict"] == "not_shown" and r["reasons"] == [f"sceptic:error:{token}"]
+
+
+def test_an_error_token_keeps_the_gateway_reason_shape():
+    import re
+    shape = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")  # PIVOTA-Agent getOffersLiveShadow JUDGE_REASON_RES
+    for exc in (TimeoutError("x"), StatusError(403), StatusError(None), ValueError("a:b c")):
+        assert shape.match(lj.error_token(exc))
+
+
 # --- the verifier and grounding --------------------------------------------------------------
 
 @pytest.mark.parametrize("bad,why", [
