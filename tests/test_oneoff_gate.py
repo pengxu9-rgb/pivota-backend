@@ -283,13 +283,79 @@ def test_a_jobs_latest_execution_that_ended_without_a_timestamp_is_finished(comp
         assert evaluate(jobs=jobs).startswith("cpu_peak_5m=")
 
 
-def test_listed_non_db_job_does_not_close(monkeypatch):
-    monkeypatch.setattr(gate, "NON_DB_JOBS", {"example-probe": "reviewed: no database access"})
-    evaluate(executions=[execution("example-done"), execution("example-probe", done=False, started="")])
+PROBE = "example-probe"
+PROBE_ACCOUNT = "probe@example.iam.gserviceaccount.com"
 
 
-def test_reviewed_non_db_list_is_empty():
-    assert gate.NON_DB_JOBS == {}
+def probe_job(*, account=PROBE_ACCOUNT, annotations=None):
+    """A job as `gcloud run jobs list --format=json` gives it: the template's annotations and the task's account."""
+    template = {"metadata": {"annotations": annotations if annotations is not None else
+                             {"run.googleapis.com/execution-environment": "gen2"}},
+                "spec": {"template": {"spec": {"serviceAccountName": account}}}}
+    return {**job(PROBE), "spec": {"template": template}}
+
+
+def probe_running(**kw):
+    """The probe job running (seen by the jobs list and by the executions read) next to a finished execution."""
+    latest = {"name": PROBE + "-x", "creationTimestamp": stamp(QUIET - timedelta(minutes=5))}
+    jobs = {**required_jobs(), PROBE: {**probe_job(**kw), "status": {"latestCreatedExecution": latest}}}
+    running = execution(PROBE, done=False, started=stamp(QUIET - timedelta(minutes=5)))
+    return evaluate(jobs=jobs, executions=[execution("example-done"), running])
+
+
+@pytest.fixture
+def listed_probe(monkeypatch):
+    monkeypatch.setattr(gate, "NON_DB_JOBS", {PROBE: {"service_account": PROBE_ACCOUNT, "reason": "reviewed: test"}})
+
+
+def test_listed_non_db_job_with_its_account_and_no_route_does_not_close(listed_probe):
+    assert probe_running().startswith("cpu_peak_5m=")
+    assert probe_running(annotations={}).startswith("cpu_peak_5m=")
+
+
+@pytest.mark.parametrize("route", gate.DB_ROUTE_ANNOTATIONS)
+def test_listed_non_db_job_that_gained_a_database_route_closes(listed_probe, route):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(annotations={"run.googleapis.com/execution-environment": "gen2", route: "x"})
+
+
+@pytest.mark.parametrize("account", ["sa-worker@example.iam.gserviceaccount.com", "", None])
+def test_listed_non_db_job_on_another_account_closes(listed_probe, account):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(account=account)
+
+
+@pytest.mark.parametrize("annotations", [["not", "a", "dict"], "x"])
+def test_listed_non_db_job_with_unreadable_annotations_closes(listed_probe, annotations):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(annotations=annotations)
+
+
+def test_an_entry_without_an_account_never_exempts(monkeypatch):
+    monkeypatch.setattr(gate, "NON_DB_JOBS", {PROBE: {"service_account": "", "reason": "reviewed: test"}})
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(account="")
+
+
+def test_listed_non_db_job_missing_from_the_jobs_list_closes(listed_probe):
+    running = execution(PROBE, done=False, started=stamp(QUIET - timedelta(minutes=5)))
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        evaluate(executions=[execution("example-done"), running])
+
+
+def test_an_unlisted_job_without_a_route_still_closes():
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running()
+
+
+def test_reviewed_non_db_list_is_exactly_the_reviewed_entry():
+    assert set(gate.NON_DB_JOBS) == {"pot-ebay-deletion-worker"}
+    assert gate.NON_DB_JOBS["pot-ebay-deletion-worker"]["service_account"] == \
+        "sa-pot-ebay-worker@pivota-prod.iam.gserviceaccount.com"
+    assert all(entry.get("reason") for entry in gate.NON_DB_JOBS.values())
+    assert set(gate.DB_ROUTE_ANNOTATIONS) == {
+        "run.googleapis.com/cloudsql-instances", "run.googleapis.com/vpc-access-connector",
+        "run.googleapis.com/vpc-access-egress", "run.googleapis.com/network-interfaces"}
 
 
 @pytest.mark.parametrize(("jobs", "executions", "message"), [
