@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
 from services.catalog_trust_policy import (
     CRAWL_FRESH_DEFAULT_DAYS,
@@ -962,6 +962,13 @@ async def preview_serving_decisions(
         if row_is_elected_canonical is not None:
             inputs["row_is_elected_canonical"] = row_is_elected_canonical
         out[inputs["subject_key"]] = derive_trust(inputs)["serving_decision"]
+    # Migration 310's trigger blocks an excluded seller's product rows on every
+    # write, after this policy ran; the preview asks the same rule so it never
+    # calls public a row the next upsert would block.
+    for key in await _seller_exclusion_trust_blocked_keys(
+        db, [k for k, d in out.items() if d != "blocked"]
+    ):
+        out[key] = "blocked"
     return out
 
 
@@ -1328,6 +1335,46 @@ async def _load_active_quarantines(db: Any) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+# Is migration 310's guard live on this database: its trigger present and not
+# disabled. Read from the catalog, so a database without 310 answers false.
+_SELLER_EXCLUSION_TRUST_GUARD_READY_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = pg_catalog.to_regclass('public.catalog_row_trust')
+      AND t.tgname = 'zz_catalog_row_trust_exclusion_guard'
+      AND t.tgenabled <> 'D'
+) AS ready
+"""
+
+# The keys the guard would block, asked of the trigger's own rule function.
+_SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL = """
+SELECT k.subject_key
+FROM unnest(CAST(:subject_keys AS text[])) AS k(subject_key)
+WHERE public.seller_exclusion_trust_blocks(k.subject_key)
+"""
+
+
+def _is_postgres(db: Any) -> bool:
+    return str(getattr(getattr(db, "url", None), "dialect", "")).startswith("postgres")
+
+
+async def _seller_exclusion_trust_blocked_keys(db: Any, keys: List[str]) -> List[str]:
+    """The product keys migration 310's trigger would block on their next write.
+
+    Empty when there are no keys, on a database that is not Postgres, or when
+    the trigger is absent or disabled. Raises on a failed read (the rule
+    function missing behind a live trigger, no EXECUTE on it), as the preview
+    does: the upsert would fail the same way.
+    """
+    if not keys or not _is_postgres(db):
+        return []
+    ready = await _fetch_one(db, _SELLER_EXCLUSION_TRUST_GUARD_READY_SQL, {})
+    if not (ready is not None and _row_get(ready, "ready")):
+        return []
+    rows = await _fetch_all(db, _SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL, {"subject_keys": keys})
+    return [str(_row_get(r, "subject_key")) for r in rows]
 
 
 def _row_get(row: Any, key: str) -> Any:
