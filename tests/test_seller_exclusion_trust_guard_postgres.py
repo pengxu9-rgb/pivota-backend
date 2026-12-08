@@ -45,7 +45,6 @@ import json
 import os
 import pkgutil
 import re
-import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -422,33 +421,10 @@ BLOCKED_CODES = ["PUBLIC_PASSTHROUGH", "SELLER_EXCLUDED"]
 # ── the gateway's statement is the one copied here ───────────────────────────────────────────────────────────
 
 
-def _gateway_checkout() -> Optional[Path]:
-    for root in (_REPO.parent, _REPO.parent.parent):
-        candidate = root / "PIVOTA-Agent"
-        if (candidate / "src" / "services" / "catalogRowTrustUpserter.js").exists():
-            return candidate
-    return None
-
-
-def _upsert_sql_of(js: str) -> str:
-    [sql] = re.findall(r"const UPSERT_SQL = `(.*?)`;", js, re.DOTALL)
-    return sql
-
-
-def test_the_copied_gateway_statement_is_pinned_and_is_the_gateways():
+def test_the_copied_gateway_statement_is_pinned():
+    # The comparison with a PIVOTA-Agent checkout is in tests/test_seller_exclusion_trust_guard_gateway_copy.py: it
+    # skips where no checkout sits beside this repo (CI), and a skip fails this Postgres gate.
     assert hashlib.sha256(GATEWAY_UPSERT_SQL.encode("utf-8")).hexdigest() == GATEWAY_UPSERT_SQL_SHA256
-    checkout = _gateway_checkout()
-    if checkout is None:
-        pytest.skip("no PIVOTA-Agent checkout beside this repo (CI): the sha pin above is the check")
-    shown = subprocess.run(["git", "-C", str(checkout), "show", f"{GATEWAY_COMMIT}:src/services/catalogRowTrustUpserter.js"],
-                           capture_output=True, text=True)
-    if shown.returncode != 0:
-        pytest.skip(f"the checkout has no commit {GATEWAY_COMMIT}: fetch it to compare")
-    assert _upsert_sql_of(shown.stdout) == GATEWAY_UPSERT_SQL, f"not the gateway's UPSERT_SQL at {GATEWAY_COMMIT}"
-    current = (checkout / "src" / "services" / "catalogRowTrustUpserter.js").read_text("utf-8")
-    assert _upsert_sql_of(current) == GATEWAY_UPSERT_SQL, (
-        "the gateway checkout's UPSERT_SQL differs from the copy pinned here: re-run this module's contract against "
-        "the new statement, then re-copy it and re-pin its sha and commit")
 
 
 def test_the_backends_statement_writes_the_same_columns_as_the_gateways():
