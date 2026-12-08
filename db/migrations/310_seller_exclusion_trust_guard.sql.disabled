@@ -42,7 +42,9 @@
 -- catalog_row_trust later works at once. Each is public.*-qualified and pinned (search_path = pg_catalog, public,
 -- pg_temp, with pg_temp last; standard_conforming_strings; row_security), so a caller's path or temp tables cannot
 -- reach it; PUBLIC may call neither. The preview's function (definer and pinned the same way) is the one PUBLIC may
--- call: the backend reads it as whatever role it connects as. public.seller_exclusion_trust_guard_missing() lists
+-- call: the backend reads it as whatever role it connects as. So any database role can learn whether a given
+-- product_key is excluded now; every role on these databases is internal, and catalog_products' mark column tells the
+-- same to any role that may read that table. public.seller_exclusion_trust_guard_missing() lists
 -- anything wrong at any time (a function missing, not definer or not pinned; the rule or the trigger body callable by
 -- PUBLIC, or the preview not; an owner without a privilege the rule uses; a column the rule reads gone); parts 3 and 5
 -- refuse on it.

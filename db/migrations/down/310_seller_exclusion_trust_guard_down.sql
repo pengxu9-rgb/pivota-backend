@@ -16,12 +16,13 @@
 -- psql prints the refusal but exits 0 unless ON_ERROR_STOP is set: AFTER RUNNING IT, look at the objects, not the exit
 -- code. READ COMMITTED only (as 303's, 304's and 307's down files). It holds both locks from the look to the drops, so
 -- the guard cannot be turned on in between.
--- LOCK ORDER. It locks catalog_row_trust (waiting up to 5 s), then the settings table (waiting up to 0.5 s). A guarded
+-- LOCK ORDER. It locks catalog_row_trust (waiting up to 5 s), then the settings table (waiting up to half of
+-- deadlock_timeout, at least 1 ms: 0.5 s at the default 1 s). A guarded
 -- write takes them in that order inside one statement (the trigger reads settings while the write holds the table), so
 -- this order cannot deadlock with one. It can with a transaction that read settings EARLIER (307's triggers do, on
--- any catalog write) and then writes catalog_row_trust: the two wait on each other. The 0.5 s wait, under Postgres's
--- default 1 s deadlock_timeout, makes this file the one that gives up, before the deadlock check can cancel the
--- writer: the down run is refused and changes nothing; run it again.
+-- any catalog write) and then writes catalog_row_trust: the two wait on each other. Waiting half of deadlock_timeout
+-- makes this file the one that gives up, before the deadlock check can cancel the writer, whatever deadlock_timeout
+-- is set to: the down run is refused and changes nothing; run it again.
 -- A second run, or one on a database without 310, is a no-op.
 DO $down$
 DECLARE
@@ -41,7 +42,11 @@ BEGIN
         EXECUTE 'LOCK TABLE public.catalog_row_trust IN SHARE ROW EXCLUSIVE MODE';
     END IF;
     IF pg_catalog.to_regclass('public.seller_admission_settings') IS NOT NULL THEN
-        PERFORM pg_catalog.set_config('lock_timeout', '500ms', true);  -- give up before a writer's deadlock check
+        -- Give up before a writer's deadlock check: half of deadlock_timeout (pg_settings reports it in ms). GREATEST
+        -- is SQL syntax, not a function, so it takes no schema.
+        PERFORM pg_catalog.set_config('lock_timeout', pg_catalog.format('%sms', GREATEST(CAST(1 AS pg_catalog.int8),
+            (SELECT CAST(s.setting AS pg_catalog.int8) / 2 FROM pg_catalog.pg_settings s
+             WHERE s.name = 'deadlock_timeout'))), true);
         EXECUTE 'LOCK TABLE public.seller_admission_settings IN ACCESS EXCLUSIVE MODE';
         has_column := EXISTS (
             SELECT 1 FROM pg_catalog.pg_attribute

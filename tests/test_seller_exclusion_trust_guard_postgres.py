@@ -836,8 +836,9 @@ def test_part_1_refuses_without_the_settings_row(raw):
 
 def test_the_down_file_gives_up_rather_than_deadlock_a_writer_holding_settings(raw, private):
     """A transaction that read settings (307's triggers do, on any catalog write) and will write catalog_row_trust next:
-    the down run, holding catalog_row_trust, waits at most 0.5 s for settings and gives up, changing nothing, before
-    the default 1 s deadlock check could cancel the writer."""
+    the down run, holding catalog_row_trust, waits half of deadlock_timeout for settings and gives up, changing nothing,
+    before the deadlock check could cancel the writer. Run with deadlock_timeout lowered to 300 ms, so a fixed 0.5 s
+    wait would be slower than the check."""
     import time
 
     import psycopg2
@@ -848,10 +849,15 @@ def test_the_down_file_gives_up_rather_than_deadlock_a_writer_holding_settings(r
     try:
         with writer.cursor() as cur:
             cur.execute("SELECT marking FROM seller_admission_settings WHERE id")
+            _q(raw, "SET deadlock_timeout = '300ms'")
             started = time.monotonic()
-            with pytest.raises(psycopg2.errors.LockNotAvailable):
-                _run_raw(raw, _M310_DOWN.read_text("utf-8"))
-            assert time.monotonic() - started < 2.0
+            try:
+                with pytest.raises(psycopg2.errors.LockNotAvailable):
+                    _run_raw(raw, _M310_DOWN.read_text("utf-8"))
+                elapsed = time.monotonic() - started
+            finally:
+                _q(raw, "RESET deadlock_timeout")
+            assert 0.1 <= elapsed < 0.45, elapsed  # 150 ms, not a fixed 500 ms
             values = list(_params(_trust("pk_w")).values())
             cur.execute("PREPARE gw_upsert AS " + GATEWAY_UPSERT_SQL)
             cur.execute("EXECUTE gw_upsert (" + ", ".join(["%s"] * 21) + ")", values)
