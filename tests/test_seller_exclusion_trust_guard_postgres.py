@@ -18,13 +18,18 @@ gate files' tables), with the locale of DATABASE_URL's database, from the models
       - a row the policy computed 'blocked' for its own reason is left exactly as written;
       - a subject with no exclusion, and a subject that is not a product, are left exactly as written;
       - no settings row counts as in force;
-  * the preview (preview_serving_decisions) says 'blocked' exactly when the next upsert would write it;
-  * catalog_row_trust carries one trigger, this one, and its definition is the one part 5 verifies;
+  * the preview (preview_serving_decisions) says 'blocked' exactly when the next upsert would write it, also when
+    the backend connects as a role that owns nothing and may not call the rule (it reads seller_exclusion_trust_preview);
+  * catalog_row_trust carries one trigger, this one, and its definition is the one part 5 verifies; set ENABLE REPLICA
+    it is live for neither the preview nor the writes, set ENABLE ALWAYS for both;
+  * COPY, a multi-row INSERT ... SELECT and UPDATE ... FROM all fire it;
+  * part 1 refuses without the settings row;
   * the guard runs as its owner: a role given writes on catalog_row_trust after the apply needs nothing more, and
     cannot call the rule itself; a session's temp tables cannot stand in for the rule's tables;
   * guard_missing() is empty, and names each break (not SECURITY DEFINER, unpinned, callable by PUBLIC);
   * the rule's column dependencies refuse 307's down file and dropping 303's settings while 310 stands;
-  * the down file refuses while the guard is switched on, then reverts 310; a second apply is a no-op.
+  * the down file refuses while the guard is switched on, then reverts 310; facing a transaction that holds settings it
+    gives up within 0.5 s, changing nothing, and the writer goes on; a second apply is a no-op.
 
     DATABASE_URL=postgresql://postgres@localhost:5432/postgres \\
         .venv/bin/python -m pytest tests/test_seller_exclusion_trust_guard_postgres.py
@@ -654,6 +659,10 @@ def test_catalog_row_trust_carries_this_one_trigger_and_part_5s_definition(raw):
     ("GRANT EXECUTE ON FUNCTION public.seller_exclusion_trust_blocks(text) TO PUBLIC", "PUBLIC may call it"),
     ("GRANT EXECUTE ON FUNCTION public.catalog_row_trust_exclusion_guard() TO PUBLIC", "PUBLIC may call it"),
     ("DROP FUNCTION public.seller_exclusion_trust_blocks(text) CASCADE", "missing"),
+    ("ALTER FUNCTION public.seller_exclusion_trust_preview(text[]) SECURITY INVOKER", "SECURITY DEFINER"),
+    ("ALTER FUNCTION public.seller_exclusion_trust_preview(text[]) RESET search_path", "pinned"),
+    ("REVOKE EXECUTE ON FUNCTION public.seller_exclusion_trust_preview(text[]) FROM PUBLIC", "PUBLIC may not call it"),
+    ("DROP FUNCTION public.seller_exclusion_trust_preview(text[])", "missing"),
 ])
 def test_guard_missing_names_each_break(raw, brk, expected):
     raw.autocommit = False
@@ -665,6 +674,168 @@ def test_guard_missing_names_each_break(raw, brk, expected):
     finally:
         raw.rollback()
         raw.autocommit = True
+    assert _q(raw, "SELECT * FROM public.seller_exclusion_trust_guard_missing()") == []
+
+
+def _login_url(url: str, role: str, password: str) -> str:
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    netloc = f"{quote(role)}:{quote(password)}@{host}" + (f":{parts.port}" if parts.port else "")
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
+async def test_the_preview_runs_as_a_role_that_owns_nothing(private):
+    """The backend may connect as any role: the preview reads through seller_exclusion_trust_preview (definer,
+    PUBLIC may call it), never the rule, so a role with only SELECT on the tables the policy join reads gets the
+    guard's answer."""
+    import secrets
+
+    from databases import Database
+
+    from services.catalog_row_trust_upserter import preview_serving_decisions
+
+    raw = private.raw()
+    password = secrets.token_hex(16)
+    try:
+        _reset(raw)
+        _exclude(raw)
+        assert _product(raw, "pk_excl") is not None
+        assert _product(raw, "pk_free", domain=OTHER) is None
+        for pk in ("pk_excl", "pk_free"):
+            _q(raw, "INSERT INTO index_pipeline_state (content_key, serving_eligible) VALUES (%s, TRUE)", (f"ck_{pk}",))
+            _q(raw, "INSERT INTO catalog_offers (offer_id, sku_key, product_key, merchant_id, list_price, "
+                    "merchant_effective_price, currency, market, source_system, offer_payload, availability) "
+                    "VALUES (%s, %s, %s, 'merch_obs_0123456789abcdef', 20.0, 20.0, 'USD', 'US', "
+                    "'external_product_seeds_mirror_v1', '{\"declared_market\": \"US\"}', 'in_stock')",
+               (f"offer_{pk}", f"{pk}::canonical", pk))
+        _q(raw, "DROP ROLE IF EXISTS trust_reader")
+        _q(raw, "CREATE ROLE trust_reader LOGIN PASSWORD %s", (password,))
+        _q(raw, "GRANT USAGE ON SCHEMA public TO trust_reader")
+        _q(raw, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO trust_reader")
+        _q(raw, "REVOKE SELECT ON seller_admission_settings FROM trust_reader")  # nothing of the switch's
+        reader = Database(_login_url(private.url, "trust_reader", password))
+        await reader.connect()
+        try:
+            assert await reader.fetch_val("SELECT current_user") == "trust_reader"
+            assert await reader.fetch_val("SELECT has_function_privilege('public.seller_exclusion_trust_blocks(text)', "
+                                          "'EXECUTE')") is False
+            preview = await preview_serving_decisions(db=reader, product_keys=["pk_excl", "pk_free"])
+            assert preview["pk_excl"] == "blocked" and preview["pk_free"] != "blocked", preview
+            _guard(raw, False)
+            off = await preview_serving_decisions(db=reader, product_keys=["pk_excl", "pk_free"])
+            assert off["pk_excl"] == off["pk_free"] == preview["pk_free"], off
+        finally:
+            await reader.disconnect()
+    finally:
+        _q(raw, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'trust_reader'")
+        _q(raw, "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM trust_reader")
+        _q(raw, "REVOKE ALL ON SCHEMA public FROM trust_reader")
+        _q(raw, "DROP ROLE IF EXISTS trust_reader")
+        raw.close()
+
+
+async def test_a_trigger_set_enable_replica_is_not_live_for_the_preview_or_the_writes(pg, private):
+    from services.catalog_row_trust_upserter import _seller_exclusion_trust_blocked_keys
+
+    raw = private.raw()
+    try:
+        _exclude(raw)
+        assert _product(raw, "pk_excl") is not None
+        assert await _seller_exclusion_trust_blocked_keys(pg, ["pk_excl"]) == ["pk_excl"]
+        for state in ("REPLICA", "ALWAYS"):
+            _q(raw, f"ALTER TABLE catalog_row_trust ENABLE {state} TRIGGER zz_catalog_row_trust_exclusion_guard")
+            try:
+                blocked = await _seller_exclusion_trust_blocked_keys(pg, ["pk_excl"])
+                with _gateway(raw):
+                    _gw_upsert(raw, _trust("pk_excl"))
+                stored = _stored(raw, "pk_excl")[0]
+                _q(raw, "DELETE FROM catalog_row_trust")
+            finally:
+                _q(raw, "ALTER TABLE catalog_row_trust ENABLE TRIGGER zz_catalog_row_trust_exclusion_guard")
+            if state == "REPLICA":  # fires only under session_replication_role = replica: not live
+                assert (blocked, stored) == ([], "public")
+            else:  # 'A' fires always: live
+                assert (blocked, stored) == (["pk_excl"], "blocked")
+    finally:
+        raw.close()
+
+
+def test_copy_multi_row_insert_select_and_update_from_all_fire_it(raw):
+    _exclude(raw)
+    for pk in ("pk_c", "pk_i1", "pk_i2", "pk_u"):
+        assert _product(raw, pk) is not None
+    t = _trust("pk_c")
+    fixed = (t["identity_status"], t["freshness_state"], t["policy_version"])
+    cols = ("subject_type, subject_key, product_key, serving_decision, serving_reason_codes, source_lifecycle_state, "
+            "identity_status, freshness_state, policy_version")
+    with raw.cursor() as cur:
+        import io
+
+        cur.copy_expert(f"COPY catalog_row_trust ({cols}) FROM STDIN",
+                        io.StringIO("product\tpk_c\tpk_c\tpublic\t{PUBLIC_PASSTHROUGH}\tactive\t%s\t%s\t%s\n" % fixed))
+        cur.execute(f"INSERT INTO catalog_row_trust ({cols}) SELECT 'product', k, k, 'public', "
+                    "ARRAY['PUBLIC_PASSTHROUGH'], 'active', %s, %s, %s "
+                    "FROM unnest(ARRAY['pk_i1', 'pk_i2', 'pk_u']) AS k", fixed)
+    _guard(raw, False)
+    _q(raw, "UPDATE catalog_row_trust SET serving_decision = 'public', serving_reason_codes = ARRAY['PUBLIC_PASSTHROUGH'], "
+            "source_lifecycle_state = 'active' WHERE subject_key = 'pk_u'")
+    assert _stored(raw, "pk_u")[0] == "public"
+    _guard(raw, True)
+    _q(raw, "UPDATE catalog_row_trust t SET serving_decision = 'public' FROM catalog_products p "
+            "WHERE p.product_key = t.subject_key AND t.subject_key = 'pk_u'")
+    for pk in ("pk_c", "pk_i1", "pk_i2", "pk_u"):
+        assert _stored(raw, pk)[:3] == ("blocked", BLOCKED_CODES, "quarantined"), pk
+
+
+def test_part_1_refuses_without_the_settings_row(raw):
+    import psycopg2
+
+    from db.sql_migrations import split_parts
+
+    [statements] = [ss for n, _, ss in split_parts(_M310.read_text("utf-8")) if n == "1-settings-column"]
+    raw.autocommit = False
+    try:
+        with raw.cursor() as cur:
+            cur.execute("ALTER TABLE seller_admission_settings DISABLE TRIGGER USER")  # 303 refuses deletes
+            cur.execute("DELETE FROM seller_admission_settings")
+            with pytest.raises(psycopg2.errors.RaiseException, match="seller_admission_settings has no row"):
+                for statement in statements:
+                    cur.execute(statement)
+    finally:
+        raw.rollback()
+        raw.autocommit = True
+    assert _one(raw, "SELECT count(*) FROM seller_admission_settings") == 1
+
+
+def test_the_down_file_gives_up_rather_than_deadlock_a_writer_holding_settings(raw, private):
+    """A transaction that read settings (307's triggers do, on any catalog write) and will write catalog_row_trust next:
+    the down run, holding catalog_row_trust, waits at most 0.5 s for settings and gives up, changing nothing, before
+    the default 1 s deadlock check could cancel the writer."""
+    import time
+
+    import psycopg2
+
+    _guard(raw, False)
+    writer = private.raw()
+    writer.autocommit = False
+    try:
+        with writer.cursor() as cur:
+            cur.execute("SELECT marking FROM seller_admission_settings WHERE id")
+            started = time.monotonic()
+            with pytest.raises(psycopg2.errors.LockNotAvailable):
+                _run_raw(raw, _M310_DOWN.read_text("utf-8"))
+            assert time.monotonic() - started < 2.0
+            values = list(_params(_trust("pk_w")).values())
+            cur.execute("PREPARE gw_upsert AS " + GATEWAY_UPSERT_SQL)
+            cur.execute("EXECUTE gw_upsert (" + ", ".join(["%s"] * 21) + ")", values)
+            assert cur.rowcount == 1
+        writer.commit()
+    finally:
+        writer.rollback()
+        writer.close()
+    assert _one(raw, "SELECT count(*) FROM pg_trigger WHERE tgname = 'zz_catalog_row_trust_exclusion_guard'") == 1
     assert _q(raw, "SELECT * FROM public.seller_exclusion_trust_guard_missing()") == []
 
 
@@ -757,7 +928,8 @@ def test_the_down_file_refuses_while_switched_on_then_reverts_310(raw, private):
         _run_raw(raw, down)
         assert _one(raw, "SELECT count(*) FROM pg_trigger WHERE tgname = 'zz_catalog_row_trust_exclusion_guard'") == 0
         assert _one(raw, "SELECT count(*) FROM pg_proc WHERE proname IN ('seller_exclusion_trust_blocks', "
-                         "'catalog_row_trust_exclusion_guard', 'seller_exclusion_trust_guard_missing')") == 0
+                         "'catalog_row_trust_exclusion_guard', 'seller_exclusion_trust_guard_missing', "
+                         "'seller_exclusion_trust_preview')") == 0
         assert _one(raw, "SELECT count(*) FROM information_schema.columns "
                          "WHERE column_name = 'trust_exclusion_on_since'") == 0
         # With 310 gone, an excluded seller's row is written as computed.

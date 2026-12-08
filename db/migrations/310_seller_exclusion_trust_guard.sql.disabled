@@ -16,34 +16,40 @@
 -- with that product_key carries 307's exclusion mark (catalog_products.excluded_by_admission_id IS NOT NULL). The
 -- guard is in force unless the ONE settings row (303's) exists and says it is off (trust_exclusion_on_since IS
 -- NULL): a missing row reads as in force, so a lost switch never publishes a marked row. The trigger body and the
--- Python preview (services.catalog_row_trust_upserter.preview_serving_decisions) both call it: one rule, no copy.
+-- Python preview (services.catalog_row_trust_upserter.preview_serving_decisions, through
+-- public.seller_exclusion_trust_preview(text[])) both call it: one rule, no copy.
 --
 -- THE TRIGGER, zz_catalog_row_trust_exclusion_guard: BEFORE INSERT OR UPDATE, FOR EACH ROW, WHEN (NEW.subject_type =
--- 'product' AND NEW.serving_decision <> 'blocked'). When the rule holds it REWRITES the row, never refuses it, so an old
--- writer's batch never fails: serving_decision 'blocked', source_lifecycle_state 'quarantined', and 'SELLER_EXCLUDED'
--- appended to serving_reason_codes once. Every other column is left as the writer sent it. Under INSERT ... ON
--- CONFLICT the insert trigger rewrites the proposed row, so EXCLUDED carries the rewritten values into the update.
--- COPY, multi-row INSERT ... SELECT and UPDATE ... FROM fire it. `session_replication_role = replica` skips it (only a
--- superuser or the table's owner may set that), and pg_restore creates triggers after loading data, so a restore
--- keeps the rows as dumped. Postgres fires a table's BEFORE row triggers in name order: the `zz_` name fires last.
+-- 'product' AND NEW.serving_decision <> 'blocked'). When the rule holds it REWRITES the row, never refuses it, so an
+-- old writer's batch never fails: serving_decision 'blocked', source_lifecycle_state 'quarantined', and
+-- 'SELLER_EXCLUDED' appended to serving_reason_codes once. Every other column is left as the writer sent it. Under
+-- INSERT ... ON CONFLICT the insert trigger rewrites the proposed row, so EXCLUDED carries the rewritten values into
+-- the update. COPY, multi-row INSERT ... SELECT and UPDATE ... FROM fire it (the tests hold all three).
+-- `session_replication_role = replica` skips it; only a superuser may set that, or a role granted SET on that parameter
+-- (Postgres 15+). A trigger set ENABLE REPLICA fires only under that setting, so it is not live (part 5 refuses it, the
+-- preview ignores it). pg_restore creates triggers after loading data, so a restore keeps the rows as dumped. Postgres
+-- fires a table's BEFORE row triggers in name order: the `zz_` name fires last.
 --
 -- WHAT IT DOES NOT DO. It changes no row on its own: a marked row nobody writes stays as it is until something writes
--- it (the switch one-off touches them). It protects catalog_row_trust only; the surfaces that do not read trust are
--- phase 1 P4's. Two races are known and left to the flip's double gate count: a product marked after its trust row was
--- written but before that transaction commits, and a write made while an uncommitted mark is pending, leave the row
--- public until its next write.
+-- it (the switch one-off, in the follow-up PR, touches them). It protects catalog_row_trust only; the surfaces that do
+-- not read trust are phase 1 P4's. Two races are known and left to the flip's double gate count: a product marked after
+-- its trust row was written but before that transaction commits, and a write made while an uncommitted mark is pending,
+-- leave the row public until its next write.
 --
 -- SECURITY DEFINER, NOT GRANTS (as 307's bodies). The trigger body and the rule run as their OWNER (the role that
 -- applies this file, which must own catalog_row_trust to create the trigger): they read the settings row and
 -- catalog_products as that role, so no writing role needs any grant, and a role given INSERT or UPDATE on
 -- catalog_row_trust later works at once. Each is public.*-qualified and pinned (search_path = pg_catalog, public,
 -- pg_temp, with pg_temp last; standard_conforming_strings; row_security), so a caller's path or temp tables cannot
--- reach it; PUBLIC may not call either. public.seller_exclusion_trust_guard_missing() lists anything wrong at any time
--- (a function missing, not definer, not pinned or callable by PUBLIC; an owner without a privilege the rule uses; a
--- column the rule reads gone); parts 3 and 5 refuse on it.
+-- reach it; PUBLIC may call neither. The preview's function (definer and pinned the same way) is the one PUBLIC may
+-- call: the backend reads it as whatever role it connects as. public.seller_exclusion_trust_guard_missing() lists
+-- anything wrong at any time (a function missing, not definer or not pinned; the rule or the trigger body callable by
+-- PUBLIC, or the preview not; an owner without a privilege the rule uses; a column the rule reads gone); parts 3 and 5
+-- refuse on it.
 --
 -- THE SWITCH. `seller_admission_settings.trust_exclusion_on_since`, added here NULL: applying this file changes no row
--- and blocks nothing. A person turns it on with the switch one-off (it sets the time, touches every marked row that is
+-- and blocks nothing, because part 1 refuses unless the settings row exists (a missing row would read as in force).
+-- A person turns it on with the switch one-off of the follow-up PR (it sets the time, touches every marked row that is
 -- still public, and gates on a count of 0, twice); off sets it NULL and recomputes the SELLER_EXCLUDED rows. Turn it on
 -- only while 307's marking is on and the back-mark is done: the guard trusts the marks as stored.
 --
@@ -71,7 +77,7 @@
 -- guard is off, and runs before 307's.
 --
 -- schema-guard-exempt: the column is owned by this hand-applied file and read only by its own functions and the
--- switch one-off; no backend Table names it, so no boot heal must race ACCESS EXCLUSIVE for it.
+-- follow-up PR's switch one-off; no backend Table names it, so no boot heal must race ACCESS EXCLUSIVE for it.
 
 -- @part 1-settings-column transaction
 SET LOCAL lock_timeout = '2s';
@@ -90,6 +96,11 @@ BEGIN
           AND d.adbin IS NULL AND a.attgenerated = '' AND a.attidentity = ''
     ) THEN
         RAISE EXCEPTION 'migration 310 found a seller_admission_settings.trust_exclusion_on_since that is not the one it makes (nullable timestamptz, no default)';
+    END IF;
+    -- The one settings row (303's) must be there, or the guard would be in force the moment part 4 lands (a missing
+    -- row reads as in force) and 307's triggers would already be refusing catalog writes.
+    IF NOT EXISTS (SELECT 1 FROM public.seller_admission_settings WHERE id) THEN
+        RAISE EXCEPTION 'migration 310 refused: seller_admission_settings has no row (migration 303''s switch row is missing); restore it before applying 310';
     END IF;
 END
 $column$;
@@ -129,6 +140,15 @@ BEGIN
 END;
 $fn$;
 
+-- The preview's read (services.catalog_row_trust_upserter.preview_serving_decisions): which of these product keys the
+-- guard would block now. It runs as its owner, so a caller needs no grant on the rule or its tables; PUBLIC may call it
+-- (part 3), because it answers only what catalog_row_trust will show for those keys after their next write.
+CREATE OR REPLACE FUNCTION public.seller_exclusion_trust_preview(p_subject_keys pg_catalog.text[]) RETURNS SETOF pg_catalog.text
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
+    SELECT u.k FROM pg_catalog.unnest(p_subject_keys) AS u(k) WHERE public.seller_exclusion_trust_blocks(u.k)
+$fn$;
+
 -- What the guard needs, as data: parts 3 and 5 refuse on it, and phase 1 P9's daily check can call it. One row per
 -- thing wrong: a function of the guard missing, not SECURITY DEFINER, not pinned, or callable by PUBLIC; an owner of
 -- one of them without a privilege the rule uses (SELECT on the settings and catalog_products; EXECUTE on the rule);
@@ -136,11 +156,15 @@ $fn$;
 CREATE OR REPLACE FUNCTION public.seller_exclusion_trust_guard_missing() RETURNS TABLE (role_name pg_catalog.text, object_name pg_catalog.text, privilege pg_catalog.text)
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = on SET row_security = off AS $fn$
-    WITH funcs(signature) AS (
-        VALUES ('public.seller_exclusion_trust_blocks(pg_catalog.text)'), ('public.catalog_row_trust_exclusion_guard()')
+    WITH funcs(signature, public_calls) AS (
+        VALUES ('public.seller_exclusion_trust_blocks(pg_catalog.text)', false),
+               ('public.catalog_row_trust_exclusion_guard()', false),
+               ('public.seller_exclusion_trust_preview(pg_catalog.text[])', true)
     ),
     fn AS (
-        SELECT f.signature, p.oid, p.prosecdef, p.proconfig, p.proacl, p.proowner
+        SELECT f.signature, f.public_calls, p.oid, p.prosecdef, p.proconfig, p.proacl, p.proowner,
+               (p.proacl IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
+                                            WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')) AS public_may_call
         FROM funcs f LEFT JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(f.signature)
     ),
     needs(object_name, privilege) AS (
@@ -157,10 +181,11 @@ SET search_path = pg_catalog, public, pg_temp SET standard_conforming_strings = 
     SELECT 'function', signature, 'pinned' FROM fn WHERE oid IS NOT NULL AND proconfig IS DISTINCT FROM
         ARRAY['search_path=pg_catalog, public, pg_temp', 'standard_conforming_strings=on', 'row_security=off']
     UNION ALL
-    -- A NULL ACL is a function's default: EXECUTE to PUBLIC.
-    SELECT 'function', signature, 'PUBLIC may call it' FROM fn
-    WHERE oid IS NOT NULL AND (proacl IS NULL OR EXISTS (
-        SELECT 1 FROM pg_catalog.aclexplode(proacl) a WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'))
+    -- A NULL ACL is a function's default: EXECUTE to PUBLIC. The rule and the trigger body are the owner's alone; the
+    -- preview is everyone's.
+    SELECT 'function', signature, 'PUBLIC may call it' FROM fn WHERE oid IS NOT NULL AND NOT public_calls AND public_may_call
+    UNION ALL
+    SELECT 'function', signature, 'PUBLIC may not call it' FROM fn WHERE oid IS NOT NULL AND public_calls AND NOT public_may_call
     UNION ALL
     SELECT DISTINCT CAST(pg_catalog.pg_get_userbyid(f.proowner) AS pg_catalog.text), n.object_name, n.privilege
     FROM fn f CROSS JOIN needs n
@@ -197,6 +222,9 @@ BEGIN
                              'public.catalog_row_trust_exclusion_guard()'] LOOP
         EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', pg_catalog.to_regprocedure(f));
     END LOOP;
+    -- Explicit, so default privileges that withhold EXECUTE cannot leave the preview uncallable.
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC',
+                              pg_catalog.to_regprocedure('public.seller_exclusion_trust_preview(pg_catalog.text[])'));
 END
 $grants$;
 

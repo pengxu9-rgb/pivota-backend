@@ -51,12 +51,34 @@ async def test_a_database_that_is_not_postgres_reads_nothing(dialect):
     assert db.calls == []
 
 
-async def test_a_handle_without_a_url_reads_nothing():
-    class _Bare:
-        async def fetch_one(self, *_a):  # pragma: no cover - must not be reached
-            raise AssertionError("read")
+@pytest.mark.parametrize("handle", [
+    pytest.param(object(), id="no_url"),
+    pytest.param(SimpleNamespace(url=SimpleNamespace()), id="url_without_dialect"),
+    pytest.param(SimpleNamespace(url=SimpleNamespace(dialect=None)), id="dialect_none"),
+    pytest.param(SimpleNamespace(url="postgresql://x/y"), id="url_is_a_string"),
+])
+async def test_a_handle_whose_dialect_it_cannot_tell_raises_rather_than_failing_open(handle):
+    with pytest.raises(TypeError, match="cannot tell the database's dialect"):
+        await up._seller_exclusion_trust_blocked_keys(handle, ["k1"])
 
-    assert await up._seller_exclusion_trust_blocked_keys(_Bare(), ["k1"]) == []
+
+async def test_the_preview_itself_raises_on_such_a_handle(monkeypatch):
+    async def fake_fetch_all(db, sql, values):
+        return [{"product_key": "k1"}]
+
+    async def nothing(*_a, **_k):
+        return None
+
+    async def no_quarantines(db):
+        return []
+
+    monkeypatch.setattr(up, "_fetch_all", fake_fetch_all)
+    monkeypatch.setattr(up, "_load_active_quarantines", no_quarantines)
+    monkeypatch.setattr(up, "_crawl_fresh_by_key", nothing)
+    monkeypatch.setattr(up, "_joined_row_to_inputs", lambda row, q, now, crawl_fresh=None: {"subject_key": "k1"})
+    monkeypatch.setattr(up, "derive_trust", lambda inputs: {"serving_decision": "public"})
+    with pytest.raises(TypeError):
+        await up.preview_serving_decisions(db=object(), product_keys=["k1"])
 
 
 @pytest.mark.parametrize("ready", [False, None])
@@ -85,8 +107,10 @@ def test_the_statements_name_the_migrations_objects():
                                   "310_seller_exclusion_trust_guard.sql.disabled"), encoding="utf-8").read()
     assert "'zz_catalog_row_trust_exclusion_guard'" in up._SELLER_EXCLUSION_TRUST_GUARD_READY_SQL
     assert "CREATE TRIGGER zz_catalog_row_trust_exclusion_guard" in migration
-    assert "public.seller_exclusion_trust_blocks(k.subject_key)" in up._SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL
-    assert "FUNCTION public.seller_exclusion_trust_blocks(p_subject_key pg_catalog.text)" in migration
+    assert "t.tgenabled IN ('O', 'A')" in up._SELLER_EXCLUSION_TRUST_GUARD_READY_SQL
+    assert "t.tgenabled IN ('O', 'A')" in migration  # part 5's enabled rule, the same
+    assert "public.seller_exclusion_trust_preview(CAST(:subject_keys AS text[]))" in up._SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL
+    assert "FUNCTION public.seller_exclusion_trust_preview(p_subject_keys pg_catalog.text[])" in migration
 
 
 async def test_the_preview_overrides_only_non_blocked_keys(monkeypatch):
