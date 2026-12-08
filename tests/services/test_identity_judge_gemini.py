@@ -490,6 +490,8 @@ def test_the_sceptic_reads_a_shade_on_one_side_only_as_unknown_not_differ():
     assert "Something under 1, 2, 4 or 5, or a scent or variant name, that one listing states" in text
     assert "A shade or colour name is the one exception: it differs only when BOTH listings name one" in text
     assert "when only one listing names a shade or colour, mark shade unknown, not differ" in text
+    # a store's shade usually sits in its variant title ("Rose"): that is a shade, not a variant name
+    assert "a variant name or variant title that is a shade or colour counts as a shade or colour name" in text
     assert "or one listing names one and the other does not" not in text  # the p2 rule
     assert lj.PROMPT_VERSIONS == {"matcher": "p1", "sceptic": "p3"}
 
