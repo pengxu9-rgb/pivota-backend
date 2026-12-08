@@ -219,6 +219,39 @@ def split_statements(body: str) -> List[str]:
     return [st for st in (raw.strip() for raw in statements) if st and not _is_only_comments(st)]
 
 
+#: A hand-applied file may be cut into PARTS that a one-off runs one at a time: a line `-- @part <name> <mode>`
+#: opens one. `transaction`: its statements run in one transaction (a `SET LOCAL lock_timeout` in it then bounds
+#: every lock wait). `autocommit`: statement by statement outside any transaction, as CREATE INDEX CONCURRENTLY
+#: needs. 307_seller_exclusion_mark.sql.disabled is the first such file.
+PART_MODES = ("transaction", "autocommit")
+_PART_LINE = re.compile(r"^-- @part (\S+) (\S+)[ \t]*$", re.MULTILINE)
+
+
+def split_parts(body: str) -> List[Tuple[str, str, List[str]]]:
+    """A file's parts, in file order: (name, mode, statements). Raises ValueError on an unknown mode, a repeated
+    name, a part with no statement, or a statement before the first part (a file with parts is ALL parts)."""
+    marks = list(_PART_LINE.finditer(body))
+    if not marks:
+        raise ValueError("no `-- @part <name> <mode>` line")
+    if split_statements(body[: marks[0].start()]):
+        raise ValueError("a statement comes before the first part")
+    parts: List[Tuple[str, str, List[str]]] = []
+    seen = set()
+    for i, mark in enumerate(marks):
+        name, mode = mark.group(1), mark.group(2)
+        if mode not in PART_MODES:
+            raise ValueError(f"part {name}: unknown mode {mode!r}")
+        if name in seen:
+            raise ValueError(f"part {name} appears twice")
+        seen.add(name)
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        statements = split_statements(body[mark.end(): end])
+        if not statements:
+            raise ValueError(f"part {name} has no statement")
+        parts.append((name, mode, statements))
+    return parts
+
+
 def _is_only_comments(statement: str) -> bool:
     stripped = re.sub(r"/\*.*?\*/", "", statement, flags=re.S)
     stripped = re.sub(r"--[^\n]*", "", stripped)

@@ -16,6 +16,7 @@ live-key unique index, so the route's own logic runs here.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -72,6 +73,10 @@ _SQLITE_LIVE_KEY = (
     "CREATE UNIQUE INDEX ux_seller_admissions_live_key ON seller_admissions (selling_domain, brand_key, market) "
     "WHERE withdrawn_at IS NULL"
 )
+_SQLITE_SETTINGS = (
+    "CREATE TABLE seller_admission_settings (id BOOLEAN PRIMARY KEY DEFAULT 1, admission_mode TEXT NOT NULL "
+    "DEFAULT 'off', cutoff_at TIMESTAMP, marking BOOLEAN NOT NULL DEFAULT 0, updated_by TEXT, updated_at TIMESTAMP)"
+)
 _SQLITE_NEVER_DELETED = (
     "CREATE TRIGGER seller_admissions_never_deleted BEFORE DELETE ON seller_admissions "
     "BEGIN SELECT RAISE(ABORT, 'seller_admissions rows are never deleted'); END"
@@ -97,8 +102,15 @@ async def _table_exists(name: str) -> bool:
 
 @pytest.fixture
 async def db(monkeypatch):
+    async with admission_tables(monkeypatch):
+        yield
+
+
+@contextlib.asynccontextmanager
+async def admission_tables(monkeypatch):
     """The admission table (this suite's own, dropped after), and the tables the dry run reads: built when
-    missing and dropped after, patched (never dropped) when another file built them, our rows removed."""
+    missing and dropped after, patched (never dropped) when another file built them, our rows removed.
+    tests/test_seller_admission_backmark.py builds on it."""
     from db.catalog import catalog_offers, catalog_products
     from db.commerce_attribution import surface_click_events
     from tests.model_schema import ensure_model_tables
@@ -121,7 +133,10 @@ async def db(monkeypatch):
             if column not in present:
                 await database.execute(f"ALTER TABLE external_product_seeds ADD COLUMN {column} {kind}")
         await database.execute("DROP TABLE IF EXISTS seller_admissions")
+        await database.execute("DROP TABLE IF EXISTS seller_admission_settings")
         await database.execute(_SQLITE_ADMISSIONS)
+        await database.execute(_SQLITE_SETTINGS)
+        await database.execute("INSERT INTO seller_admission_settings (id) VALUES (1)")
         await database.execute(_SQLITE_LIVE_KEY)
         await database.execute(_SQLITE_NEVER_DELETED)
         try:
@@ -129,6 +144,7 @@ async def db(monkeypatch):
         finally:
             like = {"a": f"%{RUN}%"}
             await database.execute("DROP TABLE IF EXISTS seller_admissions")
+            await database.execute("DROP TABLE IF EXISTS seller_admission_settings")
             await database.execute("DELETE FROM external_product_seeds WHERE id LIKE :a", like)
             await database.execute("DELETE FROM catalog_offers WHERE merchant_id LIKE :a", like)
             await database.execute("DELETE FROM catalog_products WHERE merchant_id LIKE :a", like)
@@ -390,7 +406,9 @@ async def test_dry_run_counts_what_the_exclusion_would_touch(db, monkeypatch):
         "issued_links_7d": 2, "open_checkouts": 1,
     }
     assert one_brand["unavailable"] == []
-    assert one_brand["rows_to_mark"] == 7
+    # The mark covers every status: the disabled seed is marked too, so it stays excluded if re-activated.
+    assert one_brand["marked_rows"] == {"external_product_seeds": 4, "catalog_offers": 2, "catalog_products": 2}
+    assert one_brand["rows_to_mark"] == 8
     assert one_brand["over_backmark_cap"] is False
     assert one_brand["as_of"].endswith("Z")
 
@@ -419,6 +437,29 @@ async def test_over_the_backmark_cap_is_reported(db, monkeypatch):
     result = (await _dry()).json()
     assert result["rows_to_mark"] == 3 and result["backmark_cap_rows"] == 2
     assert result["over_backmark_cap"] is True
+
+
+@pytest.mark.parametrize("rows, over", [(10_000, False), (10_001, True)])
+async def test_the_write_refuses_more_rows_to_mark_than_the_cap_and_allows_exactly_the_cap(db, monkeypatch, rows, over):
+    """Amendment 3 item 2 at the real constant: exactly BACKMARK_CAP_ROWS rows to mark is written, one more is the
+    named 409. Once live the record would be marked by the database on every covered write, past any cap."""
+    assert exclusions.BACKMARK_CAP_ROWS == 10_000
+
+    async def seeds(_key, _as_of):
+        return 0, rows  # no active seed, `rows` seeds of any status to mark
+
+    monkeypatch.setitem(exclusions._COUNTERS, "active_seed_rows", seeds)
+    dry = (await _dry()).json()
+    assert dry["rows_to_mark"] == rows and dry["over_backmark_cap"] is over
+    resp = await _write(await _valid_body())
+    if over:
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["refused"] == "over_backmark_cap"
+        assert resp.json()["detail"]["rows_to_mark"] == rows
+        assert await _records() == []
+    else:
+        assert resp.status_code == 200, resp.text
+        assert len(await _records()) == 1
 
 
 async def _boom(_key, _as_of):
@@ -502,6 +543,15 @@ async def test_dry_run_refuses_a_key_it_cannot_form(db, monkeypatch):
     await _refuses_before_counting(monkeypatch, "examplestore.com.pe", BRAND, "unregistrable_domain")
 
 
+@pytest.mark.parametrize("host", ["linksynergy.com", "https://click.linksynergy.com/deeplink?id=1", "prf.hn"])
+def test_an_affiliate_tracking_host_is_refused_by_name(host):
+    """The exclusion mark never takes an affiliate network's tracking host as a row's domain, so a record on one would
+    cover nothing and its dry run would say 0: refused instead (307 review LOW 3)."""
+    with pytest.raises(exclusions.ExclusionRefused) as refused:
+        exclusions.exclusion_key(host, "Brand Alpha")
+    assert refused.value.code == "affiliate_tracking_host"
+
+
 def test_a_bad_domain_is_refused_before_a_version_dependent_brand():
     """The domain refusals come first, whatever the brand holds."""
     for domain, code in (("b\u00fccher-alpha.test", "international_domain"), ("examplestore.com.pe", "unregistrable_domain"),
@@ -562,7 +612,13 @@ async def test_a_valid_write_stores_one_live_exclusion_for_every_market(db):
     assert resp.status_code == 200, resp.text
     result = resp.json()
     assert result["key"] == {"selling_domain": DOMAIN, "brand_key": "brand alpha", "market": "*"}
-    assert result["rows_marked"] == 0
+    # Nothing is marked from here: the back-mark is its own gated one-off, named with its exact command.
+    assert "rows_marked" not in result
+    assert result["backmark"] == "pending" and result["backmark_record_id"] == result["record_id"]
+    assert result["backmark_dry_run_command"] == (
+        f"scripts/ops/run_oneoff_job.sh -m jobs.seller_exclusion_backmark --admission-id {result['record_id']}")
+    assert result["backmark_apply_command"] == result["backmark_dry_run_command"] + " --apply"
+    assert result["marking"] is False and "marking is off" in result["marking_note"]
     [record] = await _records()
     assert record["id"] == result["record_id"]
     assert (record["selling_domain"], record["brand_key"], record["market"], record["tier"]) == (
@@ -572,6 +628,78 @@ async def test_a_valid_write_stores_one_live_exclusion_for_every_market(db):
     assert record["owner_go_ref"] == "owner-go-2026-11-29-a"
     assert json.loads(record["evidence"]) == EVIDENCE
     assert record["decided_at"] is not None and record["withdrawn_at"] is None
+
+
+async def test_with_marking_on_the_write_says_so_and_still_starts_nothing(db, monkeypatch):
+    await database.execute("UPDATE seller_admission_settings SET marking = 1")
+    started = []
+    import services.seller_admission.backmark as backmark
+
+    async def no_run(*a, **k):
+        started.append((a, k))
+
+    monkeypatch.setattr(backmark, "run_backmark", no_run)
+    result = (await _write(await _valid_body())).json()
+    assert result["backmark"] == "pending" and result["marking"] is True and "marking_note" not in result
+    assert started == [], "the route never starts the back-mark"
+
+
+async def test_an_unreadable_marking_setting_is_unknown_not_on(db):
+    await database.execute("DROP TABLE seller_admission_settings")
+    result = (await _write(await _valid_body())).json()
+    assert result["record_id"] and result["backmark"] == "pending"
+    assert result["marking"] is None and result["marking_note"] == "the marking setting could not be read"
+
+
+async def test_the_counts_reduce_a_row_as_the_mark_does(db, monkeypatch):
+    """The dry run counts with the exclusion mark's reduction (row_keys): a URL, a port, a trailing dot and 'www.'
+    reduced away; a seed's domain taken from its address when the column is empty; an affiliate tracking host
+    never the seller; a seed's brand from its vendor when it states no brand."""
+    from services.catalog_enrichment_agent.ingestion import _build_seed_inserts  # noqa: F401 -- shape reference
+
+    async def seed(sid, *, domain, canonical, destination, seed_data, status="active"):
+        await database.execute(
+            "INSERT INTO external_product_seeds (id, market, tool, destination_url, canonical_url, domain, status, "
+            "seed_data, price_currency) VALUES (:id, 'US', '*', :dest, :canon, :domain, :status, :sd, 'USD')",
+            {"id": f"{sid}-{RUN}", "dest": destination, "canon": canonical, "domain": domain, "status": status,
+             "sd": json.dumps(seed_data)})
+
+    brand = {"brand": BRAND}
+    await seed("port", domain=f"{DOMAIN}:443", canonical=None, destination=f"https://{DOMAIN}/p/1", seed_data=brand)
+    await seed("dot", domain=f"www.{DOMAIN}.", canonical=None, destination=f"https://{DOMAIN}/p/2", seed_data=brand)
+    await seed("url", domain=f"https://Shop.{DOMAIN}/products/x", canonical=None, destination="https://x.test/",
+               seed_data=brand)
+    await seed("nodomain", domain="", canonical=f"https://www.{DOMAIN}/p/3", destination=f"https://{DOMAIN}/p/3",
+               seed_data=brand)
+    await seed("vendor", domain=DOMAIN, canonical=None, destination=f"https://{DOMAIN}/p/4",
+               seed_data={"vendor": BRAND})
+    await seed("snapvendor", domain=DOMAIN, canonical=None, destination=f"https://{DOMAIN}/p/5",
+               seed_data={"brand": "", "snapshot": {"brand": BRAND}})
+    # Not this seller: the affiliate network's host is skipped, and the next address names another store.
+    await seed("affiliate", domain="", canonical=f"https://{OTHER_DOMAIN}/p/6",
+               destination=f"https://click.linksynergy.com/deeplink?murl=https://{DOMAIN}/p/6", seed_data=brand)
+    # Not this brand: a brand of another seller (and product.brand, which serving never reads, does not count).
+    await seed("otherbrand", domain=DOMAIN, canonical=None, destination=f"https://{DOMAIN}/p/7",
+               seed_data={"brand": OTHER_BRAND, "product": {"brand": BRAND}})
+    counts = (await _dry()).json()["counts"]
+    assert counts["active_seed_rows"] == 6
+
+
+async def test_an_offer_without_its_own_domain_counts_by_its_payload_address(db, monkeypatch):
+    await plant_catalog(monkeypatch, DOMAIN, BRAND, 2)
+    like = {"a": f"%{RUN}%"}
+    rows = await database.fetch_all("SELECT offer_id FROM catalog_offers WHERE merchant_id LIKE :a ORDER BY offer_id",
+                                    like)
+    first, second = rows[0]["offer_id"], rows[1]["offer_id"]
+    await database.execute(
+        "UPDATE catalog_offers SET source_domain = NULL, offer_payload = :p WHERE offer_id = :o",
+        {"p": json.dumps({"destination_url": f"https://www.{DOMAIN}/products/a"}), "o": first})
+    # An affiliate link in the payload is not the seller's address: with no source_domain, not counted.
+    await database.execute(
+        "UPDATE catalog_offers SET source_domain = NULL, offer_payload = :p WHERE offer_id = :o",
+        {"p": json.dumps({"destination_url": f"https://www.awin1.com/cread.php?p=https://{DOMAIN}/b"}), "o": second})
+    counts = (await _dry()).json()["counts"]
+    assert counts["unsuppressed_offers"] == 1
 
 
 async def test_refused_when_owner_go_ref_is_missing(db):
@@ -813,7 +941,6 @@ async def test_a_row_the_database_refuses_is_a_named_422_not_a_retry(db, monkeyp
         return exclusions.ExclusionKey(DOMAIN, "")  # the SQLite table's CHECK refuses an empty brand key
 
     monkeypatch.setattr(exclusions, "check_refusals", empty_key)
-    monkeypatch.setattr(exclusions, "_sum_groups", lambda _key, _rows: 0)
     detail = await _refusal(body, "record_refused_by_database")
     assert "CHECK" in detail["rule"].upper()
     assert await _records() == []
@@ -877,6 +1004,9 @@ async def test_write_then_lift_withdraws_and_frees_the_key(db):
     resp = await _call(f"/admin/seller-exclusions/{record_id}/lift",
                        {"owner_go_ref": "owner-go-2026-11-30-lift", "reason": "the notice was withdrawn"})
     assert resp.status_code == 200, resp.text
+    lifted = resp.json()
+    assert lifted["backmark"] == "pending" and lifted["backmark_record_id"] == record_id
+    assert lifted["backmark_apply_command"].endswith(f"--admission-id {record_id} --apply")
     [record] = await _records()
     assert record["withdrawn_at"] is not None
     assert record["withdrawn_by"] == "reviewer-a@example.com"
