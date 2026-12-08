@@ -487,10 +487,10 @@ def test_the_sceptic_reads_a_shade_on_one_side_only_as_unknown_not_differ():
     # was refused on shade. p3 keeps that rule for format, size, edition and line, but a shade named
     # on one side only is unknown: it differs only when both sides name one and they are unequal.
     text = lj.role_instructions("sceptic")
-    assert "If any of 1, 2, 4 or 5 differs, or one listing names one and the other does not" in text
-    assert "Item 3 differs only when BOTH listings name a shade" in text
-    assert "when only one listing names one, mark shade unknown, not differ" in text
-    assert "If any of these differs, or one listing names one" not in text
+    assert "Something under 1, 2, 4 or 5, or a scent or variant name, that one listing states" in text
+    assert "A shade or colour name is the one exception: it differs only when BOTH listings name one" in text
+    assert "when only one listing names a shade or colour, mark shade unknown, not differ" in text
+    assert "or one listing names one and the other does not" not in text  # the p2 rule
     assert lj.PROMPT_VERSIONS == {"matcher": "p1", "sceptic": "p3"}
 
 

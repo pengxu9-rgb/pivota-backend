@@ -830,9 +830,17 @@ def field_readings(a: lj.Read, b: lj.Read) -> Dict[str, str]:
     }
 
 
-def grain(fields: Mapping[str, str]) -> str:
+REASON_UNKNOWN_SHADE = "unknown:shade"
+
+
+def grain(fields: Mapping[str, str], reasons: Sequence[str] = ()) -> str:
     """variant when every required variant field (ADR-032 M3: net content, and shade where a side
-    names one) agreed on both sides from the normaliser; else family."""
+    names one) agreed on both sides from the normaliser, and no agent left the shade unknown; else
+    family. The normaliser reads only the shade words it knows, so a shade it cannot read ("Rose")
+    reads not_applicable on both sides; an agent that answers that shade unknown (sceptic p3, a shade
+    one listing names and the other does not) makes the pair family, never variant."""
+    if REASON_UNKNOWN_SHADE in reasons:
+        return "family"
     return "variant" if fields.get("size") == "agree" and fields.get("shade") in ("agree", "not_applicable") \
         else "family"
 
@@ -929,7 +937,7 @@ class RequestJudge:
 
         def finish(i: int, verdict: str, reasons: Sequence[str]) -> None:
             results[i] = {"index": i, "verdict": verdict, "reasons": [reason_token(r) for r in reasons],
-                          "fields": fields[i], "grain": grain(fields[i]),
+                          "fields": fields[i], "grain": grain(fields[i], reasons),
                           "view_version": view_versions[i],
                           "elapsed_ms": int(round((self._clock() - start) * 1000))}
 

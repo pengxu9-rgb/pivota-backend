@@ -231,6 +231,27 @@ async def test_a_size_unknown_on_one_side_is_likely_at_family_grain():
     assert (r["verdict"], r["grain"], r["fields"]["size"]) == ("likely", "family", "unknown")
 
 
+async def test_a_shade_the_rules_cannot_read_and_an_agent_leaves_unknown_is_family_grain():
+    # "Rose" is no shade word the normaliser knows, so both sides read shade not_applicable and the
+    # rules alone would say variant. A sceptic on p3 answers a one-sided shade unknown: the pair is
+    # likely at FAMILY grain, never variant (under p2 it answered differ and the pair was not shown).
+    a = shop_side("Lip Tint Rose 4g", price=20, currency="USD")
+    b = shop_side("Lip Tint 4g", host="store-b.invalid", price=22, currency="USD")
+    out = await run(judge(FakeAgent(), FakeAgent(answer(shade="unknown"))), [view(a, b)])
+    r = out["results"][0]
+    assert r["fields"]["shade"] == "not_applicable" and r["fields"]["size"] == "agree"
+    assert (r["verdict"], r["grain"]) == ("likely", "family")
+    assert "unknown:shade" in r["reasons"]
+    out = await run(judge(), [view(a, b)])  # both agents not_applicable: the rules' grain, unchanged
+    assert out["results"][0]["grain"] == "variant"
+
+
+def test_grain_is_family_whenever_an_agent_left_the_shade_unknown():
+    clean = {"size": "agree", "shade": "not_applicable"}
+    assert rj.grain(clean) == "variant" and rj.grain(clean, ["unknown:image"]) == "variant"
+    assert rj.grain(clean, ["unknown:image", "unknown:shade"]) == "family"
+
+
 async def test_a_vetoed_pair_makes_no_model_call():
     m, s = FakeAgent(), FakeAgent()
     out = await run(judge(m, s), [view(b=shop_side("Glow Serum 50ml", host="store-b.invalid")), view(pid="p1")])

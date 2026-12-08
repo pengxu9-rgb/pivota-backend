@@ -380,10 +380,12 @@ class ReplayAgent:
 
 # Per role, so a record says which text that role was given. sceptic p2 checks a list of
 # differences one by one (p1 said "look for any reason"); sceptic p3 (2026-12-08) keeps p2's list
-# but reads a shade, colour, scent or variant name that only ONE listing names as unknown, not
-# differ (p2 told it to mark that differ, against its own "a field one listing does not state is
-# unknown" and against field_readings and _ground, which read a one-sided shade as unknown). A
-# shade named on both sides and unequal is still differ. The matcher text is unchanged since p1.
+# but reads a shade or colour name that only ONE listing names as unknown, not differ (p2 told it
+# to mark that differ, against its own "a field one listing does not state is unknown"). A shade
+# named on both sides and unequal is still differ; a scent or variant name, size, format, edition
+# or line on one side only still differs. The rules cap a one-sided shade at likely only when the
+# normaliser reads it (_ground); one it cannot read ("Rose") rests on the sceptic's unknown, which
+# combine turns into likely and the request judge's grain into family. Matcher text unchanged (p1).
 PROMPT_VERSIONS = {"matcher": "p1", "sceptic": "p3"}
 
 _ROLE_TEXT = {
@@ -400,12 +402,13 @@ _ROLE_TEXT = {
         "4. Edition or version: limited, anniversary, holiday, gift, new formula, intense, plus, v2 or v3, "
         "an SPF number or PA rating.\n"
         "5. Product line: a different product of the same brand, even with similar words.\n"
-        "If any of 1, 2, 4 or 5 differs, or one listing names one and the other does not, answer same: "
-        "false and mark that field differ. Item 3 differs only when BOTH listings name a shade, colour, "
-        "scent or variant name and they are not the same; when only one listing names one, mark shade "
-        "unknown, not differ, and do not answer same: false for that alone. A field one listing does not "
-        "state is unknown, never agree. Answer same: true only when you checked all five and found no "
-        "difference."
+        "If any of these differs, answer same: false and mark that field differ. Something under 1, 2, "
+        "4 or 5, or a scent or variant name, that one listing states and the other does not is a "
+        "difference too. A shade or colour name is the one exception: it differs only when BOTH listings "
+        "name one and they are not the same; when only one listing names a shade or colour, mark shade "
+        "unknown, not differ, and do not answer same: false for that alone. A brand or shade one listing "
+        "does not state is unknown, never agree. Answer same: true only when you checked all five and "
+        "found no difference."
     ),
 }
 
