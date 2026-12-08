@@ -379,8 +379,12 @@ class ReplayAgent:
 # --- the text contract for a model agent -----------------------------------------------------
 
 # Per role, so a record says which text that role was given. sceptic p2 checks a list of
-# differences one by one (p1 said "look for any reason"); the matcher text is unchanged since p1.
-PROMPT_VERSIONS = {"matcher": "p1", "sceptic": "p2"}
+# differences one by one (p1 said "look for any reason"); sceptic p3 (2026-12-08) keeps p2's list
+# but reads a shade, colour, scent or variant name that only ONE listing names as unknown, not
+# differ (p2 told it to mark that differ, against its own "a field one listing does not state is
+# unknown" and against field_readings and _ground, which read a one-sided shade as unknown). A
+# shade named on both sides and unequal is still differ. The matcher text is unchanged since p1.
+PROMPT_VERSIONS = {"matcher": "p1", "sceptic": "p3"}
 
 _ROLE_TEXT = {
     "matcher": "Decide whether the two listings are the same buyable item: same brand, same product "
@@ -396,9 +400,12 @@ _ROLE_TEXT = {
         "4. Edition or version: limited, anniversary, holiday, gift, new formula, intense, plus, v2 or v3, "
         "an SPF number or PA rating.\n"
         "5. Product line: a different product of the same brand, even with similar words.\n"
-        "If any of these differs, or one listing names one and the other does not, answer same: false and "
-        "mark that field differ. A field one listing does not state is unknown, never agree. Answer same: "
-        "true only when you checked all five and found no difference."
+        "If any of 1, 2, 4 or 5 differs, or one listing names one and the other does not, answer same: "
+        "false and mark that field differ. Item 3 differs only when BOTH listings name a shade, colour, "
+        "scent or variant name and they are not the same; when only one listing names one, mark shade "
+        "unknown, not differ, and do not answer same: false for that alone. A field one listing does not "
+        "state is unknown, never agree. Answer same: true only when you checked all five and found no "
+        "difference."
     ),
 }
 

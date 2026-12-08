@@ -42,6 +42,7 @@
    - On 28 November, offline with vetoes on, this pair confirmed nothing wrongly and confirmed 42 of the 57 barcode-matched pairs in the truth set. Hydrogen in both roles confirmed 46, but is one model.
    - With vetoes off, the flash sceptic let 10 of 230 different pairs through, against hydrogen's 20. That figure measures the sceptic alone: the vetoes of M5 and M6 are never off on the request path (Amendment 1, item 1).
    - Both models are Gemini, so one vendor outage stops both. The answer then shows no live offer.
+   - *Owner, 2026-12-08:* the sceptic moves to prompt p3. It is p2 with one change: a shade, colour, scent or variant name that only one listing names is `unknown`, not `differ` (p2 said `differ`, against its own "a field one listing does not state is unknown" and against the rules' field readings). A shade named on both sides and unequal is still `differ`. A one-sided shade still caps the pair at `likely` in the rules, so p3 cannot confirm anything on shade. The 28 November score above was on p2; p3 has not been scored offline yet.
 
 ## Amendment 1 (owner, 2026-11-26): agents judge, inside the request
 

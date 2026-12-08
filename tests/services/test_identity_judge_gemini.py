@@ -252,13 +252,13 @@ def test_runner_scores_only_shopify_pairs_records_every_call_and_replays(tmp_pat
     assert printed["by_basis"] == {"silver/different/barcode_collision": {"not_shown": 1},
                                    "silver/same/barcode_clean": {"confirmed": 1}}
     # the vetoed pair (mini on one side) never reached a model: 2 calls, one per role
-    # both roles default to gemini-4-hydrogen; the sceptic's record names prompt p2
+    # both roles default to gemini-4-hydrogen; the sceptic's record names prompt p3
     assert [m for m, _ in post.calls] == ["gemini-4-hydrogen", "gemini-4-hydrogen"]
     assert printed["recorded"] == 2 and printed["usage"]["gemini-4-hydrogen"]["calls"] == 2
     rows = ts.read_jsonl(str(rec))
     assert {(r["pair_id"], r["role"]) for r in rows} == {("tsp_same", "matcher"), ("tsp_same", "sceptic")}
     assert {(r["role"], r["model"], r["prompt"]) for r in rows} == {
-        ("matcher", "gemini-4-hydrogen", "p1"), ("sceptic", "gemini-4-hydrogen", "p2")}
+        ("matcher", "gemini-4-hydrogen", "p1"), ("sceptic", "gemini-4-hydrogen", "p3")}
     # the recorded answers replay to the same verdicts with no transport at all
     rc = cli.main(["run", "--truth", str(truth), "--only-shopify", "--matcher", f"replay:{rec}",
                    "--sceptic", f"replay:{rec}", "--out", str(tmp_path / "v2.jsonl")])
@@ -471,7 +471,7 @@ def test_agents_only_holds_on_the_single_worker_path_too(tmp_path, capsys):
     assert lj.judge_all([view()], lambda v: answer(), lambda v: answer(), agents_only=True)[0]["mode"] == "agents_only"
 
 
-# --- prompt p2: the sceptic checks a list of differences -------------------------------------
+# --- prompt p3: the sceptic checks a list of differences -------------------------------------
 
 def test_the_sceptic_prompt_names_each_difference_to_check():
     text = lj.role_instructions("sceptic")
@@ -481,10 +481,23 @@ def test_the_sceptic_prompt_names_each_difference_to_check():
     assert "checked all five" not in lj.role_instructions("matcher")
 
 
+def test_the_sceptic_reads_a_shade_on_one_side_only_as_unknown_not_differ():
+    # p2 told the sceptic to mark a field differ when one listing names it and the other does not,
+    # shade included, so a partner's product line ("Lip Tint", no shade) against any shade of it
+    # was refused on shade. p3 keeps that rule for format, size, edition and line, but a shade named
+    # on one side only is unknown: it differs only when both sides name one and they are unequal.
+    text = lj.role_instructions("sceptic")
+    assert "If any of 1, 2, 4 or 5 differs, or one listing names one and the other does not" in text
+    assert "Item 3 differs only when BOTH listings name a shade" in text
+    assert "when only one listing names one, mark shade unknown, not differ" in text
+    assert "If any of these differs, or one listing names one" not in text
+    assert lj.PROMPT_VERSIONS == {"matcher": "p1", "sceptic": "p3"}
+
+
 def test_every_record_names_its_own_role_prompt_version():
     post = FakePost(payload(json.dumps(answer())))
     m = jg.GeminiAgent("matcher", "gemini-4-hydrogen", post=post)
     s = jg.GeminiAgent("sceptic", "gemini-4-hydrogen", post=post)
     m(view()), s(view())
-    assert m.records[0]["prompt"] == "p1" and s.records[0]["prompt"] == "p2"
+    assert m.records[0]["prompt"] == "p1" and s.records[0]["prompt"] == "p3"
     assert set(lj.PROMPT_VERSIONS) == set(lj.ROLES)

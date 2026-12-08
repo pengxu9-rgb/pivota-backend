@@ -198,7 +198,7 @@ async def test_shadow_and_on_judge_alike_and_echo_the_mode(client, agents, monke
     assert set(out) == {"judge_version", "models", "prompt_versions", "mode", "deadline_hit", "results"}
     assert out["mode"] == mode and out["deadline_hit"] is False and out["judge_version"] == rj.JUDGE_VERSION
     assert out["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
-    assert out["prompt_versions"] == {"matcher": "p1", "sceptic": "p2"}
+    assert out["prompt_versions"] == {"matcher": "p1", "sceptic": "p3"}
     r0, r1 = out["results"]
     assert set(r0) == {"index", "verdict", "reasons", "fields", "grain", "view_version", "elapsed_ms"}
     assert r0["view_version"] == "ts1"

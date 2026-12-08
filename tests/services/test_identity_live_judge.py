@@ -193,7 +193,7 @@ def test_an_agent_cannot_create_size_or_brand_agreement_it_cannot_read():
     assert r["verdict"] == "likely" and r["reasons"] == ["unknown:brand"]
 
 
-@pytest.mark.parametrize("shade_answer", ["agree", "not_applicable"])
+@pytest.mark.parametrize("shade_answer", ["agree", "not_applicable", "unknown"])  # unknown: what p3 asks for
 def test_a_shade_on_one_side_only_caps_at_likely(shade_answer):
     a = side("Lip Tint 4g - Rose", **USD)
     b = side("Lip Tint 4g", host="store-b.example", **USD)
