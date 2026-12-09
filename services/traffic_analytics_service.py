@@ -141,6 +141,36 @@ async def _fetch_edge_rows(
     return [_normalize_row(row) for row in rows or []]
 
 
+#: Edge states (services/commerce_attribution_service EDGE_STATE_*). A `referred` edge is a hand-off whose
+#: order has not been reported: not a conversion (B3). NULL is a legacy internal edge, written for a Pivota
+#: `orders` row: a conversion, as before.
+EDGE_STATE_REFERRED = "referred"
+
+
+def _is_conversion(row: Dict[str, Any]) -> bool:
+    return str(row.get("state") or "").strip().lower() != EDGE_STATE_REFERRED
+
+
+def _edge_gmv(row: Dict[str, Any]) -> Decimal:
+    """The order's money in major units (B4). A Pivota order's own total when the edge joins an `orders` row;
+    otherwise the edge's own `gross_attributed_gmv_cents`, which holds the store total x 100 (the Shopify and
+    WooCommerce writers multiply by 100; outcome_aggregation_service reads it as cents / 100). Before this an
+    external order, which has no `orders` row, counted as 0."""
+    if row.get("order_total") is not None:
+        return _to_decimal(row.get("order_total"))
+    cents = row.get("gross_attributed_gmv_cents")
+    if cents is None or isinstance(cents, bool):
+        return Decimal("0")
+    try:
+        return Decimal(int(cents)) / Decimal(100)
+    except (TypeError, ValueError):
+        return Decimal("0")
+
+
+def _is_store_reported(row: Dict[str, Any]) -> bool:
+    return row.get("order_total") is None and row.get("gross_attributed_gmv_cents") is not None
+
+
 def _unknown_rate(rows: List[Dict[str, Any]], field: str) -> float:
     if not rows:
         return 0.0
@@ -177,6 +207,8 @@ async def build_employee_traffic_overview(
     request_rows = [row for row in request_rows if _matches_filters(row, filter_values)]
     click_rows = [row for row in click_rows if _matches_filters(row, filter_values)]
     edge_rows = [row for row in edge_rows if _matches_filters(row, filter_values)]
+    referred_rows = [row for row in edge_rows if not _is_conversion(row)]
+    converted_rows = [row for row in edge_rows if _is_conversion(row)]
 
     return {
         "window": window,
@@ -184,10 +216,13 @@ async def build_employee_traffic_overview(
         "merchant_id": merchant_id,
         "requests_total": len(request_rows),
         "clicked_exposure": len({row.get("click_id") for row in click_rows if row.get("click_id")}),
-        "ordered_conversion": len({row.get("order_id") for row in edge_rows if row.get("order_id")}),
-        "refunded_orders": len({row.get("order_id") for row in edge_rows if row.get("latest_refund_id")}),
-        "gmv_total": str(sum((_to_decimal(row.get("order_total")) for row in edge_rows), Decimal("0"))),
-        "refunded_amount_total": str(sum((_to_decimal(row.get("refunded_amount")) for row in edge_rows), Decimal("0"))),
+        "ordered_conversion": len({row.get("order_id") for row in converted_rows if row.get("order_id")}),
+        "referred_not_converted": len({row.get("order_id") for row in referred_rows if row.get("order_id")}),
+        "refunded_orders": len({row.get("order_id") for row in converted_rows if row.get("latest_refund_id")}),
+        "gmv_total": str(sum((_edge_gmv(row) for row in converted_rows), Decimal("0"))),
+        "store_reported_gmv_total": str(sum(
+            (_edge_gmv(row) for row in converted_rows if _is_store_reported(row)), Decimal("0"))),
+        "refunded_amount_total": str(sum((_to_decimal(row.get("refunded_amount")) for row in converted_rows), Decimal("0"))),
         "unknown_rates": {
             "request_unknown_share": round(
                 sum(1 for row in request_rows if _dimension_value(row, "source_channel") == "unknown") / len(request_rows),
@@ -231,12 +266,15 @@ async def build_employee_traffic_breakdown(
             "requests_total": 0,
             "clicked_exposure": 0,
             "ordered_conversion": 0,
+            "referred_not_converted": 0,
             "refunded_orders": 0,
             "gmv_total": Decimal("0"),
+            "store_reported_gmv_total": Decimal("0"),
             "refunded_amount_total": Decimal("0"),
             "_click_ids": set(),
             "_order_ids": set(),
             "_refunded_order_ids": set(),
+            "_referred_order_ids": set(),
         }
     )
 
@@ -260,10 +298,17 @@ async def build_employee_traffic_breakdown(
         bucket = buckets[key]
         bucket["key"] = key
         order_id = str(row.get("order_id") or "").strip()
+        if not _is_conversion(row):
+            if order_id and order_id not in bucket["_referred_order_ids"]:
+                bucket["_referred_order_ids"].add(order_id)
+                bucket["referred_not_converted"] += 1
+            continue
         if order_id and order_id not in bucket["_order_ids"]:
             bucket["_order_ids"].add(order_id)
             bucket["ordered_conversion"] += 1
-            bucket["gmv_total"] += _to_decimal(row.get("order_total"))
+            bucket["gmv_total"] += _edge_gmv(row)
+            if _is_store_reported(row):
+                bucket["store_reported_gmv_total"] += _edge_gmv(row)
         if row.get("latest_refund_id") and order_id and order_id not in bucket["_refunded_order_ids"]:
             bucket["_refunded_order_ids"].add(order_id)
             bucket["refunded_orders"] += 1
@@ -273,6 +318,7 @@ async def build_employee_traffic_breakdown(
         {
             **value,
             "gmv_total": str(value["gmv_total"]),
+            "store_reported_gmv_total": str(value["store_reported_gmv_total"]),
             "refunded_amount_total": str(value["refunded_amount_total"]),
         }
         for value in buckets.values()
