@@ -706,7 +706,7 @@ async def test_rules_first_only_answers_without_a_model_and_says_so(client, agen
     assert res.status_code == 200
     out = res.json()
     assert agents["matcher"].calls == [] and agents["sceptic"].calls == []
-    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 0}
+    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 0, "settled_text_own_domain": 0, "settled_text_stated_brand": 1, "settled_gtin_cores_differ": 0}
     assert [r["verdict"] for r in out["results"]] == ["likely", "not_shown"]  # the 50ml pair: the size veto
     assert "rules:text" in out["results"][0]["reasons"]
 

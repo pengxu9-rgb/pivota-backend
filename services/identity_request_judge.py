@@ -959,6 +959,7 @@ class RequestJudge:
         partner = [isinstance(v, Mapping) and is_partner_anchor(v) for v in views]
         rf_mode = rf.mode()  # RULES FIRST (identity_rules_first): off unless set, read per call
         settled: Dict[int, str] = {}
+        settled_why: Dict[int, Dict[str, bool]] = {}
         unclear: List[int] = []
         view_versions = [PARTNER_VIEW_VERSION if p else VIEW_VERSION for p in partner]
         truncated = [bool(p) and isinstance(v.get("a"), Mapping) and partner_text_truncated(v["a"])
@@ -995,11 +996,12 @@ class RequestJudge:
                 to_agents.append(i)
             else:
                 try:
-                    kind = rf.settle(view)
+                    kind, why = rf.explain(view)
                 except Exception:  # a settle that cannot run settles nothing: the pair is unclear
-                    kind = None
+                    kind, why = None, {}
                 if kind:
                     settled[i] = kind
+                    settled_why[i] = why
                 else:
                     unclear.append(i)
                 if kind and rf_mode in ("on", "only"):
@@ -1079,6 +1081,14 @@ class RequestJudge:
                 "settled_gtin": sum(1 for k in settled.values() if k == rf.KIND_GTIN),
                 "settled_text": sum(1 for k in settled.values() if k == rf.KIND_TEXT),
                 "unclear": len(unclear),
+                # which reading settled each pair (the counts only): own domain vs a brand stated on both sides,
+                # and gtin settles whose title cores differ
+                "settled_text_own_domain": sum(1 for i, k in settled.items()
+                                               if k == rf.KIND_TEXT and settled_why[i].get(rf.WHY_OWN_DOMAIN)),
+                "settled_text_stated_brand": sum(1 for i, k in settled.items()
+                                                 if k == rf.KIND_TEXT and not settled_why[i].get(rf.WHY_OWN_DOMAIN)),
+                "settled_gtin_cores_differ": sum(1 for i, k in settled.items()
+                                                 if k == rf.KIND_GTIN and settled_why[i].get(rf.WHY_CORES_DIFFER)),
             }
             if rf_mode == "shadow":  # what the agents said of each pair the rules would have settled
                 said: Dict[str, int] = {v: 0 for v in VERDICTS}

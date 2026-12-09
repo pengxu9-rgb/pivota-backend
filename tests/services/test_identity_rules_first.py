@@ -245,7 +245,7 @@ def test_on_finishes_a_settled_pair_without_a_model_call(monkeypatch):
     first = out["results"][0]
     assert first["verdict"] == "likely"  # no image is read on this path: likely at most
     assert first["reasons"] == ["rules:text", "unknown:image", "unknown:price"]
-    assert out["rules_first"] == {"mode": "on", "settled_gtin": 0, "settled_text": 1, "unclear": 1}
+    assert out["rules_first"] == {"mode": "on", "settled_gtin": 0, "settled_text": 1, "unclear": 1, "settled_text_own_domain": 1, "settled_text_stated_brand": 0, "settled_gtin_cores_differ": 0}
     assert out["calls"] == 2
 
 
@@ -270,7 +270,7 @@ def test_only_makes_no_model_call_at_all(monkeypatch):
     assert m.calls == [] and s.calls == [] and out["calls"] == 0
     assert [r["verdict"] for r in out["results"]] == ["likely", "not_shown"]
     assert out["results"][1]["reasons"] == ["rules:unclear"]
-    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 1}
+    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 1, "settled_text_own_domain": 1, "settled_text_stated_brand": 0, "settled_gtin_cores_differ": 0}
 
 
 def test_shadow_sends_every_pair_to_the_agents_and_counts_what_they_said(monkeypatch):
@@ -280,7 +280,7 @@ def test_shadow_sends_every_pair_to_the_agents_and_counts_what_they_said(monkeyp
     assert m.calls == [S, U]
     assert [r["verdict"] for r in out["results"]] == ["not_shown", "not_shown"]  # the agents' word, as before
     assert not any(t.startswith("rules:") for r in out["results"] for t in r["reasons"])
-    assert out["rules_first"] == {"mode": "shadow", "settled_gtin": 0, "settled_text": 1, "unclear": 1,
+    assert out["rules_first"] == {"mode": "shadow", "settled_gtin": 0, "settled_text": 1, "unclear": 1, "settled_text_own_domain": 1, "settled_text_stated_brand": 0, "settled_gtin_cores_differ": 0,
                                   "agents_on_settled": {"confirmed": 0, "likely": 0, "not_shown": 1}}
 
 
@@ -289,7 +289,7 @@ def test_a_vetoed_pair_stays_vetoed_and_is_not_counted(monkeypatch):
     out = run(judge(), [VETOED])
     assert out["results"][0]["verdict"] == "not_shown"
     assert "veto:brand" in out["results"][0]["reasons"]
-    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 0, "unclear": 0}
+    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 0, "unclear": 0, "settled_text_own_domain": 0, "settled_text_stated_brand": 0, "settled_gtin_cores_differ": 0}
 
 
 def test_a_settle_that_raises_leaves_the_pair_unclear(monkeypatch):
@@ -297,7 +297,7 @@ def test_a_settle_that_raises_leaves_the_pair_unclear(monkeypatch):
 
     def boom(_view):
         raise RuntimeError("zq")
-    monkeypatch.setattr(rf, "settle", boom)
+    monkeypatch.setattr(rf, "explain", boom)
     m, s = FakeAgent(), FakeAgent()
     out = run(judge(m, s), [SETTLES])
     assert m.calls == [S]
@@ -316,7 +316,7 @@ def test_the_log_line_carries_the_counts_and_no_text(monkeypatch):
     monkeypatch.setenv(rf.MODE_ENV, "only")
     out = run(judge(), [SETTLES, UNCLEAR])
     line = rj.log_call(request_id="r1", mode_="shadow", run=out, models={}, stages_ms={})
-    assert line["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 1}
+    assert line["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 1, "settled_text_own_domain": 1, "settled_text_stated_brand": 0, "settled_gtin_cores_differ": 0}
     assert line["by_reason"]["rules:unclear"] == 1
     text = str(line)
     assert "Glow" not in text and "zqalpha" not in text
@@ -330,3 +330,35 @@ def test_the_log_line_has_no_rules_first_when_off():
 def test_the_vetoes_and_the_agents_grounding_never_see_the_own_domain_reading():
     a, b = lj.normalise(anchor()), lj.normalise(store())
     assert b.brand == ""  # the store side as the vetoes and _ground read it
+
+
+# --- which reading settled the pair (the counts only) -------------------------------------------------------------
+
+def test_explain_says_own_domain_only_when_that_reading_settled_the_pair():
+    assert rf.explain(rj.rules_view(v())) == ("text", {"own_domain": True})
+    stated = v(b=store(brand="Zq Alpha", host="zq-retailer.invalid"))
+    assert rf.explain(rj.rules_view(stated)) == ("text", {"own_domain": False})
+    # the store's own domain AND a stated brand: the stated brand is read, the domain reading never runs
+    assert rf.explain(rj.rules_view(v(b=store(brand="Zq Alpha")))) == ("text", {"own_domain": False})
+    assert rf.explain(rj.rules_view(v(b=store(host="zq-retailer.invalid")))) == (None, {})
+
+
+def test_explain_says_when_a_barcode_settled_a_pair_whose_cores_differ():
+    differ = v(catalog_anchor("Glow Serum", gtin=GTIN13), store("Something Else Entirely", gtin=GTIN14_SAME))
+    assert rf.explain(rj.rules_view(differ)) == ("gtin", {"cores_differ": True})
+    agree = v(catalog_anchor(gtin=GTIN13), store(gtin=GTIN14_SAME))
+    assert rf.explain(rj.rules_view(agree)) == ("gtin", {"cores_differ": False})
+
+
+def test_the_counts_split_each_settle_by_its_reading(monkeypatch):
+    monkeypatch.setenv(rf.MODE_ENV, "only")
+    pairs = views(catalog_anchor(gtin=GTIN13),
+                  store(),                                                       # own domain
+                  store(brand="Zq Alpha", host="zq-retailer.invalid"),           # stated brand
+                  store("Something Else Entirely", host="zq-other.invalid", gtin=GTIN14_SAME),  # gtin, cores differ
+                  store(host="zq-retailer.invalid", gtin=GTIN14_SAME),           # gtin, cores agree
+                  store(host="zq-retailer.invalid"))                             # unclear
+    out = run(judge(), pairs)
+    assert out["rules_first"] == {"mode": "only", "settled_gtin": 2, "settled_text": 2, "unclear": 1,
+                                  "settled_text_own_domain": 1, "settled_text_stated_brand": 1,
+                                  "settled_gtin_cores_differ": 1}

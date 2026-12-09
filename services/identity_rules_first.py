@@ -43,7 +43,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from services import identity_live_judge as lj
 from services.offer_seller_identity import domain_name_label
@@ -102,24 +102,46 @@ def _brand_from_own_domain(side: Mapping[str, Any], other: Mapping[str, Any]) ->
     return {**side, "brand": other.get("brand")}
 
 
-def settle(view: Mapping[str, Any]) -> Optional[str]:
-    """KIND_GTIN or KIND_TEXT when the rules alone call the pair the same, else None (unclear). `view` is the view the
-    RULES read (identity_request_judge.rules_view); the caller has already run the vetoes and found none."""
+#: What explain() says of a settled pair, for the counts only (never a verdict):
+#:   own_domain    a text settle whose brand on one side came from THE STORE'S OWN DOMAIN reading (else the brand
+#:                 was stated on both sides);
+#:   cores_differ  a gtin settle whose two ordered title cores are not equal (a mistyped barcode would show here).
+WHY_OWN_DOMAIN = "own_domain"
+WHY_CORES_DIFFER = "cores_differ"
+
+
+def _core(side: Mapping[str, Any], other: Mapping[str, Any]) -> str:
+    """The side's ordered title core, its brand words blanked by its own stated brand or, when it states none, the
+    other side's (a door listing names no brand field but often leads its title with the brand). For a count only."""
+    brand = side.get("brand") if canonical_brand(side.get("brand")) else other.get("brand")
+    return lj.normalise({**side, "brand": brand}).core
+
+
+def explain(view: Mapping[str, Any]) -> Tuple[Optional[str], Dict[str, bool]]:
+    """(kind, why): settle()'s kind and, for a settled pair, which reading settled it (WHY_* flags)."""
     a, b = view.get("a"), view.get("b")
     if not isinstance(a, Mapping) or not isinstance(b, Mapping):
-        return None
+        return None, {}
     gtins = view.get("gtins") if isinstance(view.get("gtins"), Mapping) else {}
     ga, gb = _gtin(gtins.get("a")), _gtin(gtins.get("b"))
     if ga and gb and ga == gb:
-        return KIND_GTIN
-    ra = lj.normalise(_brand_from_own_domain(a, b))
-    rb = lj.normalise(_brand_from_own_domain(b, a))
+        return KIND_GTIN, {WHY_CORES_DIFFER: _core(a, b) != _core(b, a)}
+    a2, b2 = _brand_from_own_domain(a, b), _brand_from_own_domain(b, a)
+    ra, rb = lj.normalise(a2), lj.normalise(b2)
     same = (bool(ra.brand) and ra.brand == rb.brand
             and bool(ra.core) and ra.core == rb.core
             and ra.size == rb.size
             and ra.shade == rb.shade
             and ra.conflicts == rb.conflicts)
-    return KIND_TEXT if same else None
+    if not same:
+        return None, {}
+    return KIND_TEXT, {WHY_OWN_DOMAIN: a2 is not a or b2 is not b}
+
+
+def settle(view: Mapping[str, Any]) -> Optional[str]:
+    """KIND_GTIN or KIND_TEXT when the rules alone call the pair the same, else None (unclear). `view` is the view the
+    RULES read (identity_request_judge.rules_view); the caller has already run the vetoes and found none."""
+    return explain(view)[0]
 
 
 def reason(kind: str) -> str:
