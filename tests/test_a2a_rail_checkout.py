@@ -5473,3 +5473,76 @@ def test_a_bare_value_after_another_entry_is_unusable_and_logged(monkeypatch, ca
         assert worker.checkout_ceiling({"currency": "USD", "our_price_minor": 10000, "quantity": 1})[0] == (
             10000 + 1500 + 1000)
     assert any("not CUR:value entries" in r.getMessage() for r in caplog.records)
+
+
+# ── a checkout RESULT's total in S1's flat-total reading (checkout_amounts.stated_usd_total_minor) ──
+def _s1_result(total, currency):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": total, "errors": [], "order_id": "#1042", "cardLast4": "3478", "duration_ms": 41000}
+    if currency is not None:
+        data["currency"] = currency
+    return _task(_card("checkout.result", data))
+
+
+async def test_a_flat_total_with_its_own_usd_completes_at_that_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["state"], row["final_total_minor"], row["merchant_order_id"]) == ("completed", 2198, "1042")
+
+
+@pytest.mark.parametrize("total,currency,shape", [
+    ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
+])
+async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
+    pid = await _placing()
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
+    assert outcome == "checkout_total_unverified"
+    row = await _row(pid)
+    assert (row["state"], row["final_total_minor"], row["last_error_code"]) == ("paying", None, "checkout_total_unverified")
+    lines = [r.getMessage() for r in caplog.records if "checkout total unverified" in r.getMessage()]
+    assert len(lines) == 1 and f"total_shape={shape} " in lines[0]
+    assert "2198" not in lines[0] and "21.98" not in lines[0]
+
+
+@pytest.mark.parametrize("total,currency,minor", [
+    ("21.98", "USD", 2198), ("21.98", "usd", 2198), (21.98, "USD", 2198), ("0.50", "USD", 50),
+])
+def test_a_bare_two_decimal_total_reads_only_beside_the_answers_own_usd(total, currency, minor):
+    assert amounts.stated_usd_total_minor(total, currency) == minor
+
+
+@pytest.mark.parametrize("total,currency", [
+    ("21.98", None), ("21.98", "CAD"), ("21.98", "Usd"), ("21.98", " USD"), (2198, "USD"), (21, "USD"),
+    (True, "USD"), ("21.9", "USD"), ("21", "USD"), ("$21.98", "USD"), ("-21.98", "USD"), (-21.98, "USD"),
+    (21.985, "USD"), ("21.98 ", "USD"), ("021.98", "USD"), ("1,021.98", "USD"), (None, "USD"), ({"v": "21.98"}, "USD"),
+])
+def test_anything_else_is_not_read_as_a_stated_usd_total(total, currency):
+    assert amounts.stated_usd_total_minor(total, currency) is None
+
+
+def test_value_shape_masks_every_digit_and_keeps_only_marks():
+    assert worker.value_shape("21.98") == "99.99"
+    assert worker.value_shape("$21.98 USD") == "$99.99 USD"
+    assert worker.value_shape(21.98) == "99.99" and worker.value_shape(2198) == "9999"
+    assert worker.value_shape(None) == "-" and worker.value_shape(True) == "bool"
+    assert worker.value_shape({"amount": 1}) == "dict" and worker.value_shape("€21,98") == "?99,99"
+    assert worker.value_shape("9" * 30) == "9" * worker.VALUE_SHAPE_MAX + "+"
+
+
+def test_the_measured_prod_result_total_reads():
+    # The provider's prod checkout.result (2026-12-09): total "USD $21.98" beside currency "USD".
+    assert worker.checkout_total_minor("USD $21.98", "USD") == 2198
+    assert worker.checkout_total_minor("USD $1,021.98", "USD") == 102198
+    for other in ("USD  $21.98", "USD$ 21.98", "CAD $21.98", "USD $21.98 USD x", "USD €21.98"):
+        assert worker.checkout_total_minor(other, "USD") is None, other
+    assert worker.checkout_total_minor("USD $21.98", "CAD") is None
+
+
+async def test_the_measured_prod_result_completes_at_its_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")

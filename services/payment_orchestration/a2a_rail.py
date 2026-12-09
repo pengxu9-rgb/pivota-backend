@@ -1392,7 +1392,10 @@ class A2ARailClient:
     def _done(self, result: A2AResult, component: str, action: str, started: float) -> A2AResult:
         result.may_write = (component, action) not in READ_ONLY_ACTIONS
         result.elapsed_s = round(self._clock() - started, 3)
-        logger.info(
+        # WARNING, not INFO: prod drops module-logger INFO (no handler below the root's WARNING), and this line is the
+        # only per-call record of a rail call (no body is ever logged, rule 5). The 12-08 prod test order failed with
+        # no such line to hand the provider. It carries names, a status and a time only.
+        logger.warning(
             "a2a_rail: action=%s#%s kind=%s cards=%s http_status=%s stripped=%s elapsed_s=%s",
             component, action, result.kind, ",".join(c.component for c in result.cards[:8]),
             result.http_status, result.credential_fields_stripped, result.elapsed_s,

@@ -262,6 +262,18 @@ async def test_logs_never_carry_the_credential_member_or_key(caplog):
     assert "credential field" in text
 
 
+async def test_every_call_leaves_one_action_line_at_a_level_prod_keeps(caplog):
+    # Prod keeps WARNING and above from module loggers; INFO is dropped. The action line is the one per-call record.
+    caplog.set_level(logging.DEBUG, logger=a2a.__name__)
+    await _send(_client(_Rail(EMAIL_QUESTION)), "payment.method-add", "submit")
+    lines = [r for r in caplog.records if r.name == a2a.__name__ and r.getMessage().startswith("a2a_rail: action=")]
+    assert len(lines) == 1
+    assert lines[0].levelno == logging.WARNING
+    msg = lines[0].getMessage()
+    assert "action=payment.method-add#submit" in msg and "kind=unexpected_text" in msg and "elapsed_s=" in msg
+    assert "email" not in msg.lower()
+
+
 # ── classification ───────────────────────────────────────────────────────────────────────────
 
 

@@ -308,6 +308,24 @@ def _amount(value: Any, ceiling: int, nullable: bool = False, capped: bool = Tru
     return minor
 
 
+def stated_usd_total_minor(total: Any, currency: Any) -> Optional[int]:
+    """A checkout RESULT's total in cents when it is S1's flat-total reading (rule 2): `currency` is exactly "USD"
+    (or "usd") and `total` is a decimal string with exactly two fraction digits ("21.98") or a JSON float with at
+    most two decimals. Else None. A JSON integer is NOT read here (unlike the confirm card, where reading cents as
+    dollars only refuses more): a final total is stored, so an amount that could be cents or dollars is never
+    guessed. The result reader's own marked spellings ("$21.98") stay in a2a_rail_worker.checkout_total_minor."""
+    if not isinstance(currency, str) or currency not in _USD:
+        return None
+    if isinstance(total, bool) or isinstance(total, int):
+        return None
+    if not isinstance(total, (str, float)):
+        return None
+    try:
+        return _amount(total, 0, capped=False)
+    except _Refused:
+        return None
+
+
 def _quantity(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise _Refused("a quantity that is not a whole number of at least 1")
