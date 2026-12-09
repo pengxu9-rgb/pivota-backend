@@ -2145,10 +2145,12 @@ _CHECKOUT_NOT_SUBMITTED = frozenset({"captcha-failed", "form-error", "pay-disabl
 #: Result statuses that leave the submission unknown: held for a human, never retried.
 _CHECKOUT_UNKNOWN = {"timeout": CHECKOUT_UNKNOWN_TIMEOUT, "script-error": CHECKOUT_UNKNOWN_SCRIPT_ERROR}
 _FIELD_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")
-#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD". A currency mark is
-#: required (a bare number says nothing about its currency).
+#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD", and "USD $21.98" (MEASURED: the
+#: provider's prod checkout.result, 2026-12-09, `total` "USD $21.98" beside `currency` "USD"). A currency mark is
+#: required (a bare number says nothing about its currency; one beside its own `currency` is S1, read in
+#: checkout_amounts.stated_usd_total_minor).
 _USD_TOTAL_RE = re.compile(
-    r"^(?P<pre>US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
+    r"^(?P<pre>USD \$|US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
 
 
 #: The marks that name ONE currency, for the A2A markets other than the US (a2a_markets.MARKETS): its ISO code,

@@ -5530,3 +5530,19 @@ def test_value_shape_masks_every_digit_and_keeps_only_marks():
     assert worker.value_shape(None) == "-" and worker.value_shape(True) == "bool"
     assert worker.value_shape({"amount": 1}) == "dict" and worker.value_shape("€21,98") == "?99,99"
     assert worker.value_shape("9" * 30) == "9" * worker.VALUE_SHAPE_MAX + "+"
+
+
+def test_the_measured_prod_result_total_reads():
+    # The provider's prod checkout.result (2026-12-09): total "USD $21.98" beside currency "USD".
+    assert worker.checkout_total_minor("USD $21.98", "USD") == 2198
+    assert worker.checkout_total_minor("USD $1,021.98", "USD") == 102198
+    for other in ("USD  $21.98", "USD$ 21.98", "CAD $21.98", "USD $21.98 USD x", "USD €21.98"):
+        assert worker.checkout_total_minor(other, "USD") is None, other
+    assert worker.checkout_total_minor("USD $21.98", "CAD") is None
+
+
+async def test_the_measured_prod_result_completes_at_its_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")
