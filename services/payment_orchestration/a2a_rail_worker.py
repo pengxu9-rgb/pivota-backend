@@ -2367,6 +2367,33 @@ def checkout_ceiling(row: Mapping[str, Any]) -> Tuple[int, str]:
     return ceiling, CEILING_SOURCE_ALLOWANCE_V1
 
 
+def allowance_parts(row: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+    """The parts of an `allowance_v1` ceiling, for the buyer page: items, the tax allowance and the shipping
+    allowance, in minor units. Recomputed by `checkout_ceiling`'s own rule with today's allowance envs and given
+    ONLY when the three add up to the stored `quoted_total_minor` exactly (an env changed since the ceiling was
+    built, or any part unreadable: None, and the page shows the maximum alone). Never raises; reads no cap."""
+    try:
+        if row.get("ceiling_source") != CEILING_SOURCE_ALLOWANCE_V1:
+            return None
+        quoted, price, quantity = row.get("quoted_total_minor"), row.get("our_price_minor"), row.get("quantity")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (quoted, price, quantity)):
+            return None
+        currency = str(row.get("currency") or "").upper()
+        bps = _allowance(A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, currency, CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT,
+                         low=0, high=10000)
+        shipping = _allowance(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, currency,
+                              CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT, low=0, high=100_000)
+        if bps is None or shipping is None:
+            return None
+        items = price * quantity
+        tax = -(-items * bps // 10000)
+        if items + tax + shipping != quoted:
+            return None
+        return {"items_minor": items, "tax_allowance_minor": tax, "shipping_allowance_minor": shipping}
+    except Exception:  # a display aid: never a reason for the view to fail
+        return None
+
+
 def checkout_order_id(purchase_id: str) -> str:
     """Pivota's order reference for a checkout-path purchase (the token's `external_transaction_id`):
     deterministic from the purchase id. A dot every 8 characters of the id's hex, so no run of digits
@@ -3004,10 +3031,36 @@ def answer_is_confirmed_decline(data: Mapping[str, Any], row: Optional[Mapping[s
     return _raw_order_id_absent(data)
 
 
+def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[int]:
+    """One amount of the result (subtotal, shipping_fee, tax) read as its total is: a marked USD spelling, or a
+    bare two-decimal amount beside the answer's own `currency` "USD". None if unreadable."""
+    minor = checkout_total_minor(value, row_currency) if isinstance(value, str) else None
+    if minor is None and str(row_currency or "").upper() == "USD":
+        minor = checkout_amounts.stated_usd_total_minor(value, data_currency)
+    return minor
+
+
+def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
+    """(shipping, tax) of a completed checkout's result, in minor units, kept ONLY when they reconcile:
+    subtotal + shipping_fee + tax == the verified total exactly. A `tax` of null (MEASURED, 2026-12-09) or absent
+    reads as no tax only inside that check. Anything unreadable, negative, or not adding up: None, and nothing is
+    stored (the order still completes on its total; these are what the buyer page shows, never a check)."""
+    subtotal = _result_part(data.get("subtotal"), data.get("currency"), row_currency)
+    shipping = _result_part(data.get("shipping_fee"), data.get("currency"), row_currency)
+    raw_tax = data.get("tax")
+    tax = 0 if raw_tax is None else _result_part(raw_tax, data.get("currency"), row_currency)
+    if subtotal is None or shipping is None or tax is None:
+        return None
+    if subtotal + shipping + tax != total:
+        return None
+    return shipping, tax
+
+
 async def _checkout_result(s: _Step, card: Any) -> str:
     """The merchant's answer, as the provider reports it. Only `payment-reached` with an order id completes.
-    Fields this does not read (subtotal, shipping_fee, tax, errors, duration_ms, card_last4) are ignored and
-    never stored."""
+    On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
+    and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
+    duration_ms, card_last4) are ignored and never stored."""
     data = card.data
     if data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
@@ -3062,16 +3115,18 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
+        parts = checkout_result_parts(data, total, s.row.get("currency"))
+        kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 merchant_order_id=None if withheld is not None else order_id, final_total_minor=total,
-                last_error_code=code)
+                last_error_code=code, **kept)
         except ValueError:
             # An order reference we will not store. The order is in: completed, without it, and said so.
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
-                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID)
+                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
         return await _settled(s, moved, "completed")
     if status in _CHECKOUT_NOT_SUBMITTED:
         if data.get("success") is not False:
