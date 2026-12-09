@@ -46,6 +46,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -174,8 +175,8 @@ _HANDOFF_ROWS_SQL = """
            c.click_count AS referral_click_count, c.last_click_at AS referral_last_click_at,
            c.surface AS referral_surface,
            e.edge_id, e.converted_at AS edge_converted_at, e.created_at AS edge_created_at,
-           e.currency AS edge_currency, e.gross_attributed_gmv_cents AS edge_gross_minor,
-           e.refund_amount_cents AS edge_refund_minor,
+           e.currency AS edge_currency, e.gross_attributed_gmv_cents AS edge_gross_cents,
+           e.refund_amount_cents AS edge_refund_cents,
            CASE WHEN e.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS edge_rail_sourced
       FROM surface_click_events h
       LEFT JOIN surface_click_events c
@@ -237,6 +238,26 @@ def card_network_bucket(network: Any, card_is_current: Any) -> Tuple[str, Option
     if bucket:
         return bucket, None
     return NETWORK_OTHER, code
+
+
+def edge_cents_to_minor(cents: Any, currency: Any) -> Optional[int]:
+    """An edge's `gross_attributed_gmv_cents` / `refund_amount_cents` in the currency's real minor units.
+
+    The edge columns hold the store total x 100 whatever the currency: the Shopify and WooCommerce writers
+    multiply by 100 (commerce_attribution_service.shopify_order_total_to_cents,
+    woocommerce_conversion_poller), and every reader divides by 100 (outcome_aggregation_service). For a
+    two-decimal currency that IS minor units; for a zero-decimal one (JPY, KRW) it is 100x the minor
+    amount, so it goes through utils.money. (Rail-written edges, which store real minor units, are not read
+    as hand-off money here: they are rail_sale_excluded.)"""
+    if cents is None or isinstance(cents, bool):
+        return None
+    try:
+        major = Decimal(int(cents)) / Decimal(100)
+    except (TypeError, ValueError):
+        return None
+    from utils.money import to_minor_units
+
+    return to_minor_units(major, currency)
 
 
 def currency_code(value: Any) -> str:
@@ -502,8 +523,9 @@ def tally_handoff_rows(tally: _Tally, rows: Iterable[Mapping[str, Any]]) -> None
             continue
         seen_edges.add(edge_id)
         _bump(buckets, "store_confirmed")
-        _bump_money(buckets, row.get("edge_currency"), row.get("edge_gross_minor"))
-        refund = row.get("edge_refund_minor")
+        _bump_money(buckets, row.get("edge_currency"), edge_cents_to_minor(row.get("edge_gross_cents"),
+                                                                        row.get("edge_currency")))
+        refund = edge_cents_to_minor(row.get("edge_refund_cents"), row.get("edge_currency"))
         if refund:
             _bump_money(buckets, row.get("edge_currency"), refund, key="refunded")
 

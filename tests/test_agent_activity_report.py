@@ -163,6 +163,13 @@ def test_a_rail_this_module_does_not_read_is_shown_started_never_dropped():
     assert tally.test["other_rails"] == {"newrail": {"started": 1, "status": "not_read"}}
 
 
+@pytest.mark.parametrize("cents,currency,minor", [
+    (2500, "USD", 2500), (300000, "JPY", 3000), (12345, "KRW", 123), (999, None, 999), (None, "USD", None),
+    (True, "USD", None), ("x", "USD", None)])
+def test_edge_amounts_are_the_total_times_100_and_come_out_in_real_minor_units(cents, currency, minor):
+    assert report.edge_cents_to_minor(cents, currency) == minor
+
+
 # ── the window ───────────────────────────────────────────────────────────────────────────────
 
 
