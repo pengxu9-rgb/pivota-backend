@@ -307,13 +307,21 @@ async def test_a_brand_scoped_exclusion_at_checkout_reads_the_items_brand(sx_db)
 
 
 async def test_a_brand_that_cannot_be_read_is_a_check_that_cannot_be_read(sx_db):
+    """With the items' brand unread, a BRAND-SCOPED record covering the seller decides nothing from the snapshot (it
+    may name another brand): 503, never 409. A wildcard-brand record still refuses, brand or no brand."""
     await _exclude(brand="brand alpha")
     assert not (await sx.require_seller_not_excluded(domain=OTHER, brands=_down, surface="t")).excluded  # never asked
     await sx.current_snapshot()
-    with pytest.raises(sx.SellerRefused) as refused:  # the snapshot holds this seller, and no brand rules it out
+    with pytest.raises(sx.SellerRefused) as refused:
         await sx.require_seller_not_excluded(domain=DOMAIN, brands=_down, surface="t")
-    assert refused.value.code == "seller_excluded"
-    assert sx.COUNTS["checkout_snapshot_fallback"] == 1
+    assert (refused.value.code, refused.value.status) == ("seller_check_unavailable", 503)
+    assert sx.COUNTS["checkout_unavailable"] == 1 and sx.COUNTS["checkout_snapshot_fallback"] == 0
+    await _exclude()  # and now a wildcard-brand record beside it
+    sx.reset_state()
+    await sx.current_snapshot()
+    with pytest.raises(sx.SellerRefused) as refused:
+        await sx.require_seller_not_excluded(domain=DOMAIN, brands=_down, surface="t")
+    assert refused.value.code == "seller_excluded" and sx.COUNTS["checkout_snapshot_fallback"] == 1
     sx.reset_state()
     with pytest.MonkeyPatch.context() as m:
         m.setattr(sx, "load_snapshot", _down)
@@ -1034,43 +1042,101 @@ async def test_choke6_new_links_carry_the_seller(sx_db, monkeypatch, switch):
 
 
 @pytest.mark.parametrize("gate", ["_refuse_if_merchant_disabled", "_eligibility"])
-async def test_choke7_each_reap_gate_refuses_an_excluded_seller(sx_db, monkeypatch, gate):
+async def test_choke7_the_merchant_gates_never_read_the_seller(sx_db, monkeypatch, gate):
+    """The merchant directory calls `_refuse_if_merchant_disabled` once per (domain, market): no live read, no
+    checkout counter and no seller refusal happen there. The lanes check the seller themselves, after their
+    no-oracle gates (the next test)."""
     import routes.agent_commerce_reap as reap
     import services.reap_agentic_purchase as svc
 
     await _exclude()
+    asked = AsyncMock(side_effect=AssertionError("a merchant gate read the seller"))
+    monkeypatch.setattr(sx, "checkout_verdict", asked)
+    if gate == "_eligibility":
+        with pytest.raises(svc.PurchaseRefused) as refused:
+            await reap._eligibility(merchant_domain=DOMAIN, market_country="US", product_key="pk", variant_key=None)
+        assert refused.value.reason == "merchant_not_eligible"
+    else:
+        await reap._refuse_if_merchant_disabled(merchant_domain=DOMAIN, market_country="US")  # no operator row
+    asked.assert_not_called()
+    assert not [k for k in sx.COUNTS if k.startswith("checkout_")]
 
-    async def _gate(domain):
-        kw = {"product_key": "pk", "variant_key": None} if gate == "_eligibility" else {}
-        return await getattr(reap, gate)(merchant_domain=domain, market_country="US", **kw)
 
+async def test_choke7_the_reap_seller_check_answers_409_and_503(sx_db, monkeypatch):
+    import routes.agent_commerce_reap as reap
+    import services.reap_agentic_purchase as svc
+
+    await _exclude()
     with pytest.raises(svc.PurchaseRefused) as refused:
-        await _gate(DOMAIN)
-    assert refused.value.reason == "seller_excluded"
+        await reap._refuse_if_seller_excluded(merchant_domain=DOMAIN, market_country="US")
     body = reap._refused(refused.value)
     assert body.status_code == 409 and json.loads(body.body) == {"error": "seller_excluded"}
-    monkeypatch.setattr(reap, "database", SimpleNamespace(fetch_all=AsyncMock(side_effect=RuntimeError("past it"))))
-    with pytest.raises(RuntimeError, match="past it"):
-        await _gate(OTHER)
+    await reap._refuse_if_seller_excluded(merchant_domain=OTHER, market_country="US")
     monkeypatch.setattr(sx, "_checkout_live_record", _down)
     sx.reset_state()
     monkeypatch.setattr(sx, "load_snapshot", _down)
     with pytest.raises(svc.PurchaseRefused) as refused:
-        await _gate(OTHER)
+        await reap._refuse_if_seller_excluded(merchant_domain=OTHER, market_country="US")
     body = reap._refused(refused.value)
     assert body.status_code == 503 and json.loads(body.body) == {"error": "seller_check_unavailable"}
 
 
-def test_choke7_every_purchase_lane_checks_the_seller_again_once_the_product_is_known():
-    """create's cart-link branch, prepare, resume (routes/agent_commerce_reap) and the A2A purchase: the call with
-    `product_key=` comes after the key is resolved and before the catalog read that prices the item."""
-    for relpath, want in (("routes/agent_commerce_reap.py", 3), ("routes/agent_commerce_purchases.py", 1)):
-        source = (REPO / relpath).read_text("utf-8")
-        calls = [m.start() for m in re.finditer(r"_refuse_if_seller_excluded\(\s*merchant_domain=\w+, "
-                                                r"market_country=\w+, product_key=product", source)]
-        # _eligibility's own call is the variant lane's (product_key is always known there).
-        calls = [c for c in calls if "_resolved_product_key(None, product_url" in source[max(0, c - 700):c]]
-        assert len(calls) == want, relpath
+def _called_names(node) -> set:
+    import ast
+
+    out = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            f = sub.func
+            out.add(f.id if isinstance(f, ast.Name) else getattr(f, "attr", None))
+    return out
+
+
+_LANES = {
+    "routes/agent_commerce_reap.py": ("start_reap_purchase", "prepare_reap_purchase_selection",
+                                      "_validate_resume_selection"),
+    "routes/agent_commerce_purchases.py": ("_open_a2a_purchase",),
+}
+_NO_ORACLE_GATES = {"is_cart_link_eligible", "_eligibility"}
+_PARTNER_GATE = "_refuse_unless_partner_agent_may_run"
+_CATALOG_READS = {"_load_cart_link_item", "_load_catalog_row"}
+
+
+def test_choke7_every_purchase_lane_checks_the_seller_after_its_no_oracle_gates():
+    """create (both lanes), prepare, resume (both lanes) and the A2A purchase: in each block that checks the seller
+    (with `product_key=`), an earlier statement passed the lane's no-oracle merchant gate (the Tier B verdict, or the
+    variant allowlist), no partner-agent gate comes later in that block, and the catalog read that prices the item
+    comes later. So an agent that may not run at a merchant never learns the seller's exclusion status."""
+    import ast
+
+    found = {}
+    for relpath, names in _LANES.items():
+        tree = ast.parse((REPO / relpath).read_text("utf-8"))
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for name in names:
+            count = 0
+            for block in ast.walk(funcs[name]):
+                for field in ("body", "orelse", "finalbody"):
+                    stmts = getattr(block, field, None)
+                    if not isinstance(stmts, list):
+                        continue
+                    for i, stmt in enumerate(stmts):
+                        if not isinstance(stmt, (ast.Expr, ast.Assign)) or "_refuse_if_seller_excluded" not in \
+                                _called_names(stmt):
+                            continue
+                        count += 1
+                        before = set().union(*(_called_names(s) for s in stmts[:i])) if i else set()
+                        after = set().union(*(_called_names(s) for s in stmts[i + 1:])) if stmts[i + 1:] else set()
+                        assert before & _NO_ORACLE_GATES, (relpath, name, stmt.lineno)
+                        assert _PARTNER_GATE not in after, (relpath, name, stmt.lineno)
+                        assert not before & _CATALOG_READS, (relpath, name, stmt.lineno)
+            found[name] = count
+    assert found == {"start_reap_purchase": 2, "prepare_reap_purchase_selection": 1,
+                     "_validate_resume_selection": 2, "_open_a2a_purchase": 1}
+    for name in ("_refuse_if_merchant_disabled", "_eligibility"):
+        tree = ast.parse((REPO / "routes/agent_commerce_reap.py").read_text("utf-8"))
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+        assert "_refuse_if_seller_excluded" not in _called_names(fn), name
 
 
 async def test_choke7_a_brand_scoped_exclusion_refuses_only_that_brands_product(sx_db, monkeypatch):
@@ -1584,3 +1650,184 @@ async def test_choke7_agent_v1_payments(sx_db, monkeypatch):
         await _call(MERCHANT, context=outside)
     assert scope.value.status_code == 403
     await _assert_checkout_route(_call, monkeypatch)
+
+
+# ── the workers read live only (controller review of 061c5fa4f, blockers 1 and 2) ─────────────────────────────────
+
+
+class _A2AStep:
+    """What the A2A rail's seller stops read of a claimed purchase, and its lease release."""
+
+    def __init__(self, domain, product_key):
+        self.row = {"id": "pp1", "merchant_domain": domain, "currency": "USD", "product_key": product_key}
+        self.id, self.worker, self.released = "pp1", "w1", []
+
+    async def release(self, after, code):
+        self.released.append(code)
+
+
+def _reap_worker(monkeypatch):
+    import services.reap_agentic_purchase as svc
+
+    moved, released = [], []
+
+    async def _move(row, worker_id, from_states, to_state, **fields):
+        moved.append((to_state, fields))
+        return "moved"
+
+    async def _release(row, worker_id, **kw):
+        released.append(kw)
+        return "released"
+
+    async def _ours(row, worker_id):
+        return row
+
+    monkeypatch.setattr(svc, "_still_ours", _ours)
+    monkeypatch.setattr(svc, "_has_price_picture", lambda _r: False)
+    monkeypatch.setattr(svc, "_move", _move)
+    monkeypatch.setattr(svc, "_release", _release)
+    monkeypatch.setattr(svc.ledger, "get_active_enrollment", AsyncMock(side_effect=_PastTheCheck))
+    return svc, moved, released
+
+
+def _a2a_worker(monkeypatch):
+    import services.payment_orchestration.a2a_rail_worker as rail
+
+    ended = []
+
+    async def _transition(*a, **k):
+        ended.append(("transition", k.get("to_state")))
+
+    async def _token_failed(s, from_state, code, **k):
+        ended.append(("failed", code))
+        return "failed"
+
+    monkeypatch.setattr(rail.ledger, "transition_as_holder", _transition)
+    monkeypatch.setattr(rail, "_token_failed", _token_failed)
+    monkeypatch.setattr(rail, "_run_condition_unmet", AsyncMock(side_effect=_PastTheCheck))
+    return rail, ended
+
+
+async def _hung(*_a, **_k):
+    await asyncio.sleep(30)
+
+
+async def _catalog_key(monkeypatch, brand):
+    await p1.plant_catalog(monkeypatch, DOMAIN, brand, 1)
+    return await database.fetch_val("SELECT product_key FROM catalog_products WHERE merchant_id LIKE :a",
+                                    {"a": f"%{RUN}%"})
+
+
+async def test_a_worker_timeout_with_a_snapshot_and_another_brands_record_holds_the_purchase(sx_db, monkeypatch):
+    """(i) The live read times out, a usable snapshot holds a record for ANOTHER brand of this seller: both workers
+    are held SELLER_CHECK_UNAVAILABLE (the row stays in quoting / awaiting_authorization), never refused or failed."""
+    await _exclude(brand="brand alpha")
+    key = await _catalog_key(monkeypatch, OTHER_BRAND)
+    await sx.current_snapshot()
+    monkeypatch.setattr(sx, "_checkout_live_record", _hung)
+    monkeypatch.setattr(sx, "WORKER_LIVE_READ_TIMEOUT_SECONDS", 0.05)
+
+    svc, moved, released = _reap_worker(monkeypatch)
+    row = {"id": "r1", "state": "quoting", "merchant_domain": DOMAIN, "market_country": "US",
+           "product_key": key, "buyer_ref": "b1", "attempts": 0}
+    assert await svc._step_quoting(row, "w1") == "released"
+    assert released == [{"error_code": "seller_check_unavailable"}] and moved == []
+
+    rail, ended = _a2a_worker(monkeypatch)
+    for stop in (rail._run_condition_refusal, rail._run_condition_at_relay):
+        step = _A2AStep(DOMAIN, key)
+        assert await stop(step) == "seller_check_unavailable"
+        assert step.released == ["seller_check_unavailable"]
+    assert ended == []
+    assert sx.COUNTS["checkout_snapshot_fallback"] == 0 and sx.COUNTS["checkout_unavailable"] == 3
+
+
+async def test_a_worker_never_pays_from_a_snapshot_older_than_the_exclusion(sx_db, monkeypatch):
+    """(ii) The snapshot loaded before the exclusion was made, and the live read fails: a request would go on from
+    that copy (its fallback), a worker is held SELLER_CHECK_UNAVAILABLE and never reaches the send."""
+    await sx.current_snapshot()  # no record yet
+    await _exclude()
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    request = await sx.require_seller_not_excluded(domain=DOMAIN, surface="t")
+    assert (request.excluded, request.source) == (False, "snapshot_fallback")
+
+    svc, moved, released = _reap_worker(monkeypatch)
+    row = {"id": "r1", "state": "quoting", "merchant_domain": DOMAIN, "market_country": "US",
+           "product_key": None, "buyer_ref": "b1", "attempts": 0}
+    assert await svc._step_quoting(row, "w1") == "released"  # never the enrollment read that leads to the quote
+    assert released == [{"error_code": "seller_check_unavailable"}] and moved == []
+
+    rail, ended = _a2a_worker(monkeypatch)
+    for stop in (rail._run_condition_refusal, rail._run_condition_at_relay):
+        step = _A2AStep(DOMAIN, None)
+        assert await stop(step) == "seller_check_unavailable"  # never _run_condition_unmet, so never the send
+        assert step.released == ["seller_check_unavailable"]
+    assert ended == []
+
+
+async def test_a_worker_waits_past_the_request_bound_for_a_live_answer(sx_db, monkeypatch):
+    """A worker's read gets WORKER_LIVE_READ_TIMEOUT_SECONDS (5 s), not the request's 300 ms: a read slower than
+    the request bound still answers live, and an excluded seller is refused, not held."""
+    assert (sx.WORKER_LIVE_READ_TIMEOUT_SECONDS, sx.LIVE_READ_TIMEOUT_SECONDS) == (5.0, 0.3)
+    await _exclude()
+    real = sx._checkout_live_record
+
+    async def _slow(*a, **k):
+        await asyncio.sleep(sx.LIVE_READ_TIMEOUT_SECONDS + 0.3)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(sx, "_checkout_live_record", _slow)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    with pytest.raises(sx.SellerRefused) as refused:
+        await sx.require_seller_not_excluded(domain=DOMAIN, surface="t", worker=True)
+    assert refused.value.code == "seller_excluded"
+    with pytest.raises(sx.SellerRefused) as refused:
+        await sx.require_seller_not_excluded(domain=DOMAIN, surface="t")
+    assert refused.value.code == "seller_check_unavailable"
+
+
+def test_both_workers_ask_as_workers():
+    for relpath, surface in (("services/payment_orchestration/a2a_rail_worker.py", "a2a_rail"),
+                             ("services/reap_agentic_purchase.py", "reap_worker")):
+        source = (REPO / relpath).read_text("utf-8")
+        call = source[source.index("require_seller_not_excluded("):]
+        call = call[:call.index(")\n") + 1]
+        assert f'surface="{surface}"' in call and "worker=True" in call, relpath
+
+
+# ── display: one filter per list, the unreadable warning rate-limited ────────────────────────────────────────────
+
+
+def test_the_creator_lists_take_one_connected_filter_per_list():
+    """agent_shop_gateway's creator picks and the two top-seller lists: the filter is fetched once, before the
+    per-product helper, and applied there without another wait (never a per-row drop_excluded_cache_rows)."""
+    source = (REPO / "routes/agent_shop_gateway.py").read_text("utf-8")
+    assert not re.search(r"drop_excluded_cache_rows\(\s*\[row\],?\s*surface=\"creator_", source)
+    for var, surface, n in (("_sx_picks", "creator_picks", 1), ("_sx_candidates", "creator_candidates", 2)):
+        fetches = [m.start() for m in re.finditer(rf'{var} = await _seller_exclusion\.connected_filter\('
+                                                    rf'surface="{surface}"\)', source)]
+        assert len(fetches) == n, var
+        for at in fetches:
+            helper = source.index("        async def _fetch_product", at)
+            assert helper - at < 400 and f"if {var} is not None and {var}(" in source[helper:helper + 1800], var
+
+
+def test_an_unreadable_display_check_is_counted_every_time_and_warns_once_a_minute(sx_db, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger=sx.logger.name)
+
+    def _warnings():
+        return [r for r in caplog.records if r.levelno == logging.WARNING and "display_unreadable" in r.getMessage()]
+
+    for _ in range(3):
+        sx._count("display_unreadable", surface="a")
+    sx._count("display_unreadable", surface="b")
+    assert sx.COUNTS["display_unreadable"] == 4 and len(_warnings()) == 2
+    sx._LAST_WARNED[("display_unreadable", "a")] -= sx.UNREADABLE_WARN_EVERY_SECONDS + 1
+    sx._count("display_unreadable", surface="a")
+    assert sx.COUNTS["display_unreadable"] == 5 and len(_warnings()) == 3
+    sx._count("checkout_unavailable", surface="a")
+    sx._count("checkout_unavailable", surface="a")
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING and "checkout_unavailable" in
+                r.getMessage()]) == 2  # the money path is never rate-limited

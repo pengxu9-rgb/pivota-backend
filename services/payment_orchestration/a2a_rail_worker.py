@@ -993,9 +993,10 @@ SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
 
 async def _seller_cause(s: _Step) -> Optional[str]:
     """None when the step may send: SELLER_EXCLUSION off (nothing is read), or no live exclusion covers this seller, for
-    the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the check
-    cannot be read and no last-known-good snapshot decides (services/seller_admission/exclusion_check). Called right
-    before a send, beside the run condition, never on a read or a reconcile."""
+    the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
+    read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
+    slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
+    Called right before a send, beside the run condition, never on a read or a reconcile."""
     from services.seller_admission import exclusion_check as sx
 
     if not sx.seller_exclusion_enabled():
@@ -1006,6 +1007,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
             market=a2a_markets.market_for_currency(s.row.get("currency")),
             brands=sx.catalog_product_brand(s.row.get("product_key")),
             surface="a2a_rail",
+            worker=True,
         )
     except sx.SellerRefused as exc:
         return exc.code

@@ -50,11 +50,17 @@ FAILURE POLICY (decision D5; Amendment 3 item 6; the controller's 2026-11-29 rul
                                        counted (`checkout_snapshot_fallback`). With NO usable snapshot (a cold
                                        start with the database unreachable) that request, and only that request, is
                                        refused as unavailable (`checkout_unavailable`).
+  a worker before a send (A2A rail,    fail CLOSED and live only (`worker=True`): the live read gets
+    the Reap purchase worker)          WORKER_LIVE_READ_TIMEOUT_SECONDS (5 s) and the snapshot NEVER decides, so an
+                                       exclusion made since the copy loaded is never paid. A failed read is
+                                       SELLER_CHECK_UNAVAILABLE: the row is held and asked again next tick, never
+                                       refused or failed for it.
 
 THE BRAND AT CHECKOUT. A brand-scoped record needs the item's brand. A lane that knows its items hands a loader for
 it (`brands`), which is called inside the same bound and only when a live brand-scoped record covers the seller. A
-loader that FAILS is a check that could not be read, so the snapshot decides, and there a seller with any live record
-is refused: its brand cannot be ruled out. An item with genuinely no brand matches only a wildcard-brand record, as
+loader that FAILS, or a live read that times out before calling it, is a check that could not be read: there the
+snapshot's wildcard-brand records still decide, but a brand-scoped record covering the seller makes it
+SELLER_CHECK_UNAVAILABLE (never SELLER_EXCLUDED: the record may name another brand). An item with genuinely no brand matches only a wildcard-brand record, as
 a stored row does (row_keys). A lane that knows no item (the storefront hand-off and referral) checks the seller's
 wildcard records only.
 
@@ -80,7 +86,8 @@ status; `error.code` is CONFLICT for 409 and EXTERNAL_SERVICE_ERROR for 503):
   ACP session complete                           502 acp_order_create_failed, naming the refusal (that service
                                                    wraps every order-create refusal)
   checkout, the check unreadable, a snapshot     as if the check had been read: 409 for a seller the snapshot
-    younger than 15 minutes                      holds; any other seller checks out
+    younger than 15 minutes                      holds; 503 when only the unread brand could decide; any other
+                                                 seller checks out (a worker never uses the snapshot)
   a display point, excluded                      the seller is absent (no card, no offer, no link); a by-id
                                                  product read answers its own not-found (404)
   a display point, the check unreadable          served as today (counted)
@@ -125,8 +132,14 @@ SNAPSHOT_FALLBACK_SECONDS = 15 * 60.0
 #: A failed snapshot refresh is not retried for this long, so a database outage costs one bounded read per window,
 #: not one per request.
 SNAPSHOT_RETRY_SECONDS = 5.0
-#: The bound on every live read (display, redirect and checkout alike).
+#: The bound on every live read on a request (display, redirect and checkout alike).
 LIVE_READ_TIMEOUT_SECONDS = 0.3
+#: A worker's bound (the A2A rail and the Reap purchase worker, `worker=True`): no request waits on it, so it reads
+#: live for up to this long and NEVER decides from the snapshot. A read that fails is SELLER_CHECK_UNAVAILABLE.
+WORKER_LIVE_READ_TIMEOUT_SECONDS = 5.0
+#: A display check that cannot be read is counted every time, but warns at most once per surface in this window.
+UNREADABLE_WARN_EVERY_SECONDS = 60.0
+_RATE_LIMITED_WARNINGS = frozenset({"display_unreadable"})
 #: How long one live answer for one key is reused (display points only; checkout always reads).
 VERDICT_CACHE_SECONDS = 10.0
 _VERDICT_CACHE_MAX = 4096
@@ -154,9 +167,20 @@ def link_fields_enabled() -> bool:
     return seller_exclusion_enabled() or (os.getenv(LINK_FIELDS_ENV) or "").strip().lower() in _ON
 
 
+_LAST_WARNED: Dict[Tuple[str, str], float] = {}
+
+
 def _count(name: str, n: int = 1, **fields: Any) -> None:
     COUNTS[name] += n
     level = logging.INFO if name == "hidden" else logging.WARNING
+    if name in _RATE_LIMITED_WARNINGS:
+        # Every unreadable display check is counted; a per-request WARNING would flood the log during an outage.
+        key, now = (name, str(fields.get("surface"))), time.monotonic()
+        last = _LAST_WARNED.get(key)
+        if last is not None and now - last < UNREADABLE_WARN_EVERY_SECONDS:
+            level = logging.DEBUG
+        else:
+            _LAST_WARNED[key] = now
     logger.log(level, "seller_exclusion.%s n=%s %s", name, n,
                " ".join(f"{k}={v}" for k, v in sorted(fields.items()) if v is not None))
 
@@ -347,10 +371,11 @@ _STATE = _State()
 
 
 def reset_state() -> None:
-    """Test hook: drop the snapshot, the verdict cache and the counters."""
+    """Test hook: drop the snapshot, the verdict cache, the counters and the warning windows."""
     global _STATE
     _STATE = _State()
     COUNTS.clear()
+    _LAST_WARNED.clear()
 
 
 def cached_snapshot() -> Optional[ExclusionSnapshot]:
@@ -759,25 +784,43 @@ async def _checkout_live_record(ref: SellerRef, brands: Optional[BrandLoader], d
     return min(ids) if ids else None
 
 
+def _snapshot_brand_scoped_covers(snap: ExclusionSnapshot, domain_key: Optional[str], mid: Optional[str],
+                                  market: Optional[str]) -> bool:
+    """Whether the snapshot holds a BRAND-SCOPED record covering this seller in this market (by domain, or by the
+    connected-merchant map): one that only the items' brand could rule in or out."""
+    if domain_key is not None and any(
+            r["brand_key"] != WILDCARD_BRAND and r["selling_domain"] == domain_key and _market_covers(r["market"], market)
+            for r in snap.records):
+        return True
+    return any(record_brand != WILDCARD_BRAND and _market_covers(record_market, market)
+               for _rid, record_brand, record_market in snap.merchant_records.get(mid or "", ()))
+
+
 def _snapshot_checkout_record(snap: ExclusionSnapshot, ref: SellerRef, brand_unknown: bool) -> Optional[int]:
-    """The fallback's answer. With the brand unreadable, any live record covering the seller refuses it."""
-    domain_key, mid, brand, _market = ref.key()
-    if brand_unknown:
-        ids = [r["id"] for r in snap.records if domain_key is not None and r["selling_domain"] == domain_key]
-        ids += [entry[0] for entry in snap.merchant_records.get(mid or "", ())]
-        return min(ids) if ids else None
-    candidates = [snapshot_record_for(snap, SellerRef(domain=domain_key, brand=brand), include_connected=False)
-                  if domain_key else None,
-                  snapshot_record_for(snap, SellerRef(merchant_id=mid, brand=brand), include_connected=True)
-                  if mid else None]
+    """The fallback's answer: the lowest record the snapshot says covers this seller, for its brand and market.
+
+    With the items' brand NOT read (`brand_unknown`: a lane handed a loader, and the live read that would have called
+    it failed), a brand-scoped record covering the seller can be neither ruled in nor out, since it may name another
+    brand: SellerRefused(SELLER_CHECK_UNAVAILABLE), never SELLER_EXCLUDED. A wildcard-brand record still decides."""
+    domain_key, mid, brand, market = ref.key()
+    candidates = [snapshot_record_for(snap, SellerRef(domain=domain_key, brand=brand, market=market),
+                                      include_connected=False) if domain_key else None,
+                  snapshot_record_for(snap, SellerRef(merchant_id=mid, brand=brand, market=market),
+                                      include_connected=True) if mid else None]
     ids = [rid for rid in candidates if rid is not None]
-    return min(ids) if ids else None
+    if ids:
+        return min(ids)  # a wildcard-brand record (or one for the brand in hand) refuses whatever the items' brand
+    if brand_unknown and _snapshot_brand_scoped_covers(snap, domain_key, mid, market):
+        raise SellerRefused(SELLER_CHECK_UNAVAILABLE)
+    return None
 
 
 async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[BrandLoader] = None, db: Any = None,
-                           timeout: float = LIVE_READ_TIMEOUT_SECONDS) -> SellerVerdict:
-    """Checkout creation's check: always a live read, bounded by `timeout` with everything it needs inside. Raises
-    SellerRefused(SELLER_CHECK_UNAVAILABLE) only when that fails and no usable snapshot exists."""
+                           timeout: float = LIVE_READ_TIMEOUT_SECONDS,
+                           snapshot_fallback: bool = True) -> SellerVerdict:
+    """Checkout creation's check: always a live read, bounded by `timeout` with everything it needs inside. When that
+    fails, a usable snapshot decides if `snapshot_fallback` (a request: see `_snapshot_checkout_record`); without
+    one, or with `snapshot_fallback` False (a worker), it raises SellerRefused(SELLER_CHECK_UNAVAILABLE)."""
     if not seller_exclusion_enabled():
         return _NOT_EXCLUDED_OFF
     db = _db(db)
@@ -790,12 +833,17 @@ async def checkout_verdict(ref: SellerRef, *, surface: str, brands: Optional[Bra
         rid = await asyncio.wait_for(_own_task(_checkout_live_record(ref, brands, db)), timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - the snapshot decides, else this one request is refused
         snap = _STATE.snapshot
-        if _usable(snap):
+        if snapshot_fallback and _usable(snap):
             assert snap is not None
+            try:
+                rid = _snapshot_checkout_record(snap, ref, brand_unknown=brands is not None)
+            except SellerRefused:
+                _count("checkout_unavailable", surface=surface, error=type(exc).__name__, reason="brand_unread")
+                raise SellerRefused(SELLER_CHECK_UNAVAILABLE) from exc
             _count("checkout_snapshot_fallback", surface=surface, error=type(exc).__name__)
-            rid = _snapshot_checkout_record(snap, ref, brand_unknown=brands is not None)
             return SellerVerdict(rid is not None, rid, "snapshot_fallback")
-        _count("checkout_unavailable", surface=surface, error=type(exc).__name__)
+        _count("checkout_unavailable", surface=surface, error=type(exc).__name__,
+               reason=None if snapshot_fallback else "worker_live_only")
         raise SellerRefused(SELLER_CHECK_UNAVAILABLE) from exc
     return SellerVerdict(rid is not None, rid, "live")
 
@@ -844,11 +892,17 @@ def connected_item_brands(merchant_id: Optional[str], items: Any, *, db: Any = N
 async def require_seller_not_excluded(*, domain: Optional[str] = None, merchant_id: Optional[str] = None,
                                       brand: Optional[str] = None, market: Optional[str] = None,
                                       brands: Optional[BrandLoader] = None,
-                                      surface: str, db: Any = None) -> SellerVerdict:
+                                      surface: str, db: Any = None, worker: bool = False) -> SellerVerdict:
     """Checkout creation: returns the verdict when the seller may be bought from, raises SellerRefused otherwise
-    (SELLER_EXCLUDED, 409; SELLER_CHECK_UNAVAILABLE, 503). A no-op with the switch off."""
-    verdict = await checkout_verdict(SellerRef(domain, merchant_id, brand, market), surface=surface, brands=brands,
-                                     db=db)
+    (SELLER_EXCLUDED, 409; SELLER_CHECK_UNAVAILABLE, 503). A no-op with the switch off.
+
+    `worker=True` (the A2A rail and the Reap purchase worker, right before a send that leads to money): the live read
+    gets WORKER_LIVE_READ_TIMEOUT_SECONDS and the snapshot never decides, so a seller excluded since the copy loaded
+    is never paid, and one slow read never ends a purchase: it is SELLER_CHECK_UNAVAILABLE, and the row is held."""
+    verdict = await checkout_verdict(
+        SellerRef(domain, merchant_id, brand, market), surface=surface, brands=brands, db=db,
+        timeout=WORKER_LIVE_READ_TIMEOUT_SECONDS if worker else LIVE_READ_TIMEOUT_SECONDS,
+        snapshot_fallback=not worker)
     if verdict.excluded:
         _count("checkout_refused", surface=surface, record=verdict.record_id)
         raise SellerRefused(SELLER_EXCLUDED, verdict.record_id)

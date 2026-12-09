@@ -3729,7 +3729,8 @@ async def _preflight(
 
 async def _seller_exclusion_stop(row: Mapping[str, Any], worker_id: str) -> Optional[AdvanceResult]:
     """None when the quoting step may go on; else the refusal (`seller_excluded`) or the release
-    (`seller_check_unavailable`). See `_step_quoting`."""
+    (`seller_check_unavailable`). See `_step_quoting`. A worker's check (`worker=True`): a 5 s live read and never
+    the snapshot, so a failed read releases the row to be asked again and never refuses it."""
     from services.seller_admission import exclusion_check as sx
 
     if not sx.seller_exclusion_enabled():
@@ -3740,6 +3741,7 @@ async def _seller_exclusion_stop(row: Mapping[str, Any], worker_id: str) -> Opti
             market=str(row.get("market_country") or "") or None,
             brands=sx.catalog_product_brand(str(row.get("product_key") or "") or None),
             surface="reap_worker",
+            worker=True,
         )
     except sx.SellerRefused as exc:
         if exc.code == sx.SELLER_CHECK_UNAVAILABLE:

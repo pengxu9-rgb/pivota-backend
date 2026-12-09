@@ -15642,6 +15642,9 @@ async def _handle_find_products_multi_inner(
         pick_products: List[StandardProduct] = []
         seen_keys: set[tuple[str, str]] = set()
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_picks = await _seller_exclusion.connected_filter(surface="creator_picks")
+
         async def _fetch_product_any_merchant(product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15662,7 +15665,8 @@ async def _handle_find_products_multi_inner(
             merchant_id, product_data = _products_cache_row_candidate(row)
             if product_data is None:
                 return None
-            if not await _seller_exclusion.drop_excluded_cache_rows([row], surface="creator_picks"):  # ADR-033 P4
+            if _sx_picks is not None and _sx_picks(merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_picks")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15748,6 +15752,9 @@ async def _handle_find_products_multi_inner(
                 qty = int(item.get("quantity") or 1)
                 popularity[(merchant_id, pid)] += max(qty, 1)
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15769,9 +15776,9 @@ async def _handle_find_products_multi_inner(
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
                 return None
-            if not await _seller_exclusion.drop_excluded_cache_rows(  # ADR-033 P4
-                [row], surface="creator_candidates", merchant_id=merchant_id,
-            ):
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15830,6 +15837,9 @@ async def _handle_find_products_multi_inner(
 
         products: List[StandardProduct] = []
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15851,9 +15861,9 @@ async def _handle_find_products_multi_inner(
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
                 return None
-            if not await _seller_exclusion.drop_excluded_cache_rows(  # ADR-033 P4
-                [row], surface="creator_candidates", merchant_id=merchant_id,
-            ):
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)

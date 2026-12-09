@@ -788,10 +788,12 @@ async def _refuse_if_seller_excluded(
     the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: one bounded live
     read, then the last-known-good snapshot). Nothing is read with SELLER_EXCLUSION off.
 
-    TWICE ON A LANE. At the merchant gate (folded into `_refuse_if_merchant_disabled` and `_eligibility`, so the A2A
-    purchase, the cart-link lane, prepare, resume and the variant lane all pass it), where only a record for every
-    brand can refuse; and again with the `product_key` once it is known, where the product's catalog brand is loaded
-    when a brand-scoped record covers this seller."""
+    ONCE ON A LANE, with the `product_key` known (the product's catalog brand is loaded when a brand-scoped record
+    covers this seller), and AFTER the lane's no-oracle gates: the Tier B verdict and, on create, the partner
+    agent's run condition, which answer only `merchant_not_eligible`. So an agent that may not run at a merchant never
+    learns whether that seller is excluded. Never folded into `_refuse_if_merchant_disabled` or `_eligibility`: the
+    merchant directory calls the first per (domain, market) and must not spend a live read or a checkout counter on
+    it."""
     from services.seller_admission import exclusion_check as sx
 
     try:
@@ -813,10 +815,7 @@ async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: 
     same merchant -- and the gateway's Tier B retry, which fires on the variant lane's refusal,
     made that the likely path rather than a corner. "Off" is a statement about the merchant, not
     about one lane. The same folded match and the same market conjunct as `_eligibility`.
-
-    ADR-033 P4: a person's exclusion of the seller is checked first (`_refuse_if_seller_excluded`).
     """
-    await _refuse_if_seller_excluded(merchant_domain=merchant_domain, market_country=market_country)
     rows = await database.fetch_all(
         _ELIGIBILITY_SQL,
         {
@@ -864,12 +863,7 @@ async def _eligibility(
     an ineligible merchant eligible, and `enabled` is not even read from it: eligibility is a
     property of the merchant in a market, and a per-product exception to that would be a way to
     turn a merchant on without turning it on.
-
-    ADR-033 P4: a person's exclusion of the seller is checked first (`_refuse_if_seller_excluded`).
     """
-    await _refuse_if_seller_excluded(
-        merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
-    )
     rows = await database.fetch_all(
         _ELIGIBILITY_SQL,
         {
@@ -3524,6 +3518,10 @@ async def start_reap_purchase(
                 variant_key=variant_key,
             )
             await _refuse_unless_partner_agent_may_run(merchant_host=merchant_host, agent_id=agent_id)
+            # ADR-033 P4: the seller, after the no-oracle gates (see `_refuse_if_seller_excluded`).
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+            )
             row = await _load_catalog_row(
                 merchant_domain=merchant_domain,
                 storefront_host=merchant_host,
@@ -3718,6 +3716,7 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
     else:
         eligible = await _eligibility(merchant_domain=merchant, market_country=market,
                                       product_key=product, variant_key=variant)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
         facts = await _load_catalog_row(merchant_domain=merchant, storefront_host=host,
             product_key=product, variant_key=variant, market_country=eligible.market_country,
             accept_variant_labels=eligible.accept_variant_labels, also_accept_domains=eligible.also_accept_domains)
