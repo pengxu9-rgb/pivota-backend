@@ -7,6 +7,8 @@ says how each is rendered); this file renders the same statements in this tree w
 them, character for character. It also holds:
 
   * the site list is complete: every literal that carries a P4 fragment is pinned, and no pinned one lost it;
+    the four sites added on 2026-12-09 (agent_api's two /products/resolve catalog reads, the assembler's seed-by-id
+    read, the citable recall lane) were checked against main e6c6ee76f's own literals, which they render to;
   * each fragment is "" with the switch off and names the mark with it on;
   * with the switch on, each driven statement is the flag-off statement plus the mark, and nothing else.
 """
@@ -44,8 +46,8 @@ def test_flag_off_each_changed_literal_is_the_pre_p4_text(relpath):
 
 def test_the_pin_holds_every_changed_literal():
     assert {k: len(v) for k, v in GOLDEN["literals"].items()} == {
-        "routes/agent_shop_gateway.py": 14, "routes/agent_api.py": 4, "services/agent_pdp_view_assembler.py": 3,
-        "services/pivot_query_service.py": 7}
+        "routes/agent_shop_gateway.py": 14, "routes/agent_api.py": 6, "services/agent_pdp_view_assembler.py": 4,
+        "services/pivot_query_service.py": 8}
 
 
 def test_flag_off_each_driven_statement_is_the_pre_p4_text():

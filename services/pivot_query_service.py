@@ -29,7 +29,11 @@ from models.catalog import (
     ProductNode,
     SkuNode,
 )
-from services.seller_admission.exclusion_check import offer_exclusion_clause, sku_has_unmarked_offer_clause
+from services.seller_admission.exclusion_check import (
+    offer_exclusion_clause,
+    product_exclusion_clause,
+    sku_has_unmarked_offer_clause,
+)
 from services.catalog_sync_service import store_catalog_quote_snapshot
 from services.claim_safety import (
     CATEGORY_HAIRCARE,
@@ -2038,7 +2042,7 @@ async def _fetch_citable_canonical_rows(
           {sync_status_clause}
           {merchant_status_clause}
           {suppression_clause}
-          {indexable_clause}
+          {indexable_clause}{product_exclusion_clause("p")}
         ORDER BY rank_score DESC, p.updated_at DESC
         LIMIT :row_limit
         """,

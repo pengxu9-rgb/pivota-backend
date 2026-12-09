@@ -283,7 +283,7 @@ async def fetch_external_seed_by_id(
                ({_is_excluded_exact_retailer_listing('seed.attached_product_key')}
                 OR {_is_exact_only_seed_alias('seed')}) AS exact_retailer_shade_listing
         FROM external_product_seeds seed
-        WHERE id = :seed_id
+        WHERE id = :seed_id{mark_clause("seed")}
         """,
         {"seed_id": seed_id},
     )

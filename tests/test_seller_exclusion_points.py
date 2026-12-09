@@ -1322,3 +1322,265 @@ async def test_recommendations_serve_no_excluded_connected_product(sx_db, monkey
     with pytest.raises(HTTPException) as nf:
         await _ask()
     assert nf.value.status_code == 404
+
+
+# ── the 2026-12-09 review: lanes the first pass missed ───────────────────────────────────────────────────
+
+
+def _route_defaults(fn, **given):
+    """A FastAPI route called directly: every Query(...)/Header(...) default as its plain value, then `given`."""
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    kw = {n: (p.default.default if hasattr(p.default, "default") else p.default) for n, p in params.items()
+          if p.default is not inspect.Parameter.empty}
+    kw.update(given)
+    return {k: v for k, v in kw.items() if k in params}
+
+
+def _request():
+    from starlette.requests import Request
+
+    return Request({"type": "http", "method": "GET", "path": "/agent/v1/products/search", "headers": [],
+                    "query_string": b""})
+
+
+class _Tasks:
+    def __init__(self):
+        self.added = []
+
+    def add_task(self, *a, **k):
+        self.added.append(a)
+
+
+async def test_the_sdk_search_legacy_fallback_serves_no_excluded_connected_merchant(sx_db, monkeypatch):
+    """routes/agent_sdk_fixed.search_products (the route production serves) answers a merchant-scoped search with
+    its own products_cache read when the filtered search fails or comes back empty, which is what it returns for
+    an excluded merchant: that read drops the merchant too, inside the statement (before its LIMIT) and after."""
+    import routes.agent_api as api
+    import routes.agent_sdk_fixed as sdk
+
+    await _exclude(merchants="{" + MERCHANT + "}")
+    monkeypatch.setattr(api, "agent_search_products", AsyncMock(side_effect=RuntimeError("delegate down")))
+    real_one, real_all = database.fetch_one, database.fetch_all
+    seen = []
+
+    async def _one(q, values=None, *a, **k):
+        if "FROM merchant_onboarding WHERE merchant_id = :mid" in str(q):
+            return {"merchant_id": values["mid"]}
+        return await real_one(q, values, *a, **k)
+
+    async def _all(q, values=None, *a, **k):
+        if "FROM products_cache p" in str(q):
+            seen.append((str(q), dict(values)))
+            return [{**_cache_row(values["merchant_id"], "p1"), "id": 1, "cached_at": None, "merchant_name": "S"}]
+        return await real_all(q, values, *a, **k)
+
+    monkeypatch.setattr(database, "fetch_one", _one)
+    monkeypatch.setattr(database, "fetch_all", _all)
+
+    async def _search(merchant):
+        return await sdk.search_products(**_route_defaults(
+            sdk.search_products, req=_request(), background_tasks=_Tasks(), merchant_id=merchant, query="item",
+            context=_ctx()))
+
+    out = await _search(MERCHANT)
+    assert out["products"] == [] and out["metadata"]["reason_code"] == "no_candidates"
+    sql, values = seen[-1]
+    assert sql.index("sx_merchants") < sql.index("LIMIT") and values["sx_merchants"] == [MERCHANT]
+    out = await _search(OTHER_MERCHANT)
+    assert [p["merchant_id"] for p in out["products"]] == [OTHER_MERCHANT]
+
+
+@pytest.mark.parametrize("source", ["fresh_cache", "upstream", "stale_cache"])
+async def test_the_connected_product_detail_route_is_not_found_for_an_excluded_merchant(sx_db, monkeypatch, source):
+    """routes/agent_api.agent_get_product: whichever source found the product (fresh cache, the upstream read, the
+    stale cache), an excluded merchant's product answers 404; another merchant's goes on (its log task added)."""
+    from fastapi import HTTPException
+
+    import routes.agent_api as api
+
+    await _exclude(merchants="{" + MERCHANT + "}")
+
+    def _product(merchant):
+        return {"id": "p1", "product_id": "p1", "merchant_id": merchant, "vendor": BRAND, "title": "Item"}
+
+    async def _cached(*, merchant_id, product_ref, include_expired, stale_cutoff=None):
+        want = {"fresh_cache": False, "stale_cache": True}.get(source)
+        return _product(merchant_id) if include_expired is want else None
+
+    async def _upstream(*, merchant_id, product_ref, context):
+        return {"product": _product(merchant_id) if source == "upstream" else None, "query_source": "t"}
+
+    monkeypatch.setattr(api, "_load_cached_product_for_agent_detail", _cached)
+    monkeypatch.setattr(api, "_load_upstream_product_for_agent_detail", _upstream)
+    monkeypatch.setattr(api, "AGENT_PRODUCT_DETAIL_STALE_FALLBACK_ENABLED", True)
+    monkeypatch.setattr(api, "AGENT_PRODUCT_DETAIL_STALE_MAX_AGE_HOURS", 24)
+
+    async def _get(merchant):
+        tasks = _Tasks()
+        try:
+            await api.agent_get_product(merchant, "p1", None, tasks, context=_ctx())
+        except HTTPException as exc:
+            return exc.status_code, tasks.added
+        return 200, tasks.added
+
+    status, added = await _get(MERCHANT)
+    assert (status, added) == (404, [])
+    status, added = await _get(OTHER_MERCHANT)
+    assert status != 404 and added, "the other merchant's product went on past the check"
+
+
+async def test_products_resolve_offers_no_candidate_of_an_excluded_connected_merchant(sx_db, monkeypatch):
+    """routes/agent_api.agent_resolve_products: the products_cache candidates of an excluded merchant are skipped
+    (the same aliases resolve to the other merchant's product only), and its product-group member is not the
+    canonical pointer even where it is the group's primary."""
+    import routes.agent_api as api
+
+    await _exclude(merchants="{" + MERCHANT + "}")
+    real_all = database.fetch_all
+
+    catalog = []
+
+    async def _all(q, values=None, *a, **k):
+        text = str(q)
+        if "FROM products_cache" in text:
+            pid = ((values or {}).get("pid_aliases") or (values or {}).get("sku_aliases") or ["p1"])[0]
+            return [_cache_row(MERCHANT, pid)] + ([_cache_row(OTHER_MERCHANT, pid)] if pid == "p1" else [])
+        if "FROM product_group_members" in text:
+            # The group's primary member is the excluded merchant's: never the canonical pointer.
+            return [{"product_group_id": "g1", "merchant_id": m, "platform": "shopify", "platform_product_id": "p1",
+                     "is_primary": m == MERCHANT} for m in (MERCHANT, OTHER_MERCHANT)]
+        if "catalog_" in text:
+            catalog.append(text)
+            return []
+        return await real_all(q, values, *a, **k)
+
+    monkeypatch.setattr(database, "fetch_all", _all)
+    out = await api.agent_resolve_products(**_route_defaults(
+        api.agent_resolve_products, req=None, product_id="p1", context=_ctx()))
+    merchants = {c.get("merchant_id") for c in out["candidates"]}
+    assert merchants == {OTHER_MERCHANT}, out["candidates"]
+    assert out["canonical_product"]["merchant_id"] == OTHER_MERCHANT, out["canonical_product"]
+    assert out["canonical_product"]["product_group_id"] == "g1"
+    # An alias only the excluded merchant's cache rows hold leaves no candidate, so the catalog identity read runs
+    # (then the search, which is filtered on its own): it drops a marked catalog product before its LIMIT.
+    monkeypatch.setattr(api, "agent_search_products", AsyncMock(return_value={"products": []}))
+    catalog.clear()
+    out = await api.agent_resolve_products(**_route_defaults(
+        api.agent_resolve_products, req=None, product_id="p2", sku_id="p2", context=_ctx()))
+    assert out["candidates"] == []
+    identity = [t for t in catalog if "ORDER BY cp.product_key" in t]
+    assert len(identity) == 2 and "FROM catalog_skus cs" in identity[0], catalog
+    for sql in identity:
+        assert sql.index("cp.excluded_by_admission_id IS NULL") < sql.index("LIMIT"), sql
+
+
+async def test_the_citable_lane_statement_carries_the_mark(monkeypatch):
+    from services import pivot_query_service as pq
+
+    seen = []
+
+    async def _all(q, values=None, *a, **k):
+        seen.append(str(q))
+        return []
+
+    monkeypatch.setattr(pq.database, "fetch_all", _all)
+    for switch in ("off", "on"):
+        monkeypatch.setenv("SELLER_EXCLUSION", switch)
+        await pq._fetch_citable_canonical_rows(query="serum", merchant_id=None, limit=5)
+    off, on = seen
+    assert "excluded_by_admission_id" not in off
+    assert on.replace(sx.product_exclusion_clause("p"), "", 1) == off
+    assert on.index("p.excluded_by_admission_id IS NULL") < on.index("ORDER BY rank_score")
+
+
+async def test_the_seed_by_id_description_read_drops_a_marked_seed(monkeypatch):
+    """services/agent_pdp_view_assembler.fetch_external_seed_by_id (the writer hook's description fallback): a
+    marked seed is not read, so its text cannot become a product page's description."""
+    from services import agent_pdp_view_assembler as asm
+    from tests.seller_exclusion_sql_render import _CaptureDb
+
+    cap = _CaptureDb()
+    for switch in ("off", "on"):
+        monkeypatch.setenv("SELLER_EXCLUSION", switch)
+        assert await asm.fetch_external_seed_by_id(7, db=cap) is None
+    off, on = cap.sql
+    assert on == off.replace("WHERE id = :seed_id", "WHERE id = :seed_id AND seed.excluded_by_admission_id IS NULL")
+    assert on != off
+
+
+async def test_the_reap_worker_asks_again_before_it_quotes(sx_db, monkeypatch):
+    """services/reap_agentic_purchase._step_quoting: an exclusion made after the purchase opened stops it before
+    the quote and the checkout create (REFUSED seller_excluded); a check that cannot be read releases the row
+    (fail closed, asked again next poll); another seller, or the switch off, goes on to the enrollment read."""
+    import services.reap_agentic_purchase as svc
+
+    await _exclude()
+    moved, released = [], []
+
+    async def _move(row, worker_id, from_states, to_state, **fields):
+        moved.append((to_state, fields))
+        return "moved"
+
+    async def _release(row, worker_id, **kw):
+        released.append(kw)
+        return "released"
+
+    async def _ours(row, worker_id):
+        return row
+
+    monkeypatch.setattr(svc, "_still_ours", _ours)
+    monkeypatch.setattr(svc, "_has_price_picture", lambda _r: False)
+    monkeypatch.setattr(svc, "_move", _move)
+    monkeypatch.setattr(svc, "_release", _release)
+    monkeypatch.setattr(svc.ledger, "get_active_enrollment", AsyncMock(side_effect=_PastTheCheck))
+
+    def _row(domain):
+        return {"id": "r1", "state": "quoting", "merchant_domain": domain, "market_country": "US",
+                "product_key": None, "buyer_ref": "b1", "attempts": 0}
+
+    assert await svc._step_quoting(_row(DOMAIN), "w1") == "moved"
+    assert moved == [("refused", {"refusal_reason": "seller_excluded", "last_error_code": "seller_excluded"})]
+    with pytest.raises(_PastTheCheck):
+        await svc._step_quoting(_row(OTHER), "w1")
+    monkeypatch.setenv("SELLER_EXCLUSION", "off")
+    with pytest.raises(_PastTheCheck):
+        await svc._step_quoting(_row(DOMAIN), "w1")
+    monkeypatch.setenv("SELLER_EXCLUSION", "on")
+    monkeypatch.setattr(sx, "_checkout_live_record", _down)
+    monkeypatch.setattr(sx, "load_snapshot", _down)
+    sx.reset_state()
+    assert await svc._step_quoting(_row(OTHER), "w1") == "released"
+    assert released == [{"error_code": "seller_check_unavailable"}] and len(moved) == 1
+
+
+async def test_choke7_agent_v1_payments(sx_db, monkeypatch):
+    """routes/agent_payment_sdk.create_payment: an order placed before its seller was excluded is not paid after
+    it (409), the check that cannot be read is 503, another seller's order goes on (to the store lookup). A caller
+    outside the merchant's scope is refused 403 first, before any seller read."""
+    from fastapi import HTTPException
+
+    import routes.agent_payment_sdk as pay
+
+    await _exclude(merchants="{" + MERCHANT + "}")
+    monkeypatch.setattr(pay, "get_order", AsyncMock(
+        side_effect=lambda oid: {"merchant_id": oid[2:], "items": [], "total_amount": 10.0, "currency": "USD"}))
+    monkeypatch.setattr(pay, "ensure_checkout_token_order_access", lambda *a: None)
+    monkeypatch.setattr(pay, "order_owner_check_mode", lambda: pay.ORDER_OWNER_CHECK_OFF)
+    monkeypatch.setattr(pay, "get_primary_store", AsyncMock(side_effect=HTTPException(status_code=418, detail="past")))
+
+    async def _call(merchant, context=None):
+        request = pay.PaymentRequest(order_id="o_" + merchant, payment_method={"type": "card"})
+        try:
+            await pay.create_payment(request, _Tasks(), context=context or _ctx(), x_hil_approval=None)
+        except HTTPException as exc:
+            if exc.status_code == 418:
+                raise _PastTheCheck() from None
+            raise
+
+    outside = SimpleNamespace(agent_id="agent_t", can_access_merchant=lambda _m: False, forwarded_by_agent_id=None)
+    with pytest.raises(HTTPException) as scope:
+        await _call(MERCHANT, context=outside)
+    assert scope.value.status_code == 403
+    await _assert_checkout_route(_call, monkeypatch)

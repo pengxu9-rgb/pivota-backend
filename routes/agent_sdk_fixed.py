@@ -1108,6 +1108,13 @@ async def search_products(
                 params["in_stock"] = in_stock
 
             where_clause = " AND ".join(where_clauses)
+            # ADR-033 P4: this lane also answers when the filtered search above came back EMPTY, which is what
+            # the search returns for an excluded merchant; so it drops that merchant's rows itself, before the
+            # LIMIT ("" with SELLER_EXCLUSION off or nothing excluded: the statement is then what it was).
+            from services.seller_admission import exclusion_check as _sx
+
+            _sx_sql, _sx_binds = await _sx.connected_sql(surface="agent_sdk_legacy_search", alias="p")
+            params.update(_sx_binds)
 
             rows = await database.fetch_all(
                 f"""
@@ -1121,7 +1128,7 @@ async def search_products(
                     m.business_name as merchant_name
                 FROM products_cache p
                 JOIN merchant_onboarding m ON p.merchant_id = m.merchant_id
-                WHERE {where_clause}
+                WHERE {where_clause}{_sx_sql}
                   AND m.status != 'deleted'
                   AND (p.cache_status IS NULL OR p.cache_status != 'expired')
                 ORDER BY p.cached_at DESC
@@ -1129,6 +1136,7 @@ async def search_products(
                 """,
                 params,
             )
+            rows = await _sx.drop_excluded_cache_rows(rows or [], surface="agent_sdk_legacy_search")
 
             products: List[Dict[str, Any]] = []
             for row in rows or []:
