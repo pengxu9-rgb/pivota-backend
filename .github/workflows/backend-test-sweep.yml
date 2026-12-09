@@ -549,7 +549,10 @@ jobs:
           # run with every test PASSING, so the deploy gate refused #3011 (and #3010 merged before it) and
           # prod stayed on 88b3ffd79. Re-floated within the printed window (48,971..53,868) at the same ~97%:
           # 52,250, cap 57,475.
-          FLOOR = 52250
+          # 2026-12-09: 57,494 executed on main at 2b6e74d19 (#3056), 19 OVER that cap -- tripped on the push
+          # run with every test PASSING, so the deploy gate refused #3056 and prod stayed on 9884a6459.
+          # Re-floated within the printed window (52,268..57,494) at the same ~97%: 55,770, cap 61,347.
+          FLOOR = 55770
           # Slack allowance, global and per-subtree: 10% of the floor, but never
           # fewer than ABS_SLACK tests. The absolute term is not decoration — a
           # pure percentage is unusable on a small tree. readiness.tests
