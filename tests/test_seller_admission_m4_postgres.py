@@ -500,3 +500,110 @@ async def test_the_reconciler_feed_election_route_and_dry_run_plan_with_the_mark
             csc.sitemap_candidate_filter(widen=widen))
         await pg.fetch_val(q)
     assert await public_surfaces.removed_signatures(db=pg, widen=False) == []
+
+
+# ── offers.resolve's partner input (migration 306's lane): an excluded seller's listing names no product ─────────
+# Rows from the enrichment apply's own upserts (m2._write_plan_rows). The barcode is set on the plan's pdp before
+# the write (apply binds :gtin); the seed mirror link is set by UPDATE, the one field the plan does not write.
+
+PI_GTIN = "00012345678905"
+
+
+async def _pi_listing(db, domain: str, name: str, *, gtin: str = None) -> Dict[str, Any]:
+    plan = m2._plan(domain, BRAND, name=name)
+    if gtin:
+        plan["pdp"]["gtin"] = gtin
+    keys = await m2._write_plan_rows(db, plan)
+    row = await db.fetch_one(
+        "SELECT product_key, merchant_id, pivota_signature_id, canonical_url, sync_status, excluded_by_admission_id "
+        "FROM catalog_products WHERE product_key = :k", {"k": keys["catalog_products"]})
+    return {"keys": keys, "row": dict(row._mapping), "url": plan["pdp"]["canonical_url"]}
+
+
+async def _pi_live(db, *listings) -> None:
+    """The lane matches only `sync_status = 'live'` listings; say so for these, if the writer did not."""
+    for lst in listings:
+        await db.execute("UPDATE catalog_products SET sync_status = 'live' WHERE product_key = :k",
+                         {"k": lst["keys"]["catalog_products"]})
+
+
+async def _pi_gtin_keys(db) -> List[str]:
+    from services.offers_partner_input import gtin_spellings_for, lookup_gtin
+
+    assert gtin_spellings_for(PI_GTIN)
+    identities, _ = await lookup_gtin(db, PI_GTIN, merchant_scope=None, excluded_merchants=())
+    return sorted(identities)
+
+
+async def _pi_url_keys(db, url: str, market: str = "US") -> List[str]:
+    from services.offers_partner_input import lookup_product_url, product_url_listing
+
+    identities, _ = await lookup_product_url(db, product_url_listing(url), merchant_scope=None,
+                                             excluded_merchants=(), market=market)
+    return sorted(identities)
+
+
+async def test_partner_input_a_barcode_shared_with_an_excluded_seller_names_the_other_sellers_listing(pg, monkeypatch):
+    await m2._record(pg, DOMAIN, "*")
+    bad = await _pi_listing(pg, DOMAIN, "Shared Barcode Item", gtin=PI_GTIN)
+    good = await _pi_listing(pg, OTHER, "Shared Barcode Item Other", gtin=PI_GTIN)
+    await _pi_live(pg, bad, good)
+    assert bad["row"]["excluded_by_admission_id"] is not None and good["row"]["excluded_by_admission_id"] is None
+    assert await _pi_gtin_keys(pg) == [f"cp:{good['keys']['catalog_products']}"]
+
+    monkeypatch.delenv("SELLER_EXCLUSION")
+    assert await _pi_gtin_keys(pg) == sorted(
+        [f"cp:{bad['keys']['catalog_products']}", f"cp:{good['keys']['catalog_products']}"])
+
+
+async def test_partner_input_a_barcode_on_an_excluded_sellers_sku_names_nothing(pg, monkeypatch):
+    await m2._record(pg, DOMAIN, "*")
+    bad = await _pi_listing(pg, DOMAIN, "Sku Barcode Item")
+    await _pi_live(pg, bad)
+    pk = bad["keys"]["catalog_products"]
+    await pg.execute(
+        "INSERT INTO catalog_skus (sku_key, product_key, merchant_id, platform, source_product_id, source_variant_id,"
+        " barcode, title) VALUES (:sk, :p, :m, 'external_seed', :p, 'v1', :b, 'Default Title')",
+        {"sk": f"{pk}::v:v1", "p": pk, "m": bad["row"]["merchant_id"], "b": PI_GTIN})
+    assert await _pi_gtin_keys(pg) == []
+    monkeypatch.delenv("SELLER_EXCLUSION")
+    assert await _pi_gtin_keys(pg) == [f"cp:{pk}"]
+
+
+async def test_partner_input_an_excluded_sellers_url_names_nothing_and_a_lift_restores_it(pg, monkeypatch):
+    rid = await m2._record(pg, DOMAIN, "*")
+    bad = await _pi_listing(pg, DOMAIN, "Url Item")
+    await _pi_live(pg, bad)
+    assert await _pi_url_keys(pg, bad["url"]) == []
+    monkeypatch.delenv("SELLER_EXCLUSION")
+    off = await _pi_url_keys(pg, bad["url"])
+    assert f"cp:{bad['keys']['catalog_products']}" in off
+    monkeypatch.setenv("SELLER_EXCLUSION", "on")
+    await m2._lift(pg, rid)
+    await m2._backmark(pg, rid)
+    assert await _pi_url_keys(pg, bad["url"]) == off
+
+
+async def test_partner_input_an_excluded_sellers_seed_is_not_servable_and_its_marked_mirror_is_no_fallback(
+        pg, monkeypatch):
+    from services.offers_partner_input import mirror_source_system
+
+    await m2._record(pg, DOMAIN, "*")
+    bad = await _pi_listing(pg, DOMAIN, "Seed Item")
+    await _pi_live(pg, bad)
+    seed_id = bad["keys"]["external_product_seeds"]
+    seed = await pg.fetch_one("SELECT canonical_url, excluded_by_admission_id FROM external_product_seeds "
+                              "WHERE id = :i", {"i": seed_id})
+    assert seed is not None and seed["excluded_by_admission_id"] is not None and seed["canonical_url"]
+    # Unmirrored: the seed lane's own gates now include the mark.
+    await pg.execute("DELETE FROM catalog_products WHERE product_key = :k", {"k": bad["keys"]["catalog_products"]})
+    assert await _pi_url_keys(pg, seed["canonical_url"]) == []
+    monkeypatch.delenv("SELLER_EXCLUSION")
+    assert len(await _pi_url_keys(pg, seed["canonical_url"])) == 1
+    # Mirrored, the mirror marked: no listing, and the seed is not taken for an unmirrored one instead.
+    monkeypatch.setenv("SELLER_EXCLUSION", "on")
+    mirror = await _pi_listing(pg, DOMAIN, "Seed Item")
+    await _pi_live(pg, mirror)
+    await pg.execute("UPDATE catalog_products SET source_ref = :s, source_system = :ss WHERE product_key = :k",
+                     {"s": seed_id, "ss": mirror_source_system(), "k": mirror["keys"]["catalog_products"]})
+    assert await _pi_url_keys(pg, seed["canonical_url"]) == []
