@@ -5546,3 +5546,83 @@ async def test_the_measured_prod_result_completes_at_its_total():
     outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
     row = await _row(pid)
     assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")
+
+
+# ── the buyer page's breakdown: the maximum's parts, and the store's shipping and tax once paid ──────────
+
+
+async def test_the_locked_ceiling_is_shown_with_its_parts():
+    pid = await _unlocked()
+    assert await _step(_lock_rail(), pid) == "approval_page_issued"
+    totals = view.build_view(await _row(pid))["totals"]
+    assert totals["ceiling_parts"] == {"items_minor": 4650, "tax_allowance_minor": 698, "shipping_allowance_minor": 1000}
+    assert sum(totals["ceiling_parts"].values()) == totals["quoted_total_minor"]
+
+
+def _ceiling_row(**over):
+    row = {"ceiling_source": "allowance_v1", "our_price_minor": 1199, "quantity": 1, "quoted_total_minor": 2379,
+           "currency": "USD"}
+    row.update(over)
+    return row
+
+
+def test_allowance_parts_of_the_second_prod_order():
+    assert worker.allowance_parts(_ceiling_row()) == {
+        "items_minor": 1199, "tax_allowance_minor": 180, "shipping_allowance_minor": 1000}
+    assert worker.allowance_parts(_ceiling_row(quantity=2, quoted_total_minor=2398 + 360 + 1000))["items_minor"] == 2398
+
+
+@pytest.mark.parametrize("over", [
+    {"quoted_total_minor": 2380}, {"ceiling_source": None}, {"ceiling_source": "quote_v1"}, {"our_price_minor": None},
+    {"quantity": True}, {"quoted_total_minor": "2379"}, {"currency": "JPY"},
+])
+def test_allowance_parts_are_none_unless_they_add_up(over):
+    assert worker.allowance_parts(_ceiling_row(**over)) is None
+
+
+def test_allowance_parts_are_none_once_an_allowance_env_moved(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "USD:1500")
+    assert worker.allowance_parts(_ceiling_row()) is None
+    assert "ceiling_parts" not in view.build_view(_ceiling_row(state="awaiting_authorization"))["totals"]
+
+
+def _measured_result(**over):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": "USD $21.98", "currency": "USD", "subtotal": "11.99", "shipping_fee": "9.99", "tax": None,
+            "errors": [], "order_id": "TRJUYZNNJ", "duration_ms": 41000}
+    data.update(over)
+    return data
+
+
+@pytest.mark.parametrize("over,want", [
+    ({}, (999, 0)),
+    ({"tax": "1.50", "shipping_fee": "8.49"}, (849, 150)),
+    ({"subtotal": 11.99, "shipping_fee": 9.99}, (999, 0)),
+    ({"subtotal": "USD $11.99", "shipping_fee": "$9.99", "tax": "$0.00"}, (999, 0)),
+    ({"shipping_fee": "9.98"}, None),
+    ({"shipping_fee": None}, None),
+    ({"subtotal": "eleven"}, None),
+    ({"shipping_fee": "-1.00"}, None),
+    ({"tax": "0.01"}, None),
+    ({"currency": None, "subtotal": "11.99"}, None),
+])
+def test_checkout_result_parts_keep_only_what_adds_up(over, want):
+    assert worker.checkout_result_parts(_measured_result(**over), 2198, "USD") == want
+
+
+async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"])
+    outcome = await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"], row["merchant_order_id"]) == (
+        2198, 999, 0, "TRJUYZNNJ")
+
+
+async def test_a_result_whose_parts_do_not_add_up_completes_without_them():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"], shipping_fee="5.00")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"]) == (2198, None, None)

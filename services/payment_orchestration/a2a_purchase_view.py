@@ -12,6 +12,9 @@ re-vetted at read time, because both came from the rail and both are meant to be
                              the buyer, which is exactly what an absent key says.
   totals.ceiling_source      present when `quoted_total_minor` is an approval ceiling Pivota built (the
                              checkout path has no quote): how it was built, e.g. `allowance_v1`.
+  totals.ceiling_parts       beside `ceiling_source` "allowance_v1" only: {items_minor, tax_allowance_minor,
+                             shipping_allowance_minor}, given only when they add up to `quoted_total_minor`
+                             exactly (a2a_rail_worker.allowance_parts), so the page can show what the maximum holds.
   merchant_order_status_url  the merchant's own order page: https, on the merchant's domain or one of
                              its subdomains. A platform host (any store can mint one) is not
                              evidence it is THIS merchant's page, so it is not shown.
@@ -131,6 +134,12 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
     source = row.get("ceiling_source")
     if row.get("quoted_total_minor") is not None and isinstance(source, str) and _CEILING_SOURCE_RE.match(source):
         view["totals"]["ceiling_source"] = source
+        # Its parts (items, tax allowance, shipping allowance), only when they add up to it exactly.
+        from services.payment_orchestration.a2a_rail_worker import allowance_parts
+
+        parts = allowance_parts(row)
+        if parts is not None:
+            view["totals"]["ceiling_parts"] = parts
     expires = _aware(row.get("buyer_action_expires_at"))
     # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
     held = ledger.unread_hold(row)
