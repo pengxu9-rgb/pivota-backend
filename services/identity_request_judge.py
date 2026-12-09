@@ -105,6 +105,7 @@ from urllib.parse import urlsplit
 
 from services import identity_judge_gemini as jg
 from services import identity_live_judge as lj
+from services import identity_rules_first as rf
 from services import identity_truth_set as ts
 from services.llm_fence import MAX_FENCED_CHARS, PRODUCT_DATA_FENCE
 
@@ -514,7 +515,8 @@ def request_side(listing: Mapping[str, Any], *, product_text_only: bool = False)
 
 def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
                  sources: Optional[Mapping[str, Optional[str]]] = None,
-                 platforms: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
+                 platforms: Optional[Mapping[str, Optional[str]]] = None,
+                 gtins: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Any]:
     """{pair_id, a, b} as the judge reads it, plus each side's DECLARED source (never shown to an
     agent: build_request sends only the citable fields of a and b). A `partner_input` side is its
     allow-listed product text here."""
@@ -526,6 +528,10 @@ def request_view(pair_id: str, a: Mapping[str, Any], b: Mapping[str, Any], *,
         v["sources"] = {"a": sources.get("a"), "b": sources.get("b")}
     if platforms:
         v["platforms"] = {"a": platforms.get("a"), "b": platforms.get("b")}
+    # The barcodes, for the rules only (identity_rules_first's gtin rule). Beside the sides, never in them: an agent
+    # reads only a side's citable fields (identity_live_judge.agent_sides), and gtin is withheld from every judge.
+    if gtins and any(isinstance(gtins.get(s), str) and gtins.get(s).strip() for s in ("a", "b")):
+        v["gtins"] = {"a": gtins.get("a"), "b": gtins.get("b")}
     return v
 
 
@@ -951,6 +957,9 @@ class RequestJudge:
         results: List[Optional[Dict[str, Any]]] = [None] * len(views)
         fields: List[Dict[str, str]] = [{} for _ in views]
         partner = [isinstance(v, Mapping) and is_partner_anchor(v) for v in views]
+        rf_mode = rf.mode()  # RULES FIRST (identity_rules_first): off unless set, read per call
+        settled: Dict[int, str] = {}
+        unclear: List[int] = []
         view_versions = [PARTNER_VIEW_VERSION if p else VIEW_VERSION for p in partner]
         truncated = [bool(p) and isinstance(v.get("a"), Mapping) and partner_text_truncated(v["a"])
                      for p, v in zip(partner, views)]
@@ -982,8 +991,25 @@ class RequestJudge:
                 finish(i, "not_shown", [REASON_SOURCE_TERMS])
             elif not prompt_fits(mviews[i]):
                 finish(i, "not_shown", [REASON_PROMPT_TOO_LONG])
-            else:
+            elif rf_mode == "off":
                 to_agents.append(i)
+            else:
+                try:
+                    kind = rf.settle(view)
+                except Exception:  # a settle that cannot run settles nothing: the pair is unclear
+                    kind = None
+                if kind:
+                    settled[i] = kind
+                else:
+                    unclear.append(i)
+                if kind and rf_mode in ("on", "only"):
+                    # no image is read here either: likely at most, as every agent verdict on this path
+                    said = [rf.reason(kind)] + ([] if lj.price_checkable(a, b) else ["unknown:price"])
+                    finish(i, *cap_without_image_gate("confirmed", said))
+                elif rf_mode == "only":
+                    finish(i, "not_shown", [rf.REASON_UNCLEAR])
+                else:
+                    to_agents.append(i)
         rules_done = self._clock()
 
         # 2. the two agents, roles in parallel, pairs under the semaphore, all under the deadline
@@ -1046,7 +1072,23 @@ class RequestJudge:
             else:  # the pair's task failed outside the agents: not shown
                 finish(i, "not_shown", [REASON_ERROR])
         end = self._clock()
+        extra: Dict[str, Any] = {}
+        if rf_mode != "off":
+            summary: Dict[str, Any] = {
+                "mode": rf_mode,
+                "settled_gtin": sum(1 for k in settled.values() if k == rf.KIND_GTIN),
+                "settled_text": sum(1 for k in settled.values() if k == rf.KIND_TEXT),
+                "unclear": len(unclear),
+            }
+            if rf_mode == "shadow":  # what the agents said of each pair the rules would have settled
+                said: Dict[str, int] = {v: 0 for v in VERDICTS}
+                for i in settled:
+                    v = results[i]["verdict"] if results[i] is not None else "missing"
+                    said[v] = said.get(v, 0) + 1
+                summary["agents_on_settled"] = said
+            extra["rules_first"] = summary
         return {
+            **extra,
             "results": results,
             "deadline_hit": bool(pending) or bool(timed_out),
             "calls": calls[0],
@@ -1077,6 +1119,8 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
             "platform_lookup": str(run.get("platform_lookup") or "none"),
             "by_verdict": by_verdict, "by_reason": dict(sorted(by_reason.items())),
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}
+    if isinstance(run.get("rules_first"), Mapping):
+        line["rules_first"] = dict(run["rules_first"])
     logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))
     return line
 

@@ -687,3 +687,37 @@ async def test_a_deadline_passed_by_a_hair_still_skips_the_read(client, agents, 
     _slow_lookup(monkeypatch, 0, reads)
     res = await post(client, body(deadline_ms=300, candidates=[listing(**SCORED_CATALOG)]))
     assert res.json()["results"][0]["reasons"] == ["source_terms"] and reads == []
+
+
+# --- rules first (services/identity_rules_first.py) ------------------------------------------------------------------
+
+async def test_rules_first_off_adds_nothing_to_the_answer(client, agents, monkeypatch):
+    from services import identity_rules_first as rf
+    monkeypatch.delenv(rf.MODE_ENV, raising=False)
+    res = await post(client, body())
+    assert res.status_code == 200 and "rules_first" not in res.json()
+
+
+async def test_rules_first_only_answers_without_a_model_and_says_so(client, agents, monkeypatch):
+    from services import identity_rules_first as rf
+    monkeypatch.setenv(rf.MODE_ENV, "only")
+    same = listing(brand="Brand Alpha", host="store-b.invalid")  # the anchor's own text: brand, title, no size change
+    res = await post(client, body(candidates=[same, listing("Glow Serum 50ml", host="store-c.invalid")]))
+    assert res.status_code == 200
+    out = res.json()
+    assert agents["matcher"].calls == [] and agents["sceptic"].calls == []
+    assert out["rules_first"] == {"mode": "only", "settled_gtin": 0, "settled_text": 1, "unclear": 0}
+    assert [r["verdict"] for r in out["results"]] == ["likely", "not_shown"]  # the 50ml pair: the size veto
+    assert "rules:text" in out["results"][0]["reasons"]
+
+
+async def test_rules_first_reads_the_bodys_gtins_and_no_agent_sees_them(client, agents, monkeypatch):
+    from services import identity_rules_first as rf
+    monkeypatch.setenv(rf.MODE_ENV, "shadow")
+    a = listing(gtin="4006381333931")
+    c = listing("Zq Other Words 30ml", host="store-b.invalid", gtin="04006381333931")
+    res = await post(client, body(anchor=a, candidates=[c]))
+    assert res.status_code == 200
+    assert res.json()["rules_first"]["settled_gtin"] == 1
+    assert agents["matcher"].calls  # shadow: the agents still read the pair
+    assert "4006381333931" not in json.dumps(agents["matcher"].calls[0]["a"]) + json.dumps(agents["matcher"].calls[0]["b"])
