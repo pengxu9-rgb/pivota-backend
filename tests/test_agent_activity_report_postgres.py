@@ -263,24 +263,27 @@ async def test_handoffs_count_store_confirmed_sales_once_by_the_handoff_modules_
     from services import storefront_handoff_record as handoffs
 
     later = datetime.now(timezone.utc) + timedelta(minutes=5)
-    shared, rail, unbound, unfollowed = ("clk_" + c * 24 for c in "pqrs")
+    shared, rail, unbound, unfollowed, early = ("clk_" + c * 24 for c in "pqrst")
     await _referral_click(shared, PARTNER, clicked_at=later)
+    await _referral_click(early, PARTNER, clicked_at=later)
     await _referral_click(rail, PARTNER, clicked_at=later)
     await _referral_click(unbound, OTHER_PARTNER, clicked_at=later)   # issued to another partner
     for record_id, referral in (("esh_" + "A" * 22, shared), ("esh_" + "B" * 22, shared),
                                 ("esh_" + "C" * 22, rail), ("esh_" + "D" * 22, unbound),
-                                ("esh_" + "E" * 22, unfollowed)):
+                                ("esh_" + "E" * 22, unfollowed), ("esh_" + "F" * 22, early)):
         assert await handoffs.record_handoff(_handoff(record_id, referral)) == "recorded"
     await _edge("edge_shared", shared, at=later, gross=2500, agent_id=PARTNER)
     await _edge("edge_rail", rail, at=later, gross=4000,
                 metadata={"partner_provenance": {"partner_reported": True}})
     await _edge("edge_unbound", unbound, at=later, gross=9900)
+    # An order the store saw BEFORE the hand-off is not this hand-off's sale (the buyer still followed).
+    await _edge("edge_early", early, at=datetime.now(timezone.utc) - timedelta(hours=6), gross=7700, agent_id=PARTNER)
     for _ in range(2):
         await referrals.mint_referral(seller_host="shop.example.com", market="US", partner_agent_id=PARTNER)
 
     # The same rows, read the way the hand-off module reads them, give the same answer per hand-off.
     rows = (await report._read(report._HANDOFF_ROWS_SQL, {"since": _window().since, "until": _window().until}))[1]
-    assert len(rows) == 5
+    assert len(rows) == 6
     for row in rows:
         stored = await db.fetch_one("SELECT * FROM surface_click_events WHERE click_id = :c", {"c": row["handoff_id"]})
         stored = dict(stored._mapping)
@@ -290,7 +293,7 @@ async def test_handoffs_count_store_confirmed_sales_once_by_the_handoff_modules_
     out = await report.build_report(_window())
     got = out["totals"]["store_handoffs"]
     assert (got["handed_off"], got["buyer_followed_link"], got["store_confirmed"], got["rail_sale_excluded"]) == (
-        5, 3, 1, 1)
+        6, 4, 1, 1)
     assert got["money"] == {"USD": 2500}, "one edge, counted once, though two hand-offs share it"
     assert out["totals"]["cart_referrals"] == {"referred": 2, "buyer_followed_link": 0}
     assert out["sources"]["store_handoffs"]["money_kind"] == "store_reported_gross"

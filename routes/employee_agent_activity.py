@@ -23,20 +23,28 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from utils.auth import EMPLOYEE_STAFF_ROLES, get_current_user
 
-router = APIRouter(prefix="/employee", tags=["employee-agent-activity"])
-
 ENABLED_ENV = "EMPLOYEE_AGENT_ACTIVITY_ENABLED"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def agent_activity_enabled() -> bool:
+    return str(os.getenv(ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def _require_enabled() -> None:
+    """A router dependency, so it runs BEFORE the auth one: while the flag is off every caller, signed in or
+    not, gets the 404 of a route that does not exist, never the 401/403 that would say it does."""
+    if not agent_activity_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+router = APIRouter(prefix="/employee", tags=["employee-agent-activity"], dependencies=[Depends(_require_enabled)])
 RATE_LIMIT_PER_MINUTE = 6
 CACHE_SECONDS = 60
 _CACHE_MAX_ENTRIES = 64
 
 _calls: Dict[str, Deque[float]] = defaultdict(deque)
 _cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
-
-
-def agent_activity_enabled() -> bool:
-    return str(os.getenv(ENABLED_ENV) or "").strip().lower() in _TRUTHY
 
 
 def _allow(user_key: str, now: float) -> bool:
@@ -61,8 +69,6 @@ async def get_agent_activity(
     agent_id: Optional[str] = Query(None, max_length=128),
     current_user: dict = Depends(get_current_user),
 ):
-    if not agent_activity_enabled():
-        raise HTTPException(status_code=404, detail="Not Found")
     if current_user.get("role") not in EMPLOYEE_STAFF_ROLES:
         raise HTTPException(status_code=403, detail="Not authorized")
 
@@ -74,7 +80,10 @@ async def get_agent_activity(
         raise HTTPException(status_code=400, detail=str(exc))
 
     now = time.monotonic()
-    user_key = str(current_user.get("sub") or current_user.get("email") or "")
+    user_key = str(current_user.get("sub") or current_user.get("email") or "").strip()
+    if not user_key:
+        # No identity to count calls against: refused, never pooled into one shared "" bucket.
+        raise HTTPException(status_code=403, detail="Not authorized")
     if not _allow(user_key, now):
         raise HTTPException(status_code=429, detail="Too many requests")
 

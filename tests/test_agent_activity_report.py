@@ -215,6 +215,33 @@ async def test_the_route_is_404_while_its_flag_is_off(client):
     assert calls == []
 
 
+async def test_the_route_is_404_before_any_auth_while_its_flag_is_off(monkeypatch):
+    """No dependency override and no token: with the flag off the answer is the 404 of a missing route, not the
+    401/403 the auth dependency would give (which would say the route exists)."""
+    from fastapi import FastAPI
+
+    from routes import employee_agent_activity as route
+
+    app = FastAPI()
+    app.include_router(route.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        monkeypatch.setenv(route.ENABLED_ENV, "")
+        assert (await http.get("/employee/agent-activity")).status_code == 404
+        assert (await http.get("/employee/agent-activity", headers={"Authorization": "Bearer junk"})).status_code == 404
+        monkeypatch.setenv(route.ENABLED_ENV, "true")
+        assert (await http.get("/employee/agent-activity")).status_code in (401, 403), "on: auth answers"
+
+
+async def test_a_staff_user_with_no_identity_is_refused_not_pooled(client):
+    http, user, calls, _, _ = client
+    user.pop("sub")
+    user.pop("email")
+    assert (await http.get("/employee/agent-activity")).status_code == 403
+    user["sub"] = "   "
+    assert (await http.get("/employee/agent-activity")).status_code == 403
+    assert calls == []
+
+
 async def test_the_route_is_staff_only(client):
     http, user, calls, _, _ = client
     for role in ("merchant", "agent", "outsourced_support", ""):
