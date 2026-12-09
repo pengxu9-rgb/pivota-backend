@@ -5626,3 +5626,110 @@ async def test_a_result_whose_parts_do_not_add_up_completes_without_them():
     assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
     row = await _row(pid)
     assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"]) == (2198, None, None)
+
+
+# ── ADR-033 P4: a person's exclusion of the seller, written after the purchase opened ───────────────────────────
+# The check itself (live read, snapshot, brand) is tested in tests/test_seller_exclusion_points.py and the _m4_postgres
+# file; here its verdict is set at its one seam (exclusion_check.checkout_verdict), to pin where the rail asks and what
+# each answer does.
+
+
+@pytest.fixture
+def seller_check(monkeypatch):
+    from services.seller_admission import exclusion_check as sx
+
+    calls = []
+    state = {"answer": sx.SellerVerdict(False, None, "live")}
+
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None):
+        calls.append({"ref": ref, "surface": surface})
+        if state["answer"] == "unavailable":
+            raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)
+        return state["answer"]
+
+    monkeypatch.setattr(sx, "checkout_verdict", _verdict)
+
+    def _set(answer):
+        state["answer"] = sx.SellerVerdict(True, 7, "live") if answer == "excluded" else answer
+        monkeypatch.setenv("SELLER_EXCLUSION", "on")
+
+    return {"calls": calls, "set": _set}
+
+
+async def test_seller_switch_off_the_rail_never_asks(seller_check, monkeypatch):
+    monkeypatch.delenv("SELLER_EXCLUSION", raising=False)
+    pid = await _approving()
+    assert await _step(_approved(Rail()), pid) == "placing"
+    assert seller_check["calls"] == []
+
+
+async def test_seller_excluded_before_the_token_refuses_with_nothing_sent(seller_check):
+    pid = await _locked()
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "refused"
+    row = await _row(pid)
+    assert rail.sent == [], "not even the card read"
+    assert (row["state"], row["refusal_reason"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "refused", "seller_excluded", None, None, None)
+    [call] = seller_check["calls"]
+    assert (call["surface"], call["ref"].domain, call["ref"].market) == ("a2a_rail", "merchant.example", "US")
+
+
+async def test_seller_check_unreadable_before_the_token_sends_nothing_and_asks_again(seller_check):
+    pid = await _locked()
+    seller_check["set"]("unavailable")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "quoting", None, None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+    from services.seller_admission import exclusion_check as sx
+
+    seller_check["set"](sx.SellerVerdict(False, None, "live"))
+    assert await _step(rail, pid) == "approval_page_issued", "the next tick, readable, goes on"
+
+
+async def test_seller_excluded_while_the_buyer_approves_stops_the_paid_relay(seller_check):
+    pid = await _approving()  # the token was minted while the seller was not excluded
+    seller_check["set"]("excluded")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [], "no `paid`, so no checkout setup and no confirm"
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("failed", "seller_excluded", None)
+    assert row["payment_token_id"] == "ptk_1", "the minted token stays on the row: counted as an orphan"
+
+
+async def test_seller_excluded_before_the_await_poll_stops_that_relay_too(seller_check):
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.await#poll", _token_result()).on("checkout.setup#submit", CONFIRM_CARD)
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["last_error_code"], row["pending_write"]) == (
+        [], "failed", "seller_excluded", None)
+
+
+async def test_seller_check_unreadable_at_the_relay_is_held_with_nothing_sent(seller_check):
+    pid = await _approving()
+    seller_check["set"]("unavailable")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["pending_write"], row["claimed_by"]) == ("awaiting_authorization", None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+
+
+async def test_seller_a_checkout_being_placed_is_never_re_checked(seller_check):
+    """Past the confirm the money write is out: the poll and the lookup are reads, never stopped."""
+    pid = await _placing()
+    seller_check["set"]("excluded")
+    before = len(seller_check["calls"])
+    rail = Rail().on("checkout.await#poll", _checkout_await())
+    await _step(rail, pid)
+    assert len(seller_check["calls"]) == before
