@@ -2180,6 +2180,30 @@ def _total_re(currency: str) -> Optional["re.Pattern[str]"]:
 _TOTAL_RES = {currency: _total_re(currency) for currency in _TOTAL_MARKS}
 
 
+#: A logged shape is at most this long.
+VALUE_SHAPE_MAX = 24
+
+
+def value_shape(value: Any) -> str:
+    """A value's SHAPE for a log line, never its amount: every digit is 9, an ASCII letter or one of "$.,- " is
+    kept (currency codes and marks), anything else is "?", cut to VALUE_SHAPE_MAX.
+    A number is shaped from its repr ("21.98" -> "99.99"); None is "-"."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "bool"
+    text = repr(value) if isinstance(value, (int, float)) else str(value) if isinstance(value, str) else type(value).__name__
+    out = []
+    for ch in text[:VALUE_SHAPE_MAX]:
+        if ch.isdigit():
+            out.append("9")
+        elif (ch.isascii() and ch.isalpha()) or ch in "$.,- ":
+            out.append(ch)
+        else:
+            out.append("?")
+    return "".join(out) + ("+" if len(text) > VALUE_SHAPE_MAX else "")
+
+
 def checkout_total_minor(value: Any, currency: Any) -> Optional[int]:
     """The checkout's display total (`total`, a string) in minor units, or None when it does not read
     as an amount in `currency`. A currency mark is required (`_USD_TOTAL_RE` for USD, `_TOTAL_MARKS` for the
@@ -3012,6 +3036,11 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
         total = checkout_total_minor(data.get("total"), s.row.get("currency"))
+        if total is None and str(s.row.get("currency") or "").upper() == "USD":
+            # S1's flat total (checkout_amounts, rule 2), the shape the confirm card is already read in: a bare
+            # two-decimal "21.98" WITH the answer's own `currency` "USD". A bare amount with no currency stays
+            # unverified.
+            total = checkout_amounts.stated_usd_total_minor(data.get("total"), data.get("currency"))
         approved = s.row.get("quoted_total_minor")
         if data.get("currency") is not None and str(data.get("currency")).strip().upper() != str(
                 s.row.get("currency") or "").upper():
@@ -3020,7 +3049,12 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
             # "$250.00 CAD"), a bare "250.00", or $0.00 (on a positive ceiling more likely a misread than a
-            # free order): the ceiling cannot be checked. Held for a human.
+            # free order): the ceiling cannot be checked. Held for a human. The SHAPE of what was sent is logged
+            # (digits masked, never the amount), so the next unread spelling can be added from a measurement.
+            logger.warning("a2a_rail_worker: checkout total unverified purchase=%s total_type=%s total_shape=%s "
+                           "currency_type=%s currency_shape=%s", s.id, type(data.get("total")).__name__,
+                           value_shape(data.get("total")), type(data.get("currency")).__name__,
+                           value_shape(data.get("currency")))
             return await _checkout_hold(s, CHECKOUT_TOTAL_UNVERIFIED)
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
