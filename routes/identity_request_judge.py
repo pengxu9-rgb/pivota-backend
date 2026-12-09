@@ -180,9 +180,12 @@ def pair_views(body: JudgeBody, platforms: Optional[Mapping[str, str]] = None, *
     platforms = platforms or {}
     anchor = body.anchor.model_dump()
     a_stored = _stored(body.anchor, platforms, lookup_failed)
+    # A partner's line is its three text fields (the owner's grant): a gtin it sends is never read, not even by the rules.
+    a_gtin = body.anchor.gtin if body.anchor.source != "partner_input" else None
     return [rj.request_view(f"{body.request_id}#{i}", anchor, c.model_dump(),
                             sources={"a": body.anchor.source, "b": c.source},
-                            platforms={"a": a_stored, "b": _stored(c, platforms, lookup_failed)})
+                            platforms={"a": a_stored, "b": _stored(c, platforms, lookup_failed)},
+                            gtins={"a": a_gtin, "b": c.gtin if c.source != "partner_input" else None})
             for i, c in enumerate(body.candidates)]
 
 
@@ -305,4 +308,5 @@ async def judge(request: Request, started: float = Depends(_started_at),
         "mode": mode,
         "deadline_hit": run["deadline_hit"],
         "results": run["results"],
+        **({"rules_first": run["rules_first"]} if "rules_first" in run else {}),
     }
