@@ -24,6 +24,9 @@
 -- schema-guard-exempt: no startup heal; production applies this file by hand as a gated one-off after its PR has
 -- merged, and the sandbox gets it from the schema dump of production (docs/sandbox/schema_bootstrap.md).
 --
+-- The op CHECKs are written `op::text IN (...)`, the one spelling PostgreSQL deparses the same after a dump and
+-- restore, so a restored copy reads exactly as the reviewed shape.
+--
 -- Every name is schema-qualified, and the function pins its search_path: pg_restore runs with an empty search_path,
 -- and a writer's temporary table of the same name must not shadow these.
 
@@ -49,7 +52,7 @@ CREATE OR REPLACE TRIGGER sandbox_agent_owners_no_update
 CREATE TABLE IF NOT EXISTS public.provision_requests (
     jti VARCHAR(64) PRIMARY KEY CHECK (jti ~ '^[A-Za-z0-9_-]{16,64}$'),
     owner_ref VARCHAR(64) NOT NULL CHECK (owner_ref ~ '^[0-9a-f]{64}$'),
-    op VARCHAR(32) NOT NULL CHECK (op IN (
+    op VARCHAR(32) NOT NULL CHECK (op::text IN (
         'agent.create', 'key.list', 'key.create', 'key.revoke', 'issuer.put', 'issuer.delete', 'readiness.get')),
     exp TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -59,7 +62,7 @@ CREATE INDEX IF NOT EXISTS idx_provision_requests_owner_created ON public.provis
 
 CREATE TABLE IF NOT EXISTS public.provision_idempotency (
     owner_ref VARCHAR(64) NOT NULL CHECK (owner_ref ~ '^[0-9a-f]{64}$'),
-    op VARCHAR(32) NOT NULL CHECK (op IN ('agent.create', 'key.create')),
+    op VARCHAR(32) NOT NULL CHECK (op::text IN ('agent.create', 'key.create')),
     idempotency_key VARCHAR(64) NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9._:-]{8,64}$'),
     agent_id VARCHAR(50) NOT NULL CHECK (agent_id ~ '^agent_[0-9a-f]{16}$'),
     key_id INTEGER CHECK (key_id IS NULL OR key_id > 0),
