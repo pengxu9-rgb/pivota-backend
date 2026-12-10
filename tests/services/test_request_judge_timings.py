@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import httpx
@@ -45,32 +44,52 @@ def _fresh(monkeypatch):
 
 # --- the call line reaches stdout, as the server is configured ----------------------------------------------------
 
-SERVER_LIKE = textwrap.dedent("""
-    import logging, os
-    from middleware.structured_logging import setup_structured_logging
-    setup_structured_logging()  # what main.py runs; it gives the root no handler and no level
-    assert not logging.getLogger().handlers and logging.getLogger().level == logging.WARNING
-    from services import identity_request_judge as rj
-    rj.log_call(request_id="zq-req", mode_="shadow", models={"matcher": "gemini-zq-m", "sceptic": "gemini-zq-s"},
-                run={"results": [], "calls": 2, "deadline_hit": False,
-                     "roles": {"matcher": rj.role_summary([("ok", 1.2)]), "sceptic": rj.role_summary([("timeout", 9.9)])}},
-                stages_ms={"total_ms": 9900}, thinking={"matcher": "MEDIUM", "sceptic": "LOW"})
-    rj.logger.warning("identity_request_judge: zq warning")
-""")
+# How the web server sets logging up (infra/gcp/Dockerfile: `uvicorn main:app`, no --log-config): uvicorn applies its
+# own LOGGING_CONFIG (no root key, disable_existing_loggers False) BEFORE it imports main, and main never calls
+# setup_structured_logging (routes/scheduler_health.py, services/checkout_preflight.py say why). The other orders: no
+# config at all, and a dictConfig AFTER the module was imported (it closes the handler but leaves it on the logger).
+SETUPS = {
+    "uvicorn_then_import": """
+import logging.config, uvicorn.config
+logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
+from services import identity_request_judge as rj
+""",
+    "no_config": """
+from services import identity_request_judge as rj
+""",
+    "import_then_dictconfig": """
+from services import identity_request_judge as rj
+import logging.config, uvicorn.config
+from middleware.structured_logging import setup_structured_logging
+setup_structured_logging()
+logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
+""",
+}
+
+CALL = """
+import logging
+assert not logging.getLogger().handlers and logging.getLogger().level == logging.WARNING  # as in the server
+rj.log_call(request_id="zq-req", mode_="shadow", models={"matcher": "gemini-zq-m", "sceptic": "gemini-zq-s"},
+            run={"results": [], "calls": 2, "deadline_hit": False,
+                 "roles": {"matcher": rj.role_summary([("ok", 1.2)]), "sceptic": rj.role_summary([("timeout", 9.9)])}},
+            stages_ms={"total_ms": 9900}, thinking={"matcher": "MEDIUM", "sceptic": "LOW"})
+rj.logger.warning("identity_request_judge: zq warning")
+"""
 
 
-def run_server_like(tmp_path):
+def run_server_like(tmp_path, setup):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HTTP_PROXY", "HTTPS_PROXY"))}
     env["PYTHONPATH"] = str(REPO)
-    p = subprocess.run([sys.executable, "-c", SERVER_LIKE], cwd=tmp_path, env=env, capture_output=True, text=True,
-                       timeout=120)
+    p = subprocess.run([sys.executable, "-c", SETUPS[setup] + CALL], cwd=tmp_path, env=env, capture_output=True,
+                       text=True, timeout=120)
     assert p.returncode == 0, p.stderr[-2000:]
     return p
 
 
-def test_the_call_line_reaches_stdout_once_as_one_json_object_in_a_server_configured_process(tmp_path):
-    p = run_server_like(tmp_path)
-    lines = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()]
+@pytest.mark.parametrize("setup", sorted(SETUPS))
+def test_the_call_line_reaches_stdout_once_as_one_json_object(tmp_path, setup):
+    p = run_server_like(tmp_path, setup)
+    lines = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip().startswith("{")]
     calls = [ln for ln in lines if ln.get("event") == rj.LOG_EVENT]
     assert len(calls) == 1
     line = calls[0]
@@ -80,10 +99,12 @@ def test_the_call_line_reaches_stdout_once_as_one_json_object_in_a_server_config
     assert rj.LOG_EVENT not in p.stderr
 
 
-def test_a_warning_reaches_stdout_with_its_severity(tmp_path):
-    p = run_server_like(tmp_path)
-    warns = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip() and '"severity"' in ln]
+@pytest.mark.parametrize("setup", sorted(SETUPS))
+def test_a_warning_reaches_stdout_once_with_its_severity(tmp_path, setup):
+    p = run_server_like(tmp_path, setup)
+    warns = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip().startswith("{") and '"severity"' in ln]
     assert warns == [{"severity": "WARNING", "message": "identity_request_judge: zq warning"}]
+    assert "zq warning" not in p.stderr
 
 
 def test_the_handler_is_installed_once():
