@@ -404,13 +404,13 @@ async def get_protocol_usage_stats(
         """
         SELECT 
             pe.agent_id,
-            a.name as agent_name,
+            a.agent_name AS agent_name,
             COUNT(*) as event_count,
             COUNT(DISTINCT pe.protocol_name) as protocols_used
         FROM protocol_events pe
         JOIN agents a ON pe.agent_id = a.agent_id
         WHERE pe.created_at >= :cutoff
-        GROUP BY pe.agent_id, a.name
+        GROUP BY pe.agent_id, a.agent_name
         ORDER BY event_count DESC
         LIMIT 10
         """,
@@ -470,7 +470,7 @@ async def get_protocol_adoption(
         SELECT 
             ap.protocol_name,
             ap.agent_id,
-            a.name as agent_name,
+            a.agent_name AS agent_name,
             ap.created_at
         FROM agent_protocols ap
         JOIN agents a ON ap.agent_id = a.agent_id
