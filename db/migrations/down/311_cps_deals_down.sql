@@ -1,6 +1,6 @@
 -- Reverses 311, ONE statement: refused while any deal exists (deals, their terms and their history are the only
 -- record of what each merchant agreed to pay, and who approved it), so nothing is dropped. Empty: the five tables
--- (with their triggers) and the three functions go. Every /employee/cps route answers 503 while they are missing
+-- (with their triggers) and the six functions go. Every /employee/cps route answers 503 while they are missing
 -- (services/cps_deals.deals_ready).
 DO $down$
 BEGIN
@@ -17,5 +17,8 @@ BEGIN
     DROP FUNCTION IF EXISTS public.cps_refuse_mutation();
     DROP FUNCTION IF EXISTS public.cps_deals_guard();
     DROP FUNCTION IF EXISTS public.cps_deal_domains_guard();
+    DROP FUNCTION IF EXISTS public.cps_deal_terms_insert_guard();
+    DROP FUNCTION IF EXISTS public.cps_deal_events_insert_guard();
+    DROP FUNCTION IF EXISTS public.cps_deals_status_matches_history();
 END
 $down$;

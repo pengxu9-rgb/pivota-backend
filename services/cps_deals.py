@@ -26,11 +26,11 @@ from db.database import database
 TABLES = ("cps_deals", "cps_deal_domains", "cps_deal_terms", "cps_deal_terms_decisions", "cps_deal_events")
 #: The triggers the tables cannot be trusted without (311): the append-only and row guards.
 TRIGGERS = {
-    "cps_deals": ("cps_deals_guarded", "cps_deals_no_truncate"),
+    "cps_deals": ("cps_deals_guarded", "cps_deals_no_truncate", "cps_deals_status_checked"),
     "cps_deal_domains": ("cps_deal_domains_guarded", "cps_deal_domains_no_truncate"),
-    "cps_deal_terms": ("cps_deal_terms_immutable",),
-    "cps_deal_terms_decisions": ("cps_deal_terms_decisions_immutable",),
-    "cps_deal_events": ("cps_deal_events_immutable",),
+    "cps_deal_terms": ("cps_deal_terms_immutable", "cps_deal_terms_insert_checked"),
+    "cps_deal_terms_decisions": ("cps_deal_terms_decisions_immutable", "cps_deal_terms_decisions_insert_checked"),
+    "cps_deal_events": ("cps_deal_events_immutable", "cps_deal_events_insert_checked"),
 }
 
 STATUSES = ("draft", "live", "paused", "ended")
@@ -490,9 +490,11 @@ async def change_status(actor: Any, deal_id: str, action: str) -> Dict[str, Any]
             raise DealError(409, "approved_terms_required")
         if to == "live" and (await database.fetch_one(_HELD_COUNT_SQL, {"deal_id": deal_id}))["n"] == 0:
             raise DealError(409, "domain_required")
+        # The status first, then its history entry (311 checks each against the other), then, for an end, the
+        # domains it held: a live deal must keep one, an ended deal keeps none.
+        await database.execute(_STATUS_SQL, {"deal_id": deal_id, "status": to})
+        await _event(deal_id, kind, actor)
         if to == "ended":
             for released in await database.fetch_all(_RELEASE_ALL_SQL, {"deal_id": deal_id}):
                 await _event(deal_id, "domain_released", actor, domain=released["domain"])
-        await database.execute(_STATUS_SQL, {"deal_id": deal_id, "status": to})
-        await _event(deal_id, kind, actor)
     return await get_deal(deal_id)

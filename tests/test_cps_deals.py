@@ -137,7 +137,11 @@ def test_311_states_how_it_is_applied_and_qualifies_every_name():
     assert up.count("SET search_path = pg_catalog, pg_temp") == up.count("CREATE OR REPLACE FUNCTION")
     for table, names in cps_deals.TRIGGERS.items():
         for name in names:
-            assert re.search(rf"CREATE OR REPLACE TRIGGER {name}\s+BEFORE [A-Z ]+ ON public\.{table}\b", up), name
+            assert re.search(rf"CREATE (?:OR REPLACE |CONSTRAINT )TRIGGER {name}\s+(?:BEFORE|AFTER) [A-Z ]+ ON "
+                             rf"public\.{table}\b", up), name
+    # The constraint trigger has no OR REPLACE: it is dropped first, so the file can be re-run.
+    assert "DROP TRIGGER IF EXISTS cps_deals_status_checked ON public.cps_deals;" in up
+    assert "DEFERRABLE INITIALLY DEFERRED" in up
 
 
 def test_the_second_person_rule_and_the_proposer_copy_are_in_the_schema():

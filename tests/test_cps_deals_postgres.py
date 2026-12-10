@@ -251,6 +251,94 @@ async def test_the_database_keeps_the_rules_without_the_service(db):
         await db.execute("UPDATE public.cps_deal_domains SET released_at = CURRENT_TIMESTAMP")
 
 
+_PAST = "TIMESTAMPTZ '2020-01-01 00:00:00+00'"
+_AHEAD = "TIMESTAMPTZ '2100-01-01 00:00:00+00'"
+
+
+async def _now(db):
+    return (await db.fetch_one("SELECT CURRENT_TIMESTAMP AS t"))["t"]
+
+
+async def test_a_row_written_past_the_service_starts_in_its_first_state_and_on_the_databases_clock(db):
+    """Review: an INSERT is guarded too. The commission ledger (314) reads holds, approvals and the history's dates
+    to decide which sales a deal earns on, so none of them can be inserted in a later state or with a chosen date."""
+    deal_id, terms_id = await _live_deal()
+    refused = {
+        "a deal inserted live": ("INSERT INTO public.cps_deals (deal_id, display_name, status, created_by) "
+                                 f"VALUES ('cpsd_{'e' * 24}', 'X', 'live', '{ALICE}')", "created draft"),
+        "a domain inserted released": (f"INSERT INTO public.cps_deal_domains (deal_id, domain, released_at) VALUES "
+                                       f"('{deal_id}', 'late.example.com', CURRENT_TIMESTAMP)", "added held"),
+        "a second went_live": (f"INSERT INTO public.cps_deal_events (deal_id, kind, actor) VALUES ('{deal_id}', "
+                               f"'went_live', '{BOB}')", "does not follow"),
+        "a resume while live": (f"INSERT INTO public.cps_deal_events (deal_id, kind, actor) VALUES ('{deal_id}', "
+                                f"'resumed', '{BOB}')", "does not follow"),
+        "a pause entry on a live deal": (f"INSERT INTO public.cps_deal_events (deal_id, kind, actor) VALUES "
+                                         f"('{deal_id}', 'paused', '{BOB}')", "does not follow"),
+        "a pause with no history entry": ("UPDATE public.cps_deals SET status = 'paused'", "not what the deal's history"),
+        "a live deal's last domain released": ("UPDATE public.cps_deal_domains SET released_at = CURRENT_TIMESTAMP",
+                                               "a live deal keeps a domain"),
+    }
+    for what, (statement, words) in refused.items():
+        with pytest.raises(Exception, match=words):
+            await db.execute(statement)
+        assert await cps_deals.deals_ready(), what
+    # Dates are the database's, whatever the writer sends.
+    draft = await _deal(domains=("dated.example.com",), name="Dated")
+    await db.execute(f"INSERT INTO public.cps_deal_domains (deal_id, domain, held_from) VALUES ('{draft}', "
+                     f"'backdated.example.com', {_PAST})")
+    await db.execute(f"INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, basis, return_window_days, "
+                     f"invoice_currency, payment_due_days, agent_share_bp, proposed_by, proposed_at) VALUES "
+                     f"('cpst_{'d' * 24}', '{draft}', 800, 'item_price_before_tax_and_shipping', 30, 'USD', 30, 0, "
+                     f"'{ALICE}', {_PAST})")
+    await db.execute(f"INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, decided_by, "
+                     f"decided_at) VALUES ('cpst_{'d' * 24}', '{ALICE}', 'approved', '{BOB}', {_PAST})")
+    await db.execute(f"INSERT INTO public.cps_deal_events (deal_id, kind, actor, at) VALUES ('{draft}', "
+                     f"'domain_added', '{ALICE}', {_AHEAD})")
+    floor = (await _now(db)).replace(year=2026, month=1, day=1)
+    got = await db.fetch_one(
+        "SELECT (SELECT MIN(held_from) FROM public.cps_deal_domains WHERE deal_id = :d) AS held, "
+        "(SELECT proposed_at FROM public.cps_deal_terms WHERE terms_id = :t) AS proposed, "
+        "(SELECT decided_at FROM public.cps_deal_terms_decisions WHERE terms_id = :t) AS decided, "
+        "(SELECT MAX(at) FROM public.cps_deal_events WHERE deal_id = :d) AS at",
+        {"d": draft, "t": "cpst_" + "d" * 24})
+    for name in ("held", "proposed", "decided"):
+        assert got[name] > floor, name
+    assert got["at"].year < 2100
+    # A release is dated now, whatever the writer sends: a hold cannot be stretched past its release.
+    await db.execute(f"UPDATE public.cps_deal_domains SET released_at = {_AHEAD} "
+                     f"WHERE deal_id = '{draft}' AND domain = 'backdated.example.com'")
+    released = (await db.fetch_one("SELECT released_at FROM public.cps_deal_domains WHERE domain = "
+                                   "'backdated.example.com'"))["released_at"]
+    assert released.year < 2100
+    # Status lines, held by the database: a draft cannot pause, and goes live only with terms and a domain.
+    with pytest.raises(Exception, match="cannot become"):
+        await db.execute(f"UPDATE public.cps_deals SET status = 'paused' WHERE deal_id = '{draft}'")
+    untermed = (await cps_deals.create_deal(ALICE, {"display_name": "No terms", "domains": ["noterms.example.com"]}))[
+        "deal"]["deal_id"]
+    with pytest.raises(Exception, match="only with approved terms"):
+        await db.execute(f"UPDATE public.cps_deals SET status = 'live' WHERE deal_id = '{untermed}'")
+    # An ended deal takes no domain and no terms.
+    await cps_deals.change_status(BOB, deal_id, "end")
+    with pytest.raises(Exception, match="takes no domain"):
+        await db.execute(f"INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES ('{deal_id}', 'x2.example.com')")
+    with pytest.raises(Exception, match="takes no terms"):
+        await db.execute(f"INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, basis, "
+                         f"return_window_days, invoice_currency, payment_due_days, agent_share_bp, proposed_by) VALUES "
+                         f"('cpst_{'f' * 24}', '{deal_id}', 1, 'item_price_before_tax_and_shipping', 1, 'USD', 1, 1, "
+                         f"'{ALICE}')")
+    assert terms_id
+
+
+async def test_ending_a_live_deal_releases_its_domains_after_the_status_and_its_entry(db):
+    deal_id, _ = await _live_deal(domains=("one.example.com", "two.example.com"))
+    await cps_deals.change_status(BOB, deal_id, "end")
+    kinds = [r["kind"] for r in await db.fetch_all(
+        "SELECT kind FROM public.cps_deal_events WHERE deal_id = :d ORDER BY event_id", {"d": deal_id})]
+    assert kinds[-3:] == ["ended", "domain_released", "domain_released"]
+    assert (await db.fetch_one("SELECT COUNT(*) AS n FROM public.cps_deal_domains WHERE deal_id = :d AND "
+                               "released_at IS NULL", {"d": deal_id}))["n"] == 0
+
+
 # ── 311 itself: down, an empty search_path and a temporary twin, a real dump and restore ────────────────────────
 
 async def test_311_down_refuses_while_a_deal_exists_and_drops_everything_once_empty(db):
@@ -331,9 +419,19 @@ async def test_311_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
                 await conn.execute("INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, "
                                    "decided_by) SELECT terms_id, proposed_by, 'approved', proposed_by "
                                    "FROM public.cps_deal_terms LIMIT 1")
-            nxt = await conn.fetchval("INSERT INTO public.cps_deal_events (deal_id, kind, actor) "
-                                      "VALUES ($1, 'paused', 'staff_x') RETURNING event_id", deal_id)
+            nxt = await conn.fetchval("INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) "
+                                      "VALUES ($1, 'domain_added', 'staff_x', 'z.example.com') RETURNING event_id",
+                                      deal_id)
             assert nxt == 6  # the event sequence came back at its value
+            # ... and the INSERT guards came back with the tables.
+            with pytest.raises(asyncpg.RaiseError, match="does not follow"):
+                await conn.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor) "
+                                   "VALUES ($1, 'paused', 'staff_x')", deal_id)
+            with pytest.raises(asyncpg.RaiseError, match="created draft"):
+                await conn.execute("INSERT INTO public.cps_deals (deal_id, display_name, status, created_by) "
+                                   "VALUES ('cpsd_' || repeat('9', 24), 'X', 'live', 'staff_x')")
+            with pytest.raises(asyncpg.RaiseError, match="history"):
+                await conn.execute("UPDATE public.cps_deals SET status = 'paused' WHERE deal_id = $1", deal_id)
         finally:
             await conn.close()
     finally:

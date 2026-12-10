@@ -20,6 +20,17 @@
 --
 -- No buyer data: deals name stores, rates and staff user ids (never an email: the CHECKs below).
 --
+-- THE DATABASE KEEPS THE RULES WITHOUT THE SERVICE, on INSERT as well as UPDATE (the commission ledger, migration 314,
+-- reads these rows to decide which sales a deal earns on, so a row written past the service must not move money):
+--   * every time is the database's clock (CURRENT_TIMESTAMP, set by a BEFORE INSERT trigger), never the writer's: no
+--     hold, approval or history entry can be backdated or dated ahead;
+--   * a deal is created draft; its status moves only draft -> live, live <-> paused, and draft/live/paused -> ended;
+--     going live needs approved terms and a held domain; a live deal keeps a domain;
+--   * a domain is held from the moment it is added, and released at the moment it is released; an ended deal takes
+--     no domain and no terms;
+--   * the history's status entries follow the same lines, and at commit a deal's status is the one its history says
+--     (a deferred constraint trigger), so the ledger's reading of when a deal was live is the deal's own.
+--
 -- THESE TABLES HAVE NO STARTUP HEAL, ON PURPOSE (schema-guard-exempt: no startup heal; a gated one-off builds them).
 -- Production does not run db/migrations/ at boot: this file is applied there once, by hand, as a gated one-off after
 -- its PR has merged. Until then services/cps_deals.deals_ready answers False and every /employee/cps route answers
@@ -121,12 +132,21 @@ CREATE OR REPLACE TRIGGER cps_deal_domains_no_truncate
     BEFORE TRUNCATE ON public.cps_deal_domains
     FOR EACH STATEMENT EXECUTE FUNCTION public.cps_refuse_mutation();
 
--- A deal: never deleted; only status and updated_at change; an ended deal never changes again.
+-- A deal: created draft, never deleted; only status (along its lines) and updated_at change; an ended deal never
+-- changes again.
 CREATE OR REPLACE FUNCTION public.cps_deals_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'cps_deals rows are never deleted';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status IS DISTINCT FROM 'draft' THEN
+            RAISE EXCEPTION 'cps_deals: a deal is created draft';
+        END IF;
+        NEW.created_at := CURRENT_TIMESTAMP;
+        NEW.updated_at := CURRENT_TIMESTAMP;
+        RETURN NEW;
     END IF;
     IF OLD.status = 'ended' THEN
         RAISE EXCEPTION 'cps_deals: an ended deal never changes';
@@ -137,30 +157,150 @@ BEGIN
        OR NEW.created_by IS DISTINCT FROM OLD.created_by OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
         RAISE EXCEPTION 'cps_deals: only status and updated_at change';
     END IF;
+    IF NEW.status IS DISTINCT FROM OLD.status THEN
+        IF NOT ((OLD.status = 'draft' AND NEW.status = 'live') OR (OLD.status = 'live' AND NEW.status = 'paused')
+                OR (OLD.status = 'paused' AND NEW.status = 'live') OR NEW.status = 'ended') THEN
+            RAISE EXCEPTION 'cps_deals: status % cannot become %', OLD.status, NEW.status;
+        END IF;
+        IF NEW.status = 'live' AND NOT EXISTS (
+                SELECT 1 FROM public.cps_deal_terms t JOIN public.cps_deal_terms_decisions x ON x.terms_id = t.terms_id
+                 WHERE t.deal_id = NEW.deal_id AND x.decision = 'approved') THEN
+            RAISE EXCEPTION 'cps_deals: a deal goes live only with approved terms';
+        END IF;
+        IF NEW.status = 'live' AND NOT EXISTS (
+                SELECT 1 FROM public.cps_deal_domains d WHERE d.deal_id = NEW.deal_id AND d.released_at IS NULL) THEN
+            RAISE EXCEPTION 'cps_deals: a deal goes live only with a held domain';
+        END IF;
+    END IF;
+    NEW.updated_at := CURRENT_TIMESTAMP;
     RETURN NEW;
 END;
 $fn$;
 
 CREATE OR REPLACE TRIGGER cps_deals_guarded
-    BEFORE UPDATE OR DELETE ON public.cps_deals
+    BEFORE INSERT OR UPDATE OR DELETE ON public.cps_deals
     FOR EACH ROW EXECUTE FUNCTION public.cps_deals_guard();
 
--- A held domain: never deleted; changes once, when released_at is set.
+-- A held domain: held from the moment it is added (never by an ended deal); never deleted; changes once, when it is
+-- released, at that moment; a live deal keeps at least one.
 CREATE OR REPLACE FUNCTION public.cps_deal_domains_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+    deal_status TEXT;
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'cps_deal_domains rows are never deleted';
+    END IF;
+    SELECT d.status INTO deal_status FROM public.cps_deals d WHERE d.deal_id = NEW.deal_id;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.released_at IS NOT NULL THEN
+            RAISE EXCEPTION 'cps_deal_domains: a domain is added held, and released later';
+        END IF;
+        IF deal_status = 'ended' THEN
+            RAISE EXCEPTION 'cps_deal_domains: an ended deal takes no domain';
+        END IF;
+        NEW.held_from := CURRENT_TIMESTAMP;
+        RETURN NEW;
     END IF;
     IF OLD.released_at IS NOT NULL OR NEW.released_at IS NULL
        OR NEW.deal_id IS DISTINCT FROM OLD.deal_id OR NEW.domain IS DISTINCT FROM OLD.domain
        OR NEW.held_from IS DISTINCT FROM OLD.held_from THEN
         RAISE EXCEPTION 'cps_deal_domains: a row changes once, when it is released';
     END IF;
+    IF deal_status = 'live' AND NOT EXISTS (
+            SELECT 1 FROM public.cps_deal_domains o
+             WHERE o.deal_id = NEW.deal_id AND o.released_at IS NULL
+               AND (o.domain, o.held_from) IS DISTINCT FROM (NEW.domain, NEW.held_from)) THEN
+        RAISE EXCEPTION 'cps_deal_domains: a live deal keeps a domain';
+    END IF;
+    NEW.released_at := CURRENT_TIMESTAMP;
     RETURN NEW;
 END;
 $fn$;
 
 CREATE OR REPLACE TRIGGER cps_deal_domains_guarded
-    BEFORE UPDATE OR DELETE ON public.cps_deal_domains
+    BEFORE INSERT OR UPDATE OR DELETE ON public.cps_deal_domains
     FOR EACH ROW EXECUTE FUNCTION public.cps_deal_domains_guard();
+
+-- Terms are proposed now, never for an ended deal; a decision is made now.
+CREATE OR REPLACE FUNCTION public.cps_deal_terms_insert_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+    IF TG_TABLE_NAME = 'cps_deal_terms' THEN
+        IF EXISTS (SELECT 1 FROM public.cps_deals d WHERE d.deal_id = NEW.deal_id AND d.status = 'ended') THEN
+            RAISE EXCEPTION 'cps_deal_terms: an ended deal takes no terms';
+        END IF;
+        NEW.proposed_at := CURRENT_TIMESTAMP;
+    ELSE
+        NEW.decided_at := CURRENT_TIMESTAMP;
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE TRIGGER cps_deal_terms_insert_checked
+    BEFORE INSERT ON public.cps_deal_terms
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_terms_insert_guard();
+CREATE OR REPLACE TRIGGER cps_deal_terms_decisions_insert_checked
+    BEFORE INSERT ON public.cps_deal_terms_decisions
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_terms_insert_guard();
+
+-- A history entry is dated now. A status entry follows the status lines from the entry before it, and names the
+-- status the deal has at that moment (the service changes the status, then writes its entry).
+CREATE OR REPLACE FUNCTION public.cps_deal_events_insert_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+    deal_status TEXT;
+    last_kind TEXT;
+BEGIN
+    NEW.at := CURRENT_TIMESTAMP;
+    IF NEW.kind IN ('went_live', 'paused', 'resumed', 'ended') THEN
+        SELECT d.status INTO deal_status FROM public.cps_deals d WHERE d.deal_id = NEW.deal_id;
+        SELECT e.kind INTO last_kind FROM public.cps_deal_events e
+         WHERE e.deal_id = NEW.deal_id AND e.kind IN ('went_live', 'paused', 'resumed', 'ended')
+         ORDER BY e.event_id DESC LIMIT 1;
+        IF NOT ((NEW.kind = 'went_live' AND deal_status = 'live' AND last_kind IS NULL)
+                OR (NEW.kind = 'paused' AND deal_status = 'paused' AND last_kind IN ('went_live', 'resumed'))
+                OR (NEW.kind = 'resumed' AND deal_status = 'live' AND last_kind = 'paused')
+                OR (NEW.kind = 'ended' AND deal_status = 'ended' AND last_kind IS DISTINCT FROM 'ended')) THEN
+            RAISE EXCEPTION 'cps_deal_events: % does not follow the deal''s history', NEW.kind;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE TRIGGER cps_deal_events_insert_checked
+    BEFORE INSERT ON public.cps_deal_events
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_events_insert_guard();
+
+-- At commit, a deal's status is the one its history says: draft with no status entry, live after went_live or
+-- resumed, paused after paused, ended after ended. A status changed with no entry, or an entry with no change, is
+-- refused when the transaction commits.
+CREATE OR REPLACE FUNCTION public.cps_deals_status_matches_history() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+    deal_status TEXT;
+    last_kind TEXT;
+    history_says TEXT;
+BEGIN
+    SELECT d.status INTO deal_status FROM public.cps_deals d WHERE d.deal_id = NEW.deal_id;
+    SELECT e.kind INTO last_kind FROM public.cps_deal_events e
+     WHERE e.deal_id = NEW.deal_id AND e.kind IN ('went_live', 'paused', 'resumed', 'ended')
+     ORDER BY e.event_id DESC LIMIT 1;
+    history_says := CASE WHEN last_kind IS NULL THEN 'draft'
+                         WHEN last_kind IN ('went_live', 'resumed') THEN 'live'
+                         ELSE last_kind END;
+    IF deal_status IS DISTINCT FROM history_says THEN
+        RAISE EXCEPTION 'cps_deals: status % is not what the deal''s history says', deal_status;
+    END IF;
+    RETURN NULL;
+END;
+$fn$;
+
+-- A constraint trigger has no OR REPLACE: dropped and made again, so the file can be re-run.
+DROP TRIGGER IF EXISTS cps_deals_status_checked ON public.cps_deals;
+CREATE CONSTRAINT TRIGGER cps_deals_status_checked
+    AFTER INSERT OR UPDATE ON public.cps_deals
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deals_status_matches_history();
