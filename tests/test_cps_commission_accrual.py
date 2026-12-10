@@ -476,7 +476,7 @@ def test_314_is_exempt_from_the_startup_heal_and_names_every_table_with_its_sche
 
 def test_the_stages_the_reads_know_are_the_migrations():
     up = _UP.read_text()
-    assert "stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')" in " ".join(up.split())
+    assert "stage::text IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')" in " ".join(up.split())
     assert accrual.STAGES == ("pending", "approved", "reversed", "invoiced", "paid")
 
 

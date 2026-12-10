@@ -23,7 +23,7 @@ from services import cps_commission_accrual as accrual
 from services import cps_deals
 from tests import test_agent_activity_report_postgres as activity
 from tests.test_a2a_rail_held_wait_close_postgres import _pg_bin
-from tests.test_cps_deals_postgres import ALICE, BOB, _staff_tables
+from tests.test_cps_deals_postgres import ALICE, BOB, CPS_CONSTRAINT_DEFS_SQL, _staff_tables
 
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
@@ -904,6 +904,8 @@ async def test_314_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
     import asyncpg
 
     entry = await _one_entry(db)
+    before = {r["name"]: r["def"] for r in await db.fetch_all(CPS_CONSTRAINT_DEFS_SQL)}
+    assert any(n.startswith("cps_commission_entries.") for n in before) and any(n.startswith("cps_deals.") for n in before)
     server = int((await db.fetch_one("SHOW server_version_num"))["server_version_num"]) // 10000
     bin_dir = _pg_bin(server)
     if bin_dir is None:
@@ -924,6 +926,9 @@ async def test_314_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
         assert done.returncode == 0, done.stderr.decode()[-2000:]
         conn = await asyncpg.connect(f"{base}/{dst}")
         try:
+            # 311's and 314's constraints print back exactly as migrated: a restored copy reads the reviewed shape.
+            after = {r["name"]: r["def"] for r in await conn.fetch(CPS_CONSTRAINT_DEFS_SQL)}
+            assert after == before
             got = await conn.fetchrow("SELECT commission_minor, stage FROM public.cps_commission_entries "
                                       "WHERE entry_id = $1", entry["entry_id"])
             assert (got["commission_minor"], got["stage"]) == (144, "pending")

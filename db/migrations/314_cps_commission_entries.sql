@@ -24,6 +24,9 @@
 -- its PR has merged. Until then services/cps_commission_accrual.ledger_ready answers False: the job does nothing
 -- and the ledger routes answer 503. A new, empty table. Every name is schema-qualified; every function pins its
 -- search_path.
+--
+-- Each `col IN (...)` in a CHECK is written `col::text IN (...)`, as in 311 and 313: the one spelling PostgreSQL prints
+-- the same after a dump and restore, so a restored copy reads exactly as the reviewed shape.
 
 -- An entry's terms are its own deal's terms: the key below rests on 311's uq_cps_deal_terms_terms_deal.
 
@@ -54,23 +57,23 @@ CREATE TABLE IF NOT EXISTS public.cps_commission_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CONSTRAINT pk_cps_commission_entries PRIMARY KEY (entry_id),
     CONSTRAINT ck_cps_commission_entries_id CHECK (entry_id ~ '^cpse_[0-9a-f]{24}$'),
-    CONSTRAINT ck_cps_commission_entries_source_kind CHECK (source_kind IN ('a2a', 'reap', 'ucp_handoff')),
+    CONSTRAINT ck_cps_commission_entries_source_kind CHECK (source_kind::text IN ('a2a', 'reap', 'ucp_handoff')),
     CONSTRAINT ck_cps_commission_entries_source_ref CHECK (
         length(source_ref) > 0 AND position('@' in source_ref) = 0),
-    CONSTRAINT ck_cps_commission_entries_confirmed_by CHECK (confirmed_by IN ('our_rail', 'store_report')),
+    CONSTRAINT ck_cps_commission_entries_confirmed_by CHECK (confirmed_by::text IN ('our_rail', 'store_report')),
     CONSTRAINT fk_cps_commission_entries_deal FOREIGN KEY (deal_id) REFERENCES public.cps_deals (deal_id),
     CONSTRAINT ck_cps_commission_entries_agent_id CHECK (agent_id IS NULL OR position('@' in agent_id) = 0),
     CONSTRAINT ck_cps_commission_entries_currency CHECK (currency ~ '^[A-Z]{3}$'),
-    CONSTRAINT ck_cps_commission_entries_basis_status CHECK (basis_status IN ('known', 'unknown')),
+    CONSTRAINT ck_cps_commission_entries_basis_status CHECK (basis_status::text IN ('known', 'unknown')),
     CONSTRAINT ck_cps_commission_entries_basis_bounds CHECK (
         basis_minor IS NULL OR (basis_minor >= 0 AND basis_minor <= 1000000000000)),
     CONSTRAINT ck_cps_commission_entries_rate CHECK (rate_bp BETWEEN 0 AND 10000),
     CONSTRAINT ck_cps_commission_entries_commission CHECK (commission_minor IS NULL OR commission_minor >= 0),
     CONSTRAINT ck_cps_commission_entries_agent_share_bp CHECK (agent_share_bp BETWEEN 0 AND 10000),
     CONSTRAINT ck_cps_commission_entries_agent_share CHECK (agent_share_minor IS NULL OR agent_share_minor >= 0),
-    CONSTRAINT ck_cps_commission_entries_stage CHECK (stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')),
+    CONSTRAINT ck_cps_commission_entries_stage CHECK (stage::text IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')),
     CONSTRAINT ck_cps_commission_entries_reversed_reason CHECK (
-        reversed_reason IS NULL OR reversed_reason IN ('refund_reported', 'test_order')),
+        reversed_reason IS NULL OR reversed_reason::text IN ('refund_reported', 'test_order')),
     CONSTRAINT uq_cps_commission_entries_sale UNIQUE (source_kind, source_ref),
     CONSTRAINT fk_cps_commission_entries_terms FOREIGN KEY (terms_id, deal_id)
         REFERENCES public.cps_deal_terms (terms_id, deal_id),
@@ -88,11 +91,11 @@ CREATE TABLE IF NOT EXISTS public.cps_commission_entries (
             AND agent_share_minor = (commission_minor * agent_share_bp) / 10000)),
     CONSTRAINT ck_cps_commission_entries_stage_times CHECK (
         (stage = 'pending' AND approved_at IS NULL AND reversed_at IS NULL AND reversed_reason IS NULL)
-        OR (stage IN ('approved', 'invoiced', 'paid') AND approved_at IS NOT NULL AND reversed_at IS NULL
+        OR (stage::text IN ('approved', 'invoiced', 'paid') AND approved_at IS NOT NULL AND reversed_at IS NULL
             AND reversed_reason IS NULL)
         OR (stage = 'reversed' AND reversed_at IS NOT NULL AND reversed_reason IS NOT NULL)),
     CONSTRAINT ck_cps_commission_entries_unknown_never_billed CHECK (
-        basis_status = 'known' OR stage NOT IN ('invoiced', 'paid')),
+        basis_status = 'known' OR stage::text NOT IN ('invoiced', 'paid')),
     CONSTRAINT ck_cps_commission_entries_window CHECK (window_ends_at >= sold_at)
 );
 
