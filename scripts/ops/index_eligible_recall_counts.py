@@ -1,6 +1,7 @@
-"""READ-ONLY before-and-after counts for the INDEX_ELIGIBLE_RECALL flip (ADR-033 phase 1, P10).
+"""READ-ONLY flag-off and flag-on counts for INDEX_ELIGIBLE_RECALL (ADR-033 phase 1, P10).
 
-The flag turns on the OFFER-FREE citable lane (citation-only rows, never buyable). It reaches only
+What the flag changes, whichever way it is set where this runs (it is on in prod web today, so this
+measures what the lane adds and displaces now, and what turning it off would take away). The flag turns on the OFFER-FREE citable lane (citation-only rows, never buyable). It reaches only
 surfaces that do not run in strict serving mode:
   * citation_search  /agent/v1/citation/search: empty with the flag off; the lane's rows with it on.
   * pivot_query      /v1/pivot/query at the request defaults (limit 20, external fallback on).
@@ -15,7 +16,9 @@ swallows them, so they are counted from its log line) and the time each call too
 Writes nothing: every pooled connection is opened with default_transaction_read_only=on, and the
 work runs in one READ ONLY transaction, each call in its own savepoint. The statement timeout is
 the pool's own, from DB_STATEMENT_TIMEOUT_SECONDS: pass the web service's value so the lane is timed
-under the ceiling it would serve under, and pass the web's CITABLE_TOKEN_MATCH for the same reason.
+under the ceiling it would serve under. For the same reason mount web's CITABLE_TOKEN_MATCH and
+PIVOT_CANONICAL_TOKEN_MATCH the way web mounts them (secret references): the run never prints an
+environment value, only whether each is set.
 
 It runs as an INLINE program on the current image (main):
   ENV_VARS=PIVOTA_ENV=staging,EXPECT_DB=<the database name>,DB_STATEMENT_TIMEOUT_SECONDS=<web's>,DB_COMMAND_TIMEOUT_SECONDS=600 \\
@@ -57,6 +60,8 @@ DEFAULT_QUERIES = (
     "running shoes", "backpack", "headphones", "coffee beans", "yoga mat", "scented candle",
 )
 SURFACES = ("citation_search", "pivot_query", "agent_search")
+#: Switches the searches read. Reported as set or not, never by value.
+TOKEN_MATCH_ENVS = ("CITABLE_TOKEN_MATCH", "PIVOT_CANONICAL_TOKEN_MATCH")
 #: The search logs this, and returns no citable rows, when the lane raises.
 LANE_FAILED = "pivot_citable_lane_failed"
 
@@ -273,7 +278,8 @@ async def run(database, queries, *, env, expect_db, emit=print):
             raise GateClosed("pooled connections are not read-only")
         emit("GATE_OPEN " + json.dumps({
             "env": env, "db": db_name, "queries": len(queries),
-            "citable_token_match": os.getenv("CITABLE_TOKEN_MATCH") or "",
+            # Whether set, never the value: these may be mounted from Secret Manager.
+            **{name.lower() + "_set": bool((os.getenv(name) or "").strip()) for name in TOKEN_MATCH_ENVS},
             "statement_timeout": await database.fetch_val("SHOW statement_timeout"),
             "agent_limit": agent_limit, "agent_include_external": bool(PIVOT_MULTI_SERVE_INCLUDE_EXTERNAL),
         }, sort_keys=True), flush=True)

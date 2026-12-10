@@ -5,6 +5,7 @@ replaced by a fake that answers by the flag). The Postgres file runs the real la
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -201,3 +202,43 @@ async def test_a_call_that_raises_is_recorded_and_the_run_goes_on(monkeypatch):
     assert row["citation_search"]["error"] == "RuntimeError"
     assert row["pivot_query"]["error"] is None and row["pivot_query"]["off_total"] == 1
     assert counts.summarize([row])["citation_search"]["errors"] == 1
+
+
+# ── what the run prints ──────────────────────────────────────────────────────────────────────────
+
+
+class _FakeRunDb(_FakeDb):
+    """Answers the gate's reads; the run's transaction and savepoints are the _FakeDb's."""
+
+    async def fetch_val(self, sql):
+        return {"SHOW transaction_read_only": "on", "SELECT current_database()": "the_db",
+                "SHOW statement_timeout": "30s"}[sql]
+
+
+@pytest.mark.asyncio
+async def test_the_run_prints_whether_a_token_switch_is_set_and_never_its_value(monkeypatch):
+    # Web mounts both switches from Secret Manager: a value in the job log would be a secret's value.
+    from services import pivot_query_service as pqs
+
+    marker = "zz-secret-marker-41"
+    monkeypatch.setenv("CITABLE_TOKEN_MATCH", marker)
+    monkeypatch.delenv("PIVOT_CANONICAL_TOKEN_MATCH", raising=False)
+
+    async def search(request):
+        return SimpleNamespace(items=[_item("a")])
+
+    async def citable(**_):
+        return []
+
+    monkeypatch.setattr(pqs, "search_pivot_catalog", search)
+    monkeypatch.setattr(pqs, "_fetch_citable_canonical_rows", citable)
+    lines = []
+    await counts.run(_FakeRunDb(), ["toner"], env="staging", expect_db="the_db",
+                     emit=lambda line, flush=True: lines.append(line))
+
+    assert lines[0].startswith("GATE_OPEN ") and lines[-1] == "DONE"
+    assert not any(marker in line for line in lines)
+    gate = json.loads(lines[0][len("GATE_OPEN "):])
+    assert gate["citable_token_match_set"] is True
+    assert gate["pivot_canonical_token_match_set"] is False
+    assert not any(isinstance(v, str) and v == marker for v in gate.values())
