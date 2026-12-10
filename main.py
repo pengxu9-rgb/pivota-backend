@@ -299,6 +299,7 @@ from routes.admin_debug_shopify_token import router as admin_debug_shopify_token
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
+from middleware.install_session_guard import InstallSessionGuardMiddleware
 from routes.employee_affiliate_programs import router as employee_affiliate_programs_router
 from routes.employee_products import router as employee_products_router
 from routes.employee_pdp_governance import router as employee_pdp_governance_router
@@ -625,6 +626,10 @@ app.add_middleware(SellerExclusionsDarkMiddleware)
 # And for ADR-033's seller clear and agent admission routes while their dials are off (routes/dark_prefix.py).
 app.add_middleware(SellerHoldClearDarkMiddleware)
 app.add_middleware(SellerLiveAdmissionDarkMiddleware)
+# A Shopify install session (POST /integrations/shopify/session: no users row, 1 h) gets a 403 on
+# sensitive routes until the installer finishes setup. Inner like the dark guards above, so its 403
+# leaves through CORS and the headers middleware like any route's own answer.
+app.add_middleware(InstallSessionGuardMiddleware)
 
 @app.middleware("http")
 async def add_service_version_headers(request: Request, call_next):
