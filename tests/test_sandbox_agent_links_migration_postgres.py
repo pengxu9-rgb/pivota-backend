@@ -95,6 +95,26 @@ async def _function_exists(conn, name: str) -> bool:
         "WHERE n.nspname = 'public' AND p.proname = $1)", name)
 
 
+_DEFS = """
+SELECT 'con' AS k, c.relname || '.' || x.conname AS n, pg_catalog.pg_get_constraintdef(x.oid) AS d
+  FROM pg_catalog.pg_constraint x JOIN pg_catalog.pg_class c ON c.oid = x.conrelid
+  JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = 'public'
+UNION ALL SELECT 'idx', i.indexrelid::regclass::text, pg_catalog.pg_get_indexdef(i.indexrelid)
+  FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+  JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = 'public'
+UNION ALL SELECT 'trg', t.tgname, pg_catalog.pg_get_triggerdef(t.oid)
+  FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+  JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = 'public' AND NOT t.tgisinternal
+UNION ALL SELECT 'fn', p.proname, pg_catalog.md5(p.prosrc) || ' ' || coalesce(array_to_string(p.proconfig, ','), '')
+  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = 'public'
+ORDER BY 1, 2"""
+
+
+async def _defs(conn):
+    """Every definition as PostgreSQL deparses it: what an exact-shape check (the apply kits) compares."""
+    return [tuple(r) for r in await conn.fetch(_DEFS)]
+
+
 # ── 313 ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 _LINK = ("INSERT INTO public.sandbox_agent_links (prod_agent_id, user_id, sandbox_agent_id) VALUES ($1, $2, $3) "
@@ -268,6 +288,8 @@ async def test_313_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
         assert done.returncode == 0, done.stderr.decode()[-2000:]
         other = await asyncpg.connect(_dsn(dst))
         try:
+            # A restored copy reads exactly as the original: no definition is deparsed another way after the trip.
+            assert await _defs(other) == await _defs(conn)
             assert await other.fetchval("SELECT count(*) FROM public.sandbox_agent_links") == 2
             assert await other.fetchval("SELECT count(*) FROM public.sandbox_agent_links WHERE status = 'active'") == 1
             with pytest.raises(asyncpg.RaiseError, match="only active -> unlinked may change"):
