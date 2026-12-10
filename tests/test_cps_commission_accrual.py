@@ -237,7 +237,8 @@ def test_every_select_in_the_module_is_pinned():
     named = {n for n in dir(accrual) if n.endswith("_SQL") and n.startswith("_")}
     assert named == set(STATEMENTS) | set(BARE) | {"_INSERT_SQL", "_REVERSE_SQL", "_APPROVE_SQL", "_LOCK_SQL",
                                                   "_DOMAIN_SQL", "_CUTOFF_SQL", "_HOLD_DEALS_SQL",
-                                                  "_RUN_LOCK_TIMEOUT_SQL"}
+                                                  "_RUN_LOCK_TIMEOUT_SQL", "_STATEMENT_TIMEOUT_SQL",
+                                                  "_NO_STATEMENT_TIMEOUT_SQL", "_SET_STATEMENT_TIMEOUT_SQL"}
     assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() AS cutoff"
     assert accrual._HOLD_DEALS_SQL == "SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE"
 
@@ -246,9 +247,16 @@ def test_a_run_reads_its_clock_then_holds_every_deal_then_reads_them():
     import inspect
 
     source = inspect.getsource(accrual._run)
-    order = [source.index(name) for name in ("_LOCK_SQL", "_RUN_LOCK_TIMEOUT_SQL", "_CUTOFF_SQL", "_HOLD_DEALS_SQL",
-                                             "_load_deals()", "min(until, now, cutoff)")]
+    order = [source.index(name) for name in ("_LOCK_SQL", "_RUN_LOCK_TIMEOUT_SQL", "_CUTOFF_SQL",
+                                             "_NO_STATEMENT_TIMEOUT_SQL", "_HOLD_DEALS_SQL",
+                                             "_SET_STATEMENT_TIMEOUT_SQL", "_load_deals()", "min(until, now, cutoff)")]
     assert order == sorted(order)
+
+
+def test_no_file_of_4b_cites_a_plan_outside_the_repo():
+    for path in ("db/migrations/314_cps_commission_entries.sql", "db/migrations/down/314_cps_commission_entries_down.sql",
+                 "services/cps_commission_accrual.py", "routes/employee_cps_deals.py"):
+        assert "reports/employee_portal_phase4_plan" not in (_ROOT / path).read_text(), path
 
 
 def test_readiness_knows_each_314_function_body_and_constraint():

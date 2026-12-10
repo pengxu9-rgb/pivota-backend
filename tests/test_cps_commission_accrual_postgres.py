@@ -306,6 +306,96 @@ async def test_a_deal_held_past_the_runs_lock_timeout_skips_the_run_and_writes_n
     assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
 
 
+async def test_skipped_sales_never_crowd_out_a_later_sale(db, monkeypatch):
+    """Review 3 (MUST 2): the cap counted rows READ, and a skipped sale (here a listed test purchase) gets no entry,
+    so it is read again every run: once the cap's worth piled up, no later sale in the interval was ever read. The
+    controller's case was 5001 test purchases and one real sale; this is the same shape at a cap of 5 (BATCH 2)."""
+    monkeypatch.setattr(accrual, "BATCH", 2)
+    monkeypatch.setattr(accrual, "MAX_WRITTEN_PER_INTERVAL", 5)
+    await _live_deal()
+    skipped = [await _a2a_sale() for _ in range(6)]
+    monkeypatch.setenv("AGENT_ACTIVITY_TEST_PURCHASE_IDS", ",".join(skipped))
+    real = await _a2a_sale()
+    for _ in range(2):
+        summary = await accrual.run_once(_later())
+    assert [e["source_ref"] for e in await _entries(db)] == [real], summary
+
+
+async def test_the_cap_bounds_what_one_run_writes_and_the_next_run_goes_on(db, monkeypatch):
+    monkeypatch.setattr(accrual, "BATCH", 2)
+    monkeypatch.setattr(accrual, "MAX_WRITTEN_PER_INTERVAL", 2)
+    await _live_deal()
+    sales = [await _a2a_sale() for _ in range(3)]
+    assert (await accrual.run_once(_later()))["written"]["a2a"] == 2
+    assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
+    assert sorted(e["source_ref"] for e in await _entries(db)) == sorted(sales)
+
+
+async def test_a_row_the_ledger_refuses_skips_that_sale_and_the_run_goes_on(db, monkeypatch):
+    """Review 3: one refused entry no longer fails the whole run (each entry has its own savepoint)."""
+    await _live_deal()
+    bad, good = await _a2a_sale(), await _a2a_sale()
+    real = accrual.entry_for
+
+    def entry_for(source_kind, row, deal, domain):
+        entry = real(source_kind, row, deal, domain)
+        if entry is not None and entry["source_ref"] == bad:
+            entry = {**entry, "rate_bp": entry["rate_bp"] + 1}
+        return entry
+
+    monkeypatch.setattr(accrual, "entry_for", entry_for)
+    summary = await accrual.run_once(_later())
+    assert (summary["written"]["a2a"], summary["refused"]) == (1, 1)
+    assert [e["source_ref"] for e in await _entries(db)] == [good]
+
+
+async def test_the_window_is_whole_days_of_24_hours_whatever_the_sessions_time_zone(db):
+    """Review 3 (MUST 3): 314 added make_interval(days => n) in the session's TimeZone, Python timedelta(days=n);
+    across a daylight-saving change those differ by an hour and every entry was refused. Now n x 24 hours."""
+    import asyncpg
+
+    from db.database import database
+
+    await _live_deal(terms={**TERMS, "return_window_days": 120})  # from December, across March's change
+    await _a2a_sale()
+    name = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
+    admin = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        await admin.execute(f'ALTER DATABASE "{name}" SET TimeZone = \'America/New_York\'')
+        await database.disconnect()
+        await database.connect()
+        assert (await database.fetch_one("SHOW TimeZone"))["TimeZone"] == "America/New_York"
+        summary = await accrual.run_once(_later())
+    finally:
+        await admin.execute(f'ALTER DATABASE "{name}" RESET TimeZone')
+        await admin.close()
+        await database.disconnect()
+        await database.connect()
+    assert (summary["written"]["a2a"], summary["refused"]) == (1, 0), summary
+    entry = (await _entries(db))[0]
+    assert entry["window_ends_at"] - entry["sold_at"] == timedelta(days=120)
+
+
+async def test_a_short_statement_timeout_skips_the_run_while_a_deal_is_held_instead_of_failing_it(db, monkeypatch):
+    """Review 3: a session statement_timeout shorter than the run's lock_timeout cancelled the wait (57014)."""
+    import asyncpg
+
+    monkeypatch.setattr(accrual, "_RUN_LOCK_TIMEOUT_SQL", "SELECT set_config('lock_timeout', '1s', true), "
+                                                          "set_config('statement_timeout', '300ms', true)")
+    deal_id, _ = await _live_deal()
+    await _a2a_sale()
+    writer = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute("SELECT 1 FROM public.cps_deals WHERE deal_id = $1 FOR NO KEY UPDATE", deal_id)
+        summary = await accrual.run_once(_later())
+        await tx.rollback()
+    finally:
+        await writer.close()
+    assert summary["skipped"] == "deals_busy" and await _entries(db) == []
+
+
 async def test_a_test_order_is_skipped_and_one_named_later_is_reversed(db, monkeypatch):
     await _live_deal()
     skipped = await _a2a_sale()
@@ -571,7 +661,10 @@ async def test_314_applied_whole_is_ready_and_each_missing_guard_makes_it_not_re
                       "ALTER FUNCTION public.cps_commission_entries_insert_guard() RESET search_path",
                       "CREATE OR REPLACE FUNCTION public.cps_commission_entries_guard() RETURNS trigger LANGUAGE "
                       "plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ BEGIN RETURN NEW; END; $fn$",
-                      "ALTER TABLE public.cps_deal_events DISABLE TRIGGER cps_deal_events_immutable"):
+                      "ALTER TABLE public.cps_deal_events DISABLE TRIGGER cps_deal_events_immutable",
+                      # Review 3: an extra trigger after the guards could rewrite what they checked.
+                      "CREATE TRIGGER zz_extra BEFORE INSERT ON public.cps_commission_entries FOR EACH ROW EXECUTE "
+                      "FUNCTION public.cps_refuse_mutation()"):
         assert not await _ledger_ready_when(weakening), weakening
     await db.execute("ALTER TABLE public.cps_commission_entries DISABLE TRIGGER cps_commission_entries_guarded")
     assert (await accrual.run_once(_later()))["skipped"] == "ledger_not_set_up"

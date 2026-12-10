@@ -1,4 +1,4 @@
-"""The CPS commission ledger's accrual (employee portal Phase 4b, reports/employee_portal_phase4_plan_2026_12_10.md):
+"""The CPS commission ledger's accrual (employee portal Phase 4b):
 one row in public.cps_commission_entries (migration 314) per sale we sent to a store under a live direct CPS deal.
 
 WHICH SALES. A sale counts when, at the moment it was made (`sold_at`), its store's domain was held by a deal, that
@@ -80,7 +80,7 @@ TRIGGERS = {
 #: 314's functions and the md5 of each body (tests/test_cps_commission_accrual.py recomputes them from the file).
 FUNCTIONS = {
     "cps_commission_entries_guard": "2593a2704d1425ef21ff215a77267fbb",
-    "cps_commission_entries_insert_guard": "8254349aca9b4d1932dc3240c6e3d46d",
+    "cps_commission_entries_insert_guard": "88578ac036b560837464c6d29201f2d1",
 }
 #: Every named constraint of 314, as table.name:contype.
 CONSTRAINTS = (
@@ -109,12 +109,18 @@ CONSTRAINTS = (
     "cps_commission_entries.ck_cps_commission_entries_window:c",
 )
 BATCH = 500
-#: A run reads at most this many sales per source per interval, so one run is bounded; the rest wait a day.
-MAX_PER_INTERVAL = 5000
+#: A run WRITES at most this many entries per source per interval, so one run is bounded; the rest wait a day. Only
+#: writes count: a sale skipped (a test order, one not counted, one the ledger refused) gets no entry and is read
+#: again every run, so a cap on rows READ would let skipped sales crowd out every later sale for good. A written
+#: sale is never read again (NOT EXISTS), so each run moves forward.
+MAX_WRITTEN_PER_INTERVAL = 5000
 _LOCK_KEY = "cps_commission_accrual"
 RUN_LOCK_TIMEOUT = "60s"
 _RUN_LOCK_TIMEOUT_SQL = f"SET LOCAL lock_timeout = '{RUN_LOCK_TIMEOUT}'"
 _CUTOFF_SQL = "SELECT clock_timestamp() AS cutoff"
+_STATEMENT_TIMEOUT_SQL = "SELECT current_setting('statement_timeout') AS timeout"
+_NO_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = 0"
+_SET_STATEMENT_TIMEOUT_SQL = "SELECT set_config('statement_timeout', :timeout, true) AS timeout"
 #: Every deal row, held until the run commits: deal writers wait (services/cps_deals.LOCK_TIMEOUT, then 409).
 _HOLD_DEALS_SQL = "SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE"
 _FAR_FUTURE = datetime(9000, 1, 1, tzinfo=timezone.utc)
@@ -131,8 +137,8 @@ def is_enabled() -> bool:
 
 async def ledger_ready() -> bool:
     """311 whole (services/cps_deals.deals_ready) AND 314 whole and unweakened, read the way deals_ready reads 311:
-    the table; each trigger on its function with its events, firing always or on origin; each function's body with
-    its search_path pinned; every named constraint, validated."""
+    the table; each trigger on its function with its events, firing always or on origin, and no other trigger on it;
+    each function's body with its search_path pinned; every named constraint, validated."""
     if not await cps_deals.deals_ready():
         return False
     values = {
@@ -143,8 +149,8 @@ async def ledger_ready() -> bool:
         "held_index": cps_deals.HELD_INDEX_DEF,
     }
     row = await database.fetch_one(cps_deals._READY_SQL, values)
-    return bool(row) and (row["tables"], row["triggers"], row["functions"], row["constraints"], row["held_index"]) == (
-        1, len(TRIGGERS), len(FUNCTIONS), len(CONSTRAINTS), 1)
+    return bool(row) and (row["tables"], row["triggers"], row["all_triggers"], row["functions"], row["constraints"],
+                          row["held_index"]) == (1, len(TRIGGERS), len(TRIGGERS), len(FUNCTIONS), len(CONSTRAINTS), 1)
 
 
 # ── pricing ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -429,14 +435,15 @@ def entry_for(source_kind: str, row: Mapping[str, Any], deal: _Deal, domain: str
 
 
 async def _sales(source_kind: str, domain: str, since: datetime, until: datetime):
-    after_at, after_id, read = datetime(1970, 1, 1, tzinfo=timezone.utc), "", 0
-    while read < MAX_PER_INTERVAL:
+    """Every sale in the interval with no entry yet, BATCH at a time by keyset; the caller stops it (it caps writes,
+    not reads: see MAX_WRITTEN_PER_INTERVAL)."""
+    after_at, after_id = datetime(1970, 1, 1, tzinfo=timezone.utc), ""
+    while True:
         rows = await database.fetch_all(SALES_SQL[source_kind], {
             "since": since, "until": until, "domain": domain, "after_at": after_at, "after_id": after_id,
             "batch": BATCH})
         for row in rows:
             yield dict(row)
-        read += len(rows)
         if len(rows) < BATCH:
             return
         after_at, after_id = rows[-1]["terminal_at"], str(rows[-1]["id"])
@@ -447,8 +454,8 @@ async def run_once(now: Optional[datetime] = None) -> Dict[str, Any]:
     their window approved. Answers counts only."""
     now = now or datetime.now(timezone.utc)
     summary: Dict[str, Any] = {"written": {k: 0 for k in SALES_SQL}, "unknown_basis": 0, "not_counted": 0,
-                               "test_orders_skipped": 0, "reversed_test_order": 0, "reversed_refund": 0,
-                               "approved": 0}
+                               "test_orders_skipped": 0, "refused": 0, "reversed_test_order": 0,
+                               "reversed_refund": 0, "approved": 0}
     if not await ledger_ready():
         summary["skipped"] = "ledger_not_set_up"
         return summary
@@ -464,6 +471,22 @@ async def run_once(now: Optional[datetime] = None) -> Dict[str, Any]:
     return summary
 
 
+async def _write_entry(entry: Mapping[str, Any], summary: Dict[str, Any]) -> bool:
+    """One entry in its own savepoint: a row the ledger refuses (314's checks) skips that sale, logged by its
+    source and the refusal's class and constraint only, instead of failing the whole run every day."""
+    try:
+        async with database.transaction():
+            return await database.fetch_one(_INSERT_SQL, entry) is not None
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) is None or str(exc.sqlstate).startswith(("40", "55", "57")):
+            raise  # not a refusal of this row: a lock, a cancel, a serialization failure, a lost connection
+        summary["refused"] += 1
+        logger.warning("cps_commission_accrual: entry refused source=%s ref=%s error=%s constraint=%s",
+                       entry["source_kind"], entry["source_ref"], exc.__class__.__name__,
+                       getattr(exc, "constraint_name", None))
+        return False
+
+
 async def _run(now: datetime, summary: Dict[str, Any], test_ids) -> None:
     async with database.transaction():
         if not (await database.fetch_one(_LOCK_SQL, {"key": _LOCK_KEY}))["got"]:
@@ -472,22 +495,35 @@ async def _run(now: datetime, summary: Dict[str, Any], test_ids) -> None:
         # The cutoff, then every deal held, then the deals read (see THE CLOCKS AND THE LOCK above).
         await database.execute(_RUN_LOCK_TIMEOUT_SQL)
         cutoff = _aware((await database.fetch_one(_CUTOFF_SQL))["cutoff"])
+        # Only lock_timeout bounds the wait for the deals: a session statement_timeout shorter than it would cancel
+        # the wait (57014) and fail the job instead of skipping the run. Put back at once.
+        previous = (await database.fetch_one(_STATEMENT_TIMEOUT_SQL))["timeout"]
+        await database.execute(_NO_STATEMENT_TIMEOUT_SQL)
         await database.fetch_all(_HOLD_DEALS_SQL)
+        await database.fetch_one(_SET_STATEMENT_TIMEOUT_SQL, {"timeout": previous})
         deals = await _load_deals()
         for deal_id, domain, since, until in intervals(deals):
             for source_kind in SALES_SQL:
-                async for row in _sales(source_kind, domain, since, min(until, now, cutoff)):
-                    if source_kind != "ucp_handoff" and test_ids and (
-                            str(row["id"]) in test_ids or str(row.get("parent_id") or "") in test_ids):
-                        summary["test_orders_skipped"] += 1
-                        continue
-                    entry = entry_for(source_kind, row, deals[deal_id], domain)
-                    if entry is None:
-                        summary["not_counted"] += 1
-                        continue
-                    if await database.fetch_one(_INSERT_SQL, entry) is not None:
-                        summary["written"][source_kind] += 1
-                        summary["unknown_basis"] += entry["basis_status"] == "unknown"
+                sales = _sales(source_kind, domain, since, min(until, now, cutoff))
+                written = 0
+                try:
+                    async for row in sales:
+                        if source_kind != "ucp_handoff" and test_ids and (
+                                str(row["id"]) in test_ids or str(row.get("parent_id") or "") in test_ids):
+                            summary["test_orders_skipped"] += 1
+                            continue
+                        entry = entry_for(source_kind, row, deals[deal_id], domain)
+                        if entry is None:
+                            summary["not_counted"] += 1
+                            continue
+                        if await _write_entry(entry, summary):
+                            summary["written"][source_kind] += 1
+                            summary["unknown_basis"] += entry["basis_status"] == "unknown"
+                            written += 1
+                            if written >= MAX_WRITTEN_PER_INTERVAL:
+                                break
+                finally:
+                    await sales.aclose()
         if test_ids:
             ids = [r["entry_id"] for r in await database.fetch_all(_TEST_ENTRIES_SQL, {"ids": sorted(test_ids)})]
             if ids:

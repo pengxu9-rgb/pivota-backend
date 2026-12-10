@@ -1,5 +1,5 @@
 -- 314: THE CPS COMMISSION LEDGER: one row per sale we sent to a store under a direct CPS deal (employee portal
--- Phase 4b, reports/employee_portal_phase4_plan_2026_12_10.md). Written only by
+-- Phase 4b). Written only by
 -- services/cps_commission_accrual (the cps_commission_accrual_daily job, registered paused, flag
 -- CPS_COMMISSION_ACCRUAL_ENABLED). Depends on 311 (cps_deals, cps_deal_terms).
 --
@@ -171,7 +171,9 @@ BEGIN
         RAISE EXCEPTION 'cps_commission_entries: newer terms were in force when it sold';
     END IF;
     IF NEW.agent_share_bp IS DISTINCT FROM t.agent_share_bp
-       OR NEW.window_ends_at IS DISTINCT FROM NEW.sold_at + make_interval(days => t.return_window_days)
+       -- n x 24 hours, as Python's timedelta(days=n): independent of the session's TimeZone (a "day" interval
+       -- added in a zone with daylight saving is 23 or 25 hours across the change).
+       OR NEW.window_ends_at IS DISTINCT FROM NEW.sold_at + t.return_window_days * interval '24 hours'
        OR NOT (NEW.rate_bp = t.base_rate_bp OR EXISTS (
                    SELECT 1 FROM jsonb_each_text(t.category_rates) AS c(k, v) WHERE c.v = NEW.rate_bp::text)) THEN
         RAISE EXCEPTION 'cps_commission_entries: its rate, share or window do not match its terms';
