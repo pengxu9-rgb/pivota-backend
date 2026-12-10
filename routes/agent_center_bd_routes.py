@@ -1401,7 +1401,7 @@ _AUDIT_RUN_STATES = {"running": ("running",), "ready": tuple(COMPLETED_RUN_STATU
 _AUDIT_RUN_KINDS = ("prospect", "merchant", "funnel")
 
 #: Where a report keeps its name, domain, verdict and competitors. A BD brand report has them at the top (verdict under
-#: aggregate); a per-SKU report (the worker's mode) has the verdict at the top and under brand_rollup, and no aggregate
+#: aggregate); a per-SKU report (the worker's mode) has the verdict and its explanation at the top, and no aggregate
 #: or competitors; a URL-wedge run nests the brand report under brand_report.
 _R = "r.report_jsonb"
 _AUDIT_RUN_COLUMNS = f"""
@@ -1412,7 +1412,6 @@ _AUDIT_RUN_COLUMNS = f"""
     COALESCE({_R} ->> 'merchant_name', {_R} -> 'brand_report' ->> 'merchant_name') AS report_name,
     COALESCE({_R} ->> 'merchant_domain', {_R} -> 'brand_report' ->> 'merchant_domain') AS report_domain,
     COALESCE({_R} ->> 'brand_verdict_label', {_R} -> 'aggregate' ->> 'brand_verdict_label',
-             {_R} -> 'brand_rollup' ->> 'brand_verdict_label',
              {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_label') AS verdict,
     r.partial_result_jsonb -> 'funnel' ->> 'domain' AS funnel_domain,
     COALESCE(r.error_message = 'upstream_mock_fallback', FALSE) AS mock_refused"""
@@ -1442,7 +1441,6 @@ ORDER BY r.requested_at DESC, r.run_id DESC
 _AUDIT_RUN_SQL = f"""
 SELECT {_AUDIT_RUN_COLUMNS},
     COALESCE({_R} ->> 'brand_verdict_explanation', {_R} -> 'aggregate' ->> 'brand_verdict_explanation',
-             {_R} -> 'brand_rollup' ->> 'brand_verdict_explanation',
              {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_explanation') AS verdict_explanation,
     COALESCE({_R} -> 'cross_product_competitors', {_R} -> 'brand_report' -> 'cross_product_competitors') AS competitors
 FROM merchant_audit_runs r

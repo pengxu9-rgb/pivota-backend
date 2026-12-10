@@ -147,9 +147,11 @@ async def test_a_per_sku_report_and_a_url_wedge_report_read_their_verdict_name_a
     from routes.agent_center_bd_routes import get_audit_run_for_staff
 
     per_sku = await record_audit_run_started(merchant_id="merch_test3", product_keys=["pk_9"])
-    # The worker's per-SKU mode: verdict at the top and under brand_rollup, no aggregate, no competitors.
+    # The worker's per-SKU mode (run_brand_report, audit_mode="per_sku"): verdict and explanation at the top (copied
+    # under brand_rollup), no aggregate, no competitors.
     await record_audit_run_completed(run_id=per_sku, status="succeeded", report_jsonb={
         "merchant_name": "Per Sku Shop", "brand_verdict_label": "partially_visible",
+        "brand_verdict_explanation": "Seen for 2 of 5.", "per_sku_reports": [],
         "brand_rollup": {"brand_verdict_label": "partially_visible", "brand_verdict_explanation": "Seen for 2 of 5."}})
     wedge = await record_audit_run_started(merchant_id="merch_test4", product_keys=["pk_8"])
     # A URL-wedge run nests the brand report.
@@ -166,6 +168,14 @@ async def test_a_per_sku_report_and_a_url_wedge_report_read_their_verdict_name_a
     two = await get_audit_run_for_staff(run_id=uuid.UUID(wedge), current_user=STAFF)
     assert two["report"] == {"verdict_explanation": "Not named.",
                              "competitors": [{"host": "other.example.test", "confidence": "grounded_competitor", "times_cited": None}]}
+
+
+async def test_a_short_page_is_the_newest_runs(db):
+    ids = await _seed(db)
+    out = await _list(limit=2)
+    assert [r["run_id"] for r in out["runs"]] == [ids["funnel"], ids["mock"]]
+    rest = await _list(limit=2, cursor=out["next_cursor"])
+    assert [r["run_id"] for r in rest["runs"]] == [ids["running"], ids["ready"]]
 
 
 def test_the_list_picks_its_keys_before_it_reads_any_report():
