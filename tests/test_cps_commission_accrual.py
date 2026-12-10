@@ -236,7 +236,10 @@ def test_every_statement_names_exactly_its_pinned_columns(name):
 def test_every_select_in_the_module_is_pinned():
     named = {n for n in dir(accrual) if n.endswith("_SQL") and n.startswith("_")}
     assert named == set(STATEMENTS) | set(BARE) | {"_READY_SQL", "_INSERT_SQL", "_REVERSE_SQL", "_APPROVE_SQL",
-                                                  "_LOCK_SQL", "_DOMAIN_SQL"}
+                                                  "_LOCK_SQL", "_DOMAIN_SQL", "_CUTOFF_SQL"}
+    assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() - make_interval(secs => :settle) AS cutoff"
+    assert accrual.SETTLE_SECONDS > 60, "longer than 311's 60-second commit bound"
+    assert "interval '60 seconds'" in (_ROOT / "db/migrations/311_cps_deals.sql").read_text()
     for name, text in BARE.items():
         assert " ".join(getattr(accrual, name).split()) == text
 

@@ -26,6 +26,21 @@ STAGES. A new entry is pending until its return window passes, then approved. Re
 the Orders page too), or the sale is a test order (AGENT_ACTIVITY_TEST_PURCHASE_IDS, the list the activity report and the
 Orders page use; a sale named there later is reversed then). Invoiced and paid are Phase 4c's.
 
+THE CLOCKS, and why each:
+    a sale's sold_at          the rail's own stamp (terminal_at, clock_timestamp() when it completed), or the
+                              store's report (converted_at) for a hand-off.
+    311's dates               CURRENT_TIMESTAMP of the writing transaction, which must commit within 60 seconds
+                              (311's deferred check): held_from, released_at, decided_at, the history's `at`.
+    the run's cutoff          clock_timestamp() - SETTLE_SECONDS, read ONCE from the database when the run starts,
+                              before the deals are read. Only sales at or before it are read. SETTLE_SECONDS (600)
+                              is longer than 311's 60 seconds, so every deal date at or before a sale the run reads
+                              was committed before the run started: the deals it loads are the deals that were in
+                              force for that sale, and 314's INSERT check (which reads them again) agrees with it.
+                              A sale whose own transaction commits late is read by a later run (each run reads every
+                              sale with no entry yet).
+    314's "not from the future"  clock_timestamp() at the INSERT.
+    `now` (the run's argument)   the app's clock, for approvals (window_ends_at <= now) and reversal stamps only.
+
 DARK: the job (audit_scheduler cps_commission_accrual_daily) is registered paused and also needs
 CPS_COMMISSION_ACCRUAL_ENABLED. One run at a time (a transaction-scoped advisory lock); each run is one
 transaction, so a failed run leaves nothing half-written. No buyer data is read: tests/test_cps_commission_accrual
@@ -55,6 +70,9 @@ BATCH = 500
 #: A run reads at most this many sales per source per interval, so one run is bounded; the rest wait a day.
 MAX_PER_INTERVAL = 5000
 _LOCK_KEY = "cps_commission_accrual"
+#: A run reads sales at least this old (the database's clock): longer than 311's 60-second commit bound.
+SETTLE_SECONDS = 600
+_CUTOFF_SQL = "SELECT clock_timestamp() - make_interval(secs => :settle) AS cutoff"
 _FAR_FUTURE = datetime(9000, 1, 1, tzinfo=timezone.utc)
 #: A basis above this (10^12 minor units) is not believed: it is written as unknown, and basis x rate can never
 #: overflow 314's BIGINT arithmetic check and fail the whole run.
@@ -213,7 +231,7 @@ SELECT r.id, r.agent_id, r.merchant_domain, r.currency, r.final_total_minor, r.s
        (SELECT p.id FROM public.agent_purchases p WHERE p.rail = 'a2a' AND p.rail_purchase_id = r.id) AS parent_id
 FROM public.a2a_rail_purchases r
 WHERE r.state = 'completed' AND r.terminal_at IS NOT NULL
-  AND r.terminal_at >= :since AND r.terminal_at < :until AND r.terminal_at <= clock_timestamp()
+  AND r.terminal_at >= :since AND r.terminal_at < :until
   AND {_DOMAIN_SQL.format(col="r.merchant_domain")} = :domain
   AND (r.terminal_at > :after_at OR (r.terminal_at = :after_at AND r.id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x WHERE x.source_kind = 'a2a' AND x.source_ref = r.id)
@@ -226,15 +244,16 @@ SELECT r.id, r.agent_id, r.merchant_domain, r.currency, r.final_total_minor, r.s
        (SELECT p.id FROM public.agent_purchases p WHERE p.rail = 'reap' AND p.rail_purchase_id = r.id) AS parent_id
 FROM public.reap_agentic_purchases r
 WHERE r.state = 'completed' AND r.terminal_at IS NOT NULL
-  AND r.terminal_at >= :since AND r.terminal_at < :until AND r.terminal_at <= clock_timestamp()
+  AND r.terminal_at >= :since AND r.terminal_at < :until
   AND {_DOMAIN_SQL.format(col="r.merchant_domain")} = :domain
   AND (r.terminal_at > :after_at OR (r.terminal_at = :after_at AND r.id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x WHERE x.source_kind = 'reap' AND x.source_ref = r.id)
 ORDER BY r.terminal_at, r.id COLLATE "C"
 LIMIT :batch
 """
-#: No statement reads a sale dated after the database's clock (a store's report can be ahead of it): 314 refuses one,
-#: and one refused row would stop the whole run.
+#: `until` is never past the run's cutoff (the database's clock, less SETTLE_SECONDS), so no statement reads a sale
+#: dated after the database's clock (a store's report can be ahead of it): 314 refuses one, and one refused row
+#: would stop the whole run.
 #: The hand-off's referral click and that click's newest converted edge, by the Orders page's own join, minus
 #: test traffic and minus rail-written edges (partner_provenance: an A2A or Reap sale, counted on its rail).
 _UCP_EDGE_LATERAL = """
@@ -259,7 +278,7 @@ FROM public.surface_click_events h
 {_UCP_EDGE_LATERAL}
 WHERE h.surface = 'ucp_storefront_handoff' AND h.context->>'kind' = 'ucp_storefront_handoff'
   AND COALESCE(CAST(h.context->>'test_traffic' AS TEXT), '') NOT IN ('true', '1')
-  AND s.converted_at >= :since AND s.converted_at < :until AND s.converted_at <= clock_timestamp()
+  AND s.converted_at >= :since AND s.converted_at < :until
   AND {_DOMAIN_SQL.format(col="h.dest_domain")} = :domain
   AND (s.converted_at > :after_at OR (s.converted_at = :after_at AND h.click_id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x
@@ -394,10 +413,12 @@ async def run_once(now: Optional[datetime] = None) -> Dict[str, Any]:
         if not (await database.fetch_one(_LOCK_SQL, {"key": _LOCK_KEY}))["got"]:
             summary["skipped"] = "another_run"
             return summary
+        # The cutoff first, then the deals (see THE CLOCKS above).
+        cutoff = _aware((await database.fetch_one(_CUTOFF_SQL, {"settle": SETTLE_SECONDS}))["cutoff"])
         deals = await _load_deals()
         for deal_id, domain, since, until in intervals(deals):
             for source_kind in SALES_SQL:
-                async for row in _sales(source_kind, domain, since, min(until, now)):
+                async for row in _sales(source_kind, domain, since, min(until, now, cutoff)):
                     if source_kind != "ucp_handoff" and test_ids and (
                             str(row["id"]) in test_ids or str(row.get("parent_id") or "") in test_ids):
                         summary["test_orders_skipped"] += 1

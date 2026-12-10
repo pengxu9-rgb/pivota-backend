@@ -72,6 +72,8 @@ async def db(monkeypatch):
     from services import commerce_attribution_service as cas
 
     activity._assert_throwaway_database()
+    # Sales here are written a moment before each run; the settle margin has its own test.
+    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 0)
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
@@ -259,6 +261,18 @@ async def test_a_store_report_dated_ahead_of_the_clock_is_not_read_and_stops_not
     summary = await accrual.run_once(_later())
     assert summary["written"] == {"a2a": 1, "ucp_handoff": 0, "reap": 0}, summary
     assert [e["source_ref"] for e in await _entries(db)] == [rail]
+
+
+async def test_a_run_reads_only_sales_older_than_its_settle_margin_on_the_databases_clock(db, monkeypatch):
+    """311's dates may commit up to 60 seconds after they are dated; a run reads only sales older than its margin,
+    measured on the database's clock when it starts, so the deals it loads are those in force for every sale."""
+    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 600)
+    await _live_deal()
+    await _a2a_sale()
+    summary = await accrual.run_once(_later(24))   # the app's clock a day ahead moves nothing
+    assert summary["written"]["a2a"] == 0 and await _entries(db) == []
+    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 0)
+    assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
 
 
 async def test_a_test_order_is_skipped_and_one_named_later_is_reversed(db, monkeypatch):
