@@ -458,3 +458,143 @@ def test_canonical_offer_inner_join_is_untouched():
     )
     # The catalog_skus INNER JOIN (the buyable lane's variant join) also stays.
     assert "JOIN catalog_skus s ON s.product_key = p.product_key" in src
+
+
+# ---------------------------------------------------------------------------
+# the lane is skipped once the offer-backed items fill the merge
+# ---------------------------------------------------------------------------
+#
+# search_pivot_catalog merges `(canonical + external + citable)[: limit * 2]` BEFORE
+# sorting, citable last. With canonical + external already at `limit * 2`, no
+# citable item can be returned, so the lane's SQL is not run (prod: ~0.2 s per
+# non-strict search, 2026-12-10 counts). The response must be what that merge
+# formula gives with the lane's rows in it.
+
+
+def _patch_offer_backed(monkeypatch, *, canonical: int, external: int = 0, semantic_class: str = "other"):
+    async def canonical_rows(**_kwargs):
+        return [{"sku_key": f"sku::{i}"} for i in range(canonical)]
+
+    async def build_items(rows, *_args, **_kwargs):
+        return [_buyable_item(product_key=f"prod::b::{i}", content_key=f"ck_b_{i}") for i in range(len(rows))]
+
+    async def external_items(*_args, **_kwargs):
+        return [_buyable_item(product_key=f"prod::x::{i}", content_key=f"ck_x_{i}") for i in range(external)]
+
+    monkeypatch.setattr(module, "_fetch_canonical_search_rows", canonical_rows)
+    monkeypatch.setattr(module, "_build_canonical_items", build_items)
+    monkeypatch.setattr(module, "_fetch_external_fallback_items", external_items)
+    monkeypatch.setattr(module, "classify_query_semantic_class", lambda _q: semantic_class)
+
+
+def _counting_citable(monkeypatch, rows):
+    calls = []
+
+    async def citable_rows(**kwargs):
+        calls.append(kwargs)
+        return list(rows)
+
+    monkeypatch.setattr(module, "_fetch_citable_canonical_rows", citable_rows)
+    return calls
+
+
+def _request(limit, *, include_external=False):
+    return PivotQueryRequest(query="vitamin c serum", limit=limit, include_external=include_external,
+                             include_incentives=False, strict_serving_mode=False)
+
+
+def _keys(result):
+    return [item.product.product_key for item in result.items]
+
+
+@pytest.mark.asyncio
+async def test_a_full_offer_backed_merge_skips_the_lane_and_answers_as_the_merge_formula_would(monkeypatch):
+    monkeypatch.setenv("INDEX_ELIGIBLE_RECALL", "1")
+    limit = 3
+    _patch_offer_backed(monkeypatch, canonical=limit * 2)
+    citable = [_citable_row(content_key=f"ck_c_{i}", product_key=f"prod::c::{i}") for i in range(4)]
+    calls = _counting_citable(monkeypatch, citable)
+
+    result = await module.search_pivot_catalog(_request(limit))
+
+    assert calls == []
+    buyable = [_buyable_item(product_key=f"prod::b::{i}", content_key=f"ck_b_{i}") for i in range(limit * 2)]
+    built = module._build_citable_items(citable, query="vitamin c serum")
+    expected = module._sort_items((buyable + built)[: limit * 2])[:limit]
+    assert _keys(result) == [item.product.product_key for item in expected]
+    assert result.total == limit
+
+
+@pytest.mark.asyncio
+async def test_one_short_of_a_full_merge_still_runs_the_lane_and_serves_its_row(monkeypatch):
+    monkeypatch.setenv("INDEX_ELIGIBLE_RECALL", "1")
+    limit = 3
+    _patch_offer_backed(monkeypatch, canonical=limit * 2 - 1)
+    calls = _counting_citable(monkeypatch, [_citable_row(content_key="ck_c_0", product_key="prod::c::0")])
+
+    await module.search_pivot_catalog(_request(limit))
+    assert len(calls) == 1  # 5 offer-backed items leave room in a merge of 6
+
+    # The same room on a page wide enough to show every item: the lane's row is served.
+    _patch_offer_backed(monkeypatch, canonical=limit * 4 - 1)
+    result = await module.search_pivot_catalog(_request(limit * 2))
+    assert len(calls) == 2
+    assert "prod::c::0" in _keys(result)
+
+
+@pytest.mark.asyncio
+async def test_the_external_fallback_counts_toward_a_full_merge(monkeypatch):
+    monkeypatch.setenv("INDEX_ELIGIBLE_RECALL", "1")
+    limit = 1
+    # canonical alone leaves room (1 < 2); the beauty fallback's one item fills it.
+    _patch_offer_backed(monkeypatch, canonical=1, external=1, semantic_class="beauty")
+    calls = _counting_citable(monkeypatch, [_citable_row()])
+
+    result = await module.search_pivot_catalog(_request(limit, include_external=True))
+
+    assert calls == []
+    assert result.total == 1
+
+
+_SCENARIOS = {
+    # name: (limit, canonical, external, semantic_class, include_external, citable (content_key, product_key))
+    "full page": (3, 6, 0, "other", False, [("ck_c_0", "prod::c::0"), ("ck_c_1", "prod::c::1")]),
+    "over-full page": (3, 9, 0, "other", False, [("ck_c_0", "prod::c::0")]),
+    "full page, citable rows that repeat buyable ones": (
+        3, 6, 0, "other", False, [("ck_b_0", "prod::c::0"), ("ck_c_1", "prod::b::1"), ("ck_c_2", "prod::c::2")]),
+    "one short of full": (3, 5, 0, "other", False, [("ck_c_0", "prod::c::0"), ("ck_c_1", "prod::c::1")]),
+    "thin page": (3, 2, 0, "other", False, [("ck_c_0", "prod::c::0"), ("ck_c_1", "prod::c::1")]),
+    "thin page, citable rows that repeat buyable ones": (
+        3, 2, 0, "other", False, [("ck_b_0", "prod::c::0"), ("ck_c_1", "prod::b::1"), ("ck_c_2", "prod::c::2")]),
+    "no offer-backed items": (3, 0, 0, "other", False, [("ck_c_0", "prod::c::0")]),
+    "full with the external fallback": (1, 1, 1, "beauty", True, [("ck_c_0", "prod::c::0")]),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(_SCENARIOS))
+async def test_the_response_is_the_same_with_and_without_the_skip(monkeypatch, name):
+    """The real search_pivot_catalog, once as it is and once with the lane forced to run (the code
+    before the skip): the whole response is equal, and the lane's SQL ran only where it had room."""
+    limit, canonical, external, semantic_class, include_external, citable = _SCENARIOS[name]
+    monkeypatch.setenv("INDEX_ELIGIBLE_RECALL", "1")
+    _patch_offer_backed(monkeypatch, canonical=canonical, external=external, semantic_class=semantic_class)
+    rows = [_citable_row(content_key=ck, product_key=pk) for ck, pk in citable]
+    calls = _counting_citable(monkeypatch, rows)
+    request = _request(limit, include_external=include_external)
+
+    skipped_or_not = await module.search_pivot_catalog(request)
+    ran_now = len(calls)
+    monkeypatch.setattr(module, "_citable_lane_has_room", lambda **_: True)
+    always_ran = await module.search_pivot_catalog(request)
+
+    assert skipped_or_not.model_dump() == always_ran.model_dump()
+    has_room = canonical + external < limit * 2
+    assert ran_now == (1 if has_room else 0)
+    assert len(calls) == ran_now + 1  # the forced run did query
+
+
+def test_the_room_rule():
+    assert module._citable_lane_has_room(offer_backed=5, limit=3) is True
+    assert module._citable_lane_has_room(offer_backed=6, limit=3) is False
+    assert module._citable_lane_has_room(offer_backed=0, limit=1) is True
