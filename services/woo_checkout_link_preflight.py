@@ -177,6 +177,7 @@ class Verdict(str, enum.Enum):
 
 
 _RETRYABLE = frozenset({Verdict.BLOCKED_UNKNOWN, Verdict.TRANSPORT_ERROR})
+_FIXED_STORE_REASONS = frozenset({"product_price_not_whole_minor_units"})
 
 
 @dataclass(frozen=True)
@@ -521,7 +522,8 @@ async def preflight(
         else:
             http.cookies.clear()  # a caller's client leaves with no cookie a store set
     verdict = facts.pop("verdict")
-    retryable = verdict in _RETRYABLE
+    # A store setting, not a passing state: a price below a whole minor unit stays so until the store changes.
+    retryable = verdict in _RETRYABLE and facts.get("reason") not in _FIXED_STORE_REASONS
     if fetch.cart_step:
         facts["guest_cart_maybe_created"] = True
         # Once the checkout-link request was sent a cart may exist; a retry would make another. Only

@@ -570,10 +570,11 @@ def test_a_store_minor_unit_never_passes_for_another(unit, price, drift):
     assert (got.verdict, got.price_drift_minor) == (Verdict.PRICE_DRIFT, drift)
 
 
-def test_a_price_below_a_whole_iso_minor_unit_is_unreadable():
+def test_a_price_below_a_whole_iso_minor_unit_is_unreadable_and_not_retried():
     doc = product_doc(prices={"price": "21985", "currency_code": "USD", "currency_minor_unit": 3})
     _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
-    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_price_not_whole_minor_units")
+    assert (got.verdict, got.reason, got.retryable) == (
+        Verdict.BLOCKED_UNKNOWN, "product_price_not_whole_minor_units", False)
 
 
 def test_the_rescale_uses_only_the_shared_table():
@@ -713,7 +714,9 @@ def test_a_hop_location_with_a_backslash_is_not_hopped():
 
 from decimal import Decimal  # noqa: E402
 
-from services import agent_card_issuance  # noqa: E402
+import db.reap_agentic_ledger as reap_ledger  # noqa: E402
+import routes.psp_routes as psp_routes  # noqa: E402
+from services import agent_card_issuance, reap_agentic_purchase  # noqa: E402
 from services.shopify_cart_link_preflight import amount_to_minor  # noqa: E402
 from utils import money  # noqa: E402
 
@@ -727,6 +730,11 @@ def test_every_agreed_exponent_matches_every_real_converter(currency):
     assert money.from_minor_units(one, currency) == 1
     assert agent_card_issuance.to_minor_units("1", currency) == one
     assert amount_to_minor("1", currency) == one
+    # The PSP routes' factor, the Reap purchase's exponent, and the reap ledger's converter (the producer of
+    # OUR offer price that the WooCommerce cart loader compares with a proof's price).
+    assert psp_routes._minor_unit_factor(currency) == Decimal(one)
+    assert reap_agentic_purchase._exponent(currency) == exp
+    assert reap_ledger.amount_minor_or_none("1", currency) == one
     # a Woo store on the same decimals answers the same number
     assert wp.to_iso_minor(one * 1998, exp, currency) == one * 1998
 
@@ -819,3 +827,8 @@ def test_an_encoded_404_is_unknown_never_absent(route):
 def test_a_plain_html_404_is_still_no_store_api():
     _, got = check(happy_routes({(HOST, PRODUCT_PATH): _raw(404, b"<html>nope</html>", content_type="text/html")}))
     assert got.verdict is Verdict.STORE_API_ABSENT
+
+
+def test_the_agreed_table_is_read_only():
+    with pytest.raises(TypeError):
+        money.AGREED_MINOR_EXPONENTS["KWD"] = 3
