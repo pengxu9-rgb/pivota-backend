@@ -148,7 +148,7 @@ async def get_routing_overview(
         SELECT 
             pr.route_id,
             pr.agent_id,
-            a.name as agent_name,
+            a.agent_name AS agent_name,
             COUNT(pa.attempt_id) as total_attempts,
             COUNT(CASE WHEN pa.status = 'success' THEN 1 END) as successful,
             AVG(pa.response_time_ms) as avg_response_time
@@ -156,7 +156,7 @@ async def get_routing_overview(
         LEFT JOIN payment_attempts pa ON pr.route_id = pa.route_id
         LEFT JOIN agents a ON pr.agent_id = a.agent_id
         WHERE pa.created_at >= :cutoff
-        GROUP BY pr.route_id, pr.agent_id, a.name
+        GROUP BY pr.route_id, pr.agent_id, a.agent_name
         HAVING COUNT(pa.attempt_id) > 0
         ORDER BY (COUNT(CASE WHEN pa.status = 'success' THEN 1 END)::FLOAT / COUNT(pa.attempt_id)) DESC
         LIMIT 10
@@ -170,7 +170,7 @@ async def get_routing_overview(
         SELECT 
             pr.route_id,
             pr.agent_id,
-            a.name as agent_name,
+            a.agent_name AS agent_name,
             pr.updated_at,
             pr.routing_strategy
         FROM payment_routes pr
