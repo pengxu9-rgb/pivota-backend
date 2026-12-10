@@ -298,6 +298,7 @@ from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_route
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
+from routes.employee_cps_deals import router as employee_cps_deals_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
 from routes.employee_affiliate_programs import router as employee_affiliate_programs_router
 from routes.employee_products import router as employee_products_router
@@ -1304,6 +1305,8 @@ app.include_router(employee_agent_activity_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)
+# Direct CPS deals, their domains and terms (employee portal Phase 4a). Dark: CPS_DEALS_ENABLED (404 while off).
+app.include_router(employee_cps_deals_router)
 app.include_router(employee_content_router)
 app.include_router(admin_fix_agents_router)  # Admin fix agents data
 app.include_router(admin_fix_agent_metrics_router)  # Admin fix agent metrics
