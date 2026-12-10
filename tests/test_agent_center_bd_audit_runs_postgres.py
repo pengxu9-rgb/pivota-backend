@@ -178,6 +178,26 @@ async def test_a_short_page_is_the_newest_runs(db):
     assert [r["run_id"] for r in rest["runs"]] == [ids["running"], ids["ready"]]
 
 
+@pytest.mark.parametrize("kw, want", [
+    ({"kind": "prospect"}, "running"),
+    ({"state": "running"}, "running"),
+    ({"merchant_id": "merch_test_old"}, "old"),
+])
+async def test_a_filter_picks_its_runs_before_the_page_limit(db, kw, want):
+    """The newest runs overall (funnel, mock) match none of these filters: a filter applied after the LIMIT would
+    show an empty page, and older matching runs would never be listed."""
+    from db.merchant_audit_runs import record_audit_run_started
+
+    ids = await _seed(db)
+    ids["old"] = await record_audit_run_started(merchant_id="merch_test_old", product_keys=["pk_old"])
+    await db.execute(
+        "UPDATE merchant_audit_runs SET requested_at = now() - make_interval(mins => 60) WHERE run_id = CAST(:id AS UUID)",
+        {"id": ids["old"]},
+    )
+    out = await _list(limit=1, **kw)
+    assert [r["run_id"] for r in out["runs"]] == [ids[want]]
+
+
 def test_the_list_picks_its_keys_before_it_reads_any_report():
     """The filter, order and limit run on bare rows; report_jsonb is read only for the page (it detoasted every row)."""
     from routes.agent_center_bd_routes import _AUDIT_RUNS_SQL
