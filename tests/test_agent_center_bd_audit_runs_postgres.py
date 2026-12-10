@@ -71,7 +71,13 @@ async def _seed(db):
         run_id=ids["ready"], status="succeeded", verdict_labels=["invisible"], visibility_score_avg=12,
         attribution_score_avg=3, category_visibility_score_avg=40,
         report_jsonb={"merchant_name": "Test Shop", "merchant_domain": "shop.example.test",
-                      "aggregate": {"brand_verdict_label": "invisible", "avg_visibility": 12}},
+                      "aggregate": {"brand_verdict_label": "invisible", "avg_visibility": 12,
+                                    "brand_verdict_explanation": "AI names other shops first."},
+                      "cross_product_competitors": [
+                          {"host": "rival.example.test", "times_cited": 4, "confidence": "verified_competitor",
+                           "buyer_intent_cited": 3, "category_cited": 1, "source": "both"},
+                          {"host": "", "times_cited": 1}, "not a dict",
+                      ]},
     )
     ids["running"] = await record_audit_run_started(
         merchant_id=_prospect_merchant_id("lamps.example.test"),
@@ -136,6 +142,42 @@ async def test_one_merchants_runs(db):
     assert (await _list(merchant_id="merch_nobody"))["runs"] == []
 
 
+async def test_a_per_sku_report_and_a_url_wedge_report_read_their_verdict_name_and_domain(db):
+    from db.merchant_audit_runs import record_audit_run_completed, record_audit_run_started
+    from routes.agent_center_bd_routes import get_audit_run_for_staff
+
+    per_sku = await record_audit_run_started(merchant_id="merch_test3", product_keys=["pk_9"])
+    # The worker's per-SKU mode: verdict at the top and under brand_rollup, no aggregate, no competitors.
+    await record_audit_run_completed(run_id=per_sku, status="succeeded", report_jsonb={
+        "merchant_name": "Per Sku Shop", "brand_verdict_label": "partially_visible",
+        "brand_rollup": {"brand_verdict_label": "partially_visible", "brand_verdict_explanation": "Seen for 2 of 5."}})
+    wedge = await record_audit_run_started(merchant_id="merch_test4", product_keys=["pk_8"])
+    # A URL-wedge run nests the brand report.
+    await record_audit_run_completed(run_id=wedge, status="succeeded", report_jsonb={"brand_report": {
+        "merchant_name": "Wedge Shop", "merchant_domain": "wedge.example.test",
+        "aggregate": {"brand_verdict_label": "invisible", "brand_verdict_explanation": "Not named."},
+        "cross_product_competitors": [{"host": "other.example.test", "confidence": "grounded_competitor"}]}})
+    by = {r["run_id"]: r for r in (await _list(kind="merchant"))["runs"]}
+    assert (by[per_sku]["name"], by[per_sku]["verdict"]) == ("Per Sku Shop", "partially_visible")
+    assert (by[wedge]["name"], by[wedge]["domain"], by[wedge]["verdict"]) == ("Wedge Shop", "wedge.example.test", "invisible")
+    one = await get_audit_run_for_staff(run_id=uuid.UUID(per_sku), current_user=STAFF)
+    # No competitors key in a per-SKU report: None ("not in this report"), not an empty list.
+    assert one["report"] == {"verdict_explanation": "Seen for 2 of 5.", "competitors": None}
+    two = await get_audit_run_for_staff(run_id=uuid.UUID(wedge), current_user=STAFF)
+    assert two["report"] == {"verdict_explanation": "Not named.",
+                             "competitors": [{"host": "other.example.test", "confidence": "grounded_competitor", "times_cited": None}]}
+
+
+def test_the_list_picks_its_keys_before_it_reads_any_report():
+    """The filter, order and limit run on bare rows; report_jsonb is read only for the page (it detoasted every row)."""
+    from routes.agent_center_bd_routes import _AUDIT_RUNS_SQL
+
+    inner = _AUDIT_RUNS_SQL.split("FROM (", 1)[1].split(") k", 1)[0]
+    assert "report_jsonb" not in inner and "LIMIT :limit" in inner
+    outer_order = _AUDIT_RUNS_SQL.rsplit("ORDER BY", 1)[1]
+    assert outer_order.split() == ["r.requested_at", "DESC,", "r.run_id", "DESC"]
+
+
 async def test_an_old_row_with_status_completed_is_ready(db):
     ids = await _seed(db)
     # Pre-stage-era rows say 'completed' (db/merchant_audit_runs.py COMPLETED_RUN_STATUSES); nothing writes it today.
@@ -166,9 +208,16 @@ async def test_one_run_reads_with_its_report_and_an_unknown_one_is_404(db):
     ids = await _seed(db)
     out = await get_audit_run_for_staff(run_id=uuid.UUID(ids["ready"]), current_user=STAFF)
     assert out["run"]["domain"] == "shop.example.test"
-    assert out["report"]["aggregate"]["brand_verdict_label"] == "invisible"
+    assert out["run"]["has_report"] is True
+    # Only what the page shows, trimmed: never the whole report.
+    assert out["report"] == {
+        "verdict_explanation": "AI names other shops first.",
+        "competitors": [{"host": "rival.example.test", "confidence": "verified_competitor", "times_cited": 4}],
+    }
     running = await get_audit_run_for_staff(run_id=uuid.UUID(ids["running"]), current_user=STAFF)
-    assert running["report"] is None
+    assert running["report"] is None and running["run"]["has_report"] is False
+    funnel = await get_audit_run_for_staff(run_id=uuid.UUID(ids["funnel"]), current_user=STAFF)
+    assert (funnel["run"]["state"], funnel["run"]["has_report"], funnel["report"]) == ("ready", False, None)
     with pytest.raises(HTTPException) as exc:
         await get_audit_run_for_staff(run_id=uuid.uuid4(), current_user=STAFF)
     assert (exc.value.status_code, exc.value.detail) == (404, "audit_run_not_found")
@@ -185,6 +234,8 @@ async def test_one_run_reads_with_its_report_and_an_unknown_one_is_404(db):
     ({"cursor": "2026-12-10T00:00:00+00:00"}, "cursor_invalid"),
     ({"cursor": "2026-12-10T00:00:00|" + str(uuid.uuid4())}, "cursor_invalid"),
     ({"cursor": "2026-12-10T00:00:00+00:00|not-a-uuid"}, "cursor_invalid"),
+    ({"cursor": "0001-01-01T00:00:00+14:00|" + str(uuid.uuid4())}, "cursor_invalid"),
+    ({"cursor": "9999-12-31T23:59:59-14:00|" + str(uuid.uuid4())}, "cursor_invalid"),
 ])
 async def test_bad_parameters_are_refused_with_a_fixed_code(db, kw, detail):
     with pytest.raises(HTTPException) as exc:
@@ -192,7 +243,16 @@ async def test_bad_parameters_are_refused_with_a_fixed_code(db, kw, detail):
     assert (exc.value.status_code, exc.value.detail) == (400, detail)
 
 
-@pytest.mark.parametrize("role", ["merchant", "agent", None])
+@pytest.mark.parametrize("role", ["super_admin", "admin", "employee"])
+async def test_every_staff_role_reads_the_list_and_a_run(db, role):
+    from routes.agent_center_bd_routes import get_audit_run_for_staff
+
+    ids = await _seed(db)
+    assert len((await _list(current_user={"role": role}))["runs"]) == 4
+    assert (await get_audit_run_for_staff(run_id=uuid.UUID(ids["ready"]), current_user={"role": role}))["run"]["state"] == "ready"
+
+
+@pytest.mark.parametrize("role", ["outsourced", "merchant", "agent", "superadmin", None])
 async def test_a_non_staff_caller_reads_nothing(db, role):
     from routes.agent_center_bd_routes import get_audit_run_for_staff
 

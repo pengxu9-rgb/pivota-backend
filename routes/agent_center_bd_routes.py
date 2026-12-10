@@ -1400,34 +1400,56 @@ AUDIT_RUNS_MAX_LIMIT = 100
 _AUDIT_RUN_STATES = {"running": ("running",), "ready": tuple(COMPLETED_RUN_STATUSES), "failed": ("failed",)}
 _AUDIT_RUN_KINDS = ("prospect", "merchant", "funnel")
 
-_AUDIT_RUN_COLUMNS = """
-    CAST(run_id AS TEXT) AS run_id, merchant_id, subject_type, status, stage, requested_at, completed_at,
-    visibility_score_avg, attribution_score_avg, category_visibility_score_avg,
-    COALESCE(cardinality(product_keys), 0) AS products, product_keys[1] AS first_product_key,
-    report_jsonb ->> 'merchant_name' AS report_name, report_jsonb ->> 'merchant_domain' AS report_domain,
-    report_jsonb -> 'aggregate' ->> 'brand_verdict_label' AS verdict,
-    partial_result_jsonb -> 'funnel' ->> 'domain' AS funnel_domain,
-    COALESCE(error_message = 'upstream_mock_fallback', FALSE) AS mock_refused"""
+#: Where a report keeps its name, domain, verdict and competitors. A BD brand report has them at the top (verdict under
+#: aggregate); a per-SKU report (the worker's mode) has the verdict at the top and under brand_rollup, and no aggregate
+#: or competitors; a URL-wedge run nests the brand report under brand_report.
+_R = "r.report_jsonb"
+_AUDIT_RUN_COLUMNS = f"""
+    CAST(r.run_id AS TEXT) AS run_id, r.merchant_id, r.subject_type, r.status, r.stage, r.requested_at, r.completed_at,
+    r.visibility_score_avg, r.attribution_score_avg, r.category_visibility_score_avg,
+    COALESCE(cardinality(r.product_keys), 0) AS products, r.product_keys[1] AS first_product_key,
+    {_R} IS NOT NULL AS has_report,
+    COALESCE({_R} ->> 'merchant_name', {_R} -> 'brand_report' ->> 'merchant_name') AS report_name,
+    COALESCE({_R} ->> 'merchant_domain', {_R} -> 'brand_report' ->> 'merchant_domain') AS report_domain,
+    COALESCE({_R} ->> 'brand_verdict_label', {_R} -> 'aggregate' ->> 'brand_verdict_label',
+             {_R} -> 'brand_rollup' ->> 'brand_verdict_label',
+             {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_label') AS verdict,
+    r.partial_result_jsonb -> 'funnel' ->> 'domain' AS funnel_domain,
+    COALESCE(r.error_message = 'upstream_mock_fallback', FALSE) AS mock_refused"""
 
+# Keys first: the filter, order and limit run on the bare rows (no report is read), then only the page's rows are
+# joined back for their columns. Reading report_jsonb in the same pass detoasted every row's report before the sort.
 _AUDIT_RUNS_SQL = f"""
 SELECT {_AUDIT_RUN_COLUMNS}
-FROM merchant_audit_runs
-WHERE (CAST(:statuses AS TEXT[]) IS NULL OR status = ANY(CAST(:statuses AS TEXT[])))
-  AND (CAST(:kind AS TEXT) IS NULL
-       OR (CAST(:kind AS TEXT) = 'prospect' AND left(merchant_id, 9) = 'prospect_')
-       OR (CAST(:kind AS TEXT) = 'funnel' AND merchant_id IS NULL)
-       OR (CAST(:kind AS TEXT) = 'merchant' AND merchant_id IS NOT NULL AND left(merchant_id, 9) <> 'prospect_'))
-  AND (CAST(:merchant_id AS TEXT) IS NULL OR merchant_id = CAST(:merchant_id AS TEXT))
-  AND (requested_at, run_id) < (CAST(:before_at AS TIMESTAMPTZ), CAST(:before_id AS UUID))
-ORDER BY requested_at DESC, run_id DESC
-LIMIT :limit
+FROM (
+    SELECT m.run_id
+    FROM merchant_audit_runs m
+    WHERE (CAST(:statuses AS TEXT[]) IS NULL OR m.status = ANY(CAST(:statuses AS TEXT[])))
+      AND (CAST(:kind AS TEXT) IS NULL
+           OR (CAST(:kind AS TEXT) = 'prospect' AND left(m.merchant_id, 9) = 'prospect_')
+           OR (CAST(:kind AS TEXT) = 'funnel' AND m.merchant_id IS NULL)
+           OR (CAST(:kind AS TEXT) = 'merchant' AND m.merchant_id IS NOT NULL AND left(m.merchant_id, 9) <> 'prospect_'))
+      AND (CAST(:merchant_id AS TEXT) IS NULL OR m.merchant_id = CAST(:merchant_id AS TEXT))
+      AND (m.requested_at, m.run_id) < (CAST(:before_at AS TIMESTAMPTZ), CAST(:before_id AS UUID))
+    ORDER BY m.requested_at DESC, m.run_id DESC
+    LIMIT :limit
+) k
+JOIN merchant_audit_runs r ON r.run_id = k.run_id
+ORDER BY r.requested_at DESC, r.run_id DESC
 """
 
+#: One run, and only the parts of its report the page shows (a report can run to megabytes).
 _AUDIT_RUN_SQL = f"""
-SELECT {_AUDIT_RUN_COLUMNS}, report_jsonb
-FROM merchant_audit_runs
-WHERE run_id = CAST(:run_id AS UUID)
+SELECT {_AUDIT_RUN_COLUMNS},
+    COALESCE({_R} ->> 'brand_verdict_explanation', {_R} -> 'aggregate' ->> 'brand_verdict_explanation',
+             {_R} -> 'brand_rollup' ->> 'brand_verdict_explanation',
+             {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_explanation') AS verdict_explanation,
+    COALESCE({_R} -> 'cross_product_competitors', {_R} -> 'brand_report' -> 'cross_product_competitors') AS competitors
+FROM merchant_audit_runs r
+WHERE r.run_id = CAST(:run_id AS UUID)
 """
+
+AUDIT_RUN_MAX_COMPETITORS = 15
 
 _MAX_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
@@ -1497,6 +1519,7 @@ def _audit_run_item(row: Any) -> Dict[str, Any]:
         "products": int(r.get("products") or 0),
         "verdict": r.get("verdict"),
         "mock_refused": bool(r.get("mock_refused")),
+        "has_report": bool(r.get("has_report")),
     }
 
 
@@ -1512,8 +1535,9 @@ def _audit_runs_cursor(raw: Optional[str]):
         moment = datetime.fromisoformat(at)
         if moment.tzinfo is None:
             raise ValueError
-        return moment, str(UUID(run_id))
-    except ValueError:
+        # In UTC, so an offset at the ends of the calendar (0001-01-01T00:00+14:00) is refused here, not by asyncpg.
+        return moment.astimezone(timezone.utc), str(UUID(run_id))
+    except (ValueError, OverflowError):
         raise HTTPException(status_code=400, detail="cursor_invalid")
 
 
@@ -1558,12 +1582,43 @@ async def get_audit_run_for_staff(
     run_id: UUID,
     current_user: Dict[str, Any] = Depends(get_current_employee),
 ) -> Dict[str, Any]:
-    """One run and its report as the audit wrote it (None until it is done, or when it failed)."""
-    from db._jsonb_safe import coerce_jsonb_to_dict
+    """One run and what the page shows of its report: the verdict's explanation and the stores AI named instead.
+    report is None when the run has no report; competitors is None when the report does not list them."""
     from db.database import database
 
     _require_staff(current_user)
     row = await database.fetch_one(_AUDIT_RUN_SQL, {"run_id": str(run_id)})
     if row is None:
         raise HTTPException(status_code=404, detail="audit_run_not_found")
-    return {"run": _audit_run_item(row), "report": coerce_jsonb_to_dict(dict(row).get("report_jsonb"))}
+    r = dict(row)
+    item = _audit_run_item(r)
+    if not item["has_report"]:
+        return {"run": item, "report": None}
+    return {"run": item, "report": {
+        "verdict_explanation": r.get("verdict_explanation"),
+        "competitors": _competitors(r.get("competitors")),
+    }}
+
+
+def _competitors(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    import json as _json
+
+    if isinstance(raw, str):
+        try:
+            raw = _json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for c in raw:
+        if isinstance(c, dict) and isinstance(c.get("host"), str) and c["host"]:
+            times = c.get("times_cited")
+            out.append({
+                "host": c["host"],
+                "confidence": c.get("confidence") if isinstance(c.get("confidence"), str) else None,
+                "times_cited": times if isinstance(times, int) and not isinstance(times, bool) else None,
+            })
+        if len(out) == AUDIT_RUN_MAX_COMPETITORS:
+            break
+    return out
