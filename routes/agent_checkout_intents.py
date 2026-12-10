@@ -535,6 +535,20 @@ def _single_checkout_merchant_or_raise(items: List[CheckoutIntentItem]) -> str:
     return merchant_ids[0]
 
 
+async def _refuse_excluded_seller(merchant_id: str, items: Any, *, surface: str) -> None:
+    """ADR-033 P4: no checkout surface for a seller a person excluded: 409 seller_excluded, or 503
+    seller_check_unavailable when that cannot be checked and no snapshot can decide. A no-op with SELLER_EXCLUSION
+    off."""
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        await _sx.require_seller_not_excluded(
+            merchant_id=merchant_id, surface=surface, brands=_sx.connected_item_brands(merchant_id, items),
+        )
+    except _sx.SellerRefused as exc:
+        raise _sx.http_exception(exc) from None
+
+
 @router.post("/external-platform")
 async def create_external_platform_checkout(
     req: CreateCheckoutIntentRequest,
@@ -552,6 +566,7 @@ async def create_external_platform_checkout(
     merchant_id = _single_checkout_merchant_or_raise(req.items)
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+    await _refuse_excluded_seller(merchant_id, req.items, surface="checkout_external_platform")
 
     from routes import order_routes as order_routes_module
     from services.merchant_store_service import get_primary_store
@@ -671,6 +686,7 @@ async def create_acp_checkout(
     merchant_id = _single_checkout_merchant_or_raise(req.items)
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+    await _refuse_excluded_seller(merchant_id, req.items, surface="checkout_acp")
 
     # Capability + kill-switch gate (P-T2.3.1). Fail-open to redirect for anything
     # short of "ACP-capable AND charge-permitted for this merchant". An optional
@@ -875,6 +891,7 @@ async def create_checkout_intent(
     for mid in merchant_ids:
         if not context.can_access_merchant(mid):
             raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+    await _refuse_excluded_seller(merchant_ids[0], req.items, surface="checkout_intent")
 
     buyer_ref = (req.buyer_ref or "").strip() or None
     requested_agent_user_ref = (req.agent_user_ref or "").strip() or None

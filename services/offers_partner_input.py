@@ -454,12 +454,17 @@ async def decide(
 
 
 def _live_listing_clause(alias: str, *, scoped: bool) -> str:
-    """A listing that may be matched: unsuppressed, live, not a test merchant's (and the scope's)."""
+    """A listing that may be matched: unsuppressed, live, not a test merchant's (and the scope's), and, with
+    SELLER_EXCLUSION on, not marked by a person's exclusion of its seller (ADR-033 P4: an excluded seller's
+    listing never names the product, so a barcode or URL it shares with another seller's still resolves to that
+    one). With the switch off the clause is byte for byte what it was."""
+    from services.seller_admission.exclusion_check import mark_clause
+
     scope = f" AND {alias}.merchant_id = :merchant_scope" if scoped else ""
     return (
         f"{alias}.suppression_reason IS NULL AND {alias}.suppressed_at IS NULL"
         f" AND {alias}.sync_status = 'live'"
-        f" AND NOT ({alias}.merchant_id = ANY(:excluded_merchants)){scope}"
+        f" AND NOT ({alias}.merchant_id = ANY(:excluded_merchants)){scope}{mark_clause(alias)}"
     )
 
 
@@ -664,12 +669,27 @@ SEED_MIRROR_SQL = """
     """
 
 
+def seed_mirror_sql() -> str:
+    """SEED_MIRROR_SQL; with SELLER_EXCLUSION on it also reads the mirror's exclusion mark, and a marked mirror is
+    not allowed (`_mirror_allowed`). The mirror is still read, so its seed is not taken for an unmirrored one and
+    served under its external id instead (ADR-033 P4)."""
+    from services.seller_admission.exclusion_check import MARK_COLUMN, seller_exclusion_enabled
+
+    if not seller_exclusion_enabled():
+        return SEED_MIRROR_SQL
+    return SEED_MIRROR_SQL.replace("suppressed_at, sync_status\n", f"suppressed_at, sync_status, {MARK_COLUMN}\n", 1)
+
+
 def seed_servable_sql() -> str:
     """The unmirrored seeds that pass the seed lane's own gates: active, priced in the buyer market's
     serving currency (external_seed_search.SEED_SERVING_CURRENCY_CLAUSE) and past the shared quarantine
     anti-join (external_seed_search.build_seed_quarantine_anti_join) -- the predicates every seed lane of
     offers.resolve reads, imported, not spelt again."""
-    from services.external_seed_search import SEED_SERVING_CURRENCY_CLAUSE, build_seed_quarantine_anti_join
+    from services.external_seed_search import (
+        SEED_SERVING_CURRENCY_CLAUSE,
+        build_seed_quarantine_anti_join,
+        seed_exclusion_clause,
+    )
 
     return f"""
     SELECT id
@@ -677,7 +697,7 @@ def seed_servable_sql() -> str:
     WHERE id = ANY(:seed_ids)
       AND status = 'active'
       AND {SEED_SERVING_CURRENCY_CLAUSE}
-    {build_seed_quarantine_anti_join()}
+    {build_seed_quarantine_anti_join()}{seed_exclusion_clause()}
     """
 
 
@@ -701,6 +721,8 @@ def _mirror_allowed(row: Mapping[str, Any], *, merchant_scope: Optional[str], ex
         and str(row.get("sync_status") or "") == "live"
         and merchant not in excluded
         and (not merchant_scope or merchant == merchant_scope)
+        # ADR-033 P4: read only with SELLER_EXCLUSION on (seed_mirror_sql); absent, so None, with it off.
+        and row.get("excluded_by_admission_id") is None
     )
 
 
@@ -738,7 +760,7 @@ async def lookup_product_url(
     seed_ids = [str(s.get("id") or "").strip() for s in seeds]
     mirrors = await _fetch_all(
         database,
-        SEED_MIRROR_SQL,
+        seed_mirror_sql(),
         # An empty list binds as an untyped array; "" is never an id (see offers.resolve's sig arm).
         {"seed_ids": [i for i in seed_ids if i] or [""], "mirror_system": mirror_source_system()},
     )
