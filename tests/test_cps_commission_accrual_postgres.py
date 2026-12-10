@@ -440,6 +440,39 @@ async def test_a_lock_wait_after_the_hold_is_lock_busy_and_the_runs_lock_timeout
     assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
 
 
+async def test_with_no_session_lock_timeout_a_wait_after_the_hold_is_still_bounded(db, monkeypatch):
+    """Review 5: the app sets no lock_timeout (0), so putting the session's back after the hold let an INSERT wait
+    for ever while every deal stayed held. Now it is capped at RUN_LOCK_TIMEOUT (patched to 1 s here)."""
+    import asyncio
+    import time
+
+    monkeypatch.setattr(accrual, "RUN_LOCK_TIMEOUT", "1s")
+    await _live_deal()
+    await _a2a_sale()
+    assert (await db.fetch_one("SHOW lock_timeout"))["lock_timeout"] == "0"
+    started = time.monotonic()
+    # Bounded here so the bug this pins (a wait for ever) fails the test instead of hanging it.
+    summary = await _ledger_share_locked(db, lambda: asyncio.wait_for(accrual.run_once(_later()), 20))
+    took = time.monotonic() - started
+    assert summary["skipped"] == "lock_busy" and took < 10, (summary, took)
+
+
+async def test_the_capped_lock_timeout_keeps_a_shorter_session_value_and_caps_zero_and_longer(db):
+    from db.database import database
+
+    async def after(session_value, cap="60s"):
+        async with database.transaction():
+            await database.execute(f"SET LOCAL lock_timeout = '{session_value}'")
+            previous = (await database.fetch_one(accrual._LOCK_TIMEOUT_SQL))["timeout"]
+            await database.fetch_one(accrual._SET_LOCK_TIMEOUT_SQL, {"timeout": previous, "cap": cap})
+            return (await database.fetch_one("SHOW lock_timeout"))["lock_timeout"]
+
+    assert await after("0") == "1min"
+    assert await after("300ms") == "300ms"
+    assert await after("5min") == "1min"
+    assert await after("1min") == "1min"
+
+
 async def test_one_run_writes_at_most_its_cap_across_every_deal_and_source(db, monkeypatch):
     """Review 4 (SHOULD 2): each entry's savepoint lives in the run's one transaction; the run's total is capped."""
     monkeypatch.setattr(accrual, "MAX_WRITTEN_PER_RUN", 2)

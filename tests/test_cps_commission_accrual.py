@@ -242,7 +242,10 @@ def test_every_select_in_the_module_is_pinned():
                                                   "_LOCK_TIMEOUT_SQL", "_SET_LOCK_TIMEOUT_SQL", "_LEDGER_REWRITES_SQL"}
     assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() AS cutoff"
     assert accrual._LOCK_TIMEOUT_SQL == "SELECT current_setting('lock_timeout') AS timeout"
-    assert accrual._SET_LOCK_TIMEOUT_SQL == "SELECT set_config('lock_timeout', :timeout, true) AS timeout"
+    assert accrual._SET_LOCK_TIMEOUT_SQL == (
+        "SELECT set_config('lock_timeout', CASE WHEN CAST(CAST(:timeout AS text) AS interval) = interval '0' "
+        "OR CAST(CAST(:timeout AS text) AS interval) > CAST(CAST(:cap AS text) AS interval) "
+        "THEN CAST(:cap AS text) ELSE CAST(:timeout AS text) END, true) AS timeout")
     rewrites = " ".join(accrual._LEDGER_REWRITES_SQL.split())
     assert rewrites == (
         "SELECT (SELECT COUNT(*) FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid AND r.rulename <> '_RETURN') "
@@ -485,7 +488,7 @@ class _Err(Exception):
 
 @pytest.mark.parametrize("sqlstate, refused", [
     ("23505", True), ("23514", True), ("23503", True), ("22003", True), ("22P02", True), ("P0001", True),
-    ("42501", False), ("42P01", False), ("53100", False), ("53200", False), ("53300", False), ("58030", False),
+    ("22000", False), ("42501", False), ("42P01", False), ("53100", False), ("53200", False), ("53300", False), ("58030", False),
     ("XX000", False), ("57014", False), ("40P01", False), ("40001", False), ("55P03", False), ("P0002", False),
     (None, False),
 ])
@@ -493,4 +496,33 @@ def test_only_a_refusal_of_the_row_is_counted_refused_and_anything_else_fails_th
     """Review 4 (MUST 1): an allow-list. A lost grant, a full disk or an internal error must fail the run."""
     assert accrual.is_refusal(_Err(sqlstate)) is refused
     assert accrual.is_refusal(RuntimeError("no sqlstate")) is False
+
+
+@pytest.mark.parametrize("sqlstate, logged", [("23514", "-"), ("22003", "-"), ("P0001", "cps_commission_entries: a check")])
+async def test_a_refusal_logs_the_message_only_for_314s_own_checks(monkeypatch, caplog, sqlstate, logged):
+    """Review 5: a 23xxx/22xxx message can carry a value; only P0001's first line (it names 314's check) is logged."""
+    from contextlib import asynccontextmanager
+
+    class _Refused(Exception):
+        def __init__(self):
+            super().__init__(f"cps_commission_entries: a check, value 4155550123\nDETAIL: Failing row contains (secret)")
+            self.sqlstate = sqlstate
+
+    @asynccontextmanager
+    async def savepoint():
+        yield
+
+    async def refuse(*args, **kwargs):
+        raise _Refused()
+
+    monkeypatch.setattr(accrual.database, "transaction", savepoint)
+    monkeypatch.setattr(accrual.database, "fetch_one", refuse)
+    summary = {"refused": 0}
+    with caplog.at_level("WARNING", logger=accrual.logger.name):
+        assert await accrual._write_entry({"source_kind": "a2a", "source_ref": "ref_1"}, summary) is False
+    line = [r.getMessage() for r in caplog.records if "entry refused" in r.getMessage()][0]
+    assert summary["refused"] == 1 and f"sqlstate={sqlstate}" in line and "secret" not in line
+    assert line.endswith(f"message={logged}") if logged == "-" else f"message={logged}" in line
+    if logged == "-":
+        assert "4155550123" not in line
 
