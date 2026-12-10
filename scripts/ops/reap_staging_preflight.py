@@ -2055,6 +2055,7 @@ reviews_invitation_shortlinks: id code=l merchant_id order_id invitation_token=l
 routing_logs: id merchant_id agent_id order_id considered_psps chosen_psp decision_trace merchant_rules_applied agent_rules_applied conflict_detected resolution_method execution_time_ms created_at resolved_by revenue_calculated
 routing_migration_log: id migration_type old_table new_table records_migrated migration_date notes
 routing_policies: id owner_type owner_id policy is_active priority created_by created_at updated_at
+sandbox_agent_links: created_at id prod_agent_id sandbox_agent_id status unlinked_at user_id
 sandbox_agent_owners: agent_id created_at owner_ref
 scheduler_job_slots: job_id slot_date attempts first_started_at last_started_at completed_at
 schema_migrations: id applied_at

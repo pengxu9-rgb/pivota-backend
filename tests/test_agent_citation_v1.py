@@ -447,6 +447,82 @@ def test_search_inform_returns_citation_items(client_for, monkeypatch: pytest.Mo
     assert item["substantiation"]["claims"] == []
 
 
+def _ranked_rows(content_keys):
+    """Recall rows in rank order; a repeated content_key is the same product under
+    another product_key (catalog_products fan-out)."""
+    return [
+        {
+            "content_key": ck,
+            "pivota_signature_id": None,
+            "product_title": f"Product {i} ({ck})",
+            "product_description": None,
+            "brand": "Example",
+            "product_image_url": None,
+        }
+        for i, ck in enumerate(content_keys)
+    ]
+
+
+def _search(client_for, monkeypatch, rows, query_string):
+    seen_limits = []
+
+    async def fake_fetch(*, query, merchant_id, limit):
+        seen_limits.append(limit)
+        return rows
+
+    monkeypatch.setattr(pqs, "_index_eligible_recall_enabled", lambda: True)
+    monkeypatch.setattr(pqs, "_fetch_citable_canonical_rows", fake_fetch)
+    res = client_for(_row()).get(f"/agent/v1/citation/search?{query_string}")
+    assert res.status_code == 200
+    return res.json(), seen_limits
+
+
+def test_search_serves_at_most_limit_items_from_an_over_fetched_recall(client_for, monkeypatch):
+    # The recall query over-fetches (limit * 6, at least 50): 120 rows for limit 20.
+    rows = _ranked_rows([f"ck_{i:032d}" for i in range(120)])
+    body, seen_limits = _search(client_for, monkeypatch, rows, "q=serum&intent=inform&limit=20")
+    assert seen_limits == [20]
+    assert body["count"] == 20
+    assert [item["title"] for item in body["items"]] == [row["product_title"] for row in rows[:20]]
+
+
+def test_search_default_limit_is_twenty(client_for, monkeypatch):
+    rows = _ranked_rows([f"ck_{i:032d}" for i in range(60)])
+    body, seen_limits = _search(client_for, monkeypatch, rows, "q=serum&intent=inform")
+    assert seen_limits == [20]
+    assert body["count"] == 20
+
+
+def test_search_lists_each_product_once_keeping_its_best_ranked_row(client_for, monkeypatch):
+    rows = _ranked_rows([_CK_A, _CK_B, _CK_A, "ck_" + "c" * 32, _CK_B, "ck_" + "d" * 32])
+    body, _ = _search(client_for, monkeypatch, rows, "q=serum&intent=inform&limit=3")
+    assert [item["title"] for item in body["items"]] == [
+        f"Product 0 ({_CK_A})",
+        f"Product 1 ({_CK_B})",
+        "Product 3 (ck_" + "c" * 32 + ")",
+    ]
+    assert body["count"] == 3
+
+
+def test_search_with_fewer_products_than_the_limit_serves_them_all(client_for, monkeypatch):
+    rows = _ranked_rows([_CK_A, _CK_A, _CK_B])
+    body, _ = _search(client_for, monkeypatch, rows, "q=serum&intent=inform&limit=20")
+    assert body["count"] == 2
+    assert [item["title"] for item in body["items"]] == [f"Product 0 ({_CK_A})", f"Product 2 ({_CK_B})"]
+
+
+def test_a_row_with_no_content_key_is_kept_as_the_search_lane_keeps_it():
+    rows = [{"content_key": None, "n": 0}, {"content_key": "", "n": 1}, {"content_key": " ck_x ", "n": 2},
+            {"content_key": "ck_x", "n": 3}]
+    assert [r["n"] for r in cite._first_row_per_content_key(rows)] == [0, 1, 2]
+
+
+def test_search_logs_the_served_count_not_the_fetched_count(client_for, capture_logs, monkeypatch):
+    rows = _ranked_rows([f"ck_{i:032d}" for i in range(50)])
+    _search(client_for, monkeypatch, rows, "q=serum&intent=inform&limit=5")
+    assert capture_logs[-1]["result_count"] == 5
+
+
 def test_search_shop_intent_suppresses_citations(client_for, monkeypatch: pytest.MonkeyPatch):
     client = client_for(_row())
     monkeypatch.setattr(pqs, "_index_eligible_recall_enabled", lambda: True)
