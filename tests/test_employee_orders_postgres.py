@@ -93,6 +93,20 @@ async def _reap_completed(final=3000, currency="JPY", domain="brand.example"):
     return row["id"]
 
 
+async def _reap_open(domain="brand.example"):
+    """An open Reap purchase that the held rule holds (awaiting approval, its checkout unresolvable), so
+    _REAP_HELD_SQL has a row to read and the held block shows it."""
+    import db.reap_agentic_ledger as reap
+
+    row = await reap.create_purchase(buyer_ref="buyer_orders_pg", agent_id=PARTNER, agent_user_ref_hash=OWNER,
+                                     currency="JPY", our_price_minor=1000, merchant_domain=domain,
+                                     product_name="Cushion compact")
+    assert await reap.transition(row["id"], from_states=["resolving"], to_state="quoting")
+    assert await reap.transition(row["id"], from_states=["quoting"], to_state="awaiting_approval",
+                                 reap_checkout_id="chk_orders_pg", last_error_code="checkout_unresolvable:timeout")
+    return row["id"]
+
+
 async def _reap_audit(db, purchase_id):
     # The audit's one writer (services/reap_checkout_recovery.resolve_checkout_manually) needs a live provider
     # read; the row is written with that writer's own column list, as the report's Postgres test does.
@@ -379,7 +393,20 @@ def _allowed_columns():
                 if table != "(lateral)":
                     allowed.setdefault(table, set()).add(column)
     allowed.setdefault("reap_agentic_purchases", set()).update(pins._HELD_WORDS)
+    for table, column in SEEDED_PREDICATES:
+        allowed[table].discard(column)
     return allowed
+
+
+#: Predicate-only columns (tests/test_employee_orders OUTPUTS) the marker test seeds too, as review r3 asked: a
+#: marker there that reached an answer would mean a compared column had been renamed into an answered one.
+#: The others are join keys and the kind/surface/state that select the rows: a marker there would only make the
+#: rows vanish, and prove nothing.
+SEEDED_PREDICATES = {("a2a_rail_purchases", "card_method_id"), ("a2a_rail_purchases", "payment_method_id"),
+                     ("a2a_rail_purchases", "pending_write")}
+SEEDED_JSON_PREDICATES = {("surface_click_events", "context", "test_traffic"),
+                          ("commerce_attribution_edges", "metadata", "test_traffic"),
+                          ("commerce_attribution_edges", "metadata", "partner_provenance")}
 
 
 async def _seed_markers(db, allowed):
@@ -397,7 +424,8 @@ async def _seed_markers(db, allowed):
             ref, member = key.split("->")
             alias, column = ref.split(".")
             for table in aliases[alias]:
-                json_keys.setdefault((table, column), set()).add(member)
+                if (table, column, member) not in SEEDED_JSON_PREDICATES:
+                    json_keys.setdefault((table, column), set()).add(member)
     report_rows = {}
     for table in sorted(allowed):
         columns = await db.fetch_all(
@@ -413,8 +441,10 @@ async def _seed_markers(db, allowed):
                 expr = (f"(COALESCE((SELECT jsonb_object_agg(k, CASE WHEN k = ANY({keep_sql}) THEN v "
                         f"ELSE to_jsonb('{_MARK}_' || k) END) FROM jsonb_each(CASE WHEN jsonb_typeof({name}::jsonb) "
                         f"= 'object' THEN {name}::jsonb ELSE '{{}}'::jsonb END) AS j(k, v)), '{{}}'::jsonb) "
-                        f"|| jsonb_build_object('{_MARK}_member', '{_MARK}_value', 'buyer_email', '{_MARK}@x.test'))"
-                        f"{cast}")
+                        f"|| jsonb_build_object('{_MARK}_member', '{_MARK}_value', 'buyer_email', '{_MARK}@x.test'"
+                        + "".join(f", '{m}', '{_MARK}_{m}'" for t, c, m in sorted(SEEDED_JSON_PREDICATES)
+                                  if (t, c) == (table, name))
+                        + "))" + cast)
             elif name in allowed[table]:
                 continue
             elif kind in ("text", "character varying", "character"):
@@ -475,6 +505,7 @@ async def test_no_buyer_value_reaches_any_answer_whatever_the_sql(db):
     from services import employee_orders as orders
 
     ids = await _every_rail(db)
+    reap_open = await _reap_open()
     declined = await _a2a_completed(network="visa", final=700)
     await _audit_with_markers(db, declined)
     parent = await parents.ensure_a2a_parent(ids["vic"])
@@ -508,6 +539,10 @@ async def test_no_buyer_value_reaches_any_answer_whatever_the_sql(db):
                     break
     every = {(r["source"], r["id"]) for body in lists for r in [*body["held"], *body["rows"]]}
     assert len(every) >= 8, every
+    assert any(r["id"] == reap_open for body in lists for r in body["held"]), "the held Reap read found no row"
+    for table, column in sorted(SEEDED_PREDICATES):
+        assert any(column in done for done, _s in [seeded[table]]) or any(
+            column in skip for skip in seeded[table][1]), (table, column)
     for source, order_id in sorted(every):
         details.append(await orders.build_detail(source, order_id))
     _assert_shapes(lists, details)

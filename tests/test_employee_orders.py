@@ -146,7 +146,10 @@ _IDENT = r"[a-z_][a-z0-9_]*"
 _JSON_READ = re.compile(rf"\b({_IDENT})\.({_IDENT})->>?'({_IDENT})'")
 _REF = re.compile(rf"\b({_IDENT})\.({_IDENT})\b")
 _DEFINES = re.compile(rf"\b(?:from|join) ({_IDENT}) ({_IDENT})\b")
-_LATERAL_ALIAS = re.compile(rf"\) ({_IDENT}) on true\b")
+_LATERAL_ALIAS = re.compile(rf"\) ({_IDENT}) on\b")
+#: `FROM table alias` or `JOIN table alias`, and the word after the alias: always the start of a clause.
+_DEFINES_FOLLOWED = re.compile(rf"\b(?:from|join) ({_IDENT}) ({_IDENT})(?: ?(\)|[^\s)]+)|\s*$)")
+_AFTER_ALIAS = {"on", "where", "join", "left", "order", "limit", ")", "", "lit"}
 _TABLES = {"a2a_rail_purchases", "a2a_rail_manual_resolution_audit", "agent_purchases", "agent_purchase_events",
            "agents", "reap_agentic_purchases", "reap_checkout_manual_resolution_audit",
            "reap_checkout_dispatch_events", "surface_click_events", "commerce_attribution_edges", "orders"}
@@ -179,11 +182,17 @@ def _reads(sql: str):
         raise Refused("a JSON read or operator this parser does not know")
     if re.search(r"\s\.|\.\s", rest):
         raise Refused("a dot with space round it")
+    if re.search(r"\)\s*\.", rest):
+        raise Refused("a bracketed name read as a row, `(ident).`")
     aliases: dict = {}
-    for table, alias in _DEFINES.findall(rest):
+    for table, alias, after in _DEFINES_FOLLOWED.findall(rest + " "):
         if table not in _TABLES:
             raise Refused(f"an unknown table {table}")
+        if alias in _KEYWORDS or after not in _AFTER_ALIAS:
+            raise Refused(f"{table} must be followed by its alias and then a clause, not {alias!r} {after!r}")
         aliases.setdefault(alias, set()).add(table)
+    if len(_DEFINES_FOLLOWED.findall(rest + " ")) != len(re.findall(r"\b(?:from|join) (?!lateral \()", rest)):
+        raise Refused("a FROM or JOIN that is not `table alias`")
     for alias in _LATERAL_ALIAS.findall(rest):
         aliases.setdefault(alias, set()).add("(lateral)")
     columns = {f"{a}.{c}" for a, c in _REF.findall(rest)}
@@ -199,6 +208,222 @@ def _reads(sql: str):
     words = re.sub(r":\w+", " ", no_refs)
     found = {w for w in re.findall(rf"\b{_IDENT}\b", words)} - {"held_predicate", "lit", "collate_c"}
     return columns, keys, found, aliases
+
+
+_KEYWORDS = {"select", "from", "where", "and", "or", "not", "in", "is", "null", "as", "case", "when", "then", "else",
+             "end", "on", "join", "left", "lateral", "order", "by", "desc", "limit", "any", "cast", "collate",
+             "escape", "ilike", "true", "false", "inner", "outer", "right", "full", "cross", "using", "group",
+             "having", "union", "with", "asc", "offset", "distinct", "exists", "between", "like"}
+_TOKEN = re.compile(r"[a-z_][a-z0-9_.]*|json__[a-z0-9_]+|[0-9]+|:[a-z_]+|[(),]|[^\sa-z0-9_(),]+")
+
+
+def _tokens(sql: str):
+    """The statement as tokens: lower case, literals as `lit`, each JSON read as one `json__alias__column__key`
+    token, a column as one `alias.column` token. The same refusals as _reads run first."""
+    _reads(sql)
+    flat = _flat(sql)
+    if "CASE WHEN (state IN" in flat:
+        flat = flat.replace(_held_case(sql), " CASE WHEN held_predicate ")
+    flat = re.sub(r"\s*(->>?)\s*", r"\1", flat.replace('COLLATE "C"', "collate_c").lower())
+    flat = _JSON_READ.sub(lambda m: f" json__{m.group(1)}__{m.group(2)}__{m.group(3)} ", flat)
+    flat = re.sub(r"'[^']*'", " lit ", flat)
+    return _TOKEN.findall(flat)
+
+
+def _source(token: str):
+    if token.startswith("json__"):
+        alias, column, key = token[len("json__"):].split("__", 2)
+        return f"{alias}.{column}->{key}"
+    if re.fullmatch(rf"{_IDENT}\.{_IDENT}", token):
+        return token
+    return None
+
+
+def _closing(tokens, start):
+    depth = 0
+    for i in range(start, len(tokens)):
+        depth += tokens[i] == "("
+        depth -= tokens[i] == ")"
+        if depth == 0:
+            return i
+    raise Refused("an unbalanced bracket")
+
+
+def _outputs(sql: str):
+    """Every select item of every SELECT in the statement, as `name<-source[+source]`, or `name<-flag` for a CASE
+    whose every result is a number (its columns are then only tested, never answered); and the set of every
+    column or JSON key the statement names. Any other select item is refused: an output is a column, a JSON
+    key, a one-column subquery, or such a flag, and it carries its own name."""
+    tokens = _tokens(sql)
+    outputs, every, inner_selects = [], {s for s in map(_source, tokens) if s}, set()
+    for i, token in enumerate(tokens):
+        if token != "select" or i in inner_selects:
+            continue
+        depth, j = 0, i + 1
+        while j < len(tokens) and not (depth == 0 and tokens[j] == "from"):
+            depth += tokens[j] == "("
+            depth -= tokens[j] == ")"
+            if depth < 0:
+                raise Refused("a select list without its FROM")
+            j += 1
+        items, item, depth = [], [], 0
+        for k in range(i + 1, j):
+            tok = tokens[k]
+            if tok == "," and depth == 0:
+                items.append(item)
+                item = []
+                continue
+            depth += tok == "("
+            depth -= tok == ")"
+            item.append((k, tok))
+        items.append(item)
+        for positioned in items:
+            item = [tok for _k, tok in positioned]
+            if len(item) >= 2 and item[-2] == "as":
+                name, expr = item[-1], item[:-2]
+            elif len(item) == 1 and _source(item[0]) and not item[0].startswith("json__"):
+                name, expr = item[0].split(".", 1)[1], item
+            else:
+                raise Refused(f"a select item without a name of its own: {' '.join(item)}")
+            if name in _KEYWORDS or not re.fullmatch(_IDENT, name):
+                raise Refused(f"an output named {name!r}")
+            if len(expr) == 1 and _source(expr[0]):
+                outputs.append(f"{name}<-{_source(expr[0])}")
+            elif expr and expr[0] == "(" and expr[1:2] == ["select"] and _closing(expr, 0) == len(expr) - 1:
+                inner = expr[2:expr.index("from")] if "from" in expr else []
+                if len(inner) != 1 or not _source(inner[0]):
+                    raise Refused(f"a subquery that answers more than one column: {' '.join(expr)}")
+                outputs.append(f"{name}<-{_source(inner[0])}")
+                inner_selects.add(positioned[1][0])
+            elif expr[:2] == ["case", "when"] and expr[-1] == "end":
+                results = [expr[k + 1:k + 2] for k, t in enumerate(expr) if t in ("then", "else")]
+                depth_ok = all(t not in ("then", "else") or expr[k + 2] in ("when", "else", "end")
+                               for k, t in enumerate(expr))
+                if not depth_ok or not results or any(not (r and r[0].isdigit()) for r in results):
+                    raise Refused(f"a CASE that answers something other than a number: {' '.join(expr)}")
+                outputs.append(f"{name}<-flag")
+            else:
+                raise Refused(f"a select item this parser does not know: {' '.join(expr)}")
+    return outputs, every
+
+
+#: OUTPUT pins: every select item of every SELECT, as `answer name<-the one column or JSON key it carries`, or
+#: `name<-flag` for a CASE whose every result is a number. A column pinned for a comparison cannot be renamed
+#: into an answered slot: the output set would change (review r3: `r.card_method_id AS audit_operator_ref`).
+_A2A_OUT = {"agent_id<-r.agent_id", "audit_operator_ref<-a.operator_ref", "card_is_current<-flag",
+            "card_network<-r.card_network", "created_at<-r.created_at", "currency<-r.currency",
+            "final_total_minor<-r.final_total_minor", "id<-r.id", "last_error_code<-r.last_error_code",
+            "merchant_domain<-r.merchant_domain", "merchant_order_id<-r.merchant_order_id", "parent_id<-p.id",
+            "product_name<-r.product_name", "quoted_total_minor<-r.quoted_total_minor", "state<-r.state",
+            "terminal_at<-r.terminal_at", "write_pending<-flag"}
+_ONE_OUT = {"consented_at<-r.consented_at", "our_price_minor<-r.our_price_minor", "quantity<-r.quantity",
+            "shipping_minor<-r.shipping_minor", "state_entered_at<-r.state_entered_at", "tax_minor<-r.tax_minor",
+            "variant_title<-r.variant_title"}
+_REAP_OUT = {"agent_id<-r.agent_id", "audit_operator_ref<-a.operator_ref", "created_at<-r.created_at",
+             "currency<-r.currency", "final_total_minor<-r.final_total_minor", "held<-flag", "id<-r.id",
+             "last_error_code<-r.last_error_code", "merchant_domain<-r.merchant_domain", "parent_id<-p.id",
+             "product_name<-r.product_name", "quoted_total_minor<-r.quoted_total_minor",
+             "reap_order_id<-r.reap_order_id", "refusal_reason<-r.refusal_reason", "state<-r.state",
+             "terminal_at<-r.terminal_at"}
+_UCP_OUT = {"agent_id<-h.agent_id", "converted_at<-x.converted_at", "created_at<-h.created_at",
+            "created_at<-x.created_at", "currency<-x.currency", "dest_domain<-h.dest_domain",
+            "edge_converted_at<-e.converted_at", "edge_created_at<-e.created_at", "edge_currency<-e.currency",
+            "edge_gross_cents<-e.gross_attributed_gmv_cents", "edge_id<-e.edge_id", "edge_id<-x.edge_id",
+            "edge_order_id<-e.order_id", "edge_rail_sourced<-e.rail_sourced",
+            "edge_refund_cents<-e.refund_amount_cents", "gross_attributed_gmv_cents<-x.gross_attributed_gmv_cents",
+            "handoff_id<-h.click_id", "is_test<-flag", "issued_at<-h.issued_at", "merchant_id<-h.merchant_id",
+            "order_id<-x.order_id", "quoted_currency<-h.context->currency",
+            "quoted_total_minor<-h.context->quoted_total_minor", "rail_sourced<-flag",
+            "referral_click_count<-c.click_count", "referral_click_id<-h.context->referral_click_id",
+            "referral_last_click_at<-c.last_click_at", "referral_surface<-c.surface",
+            "refund_amount_cents<-x.refund_amount_cents"}
+_PSP_OUT = {"agent_id<-o.agent_id", "cancelled_at<-o.cancelled_at", "created_at<-o.created_at",
+            "currency<-o.currency", "delivered_at<-o.delivered_at", "fulfillment_status<-o.fulfillment_status",
+            "id<-o.order_id", "merchant_id<-o.merchant_id", "paid_at<-o.paid_at",
+            "payment_status<-o.payment_status", "psp_id<-o.psp_id", "psp_used<-o.psp_used",
+            "shipped_at<-o.shipped_at", "shopify_order_id<-o.shopify_order_id", "status<-o.status",
+            "store_id<-o.store_id", "total<-o.total", "total_refunded<-o.total_refunded"}
+_NAMES_OUT = {"agent_id<-g.agent_id", "agent_name<-g.agent_name"}
+#: PREDICATE-ONLY pins: what a statement names but never answers (compared, joined on, or tested inside a flag).
+#: None of these may sit in a select item other than such a flag. (The Reap held rule's own bare columns are the
+#: ledger's text, held equal to it above.)
+_A2A_PRED = {"a.purchase_id", "p.rail", "p.rail_purchase_id", "r.card_method_id", "r.payment_method_id",
+             "r.pending_write"}
+_REAP_PRED = {"a.purchase_id", "p.rail", "p.rail_purchase_id"}
+_UCP_PRED = {"c.agent_id", "c.click_id", "c.context->test_traffic", "h.context->kind", "h.context->test_traffic",
+             "h.surface", "x.agent_id", "x.click_id", "x.metadata->partner_provenance", "x.metadata->test_traffic",
+             "x.state"}
+OUTPUTS = {
+    "_A2A_LIST_SQL": (_A2A_OUT, _A2A_PRED),
+    "_A2A_HELD_SQL": (_A2A_OUT, _A2A_PRED),
+    "_A2A_ONE_SQL": (_A2A_OUT | _ONE_OUT | {"refusal_reason<-r.refusal_reason"}, _A2A_PRED),
+    "_A2A_AUDIT_SQL": ({"from_code<-a.from_code", "from_state<-a.from_state", "operator_ref<-a.operator_ref",
+                        "recorded_at<-a.recorded_at", "resolution_code<-a.resolution_code",
+                        "resolved_state<-a.resolved_state"}, {"a.purchase_id"}),
+    "_REAP_LIST_SQL": (_REAP_OUT, _REAP_PRED),
+    "_REAP_HELD_SQL": (_REAP_OUT, _REAP_PRED),
+    "_REAP_ONE_SQL": (_REAP_OUT | _ONE_OUT, _REAP_PRED),
+    "_REAP_AUDIT_SQL": ({"from_state<-a.from_state", "operator_ref<-a.operator_ref",
+                         "provider_status<-a.provider_status", "recorded_at<-a.recorded_at",
+                         "resolved_state<-a.resolved_state"}, {"a.purchase_id"}),
+    "_REAP_DISPATCH_EVENTS_SQL": ({"event_type<-e.event_type", "provider_code<-e.provider_code",
+                                   "recorded_at<-e.recorded_at"}, {"e.purchase_id"}),
+    "_PURCHASE_EVENTS_SQL": ({"created_at<-e.created_at", "event_type<-e.event_type", "rail_state<-e.rail_state"},
+                             {"e.purchase_id"}),
+    "_UCP_LIST_SQL": (_UCP_OUT, _UCP_PRED),
+    "_UCP_ONE_SQL": (_UCP_OUT, _UCP_PRED),
+    "_PSP_LIST_SQL": (_PSP_OUT, {"o.is_deleted"}),
+    "_PSP_ONE_SQL": (_PSP_OUT | {"shipping_fee<-o.shipping_fee", "subtotal<-o.subtotal", "tax<-o.tax"},
+                     {"o.is_deleted"}),
+    "_AGENT_NAMES_SQL": (_NAMES_OUT, set()),
+    "_AGENT_NAME_SQL": (_NAMES_OUT, set()),
+}
+
+
+def _check_outputs(name: str, sql: str) -> None:
+    """AssertionError (Refused is one) unless `sql` answers exactly its pinned outputs and names nothing else
+    but its pinned predicate-only columns."""
+    outputs, every = _outputs(sql)
+    want_out, want_pred = OUTPUTS[name]
+    assert len(outputs) == len(set(outputs)), (name, "an output named twice")
+    assert set(outputs) == want_out, (name, sorted(set(outputs) ^ want_out))
+    answered = {src for o in outputs if not o.endswith("<-flag") for src in o.split("<-", 1)[1].split("+")}
+    assert every - answered == want_pred, (name, sorted((every - answered) ^ want_pred))
+    assert not answered & want_pred, (name, "a predicate-only column is answered")
+
+
+def test_every_statement_answers_exactly_its_pinned_outputs_and_tests_only_its_pinned_predicates():
+    statements = _statements()
+    assert set(statements) == set(OUTPUTS)
+    for name, sql in statements.items():
+        _check_outputs(name, sql)
+
+
+def _swap(name: str, old: str, new: str) -> str:
+    flat = _flat(getattr(orders, name))
+    assert flat.count(old) == 1, (name, old)
+    return flat.replace(old, new)
+
+
+@pytest.mark.parametrize("name, old, new", [
+    ("_A2A_LIST_SQL", "(SELECT a.operator_ref FROM a2a_rail_manual_resolution_audit a WHERE a.purchase_id = r.id) "
+     "AS audit_operator_ref", "r.card_method_id AS audit_operator_ref"),
+    ("_A2A_HELD_SQL", "SELECT r.id, ", "SELECT r.pending_write AS id, "),
+    ("_A2A_ONE_SQL", "r.card_network,", "r.payment_method_id AS card_network,"),
+    ("_REAP_LIST_SQL", "r.reap_order_id,", "p.rail_purchase_id AS reap_order_id,"),
+    ("_UCP_LIST_SQL", "h.click_id AS handoff_id", "h.context->>'kind' AS handoff_id"),
+    ("_UCP_LIST_SQL", "SELECT x.edge_id, x.order_id,", "SELECT x.edge_id, x.metadata->>'partner_provenance' AS order_id,"),
+    ("_UCP_ONE_SQL", "c.surface AS referral_surface", "c.context->>'test_traffic' AS referral_surface"),
+    ("_PSP_LIST_SQL", "o.status,", "o.is_deleted AS status,"),
+    ("_A2A_LIST_SQL", "r.card_network,", "COALESCE(r.card_network, r.card_method_id) AS card_network,"),
+    ("_A2A_LIST_SQL", "THEN 1 ELSE 0 END AS card_is_current",
+     "THEN r.card_method_id ELSE 0 END AS card_is_current"),
+], ids=["card_method_as_operator", "pending_write_as_id", "payment_method_as_network", "join_key_as_order",
+        "kind_as_handoff", "provenance_as_order", "test_traffic_as_surface", "deleted_as_status",
+        "coalesced_card_method", "card_method_in_a_flag"])
+def test_a_predicate_column_moved_into_an_answer_fails_its_pins(name, old, new):
+    with pytest.raises(AssertionError):
+        _check_outputs(name, _swap(name, old, new))
 
 
 def test_every_statement_reads_exactly_its_pinned_columns_and_json_keys():
@@ -234,9 +459,20 @@ def test_every_statement_reads_exactly_its_pinned_columns_and_json_keys():
     "SELECT r.id FROM a2a_rail_purchases r JOIN orders",
     "SELECT h.context #>> '{ip}' AS id FROM surface_click_events h",
     "SELECT row_to_json(h) AS id FROM surface_click_events h",
+    "SELECT COALESCE(held) id FROM a2a_rail_purchases r JOIN a2a_rail_purchases AS held ON (held).id = r.id",
+    "SELECT r.id FROM a2a_rail_purchases r JOIN a2a_rail_purchases AS held ON held.id = r.id",
+    "SELECT (held).member_id AS id FROM a2a_rail_purchases held",
+    "SELECT COALESCE(held) AS id FROM surface_click_events h LEFT JOIN LATERAL (SELECT o.order_id FROM orders o) "
+    "held ON (TRUE)",
+    "SELECT COALESCE(held) AS id FROM surface_click_events h LEFT JOIN LATERAL (SELECT o.order_id FROM orders o "
+    "WHERE o.is_deleted = FALSE LIMIT 1) held ON (TRUE)",
+    "SELECT r.id FROM a2a_rail_purchases r x",
+    "SELECT r.id FROM a2a_rail_purchases where",
+    "SELECT r.id, held.member_id AS id FROM a2a_rail_purchases r, a2a_rail_purchases held",
 ], ids=["quoted_name", "cast_row", "colon_cast_row", "bare_row", "bare_click_row", "bare_table", "e_string",
         "dollar_string", "comment", "spaced_dot", "upper_case", "long_alias", "unaliased_join", "json_path_op",
-        "row_to_json"])
+        "row_to_json", "as_alias_whole_row", "as_alias", "bracketed_row_dot", "lateral_on_bracket", "lateral_where",
+        "second_word_after_alias", "keyword_alias", "comma_join"])
 def test_the_allowlist_parser_refuses_or_catches_each_known_trick(crafted):
     """Each trick a review found (or that the same review would): the parser refuses it, or the pin check of
     test_every_statement_reads_exactly_its_pinned_columns_and_json_keys would fail on it."""
@@ -271,6 +507,11 @@ def test_every_read_runs_a_pinned_statement_and_only_read_touches_the_database()
         if not isinstance(node, ast.Call) or id(node) in wrapper_nodes:
             continue
         func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in ("_read", "_one"):
+            pytest.fail(f"_read/_one reached through an attribute: {ast.unparse(node)}")
+        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and (
+                isinstance(func, ast.Name) and func.id in ("_read", "_one")):
+            pytest.fail(f"a statement written inline: {ast.unparse(node)}")
         if isinstance(func, ast.Name) and func.id in ("_read", "_one"):
             calls += 1
             first = node.args[0]
@@ -303,6 +544,16 @@ def test_the_open_states_are_each_ledgers_constraint_minus_the_terminal_states()
 
     a2a = constraint("db/migrations/268_a2a_rail_ledger.sql", "CREATE TABLE IF NOT EXISTS a2a_rail_purchases")
     reap = constraint("db/migrations/224_reap_agentic_ledger.sql", "reap_agentic_purchases")
+    # No other migration (or a disabled one waiting) changes either ledger's state CHECK.
+    for path in sorted((root / "db/migrations").glob("*.sql*")):
+        if path.name.startswith(("268_a2a_rail_ledger.", "224_reap_agentic_ledger.")):
+            continue
+        text = path.read_text().lower()
+        for table, constraint_name in (("a2a_rail_purchases", "ck_a2a_rail_purchases_state"),
+                                       ("reap_agentic_purchases", "reap_agentic_purchases_state")):
+            assert constraint_name not in text, (path.name, constraint_name)
+            if table in text:
+                assert not re.search(r"check\s*\(\s*state\s+in\b", text), (path.name, table)
     assert set(orders.A2A_OPEN_STATES) == a2a - report.TERMINAL_STATES
     assert set(orders.REAP_OPEN_STATES) == reap - report.TERMINAL_STATES
     for sql, states in ((orders._A2A_HELD_SQL, orders.A2A_OPEN_STATES), (orders._REAP_HELD_SQL, orders.REAP_OPEN_STATES)):
