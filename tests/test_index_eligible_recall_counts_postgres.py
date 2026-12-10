@@ -147,6 +147,7 @@ async def test_a_write_inside_a_surface_is_refused_and_the_next_surface_still_ru
     assert "ReadOnlySQLTransaction" in next(line for line in lines if line.startswith("QUERY "))
     # The search's own lane is the same patched function, and the search swallows its failure: counted.
     assert summary["pivot_query"]["errors"] == 0 and summary["pivot_query"]["lane_failures"] == 1
+    assert summary["agent_search"]["errors"] == 0 and summary["agent_search"]["lane_failures"] == 1  # per call, not running
 
 
 @pytest.mark.asyncio
