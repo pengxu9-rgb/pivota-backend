@@ -606,6 +606,44 @@ async def test_314_down_refuses_while_an_entry_exists_and_drops_everything_once_
     assert await accrual.ledger_ready()
 
 
+async def test_314_down_waits_for_an_entry_being_written_and_then_refuses(db):
+    """As 311's: the down file locks the table before its check. Without the lock its check reads an empty table,
+    then its DROP waits for the writer and drops the entry the writer committed."""
+    import asyncpg
+
+    from db.database import database
+
+    await _live_deal()
+    await _a2a_sale()
+    entry = {}
+    try:
+        async with database.transaction():  # the entry a run would write, rolled back
+            await accrual.run_once(_later())
+            entry.update((await _entries(db))[0])
+            raise _Undo
+    except _Undo:
+        pass
+    row = _row(entry, entry_id=entry["entry_id"], source_ref=entry["source_ref"])
+    columns = ", ".join(row)
+    marks = ", ".join(f"${i}" for i in range(1, len(row) + 1))
+    dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    writer, down = await asyncpg.connect(dsn), await asyncpg.connect(dsn)
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute(f"INSERT INTO public.cps_commission_entries ({columns}) VALUES ({marks})", *row.values())
+        racing = asyncio.create_task(down.execute(_DOWN_314.read_text("utf-8")))
+        await asyncio.sleep(0.5)
+        assert not racing.done(), "the down file waits for the writer"
+        await tx.commit()
+        with pytest.raises(asyncpg.RaiseError, match="314 down refused"):
+            await racing
+    finally:
+        await writer.close()
+        await down.close()
+    assert [e["entry_id"] for e in await _entries(db)] == [entry["entry_id"]]
+
+
 async def test_314_holds_under_an_empty_search_path_and_a_temporary_twin_never_takes_an_entry(db):
     from db.database import database
 
