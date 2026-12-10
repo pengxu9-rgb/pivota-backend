@@ -1,0 +1,128 @@
+-- 314: THE CPS COMMISSION LEDGER: one row per sale we sent to a store under a direct CPS deal (employee portal
+-- Phase 4b, reports/employee_portal_phase4_plan_2026_12_10.md). Written only by
+-- services/cps_commission_accrual (the cps_commission_accrual_daily job, registered paused, flag
+-- CPS_COMMISSION_ACCRUAL_ENABLED). Depends on 311 (cps_deals, cps_deal_terms).
+--
+-- ONE ROW PER SALE: (source_kind, source_ref) is unique, so a re-run never counts a sale twice.
+-- PRICED ONCE: the deal, the terms row, the rate, the basis, the commission and the agent's share are fixed when
+-- the row is written (the terms in force when the sale was sent; plan: older sales keep their terms) and never
+-- change after: the row trigger below lets only the stage move, along its lines:
+--     pending  -> approved   (its return window passed with no refund reported)
+--     pending  -> reversed   (a refund was reported, or the sale is a test order)
+--     approved -> reversed
+--     approved -> invoiced -> paid      (Phase 4c writes these; nothing here does)
+-- A reversal after invoicing is 4c's credit line, not a change of stage here. No row is ever deleted.
+--
+-- MONEY IS PER CURRENCY, in that currency's minor units; nothing here adds across currencies. When the item price
+-- before tax and shipping cannot be told (plan decision 3), basis_status is 'unknown', and basis, commission and
+-- share are NULL: such a row is shown, and never invoiced.
+--
+-- No buyer data: a sale is named by its rail's own id, its store's domain and its agent's id. Never an email,
+-- an address, a name or a card.
+--
+-- NO STARTUP HEAL, ON PURPOSE (schema-guard-exempt: no startup heal; a gated one-off builds it), after 311, once
+-- its PR has merged. Until then services/cps_commission_accrual.ledger_ready answers False: the job does nothing
+-- and the ledger routes answer 503. A new, empty table. Every name is schema-qualified; every function pins its
+-- search_path.
+
+-- An entry's terms are its own deal's terms: the key below needs (terms_id, deal_id) to be unique on the terms.
+-- terms_id alone already is (its primary key), so this index refuses nothing that exists.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cps_deal_terms_terms_deal ON public.cps_deal_terms (terms_id, deal_id);
+
+CREATE TABLE IF NOT EXISTS public.cps_commission_entries (
+    entry_id VARCHAR(40) PRIMARY KEY CHECK (entry_id ~ '^cpse_[0-9a-f]{24}$'),
+    source_kind VARCHAR(16) NOT NULL CHECK (source_kind IN ('a2a', 'reap', 'ucp_handoff')),
+    source_ref VARCHAR(128) NOT NULL CHECK (length(source_ref) > 0 AND position('@' in source_ref) = 0),
+    confirmed_by VARCHAR(16) NOT NULL CHECK (confirmed_by IN ('our_rail', 'store_report')),
+    deal_id VARCHAR(40) NOT NULL REFERENCES public.cps_deals (deal_id),
+    terms_id VARCHAR(40) NOT NULL,
+    store_domain VARCHAR(253) NOT NULL,
+    agent_id VARCHAR(128) NULL CHECK (agent_id IS NULL OR position('@' in agent_id) = 0),
+    sold_at TIMESTAMPTZ NOT NULL,
+    currency VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    basis_status VARCHAR(8) NOT NULL CHECK (basis_status IN ('known', 'unknown')),
+    -- At most 10^12 minor units (services/cps_commission_accrual.MAX_BASIS_MINOR), so basis x rate cannot overflow
+    -- the arithmetic check below.
+    basis_minor BIGINT NULL CHECK (basis_minor IS NULL OR (basis_minor >= 0 AND basis_minor <= 1000000000000)),
+    rate_bp INTEGER NOT NULL CHECK (rate_bp BETWEEN 0 AND 10000),
+    commission_minor BIGINT NULL CHECK (commission_minor IS NULL OR commission_minor >= 0),
+    agent_share_bp INTEGER NOT NULL CHECK (agent_share_bp BETWEEN 0 AND 10000),
+    agent_share_minor BIGINT NULL CHECK (agent_share_minor IS NULL OR agent_share_minor >= 0),
+    window_ends_at TIMESTAMPTZ NOT NULL,
+    stage VARCHAR(16) NOT NULL DEFAULT 'pending'
+        CHECK (stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')),
+    approved_at TIMESTAMPTZ NULL,
+    reversed_at TIMESTAMPTZ NULL,
+    reversed_reason VARCHAR(24) NULL CHECK (reversed_reason IS NULL OR reversed_reason IN ('refund_reported', 'test_order')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_cps_commission_entries_sale UNIQUE (source_kind, source_ref),
+    CONSTRAINT fk_cps_commission_entries_terms FOREIGN KEY (terms_id, deal_id)
+        REFERENCES public.cps_deal_terms (terms_id, deal_id),
+    -- A known basis carries its money; an unknown one carries none.
+    CONSTRAINT ck_cps_commission_entries_basis CHECK (
+        (basis_status = 'known' AND basis_minor IS NOT NULL AND commission_minor IS NOT NULL
+         AND agent_share_minor IS NOT NULL)
+        OR (basis_status = 'unknown' AND basis_minor IS NULL AND commission_minor IS NULL
+            AND agent_share_minor IS NULL)),
+    -- The arithmetic, as services/cps_commission_accrual.price does it: floor of basis x rate, then floor of
+    -- commission x share (fractions of a minor unit are left with the merchant, and with us).
+    CONSTRAINT ck_cps_commission_entries_arithmetic CHECK (
+        basis_status = 'unknown'
+        OR (commission_minor = (basis_minor * rate_bp) / 10000
+            AND agent_share_minor = (commission_minor * agent_share_bp) / 10000)),
+    CONSTRAINT ck_cps_commission_entries_stage_times CHECK (
+        (stage = 'pending' AND approved_at IS NULL AND reversed_at IS NULL AND reversed_reason IS NULL)
+        OR (stage IN ('approved', 'invoiced', 'paid') AND approved_at IS NOT NULL AND reversed_at IS NULL
+            AND reversed_reason IS NULL)
+        OR (stage = 'reversed' AND reversed_at IS NOT NULL AND reversed_reason IS NOT NULL)),
+    CONSTRAINT ck_cps_commission_entries_unknown_never_billed CHECK (
+        basis_status = 'known' OR stage NOT IN ('invoiced', 'paid')),
+    CONSTRAINT ck_cps_commission_entries_window CHECK (window_ends_at >= sold_at)
+);
+
+CREATE INDEX IF NOT EXISTS ix_cps_commission_entries_deal ON public.cps_commission_entries (deal_id, sold_at);
+CREATE INDEX IF NOT EXISTS ix_cps_commission_entries_open
+    ON public.cps_commission_entries (window_ends_at) WHERE stage = 'pending';
+
+CREATE OR REPLACE FUNCTION public.cps_commission_entries_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+BEGIN
+    IF TG_OP = 'TRUNCATE' THEN
+        RAISE EXCEPTION 'cps_commission_entries is never truncated';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'cps_commission_entries rows are never deleted';
+    END IF;
+    IF NEW.entry_id IS DISTINCT FROM OLD.entry_id OR NEW.source_kind IS DISTINCT FROM OLD.source_kind
+       OR NEW.source_ref IS DISTINCT FROM OLD.source_ref OR NEW.confirmed_by IS DISTINCT FROM OLD.confirmed_by
+       OR NEW.deal_id IS DISTINCT FROM OLD.deal_id OR NEW.terms_id IS DISTINCT FROM OLD.terms_id
+       OR NEW.store_domain IS DISTINCT FROM OLD.store_domain OR NEW.agent_id IS DISTINCT FROM OLD.agent_id
+       OR NEW.sold_at IS DISTINCT FROM OLD.sold_at OR NEW.currency IS DISTINCT FROM OLD.currency
+       OR NEW.basis_status IS DISTINCT FROM OLD.basis_status OR NEW.basis_minor IS DISTINCT FROM OLD.basis_minor
+       OR NEW.rate_bp IS DISTINCT FROM OLD.rate_bp OR NEW.commission_minor IS DISTINCT FROM OLD.commission_minor
+       OR NEW.agent_share_bp IS DISTINCT FROM OLD.agent_share_bp
+       OR NEW.agent_share_minor IS DISTINCT FROM OLD.agent_share_minor
+       OR NEW.window_ends_at IS DISTINCT FROM OLD.window_ends_at OR NEW.created_at IS DISTINCT FROM OLD.created_at
+       OR (OLD.approved_at IS NOT NULL AND NEW.approved_at IS DISTINCT FROM OLD.approved_at) THEN
+        RAISE EXCEPTION 'cps_commission_entries: a priced sale never changes, only its stage';
+    END IF;
+    IF NEW.stage IS DISTINCT FROM OLD.stage AND NOT (
+           (OLD.stage = 'pending' AND NEW.stage IN ('approved', 'reversed'))
+        OR (OLD.stage = 'approved' AND NEW.stage IN ('reversed', 'invoiced'))
+        OR (OLD.stage = 'invoiced' AND NEW.stage = 'paid')) THEN
+        RAISE EXCEPTION 'cps_commission_entries: stage % cannot become %', OLD.stage, NEW.stage;
+    END IF;
+    IF NEW.stage = OLD.stage AND (NEW.reversed_at IS DISTINCT FROM OLD.reversed_at
+                                  OR NEW.reversed_reason IS DISTINCT FROM OLD.reversed_reason) THEN
+        RAISE EXCEPTION 'cps_commission_entries: a priced sale never changes, only its stage';
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE TRIGGER cps_commission_entries_guarded
+    BEFORE UPDATE OR DELETE ON public.cps_commission_entries
+    FOR EACH ROW EXECUTE FUNCTION public.cps_commission_entries_guard();
+CREATE OR REPLACE TRIGGER cps_commission_entries_no_truncate
+    BEFORE TRUNCATE ON public.cps_commission_entries
+    FOR EACH STATEMENT EXECUTE FUNCTION public.cps_commission_entries_guard();
