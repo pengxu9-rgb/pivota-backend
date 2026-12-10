@@ -111,7 +111,7 @@ import unicodedata
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -4617,6 +4617,27 @@ def _converting_shop_domain(purchase: Mapping[str, Any]) -> str:
     return _attribution_merchant_key(purchase.get("merchant_domain"))
 
 
+def _edge_gross_cents(final_total_minor: Any, currency: Any) -> Optional[int]:
+    """The purchase's charged total in the ATTRIBUTION LEDGER's unit: the store total x 100.
+
+    TWO DIFFERENT "MINOR UNITS". This rail's columns hold TRUE minor units (`_exponent`: JPY 3000
+    is 3000). `commerce_attribution_edges.gross_attributed_gmv_cents` holds the total x 100 in
+    EVERY currency, by house convention: every other edge writer multiplies by 100
+    (`shopify_order_total_to_cents`, the WooCommerce poller, the PSP finalizer) and every reader
+    divides by 100 or sums it as cents (outcome aggregation, the daily GMV rollup, invoicing, the
+    shared refund UPDATE). Handing the rail's minor units straight over stored a JPY 3000 sale as
+    3000, which every reader showed, and invoicing would bill, as JPY 30.
+
+    So: back to major units through the SAME exponent that produced the minor amount (not a
+    second currency list, which disagrees with this rail's on some currencies), then x 100.
+    Two-decimal currencies come out unchanged. None for anything that is not an int amount.
+    """
+    if isinstance(final_total_minor, bool) or not isinstance(final_total_minor, int):
+        return None
+    major = Decimal(final_total_minor) / (Decimal(10) ** _exponent(currency))
+    return int((major * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
 async def _close_attribution(purchase: Mapping[str, Any], *, strict: bool = False) -> bool:
     """Tell the attribution ledger a Pivota-referred order closed. NEVER FAILS THE PURCHASE.
 
@@ -4666,7 +4687,9 @@ async def _close_attribution(purchase: Mapping[str, Any], *, strict: bool = Fals
             merchant_id=merchant_id,
             click_id=purchase.get("click_id"),
             external_order_id=str(purchase.get("reap_order_id") or ""),
-            gross_amount_cents=purchase.get("final_total_minor"),
+            gross_amount_cents=_edge_gross_cents(
+                purchase.get("final_total_minor"), purchase.get("currency")
+            ),
             currency=purchase.get("currency"),
             converted_at=_now(),
             trusted_partner_provenance={
@@ -4742,7 +4765,10 @@ async def _verify_manual_attribution_edge(
         "agent_id": purchase.get("agent_id"),
         "state": "converted",
         "source": "external_redirect",
-        "gross_attributed_gmv_cents": purchase.get("final_total_minor"),
+        # The unit the close wrote (`_edge_gross_cents`), never the rail's own minor units.
+        "gross_attributed_gmv_cents": _edge_gross_cents(
+            purchase.get("final_total_minor"), purchase.get("currency")
+        ),
         "currency": purchase.get("currency"),
     }
     if receipt.get("edge_id") != expected_edge or any(stored.get(key) != value for key, value in expected.items()):
