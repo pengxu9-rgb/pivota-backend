@@ -336,6 +336,8 @@ EXCLUDED_TABLES: Mapping[str, str] = {
 #: Checked when this module loads (a spec naming one cannot exist), by the export before it reads, and
 #: by the importer on the manifest.
 NEVER_COPY_TABLES = frozenset({
+    # Production's links from portal apps to sandbox agents (migration 313): which developer was given which agent.
+    "sandbox_agent_links",
     "agents", "api_keys", "agent_api_keys", "agent_identity_issuers", "agent_oauth_clients",
     "agent_issued_cards", "ap2_trusted_issuers", "orders", "order_events", "buyer_identity_links",
     "shop_users", "shop_user_memberships", "shop_login_otps", "reap_agentic_buyer_refs",
