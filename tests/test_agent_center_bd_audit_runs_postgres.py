@@ -126,6 +126,15 @@ async def test_the_kind_filter(db, kind, want):
     assert [r["run_id"] for r in (await _list(kind=kind))["runs"]] == [ids[k] for k in want]
 
 
+async def test_an_old_row_with_status_completed_is_ready(db):
+    ids = await _seed(db)
+    # Pre-stage-era rows say 'completed' (db/merchant_audit_runs.py COMPLETED_RUN_STATUSES); nothing writes it today.
+    await db.execute("UPDATE merchant_audit_runs SET status = 'completed' WHERE run_id = CAST(:id AS UUID)", {"id": ids["ready"]})
+    by = {r["run_id"]: r for r in (await _list())["runs"]}
+    assert by[ids["ready"]]["state"] == "ready"
+    assert ids["ready"] in [r["run_id"] for r in (await _list(state="ready"))["runs"]]
+
+
 async def test_pages_by_cursor_with_no_run_twice_or_missed_even_on_one_timestamp(db):
     ids = await _seed(db)
     # Two runs on the very same instant: the cursor's run_id breaks the tie.

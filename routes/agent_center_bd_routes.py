@@ -43,7 +43,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, validator
 
-from db.merchant_audit_runs import fetch_audit_run_by_id, recent_runs_for_merchant
+from db.merchant_audit_runs import COMPLETED_RUN_STATUSES, fetch_audit_run_by_id, recent_runs_for_merchant
 from services.agent_center_bd_report_service import (
     build_structured_report,
     run_bd_probes,
@@ -1396,8 +1396,8 @@ async def bd_list_executor_runs(
 # ---------------------------------------------------------------------------
 
 AUDIT_RUNS_MAX_LIMIT = 100
-#: state -> the statuses it covers (db/merchant_audit_runs.py COMPLETED_RUN_STATUSES for "ready").
-_AUDIT_RUN_STATES = {"running": ("running",), "ready": ("succeeded", "completed"), "failed": ("failed",)}
+#: state -> the statuses it covers. "ready" includes the pre-stage-era status 'completed'.
+_AUDIT_RUN_STATES = {"running": ("running",), "ready": tuple(COMPLETED_RUN_STATUSES), "failed": ("failed",)}
 _AUDIT_RUN_KINDS = ("prospect", "merchant", "funnel")
 
 _AUDIT_RUN_COLUMNS = """
