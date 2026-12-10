@@ -331,8 +331,9 @@ async def test_the_cap_bounds_what_one_run_writes_and_the_next_run_goes_on(db, m
     assert sorted(e["source_ref"] for e in await _entries(db)) == sorted(sales)
 
 
-async def test_a_row_the_ledger_refuses_skips_that_sale_and_the_run_goes_on(db, monkeypatch):
-    """Review 3: one refused entry no longer fails the whole run (each entry has its own savepoint)."""
+async def test_a_row_the_ledger_refuses_skips_that_sale_and_the_run_goes_on(db, monkeypatch, caplog):
+    """Review 3: one refused entry no longer fails the whole run (each entry has its own savepoint). Review 4: the
+    log names 314's check (a P0001 has no constraint name) by the first line of its message."""
     await _live_deal()
     bad, good = await _a2a_sale(), await _a2a_sale()
     real = accrual.entry_for
@@ -344,9 +345,112 @@ async def test_a_row_the_ledger_refuses_skips_that_sale_and_the_run_goes_on(db, 
         return entry
 
     monkeypatch.setattr(accrual, "entry_for", entry_for)
-    summary = await accrual.run_once(_later())
+    with caplog.at_level("WARNING", logger=accrual.logger.name):
+        summary = await accrual.run_once(_later())
     assert (summary["written"]["a2a"], summary["refused"]) == (1, 1)
     assert [e["source_ref"] for e in await _entries(db)] == [good]
+    refused = [r.getMessage() for r in caplog.records if "entry refused" in r.getMessage()]
+    assert len(refused) == 1 and f"ref={bad}" in refused[0] and "sqlstate=P0001" in refused[0]
+    assert "rate, share or window do not match its terms" in refused[0]
+
+
+_APP_ROLE = "cps_accrual_test_app"
+
+
+async def test_a_lost_insert_grant_fails_the_run_and_writes_nothing(db, monkeypatch):
+    """Review 4 (MUST 1): every error but a refusal of the row counted as "refused" and the run committed green, so
+    a lost INSERT grant (42501) would hide as refusals every day. The run here works as a role with every right but
+    INSERT on the ledger (the test's own connection is a superuser, which no REVOKE stops)."""
+    await db.execute(f"DROP ROLE IF EXISTS {_APP_ROLE}")
+    await db.execute(f"CREATE ROLE {_APP_ROLE} NOLOGIN")
+    try:
+        await db.execute(f"GRANT USAGE ON SCHEMA public TO {_APP_ROLE}")
+        await db.execute(f"GRANT ALL ON ALL TABLES IN SCHEMA public TO {_APP_ROLE}")
+        await db.execute(f"REVOKE INSERT ON public.cps_commission_entries FROM {_APP_ROLE}")
+        monkeypatch.setattr(accrual, "_RUN_LOCK_TIMEOUT_SQL", f"SELECT set_config('role', '{_APP_ROLE}', true), "
+                                                              "set_config('lock_timeout', '60s', true)")
+        await _live_deal()
+        await _a2a_sale()
+        with pytest.raises(Exception) as raised:
+            await accrual.run_once(_later())
+        assert getattr(raised.value, "sqlstate", None) == "42501", raised.value
+        assert await _entries(db) == []
+    finally:
+        await db.execute(f"DROP OWNED BY {_APP_ROLE}")
+        await db.execute(f"DROP ROLE {_APP_ROLE}")
+
+
+async def _ledger_share_locked(db, run):
+    """Runs `run` while another session holds SHARE on the ledger, which every INSERT into it waits for."""
+    import asyncpg
+
+    other = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = other.transaction()
+        await tx.start()
+        await other.execute("LOCK TABLE public.cps_commission_entries IN SHARE MODE")
+        try:
+            return await run()
+        finally:
+            await tx.rollback()
+    finally:
+        await other.close()
+
+
+async def test_a_cancel_inside_the_insert_fails_the_run(db, monkeypatch):
+    """Review 4 (MUST 1): a statement cancelled while the INSERT waits (57014) is not a refusal of that row."""
+    monkeypatch.setattr(accrual, "_RUN_LOCK_TIMEOUT_SQL", "SELECT set_config('lock_timeout', '60s', true), "
+                                                          "set_config('statement_timeout', '300ms', true)")
+    await _live_deal()
+    await _a2a_sale()
+    with pytest.raises(Exception) as raised:
+        await _ledger_share_locked(db, lambda: accrual.run_once(_later()))
+    assert getattr(raised.value, "sqlstate", None) == "57014", raised.value
+    assert await _entries(db) == []
+
+
+async def test_a_lock_wait_after_the_hold_is_lock_busy_and_the_runs_lock_timeout_is_the_holds_only(db):
+    """Review 4 (SHOULD 3): the run's 60 s lock_timeout stayed on after the hold, so an INSERT waiting on a lock
+    reported deals_busy a minute later. Now the session's own lock_timeout is back after the hold, and a wait past
+    it is lock_busy."""
+    import time
+
+    import asyncpg
+
+    from db.database import database
+
+    await _live_deal()
+    await _a2a_sale()
+    name = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
+    admin = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        await admin.execute(f"ALTER DATABASE \"{name}\" SET lock_timeout = '300ms'")
+        await database.disconnect()
+        await database.connect()
+        started = time.monotonic()
+        summary = await _ledger_share_locked(db, lambda: accrual.run_once(_later()))
+        took = time.monotonic() - started
+    finally:
+        await admin.execute(f'ALTER DATABASE "{name}" RESET lock_timeout')
+        await admin.close()
+        await database.disconnect()
+        await database.connect()
+    assert summary["skipped"] == "lock_busy" and took < 10, (summary, took)
+    assert await _entries(db) == []
+    assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
+
+
+async def test_one_run_writes_at_most_its_cap_across_every_deal_and_source(db, monkeypatch):
+    """Review 4 (SHOULD 2): each entry's savepoint lives in the run's one transaction; the run's total is capped."""
+    monkeypatch.setattr(accrual, "MAX_WRITTEN_PER_RUN", 2)
+    await _live_deal()
+    sales = [await _a2a_sale() for _ in range(3)] + [await _reap_sale()]
+    first = await accrual.run_once(_later())
+    assert sum(first["written"].values()) == 2 and first["capped"] is True, first  # stops inside one source
+    second = await accrual.run_once(_later())
+    assert sum(second["written"].values()) == 2 and second["capped"] is True, second  # and across sources
+    assert sum((await accrual.run_once(_later()))["written"].values()) == 0
+    assert sorted(e["source_ref"] for e in await _entries(db)) == sorted(sales)
 
 
 async def test_the_window_is_whole_days_of_24_hours_whatever_the_sessions_time_zone(db):
@@ -664,7 +768,11 @@ async def test_314_applied_whole_is_ready_and_each_missing_guard_makes_it_not_re
                       "ALTER TABLE public.cps_deal_events DISABLE TRIGGER cps_deal_events_immutable",
                       # Review 3: an extra trigger after the guards could rewrite what they checked.
                       "CREATE TRIGGER zz_extra BEFORE INSERT ON public.cps_commission_entries FOR EACH ROW EXECUTE "
-                      "FUNCTION public.cps_refuse_mutation()"):
+                      "FUNCTION public.cps_refuse_mutation()",
+                      # Review 4: a rule could drop an INSERT, and row security hide rows, without an error.
+                      "CREATE RULE zz_drop AS ON INSERT TO public.cps_commission_entries DO INSTEAD NOTHING",
+                      "ALTER TABLE public.cps_commission_entries ENABLE ROW LEVEL SECURITY",
+                      "ALTER TABLE public.cps_commission_entries FORCE ROW LEVEL SECURITY"):
         assert not await _ledger_ready_when(weakening), weakening
     await db.execute("ALTER TABLE public.cps_commission_entries DISABLE TRIGGER cps_commission_entries_guarded")
     assert (await accrual.run_once(_later()))["skipped"] == "ledger_not_set_up"

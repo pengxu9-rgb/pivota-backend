@@ -238,8 +238,17 @@ def test_every_select_in_the_module_is_pinned():
     assert named == set(STATEMENTS) | set(BARE) | {"_INSERT_SQL", "_REVERSE_SQL", "_APPROVE_SQL", "_LOCK_SQL",
                                                   "_DOMAIN_SQL", "_CUTOFF_SQL", "_HOLD_DEALS_SQL",
                                                   "_RUN_LOCK_TIMEOUT_SQL", "_STATEMENT_TIMEOUT_SQL",
-                                                  "_NO_STATEMENT_TIMEOUT_SQL", "_SET_STATEMENT_TIMEOUT_SQL"}
+                                                  "_NO_STATEMENT_TIMEOUT_SQL", "_SET_STATEMENT_TIMEOUT_SQL",
+                                                  "_LOCK_TIMEOUT_SQL", "_SET_LOCK_TIMEOUT_SQL", "_LEDGER_REWRITES_SQL"}
     assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() AS cutoff"
+    assert accrual._LOCK_TIMEOUT_SQL == "SELECT current_setting('lock_timeout') AS timeout"
+    assert accrual._SET_LOCK_TIMEOUT_SQL == "SELECT set_config('lock_timeout', :timeout, true) AS timeout"
+    rewrites = " ".join(accrual._LEDGER_REWRITES_SQL.split())
+    assert rewrites == (
+        "SELECT (SELECT COUNT(*) FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid AND r.rulename <> '_RETURN') "
+        "AS rules, (c.relrowsecurity OR c.relforcerowsecurity) AS row_security FROM pg_catalog.pg_class c JOIN "
+        "pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = "
+        "'cps_commission_entries'")
     assert accrual._HOLD_DEALS_SQL == "SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE"
 
 
@@ -247,9 +256,11 @@ def test_a_run_reads_its_clock_then_holds_every_deal_then_reads_them():
     import inspect
 
     source = inspect.getsource(accrual._run)
-    order = [source.index(name) for name in ("_LOCK_SQL", "_RUN_LOCK_TIMEOUT_SQL", "_CUTOFF_SQL",
+    # Review 4: the session's lock_timeout is read before the run's is set and put back right after the hold.
+    order = [source.index(name) for name in ("_LOCK_SQL", "(_LOCK_TIMEOUT_SQL)", "_RUN_LOCK_TIMEOUT_SQL", "_CUTOFF_SQL",
                                              "_NO_STATEMENT_TIMEOUT_SQL", "_HOLD_DEALS_SQL",
-                                             "_SET_STATEMENT_TIMEOUT_SQL", "_load_deals()", "min(until, now, cutoff)")]
+                                             "_SET_STATEMENT_TIMEOUT_SQL", "_SET_LOCK_TIMEOUT_SQL",
+                                             'phase["holding"] = False', "_load_deals()", "min(until, now, cutoff)")]
     assert order == sorted(order)
 
 
@@ -294,7 +305,7 @@ def test_every_table_is_named_with_its_schema():
     source = (_ROOT / "services/cps_commission_accrual.py").read_text()
     for match in re.finditer(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+([a-z_.]+)", source):
         word = match.group(1)
-        if word in ("pg_catalog.pg_class", "pg_catalog.pg_namespace", "pg_catalog.pg_trigger"):
+        if word in ("pg_catalog.pg_class", "pg_catalog.pg_namespace", "pg_catalog.pg_trigger", "pg_catalog.pg_rewrite"):
             continue
         assert word.startswith("public."), match.group(0)
 
@@ -464,3 +475,22 @@ def test_the_stages_the_reads_know_are_the_migrations():
     up = _UP.read_text()
     assert "stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')" in " ".join(up.split())
     assert accrual.STAGES == ("pending", "approved", "reversed", "invoiced", "paid")
+
+
+class _Err(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(f"error {sqlstate}")
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("sqlstate, refused", [
+    ("23505", True), ("23514", True), ("23503", True), ("22003", True), ("22P02", True), ("P0001", True),
+    ("42501", False), ("42P01", False), ("53100", False), ("53200", False), ("53300", False), ("58030", False),
+    ("XX000", False), ("57014", False), ("40P01", False), ("40001", False), ("55P03", False), ("P0002", False),
+    (None, False),
+])
+def test_only_a_refusal_of_the_row_is_counted_refused_and_anything_else_fails_the_run(sqlstate, refused):
+    """Review 4 (MUST 1): an allow-list. A lost grant, a full disk or an internal error must fail the run."""
+    assert accrual.is_refusal(_Err(sqlstate)) is refused
+    assert accrual.is_refusal(RuntimeError("no sqlstate")) is False
+
