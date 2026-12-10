@@ -265,6 +265,13 @@ _REFUSAL_STATUS: Dict[str, int] = {
     "row_variant_ambiguous": 409,
     "idempotency_conflict": 409,
     "attempt_retired": 409,
+    # ADR-033 P4: a person excluded this seller (services/seller_admission/exclusion_check). 409 like its
+    # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
+    # an operator's per-market off and says nothing about the seller everywhere.
+    "seller_excluded": 409,
+    # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
+    # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
+    "seller_check_unavailable": 503,
 }
 
 _DEFAULT_REFUSAL_STATUS = 409
@@ -771,6 +778,31 @@ class _Eligibility:
         self.market_country = market_country
         self.accept_variant_labels = accept_variant_labels
         self.also_accept_domains = also_accept_domains
+
+
+async def _refuse_if_seller_excluded(
+    *, merchant_domain: str, market_country: str, product_key: Optional[str] = None,
+) -> None:
+    """ADR-033 P4 (S6 "Exclusion, at use": checkout creation re-checks a person's exclusion on every path):
+    `seller_excluded` (409) when a live `excluded` record covers this seller, `seller_check_unavailable` (503) when
+    the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: one bounded live
+    read, then the last-known-good snapshot). Nothing is read with SELLER_EXCLUSION off.
+
+    ONCE ON A LANE, with the `product_key` known (the product's catalog brand is loaded when a brand-scoped record
+    covers this seller), and AFTER the lane's no-oracle gates: the Tier B verdict and, on create, the partner
+    agent's run condition, which answer only `merchant_not_eligible`. So an agent that may not run at a merchant never
+    learns whether that seller is excluded. Never folded into `_refuse_if_merchant_disabled` or `_eligibility`: the
+    merchant directory calls the first per (domain, market) and must not spend a live read or a checkout counter on
+    it."""
+    from services.seller_admission import exclusion_check as sx
+
+    try:
+        await sx.require_seller_not_excluded(
+            domain=merchant_domain, market=market_country, surface="reap_checkout",
+            brands=sx.catalog_product_brand(product_key),
+        )
+    except sx.SellerRefused as exc:
+        raise svc.PurchaseRefused(exc.code) from None
 
 
 async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: str) -> None:
@@ -3113,6 +3145,9 @@ async def prepare_reap_purchase_selection(
                     agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
                     product_key=product_key, quantity=req.quantity, resolved=False,
                 )
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market, product_key=product_key,
+            )
             product = await database.fetch_one(
                 _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host}
             )
@@ -3457,6 +3492,9 @@ async def start_reap_purchase(
                     market_country=str(shipping_address.get("country") or ""),
                     product_key=product_key, quantity=req.quantity, resolved=False,
                 )
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+            )
             if req.variant_id is not None:
                 variant_key = await _resolve_selected_variant_key(
                     merchant_domain=merchant_host, product_key=product_key,
@@ -3480,6 +3518,10 @@ async def start_reap_purchase(
                 variant_key=variant_key,
             )
             await _refuse_unless_partner_agent_may_run(merchant_host=merchant_host, agent_id=agent_id)
+            # ADR-033 P4: the seller, after the no-oracle gates (see `_refuse_if_seller_excluded`).
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+            )
             row = await _load_catalog_row(
                 merchant_domain=merchant_domain,
                 storefront_host=merchant_host,
@@ -3658,6 +3700,7 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
             raise svc.PurchaseRefused("merchant_not_eligible")
         if product is None:
             product = await _resolved_product_key(None, product_url, market)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
         if req.variant_id is not None:
             variant = await _resolve_selected_variant_key(
                 merchant_domain=host, product_key=product, variant_id=req.variant_id, market_country=market)
@@ -3673,6 +3716,7 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
     else:
         eligible = await _eligibility(merchant_domain=merchant, market_country=market,
                                       product_key=product, variant_key=variant)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
         facts = await _load_catalog_row(merchant_domain=merchant, storefront_host=host,
             product_key=product, variant_key=variant, market_country=eligible.market_country,
             accept_variant_labels=eligible.accept_variant_labels, also_accept_domains=eligible.also_accept_domains)

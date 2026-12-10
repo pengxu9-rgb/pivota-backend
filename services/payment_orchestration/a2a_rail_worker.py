@@ -985,9 +985,56 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
 
+#: ADR-033 P4: a person excluded the seller after the purchase opened (the open path checks it, the steps here check it
+#: again before each send that leads to money). The same codes as the checkout routes.
+SELLER_EXCLUDED = "seller_excluded"
+SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
+
+
+async def _seller_cause(s: _Step) -> Optional[str]:
+    """None when the step may send: SELLER_EXCLUSION off (nothing is read), or no live exclusion covers this seller, for
+    the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
+    read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
+    slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
+    Called right before a send, beside the run condition, never on a read or a reconcile."""
+    from services.seller_admission import exclusion_check as sx
+
+    if not sx.seller_exclusion_enabled():
+        return None
+    try:
+        await sx.require_seller_not_excluded(
+            domain=str(s.row.get("merchant_domain") or "") or None,
+            market=a2a_markets.market_for_currency(s.row.get("currency")),
+            brands=sx.catalog_product_brand(s.row.get("product_key")),
+            surface="a2a_rail",
+            worker=True,
+        )
+    except sx.SellerRefused as exc:
+        return exc.code
+    return None
+
+
+async def _seller_unreadable(s: _Step, where: str) -> str:
+    """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
+    again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
+    logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
+    await s.release(POLL_RETRY, SELLER_CHECK_UNAVAILABLE)
+    return SELLER_CHECK_UNAVAILABLE
+
+
 async def _run_condition_refusal(s: _Step) -> Optional[str]:
     """In `quoting`, before the VIC quote or the token request: None, or the purchase REFUSED with nothing sent (no
-    order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state)."""
+    order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state).
+
+    ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
+    asks again next tick."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "before the quote or token")
+    if seller is not None:
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
+        return await _settled(s, moved, "refused")
     if await _run_condition_unmet(s) is None:
         return None
     moved = await ledger.transition_as_holder(
@@ -1007,7 +1054,15 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
 
     A definite no (no fresh fact, an open challenge or block) FAILS the purchase with nothing sent, the code
     `merchant_not_eligible`, like the relay's other pre-send failures. A token was minted (and the buyer may have
-    approved it), so the purchase did not merely never start: failed, not refused."""
+    approved it), so the purchase did not merely never start: failed, not refused.
+
+    ADR-033 P4 first, the same way: an excluded seller FAILS it (`seller_excluded`), nothing sent; a check that
+    cannot be read is waited out like an unreadable record."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "at the relay")
+    if seller is not None:
+        return await _token_failed(s, "awaiting_authorization", seller)
     cause = await _run_condition_unmet(s)
     if cause is None:
         return None

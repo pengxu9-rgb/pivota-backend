@@ -485,6 +485,21 @@ async def create_payment(
         if not context.can_access_merchant(merchant_id):
             raise HTTPException(status_code=403, detail="Not authorized for this merchant")
 
+        # ADR-033 P4: an order placed before its seller was excluded is not paid after it, neither by a new
+        # payment surface nor by the reuse of one it had (further below): 409 seller_excluded, or 503
+        # seller_check_unavailable when the check cannot be read and no snapshot decides (payment fails
+        # closed). After the merchant-scope 403, so a caller outside it learns nothing of the seller. As
+        # v2's checkout sessions. Nothing is read with SELLER_EXCLUSION off.
+        from services.seller_admission import exclusion_check as _sx
+
+        try:
+            await _sx.require_seller_not_excluded(
+                merchant_id=str(merchant_id), surface="agent_payments_create",
+                brands=_sx.connected_item_brands(str(merchant_id), order.get("items")),
+            )
+        except _sx.SellerRefused as exc:
+            raise _sx.http_exception(exc) from None
+
         store = await _with_asyncpg_busy_retry(
             "primary store lookup",
             lambda: get_primary_store(str(merchant_id)),

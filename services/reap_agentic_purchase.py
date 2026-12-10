@@ -3727,6 +3727,32 @@ async def _preflight(
     return None
 
 
+async def _seller_exclusion_stop(row: Mapping[str, Any], worker_id: str) -> Optional[AdvanceResult]:
+    """None when the quoting step may go on; else the refusal (`seller_excluded`) or the release
+    (`seller_check_unavailable`). See `_step_quoting`. A worker's check (`worker=True`): a 5 s live read and never
+    the snapshot, so a failed read releases the row to be asked again and never refuses it."""
+    from services.seller_admission import exclusion_check as sx
+
+    if not sx.seller_exclusion_enabled():
+        return None
+    try:
+        await sx.require_seller_not_excluded(
+            domain=str(row.get("merchant_domain") or "") or None,
+            market=str(row.get("market_country") or "") or None,
+            brands=sx.catalog_product_brand(str(row.get("product_key") or "") or None),
+            surface="reap_worker",
+            worker=True,
+        )
+    except sx.SellerRefused as exc:
+        if exc.code == sx.SELLER_CHECK_UNAVAILABLE:
+            return await _release(row, worker_id, error_code=sx.SELLER_CHECK_UNAVAILABLE)
+        return await _move(
+            row, worker_id, ["quoting"], "refused",
+            refusal_reason=sx.SELLER_EXCLUDED, last_error_code=sx.SELLER_EXCLUDED,
+        )
+    return None
+
+
 async def _step_quoting(row: Mapping[str, Any], worker_id: str) -> AdvanceResult:
     """quoting → awaiting_approval | refused | failed.
 
@@ -3760,6 +3786,15 @@ async def _step_quoting(row: Mapping[str, Any], worker_id: str) -> AdvanceResult
         if not await witness.record_live_price(row, worker_id, {}):
             return _lost(row)
         row = {**row, **{column: None for column in witness.PRICE_PICTURE_COLUMNS}}
+
+    # ADR-033 P4: a person excluded the seller after the purchase opened (the start, prepare and resume routes
+    # check it; the buyer's enrollment can take minutes or days). Asked again here, before the quote and the
+    # checkout create, the step's first partner calls: REFUSED `seller_excluded`, nothing sent. A check that
+    # cannot be read sends nothing and asks again next poll (fail closed, the row kept). Nothing is read with
+    # SELLER_EXCLUSION off.
+    seller_stop = await _seller_exclusion_stop(row, worker_id)
+    if seller_stop is not None:
+        return seller_stop
 
     active = await ledger.get_active_enrollment(str(row["buyer_ref"]))
     partner_enrollment = str((active or {}).get("reap_enrollment_id") or "").strip()

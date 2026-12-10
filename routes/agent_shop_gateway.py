@@ -92,9 +92,12 @@ from services.test_merchant_policy import (
 from services import market_registry
 from services import offers_partner_input
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
+from services.seller_admission import exclusion_check as _seller_exclusion
+from services.seller_admission.exclusion_check import offer_exclusion_clause
 from services.external_seed_search import (
     SEED_SERVING_CURRENCY_CLAUSE,
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
+    seed_exclusion_clause as _seed_exclusion_clause,
     fetch_external_seed_rows,
     seed_serving_currency,
 )
@@ -5290,7 +5293,7 @@ async def _handle_offers_resolve(
                   AND attached_product_key IS NOT NULL
                   AND attached_product_key LIKE :attached_prefix ESCAPE '\\'
                   AND ({' OR '.join(match_clauses)})
-                  {_seed_quarantine_clause()}
+                  {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                 ORDER BY updated_at DESC, created_at DESC
                 LIMIT :limit
                 """,
@@ -5392,7 +5395,7 @@ async def _handle_offers_resolve(
                   AND (CAST(:tool AS TEXT) IS NULL OR tool = CAST(:tool AS TEXT) OR tool = '*')
                   AND {SEED_SERVING_CURRENCY_CLAUSE}
                   AND ({' OR '.join(title_clauses)})
-                  {_seed_quarantine_clause()}
+                  {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                   AND {brand_clause}
                 ORDER BY
                   CASE WHEN attached_product_key IS NULL THEN 1 ELSE 0 END ASC,
@@ -5411,10 +5414,12 @@ async def _handle_offers_resolve(
             return None
 
         rows: List[Any] = []
+        # ADR-033 P4: an excluded connected merchant's rows, dropped before the LIMIT ("" with nothing excluded).
+        _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="offers_resolve_canonical_context")
         if product_id_aliases:
             rows = await asyncio.wait_for(
                 database.fetch_all(
-                    """
+                    f"""
                     SELECT merchant_id, platform, platform_product_id, product_data
                     FROM products_cache
                     WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -5422,21 +5427,23 @@ async def _handle_offers_resolve(
                         platform_product_id = ANY(:pid_aliases)
                         OR product_data->>'id' = ANY(:pid_aliases)
                         OR product_data->>'product_id' = ANY(:pid_aliases)
-                      )
+                      ){_sx_sql}
                     ORDER BY cached_at DESC
                     LIMIT 20
                     """,
                     {
                         "pid_aliases": product_id_aliases,
+                        **_sx_binds,
                     },
                 ),
                 timeout=min(OFFERS_RESOLVE_INTERNAL_PID_QUERY_TIMEOUT_SECONDS, 0.5),
             )
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_canonical_context")
 
         if not rows and sku_id_aliases:
             rows = await asyncio.wait_for(
                 database.fetch_all(
-                    """
+                    f"""
                     SELECT merchant_id, platform, platform_product_id, product_data
                     FROM products_cache
                     WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -5455,16 +5462,18 @@ async def _handle_offers_resolve(
                           variant->>'sku',
                           variant->>'sku_id'
                         ) = ANY(:sku_aliases)
-                      )
+                      ){_sx_sql}
                     ORDER BY cached_at DESC
                     LIMIT 20
                     """,
                     {
                         "sku_aliases": sku_id_aliases,
+                        **_sx_binds,
                     },
                 ),
                 timeout=min(OFFERS_RESOLVE_INTERNAL_SKU_EXACT_QUERY_TIMEOUT_SECONDS, 0.5),
             )
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_canonical_context")
 
         first_row = _row_to_dict(rows[0]) if rows else {}
         merchant_id = str(first_row.get("merchant_id") or "").strip() or None
@@ -5590,6 +5599,12 @@ async def _handle_offers_resolve(
         seed_rows = [r for r in seed_rows if not exact_retailer_shades.is_pilot_retailer_seed(
             _row_to_dict(r), exact_retailer_cohort,
         )]
+        # ADR-033 P4: a person's exclusion, per row, before the referral gate below and before any lane cut.
+        # Covers every lane that hands rows here (attached ref, identity retry, sig map, fuzzy ref, siblings),
+        # including rows that came by a statement without the mark. The same list, untouched, with SELLER_EXCLUSION off.
+        seed_rows = await _seller_exclusion.drop_excluded_seed_rows(
+            seed_rows, surface="offers_resolve", as_dict=_row_to_dict,
+        )
         # ONE statement for every product key this batch is about to hand over, BEFORE the
         # loop. Inside the loop it would be a query per card, which is the shape the
         # `list_open_recovery_tasks` note below already had to be corrected for.
@@ -6232,6 +6247,7 @@ async def _handle_offers_resolve(
                     tool=used_tool,
                     destination_url=pdp_destination,
                     utm_template=row_dict.get("utm_template") or seed_data.get("utm_template"),
+                    seller_ctx=_seller_exclusion.seed_token_ctx({**row_dict, "seed_data": seed_data}),
                     click_id=stable_click_id,
                     ctx={
                         "seedId": seed_id,
@@ -6645,7 +6661,7 @@ async def _handle_offers_resolve(
                             FROM external_product_seeds
                             WHERE (id = ANY(:mapped_seed_ids) OR external_product_id = ANY(:mapped_external_ids))
                               AND status = 'active'
-                            {_seed_quarantine_clause()}
+                            {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                             """,
                             {
                                 # An empty Python list binds as an untyped empty array, which
@@ -6748,7 +6764,7 @@ async def _handle_offers_resolve(
                     SELECT *
                     FROM external_product_seeds
                     WHERE {" AND ".join(where_clauses)}
-                    {_seed_quarantine_clause()}
+                    {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                     ORDER BY updated_at DESC, created_at DESC
                     LIMIT :limit
                     """,
@@ -6836,12 +6852,14 @@ async def _handle_offers_resolve(
 
             # First try direct product id match
             rows: List[Any] = []
+            # ADR-033 P4: as in the canonical context above.
+            _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="offers_resolve_internal")
             if product_id_aliases:
                 pid_timeout_s = _next_internal_timeout(OFFERS_RESOLVE_INTERNAL_PID_QUERY_TIMEOUT_SECONDS)
                 if pid_timeout_s is not None:
                     rows = await asyncio.wait_for(
                         database.fetch_all(
-                            """
+                            f"""
                             SELECT merchant_id, platform, platform_product_id, product_data
                             FROM products_cache
                             WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -6850,17 +6868,19 @@ async def _handle_offers_resolve(
                                 platform_product_id = ANY(:pid_aliases)
                                 OR product_data->>'id' = ANY(:pid_aliases)
                                 OR product_data->>'product_id' = ANY(:pid_aliases)
-                              )
+                              ){_sx_sql}
                             ORDER BY cached_at DESC
                             LIMIT 80
                             """,
                             {
                                 "merchant_scope": merchant_scope,
                                 "pid_aliases": product_id_aliases,
+                                **_sx_binds,
                             },
                         ),
                         timeout=pid_timeout_s,
                     )
+                    rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
 
             # Exact SKU/variant lookup before LIKE fallback.
             if not rows and sku_id_aliases:
@@ -6868,7 +6888,7 @@ async def _handle_offers_resolve(
                 if sku_exact_timeout_s is not None:
                     rows = await asyncio.wait_for(
                         database.fetch_all(
-                            """
+                            f"""
                             SELECT merchant_id, platform, platform_product_id, product_data
                             FROM products_cache
                             WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -6888,17 +6908,19 @@ async def _handle_offers_resolve(
                                   variant->>'sku',
                                   variant->>'sku_id'
                                 ) = ANY(:sku_aliases)
-                              )
+                              ){_sx_sql}
                             ORDER BY cached_at DESC
                             LIMIT 120
                             """,
                             {
                                 "merchant_scope": merchant_scope,
                                 "sku_aliases": sku_id_aliases,
+                                **_sx_binds,
                             },
                         ),
                         timeout=sku_exact_timeout_s,
                     )
+                    rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
 
             # Next try SKU-like match in cached JSON (bounded).
             if not rows and sku_id_aliases:
@@ -6918,14 +6940,15 @@ async def _handle_offers_resolve(
                                 FROM products_cache
                                 WHERE (expires_at IS NULL OR expires_at > NOW())
                                   AND (CAST(:merchant_scope AS TEXT) IS NULL OR merchant_id = CAST(:merchant_scope AS TEXT))
-                                  AND ({' OR '.join(sku_clauses)})
+                                  AND ({' OR '.join(sku_clauses)}){_sx_sql}
                                 ORDER BY cached_at DESC
                                 LIMIT 120
                                 """,
-                                sku_params,
+                                {**sku_params, **_sx_binds},
                             ),
                             timeout=sku_scan_timeout_s,
                         )
+                        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
                 else:
                     internal_sku_scan_skipped = True
 
@@ -7004,22 +7027,24 @@ async def _handle_offers_resolve(
                             if group_cache_timeout_s is not None:
                                 group_cache_rows = await asyncio.wait_for(
                                     database.fetch_all(
-                                        """
+                                        f"""
                                         SELECT merchant_id, platform, platform_product_id, product_data
                                         FROM products_cache
                                         WHERE merchant_id = ANY(:merchant_ids)
                                           AND platform_product_id = ANY(:platform_product_ids)
-                                          AND (expires_at IS NULL OR expires_at > NOW())
+                                          AND (expires_at IS NULL OR expires_at > NOW()){_sx_sql}
                                         ORDER BY cached_at DESC
                                         LIMIT 200
                                         """,
                                         {
                                             "merchant_ids": member_mids,
                                             "platform_product_ids": member_pids,
+                                            **_sx_binds,
                                         },
                                     ),
                                     timeout=group_cache_timeout_s,
                                 )
+                                group_cache_rows = await _seller_exclusion.drop_excluded_cache_rows(group_cache_rows, surface="offers_resolve_internal_group")
                             # Merge + dedupe by (merchant_id, platform_product_id).
                             merged_rows: List[Dict[str, Any]] = []
                             seen_keys: set[str] = set()
@@ -10399,7 +10424,7 @@ async def _fetch_signature_attached_seed_rows(
             WHERE attached_product_key = ANY(:product_keys)
               AND status = 'active'
               AND {SEED_SERVING_CURRENCY_CLAUSE}
-            {_seed_quarantine_clause()}
+            {_seed_quarantine_clause()}{_seed_exclusion_clause()}
             ORDER BY updated_at DESC, created_at DESC, id ASC
             LIMIT :limit
             """,
@@ -10732,7 +10757,7 @@ async def _fetch_resolved_group(
                     OR external_product_id = ANY(:external_ids)
                     OR attached_product_key = ANY(:product_keys))
                AND {SEED_SERVING_CURRENCY_CLAUSE}
-             {_seed_quarantine_clause()}
+             {_seed_quarantine_clause()}{_seed_exclusion_clause()}
              ORDER BY updated_at DESC, created_at DESC
              LIMIT :limit
             """,
@@ -11035,6 +11060,9 @@ def _catalog_offers_statement(_price_select: str, _price_order: str, *, resolved
     )
     exact_only_listing_keys = ", ".join(f"'{key}'" for key in sorted(EXACT_ONLY_LISTING_KEYS))
     _listings = _CATALOG_ARM_LISTINGS_RESOLVED_ONLY if resolved_only else _CATALOG_ARM_LISTINGS_WIDENED
+    # ADR-033 P4: the offer's exclusion mark, in the inner WHERE, before the window and the LIMIT ("" with
+    # SELLER_EXCLUSION off: the statement and its Query Insights digest are unchanged).
+    _offer_exclusion = offer_exclusion_clause("o", prefix="\n                       ")
     return f"""
                     SELECT ranked.* FROM (
                     SELECT twins.*,
@@ -11113,7 +11141,7 @@ def _catalog_offers_statement(_price_select: str, _price_order: str, *, resolved
                        AND (CAST(:market AS TEXT) IS NULL OR o.market = CAST(:market AS TEXT))
                        AND o.offer_type = 'retailer'
                        AND o.offer_mode = 'redirect'
-                       AND o.suppressed_at IS NULL
+                       AND o.suppressed_at IS NULL{_offer_exclusion}
                        AND p.product_key NOT IN ({exact_only_listing_keys})
                        -- A listing carrying any reviewed exact-shade proof serves only through the
                        -- exact reader, whatever cohort config or private manifest this runtime has.
@@ -13691,6 +13719,9 @@ async def _make_external_redirect_url(
     # composes; a decision pins the cart to its market, signs its reference (never the code) into
     # the token and records the code on the issued click. No decision = the link exactly as before.
     deal_offer: Optional[DealOffer] = None,
+    # ADR-033 P4: the seller's own fields for the token ctx (exclusion_check.seed_token_ctx: registrable domain and
+    # brand), where the caller has the seed. None: the domain is read from `destination_url`, with no brand.
+    seller_ctx: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     if not destination_url.startswith(("http://", "https://")):
         return None
@@ -13777,6 +13808,12 @@ async def _make_external_redirect_url(
         enriched_ctx["seller_ref"] = seller_ref
     if seed_kind:
         enriched_ctx["seed_kind"] = seed_kind
+    # ADR-033 P4: the seller's registrable domain and brand, so `/r` can re-check a person's exclusion even when the
+    # destination is an affiliate tracking host.
+    for _sx_key, _sx_value in {
+        **_seller_exclusion.token_seller_ctx(destination_url=destination_url), **(seller_ctx or {}),
+    }.items():
+        enriched_ctx.setdefault(_sx_key, _sx_value)
 
     token = make_redirect_token(
         {
@@ -14121,12 +14158,22 @@ async def mint_external_seed_links(
     # and `default_market` is an `or "US"` placeholder; gating on either would answer a non-US
     # buyer with the US fact. No body market = every cart declined, with no database read.
     _cart_purchasability = _CartPurchasabilityGate(body.market)
+    # ADR-033 P4: an excluded seller's candidate gets no link. It is named in `excluded` (present only when
+    # non-empty, so the answer with SELLER_EXCLUSION off is what it was) so the gateway can drop the card rather
+    # than keep its raw URL, which is what an absent link means to it today.
+    # Decided per candidate, by position: two sellers' candidates may carry one seed id.
+    _excluded_flags = await _seller_exclusion.excluded_flags(
+        [_seller_exclusion.seed_row_ref(c.model_dump()) for c in body.candidates], surface="external_seed_links",
+    )
+    _excluded_seed_ids = [c.external_seed_id for c, f in zip(body.candidates, _excluded_flags) if f]
     # ONE MINT PER CANDIDATE, DELIBERATELY NO CACHE. The signed token carries per-seed context
     # (seedId, merchant/product/variant identity, shop domain), so two candidates that share
     # a destination are still two different tokens. Review of the first cut reproduced a
     # destination-keyed cache handing card B a link whose ctx named card A — and, with two
     # shop domains, a link into another merchant's cart. Fifty HMACs are cheap; that is not.
-    for candidate in body.candidates:
+    for candidate, _candidate_excluded in zip(body.candidates, _excluded_flags):
+        if _candidate_excluded:
+            continue
         # No scheme check here on purpose: `_make_external_redirect_url` refuses anything that is
         # not http(s) and answers None, which is the one path an unusable URL takes below. A
         # second check here could not be told apart from it by any test — mutated out, it
@@ -14165,6 +14212,7 @@ async def mint_external_seed_links(
             tool=tool,
             destination_url=destination_url,
             utm_template=candidate.utm_template,
+            seller_ctx=_seller_exclusion.seed_token_ctx({**row, "seed_data": seed_data}),
             ctx={
                 "seedId": candidate.external_seed_id,
                 "source": "external_seed_links",
@@ -14215,6 +14263,8 @@ async def mint_external_seed_links(
                 "tracking": attribution["tracking"],
             }
         )
+    if _excluded_seed_ids:
+        return {"links": links, "excluded": _excluded_seed_ids}
     return {"links": links}
 
 
@@ -14358,6 +14408,8 @@ async def _build_prefetched_external_seed_wrappers(
     if request_market is None:
         request_market = _request_market_for_multi(None, request_metadata)
     candidates = _normalize_prefetched_external_seed_candidates(request_metadata)
+    # ADR-033 P4: before anything is wrapped, and before a caller-supplied link passes through below.
+    candidates = await _seller_exclusion.drop_excluded_seed_rows(candidates, surface="prefetched_external_seeds")
     if not candidates:
         return []
     if cart_purchasability is None:
@@ -14432,12 +14484,16 @@ async def _build_prefetched_external_seed_wrappers(
             # them in the key (cheap — read from the already-loaded row). The provenance flag
             # is in the key too: two candidates that serve the same market can differ in it.
             # So is the purchasability tier, which rides in the ctx as well.
+            _candidate_seller_ctx = _seller_exclusion.seed_token_ctx(
+                {**candidate, "seed_data": _candidate_seed_data})
             redirect_cache_key = "||".join([
                 market, tool, destination_url, str(utm_template or ""),
                 str(redirect_identity.get("seller_ref") or ""),
                 str(redirect_identity.get("seed_kind") or ""),
                 "observed" if observed else "unobserved",
                 str(purchasability_tier or ""),
+                # ADR-033 P4: the seller's fields ride in the ctx, so they key the cache.
+                *(f"{k}={v}" for k, v in sorted(_candidate_seller_ctx.items())),
             ])
             if redirect_cache_key in redirect_cache:
                 redirect_url = redirect_cache[redirect_cache_key]
@@ -14448,6 +14504,7 @@ async def _build_prefetched_external_seed_wrappers(
                     tool=tool,
                     destination_url=destination_url,
                     utm_template=utm_template,
+                    seller_ctx=_candidate_seller_ctx,
                     ctx={
                         "seedId": candidate.get("external_seed_id"),
                         **({PURCHASABILITY_TIER_KEY: purchasability_tier} if purchasability_tier else {}),
@@ -14647,7 +14704,9 @@ async def _load_product_by_id(
     if not pid:
         return None
 
-    query = """
+    # ADR-033 P4: an excluded connected merchant's row never takes the one row ("" with nothing excluded).
+    _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="load_product_by_id")
+    query = f"""
     SELECT product_data
     FROM products_cache
     WHERE (CAST(:mid AS TEXT) IS NULL OR merchant_id = CAST(:mid AS TEXT))
@@ -14656,13 +14715,17 @@ async def _load_product_by_id(
         product_data->>'product_id' = :pid
         OR platform_product_id = :pid
         OR product_data->>'id' = :pid
-      )
+      ){_sx_sql}
     ORDER BY cached_at DESC
     LIMIT 1
     """
     try:
-        row = await database.fetch_one(query, {"pid": pid, "mid": mid})
+        row = await database.fetch_one(query, {"pid": pid, "mid": mid, **_sx_binds})
         if row and "product_data" in row:
+            # ADR-033 P4: an excluded connected merchant's product is not found (merchant id and brand from
+            # product_data; nothing read with SELLER_EXCLUSION off).
+            if not await _seller_exclusion.drop_excluded_cache_rows([row], surface="load_product_by_id"):
+                return None
             try:
                 return StandardProduct.model_validate(row["product_data"])
             except Exception:
@@ -14693,6 +14756,8 @@ async def _load_products_by_ids(product_ids: List[str]) -> Dict[str, StandardPro
     result: Dict[str, StandardProduct] = {}
     try:
         rows = await database.fetch_all(query, params)
+        # ADR-033 P4: the same connected-merchant filter as `_load_product_by_id`.
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="load_products_by_ids")
         for row in rows:
             try:
                 sp = StandardProduct.model_validate(row["product_data"])
@@ -15577,6 +15642,9 @@ async def _handle_find_products_multi_inner(
         pick_products: List[StandardProduct] = []
         seen_keys: set[tuple[str, str]] = set()
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_picks = await _seller_exclusion.connected_filter(surface="creator_picks")
+
         async def _fetch_product_any_merchant(product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15596,6 +15664,9 @@ async def _handle_find_products_multi_inner(
                 return None
             merchant_id, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_picks is not None and _sx_picks(merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_picks")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15681,6 +15752,9 @@ async def _handle_find_products_multi_inner(
                 qty = int(item.get("quantity") or 1)
                 popularity[(merchant_id, pid)] += max(qty, 1)
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15701,6 +15775,10 @@ async def _handle_find_products_multi_inner(
                 return None
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15759,6 +15837,9 @@ async def _handle_find_products_multi_inner(
 
         products: List[StandardProduct] = []
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15779,6 +15860,10 @@ async def _handle_find_products_multi_inner(
                 return None
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15810,6 +15895,7 @@ async def _handle_find_products_multi_inner(
             """,
             {"limit": max_candidates},
         )
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="creator_candidates")  # ADR-033 P4
         for row in rows:
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
@@ -16484,6 +16570,7 @@ async def _handle_find_products_multi_inner(
             """,
             {"limit": cache_limit},
         )
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="creator_featured")  # ADR-033 P4
         mapped: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
 
@@ -17128,6 +17215,7 @@ async def _handle_find_products_multi_inner(
                     {"limit": cache_limit},
                 )
             source = "cache_global_fallback"
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="cache_global_fallback")  # ADR-033 P4
             for row in rows:
                 mid, product_data = _products_cache_row_candidate(row)
                 merchant_id = mid or None
@@ -17397,6 +17485,7 @@ async def _handle_find_products_multi_inner(
                     """,
                     params,
                 )
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="multi_recall")  # ADR-033 P4
 
                 for row in rows:
                     mid, product_data = _products_cache_row_candidate(row)
@@ -17504,6 +17593,7 @@ async def _handle_find_products_multi_inner(
                     ),
                     timeout=recall_timeout_seconds,
                 )
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="multi_recall")  # ADR-033 P4
 
                 anchor_compacts = [
                     re.sub(r"[^a-z0-9]+", "", str(t or "").lower())
@@ -19710,6 +19800,11 @@ async def _handle_get_product_detail(
 
         if not match:
             raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
+
+    # ADR-033 P4: whichever lane found it (the cache, the hybrid slice, the live Shopify read), an excluded
+    # connected merchant's product is not found. Nothing is read with SELLER_EXCLUSION off.
+    if not await _seller_exclusion.drop_excluded_products([match], surface="get_product_detail"):
+        raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
 
     # Shopify currency correction (avoid stale USD labels from cache rows).
     if (match.platform or "").lower() == "shopify":

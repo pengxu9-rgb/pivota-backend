@@ -150,7 +150,7 @@ _TRUTH_CTE = """
             ON crt.subject_type = 'product'
            AND crt.subject_key  = cp.product_key
         WHERE cp.content_key IS NOT NULL AND cp.content_key <> ''
-        {quarantine_anti_join}
+        {quarantine_anti_join}{product_exclusion}
         GROUP BY cp.content_key
     )
 """
@@ -164,7 +164,11 @@ def _truth_cte() -> str:
         build_quarantine_anti_join_sql,
     )
 
+    # ADR-033 P4: and the same exclusion mark as fetch_products_for_key ("" with SELLER_EXCLUSION off).
+    from services.seller_admission.exclusion_check import product_exclusion_clause
+
     return _TRUTH_CTE.format(
+        product_exclusion=product_exclusion_clause("cp"),
         quarantine_anti_join=build_quarantine_anti_join_sql(
             row_domain_expr=CATALOG_PRODUCT_DOMAIN_SQL,
             row_merchant_expr="cp.merchant_id",

@@ -544,6 +544,8 @@ _CALLS_ON_THE_PATH: Dict[str, str] = {
     "_load_replayable_agent_order_create_response": "the replay lookup: reads the orders table",
     "_cache_agent_order_create_response_best_effort": "writes the response cache for an order that EXISTS, then returns it",
     "ensure_database_ready": "probes the database connection",
+    "_refuse_excluded_merchant": "ADR-033 P4: reads the seller's live exclusion records and raises 409/503; no order",
+    "_refuse_excluded_seller": "ADR-033 P4: as _refuse_excluded_merchant, for v2",
     "get_merchant_onboarding": "reads the merchant",
     "check_inventory_availability": "reads stock",
     "read_quote_claim_holder": "reads the quote's claim and its order row",

@@ -627,6 +627,14 @@ def _decode_list_cursor(cursor: str) -> Dict[str, Any]:
         ) from exc
 
 
+def _seller_exclusion_mark() -> tuple:
+    """`catalog_products.excluded_by_admission_id IS NULL` with SELLER_EXCLUSION on, nothing off (ADR-033 P4). The list
+    route gets the same conjunct through services.canonical_sitemap_candidates.sitemap_candidate_filter."""
+    from services.seller_admission.exclusion_check import mark_is_null, seller_exclusion_enabled
+
+    return (mark_is_null(catalog_products),) if seller_exclusion_enabled() else ()
+
+
 @router.get("/products/{sig_id}")
 async def get_canonical_pdp_by_signature(sig_id: str) -> Dict[str, Any]:
     """Resolve a sig_* to product fields. Backs the SSR + client-side
@@ -699,6 +707,9 @@ async def get_canonical_pdp_by_signature(sig_id: str) -> Dict[str, Any]:
                 # keep serving; product-level gates (serving_eligible/index_eligible)
                 # remain the SOLE serving control. Gate semantics = "not disabled".
                 catalog_merchants.c.status.in_(["active", "observed"]),
+                # ADR-033 P4: an excluded seller's row is not served here (a 404, never the 410 below: an exclusion
+                # can be lifted). Only with SELLER_EXCLUSION on; off, the statement is what it was.
+                *_seller_exclusion_mark(),
             )
         )
         .limit(1)
