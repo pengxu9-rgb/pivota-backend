@@ -122,6 +122,9 @@ async def test_313_applies_twice_and_every_check_refuses_one_bad_field(db):
     with pytest.raises(asyncpg.CheckViolationError, match="ck_sandbox_agent_links_unlinked_after_created"):
         await conn.execute("UPDATE public.sandbox_agent_links SET status = 'unlinked', "
                            "unlinked_at = created_at - interval '1 second' WHERE id = $1", link)
+    # An unlink must carry its time (the guard lets the status change through; the CHECK pairs the two).
+    with pytest.raises(asyncpg.CheckViolationError, match="ck_sandbox_agent_links_unlinked_at"):
+        await conn.execute("UPDATE public.sandbox_agent_links SET status = 'unlinked' WHERE id = $1", link)
 
 
 async def test_313_one_active_link_per_app_and_a_sandbox_agent_is_never_reused(db):
