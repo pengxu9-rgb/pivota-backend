@@ -691,3 +691,17 @@ def test_a_non_ascii_location_as_a_server_sends_it_is_refused():
     route = lambda r: httpx.Response(302, stream=_Body(b""), headers=[(b"location", raw)])
     _, got = check(happy_routes({(HOST, LINK_PATH): route}))
     assert (got.verdict, got.reason) == (Verdict.CHECKOUT_LINK_REFUSED, "redirect_unreadable")
+
+
+@pytest.mark.parametrize("loc", ["/a\\b/", "/checkout/?x=\\", "//evil.test/x", "/\\evil.test/x", "https://h@x.example/"],
+                         ids=["backslash-in-path", "backslash-in-query", "scheme-relative", "slash-backslash", "at"])
+def test_each_location_rule_holds_on_its_own(loc):
+    assert wp.location_target(f"https://{HOST}{LINK_PATH}", loc) == (None, "redirect_unreadable")
+
+
+def test_a_hop_location_with_a_backslash_is_not_hopped():
+    w = f"www.{HOST}"
+    loc = f"https://evil.test\\@{w}{PRODUCT_PATH}"
+    store, got = check(happy_routes({(HOST, PRODUCT_PATH): _raw(301, location=loc), (w, PRODUCT_PATH): _json(product_doc())}))
+    assert [r.url.host for r in store.requests] == [HOST]
+    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_status_301")
