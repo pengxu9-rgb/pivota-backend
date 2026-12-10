@@ -150,6 +150,17 @@ def test_retirement_precedence_beats_the_foreign_market_arm(pg_engine):
         assert _cohorts(conn) == {"retired_by_design": 1}
 
 
+def test_seller_excluded_row_is_retired_by_design(pg_engine):
+    """Migration 310's trigger blocks an excluded seller's rows with
+    SELLER_EXCLUDED: a deliberate retirement, not a quality or lifecycle gap."""
+    with pg_engine.begin() as conn:
+        _reset(conn)
+        _seed(conn, pk="pk_excl", ck="ck_excl",
+              reasons=("INDEX_NOT_SERVING_ELIGIBLE", "SELLER_EXCLUDED"),
+              blocker="no_us_offer")
+        assert _cohorts(conn) == {"retired_by_design": 1}
+
+
 def test_public_row_is_unaffected_by_the_ips_join(pg_engine):
     """One row per product, still — and the arm ORDER above `public` is live:
     with INDEX_ELIGIBLE_READ on, `index_eligible` derives from raw predicates

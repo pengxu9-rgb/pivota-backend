@@ -4019,6 +4019,133 @@ def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch)
     assert "shipping_address_required" not in view.build_view({**row, "state": "quoting"})
 
 
+# ── a claim of a purchase waiting on the buyer's address is not an attempt ────────────────────────
+#
+# The shipping-address park (code 'shipping_address_required', deadline in buyer_action_expires_at) is polled every
+# POLL_SHIPPING_ADDRESS for up to SHIPPING_ADDRESS_SECONDS: far more claims than MAX_OPENED_ATTEMPTS. The claim
+# (ledger._CLAIM_SQL) does not count them while the deadline is set and still ahead, on the DB's own clock; the
+# deadline, not the cap, ends the wait. A NULL or passed deadline counts as before.
+
+
+class CountingRail(Rail):
+    """Rail that counts EVERY request the client sends (the token call included)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def handler(self, request):
+        self.calls += 1
+        return await super().handler(request)
+
+
+async def _deadline_text(pid):
+    row = await database.fetch_one(
+        "SELECT CAST(buyer_action_expires_at AS TEXT) AS d, attempts, last_error_code, state "
+        "FROM a2a_rail_purchases WHERE id = :i", {"i": pid})
+    return row["d"], int(row["attempts"]), row["last_error_code"], row["state"]
+
+
+async def _set_deadline(pid, seconds_from_now):
+    """Move the deadline on the DB's clock (None: NULL), the park code kept."""
+    if seconds_from_now is None:
+        sql, values = "UPDATE a2a_rail_purchases SET buyer_action_expires_at = NULL WHERE id = :i", {"i": pid}
+    elif IS_POSTGRES:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "now() + (CAST(:s AS INTEGER) * INTERVAL '1 second') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    else:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "datetime('now', CAST(:s AS TEXT) || ' seconds') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    await database.execute(sql, values)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_wait_outlasts_the_attempt_cap_sending_nothing_until_its_deadline_ends_it():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    deadline, attempts, code, _ = await _deadline_text(pid)
+    assert (attempts, code) == (1, worker.SHIPPING_ADDRESS_REQUIRED) and deadline is not None
+    rail = CountingRail()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 10):
+        assert await _step(rail, pid) == worker.SHIPPING_ADDRESS_REQUIRED
+        assert rail.calls == 0  # not one request, not even the token
+        # The deadline is byte-identical after every claim, and the claim was not counted.
+        assert await _deadline_text(pid) == (deadline, 1, worker.SHIPPING_ADDRESS_REQUIRED, "opened")
+    # The deadline, not the cap, ends the wait.
+    await _set_deadline(pid, -5)
+    assert await _step(rail, pid) == "expired"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_landing_after_more_claims_than_the_cap_goes_on_to_the_card_step():
+    pid = await _open_without()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 5):
+        assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    assert (await _deadline_text(pid))[1] == 1
+    assert await ledger.submit_shipping_address(pid, "agent_w", OWNER, buyer_email=EMAIL, shipping_address=ADDRESS)
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)), pid) == "method_ready"
+    _, attempts, code, state = await _deadline_text(pid)
+    assert (attempts, state) == (2, "quoting") and code != "attempts_exhausted"  # the wait cost nothing
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_without_a_deadline_counts_and_fails_at_the_cap():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    rail, claims, outcome = CountingRail(), 0, None
+    while outcome != "failed":
+        await _set_deadline(pid, None)  # the park re-arms it; take it away before every claim
+        outcome = await _step(rail, pid)
+        claims += 1
+        assert claims <= worker.MAX_OPENED_ATTEMPTS, "a NULL deadline must not exempt a claim"
+    assert claims == worker.MAX_OPENED_ATTEMPTS  # attempts 1 -> 21: the 20th counted claim ends it
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == (
+        "failed", "attempts_exhausted", worker.MAX_OPENED_ATTEMPTS + 1)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_past_its_deadline_is_counted_and_ends_on_its_next_claim():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    await _set_deadline(pid, -5)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "expired"  # never another park
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED, 2)
+    assert rail.calls == 0
+
+
+@pytest.mark.parametrize("code", ["rail_unavailable", "card_choice_required_x", None])
+async def test_any_other_opened_row_still_fails_at_the_cap_even_with_a_deadline_ahead(code):
+    pid = await _open()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET attempts = :a, last_error_code = :c WHERE id = :i",
+        {"a": worker.MAX_OPENED_ATTEMPTS, "c": code, "i": pid})
+    await _set_deadline(pid, 600)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "attempts_exhausted")
+
+
+def test_the_address_wait_exemption_names_its_deadline_both_ways():
+    """`x > now()` alone is already false for a NULL deadline, so the IS NOT NULL is a guard a later rewrite
+    (an OR, a COALESCE) could silently need: it is pinned here as written, in both dialects."""
+    for sql in (ledger._CLAIM_SQL, ledger._CLAIM_SQL_SQLITE):
+        clause = " ".join(sql.split())
+        now = "clock_timestamp()" if sql is ledger._CLAIM_SQL else "CURRENT_TIMESTAMP"
+        assert (f"OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL "
+                f"AND buyer_action_expires_at > {now})") in clause
+
+
 # ── review of dc95b4357: --apply runs its own lookup; one "done"; --lookup with --apply; held rows only ──
 
 async def _aged_hold(task=None):
@@ -5346,3 +5473,263 @@ def test_a_bare_value_after_another_entry_is_unusable_and_logged(monkeypatch, ca
         assert worker.checkout_ceiling({"currency": "USD", "our_price_minor": 10000, "quantity": 1})[0] == (
             10000 + 1500 + 1000)
     assert any("not CUR:value entries" in r.getMessage() for r in caplog.records)
+
+
+# ── a checkout RESULT's total in S1's flat-total reading (checkout_amounts.stated_usd_total_minor) ──
+def _s1_result(total, currency):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": total, "errors": [], "order_id": "#1042", "cardLast4": "3478", "duration_ms": 41000}
+    if currency is not None:
+        data["currency"] = currency
+    return _task(_card("checkout.result", data))
+
+
+async def test_a_flat_total_with_its_own_usd_completes_at_that_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["state"], row["final_total_minor"], row["merchant_order_id"]) == ("completed", 2198, "1042")
+
+
+@pytest.mark.parametrize("total,currency,shape", [
+    ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
+])
+async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
+    pid = await _placing()
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
+    assert outcome == "checkout_total_unverified"
+    row = await _row(pid)
+    assert (row["state"], row["final_total_minor"], row["last_error_code"]) == ("paying", None, "checkout_total_unverified")
+    lines = [r.getMessage() for r in caplog.records if "checkout total unverified" in r.getMessage()]
+    assert len(lines) == 1 and f"total_shape={shape} " in lines[0]
+    assert "2198" not in lines[0] and "21.98" not in lines[0]
+
+
+@pytest.mark.parametrize("total,currency,minor", [
+    ("21.98", "USD", 2198), ("21.98", "usd", 2198), (21.98, "USD", 2198), ("0.50", "USD", 50),
+])
+def test_a_bare_two_decimal_total_reads_only_beside_the_answers_own_usd(total, currency, minor):
+    assert amounts.stated_usd_total_minor(total, currency) == minor
+
+
+@pytest.mark.parametrize("total,currency", [
+    ("21.98", None), ("21.98", "CAD"), ("21.98", "Usd"), ("21.98", " USD"), (2198, "USD"), (21, "USD"),
+    (True, "USD"), ("21.9", "USD"), ("21", "USD"), ("$21.98", "USD"), ("-21.98", "USD"), (-21.98, "USD"),
+    (21.985, "USD"), ("21.98 ", "USD"), ("021.98", "USD"), ("1,021.98", "USD"), (None, "USD"), ({"v": "21.98"}, "USD"),
+])
+def test_anything_else_is_not_read_as_a_stated_usd_total(total, currency):
+    assert amounts.stated_usd_total_minor(total, currency) is None
+
+
+def test_value_shape_masks_every_digit_and_keeps_only_marks():
+    assert worker.value_shape("21.98") == "99.99"
+    assert worker.value_shape("$21.98 USD") == "$99.99 USD"
+    assert worker.value_shape(21.98) == "99.99" and worker.value_shape(2198) == "9999"
+    assert worker.value_shape(None) == "-" and worker.value_shape(True) == "bool"
+    assert worker.value_shape({"amount": 1}) == "dict" and worker.value_shape("€21,98") == "?99,99"
+    assert worker.value_shape("9" * 30) == "9" * worker.VALUE_SHAPE_MAX + "+"
+
+
+def test_the_measured_prod_result_total_reads():
+    # The provider's prod checkout.result (2026-12-09): total "USD $21.98" beside currency "USD".
+    assert worker.checkout_total_minor("USD $21.98", "USD") == 2198
+    assert worker.checkout_total_minor("USD $1,021.98", "USD") == 102198
+    for other in ("USD  $21.98", "USD$ 21.98", "CAD $21.98", "USD $21.98 USD x", "USD €21.98"):
+        assert worker.checkout_total_minor(other, "USD") is None, other
+    assert worker.checkout_total_minor("USD $21.98", "CAD") is None
+
+
+async def test_the_measured_prod_result_completes_at_its_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")
+
+
+# ── the buyer page's breakdown: the maximum's parts, and the store's shipping and tax once paid ──────────
+
+
+async def test_the_locked_ceiling_is_shown_with_its_parts():
+    pid = await _unlocked()
+    assert await _step(_lock_rail(), pid) == "approval_page_issued"
+    totals = view.build_view(await _row(pid))["totals"]
+    assert totals["ceiling_parts"] == {"items_minor": 4650, "tax_allowance_minor": 698, "shipping_allowance_minor": 1000}
+    assert sum(totals["ceiling_parts"].values()) == totals["quoted_total_minor"]
+
+
+def _ceiling_row(**over):
+    row = {"ceiling_source": "allowance_v1", "our_price_minor": 1199, "quantity": 1, "quoted_total_minor": 2379,
+           "currency": "USD"}
+    row.update(over)
+    return row
+
+
+def test_allowance_parts_of_the_second_prod_order():
+    assert worker.allowance_parts(_ceiling_row()) == {
+        "items_minor": 1199, "tax_allowance_minor": 180, "shipping_allowance_minor": 1000}
+    assert worker.allowance_parts(_ceiling_row(quantity=2, quoted_total_minor=2398 + 360 + 1000))["items_minor"] == 2398
+
+
+@pytest.mark.parametrize("over", [
+    {"quoted_total_minor": 2380}, {"ceiling_source": None}, {"ceiling_source": "quote_v1"}, {"our_price_minor": None},
+    {"quantity": True}, {"quoted_total_minor": "2379"}, {"currency": "JPY"},
+])
+def test_allowance_parts_are_none_unless_they_add_up(over):
+    assert worker.allowance_parts(_ceiling_row(**over)) is None
+
+
+def test_allowance_parts_are_none_once_an_allowance_env_moved(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "USD:1500")
+    assert worker.allowance_parts(_ceiling_row()) is None
+    assert "ceiling_parts" not in view.build_view(_ceiling_row(state="awaiting_authorization"))["totals"]
+
+
+def _measured_result(**over):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": "USD $21.98", "currency": "USD", "subtotal": "11.99", "shipping_fee": "9.99", "tax": None,
+            "errors": [], "order_id": "TRJUYZNNJ", "duration_ms": 41000}
+    data.update(over)
+    return data
+
+
+@pytest.mark.parametrize("over,want", [
+    ({}, (999, 0)),
+    ({"tax": "1.50", "shipping_fee": "8.49"}, (849, 150)),
+    ({"subtotal": 11.99, "shipping_fee": 9.99}, (999, 0)),
+    ({"subtotal": "USD $11.99", "shipping_fee": "$9.99", "tax": "$0.00"}, (999, 0)),
+    ({"shipping_fee": "9.98"}, None),
+    ({"shipping_fee": None}, None),
+    ({"subtotal": "eleven"}, None),
+    ({"shipping_fee": "-1.00"}, None),
+    ({"tax": "0.01"}, None),
+    ({"currency": None, "subtotal": "11.99"}, None),
+])
+def test_checkout_result_parts_keep_only_what_adds_up(over, want):
+    assert worker.checkout_result_parts(_measured_result(**over), 2198, "USD") == want
+
+
+async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"])
+    outcome = await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"], row["merchant_order_id"]) == (
+        2198, 999, 0, "TRJUYZNNJ")
+
+
+async def test_a_result_whose_parts_do_not_add_up_completes_without_them():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"], shipping_fee="5.00")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"]) == (2198, None, None)
+
+
+# ── ADR-033 P4: a person's exclusion of the seller, written after the purchase opened ───────────────────────────
+# The check itself (live read, snapshot, brand) is tested in tests/test_seller_exclusion_points.py and the _m4_postgres
+# file; here its verdict is set at its one seam (exclusion_check.checkout_verdict), to pin where the rail asks and what
+# each answer does.
+
+
+@pytest.fixture
+def seller_check(monkeypatch):
+    from services.seller_admission import exclusion_check as sx
+
+    calls = []
+    state = {"answer": sx.SellerVerdict(False, None, "live")}
+
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True):
+        calls.append({"ref": ref, "surface": surface, "timeout": timeout, "snapshot_fallback": snapshot_fallback})
+        if state["answer"] == "unavailable":
+            raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)
+        return state["answer"]
+
+    monkeypatch.setattr(sx, "checkout_verdict", _verdict)
+
+    def _set(answer):
+        state["answer"] = sx.SellerVerdict(True, 7, "live") if answer == "excluded" else answer
+        monkeypatch.setenv("SELLER_EXCLUSION", "on")
+
+    return {"calls": calls, "set": _set}
+
+
+async def test_seller_switch_off_the_rail_never_asks(seller_check, monkeypatch):
+    monkeypatch.delenv("SELLER_EXCLUSION", raising=False)
+    pid = await _approving()
+    assert await _step(_approved(Rail()), pid) == "placing"
+    assert seller_check["calls"] == []
+
+
+async def test_seller_excluded_before_the_token_refuses_with_nothing_sent(seller_check):
+    pid = await _locked()
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "refused"
+    row = await _row(pid)
+    assert rail.sent == [], "not even the card read"
+    assert (row["state"], row["refusal_reason"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "refused", "seller_excluded", None, None, None)
+    [call] = seller_check["calls"]
+    assert (call["surface"], call["ref"].domain, call["ref"].market) == ("a2a_rail", "merchant.example", "US")
+
+
+async def test_seller_check_unreadable_before_the_token_sends_nothing_and_asks_again(seller_check):
+    pid = await _locked()
+    seller_check["set"]("unavailable")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "quoting", None, None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+    from services.seller_admission import exclusion_check as sx
+
+    seller_check["set"](sx.SellerVerdict(False, None, "live"))
+    assert await _step(rail, pid) == "approval_page_issued", "the next tick, readable, goes on"
+
+
+async def test_seller_excluded_while_the_buyer_approves_stops_the_paid_relay(seller_check):
+    pid = await _approving()  # the token was minted while the seller was not excluded
+    seller_check["set"]("excluded")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [], "no `paid`, so no checkout setup and no confirm"
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("failed", "seller_excluded", None)
+    assert row["payment_token_id"] == "ptk_1", "the minted token stays on the row: counted as an orphan"
+
+
+async def test_seller_excluded_before_the_await_poll_stops_that_relay_too(seller_check):
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.await#poll", _token_result()).on("checkout.setup#submit", CONFIRM_CARD)
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["last_error_code"], row["pending_write"]) == (
+        [], "failed", "seller_excluded", None)
+
+
+async def test_seller_check_unreadable_at_the_relay_is_held_with_nothing_sent(seller_check):
+    pid = await _approving()
+    seller_check["set"]("unavailable")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["pending_write"], row["claimed_by"]) == ("awaiting_authorization", None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+
+
+async def test_seller_a_checkout_being_placed_is_never_re_checked(seller_check):
+    """Past the confirm the money write is out: the poll and the lookup are reads, never stopped."""
+    pid = await _placing()
+    seller_check["set"]("excluded")
+    before = len(seller_check["calls"])
+    rail = Rail().on("checkout.await#poll", _checkout_await())
+    await _step(rail, pid)
+    assert len(seller_check["calls"]) == before

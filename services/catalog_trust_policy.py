@@ -282,6 +282,10 @@ class _ReasonCodes:
     TEST_MERCHANT_EXCLUDED = "TEST_MERCHANT_EXCLUDED"
     OFFER_PRICE_MISSING = "OFFER_PRICE_MISSING"
     NON_CANONICAL_DUPLICATE = "NON_CANONICAL_DUPLICATE"
+    # Written only by migration 310's trigger (seller excluded by an admission
+    # decision); derive_trust never emits it. In the vocabulary so a reader
+    # validating stored rows accepts it.
+    SELLER_EXCLUDED = "SELLER_EXCLUDED"
 
 
 REASON_CODES = _ReasonCodes()

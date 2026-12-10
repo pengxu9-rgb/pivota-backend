@@ -393,6 +393,11 @@ webhook_events.signature_header=t
 webhook_outbox.payload=x webhook_outbox.last_error=x webhook_outbox.response_body=x
 x402_transactions.authorization_code=t x402_transactions.wallet_address=c x402_transactions.tx_hash=f
 x402_transactions.metadata=x
+checkout_sessions.metadata=x commissions.metadata=x
+ucp_checkout_sessions.request_json=x ucp_checkout_sessions.request_hash=f ucp_checkout_sessions.continue_url=l
+ucp_checkout_sessions.ui_json=x
+ucp_order_webhook_deliveries.payload_json=x ucp_order_webhook_deliveries.payload_hash=f
+ucp_order_webhook_deliveries.last_error=x
 """
 
 
@@ -422,6 +427,7 @@ NOT_A_BUYER_QUEUE = {
     "platform_import_tasks": "merchant imports", "prospect_products": "prospecting",
     "retailer_ingest_jobs": "catalog", "scheduler_job_slots": "scheduler bookkeeping",
     "verification_runs": "brand audits", "webhook_events": "inbound: nothing on a timer reads it",
+    "_scrub_bak_runs_20260716": "a 2026-07-16 copy of brand audit runs on staging: no worker reads it",
 }
 
 
@@ -520,6 +526,16 @@ _NOT_BUYERS = {
     "pdp_identity_listing", "pdp_identity_override", "pdp_module_versions", "product_enrichment",
     "readiness_findings", "reco_recall_pool_cache", "report_projections", "service_providers",
     "settlement_snapshots", "surface_listing_errors", "surface_listing_receipts",
+    # A 2026-07-16 copy of brand audit tasks on staging (merchant_tasks' shape: its body is excused there too).
+    "_scrub_bak_tasks_20260716",
+    # The merchant-facing Agent Center's own schema on staging: merchants' stores, scans, issues and diagnoses.
+    # Outside `public`, so they cannot hold a mark (parse_registry) and are never counted or cleared.
+    "agent_center.agent_center_checkout_verification_diagnoses", "agent_center.agent_center_demo_fixtures",
+    "agent_center.agent_center_gmv_assurance_snapshots", "agent_center.agent_center_issue_resolution_plans",
+    "agent_center.agent_center_issues", "agent_center.agent_center_merchant_stores",
+    "agent_center.agent_center_offer_execution_diagnoses", "agent_center.agent_center_product_understanding_diagnoses",
+    "agent_center.agent_center_production_validation_runs", "agent_center.agent_center_scan_targets",
+    "agent_center.agent_center_usage_events",
 }
 #: Opaque ids Pivota minted and never derived from the buyer, hashes of OUR payload, and merchant facts.
 _EXCUSED = {
@@ -605,6 +621,51 @@ def test_one_held_column_holds_its_whole_table():
     partial = sorted(P.PARTIAL_HOLD)[0]
     plan = P.plan_table(partial, marks, {partial: {"a": column, "b": column}})
     assert '"b" = CASE' in plan.update and '"a"' not in plan.update
+
+
+def test_a_mark_on_a_table_outside_public_is_refused():
+    with pytest.raises(ValueError, match="outside public"):
+        P.parse_registry("other.t: id note=x")
+    assert P.parse_registry("other.t: id note") == {"other.t": {"id": None, "note": None}}
+
+
+def test_a_table_outside_public_is_known_only_by_its_exact_line_and_never_planned():
+    schema = {"agent_center.agent_center_issues": {c: None for c in P.REGISTRY["agent_center.agent_center_issues"]},
+              "agent_center.not_listed": {"id": None}, "other.agent_center_issues": {"id": None}}
+    assert P.unknown(schema, P.REGISTRY) == ["table agent_center.not_listed", "table other.agent_center_issues"]
+    grown = {"agent_center.agent_center_issues": dict(schema["agent_center.agent_center_issues"], new_col=None)}
+    assert P.unknown(grown, P.REGISTRY) == ["column agent_center.agent_center_issues.new_col"]
+    assert all("." not in plan.table for plan in P.make_plans({t: {} for t in P.REGISTRY}))
+
+
+def test_a_table_outside_public_is_left_out_even_where_a_line_would_plan_or_link_it(monkeypatch):
+    """Today no agent_center line has a mark or a column that links: these guards hold for the line that would."""
+    dotted = "other.t"
+    registry = dict(P.REGISTRY)
+    registry[dotted] = {"order_id": None, "buyer_email": P.Mark(False, "c", "")}
+    monkeypatch.setattr(P, "REGISTRY", registry)
+    column = P.Column(False, "S", "text", False)
+    schema = {t: {c: column for c in columns} for t, columns in registry.items()}
+    assert not [link for link in P.links() if dotted in (link.child, link.parent)]
+    assert dotted not in P.held_tables(schema)
+    assert dotted not in {plan.table for plan in P.make_plans(schema)}
+    assert not [sql for sql in P.lock_statements(schema, P.make_plans(schema)) if dotted in sql]
+
+
+def test_no_statement_names_a_table_outside_public():
+    """The staging scrub of 2026-12-08 aborted at its locks: they named public."agent_center.agent_center_..."."""
+    column = P.Column(False, "S", "text", False)
+    schema = {t: {c: column for c in columns} for t, columns in P.REGISTRY.items()}
+    dotted = sorted(t for t in schema if "." in t)
+    assert dotted and not any(P.in_public(t) for t in dotted)
+    plans = P.make_plans(schema)
+    statements = P.lock_statements(schema, plans) + [P.seed_sql(t, schema) or "" for t in P.held_tables(schema)]
+    statements += [sql for link in P.links() for sql in (P.step_sql(link, True), P.orphan_sql(link))]
+    statements += [sql for p in plans for sql, _ in P.count_sql(p)] + [p.update or "" for p in plans]
+    for name in dotted:
+        assert not [sql for sql in statements if name in sql], name
+    assert all(P.in_public(t) for t in P.held_tables(schema) + P.written_tables(schema, plans))
+    assert all(P.in_public(link.child) and P.in_public(link.parent) for link in P.links())
 
 
 @pytest.mark.parametrize("text", [
@@ -897,6 +958,7 @@ _QUIET = {
     "shop_account_links": {"status": "revoked"}, "shop_checkouts": {"outcome": "canceled"},
     "shop_link_attempts": {"consumed_at": "2026"}, "shop_login_otps": {"consumed_at": "2026"},
     "webhook_outbox": {"status": "completed"}, "x402_transactions": {"status": "settled"},
+    "ucp_checkout_sessions": {"status": "completed"}, "ucp_order_webhook_deliveries": {"status": "delivered"},
 }
 
 
@@ -1086,6 +1148,9 @@ _LIVE = [
     ("authorization_tokens", {"used_at": None}, {}),
     ("delegate_tokens", {"used": "0"}, {"used": "1"}),
     ("acp_delegate_allowances", {"used": None}, {"used": "1"}),
+    ("ucp_order_webhook_deliveries", {"status": "pending"}, {"status": "failed"}),
+    ("ucp_order_webhook_deliveries", {"status": "a_word_nobody_knows"}, {"status": "failed"}),
+    ("ucp_order_webhook_deliveries", {"status": None}, {"status": "failed"}),
 ]
 
 
@@ -1160,6 +1225,8 @@ _MONEY = [
     ("shop_checkouts", {"outcome": "unknown_outcome", "completion_attempted_at": "2026"}),
     ("shop_checkouts", {"outcome": "a_word_nobody_knows", "completion_attempted_at": "2026"}),
     ("shop_checkouts", {"outcome": None, "completion_attempted_at": "2026"}),
+    ("ucp_checkout_sessions", {"status": "in_progress"}), ("ucp_checkout_sessions", {"status": "ready_for_complete"}),
+    ("ucp_checkout_sessions", {"status": "a_word_nobody_knows"}), ("ucp_checkout_sessions", {"status": None}),
 ]
 
 
@@ -1259,6 +1326,8 @@ _BELONGING = [
      "reap_agentic_purchases", {"state": "processing", "enrollment_id": "e9", "buyer_ref": "b1"}),
     ("partner_agent_merchant_blocks", {"purchase_id": "p1"}, "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
     ("partner_agent_merchant_blocks", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
+    ("ucp_order_webhook_deliveries", {"status": "pending", "checkout_id": "c1"},
+     "ucp_checkout_sessions", {"id": "c1", "status": "in_progress"}),
 ]
 _TOKENS = ("s1", "o1", "l1", "b1", "r1", "e1", "p1", "i1", "k1", "m1", "a1", "h1", "c1", "q1")
 
@@ -1345,6 +1414,43 @@ def test_sqlite_a_dispatch_on_record_does_not_hold_a_purchase_that_is_over(lite)
     assert BUYER not in str(lite.snapshot()["reap_agentic_purchases"])
 
 
+def _schema_without(table, column):
+    column_type = P.Column(False, "S", "text", False)
+    schema = {t: {c: column_type for c in columns} for t, columns in P.REGISTRY.items() if "." not in t}
+    del schema[table][column]
+    return schema
+
+
+def test_a_column_only_some_schemas_have_names_nothing_where_it_is_not():
+    """checkout_intents.order_id is in staging's schema and not the repo's: where it is not, no intent names an
+    order, so its link is not followed and nothing is missing."""
+    for table, column in P.ONLY_IN_SOME:
+        assert any(link.child == table and link.columns == (column,) and link not in P._LINKS for link in P.links())
+        schema = _schema_without(table, column)
+        assert P.missing_columns(schema) == []
+        assert not [link for link in P.links_in(schema) if link.child == table and column in link.columns]
+    assert len(P.links_in(_schema_without("checkout_intents", "agent_id"))) == len(P.links())
+
+
+def test_any_other_column_a_link_reads_is_still_a_stop_when_this_database_lacks_it():
+    """It may have been renamed: the rows would still name their parent, under a name no rule reads."""
+    generic = next(link for link in P.links() if link not in P._LINKS and link.child == "payment_attempts")
+    written = next(link for link in P._LINKS if link.child in P.REGISTRY and link.parent in P.REGISTRY)
+    for link in (generic, written):
+        assert (link.child, link.columns[0]) not in P.ONLY_IN_SOME
+        assert link.child + "." + link.columns[0] in P.missing_columns(_schema_without(link.child, link.columns[0]))
+
+
+def test_sqlite_a_database_without_a_column_only_some_have_is_clear_and_its_rows_are_cleared(lite):
+    lite.raw.execute("ALTER TABLE public.checkout_intents DROP COLUMN order_id")
+    _put(lite, "checkout_intents")
+    code, lines = _run(lite, "census")
+    assert not [ln for ln in lines if ln.startswith("UNREADABLE")], lines
+    code, lines = _run(lite, "scrub", "--apply")
+    assert code == P.EXIT_OK, lines
+    assert BUYER not in str(lite.snapshot()["checkout_intents"])
+
+
 @pytest.mark.parametrize("ids,sql", [([], "FALSE"), (["(0,1)"], "CAST(ctid AS TEXT) IN ('(0,1)')"),
                                      (["2", "10"], "CAST(ctid AS TEXT) IN ('10', '2')")])
 def test_held_rows_are_named_by_their_place(ids, sql):
@@ -1366,7 +1472,7 @@ _NAMES_AN_ORDER = [
     ("return_records", {"status": "open"}), ("webhook_events", {"status": "pending"}),
     ("acp_checkout_sessions", {"status": "completing", "capture_attempt": "1"}),
     ("checkout_sessions", {"status": "in_progress"}), ("readiness_checkout_sessions", {"status": "checkout_created"}),
-    ("a2a_rail_purchases", {"state": "paying"}),
+    ("a2a_rail_purchases", {"state": "paying"}), ("ucp_checkout_sessions", {"status": "in_progress"}),
 ]
 
 

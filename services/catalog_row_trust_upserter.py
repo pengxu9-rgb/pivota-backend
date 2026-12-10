@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
 from services.catalog_trust_policy import (
     CRAWL_FRESH_DEFAULT_DAYS,
@@ -962,6 +962,13 @@ async def preview_serving_decisions(
         if row_is_elected_canonical is not None:
             inputs["row_is_elected_canonical"] = row_is_elected_canonical
         out[inputs["subject_key"]] = derive_trust(inputs)["serving_decision"]
+    # Migration 310's trigger blocks an excluded seller's product rows on every
+    # write, after this policy ran; the preview asks the same rule so it never
+    # calls public a row the next upsert would block.
+    for key in await _seller_exclusion_trust_blocked_keys(
+        db, [k for k, d in out.items() if d != "blocked"]
+    ):
+        out[key] = "blocked"
     return out
 
 
@@ -1328,6 +1335,58 @@ async def _load_active_quarantines(db: Any) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+# Is migration 310's guard live on this database: its trigger present and
+# firing for ordinary sessions ('O' origin, 'A' always; 'R' fires only under
+# session_replication_role = replica, 'D' never), the rule migration 310's part 5
+# holds. Read from the catalog, so a database without 310 answers false.
+_SELLER_EXCLUSION_TRUST_GUARD_READY_SQL = """
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = pg_catalog.to_regclass('public.catalog_row_trust')
+      AND t.tgname = 'zz_catalog_row_trust_exclusion_guard'
+      AND t.tgenabled IN ('O', 'A')
+) AS ready
+"""
+
+# The keys the guard would block, asked of the trigger's own rule through the
+# preview function 310 makes for this read: SECURITY DEFINER and callable by
+# PUBLIC, so any role the backend connects as may ask (the rule itself is not).
+_SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL = """
+SELECT k.subject_key
+FROM public.seller_exclusion_trust_preview(CAST(:subject_keys AS text[])) AS k(subject_key)
+"""
+
+
+def _is_postgres(db: Any) -> bool:
+    """The handle's dialect, from ``db.url.dialect`` (encode/databases). A handle
+    that does not say raises: guessing "not Postgres" would skip the guard's rule
+    and fail open."""
+    dialect = getattr(getattr(db, "url", None), "dialect", None)
+    if not isinstance(dialect, str):
+        raise TypeError(
+            "cannot tell the database's dialect: the handle has no url.dialect "
+            f"({type(db).__name__}); pass an encode/databases Database"
+        )
+    return dialect.startswith("postgres")
+
+
+async def _seller_exclusion_trust_blocked_keys(db: Any, keys: List[str]) -> List[str]:
+    """The product keys migration 310's trigger would block on their next write.
+
+    Empty when there are no keys, on a database that is not Postgres, or when
+    the trigger is absent or not firing for ordinary sessions. Raises on a
+    handle whose dialect it cannot tell, and on a failed read (the preview
+    function missing behind a live trigger), as the preview does.
+    """
+    if not keys or not _is_postgres(db):
+        return []
+    ready = await _fetch_one(db, _SELLER_EXCLUSION_TRUST_GUARD_READY_SQL, {})
+    if not (ready is not None and _row_get(ready, "ready")):
+        return []
+    rows = await _fetch_all(db, _SELLER_EXCLUSION_TRUST_BLOCKED_KEYS_SQL, {"subject_keys": keys})
+    return [str(_row_get(r, "subject_key")) for r in rows]
 
 
 def _row_get(row: Any, key: str) -> Any:

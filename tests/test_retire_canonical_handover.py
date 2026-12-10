@@ -193,6 +193,8 @@ async def test_a_row_shadowed_for_another_reason_stays_shadow_when_elected():
 class PlanDB:
     """Answers each query plan_for_cohort makes from in-memory state; raises on any other."""
 
+    url = type("FakeUrl", (), {"dialect": "sqlite"})()  # the preview's dialect gate (migration 310)
+
     def __init__(self, *, election=OLD_SIG, candidates=(OLD_SIG, NEW_SIG), keepers=(OLD_SIG,), elected_ok=True,
                  searchable=(OLD,)):
         self.rows = {OLD: _old(), NEW: _new()}

@@ -296,6 +296,7 @@ from routes.platform_connector_prefix import (
 )
 from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_router
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
+from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
 from middleware.install_session_guard import InstallSessionGuardMiddleware
@@ -1303,6 +1304,8 @@ app.include_router(admin_cleanup_all_router)  # Admin cleanup all test data
 app.include_router(admin_debug_shopify_token_router)  # Admin debug Shopify token
 # Employee agent management (stable /employee/agents/* endpoints used by Employee Portal)
 app.include_router(employee_agent_mgmt_router)
+# Per-agent purchase activity for staff. Dark: EMPLOYEE_AGENT_ACTIVITY_ENABLED (404 while off).
+app.include_router(employee_agent_activity_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)

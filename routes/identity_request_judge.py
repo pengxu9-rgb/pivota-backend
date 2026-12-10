@@ -12,7 +12,8 @@ read yet, so nothing is `confirmed` on this path: a confirmed pair is capped at 
 
 THE DEADLINE STARTS AT HANDLER ENTRY. The first dependency (_started_at) takes a monotonic time
 before the caller's key is checked, so auth and parsing count against the client's deadline_ms
-(capped at 2500 ms, less a 50 ms margin for the response).
+(capped at 2500 ms unless IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS sets another cap, at most 15000 ms; less a
+50 ms margin for the response).
 
 ORDER: the caller's key (get_agent_context: 401 without a valid key), then the caller must be one
 of Pivota's own services, the gateway (routes.agent_auth._is_service_caller, as
@@ -37,7 +38,7 @@ Request:
     host and url may be absent or null on a `partner_input` listing, and only there.
     The body is strict UTF-8 JSON with no duplicate key. Every string is at most 2000 characters
     and must encode as UTF-8 (a lone surrogate is refused); market is two upper-case letters; an
-    unknown member is refused; deadline_ms is a positive integer, capped at 2500 by the server. gtin, product_id, variant_id, source and
+    unknown member is refused; deadline_ms is a positive integer, capped by the server (2500, or IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS up to 15000). gtin, product_id, variant_id, source and
     market are validated and are not shown to the agents (the judge sees the citable fields only).
 
 Response 200:
@@ -45,10 +46,10 @@ Response 200:
      "mode": "shadow" | "on", "deadline_hit": bool,
      "results": [{"index", "verdict": "confirmed" | "likely" | "not_shown", "reasons": [str],
                   "fields": {brand, line, size, shade, form, price: agree|differ|unknown|not_applicable},
-                  "grain": "variant" | "family", "view_version": "ts1" | "pa1", "elapsed_ms": int}]}
+                  "grain": "variant" | "family", "view_version": "ts1" | "pa2", "elapsed_ms": int}]}
     `index` is the candidate's position in `candidates`. `view_version` names the prompt view: ts1
-    is the truth set's shape (the offline prompt byte for byte), pa1 a `partner_input` anchor sent
-    as product text only with the partner notice (services/identity_request_judge). The log line
+    is the truth set's shape (the offline prompt byte for byte), pa2 a `partner_input` anchor sent
+    as product text only with the partner notice and its product-line rule (services/identity_request_judge). The log line
     counts `partner_anchor_pairs` and never carries partner text.
 
 Refusals (the app's error middleware wraps a 4xx/5xx body; the route's own content is `detail`):
@@ -179,9 +180,12 @@ def pair_views(body: JudgeBody, platforms: Optional[Mapping[str, str]] = None, *
     platforms = platforms or {}
     anchor = body.anchor.model_dump()
     a_stored = _stored(body.anchor, platforms, lookup_failed)
+    # A partner's line is its three text fields (the owner's grant): a gtin it sends is never read, not even by the rules.
+    a_gtin = body.anchor.gtin if body.anchor.source != "partner_input" else None
     return [rj.request_view(f"{body.request_id}#{i}", anchor, c.model_dump(),
                             sources={"a": body.anchor.source, "b": c.source},
-                            platforms={"a": a_stored, "b": _stored(c, platforms, lookup_failed)})
+                            platforms={"a": a_stored, "b": _stored(c, platforms, lookup_failed)},
+                            gtins={"a": a_gtin, "b": c.gtin if c.source != "partner_input" else None})
             for i, c in enumerate(body.candidates)]
 
 
@@ -304,4 +308,6 @@ async def judge(request: Request, started: float = Depends(_started_at),
         "mode": mode,
         "deadline_hit": run["deadline_hit"],
         "results": run["results"],
+        **({"rules_first": run["rules_first"]} if "rules_first" in run else {}),
+        **({"grounding_floor": run["grounding_floor"]} if "grounding_floor" in run else {}),
     }

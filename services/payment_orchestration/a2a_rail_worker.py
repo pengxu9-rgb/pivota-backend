@@ -350,8 +350,10 @@ TOKEN_CURRENCIES = a2a_rail.TOKEN_CURRENCIES
 PAY_STEP_UNAVAILABLE = "pay_step_unavailable"
 
 PARKED_STATES = frozenset({"paying"})
-#: Claims of an `opened` purchase before it fails. Waiting on the buyer is not counted (the ledger),
-#: and `paying` is never capped (money may be moving; only the rail's answer ends it).
+#: Claims of an `opened` purchase before it fails. The ledger's claim (db/a2a_rail_ledger._CLAIM_SQL) does not
+#: count a claim of a row waiting on the buyer: `needs_payment_method` / `awaiting_authorization`, the card
+#: choice's park, and the shipping-address park while its deadline is set and still ahead (the deadline, not
+#: this cap, ends that wait). `paying` is never capped (money may be moving; only the rail's answer ends it).
 MAX_OPENED_ATTEMPTS = 20
 #: Requeue a claim only after this long: longer than the job's 300 s run deadline.
 STALE_LEASE_SECONDS = 600
@@ -983,9 +985,56 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
 
+#: ADR-033 P4: a person excluded the seller after the purchase opened (the open path checks it, the steps here check it
+#: again before each send that leads to money). The same codes as the checkout routes.
+SELLER_EXCLUDED = "seller_excluded"
+SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
+
+
+async def _seller_cause(s: _Step) -> Optional[str]:
+    """None when the step may send: SELLER_EXCLUSION off (nothing is read), or no live exclusion covers this seller, for
+    the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
+    read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
+    slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
+    Called right before a send, beside the run condition, never on a read or a reconcile."""
+    from services.seller_admission import exclusion_check as sx
+
+    if not sx.seller_exclusion_enabled():
+        return None
+    try:
+        await sx.require_seller_not_excluded(
+            domain=str(s.row.get("merchant_domain") or "") or None,
+            market=a2a_markets.market_for_currency(s.row.get("currency")),
+            brands=sx.catalog_product_brand(s.row.get("product_key")),
+            surface="a2a_rail",
+            worker=True,
+        )
+    except sx.SellerRefused as exc:
+        return exc.code
+    return None
+
+
+async def _seller_unreadable(s: _Step, where: str) -> str:
+    """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
+    again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
+    logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
+    await s.release(POLL_RETRY, SELLER_CHECK_UNAVAILABLE)
+    return SELLER_CHECK_UNAVAILABLE
+
+
 async def _run_condition_refusal(s: _Step) -> Optional[str]:
     """In `quoting`, before the VIC quote or the token request: None, or the purchase REFUSED with nothing sent (no
-    order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state)."""
+    order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state).
+
+    ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
+    asks again next tick."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "before the quote or token")
+    if seller is not None:
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
+        return await _settled(s, moved, "refused")
     if await _run_condition_unmet(s) is None:
         return None
     moved = await ledger.transition_as_holder(
@@ -1005,7 +1054,15 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
 
     A definite no (no fresh fact, an open challenge or block) FAILS the purchase with nothing sent, the code
     `merchant_not_eligible`, like the relay's other pre-send failures. A token was minted (and the buyer may have
-    approved it), so the purchase did not merely never start: failed, not refused."""
+    approved it), so the purchase did not merely never start: failed, not refused.
+
+    ADR-033 P4 first, the same way: an excluded seller FAILS it (`seller_excluded`), nothing sent; a check that
+    cannot be read is waited out like an unreadable record."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "at the relay")
+    if seller is not None:
+        return await _token_failed(s, "awaiting_authorization", seller)
     cause = await _run_condition_unmet(s)
     if cause is None:
         return None
@@ -2143,10 +2200,12 @@ _CHECKOUT_NOT_SUBMITTED = frozenset({"captcha-failed", "form-error", "pay-disabl
 #: Result statuses that leave the submission unknown: held for a human, never retried.
 _CHECKOUT_UNKNOWN = {"timeout": CHECKOUT_UNKNOWN_TIMEOUT, "script-error": CHECKOUT_UNKNOWN_SCRIPT_ERROR}
 _FIELD_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")
-#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD". A currency mark is
-#: required (a bare number says nothing about its currency).
+#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD", and "USD $21.98" (MEASURED: the
+#: provider's prod checkout.result, 2026-12-09, `total` "USD $21.98" beside `currency` "USD"). A currency mark is
+#: required (a bare number says nothing about its currency; one beside its own `currency` is S1, read in
+#: checkout_amounts.stated_usd_total_minor).
 _USD_TOTAL_RE = re.compile(
-    r"^(?P<pre>US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
+    r"^(?P<pre>USD \$|US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
 
 
 #: The marks that name ONE currency, for the A2A markets other than the US (a2a_markets.MARKETS): its ISO code,
@@ -2176,6 +2235,30 @@ def _total_re(currency: str) -> Optional["re.Pattern[str]"]:
 
 
 _TOTAL_RES = {currency: _total_re(currency) for currency in _TOTAL_MARKS}
+
+
+#: A logged shape is at most this long.
+VALUE_SHAPE_MAX = 24
+
+
+def value_shape(value: Any) -> str:
+    """A value's SHAPE for a log line, never its amount: every digit is 9, an ASCII letter or one of "$.,- " is
+    kept (currency codes and marks), anything else is "?", cut to VALUE_SHAPE_MAX.
+    A number is shaped from its repr ("21.98" -> "99.99"); None is "-"."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "bool"
+    text = repr(value) if isinstance(value, (int, float)) else str(value) if isinstance(value, str) else type(value).__name__
+    out = []
+    for ch in text[:VALUE_SHAPE_MAX]:
+        if ch.isdigit():
+            out.append("9")
+        elif (ch.isascii() and ch.isalpha()) or ch in "$.,- ":
+            out.append(ch)
+        else:
+            out.append("?")
+    return "".join(out) + ("+" if len(text) > VALUE_SHAPE_MAX else "")
 
 
 def checkout_total_minor(value: Any, currency: Any) -> Optional[int]:
@@ -2337,6 +2420,33 @@ def checkout_ceiling(row: Mapping[str, Any]) -> Tuple[int, str]:
     if not rail_router.amount_ok(ceiling, currency):
         raise CeilingRefused(CHECKOUT_CEILING_OVER_RAIL_LIMIT, refused=True)
     return ceiling, CEILING_SOURCE_ALLOWANCE_V1
+
+
+def allowance_parts(row: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+    """The parts of an `allowance_v1` ceiling, for the buyer page: items, the tax allowance and the shipping
+    allowance, in minor units. Recomputed by `checkout_ceiling`'s own rule with today's allowance envs and given
+    ONLY when the three add up to the stored `quoted_total_minor` exactly (an env changed since the ceiling was
+    built, or any part unreadable: None, and the page shows the maximum alone). Never raises; reads no cap."""
+    try:
+        if row.get("ceiling_source") != CEILING_SOURCE_ALLOWANCE_V1:
+            return None
+        quoted, price, quantity = row.get("quoted_total_minor"), row.get("our_price_minor"), row.get("quantity")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (quoted, price, quantity)):
+            return None
+        currency = str(row.get("currency") or "").upper()
+        bps = _allowance(A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, currency, CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT,
+                         low=0, high=10000)
+        shipping = _allowance(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, currency,
+                              CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT, low=0, high=100_000)
+        if bps is None or shipping is None:
+            return None
+        items = price * quantity
+        tax = -(-items * bps // 10000)
+        if items + tax + shipping != quoted:
+            return None
+        return {"items_minor": items, "tax_allowance_minor": tax, "shipping_allowance_minor": shipping}
+    except Exception:  # a display aid: never a reason for the view to fail
+        return None
 
 
 def checkout_order_id(purchase_id: str) -> str:
@@ -2976,10 +3086,36 @@ def answer_is_confirmed_decline(data: Mapping[str, Any], row: Optional[Mapping[s
     return _raw_order_id_absent(data)
 
 
+def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[int]:
+    """One amount of the result (subtotal, shipping_fee, tax) read as its total is: a marked USD spelling, or a
+    bare two-decimal amount beside the answer's own `currency` "USD". None if unreadable."""
+    minor = checkout_total_minor(value, row_currency) if isinstance(value, str) else None
+    if minor is None and str(row_currency or "").upper() == "USD":
+        minor = checkout_amounts.stated_usd_total_minor(value, data_currency)
+    return minor
+
+
+def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
+    """(shipping, tax) of a completed checkout's result, in minor units, kept ONLY when they reconcile:
+    subtotal + shipping_fee + tax == the verified total exactly. A `tax` of null (MEASURED, 2026-12-09) or absent
+    reads as no tax only inside that check. Anything unreadable, negative, or not adding up: None, and nothing is
+    stored (the order still completes on its total; these are what the buyer page shows, never a check)."""
+    subtotal = _result_part(data.get("subtotal"), data.get("currency"), row_currency)
+    shipping = _result_part(data.get("shipping_fee"), data.get("currency"), row_currency)
+    raw_tax = data.get("tax")
+    tax = 0 if raw_tax is None else _result_part(raw_tax, data.get("currency"), row_currency)
+    if subtotal is None or shipping is None or tax is None:
+        return None
+    if subtotal + shipping + tax != total:
+        return None
+    return shipping, tax
+
+
 async def _checkout_result(s: _Step, card: Any) -> str:
     """The merchant's answer, as the provider reports it. Only `payment-reached` with an order id completes.
-    Fields this does not read (subtotal, shipping_fee, tax, errors, duration_ms, card_last4) are ignored and
-    never stored."""
+    On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
+    and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
+    duration_ms, card_last4) are ignored and never stored."""
     data = card.data
     if data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
@@ -3010,6 +3146,11 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
         total = checkout_total_minor(data.get("total"), s.row.get("currency"))
+        if total is None and str(s.row.get("currency") or "").upper() == "USD":
+            # S1's flat total (checkout_amounts, rule 2), the shape the confirm card is already read in: a bare
+            # two-decimal "21.98" WITH the answer's own `currency` "USD". A bare amount with no currency stays
+            # unverified.
+            total = checkout_amounts.stated_usd_total_minor(data.get("total"), data.get("currency"))
         approved = s.row.get("quoted_total_minor")
         if data.get("currency") is not None and str(data.get("currency")).strip().upper() != str(
                 s.row.get("currency") or "").upper():
@@ -3018,22 +3159,29 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
             # "$250.00 CAD"), a bare "250.00", or $0.00 (on a positive ceiling more likely a misread than a
-            # free order): the ceiling cannot be checked. Held for a human.
+            # free order): the ceiling cannot be checked. Held for a human. The SHAPE of what was sent is logged
+            # (digits masked, never the amount), so the next unread spelling can be added from a measurement.
+            logger.warning("a2a_rail_worker: checkout total unverified purchase=%s total_type=%s total_shape=%s "
+                           "currency_type=%s currency_shape=%s", s.id, type(data.get("total")).__name__,
+                           value_shape(data.get("total")), type(data.get("currency")).__name__,
+                           value_shape(data.get("currency")))
             return await _checkout_hold(s, CHECKOUT_TOTAL_UNVERIFIED)
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
+        parts = checkout_result_parts(data, total, s.row.get("currency"))
+        kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 merchant_order_id=None if withheld is not None else order_id, final_total_minor=total,
-                last_error_code=code)
+                last_error_code=code, **kept)
         except ValueError:
             # An order reference we will not store. The order is in: completed, without it, and said so.
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
-                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID)
+                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
         return await _settled(s, moved, "completed")
     if status in _CHECKOUT_NOT_SUBMITTED:
         if data.get("success") is not False:

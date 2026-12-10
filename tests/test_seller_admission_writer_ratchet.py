@@ -128,6 +128,7 @@ BASELINE: Dict[str, FrozenSet[str]] = {
         "services/pdp_matcher/runner.py",
         "services/reap_price_writeback.py",
         "services/seed_data_writer.py",
+        "services/seller_admission/backmark.py",  # ADR-033 P3: sets and clears the exclusion mark only
     }),
     "catalog_offers": frozenset({
         "jobs/sandbox_catalog_copy.py",  # dynamic
@@ -165,6 +166,7 @@ BASELINE: Dict[str, FrozenSet[str]] = {
         "services/reap_price_writeback.py",
         "services/retailer_ingest/fold_retire_revert.py",
         "services/retailer_ingest/shopify_markets.py",
+        "services/seller_admission/backmark.py",  # ADR-033 P3: sets and clears the exclusion mark only
     }),
     "catalog_products": frozenset({
         "jobs/pdp_scope_backfill_cron.py",
@@ -233,6 +235,7 @@ BASELINE: Dict[str, FrozenSet[str]] = {
         "services/index_graduation_ladder.py",
         "services/pdp_identity_recovery.py",
         "services/pdp_renderability_store.py",
+        "services/seller_admission/backmark.py",  # ADR-033 P3: sets and clears the exclusion mark only
         "services/shopify_products_sync.py",
     }),
 }

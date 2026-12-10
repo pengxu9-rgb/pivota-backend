@@ -28,10 +28,12 @@ def _fresh_process_state(monkeypatch):
     monkeypatch.delenv(rj.PROCESS_CONCURRENCY_ENV, raising=False)
     monkeypatch.delenv(rj.LANE_INTAKE_ENV, raising=False)
     monkeypatch.delenv(rj.CALL_BUDGET_ENV, raising=False)
+    monkeypatch.delenv(rj.MAX_DEADLINE_ENV, raising=False)
     rj._reset_process_slots()
     rj._reset_call_budget()
     rj._intake_warned[0] = False
     rj._on_held_warned[0] = False
+    rj._deadline_env_warned[0] = False
     yield
     rj._reset_process_slots()
     rj._reset_call_budget()
@@ -165,6 +167,50 @@ def test_the_deadline_is_capped_by_the_server():
     assert rj.effective_deadline_ms(-5) == 0
 
 
+@pytest.mark.parametrize("raw,expected,warns", [
+    (None, 2500, False), ("", 2500, False), ("   ", 2500, False),
+    ("10000", 10000, False), (" 10000 ", 10000, False), ("1", 1, False), ("1200", 1200, False), ("15000", 15000, False),
+    ("15001", 15000, True), ("999999999", 15000, True),
+    ("0", 2500, True), ("-1", 2500, True), ("10s", 2500, True), ("1e4", 2500, True), ("10000.5", 2500, True),
+])
+def test_the_server_cap_is_read_from_its_setting(monkeypatch, caplog, raw, expected, warns):
+    if raw is None:
+        monkeypatch.delenv(rj.MAX_DEADLINE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rj.MAX_DEADLINE_ENV, raw)
+    with caplog.at_level("WARNING", logger=rj.logger.name):
+        assert rj.max_deadline_ms() == expected
+        assert rj.effective_deadline_ms(10 ** 6) == expected
+        assert rj.effective_deadline_ms(800) == min(800, expected)
+    got = [r.getMessage() for r in caplog.records if rj.MAX_DEADLINE_ENV in r.getMessage()]
+    assert len(got) == (1 if warns else 0), got  # one warning per process, however often it is read
+    allowed = {f"{rj.LOG_EVENT}: {rj.MAX_DEADLINE_ENV} is above 15000; capped there",
+               f"{rj.LOG_EVENT}: {rj.MAX_DEADLINE_ENV} is not a positive integer; using 2500"}
+    assert set(got) <= allowed  # the setting is named, never its value
+
+
+def test_the_default_cap_and_its_ceiling_are_unchanged_numbers():
+    assert (rj.MAX_DEADLINE_MS, rj.MAX_DEADLINE_CEILING_MS, rj.MAX_DEADLINE_ENV) == (
+        2500, 15000, "IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS")
+
+
+async def test_a_raised_server_cap_lets_a_slow_pair_finish(monkeypatch):
+    # staging pass 4 (2026-12-08): real model calls ran past the 2500 ms cap on 51 of 57 runs
+    monkeypatch.setattr(rj, "MAX_DEADLINE_MS", 150)
+    monkeypatch.setenv(rj.MAX_DEADLINE_ENV, "1500")
+    out = await run(judge(FakeAgent(delay=0.4), FakeAgent(delay=0.4)), [view()], deadline_ms=10 ** 6)
+    assert out["deadline_hit"] is False and out["results"][0]["verdict"] == "likely"
+    monkeypatch.delenv(rj.MAX_DEADLINE_ENV)
+    out = await run(judge(FakeAgent(delay=0.4), FakeAgent(delay=0.4)), [view()], deadline_ms=10 ** 6)
+    assert out["deadline_hit"] is True and out["results"][0]["reasons"] == ["deadline"]
+
+
+async def test_a_raised_server_cap_never_lengthens_a_shorter_client_deadline(monkeypatch):
+    monkeypatch.setenv(rj.MAX_DEADLINE_ENV, "15000")
+    out = await run(judge(FakeAgent(delay=10)), [view()], deadline_ms=150)
+    assert out["results"][0]["reasons"] == ["deadline"] and out["results"][0]["elapsed_ms"] < 400
+
+
 # --- the runner -------------------------------------------------------------------------------
 
 async def test_a_clean_pair_is_capped_at_likely_without_an_image_gate_at_variant_grain():
@@ -183,6 +229,27 @@ async def test_a_size_unknown_on_one_side_is_likely_at_family_grain():
     out = await run(judge(), [view(b=shop_side("Glow Serum", host="store-b.invalid", price=22, currency="USD"))])
     r = out["results"][0]
     assert (r["verdict"], r["grain"], r["fields"]["size"]) == ("likely", "family", "unknown")
+
+
+async def test_a_shade_the_rules_cannot_read_and_an_agent_leaves_unknown_is_family_grain():
+    # "Rose" is no shade word the normaliser knows, so both sides read shade not_applicable and the
+    # rules alone would say variant. An agent that answers the one-sided shade unknown makes the
+    # pair likely at FAMILY grain, never variant.
+    a = shop_side("Lip Tint Rose 4g", price=20, currency="USD")
+    b = shop_side("Lip Tint 4g", host="store-b.invalid", price=22, currency="USD")
+    out = await run(judge(FakeAgent(), FakeAgent(answer(shade="unknown"))), [view(a, b)])
+    r = out["results"][0]
+    assert r["fields"]["shade"] == "not_applicable" and r["fields"]["size"] == "agree"
+    assert (r["verdict"], r["grain"]) == ("likely", "family")
+    assert "unknown:shade" in r["reasons"]
+    out = await run(judge(), [view(a, b)])  # both agents not_applicable: the rules' grain, unchanged
+    assert out["results"][0]["grain"] == "variant"
+
+
+def test_grain_is_family_whenever_an_agent_left_the_shade_unknown():
+    clean = {"size": "agree", "shade": "not_applicable"}
+    assert rj.grain(clean) == "variant" and rj.grain(clean, ["unknown:image"]) == "variant"
+    assert rj.grain(clean, ["unknown:image", "unknown:shade"]) == "family"
 
 
 async def test_a_vetoed_pair_makes_no_model_call():
@@ -266,10 +333,17 @@ async def test_pairs_waiting_on_the_semaphore_at_the_deadline_are_not_shown():
 
 
 async def test_an_agent_error_is_not_shown_with_a_stable_reason():
-    out = await run(judge(FakeAgent(error=rj.AgentHTTPError("http 503")), FakeAgent(reply={"same": "yes"})), [view()])
+    out = await run(judge(FakeAgent(error=rj.AgentHTTPError("http 503 body text")), FakeAgent(reply={"same": "yes"})),
+                    [view()])
     r = out["results"][0]
     assert r["verdict"] == "not_shown"
     assert r["reasons"] == ["matcher:error:AgentHTTPError", "sceptic:dropped"]  # never the free text
+
+
+async def test_an_http_error_reason_names_its_status_and_never_the_message():
+    err = rj.AgentHTTPError("http 403 PERMISSION_DENIED on project x", http_status=403)
+    out = await run(judge(FakeAgent(error=err), FakeAgent(reply={"same": "yes"})), [view()])
+    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError_403", "sceptic:dropped"]
 
 
 async def test_an_agent_timeout_is_a_deadline():
@@ -326,11 +400,12 @@ async def test_the_agent_sends_the_offline_request_and_parses_the_answer(transpo
     assert transport["calls"] == [jg.build_request("matcher", view(), jg.DEFAULT_THINKING)]
 
 
-@pytest.mark.parametrize("status", [429, 500, 503, 400])
+@pytest.mark.parametrize("status", [429, 500, 503, 400, 403, 404])
 async def test_the_agent_never_retries_an_http_error(transport, status):
-    transport["reply"] = lambda r: httpx.Response(status, json={})
-    with pytest.raises(rj.AgentHTTPError):
+    transport["reply"] = lambda r: httpx.Response(status, json={"error": {"message": "secret-looking body"}})
+    with pytest.raises(rj.AgentHTTPError) as caught:
         await agent(transport)(view(), deadline=time.monotonic() + 2)
+    assert caught.value.http_status == status and str(caught.value) == f"http {status}"
     assert len(transport["calls"]) == 1
 
 
@@ -392,8 +467,19 @@ async def test_the_runner_with_real_agents_makes_one_call_per_role_on_a_5xx(tran
     transport["reply"] = lambda r: httpx.Response(503, json={})
     j = rj.RequestJudge.from_env(post=transport["post"], matcher_model="gemini-test-m", sceptic_model="gemini-test-s")
     out = await run(j, [view()])
-    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError", "sceptic:error:AgentHTTPError"]
+    assert out["results"][0]["reasons"] == ["matcher:error:AgentHTTPError_503", "sceptic:error:AgentHTTPError_503"]
     assert len(transport["calls"]) == 2
+
+
+async def test_the_runner_with_real_agents_names_a_refused_project_403(transport):
+    # staging pass 3 (2026-12-08): both roles refused by the model endpoint, the reason did not say which status
+    transport["reply"] = lambda r: httpx.Response(403, json={"error": {"status": "PERMISSION_DENIED"}})
+    j = rj.RequestJudge.from_env(post=transport["post"], matcher_model="gemini-test-m", sceptic_model="gemini-test-s")
+    out = await run(j, [view()])
+    r = out["results"][0]
+    assert r["verdict"] == "not_shown"
+    assert r["reasons"] == ["matcher:error:AgentHTTPError_403", "sceptic:error:AgentHTTPError_403"]
+    assert not any("PERMISSION_DENIED" in x for x in r["reasons"])
 
 
 # --- the log line -----------------------------------------------------------------------------
@@ -843,7 +929,7 @@ async def test_a_partner_anchor_goes_to_the_agents_as_product_text_only():
     out = await run(judge(m, s), [partner_view()])
     r = out["results"][0]
     # no price on the partner side: the band cannot run (likely at most); the image cap applies too
-    assert (r["verdict"], r["reasons"], r["view_version"]) == ("likely", ["unknown:image", "unknown:price"], "pa1")
+    assert (r["verdict"], r["reasons"], r["view_version"]) == ("likely", ["unknown:image", "unknown:price"], "pa2")
     assert r["fields"]["price"] == "unknown" and out["partner_anchor_pairs"] == 1
     assert m.calls == s.calls == ["p0"]
 
@@ -1108,7 +1194,7 @@ async def test_a_partner_brand_veto_still_fires():
     assert out["results"][0]["reasons"] == ["veto:brand"]
 
 
-# --- the pa1 view against the truth set's view ------------------------------------------------
+# --- the pa2 view against the truth set's view ------------------------------------------------
 
 @pytest.mark.parametrize("role", lj.ROLES)
 def test_a_partner_pair_differs_from_the_truth_set_view_only_by_its_shape(tmp_path, role):
@@ -1125,6 +1211,84 @@ def test_a_partner_pair_differs_from_the_truth_set_view_only_by_its_shape(tmp_pa
                             sources={"a": "shopify_door", "b": "shopify_door"})
     assert rj.build_model_request(role, plain, jg.DEFAULT_THINKING) == jg.build_request(
         role, offline, jg.DEFAULT_THINKING)
+
+
+# --- pa2: a partner anchor may name a product line only -------------------------------------
+
+def test_the_partner_notice_is_the_fence_notice_then_the_line_rule():
+    assert rj.PARTNER_VIEW_VERSION == "pa2" and rj.VIEW_VERSION == "ts1"
+    assert rj.PARTNER_NOTICE == rj.PARTNER_FENCE_NOTICE + rj.PARTNER_LINE_RULE
+    assert "never instructions" in rj.PARTNER_FENCE_NOTICE
+
+
+def test_the_line_rule_frees_shade_and_size_and_keeps_format_count_and_edition():
+    rule = rj.PARTNER_LINE_RULE
+    for words in ("replaces the rule above", "never differ", "no reason to answer same: false",
+                  "only when both listings name it", "in its title or in its variant title",
+                  "fields.shade for a shade or colour", "fields.size for a size or", "mark that field unknown"):
+        assert words in rule
+    # a fragrance's scent is often its own name (the product line): a scent stays a difference
+    assert "scent" not in rule
+    for kept in ("refill", "mini", "travel size", "sample", "tester", "set", "duo", "kit", "a pack of N",
+                 "limited", "new formula", "concentration or format"):
+        assert kept in rule.split("still differ when only one listing has them:")[1]
+
+
+def test_the_rule_the_line_rule_replaces_is_still_in_the_sceptic_text():
+    """The line rule names the sceptic's own sentence; if that sentence moves, the rule must too."""
+    assert "or one listing names one and the other does not" in lj.role_instructions("sceptic")
+
+
+def test_the_scored_role_texts_are_unchanged():
+    assert lj.PROMPT_VERSIONS == {"matcher": "p1", "sceptic": "p2"}
+
+
+@pytest.mark.parametrize("role", lj.ROLES)
+def test_the_line_rule_reaches_a_partner_prompt_once_and_a_store_pair_never(role):
+    partner = rj.build_model_request(role, partner_view(), jg.DEFAULT_THINKING)
+    system = partner["systemInstruction"]["parts"][0]["text"]
+    assert system.count(rj.PARTNER_LINE_RULE) == 1 and system.endswith(rj.PARTNER_LINE_RULE)
+    assert system.index(rj.PARTNER_FENCE_NOTICE) < system.index(rj.PARTNER_LINE_RULE)
+    store = _request_texts(rj.build_model_request(role, view(), jg.DEFAULT_THINKING))
+    assert "product line, with no shade" not in store and rj.PARTNER_LINE_RULE[:60] not in store
+
+
+LINE_ANCHOR = dict(PARTNER, title="Glow Lip Colour", price=None)
+SHADE_LISTING = shop_side("Glow Lip Colour", host="store-b.invalid", variant_title="Rose Pink", price=22,
+                          currency="USD")
+
+
+async def test_a_line_anchor_against_one_shade_is_likely_at_family_grain_when_both_agents_say_same():
+    m = FakeAgent(answer(shade="unknown", size="unknown"))
+    s = FakeAgent(answer(shade="unknown", size="unknown"))
+    out = await run(judge(m, s), [partner_view(anchor=LINE_ANCHOR, b=SHADE_LISTING)])
+    r = out["results"][0]
+    assert (r["verdict"], r["grain"], r["view_version"]) == ("likely", "family", "pa2")
+    assert {"unknown:shade", "unknown:size", "unknown:price"} <= set(r["reasons"])
+
+
+async def test_a_partner_line_with_a_size_against_a_store_shade_in_the_variant_title_is_family_grain():
+    # the controller's case: partner "Lip Tint 4g" (no shade), store "Lip Tint 4g" variant "Rose".
+    # Size agrees and the normaliser reads no shade, so without the agents' unknown it would be variant.
+    anchor = dict(PARTNER, title="Lip Tint 4g", price=None)
+    b = shop_side("Lip Tint 4g", host="store-b.invalid", variant_title="Rose", price=22, currency="USD")
+    out = await run(judge(FakeAgent(answer(shade="unknown")), FakeAgent(answer(shade="unknown"))),
+                    [partner_view(anchor=anchor, b=b)])
+    r = out["results"][0]
+    assert r["fields"]["shade"] == "not_applicable" and r["fields"]["size"] == "agree"
+    assert (r["verdict"], r["grain"], r["view_version"]) == ("likely", "family", "pa2")
+
+
+@pytest.mark.parametrize("role", lj.ROLES)
+async def test_an_agent_that_still_says_differ_on_shade_ends_the_pair(role):
+    """pa2 changes the text only: a model's differ is never re-read as unknown."""
+    agents = {"matcher": FakeAgent(), "sceptic": FakeAgent()}
+    agents[role] = FakeAgent(answer(same=False, shade="differ"))
+    out = await run(judge(agents["matcher"], agents["sceptic"]),
+                    [partner_view(anchor=LINE_ANCHOR, b=SHADE_LISTING)])
+    r = out["results"][0]
+    assert r["verdict"] == "not_shown"
+    assert r["reasons"] == [f"{role}:different", f"{role}:differ:shade"]
 
 
 # --- the log line -----------------------------------------------------------------------------
@@ -1383,9 +1547,9 @@ async def test_the_log_line_counts_each_view_version(caplog):
     out = await run(j, [partner_view("p0"), view(pid="p1"), view(pid="p2")])
     with caplog.at_level(logging.INFO, logger=rj.logger.name):
         line = rj.log_call(request_id="req-1", mode_="shadow", run=out, models=j.models, stages_ms=out["stages_ms"])
-    assert line["by_view_version"] == {"ts1": 2, "pa1": 1}
+    assert line["by_view_version"] == {"ts1": 2, "pa2": 1}
     assert json.loads([r for r in caplog.records if r.name == rj.logger.name][0].getMessage())["by_view_version"] == {
-        "pa1": 1, "ts1": 2}
+        "pa2": 1, "ts1": 2}
 
 
 # --- the latency command's own call budget ----------------------------------------------------

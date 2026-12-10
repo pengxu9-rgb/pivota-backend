@@ -5,7 +5,8 @@ Prints a summary line and then the literal line `GATE_OPEN` (exit 0) only when A
 
   - pivota-pg CPU utilization is below 0.20 at every point of the last 5 minutes (Cloud Monitoring), with at
     least 3 finite points spanning at least 2 minutes, no executionErrors, and every page read;
-  - no Cloud Run job execution is running, except jobs on the reviewed NON_DB_JOBS list (empty). Read three
+  - no Cloud Run job execution is running, except jobs on the reviewed NON_DB_JOBS list, and only while the jobs
+    list shows such a job with its reviewed service account and no route to pivota-pg (non_db_job). Read three
     ways: every job's latest execution, ALL executions (no --limit), and per job for relgraph-sync and
     retailer-ingest-drain. The jobs list must contain those two, and the execution list must not be empty;
   - a running execution older than 60 s (or with no readable start) closes at once; a shorter one (a minute
@@ -53,9 +54,21 @@ TIMEOUT_SECONDS = 30
 DEADLINE_SECONDS = 300
 # Jobs that always exist in pivota-prod and are checked execution by execution, as the original gate did.
 REQUIRED_JOBS = ("relgraph-sync", "retailer-ingest-drain")
-# EVERY Cloud Run job counts as a database job unless it is listed here, by exact name, with a reviewed reason.
-# A new or unknown job therefore closes the gate. Entries need evidence that the job cannot reach pivota-pg.
-NON_DB_JOBS: dict[str, str] = {}
+# EVERY Cloud Run job counts as a database job unless it is listed here, by exact name, with a reviewed reason and
+# the service account it was reviewed with. A new or unknown job therefore closes the gate. Entries need evidence
+# that the job cannot reach pivota-pg. pivota-pg has no public IP, so a job reaches it only through a Cloud SQL
+# instance or a VPC route. An entry holds only while the jobs list shows that job with the reviewed service account
+# and none of DB_ROUTE_ANNOTATIONS on its template (non_db_job); otherwise its running executions close the gate.
+NON_DB_JOBS: dict[str, dict[str, str]] = {
+    "pot-ebay-deletion-worker": {
+        "service_account": "sa-pot-ebay-worker@pivota-prod.iam.gserviceaccount.com",
+        "reason": ("reviewed 2026-12-08: a 3-minute cron that reads and writes Firestore and Cloud Storage only; no "
+                   "Cloud SQL instance and no VPC route on the job; its account holds one Firestore role and no "
+                   "access to the database URL secret"),
+    },
+}
+DB_ROUTE_ANNOTATIONS = ("run.googleapis.com/cloudsql-instances", "run.googleapis.com/vpc-access-connector",
+                        "run.googleapis.com/vpc-access-egress", "run.googleapis.com/network-interfaces")
 SHORT_RUN = timedelta(seconds=60)
 RUNNING_RETRIES = 3
 RUNNING_RETRY_SECONDS = 25
@@ -191,6 +204,21 @@ def execution_finished(execution: dict) -> bool:
             and all(type(n) is int for n in ended) and sum(ended) >= tasks)
 
 
+def non_db_job(name: str, jobs: dict) -> bool:
+    """True only for a NON_DB_JOBS entry whose job the jobs list shows with the reviewed service account and no
+    Cloud SQL instance or VPC route on its template. Missing, unreadable or changed: False (a database job)."""
+    entry = NON_DB_JOBS.get(name)
+    job = jobs.get(name)
+    if not isinstance(entry, dict) or not isinstance(job, dict):
+        return False
+    template = (job.get("spec") or {}).get("template") or {}
+    annotations = (template.get("metadata") or {}).get("annotations", {})
+    if not isinstance(annotations, dict) or any(key in annotations for key in DB_ROUTE_ANNOTATIONS):
+        return False
+    task = ((template.get("spec") or {}).get("template") or {}).get("spec") or {}
+    return bool(entry.get("service_account")) and task.get("serviceAccountName") == entry["service_account"]
+
+
 def running_executions(executions: list, jobs: dict, per_job: dict,
                        seen: dict | None = None) -> list[tuple[str, datetime | None, datetime | None]]:
     """(job name, start time, start of the read that saw it running) of every running execution, from the three
@@ -226,7 +254,7 @@ def running_executions(executions: list, jobs: dict, per_job: dict,
         if not name:
             raise GateClosed("running execution without a job label")
         running.append((name, parse_time(status.get("startTime") or metadata.get("creationTimestamp")), seen_at))
-    return [(name, started, seen_at) for name, started, seen_at in running if name not in NON_DB_JOBS]
+    return [(name, started, seen_at) for name, started, seen_at in running if not non_db_job(name, jobs)]
 
 
 def evaluate(now: datetime, *, pages: list[dict], executions: list, jobs: dict, per_job: dict,

@@ -161,6 +161,11 @@ BLOCKER_DETAIL_MARKER = "no quality snapshot found"
 BLOCKER_DETAIL_EXPR = ("CASE WHEN pg_catalog.strpos(blocker_detail, '%s') > 0 THEN '%s' END"
                        % (BLOCKER_DETAIL_MARKER, BLOCKER_DETAIL_MARKER))
 
+#: Migration 307's exclusion mark (ADR-033 phase 1 P3). It references seller_admissions, which is not exported,
+#: so it is never copied: dropped from each of the three tables it is on (jobs/sandbox_catalog_columns.py says so
+#: beside them). A sandbox row is unmarked.
+EXCLUSION_MARK_COLUMN = "excluded_by_admission_id"
+
 CATALOG_TABLES: Tuple[TableSpec, ...] = (
     # --- the catalog itself ---------------------------------------------------------------
     TableSpec("catalog_merchants", "sellers: name, platform, indexable flag; search joins it on every lane"),
@@ -171,9 +176,10 @@ CATALOG_TABLES: Tuple[TableSpec, ...] = (
               # whose recall_doc IS NULL), name_norm and own_name_norm (prod-only columns, no migration
               # declares them; a BEFORE INSERT trigger in the dumped schema re-stamps both on every
               # insert from title, product_type and product_payload).
-              drop=("recall_doc", "name_norm", "own_name_norm")),
+              drop=("recall_doc", "name_norm", "own_name_norm", EXCLUSION_MARK_COLUMN)),
     TableSpec("catalog_skus", "variants: options, GTINs; get_product and the Reap quote read them"),
-    TableSpec("catalog_offers", "offers: price, currency, stock per seller; get_offers and the Reap quote"),
+    TableSpec("catalog_offers", "offers: price, currency, stock per seller; get_offers and the Reap quote",
+              drop=(EXCLUSION_MARK_COLUMN,)),
     TableSpec("catalog_payment_incentives", "payment-method incentives shown on offers",
               allow_risky={"card_network": "the card scheme an incentive applies to (visa, ...), not a card"}),
     TableSpec("catalog_offer_incentive_links", "which incentive applies to which offer"),
@@ -189,7 +195,7 @@ CATALOG_TABLES: Tuple[TableSpec, ...] = (
               # search_text: the seed's search projection, lower()ed seed_data fields that include
               # values under keys the JSON scrub redacts (ingredient_tokens, alias_tokens); the
               # dumped schema's trigger re-stamps it on every insert from the scrubbed seed_data.
-              drop=("notes", "created_by_employee_id", "search_text")),
+              drop=("notes", "created_by_employee_id", "search_text", EXCLUSION_MARK_COLUMN)),
     TableSpec("products_cache", "the product cache search and get_product read"),
     TableSpec("product_group_members", "product grouping get_offers expands"),
     TableSpec("identity_resolution_proposals", "applied identity merges get_offers honours",
@@ -330,6 +336,8 @@ EXCLUDED_TABLES: Mapping[str, str] = {
 #: Checked when this module loads (a spec naming one cannot exist), by the export before it reads, and
 #: by the importer on the manifest.
 NEVER_COPY_TABLES = frozenset({
+    # Production's links from portal apps to sandbox agents (migration 313): which developer was given which agent.
+    "sandbox_agent_links",
     "agents", "api_keys", "agent_api_keys", "agent_identity_issuers", "agent_oauth_clients",
     "agent_issued_cards", "ap2_trusted_issuers", "orders", "order_events", "buyer_identity_links",
     "shop_users", "shop_user_memberships", "shop_login_otps", "reap_agentic_buyer_refs",
