@@ -34,7 +34,11 @@ returned: `card_method_id = payment_method_id` on an A2A row answers only 0/1 (i
 paying card's, the report's guard).
 
 HELD ORDERS are read across ALL time, not the page's window: a row held 35 days ago is still a person's job.
-The block reads the newest HELD_CAP open rows per rail and says `held_truncated` when there were more.
+Their own statements (_A2A_HELD_SQL, _REAP_HELD_SQL) name the OPEN states positively, so the ledgers'
+(state, next_poll_at) index serves them. They read the newest HELD_CAP OPEN rows per rail (held is a rule on an
+open row, applied in Python for A2A), and `held_sources[rail]` says, per rail, whether that read worked and
+whether there were more open rows than it read. A held read that fails never marks the rail's orders
+unavailable, and never hides the rail's windowed rows.
 
 TEXT IN. A search, a cursor id or an order id with a NUL, a control character or a lone surrogate is refused
 (ValueError, the route's 400) before any read: Postgres refuses NUL in text, which would otherwise read as
@@ -92,10 +96,12 @@ _NETWORK_FILTER = {"vic": "visa", "agent_pay": "mastercard"}
 PSP_PAID = "paid"
 #: The cursor bound of a one-order read (no window, no cursor).
 _FAR_FUTURE = datetime(3000, 1, 1, tzinfo=timezone.utc)
-#: The held block's lower bound: all time.
-_FAR_PAST = datetime(1970, 1, 1, tzinfo=timezone.utc)
-#: What str.strip() takes off an agent id (utils.agent_identity.caller_identity), as btrim's characters.
-_WS = " \t\n\v\f\r"
+#: Exactly what str.strip() takes off an agent id (utils.agent_identity.caller_identity), as btrim's characters.
+_WS = "".join(chr(code) for code in range(0x110000) if chr(code).isspace())
+#: The open (non-terminal) states of each ledger, by its CHECK constraint (migrations 268 and 224; tests hold
+#: them equal to the constraint minus report.TERMINAL_STATES).
+A2A_OPEN_STATES = ("opened", "needs_payment_method", "quoting", "awaiting_authorization", "paying")
+REAP_OPEN_STATES = ("resolving", "needs_enrollment", "quoting", "awaiting_approval", "processing")
 
 
 def _agent_match(alias: str) -> str:
@@ -112,7 +118,7 @@ def _agent_match(alias: str) -> str:
 # orders ids the way the Python merge does.
 #
 # Shared parameters: since/until (the window), ts/tie_mode/tie_id (the cursor: tie_mode 1 keeps every row at
-# `ts`, 0 keeps those with a smaller id, 2 keeps none), q/q_like/q_agents (the search), only_open,
+# `ts`, 0 keeps those with a smaller id, 2 keeps none), q/q_like/q_agents/ws/agent_prefix (the search),
 # max_rows.
 
 _A2A_LIST_SQL = """
@@ -136,8 +142,6 @@ _A2A_LIST_SQL = """
             OR (lower(trim(COALESCE(r.card_network, ''))) = CAST(:network AS TEXT)
                 AND r.card_method_id IS NOT NULL AND r.card_method_id = r.payment_method_id))
        AND (CAST(:only_completed AS INTEGER) = 0 OR r.state = 'completed')
-       AND (CAST(:only_open AS INTEGER) = 0
-            OR r.state NOT IN ('completed', 'failed', 'refused', 'expired'))
        AND (CAST(:q AS TEXT) = ''
             OR r.id ILIKE :q_like ESCAPE '!' OR r.merchant_domain ILIKE :q_like ESCAPE '!'
             OR r.agent_id ILIKE :q_like ESCAPE '!' OR r.merchant_order_id ILIKE :q_like ESCAPE '!'
@@ -170,8 +174,6 @@ _REAP_LIST_SQL = """
             OR (r.created_at = :ts AND CAST(:tie_mode AS INTEGER) = 1)
             OR (r.created_at = :ts AND CAST(:tie_mode AS INTEGER) = 0 AND r.id COLLATE "C" < :tie_id))
        AND (CAST(:only_completed AS INTEGER) = 0 OR r.state = 'completed')
-       AND (CAST(:only_open AS INTEGER) = 0
-            OR r.state NOT IN ('completed', 'failed', 'refused', 'expired'))
        AND (CAST(:q AS TEXT) = ''
             OR r.id ILIKE :q_like ESCAPE '!' OR r.merchant_domain ILIKE :q_like ESCAPE '!'
             OR r.agent_id ILIKE :q_like ESCAPE '!' OR r.reap_order_id ILIKE :q_like ESCAPE '!'
@@ -179,6 +181,35 @@ _REAP_LIST_SQL = """
      ORDER BY r.created_at DESC, r.id COLLATE "C" DESC
      LIMIT :max_rows
 """.replace("{AGENT_MATCH_R}", _agent_match("r"))
+
+def _derive(sql: str, cuts: Iterable[Tuple[str, str]]) -> str:
+    """`sql` with each `old` (present exactly once) replaced by `new`: one statement's text made from another's,
+    so the two cannot drift. Fails at import if the text moved."""
+    for old, new in cuts:
+        if sql.count(old) != 1:
+            raise RuntimeError(f"employee_orders: cannot derive a statement, {old[:40]!r} moved")
+        sql = sql.replace(old, new)
+    return sql
+
+
+_WINDOW_LINE = "     WHERE r.created_at >= :since AND r.created_at < :until\n"
+_CURSOR_LINES = """       AND (r.created_at < :ts
+            OR (r.created_at = :ts AND CAST(:tie_mode AS INTEGER) = 1)
+            OR (r.created_at = :ts AND CAST(:tie_mode AS INTEGER) = 0 AND r.id COLLATE "C" < :tie_id))
+"""
+_ONLY_COMPLETED_LINE = "       AND (CAST(:only_completed AS INTEGER) = 0 OR r.state = 'completed')\n"
+
+
+def _open_states(states: Tuple[str, ...]) -> str:
+    return "     WHERE r.state IN (" + ", ".join(f"'{state}'" for state in states) + ")\n"
+
+
+#: The held block's reads: every OPEN row of the rail, any age, newest first, with the page's search and (A2A)
+#: network filter. No window, no cursor.
+_A2A_HELD_SQL = _derive(_A2A_LIST_SQL, [(_WINDOW_LINE, _open_states(A2A_OPEN_STATES)), (_CURSOR_LINES, ""),
+                                        (_ONLY_COMPLETED_LINE, "")])
+_REAP_HELD_SQL = _derive(_REAP_LIST_SQL, [(_WINDOW_LINE, _open_states(REAP_OPEN_STATES)), (_CURSOR_LINES, ""),
+                                          (_ONLY_COMPLETED_LINE, "")])
 
 #: The hand-off, its referral click and its newest converted edge, by the report's own join (the column names
 #: are the ones agent_activity_report.handoff_status reads). Unlike the report, test hand-offs are READ, and
@@ -343,6 +374,10 @@ _AGENT_NAME_SQL = """
      LIMIT 2
 """
 
+#: The one-order read and the audit read of each source: the only statements build_detail passes to _one.
+_ONE_SQL = {"a2a": _A2A_ONE_SQL, "reap": _REAP_ONE_SQL, "ucp": _UCP_ONE_SQL, "integrated_psp": _PSP_ONE_SQL}
+_AUDIT_SQL = {"a2a": _A2A_AUDIT_SQL, "reap": _REAP_AUDIT_SQL}
+
 # ── the answer's keys: an allowlist (tests hold every builder's output to exactly these) ─────────
 
 _ROW_COMMON = ("id", "source", "rail", "state", "state_detail", "store", "store_order_id", "product", "agent",
@@ -354,7 +389,6 @@ ROW_KEYS = {
     "integrated_psp": frozenset(_ROW_COMMON + ("refunded_minor", "legacy")),
 }
 AGENT_KEYS = frozenset({"id", "name", "internal"})
-CONFIRMED_BY_KEYS = frozenset({"kind", "audited", "operator", "psp"})
 _RAIL_FACTS = ("variant", "quantity", "our_price_minor", "quoted_total_minor", "final_total_minor",
                "shipping_minor", "tax_minor", "error_code", "refusal_reason")
 FACT_KEYS = {
@@ -365,6 +399,16 @@ FACT_KEYS = {
                                  "subtotal_minor", "shipping_minor", "tax_minor"}),
 }
 STEP_KEYS = frozenset({"at", "text", "source", "tone"})
+CONFIRMED_BY_KEYS = {"psp": frozenset({"kind", "audited", "operator", "psp"})}
+CONFIRMED_BY_DEFAULT_KEYS = frozenset({"kind", "audited", "operator"})
+LIST_KEYS = frozenset({"window", "generated_at", "filters", "sources", "sources_unavailable", "names",
+                       "rail_refunds", "held", "held_scope", "held_truncated", "held_sources", "rows",
+                       "next_cursor"})
+WINDOW_KEYS = frozenset({"from", "to", "days"})
+FILTER_KEYS = frozenset({"rail", "status", "q"})
+SOURCE_META_KEYS = frozenset({"status", "label"})
+HELD_SOURCE_KEYS = frozenset({"status", "truncated"})
+DETAIL_KEYS = frozenset({"order", "facts", "timeline", "timeline_unavailable", "names"})
 
 # ── small rules ──────────────────────────────────────────────────────────────────────────────
 
@@ -687,15 +731,16 @@ async def _names() -> Tuple[str, Dict[str, Any]]:
     return status, _name_map(rows)
 
 
-async def _name_of(agent_id: Any) -> Dict[str, Any]:
-    """The one agent of a detail panel, by its caller_identity key; the internal key needs no read."""
+async def _name_of(agent_id: Any) -> Tuple[str, Dict[str, Any]]:
+    """(ok | unavailable | not_needed, names): the one agent of a detail panel, by its caller_identity key; no
+    agent and the internal key need no read."""
     from utils.agent_identity import is_internal_trusted_identity
 
     key = report.agent_key(agent_id)
     if key == report.NO_AGENT or is_internal_trusted_identity(key):
-        return {}
-    _status, rows = await _read(_AGENT_NAME_SQL, {"ws": _WS, "agent": key})
-    return _name_map(rows)
+        return "not_needed", {}
+    status, rows = await _read(_AGENT_NAME_SQL, {"ws": _WS, "agent": key})
+    return status, _name_map(rows)
 
 
 def _search_values(q: str, names: Mapping[str, Any]) -> Dict[str, Any]:
@@ -725,10 +770,17 @@ async def _read_source(source: str, values: Dict[str, Any], rail: str, status: s
     if source == "reap":
         return await _read(_REAP_LIST_SQL, {**values, "only_completed": flags["only_completed"]})
     if source == "ucp":
-        return await _read(_UCP_LIST_SQL, {k: v for k, v in values.items() if k != "only_open"} | {
-            "only_reported": flags["only_reported"], "only_refunded": flags["only_refunded"]})
-    return await _read(_PSP_LIST_SQL, {k: v for k, v in values.items() if k != "only_open"} | {
-        "only_paid": flags["only_paid"], "only_refunded": flags["only_refunded"]})
+        return await _read(_UCP_LIST_SQL, {**values, "only_reported": flags["only_reported"],
+                                           "only_refunded": flags["only_refunded"]})
+    return await _read(_PSP_LIST_SQL, {**values, "only_paid": flags["only_paid"],
+                                       "only_refunded": flags["only_refunded"]})
+
+
+async def _read_held(source: str, values: Dict[str, Any], rail: str) -> Tuple[str, List[Dict[str, Any]]]:
+    search = {k: values[k] for k in ("q", "q_like", "q_agents", "ws", "agent_prefix", "max_rows")}
+    if source == "a2a":
+        return await _read(_A2A_HELD_SQL, {**search, "network": _NETWORK_FILTER.get(rail, "")})
+    return await _read(_REAP_HELD_SQL, search)
 
 
 def _to_row(source: str, raw: Mapping[str, Any], names: Mapping[str, Any], test_ids: frozenset) -> Dict[str, Any]:
@@ -760,17 +812,19 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
     source_status: Dict[str, str] = {s: "not_read" for s in SOURCES}
 
     held: List[Dict[str, Any]] = []
-    held_truncated = False
+    held_sources: Dict[str, Dict[str, Any]] = {s: {"status": "not_read", "truncated": False} for s in ("a2a", "reap")}
     if position is None and status in ("any", "held"):
-        # All time, not the window: an order held before the window is still a person's job.
-        all_time = {"since": _FAR_PAST, "until": _FAR_FUTURE, "ts": _FAR_FUTURE, "tie_mode": 2, "tie_id": ""}
+        # All time, not the window: an order held before the window is still a person's job. Its own status:
+        # a failed held read never marks the rail's orders unavailable.
         for source in (s for s in sources if s in ("a2a", "reap")):
-            got, raws = await _read_source(source, {**base, **all_time, "only_open": 1, "max_rows": HELD_CAP + 1},
-                                           rail, "any")
-            source_status[source] = got
-            if len(raws) > HELD_CAP:
-                held_truncated, raws = True, raws[:HELD_CAP]
-            held.extend(r for r in (_to_row(source, raw, names, test_ids) for raw in raws) if r["state"] == "held")
+            got, raws = await _read_held(source, {**base, "max_rows": HELD_CAP + 1}, rail)
+            cut = len(raws) > HELD_CAP
+            held_sources[source] = {"status": got, "truncated": cut}
+            if status == "held":
+                # The page is the held block: the rail answers for it.
+                source_status[source] = got
+            held.extend(r for r in (_to_row(source, raw, names, test_ids) for raw in raws[:HELD_CAP])
+                        if r["state"] == "held")
         held.sort(key=_row_key, reverse=True)
 
     rows: List[Dict[str, Any]] = []
@@ -778,10 +832,9 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
     if status != "held":
         merged: List[Dict[str, Any]] = []
         for source in sources:
-            values = {**base, **_cursor_values(source, position, window), "only_open": 0, "max_rows": limit + 1}
+            values = {**base, **_cursor_values(source, position, window), "max_rows": limit + 1}
             got, raws = await _read_source(source, values, rail, status)
-            if source_status[source] in ("not_read", "ok"):
-                source_status[source] = got
+            source_status[source] = got
             if len(raws) > limit:
                 more = True
             merged.extend(_to_row(source, raw, names, test_ids) for raw in raws)
@@ -805,7 +858,8 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
         "rail_refunds": "not_shown",
         "held": held,
         "held_scope": "all_time",
-        "held_truncated": held_truncated,
+        "held_truncated": any(h["truncated"] for h in held_sources.values()),
+        "held_sources": held_sources,
         "rows": rows,
         "next_cursor": next_cursor,
     }
@@ -901,18 +955,17 @@ async def build_detail(source: str, order_id: str) -> Optional[Dict[str, Any]]:
     missing: List[str] = []
 
     if source == "ucp":
-        sql, values = _UCP_ONE_SQL, {"id": order_id, "ts": _FAR_FUTURE,
-                                     "tie_mode": 2, "tie_id": "", "only_reported": 0, "only_refunded": 0,
-                                     **_search_values("", {}), "max_rows": 1}
+        values = {"id": order_id, "ts": _FAR_FUTURE, "tie_mode": 2, "tie_id": "", "only_reported": 0,
+                  "only_refunded": 0, **_search_values("", {}), "max_rows": 1}
     else:
-        sql = {"a2a": _A2A_ONE_SQL, "reap": _REAP_ONE_SQL, "integrated_psp": _PSP_ONE_SQL}[source]
         values = {"id": order_id}
-    got, raw = await _one(sql, values)
+    got, raw = await _one(_ONE_SQL[source], values)
     if got != "ok":
         raise LookupError(source)
     if raw is None:
         return None
-    row = _to_row(source, raw, await _name_of(raw.get("agent_id")), test_ids)
+    names_status, names = await _name_of(raw.get("agent_id"))
+    row = _to_row(source, raw, names, test_ids)
     facts: Dict[str, Any] = {}
 
     if source in ("a2a", "reap"):
@@ -924,7 +977,7 @@ async def build_detail(source: str, order_id: str) -> Optional[Dict[str, Any]]:
                 events = []
         audit = None
         if raw.get("audit_operator_ref"):
-            audit_status, audit = await _one(_A2A_AUDIT_SQL if source == "a2a" else _REAP_AUDIT_SQL, {"id": order_id})
+            audit_status, audit = await _one(_AUDIT_SQL[source], {"id": order_id})
             if audit_status != "ok":
                 missing.append("audit")
                 audit = None
@@ -968,4 +1021,5 @@ async def build_detail(source: str, order_id: str) -> Optional[Dict[str, Any]]:
             "shipping_minor": _major_to_minor(raw.get("shipping_fee"), raw.get("currency")),
             "tax_minor": _major_to_minor(raw.get("tax"), raw.get("currency")),
         }
-    return {"order": row, "facts": facts, "timeline": timeline, "timeline_unavailable": missing}
+    return {"order": row, "facts": facts, "timeline": timeline, "timeline_unavailable": missing,
+            "names": names_status}

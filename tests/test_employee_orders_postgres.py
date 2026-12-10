@@ -254,17 +254,33 @@ async def test_a_held_order_older_than_the_window_is_still_held_first(db):
         assert old not in _by_id(out["rows"]), "the list itself keeps to its window"
 
 
-async def test_more_open_rows_than_the_cap_says_the_held_block_is_cut(db, monkeypatch):
+async def test_more_open_rows_than_the_cap_says_that_rails_held_block_is_cut(db, monkeypatch):
     from services import employee_orders as orders
 
     first, second = await _a2a_held(), await _a2a_held()
     monkeypatch.setattr(orders, "HELD_CAP", 1)
     out = await orders.build_list(_window(), status="held")
     assert out["held_truncated"] is True and len(out["held"]) == 1
+    assert out["held_sources"] == {"a2a": {"status": "ok", "truncated": True},
+                                   "reap": {"status": "ok", "truncated": False}}, "per rail, open rows counted"
     assert out["held"][0]["id"] in {first, second}
     monkeypatch.setattr(orders, "HELD_CAP", 2)
     out = await orders.build_list(_window(), status="held")
     assert out["held_truncated"] is False and {r["id"] for r in out["held"]} == {first, second}
+
+
+async def test_a_failed_held_read_is_its_own_status_and_never_hides_the_rails_orders(db, monkeypatch):
+    from services import employee_orders as orders
+
+    ids = await _every_rail(db)
+    monkeypatch.setattr(orders, "_A2A_HELD_SQL", "SELECT no_such_column FROM a2a_rail_purchases r LIMIT :max_rows")
+    out = await orders.build_list(_window())
+    assert out["held_sources"]["a2a"] == {"status": "unavailable", "truncated": False}
+    assert out["held_sources"]["reap"]["status"] == "ok"
+    assert out["sources"]["a2a"]["status"] == "ok" and out["sources_unavailable"] == []
+    assert {ids["vic"], ids["agent_pay"], ids["held"]} <= {r["id"] for r in out["rows"]}
+    held_page = await orders.build_list(_window(), status="held")
+    assert held_page["sources_unavailable"] == ["a2a"], "on the held page the held read is the rail's read"
 
 
 async def test_the_name_search_matches_ids_on_the_caller_identity_form(db):
@@ -306,6 +322,200 @@ async def test_a_source_that_cannot_be_read_is_named_and_the_others_still_answer
     assert out["sources"]["integrated_psp"]["status"] == "unavailable"
     assert out["sources_unavailable"] == ["integrated_psp"]
     assert reap_id in _by_id(out["rows"])
+
+
+# ── shapes and the buyer-data backstop ───────────────────────────────────────────────────────
+
+
+def _assert_shapes(list_bodies, detail_bodies):
+    """Every key of every answer is the module's allowlist: top level, nested, each row, fact and step."""
+    from services import employee_orders as orders
+
+    for body in list_bodies:
+        assert set(body) == orders.LIST_KEYS, sorted(set(body) ^ orders.LIST_KEYS)
+        assert set(body["window"]) == orders.WINDOW_KEYS and set(body["filters"]) == orders.FILTER_KEYS
+        assert set(body["sources"]) == set(orders.SOURCES)
+        assert all(set(meta) == orders.SOURCE_META_KEYS for meta in body["sources"].values())
+        assert set(body["held_sources"]) == {"a2a", "reap"}
+        assert all(set(h) == orders.HELD_SOURCE_KEYS for h in body["held_sources"].values())
+        for row in [*body["held"], *body["rows"]]:
+            _assert_row(row)
+    for body in detail_bodies:
+        assert set(body) == orders.DETAIL_KEYS, sorted(set(body) ^ orders.DETAIL_KEYS)
+        _assert_row(body["order"])
+        assert set(body["facts"]) == orders.FACT_KEYS[body["order"]["source"]]
+        assert body["timeline"] and all(set(step) == orders.STEP_KEYS for step in body["timeline"])
+
+
+def _assert_row(row):
+    from services import employee_orders as orders
+
+    assert set(row) == orders.ROW_KEYS[row["source"]], (row["source"], sorted(set(row) ^ orders.ROW_KEYS[row["source"]]))
+    assert set(row["agent"]) == orders.AGENT_KEYS
+    if row["confirmed_by"] is not None:
+        kind = row["confirmed_by"]["kind"]
+        assert set(row["confirmed_by"]) == orders.CONFIRMED_BY_KEYS.get(kind, orders.CONFIRMED_BY_DEFAULT_KEYS)
+
+
+_MARK = "zzmark"
+_MARK_IP = "198.51.100.73"
+_SHORT_MARK = "zqzqzqzqzqz"
+_MARK_UUID = "0badc0de-0000-4000-8000-00000000a11e"
+
+
+def _allowed_columns():
+    """table -> the columns the module's statements may read (the unit test's pins, by each statement's own
+    alias -> table map), plus the Reap held predicate's bare columns."""
+    from tests import test_employee_orders as pins
+
+    allowed: dict = {}
+    for name, (columns, keys) in pins.READ_COLUMNS.items():
+        from services import employee_orders as orders
+
+        _cols, _keys, _words, aliases = pins._reads(getattr(orders, name))
+        for ref in [*columns, *(k.split("->")[0] for k in keys)]:
+            alias, column = ref.split(".", 1)
+            for table in aliases[alias]:
+                if table != "(lateral)":
+                    allowed.setdefault(table, set()).add(column)
+    allowed.setdefault("reap_agentic_purchases", set()).update(pins._HELD_WORDS)
+    return allowed
+
+
+async def _seed_markers(db, allowed):
+    """Every column the module may NOT read, in every table it reads, holds a marker; every JSON column's
+    members it does not read too. A column whose type cannot hold a marker, or whose constraint refuses one,
+    is reported, not hidden. Returns {table: (seeded, skipped)}."""
+    from services import employee_orders as orders
+
+    json_keys: dict = {}
+    from tests import test_employee_orders as pins
+
+    for name, (_columns, keys) in pins.READ_COLUMNS.items():
+        _c, _k, _w, aliases = pins._reads(getattr(orders, name))
+        for key in keys:
+            ref, member = key.split("->")
+            alias, column = ref.split(".")
+            for table in aliases[alias]:
+                json_keys.setdefault((table, column), set()).add(member)
+    report_rows = {}
+    for table in sorted(allowed):
+        columns = await db.fetch_all(
+            "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = :t ORDER BY ordinal_position", {"t": table})
+        seeded, skipped = [], []
+        for col in columns:
+            name, kind, width = col["column_name"], col["data_type"], col["character_maximum_length"]
+            if kind in ("json", "jsonb"):
+                keep = sorted(json_keys.get((table, name), set()))
+                keep_sql = "ARRAY[" + ",".join(f"'{k}'" for k in keep) + "]::text[]" if keep else "ARRAY[]::text[]"
+                cast = "::json" if kind == "json" else ""
+                expr = (f"(COALESCE((SELECT jsonb_object_agg(k, CASE WHEN k = ANY({keep_sql}) THEN v "
+                        f"ELSE to_jsonb('{_MARK}_' || k) END) FROM jsonb_each(CASE WHEN jsonb_typeof({name}::jsonb) "
+                        f"= 'object' THEN {name}::jsonb ELSE '{{}}'::jsonb END) AS j(k, v)), '{{}}'::jsonb) "
+                        f"|| jsonb_build_object('{_MARK}_member', '{_MARK}_value', 'buyer_email', '{_MARK}@x.test'))"
+                        f"{cast}")
+            elif name in allowed[table]:
+                continue
+            elif kind in ("text", "character varying", "character"):
+                if width is not None and width < 4:
+                    skipped.append(f"{name} ({kind}({width}): too short for a marker)")
+                    continue
+                if width is not None and width < 12:
+                    expr = f"left('{_SHORT_MARK}', {width})"
+                else:
+                    expr = f"left('{_MARK}_' || md5(random()::text), {width or 40})"
+            elif kind == "inet":
+                expr = f"'{_MARK_IP}'::inet"
+            elif kind == "uuid":
+                expr = f"'{_MARK_UUID}'::uuid"
+            else:
+                skipped.append(f"{name} ({kind})")
+                continue
+            tries = [expr]
+            if kind in ("text", "character varying") and (width is None or width >= 40):
+                # A URL-shaped marker for a column whose CHECK wants a link.
+                tries.append(f"'https://{_MARK}.example/' || md5(random()::text)")
+            refused = None
+            for attempt in tries:
+                try:
+                    async with db.transaction():
+                        await db.execute(f"UPDATE {table} SET {name} = {attempt}")
+                    seeded.append(name)
+                    refused = None
+                    break
+                except Exception as exc:  # noqa: BLE001 - a CHECK, a trigger or a cast refusing the marker
+                    refused = type(exc).__name__
+            if refused:
+                skipped.append(f"{name} ({kind}: refused, {refused})")
+        report_rows[table] = (seeded, skipped)
+    return report_rows
+
+
+async def _audit_with_markers(db, purchase_id):
+    """The A2A declined-close audit is append-only (its trigger refuses an UPDATE), so its free text holds the
+    marker from the insert, in the writer's own columns (services/payment_orchestration/a2a_rail_decline_close)."""
+    await db.execute(
+        "INSERT INTO a2a_rail_manual_resolution_audit (purchase_id, from_state, from_code, from_state_entered_at,"
+        " resolved_state, resolution_code, provider_status, operator_ref, evidence_source, evidence_reference,"
+        " evidence_file_sha256, evidence_observed_at, provider_reference_kind, provider_reference,"
+        " attests_no_authorization, attests_no_merchant_order, lookup_ran, lookup_agreed, provider_origin,"
+        " evidence_sha256) VALUES (:p, 'paying', 'checkout_payment_reached_declined', now(), 'failed',"
+        " 'operator_confirmed_declined', 'DECLINED', 'ops_reviewer', 'provider_written_statement',"
+        f" '{_MARK}_evidence', '{_MARK}_file', now(), 'checkout_task_id', '{_MARK}_provider_ref', TRUE, TRUE,"
+        f" FALSE, FALSE, '{_MARK}_origin', '{_MARK}_sha')", {"p": purchase_id})
+
+
+async def test_no_buyer_value_reaches_any_answer_whatever_the_sql(db):
+    """The backstop under the static pins: every column the module may not read, in every table it reads, and
+    every JSON member it does not read, holds a marker; every list (each rail x status, first and later pages)
+    and every detail is read; no marker appears anywhere in any answer."""
+    import db.agent_purchase_events as purchase_events
+    import db.agent_purchase_ledger as parents
+    from services import employee_orders as orders
+
+    ids = await _every_rail(db)
+    declined = await _a2a_completed(network="visa", final=700)
+    await _audit_with_markers(db, declined)
+    parent = await parents.ensure_a2a_parent(ids["vic"])
+    await purchase_events.record_event(purchase_id=parent, agent_id=PARTNER, rail="a2a", rail_state="completed",
+                                       unified_state="completed", event_type="purchase.completed", payload={})
+    from db import reap_continuation
+
+    # The dispatch-event table is append-only too: its free text holds the marker from the insert.
+    await db.execute(reap_continuation._APPEND, {"id": ids["reap"], "key": f"{_MARK}_key", "event": "started",
+                                                  "quote": f"{_MARK}_quote", "enrollment": f"{_MARK}_enrol",
+                                                  "checkout": f"{_MARK}_checkout", "code": None})
+    seeded = await _seed_markers(db, _allowed_columns())
+    print("\nmarker seeding (table: seeded | skipped)")
+    for table, (done, skipped) in seeded.items():
+        print(f"  {table}: {len(done)} seeded | skipped {skipped or 'none'}")
+    for table in ("a2a_rail_purchases", "reap_agentic_purchases", "surface_click_events", "orders"):
+        assert seeded[table][0], f"no column of {table} could hold a marker"
+    for buyer in ("buyer_ref", "agent_user_ref_hash", "member_id", "checkout_url", "customer_email",
+                  "customer_name", "shipping_address", "client_secret", "items", "metadata"):
+        assert any(buyer in done for done, _s in seeded.values()), f"{buyer} was not seeded"
+
+    lists, details = [], []
+    for rail in orders.RAIL_FILTERS:
+        for status in orders.STATUS_FILTERS:
+            cursor = None
+            for _page in range(5):
+                body = await orders.build_list(_window(), rail=rail, status=status, cursor=cursor, limit=2)
+                lists.append(body)
+                cursor = body["next_cursor"]
+                if not cursor:
+                    break
+    every = {(r["source"], r["id"]) for body in lists for r in [*body["held"], *body["rows"]]}
+    assert len(every) >= 8, every
+    for source, order_id in sorted(every):
+        details.append(await orders.build_detail(source, order_id))
+    _assert_shapes(lists, details)
+    text = json.dumps([lists, details], default=str)
+    for marker in (_MARK, _MARK_IP, _MARK_UUID, _SHORT_MARK[:4], "buyer@example.test", "Test Buyer", "Test Street", OWNER, OWNER_2):
+        assert marker not in text, marker
+    assert "ops_reviewer" in text, "the audit row was read (its operator is the one name that may show)"
+    print(f"  read {len(lists)} lists and {len(details)} details: no marker in any answer")
 
 
 # ── one order ────────────────────────────────────────────────────────────────────────────────

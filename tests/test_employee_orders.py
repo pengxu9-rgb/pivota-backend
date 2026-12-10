@@ -6,10 +6,12 @@ itself runs in tests/test_employee_orders_postgres.py.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import sys
+from pathlib import Path
 from datetime import date, datetime, timezone
 
 import httpx
@@ -105,6 +107,8 @@ READ_COLUMNS = {
     "_A2A_AUDIT_SQL": ({"a.from_state", "a.from_code", "a.resolved_state", "a.resolution_code", "a.operator_ref",
                         "a.recorded_at", "a.purchase_id"}, set()),
     "_REAP_LIST_SQL": (_REAP_ROW, set()),
+    "_A2A_HELD_SQL": (_A2A_ROW, set()),
+    "_REAP_HELD_SQL": (_REAP_ROW, set()),
     "_REAP_ONE_SQL": (_REAP_ROW | _ONE_EXTRA, set()),
     "_REAP_AUDIT_SQL": ({"a.from_state", "a.resolved_state", "a.provider_status", "a.operator_ref", "a.recorded_at",
                          "a.purchase_id"}, set()),
@@ -138,27 +142,70 @@ _BUYER_COLUMNS = {"buyer_email", "shipping_address", "customer_name", "customer_
                   "payment_token_id", "buyer_action_url", "checkout_url", "merchant_order_status_url", "ip",
                   "user_agent", "session_id", "destination_url", "items", "metadata", "tracking_number",
                   "intent_id", "agent_session_id", "payment_method", "context", "pending_write_payload"}
-_JSON_READ = re.compile(r"\b([a-z])\.(\w+)\s*->>?\s*'(\w+)'")
-_REF = re.compile(r"\b([a-z])\.(\w+)\b")
+_IDENT = r"[a-z_][a-z0-9_]*"
+_JSON_READ = re.compile(rf"\b({_IDENT})\.({_IDENT})->>?'({_IDENT})'")
+_REF = re.compile(rf"\b({_IDENT})\.({_IDENT})\b")
+_DEFINES = re.compile(rf"\b(?:from|join) ({_IDENT}) ({_IDENT})\b")
+_LATERAL_ALIAS = re.compile(rf"\) ({_IDENT}) on true\b")
+_TABLES = {"a2a_rail_purchases", "a2a_rail_manual_resolution_audit", "agent_purchases", "agent_purchase_events",
+           "agents", "reap_agentic_purchases", "reap_checkout_manual_resolution_audit",
+           "reap_checkout_dispatch_events", "surface_click_events", "commerce_attribution_edges", "orders"}
+
+
+class Refused(AssertionError):
+    pass
 
 
 def _reads(sql: str):
+    """(columns, json keys, other words, alias -> table) of one statement, or Refused for any text this parser
+    cannot vouch for. It works on a small, strict subset of SQL on purpose: anything outside it fails rather
+    than being guessed at (a quoted name, a cast by `::`, an E'' or dollar-quoted string, a comment, a dot with
+    space round it, a bare alias or table name used as a value)."""
     flat = _flat(sql)
     if "CASE WHEN (state IN" in flat:
         flat = flat.replace(_held_case(sql), " held_predicate ")
+    if flat.count('"') != 2 * flat.count('COLLATE "C"'):
+        raise Refused("a double quote other than COLLATE \"C\"")
+    flat = flat.replace('COLLATE "C"', "collate_c")
+    for token in ("::", "$", "--", "/*", "*/", ";", "&", "\\"):
+        if token in flat:
+            raise Refused(f"{token!r} is not allowed")
+    if re.search(r"(?i)\b[eub]'|\bu&", flat):
+        raise Refused("an escape, unicode or bit string")
+    flat = re.sub(r"\s*(->>?)\s*", r"\1", flat.lower())
     keys = {f"{a}.{c}->{k}" for a, c, k in _JSON_READ.findall(flat)}
-    rest = _JSON_READ.sub(" ", flat)
+    rest = re.sub(r"'[^']*'", " lit ", _JSON_READ.sub(" ", flat))
+    if "->" in rest or "#>" in rest or "?" in rest or "@" in rest:
+        raise Refused("a JSON read or operator this parser does not know")
+    if re.search(r"\s\.|\.\s", rest):
+        raise Refused("a dot with space round it")
+    aliases: dict = {}
+    for table, alias in _DEFINES.findall(rest):
+        if table not in _TABLES:
+            raise Refused(f"an unknown table {table}")
+        aliases.setdefault(alias, set()).add(table)
+    for alias in _LATERAL_ALIAS.findall(rest):
+        aliases.setdefault(alias, set()).add("(lateral)")
     columns = {f"{a}.{c}" for a, c in _REF.findall(rest)}
-    words = re.sub(r"'[^']*'", " ", rest)
-    words = _REF.sub(" ", re.sub(r'"[^"]*"', " ", re.sub(r":\w+", " ", words)))
-    return columns, keys, {w.lower() for w in re.findall(r"[A-Za-z_]\w*", words)} - {"held_predicate"}
+    for a, _c in _REF.findall(rest):
+        if a not in aliases:
+            raise Refused(f"{a}. is not an alias this statement defines")
+    no_refs = _REF.sub(" ", rest)
+    defined = len(_DEFINES.findall(no_refs)) + len(_LATERAL_ALIAS.findall(no_refs))
+    bare = [w for w in re.findall(rf"\b{_IDENT}\b", no_refs) if w in aliases or w in _TABLES]
+    # Each alias and table name may appear bare only where it is defined (FROM/JOIN table alias, `) e ON TRUE`).
+    if len(bare) != 2 * (defined - len(_LATERAL_ALIAS.findall(no_refs))) + len(_LATERAL_ALIAS.findall(no_refs)):
+        raise Refused(f"a bare alias or table used as a value: {bare}")
+    words = re.sub(r":\w+", " ", no_refs)
+    found = {w for w in re.findall(rf"\b{_IDENT}\b", words)} - {"held_predicate", "lit", "collate_c"}
+    return columns, keys, found, aliases
 
 
 def test_every_statement_reads_exactly_its_pinned_columns_and_json_keys():
     statements = _statements()
     assert set(statements) == set(READ_COLUMNS), "a new statement needs its pin"
     for name, sql in statements.items():
-        columns, keys, words = _reads(sql)
+        columns, keys, words, _aliases = _reads(sql)
         want_columns, want_keys = READ_COLUMNS[name]
         assert columns == want_columns, (name, sorted(columns ^ want_columns))
         assert keys == want_keys, (name, sorted(keys ^ want_keys))
@@ -171,8 +218,101 @@ def test_every_statement_reads_exactly_its_pinned_columns_and_json_keys():
             assert whole not in lowered, (name, whole)
 
 
+@pytest.mark.parametrize("crafted", [
+    'SELECT r."buyer_email" AS id FROM a2a_rail_purchases r',
+    "SELECT CAST(r AS TEXT) AS audit_operator_ref FROM a2a_rail_purchases r",
+    "SELECT r::text AS id FROM a2a_rail_purchases r",
+    "SELECT r AS parent_id FROM a2a_rail_purchases r",
+    "SELECT h AS id FROM surface_click_events h",
+    "SELECT o.order_id, orders AS id FROM orders o",
+    "SELECT E'\\'', buyer_email AS id, '' FROM orders o",
+    "SELECT $q$x$q$ AS id FROM orders o",
+    "SELECT r.id /* r.member_id */ FROM a2a_rail_purchases r",
+    "SELECT r . member_id FROM a2a_rail_purchases r",
+    "SELECT R.MEMBER_ID AS id FROM a2a_rail_purchases r",
+    "SELECT rr.member_id FROM a2a_rail_purchases rr",
+    "SELECT r.id FROM a2a_rail_purchases r JOIN orders",
+    "SELECT h.context #>> '{ip}' AS id FROM surface_click_events h",
+    "SELECT row_to_json(h) AS id FROM surface_click_events h",
+], ids=["quoted_name", "cast_row", "colon_cast_row", "bare_row", "bare_click_row", "bare_table", "e_string",
+        "dollar_string", "comment", "spaced_dot", "upper_case", "long_alias", "unaliased_join", "json_path_op",
+        "row_to_json"])
+def test_the_allowlist_parser_refuses_or_catches_each_known_trick(crafted):
+    """Each trick a review found (or that the same review would): the parser refuses it, or the pin check of
+    test_every_statement_reads_exactly_its_pinned_columns_and_json_keys would fail on it."""
+    try:
+        columns, keys, words, _aliases = _reads(crafted)
+    except Refused:
+        return
+    named = {c.split(".", 1)[1] for c in columns}
+    caught = bool(named & _BUYER_COLUMNS) or not words <= _SQL_WORDS or "row_to_json" in crafted.lower()
+    assert caught, (crafted, columns, keys, words)
+
+
+_MODULE = Path(orders.__file__)
+_PINNED_MAPS = {"_ONE_SQL", "_AUDIT_SQL"}
+
+
+def test_every_read_runs_a_pinned_statement_and_only_read_touches_the_database():
+    """By the syntax tree of services/employee_orders.py: every _read / _one call's first argument is a pinned
+    statement (by name, or a lookup in a map whose every value is one), and the database is called only inside
+    _read, with the statement timeout and the statement it was given."""
+    tree = ast.parse(_MODULE.read_text())
+    for name in _PINNED_MAPS:
+        assert all(v.__class__ is str for v in getattr(orders, name).values())
+        values = {id(v) for v in getattr(orders, name).values()}
+        assert values <= {id(getattr(orders, n)) for n in READ_COLUMNS}, name
+    one_wrapper = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_one")
+    wrapper_nodes = {id(n) for n in ast.walk(one_wrapper)}
+    # _one is the one-row wrapper of _read: its own `_read(sql, values)` passes on what its caller gave it.
+    assert ast.unparse(one_wrapper).count("_read(") == 1
+    calls = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in wrapper_nodes:
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in ("_read", "_one"):
+            calls += 1
+            first = node.args[0]
+            if isinstance(first, ast.Name) and first.id == "sql" and func.id == "_one":
+                pytest.fail("_one called with a variable")
+            ok = (isinstance(first, ast.Name) and first.id in READ_COLUMNS) or (
+                isinstance(first, ast.Subscript) and isinstance(first.value, ast.Name)
+                and first.value.id in _PINNED_MAPS)
+            assert ok, ast.unparse(node)
+    assert calls >= 10
+    read_fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_read")
+    one_fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_one")
+    inside = {id(n) for n in ast.walk(read_fn)}
+    db_calls = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr in (
+        "fetch_all", "fetch_one", "fetch_val", "execute", "execute_many", "iterate", "transaction")]
+    assert db_calls and all(id(n) in inside for n in db_calls), [ast.unparse(n) for n in db_calls]
+    assert "database" in ast.unparse(read_fn) and "database" not in ast.unparse(one_fn)
+    assert ast.unparse(read_fn).count("database.execute(report._STATEMENT_TIMEOUT_SQL)") == 1
+    assert "fetch_all(sql, dict(values))" in ast.unparse(read_fn)
+
+
+def test_the_open_states_are_each_ledgers_constraint_minus_the_terminal_states():
+    root = _MODULE.parent.parent
+
+    def constraint(path, marker):
+        text = (root / path).read_text()
+        start = text.index(marker)
+        body = text[text.index("CHECK (state IN (", start) + len("CHECK (state IN ("):]
+        return set(re.findall(r"'([a-z_]+)'", body[: body.index(")")]))
+
+    a2a = constraint("db/migrations/268_a2a_rail_ledger.sql", "CREATE TABLE IF NOT EXISTS a2a_rail_purchases")
+    reap = constraint("db/migrations/224_reap_agentic_ledger.sql", "reap_agentic_purchases")
+    assert set(orders.A2A_OPEN_STATES) == a2a - report.TERMINAL_STATES
+    assert set(orders.REAP_OPEN_STATES) == reap - report.TERMINAL_STATES
+    for sql, states in ((orders._A2A_HELD_SQL, orders.A2A_OPEN_STATES), (orders._REAP_HELD_SQL, orders.REAP_OPEN_STATES)):
+        flat = _flat(sql)
+        assert "WHERE r.state IN (" + ", ".join(f"'{s}'" for s in states) + ")" in flat
+        assert ":since" not in flat and ":ts" not in flat and "NOT IN" not in flat
+
+
 def test_the_payment_ids_are_only_compared_never_selected():
-    for name in ("_A2A_LIST_SQL", "_A2A_ONE_SQL"):
+    for name in ("_A2A_LIST_SQL", "_A2A_ONE_SQL", "_A2A_HELD_SQL"):
         flat = _flat(getattr(orders, name))
         assert flat.count("payment_method_id") == flat.count("r.card_method_id = r.payment_method_id"), name
         assert "THEN 1 ELSE 0 END AS card_is_current" in flat, name
@@ -363,7 +503,9 @@ def test_every_row_builder_answers_exactly_its_allowed_keys_and_never_a_buyer_va
     for source, row in built.items():
         assert set(row) == orders.ROW_KEYS[source], (source, sorted(set(row) ^ orders.ROW_KEYS[source]))
         assert set(row["agent"]) == orders.AGENT_KEYS
-        assert row["confirmed_by"] is None or set(row["confirmed_by"]) <= orders.CONFIRMED_BY_KEYS
+        if row["confirmed_by"] is not None:
+            want = orders.CONFIRMED_BY_KEYS.get(row["confirmed_by"]["kind"], orders.CONFIRMED_BY_DEFAULT_KEYS)
+            assert set(row["confirmed_by"]) == want, source
         assert _POISON not in json.dumps(row, default=str), source
 
 
@@ -432,11 +574,11 @@ async def test_a_detail_reads_only_its_own_agent_and_none_for_the_internal_key(m
         return "ok", [{"agent_id": "agent_p ", "agent_name": "Partner one"}]
 
     monkeypatch.setattr(orders, "_read", fake_read)
-    assert await orders._name_of(" agent_p") == {"agent_p": "Partner one"}
+    assert await orders._name_of(" agent_p") == ("ok", {"agent_p": "Partner one"})
     assert asked == [(orders._AGENT_NAME_SQL, {"ws": orders._WS, "agent": "agent_p"})]
     asked.clear()
-    assert await orders._name_of(INTERNAL_TRUSTED_AGENT_PREFIX + "abc") == {}
-    assert await orders._name_of(None) == {}
+    assert await orders._name_of(INTERNAL_TRUSTED_AGENT_PREFIX + "abc") == ("not_needed", {})
+    assert await orders._name_of(None) == ("not_needed", {})
     assert asked == []
 
 
@@ -448,7 +590,9 @@ def test_the_name_search_sends_caller_identity_keys_and_the_internal_label_finds
     assert got["q_agents"] == ["agent_p"] and got["agent_prefix"] == INTERNAL_TRUSTED_AGENT_PREFIX
     label = orders._search_values(report.INTERNAL_AGENT_LABEL[:6], {})
     assert label["q_agents"] == [INTERNAL_TRUSTED_AGENT_PREFIX]
-    # The SQL side trims with exactly what str.strip() takes off an ASCII id.
+    # The SQL side trims with exactly what str.strip() takes off an id.
+    stripped = {chr(c) for c in range(0x110000) if f"{chr(c)}x{chr(c)}".strip() == "x"}
+    assert set(orders._WS) == stripped
     assert all(caller_identity(f"{ch}agent_p{ch}") == "agent_p" for ch in orders._WS)
 
 
@@ -538,7 +682,9 @@ async def test_the_list_passes_its_filters_and_refuses_bad_ones(client):
 @pytest.mark.parametrize("params", [{"to": "9999-12-31"}, {"from": "0001-01-01", "to": "0001-01-02"},
                                     {"to": "2026-13-01"}, {"from": "26-1-1"}, {"to": "2026-12-10T00"}],
                          ids=["far_future", "far_past", "no_such_month", "not_a_day", "too_long"])
-async def test_a_day_outside_the_years_or_not_a_day_is_a_400_that_does_not_echo_it(client, params):
+async def test_a_day_outside_the_years_or_not_a_day_is_refused_and_a_400_does_not_echo_it(client, params):
+    """A value past max_length is the framework's 422 (which, like every 422 here, carries the input); every
+    400 this route writes has a fixed message."""
     http, _, calls, _, _ = client
     got = await http.get("/employee/orders", params=params)
     assert got.status_code in (400, 422), got.text
