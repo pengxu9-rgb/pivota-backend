@@ -148,12 +148,12 @@ async def _reap_sale(domain=RAIL_DOMAIN, final=5000, shipping=500, tax=450, curr
     return row["id"]
 
 
-async def _handoff_sale(record_id, referral, *, gross=2500, metadata=None, currency="USD"):
+async def _handoff_sale(record_id, referral, *, gross=2500, metadata=None, currency="USD", ahead=None):
     """A UCP hand-off to shop.example.com whose referral click has a converted edge the store reported."""
     from services import storefront_handoff_record as handoffs
 
     # Sold now (after the deal went live): a sale dated ahead of the database's clock is not read.
-    later = datetime.now(timezone.utc)
+    later = datetime.now(timezone.utc) + (ahead or timedelta(0))
     await activity._referral_click(referral, PARTNER, clicked_at=later)
     assert await handoffs.record_handoff(activity._handoff(record_id, referral)) == "recorded"
     await activity._edge("edge_" + record_id[-6:], referral, at=later, gross=gross, agent_id=PARTNER,
@@ -249,6 +249,16 @@ async def test_a_handoff_sale_is_written_unknown_and_reversed_when_the_store_rep
     (one,) = await _entries(db)
     assert (summary["reversed_refund"], one["stage"], one["reversed_reason"]) == (1, "reversed", "refund_reported")
     assert (await accrual.run_once(_later(3)))["reversed_refund"] == 0
+
+
+async def test_a_store_report_dated_ahead_of_the_clock_is_not_read_and_stops_nothing(db):
+    """314 refuses a sale from the future, and one refused row would stop the run: the accrual never reads one."""
+    await _live_deal()
+    await _handoff_sale("esh_" + "E" * 22, "clk_" + "t" * 24, ahead=timedelta(minutes=10))
+    rail = await _a2a_sale()
+    summary = await accrual.run_once(_later())
+    assert summary["written"] == {"a2a": 1, "ucp_handoff": 0, "reap": 0}, summary
+    assert [e["source_ref"] for e in await _entries(db)] == [rail]
 
 
 async def test_a_test_order_is_skipped_and_one_named_later_is_reversed(db, monkeypatch):
