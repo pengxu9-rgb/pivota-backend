@@ -149,6 +149,11 @@ async def test_313_only_active_to_unlinked_may_change_even_under_an_empty_search
                 await conn.execute(f"SET LOCAL search_path = {path}")
                 with pytest.raises(asyncpg.RaiseError, match="only active -> unlinked may change"):
                     await conn.execute(f"UPDATE public.sandbox_agent_links SET {change} WHERE id = $1", link)
+    # The one allowed change does not carry another with it: each identity column refused alongside a real unlink.
+    unlink = "status = 'unlinked', unlinked_at = now()"
+    for change in changes:
+        with pytest.raises(asyncpg.RaiseError, match="only active -> unlinked may change"):
+            await conn.execute(f"UPDATE public.sandbox_agent_links SET {change}, {unlink} WHERE id = $1", link)
     await conn.execute("UPDATE public.sandbox_agent_links SET status = 'unlinked', unlinked_at = now() WHERE id = $1", link)
     for change in ("status = 'active', unlinked_at = NULL", "unlinked_at = now() + interval '1 hour'"):
         with pytest.raises(asyncpg.RaiseError, match="only active -> unlinked may change"):
@@ -251,3 +256,43 @@ def test_every_name_in_both_files_is_schema_qualified():
             if name.upper() in {"EACH", "STATEMENT", "ROW"} or name.startswith(("pg_catalog.", "OLD.", "NEW.")):
                 continue
             assert name.startswith("public."), (f.name, m.group(0))
+
+
+async def test_313_the_guard_function_pins_its_search_path(db):
+    conn, _ = db
+    await _apply(conn, UP_B)
+    config = await conn.fetchval(
+        "SELECT p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = 'public' AND p.proname = 'guard_sandbox_agent_link_update'")
+    assert config == ["search_path=pg_catalog, pg_temp"]
+
+
+async def test_313_down_locks_before_it_looks_so_a_link_committed_meanwhile_is_kept(db):
+    """Session one inserts a link and holds its transaction open; the down starts in session two. Session one commits
+    while the down waits. Locking first, the down then sees the link and refuses; looking first, it would have seen an
+    empty table, waited only at the DROP, and dropped the link that had just been committed."""
+    import asyncio
+
+    import asyncpg
+
+    conn, name = db
+    await _apply(conn, UP_B)
+    other = await asyncpg.connect(_dsn(name))
+    watcher = await asyncpg.connect(_dsn(name))
+    try:
+        tx = conn.transaction()
+        await tx.start()
+        await conn.fetchval(_LINK, "agent_prodapp01", 42, AGENT)
+        down = asyncio.create_task(other.execute(DOWN_B.read_text("utf-8")))
+        for _ in range(200):  # until the down waits on a lock held by session one
+            if await watcher.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"):
+                break
+            await asyncio.sleep(0.02)
+        await tx.commit()
+        with pytest.raises(asyncpg.RaiseError, match="313 down refused: public.sandbox_agent_links holds links"):
+            await down
+        assert await conn.fetchval("SELECT count(*) FROM public.sandbox_agent_links") == 1
+    finally:
+        await watcher.close()
+        await other.close()
