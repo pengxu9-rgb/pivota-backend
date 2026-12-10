@@ -53,6 +53,38 @@ async def db(monkeypatch):
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
+    made = {"agents_table": False}
+    try:
+        await _setup(database, monkeypatch, cas, postgresql, CreateIndex, CreateTable,
+                     commerce_attribution_edges, surface_click_events, ensure_required_schema_light, made)
+        yield database
+    finally:
+        # Runs after a failed setup too, so a broken setup cannot leave this file's tables or a live
+        # connection behind for the next file in the shard.
+        for table in (*_RAIL_TABLES, *_CLICK_TABLES):
+            try:
+                await database.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if made["agents_table"]:
+                await database.execute("DROP TABLE IF EXISTS agents CASCADE")
+            else:
+                await database.execute("DELETE FROM agents WHERE agent_id LIKE 'agent_activity_pg_%'")
+        except Exception:  # noqa: BLE001
+            pass
+        if not was_connected and database.is_connected:
+            await database.disconnect()
+
+
+async def _setup(database, monkeypatch, cas, postgresql, CreateIndex, CreateTable,
+                 commerce_attribution_edges, surface_click_events, ensure_required_schema_light, made) -> None:
+    """Builds this file's tables; marks in `made` whether it created the agents table (teardown drops only that)."""
+    import hashlib
+    import secrets
+
+    from db.agents import agents
+
     monkeypatch.setattr(cas, "record_traffic_taxonomy", lambda **_: None)
     for table in (*_RAIL_TABLES, *_CLICK_TABLES):
         await database.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
@@ -70,22 +102,23 @@ async def db(monkeypatch):
     first = split_statements(migration_109.read_text(encoding="utf-8"))[0]
     assert "refund_amount_cents" in first
     await database.execute(first)
-    # The names read needs only these two columns; a full agents table is not this file's subject.
-    await database.execute("CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR(128) PRIMARY KEY, agent_name TEXT)")
+    # The agents table as production has it (db/agents.py), shared with every other file in the shard:
+    # build it from the model only when no earlier file has, and drop it again only then.
+    exists = await database.fetch_val("SELECT to_regclass('public.agents') IS NOT NULL")
+    if not exists:
+        made["agents_table"] = True
+        await database.execute(str(CreateTable(agents).compile(dialect=dialect)))
+        for index in agents.indexes:
+            await database.execute(str(CreateIndex(index).compile(dialect=dialect)))
     await database.execute("DELETE FROM agents WHERE agent_id LIKE 'agent_activity_pg_%'")
-    await database.execute("INSERT INTO agents (agent_id, agent_name) VALUES (:a, 'Partner one')", {"a": PARTNER})
+    # The row create_agent writes, with this file's fixed id (create_agent mints a random one).
+    api_key = f"ak_{secrets.token_hex(32)}"
+    await database.execute(agents.insert().values(
+        agent_id=PARTNER, agent_name="Partner one", agent_type="custom", api_key=api_key,
+        api_key_hash=hashlib.sha256(api_key.encode()).hexdigest(), is_active=True, rate_limit=100,
+        daily_quota=10000, metadata={},
+    ))
     monkeypatch.delenv("AGENT_ACTIVITY_TEST_PURCHASE_IDS", raising=False)
-    try:
-        yield database
-    finally:
-        for table in (*_RAIL_TABLES, *_CLICK_TABLES):
-            try:
-                await database.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
-            except Exception:  # noqa: BLE001
-                pass
-        await database.execute("DELETE FROM agents WHERE agent_id LIKE 'agent_activity_pg_%'")
-        if not was_connected and database.is_connected:
-            await database.disconnect()
 
 
 def _window():
