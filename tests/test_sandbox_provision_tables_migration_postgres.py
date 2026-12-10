@@ -133,6 +133,8 @@ async def test_312_applies_twice_and_every_check_refuses_one_bad_field(db):
     for sql, args in bad:
         with pytest.raises(asyncpg.CheckViolationError):
             await conn.execute(sql, *args)
+    with pytest.raises(asyncpg.NotNullViolationError):  # every record carries its request fingerprint
+        await conn.execute(_IDEM, OWNER, "key.create", "idem-0008", AGENT, 7, None)
     with pytest.raises(asyncpg.UniqueViolationError):  # replay: the same jti twice
         await conn.execute("INSERT INTO public.provision_requests (jti, owner_ref, op, exp) VALUES ($1, $2, 'key.list', now())",
                            JTI, OWNER)
