@@ -140,7 +140,10 @@ def test_311_states_how_it_is_applied_and_qualifies_every_name():
             assert re.search(rf"CREATE (?:OR REPLACE |CONSTRAINT )TRIGGER {name}\s+(?:BEFORE|AFTER) [A-Z ]+ ON "
                              rf"public\.{table}\b", up), name
     # The constraint trigger has no OR REPLACE: it is dropped first, so the file can be re-run.
-    assert "DROP TRIGGER IF EXISTS cps_deals_status_checked ON public.cps_deals;" in up
+    for name, table in (("cps_deals_status_checked", "cps_deals"), ("cps_deal_domains_dated", "cps_deal_domains"),
+                        ("cps_deal_terms_decisions_dated", "cps_deal_terms_decisions"),
+                        ("cps_deal_events_dated", "cps_deal_events")):
+        assert f"DROP TRIGGER IF EXISTS {name} ON public.{table};" in up
     assert "DEFERRABLE INITIALLY DEFERRED" in up
 
 

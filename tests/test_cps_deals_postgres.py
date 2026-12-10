@@ -329,6 +329,44 @@ async def test_a_row_written_past_the_service_starts_in_its_first_state_and_on_t
     assert terms_id
 
 
+async def test_a_dated_row_must_commit_within_60_seconds_of_its_transactions_start(db):
+    """CURRENT_TIMESTAMP is the transaction's start: a transaction held open would date an approval (or a hold, a
+    release, a status entry) before anyone could see it. 311 refuses such a commit. Three transactions, one per
+    dated table, each really held open 61 seconds, side by side (one minute in all)."""
+    from db.database import database
+
+    deal_id = await _deal(domains=("slow.example.com",), name="Slow")
+    terms_id = (await cps_deals.propose_terms(ALICE, deal_id, TERMS))["terms"][-1]["terms_id"]
+    statements = {
+        "cps_deal_terms_decisions": f"INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, "
+                                    f"decided_by) VALUES ('{terms_id}', '{ALICE}', 'approved', '{BOB}')",
+        "cps_deal_domains": f"INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES ('{deal_id}', "
+                            "'late.example.com')",
+        "cps_deal_events": f"INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) VALUES ('{deal_id}', "
+                           f"'domain_added', '{ALICE}', 'x.example.com')",
+    }
+
+    async def held_open(statement):
+        try:
+            async with database.connection() as conn:
+                async with conn.transaction():
+                    await conn.execute(statement)
+                    await conn.execute("SELECT pg_sleep(61)")
+        except Exception as exc:  # noqa: BLE001 - the refusal is the answer
+            return str(exc)
+        return "committed"
+
+    answers = await asyncio.gather(*(asyncio.create_task(held_open(sql), context=contextvars.Context())
+                                     for sql in statements.values()))
+    for table, answer in zip(statements, answers):
+        assert f"{table}: a dated row must commit within 60 seconds" in answer, (table, answer)
+    got = await db.fetch_one(
+        "SELECT (SELECT COUNT(*) FROM public.cps_deal_terms_decisions WHERE terms_id = :t) AS decisions, "
+        "(SELECT COUNT(*) FROM public.cps_deal_domains WHERE domain = 'late.example.com') AS domains, "
+        "(SELECT COUNT(*) FROM public.cps_deal_events WHERE domain = 'x.example.com') AS events", {"t": terms_id})
+    assert (got["decisions"], got["domains"], got["events"]) == (0, 0, 0)
+
+
 async def test_ending_a_live_deal_releases_its_domains_after_the_status_and_its_entry(db):
     deal_id, _ = await _live_deal(domains=("one.example.com", "two.example.com"))
     await cps_deals.change_status(BOB, deal_id, "end")

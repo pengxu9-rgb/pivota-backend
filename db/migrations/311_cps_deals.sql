@@ -304,3 +304,46 @@ CREATE CONSTRAINT TRIGGER cps_deals_status_checked
     AFTER INSERT OR UPDATE ON public.cps_deals
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION public.cps_deals_status_matches_history();
+
+-- THE CLOCK. Every date above is CURRENT_TIMESTAMP, the writing transaction's START, so one action's rows share one
+-- instant (a status entry and the releases of an end; an approval and its entry). A date takes effect only when its
+-- transaction commits, so a transaction held open would date a hold, a release, an approval or a status entry before
+-- other sessions could see it. This deferred check bounds that gap: the transaction that writes one of the dates the
+-- commission ledger (314) reads must commit within 60 seconds of its start (the service's take milliseconds). The
+-- accrual reads only sales older than its settle margin (services/cps_commission_accrual.SETTLE_SECONDS, longer than
+-- 60 seconds), so every date at or before such a sale was committed before the run began.
+CREATE OR REPLACE FUNCTION public.cps_deal_dates_committed_promptly() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+    dated TIMESTAMPTZ;
+BEGIN
+    -- IF, not CASE: PL/pgSQL resolves every field a CASE names, and each table has only its own.
+    IF TG_TABLE_NAME = 'cps_deal_domains' THEN
+        dated := COALESCE(NEW.released_at, NEW.held_from);
+    ELSIF TG_TABLE_NAME = 'cps_deal_terms_decisions' THEN
+        dated := NEW.decided_at;
+    ELSE
+        dated := NEW.at;
+    END IF;
+    IF dated < clock_timestamp() - interval '60 seconds' THEN
+        RAISE EXCEPTION '%: a dated row must commit within 60 seconds of its transaction''s start', TG_TABLE_NAME;
+    END IF;
+    RETURN NULL;
+END;
+$fn$;
+
+DROP TRIGGER IF EXISTS cps_deal_domains_dated ON public.cps_deal_domains;
+CREATE CONSTRAINT TRIGGER cps_deal_domains_dated
+    AFTER INSERT OR UPDATE ON public.cps_deal_domains
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_dates_committed_promptly();
+DROP TRIGGER IF EXISTS cps_deal_terms_decisions_dated ON public.cps_deal_terms_decisions;
+CREATE CONSTRAINT TRIGGER cps_deal_terms_decisions_dated
+    AFTER INSERT ON public.cps_deal_terms_decisions
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_dates_committed_promptly();
+DROP TRIGGER IF EXISTS cps_deal_events_dated ON public.cps_deal_events;
+CREATE CONSTRAINT TRIGGER cps_deal_events_dated
+    AFTER INSERT ON public.cps_deal_events
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION public.cps_deal_dates_committed_promptly();

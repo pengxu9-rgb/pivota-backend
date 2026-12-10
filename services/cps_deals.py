@@ -27,10 +27,11 @@ TABLES = ("cps_deals", "cps_deal_domains", "cps_deal_terms", "cps_deal_terms_dec
 #: The triggers the tables cannot be trusted without (311): the append-only and row guards.
 TRIGGERS = {
     "cps_deals": ("cps_deals_guarded", "cps_deals_no_truncate", "cps_deals_status_checked"),
-    "cps_deal_domains": ("cps_deal_domains_guarded", "cps_deal_domains_no_truncate"),
+    "cps_deal_domains": ("cps_deal_domains_guarded", "cps_deal_domains_no_truncate", "cps_deal_domains_dated"),
     "cps_deal_terms": ("cps_deal_terms_immutable", "cps_deal_terms_insert_checked"),
-    "cps_deal_terms_decisions": ("cps_deal_terms_decisions_immutable", "cps_deal_terms_decisions_insert_checked"),
-    "cps_deal_events": ("cps_deal_events_immutable", "cps_deal_events_insert_checked"),
+    "cps_deal_terms_decisions": ("cps_deal_terms_decisions_immutable", "cps_deal_terms_decisions_insert_checked",
+                                 "cps_deal_terms_decisions_dated"),
+    "cps_deal_events": ("cps_deal_events_immutable", "cps_deal_events_insert_checked", "cps_deal_events_dated"),
 }
 
 STATUSES = ("draft", "live", "paused", "ended")
