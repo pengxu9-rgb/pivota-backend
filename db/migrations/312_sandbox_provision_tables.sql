@@ -1,5 +1,4 @@
--- 312: THE SANDBOX PROVISION SERVICE'S OWN TABLES (portal -> sandbox provisioning, design rev 2.1, 2026-12-10,
--- ACKed; reports/sandbox_portal_provisioning_design_2026_12_10.md in the quality-gate worktree).
+-- 312: THE SANDBOX PROVISION SERVICE'S OWN TABLES (portal -> sandbox provisioning design, 2026-12-10).
 --
 -- The production portal signs short-lived requests to a small public sandbox service (`provision`), which makes
 -- sandbox agents, `ak_test_` keys and buyer-token issuers for portal developers. These three tables are that
@@ -14,7 +13,10 @@
 --   provision_requests     every signed request's jti, until its exp is an hour gone (replay refusal; the per-owner
 --                          rate counts these rows). Pruned by the service itself, a bounded DELETE per insert.
 --   provision_idempotency  which agent or key an idempotency_key already made, so a retry answers already_done
---                          WITHOUT the key (a key is shown once, in the first answer only).
+--                          WITHOUT the key (a key is shown once, in the first answer only). request_sha256 is the
+--                          sha256 of the op and its arguments (for key.create, the agent_id): a repeated key whose
+--                          request differs is refused as idempotency_key_reused, so a key used for agent A never
+--                          answers for agent B. Pruned by the service, a bounded DELETE of rows over a day old.
 --
 -- No PII: owner_ref is a keyed hash, and no key, key hash, key prefix or token is stored here (api_keys holds the
 -- key's sha256, as for every key).
@@ -60,7 +62,10 @@ CREATE TABLE IF NOT EXISTS public.provision_idempotency (
     op VARCHAR(32) NOT NULL CHECK (op IN ('agent.create', 'key.create')),
     idempotency_key VARCHAR(64) NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9._:-]{8,64}$'),
     agent_id VARCHAR(50) NOT NULL CHECK (agent_id ~ '^agent_[0-9a-f]{16}$'),
-    key_id INTEGER,
+    key_id INTEGER CHECK (key_id IS NULL OR key_id > 0),
+    request_sha256 VARCHAR(64) NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (owner_ref, op, idempotency_key)
+    PRIMARY KEY (owner_ref, op, idempotency_key),
+    CONSTRAINT ck_provision_idempotency_key_id CHECK ((op = 'key.create') = (key_id IS NOT NULL))
 );
+CREATE INDEX IF NOT EXISTS idx_provision_idempotency_created ON public.provision_idempotency (created_at);

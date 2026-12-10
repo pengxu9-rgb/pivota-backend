@@ -5,7 +5,7 @@
 
 Each test runs against a throwaway database of its own (made from DATABASE_URL's server, dropped after), so the
 files are applied exactly as the gated one-off applies them: the whole file, one simple-query batch, no runner.
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md (rev 2.1, ACKed), quality-gate worktree.
+Design: the portal -> sandbox provisioning design (2026-12-10).
 """
 
 from __future__ import annotations
@@ -37,6 +37,10 @@ AGENT = "agent_" + "a1" * 8
 AGENT2 = "agent_" + "b2" * 8
 OWNER = "c3" * 32
 JTI = "jti_" + "d4" * 10
+FP_A = "1a" * 32  # request fingerprints: sha256 hex of the op and its arguments
+FP_B = "2b" * 32
+_IDEM = ("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id, key_id, request_sha256) "
+         "VALUES ($1, $2, $3, $4, $5, $6)")
 
 
 def _dsn(name: str) -> str:
@@ -107,8 +111,8 @@ async def test_312_applies_twice_and_every_check_refuses_one_bad_field(db):
     await conn.execute("INSERT INTO public.sandbox_agent_owners (agent_id, owner_ref) VALUES ($1, $2)", AGENT, OWNER)
     await conn.execute("INSERT INTO public.provision_requests (jti, owner_ref, op, exp) VALUES ($1, $2, 'key.list', now())",
                        JTI, OWNER)
-    await conn.execute("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id, key_id) "
-                       "VALUES ($1, 'key.create', 'idem-0001', $2, 7)", OWNER, AGENT)
+    await conn.execute(_IDEM, OWNER, "key.create", "idem-0001", AGENT, 7, FP_A)
+    await conn.execute(_IDEM, OWNER, "agent.create", "idem-0001", AGENT, None, FP_A)
     bad = [
         ("INSERT INTO public.sandbox_agent_owners (agent_id, owner_ref) VALUES ($1, $2)", ("agent_" + "A1" * 8, OWNER)),
         ("INSERT INTO public.sandbox_agent_owners (agent_id, owner_ref) VALUES ($1, $2)", ("agent_" + "a1" * 7, OWNER)),
@@ -118,10 +122,13 @@ async def test_312_applies_twice_and_every_check_refuses_one_bad_field(db):
          ("jti with space!!!!", OWNER)),
         ("INSERT INTO public.provision_requests (jti, owner_ref, op, exp) VALUES ($1, $2, 'agent.delete', now())",
          ("jti_" + "e5" * 10, OWNER)),
-        ("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id) VALUES ($1, 'key.revoke', "
-         "'idem-0002', $2)", (OWNER, AGENT)),
-        ("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id) VALUES ($1, 'key.create', "
-         "'short', $2)", (OWNER, AGENT)),
+        (_IDEM, (OWNER, "key.revoke", "idem-0002", AGENT, None, FP_A)),
+        (_IDEM, (OWNER, "key.create", "short", AGENT, 7, FP_A)),
+        (_IDEM, (OWNER, "key.create", "idem-0003", AGENT, None, FP_A)),   # a made key names its key_id
+        (_IDEM, (OWNER, "agent.create", "idem-0004", AGENT, 7, FP_A)),    # an agent.create names none
+        (_IDEM, (OWNER, "key.create", "idem-0005", AGENT, 0, FP_A)),
+        (_IDEM, (OWNER, "key.create", "idem-0006", AGENT, 7, "ak_test_" + "0" * 56)),
+        (_IDEM, (OWNER, "key.create", "idem-0007", AGENT, 7, "1A" * 32)),
     ]
     for sql, args in bad:
         with pytest.raises(asyncpg.CheckViolationError):
@@ -130,8 +137,26 @@ async def test_312_applies_twice_and_every_check_refuses_one_bad_field(db):
         await conn.execute("INSERT INTO public.provision_requests (jti, owner_ref, op, exp) VALUES ($1, $2, 'key.list', now())",
                            JTI, OWNER)
     with pytest.raises(asyncpg.UniqueViolationError):  # an idempotency key answers one result only
-        await conn.execute("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id) "
-                           "VALUES ($1, 'key.create', 'idem-0001', $2)", OWNER, AGENT2)
+        await conn.execute(_IDEM, OWNER, "key.create", "idem-0001", AGENT2, 8, FP_B)
+
+
+async def test_312_a_repeated_key_for_another_request_is_told_apart_by_its_fingerprint(db):
+    """The review's case: idem-0001 made a key on agent A; the same key is sent again for agent B. The service writes
+    with ON CONFLICT DO NOTHING, finds no row written, and reads the stored row: its agent_id and request_sha256 are
+    A's, not B's, so the service refuses idempotency_key_reused (that refusal is the service's, tested with it). Here:
+    the stored row is never overwritten, and it carries what tells the two requests apart."""
+    conn, _ = db
+    await _apply(conn, UP_A)
+    await conn.execute(_IDEM, OWNER, "key.create", "idem-0001", AGENT, 7, FP_A)
+    wrote = await conn.fetchval(_IDEM + " ON CONFLICT (owner_ref, op, idempotency_key) DO NOTHING RETURNING 1",
+                                OWNER, "key.create", "idem-0001", AGENT2, 8, FP_B)
+    assert wrote is None
+    stored = await conn.fetchrow("SELECT agent_id, key_id, request_sha256 FROM public.provision_idempotency "
+                                 "WHERE owner_ref = $1 AND op = 'key.create' AND idempotency_key = 'idem-0001'", OWNER)
+    assert (stored["agent_id"], stored["key_id"], stored["request_sha256"]) == (AGENT, 7, FP_A)
+    assert stored["request_sha256"] != FP_B
+    # Another owner's identical key is its own row: idempotency never crosses owners.
+    assert await conn.fetchval(_IDEM + " RETURNING 1", "e5" * 32, "key.create", "idem-0001", AGENT2, 8, FP_B) == 1
 
 
 async def test_312_ownership_never_moves_even_under_an_empty_search_path(db):
@@ -213,8 +238,7 @@ async def test_312_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
     await conn.execute("INSERT INTO public.sandbox_agent_owners (agent_id, owner_ref) VALUES ($1, $2)", AGENT, OWNER)
     await conn.execute("INSERT INTO public.provision_requests (jti, owner_ref, op, exp) VALUES ($1, $2, 'key.list', now())",
                        JTI, OWNER)
-    await conn.execute("INSERT INTO public.provision_idempotency (owner_ref, op, idempotency_key, agent_id) "
-                       "VALUES ($1, 'agent.create', 'idem-0001', $2)", OWNER, AGENT)
+    await conn.execute(_IDEM, OWNER, "agent.create", "idem-0001", AGENT, None, FP_A)
     dst = f"{name}_dst"
     admin = await asyncpg.connect(_dsn("postgres"))
     try:
