@@ -1,11 +1,14 @@
 """services/employee_orders.py and routes/employee_orders.py without a database: the rules this module restates
-are held equal to their owners, no statement reads a buyer column, the cursor, each rail's row shape, and the
-route's flag, staff check, filters and rate limit. The SQL itself runs in tests/test_employee_orders_postgres.py.
+are held equal to their owners, what every statement reads and every answer carries (allowlists), the cursor,
+each rail's row shape, refused text, and the route's flag, staff check, filters, days and rate limit. The SQL
+itself runs in tests/test_employee_orders_postgres.py.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from datetime import date, datetime, timezone
 
@@ -45,8 +48,14 @@ def test_the_handoff_join_is_the_reports_own():
         flat = _flat(sql)
         return flat[flat.index("LEFT JOIN surface_click_events c"):flat.index(") e ON TRUE")]
 
-    ours = join(orders._UCP_LIST_SQL).replace("x.order_id, ", "")
+    # Ours adds the edge's order id, and answers only whether the metadata names a partner provenance where
+    # the report reads the metadata whole (the report's outer `edge_rail_sourced` CASE moves inside).
+    ours = join(orders._UCP_LIST_SQL).replace("x.order_id, ", "").replace(
+        "x.refund_amount_cents, CASE WHEN x.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS rail_sourced",
+        "x.refund_amount_cents, x.metadata")
     assert ours == join(report._HANDOFF_ROWS_SQL)
+    assert "CASE WHEN e.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS edge_rail_sourced" in (
+        _flat(report._HANDOFF_ROWS_SQL)), "the rule moved inside the lateral is the report's"
     assert "AND h.created_at >= :since" in orders._UCP_LIST_SQL
     assert "h.click_id = :id" in orders._UCP_ONE_SQL and ":since" not in orders._UCP_ONE_SQL
 
@@ -59,14 +68,120 @@ def test_the_handoff_kind_and_surface_are_the_writers_own():
         assert f"context->>'kind' = '{handoffs.HANDOFF_SURFACE}'" in sql
 
 
-def test_every_statement_names_its_columns_and_none_reads_buyer_data():
+# ── what is read: an allowlist per statement ────────────────────────────────────────────────
+#
+# Every `alias.column` a statement names, and every JSON key it reads (`alias.column->'key'`), pinned exactly.
+# A new column, a JSON column read whole, or a column named without its alias (caught by _SQL_WORDS: every
+# other word must be a keyword, a function, a table, an alias or an output name) fails here, where a person
+# sees it. Two payment ids are named: card_method_id and payment_method_id, COMPARED in SQL to answer 0/1
+# (card_is_current), never selected. pending_write is only tested for NULL.
+
+_A2A_ROW = {"r.id", "r.agent_id", "r.state", "r.merchant_domain", "r.product_name", "r.currency",
+            "r.final_total_minor", "r.quoted_total_minor", "r.merchant_order_id", "r.last_error_code",
+            "r.pending_write", "r.card_network", "r.card_method_id", "r.payment_method_id", "r.created_at",
+            "r.terminal_at", "p.id", "p.rail", "p.rail_purchase_id", "a.operator_ref", "a.purchase_id"}
+_REAP_ROW = {"r.id", "r.agent_id", "r.state", "r.merchant_domain", "r.product_name", "r.currency",
+             "r.final_total_minor", "r.quoted_total_minor", "r.reap_order_id", "r.last_error_code",
+             "r.refusal_reason", "r.created_at", "r.terminal_at", "p.id", "p.rail", "p.rail_purchase_id",
+             "a.operator_ref", "a.purchase_id"}
+_ONE_EXTRA = {"r.variant_title", "r.quantity", "r.our_price_minor", "r.shipping_minor", "r.tax_minor",
+              "r.consented_at", "r.state_entered_at"}
+_UCP = {"h.click_id", "h.agent_id", "h.created_at", "h.issued_at", "h.dest_domain", "h.merchant_id", "h.surface",
+        "c.click_id", "c.agent_id", "c.click_count", "c.last_click_at", "c.surface",
+        "x.edge_id", "x.order_id", "x.converted_at", "x.created_at", "x.currency", "x.gross_attributed_gmv_cents",
+        "x.refund_amount_cents", "x.click_id", "x.state", "x.agent_id",
+        "e.edge_id", "e.order_id", "e.converted_at", "e.created_at", "e.currency", "e.gross_attributed_gmv_cents",
+        "e.refund_amount_cents", "e.rail_sourced"}
+_UCP_KEYS = {"h.context->referral_click_id", "h.context->quoted_total_minor", "h.context->currency",
+             "h.context->test_traffic", "h.context->kind", "c.context->test_traffic",
+             "x.metadata->test_traffic", "x.metadata->partner_provenance"}
+_PSP = {"o.order_id", "o.merchant_id", "o.store_id", "o.psp_used", "o.psp_id", "o.agent_id", "o.status",
+        "o.payment_status", "o.fulfillment_status", "o.total", "o.total_refunded", "o.currency",
+        "o.shopify_order_id", "o.created_at", "o.paid_at", "o.shipped_at", "o.delivered_at", "o.cancelled_at",
+        "o.is_deleted"}
+READ_COLUMNS = {
+    "_A2A_LIST_SQL": (_A2A_ROW, set()),
+    "_A2A_ONE_SQL": (_A2A_ROW | _ONE_EXTRA | {"r.refusal_reason"}, set()),
+    "_A2A_AUDIT_SQL": ({"a.from_state", "a.from_code", "a.resolved_state", "a.resolution_code", "a.operator_ref",
+                        "a.recorded_at", "a.purchase_id"}, set()),
+    "_REAP_LIST_SQL": (_REAP_ROW, set()),
+    "_REAP_ONE_SQL": (_REAP_ROW | _ONE_EXTRA, set()),
+    "_REAP_AUDIT_SQL": ({"a.from_state", "a.resolved_state", "a.provider_status", "a.operator_ref", "a.recorded_at",
+                         "a.purchase_id"}, set()),
+    "_REAP_DISPATCH_EVENTS_SQL": ({"e.event_type", "e.provider_code", "e.recorded_at", "e.purchase_id"}, set()),
+    "_PURCHASE_EVENTS_SQL": ({"e.event_type", "e.rail_state", "e.created_at", "e.purchase_id"}, set()),
+    "_UCP_LIST_SQL": (_UCP, _UCP_KEYS),
+    "_UCP_ONE_SQL": (_UCP, _UCP_KEYS),
+    "_PSP_LIST_SQL": (_PSP, set()),
+    "_PSP_ONE_SQL": (_PSP | {"o.subtotal", "o.shipping_fee", "o.tax"}, set()),
+    "_AGENT_NAMES_SQL": ({"g.agent_id", "g.agent_name"}, set()),
+    "_AGENT_NAME_SQL": ({"g.agent_id", "g.agent_name"}, set()),
+}
+#: The Reap held predicate names its columns bare (it is the ledger's text, held equal above).
+_HELD_WORDS = {"state", "reap_checkout_id", "last_error_code", "checkout_dispatch_key", "dispatch_tracking_version"}
+_SQL_WORDS = {
+    "select", "from", "where", "and", "or", "not", "in", "is", "null", "as", "case", "when", "then", "else", "end",
+    "on", "join", "left", "lateral", "order", "by", "desc", "limit", "any", "cast", "text", "integer", "collate",
+    "escape", "ilike", "true", "false", "coalesce", "lower", "trim", "btrim", "starts_with",
+    "a", "c", "e", "g", "h", "o", "p", "r", "x",
+    "a2a_rail_purchases", "a2a_rail_manual_resolution_audit", "agent_purchases", "agent_purchase_events", "agents",
+    "reap_agentic_purchases", "reap_checkout_manual_resolution_audit", "reap_checkout_dispatch_events",
+    "surface_click_events", "commerce_attribution_edges", "orders",
+    "id", "parent_id", "audit_operator_ref", "write_pending", "card_is_current", "held", "handoff_id",
+    "referral_click_id", "quoted_total_minor", "quoted_currency", "is_test", "referral_click_count",
+    "referral_last_click_at", "referral_surface", "edge_order_id", "edge_converted_at", "edge_created_at",
+    "edge_currency", "edge_gross_cents", "edge_refund_cents", "edge_rail_sourced", "rail_sourced",
+}
+#: Belt and braces: none of these may ever be named, whatever a future pin says.
+_BUYER_COLUMNS = {"buyer_email", "shipping_address", "customer_name", "customer_email", "client_secret",
+                  "payment_intent_id", "agent_user_ref", "buyer_ref", "buyer_id", "contact", "member_id",
+                  "payment_token_id", "buyer_action_url", "checkout_url", "merchant_order_status_url", "ip",
+                  "user_agent", "session_id", "destination_url", "items", "metadata", "tracking_number",
+                  "intent_id", "agent_session_id", "payment_method", "context", "pending_write_payload"}
+_JSON_READ = re.compile(r"\b([a-z])\.(\w+)\s*->>?\s*'(\w+)'")
+_REF = re.compile(r"\b([a-z])\.(\w+)\b")
+
+
+def _reads(sql: str):
+    flat = _flat(sql)
+    if "CASE WHEN (state IN" in flat:
+        flat = flat.replace(_held_case(sql), " held_predicate ")
+    keys = {f"{a}.{c}->{k}" for a, c, k in _JSON_READ.findall(flat)}
+    rest = _JSON_READ.sub(" ", flat)
+    columns = {f"{a}.{c}" for a, c in _REF.findall(rest)}
+    words = re.sub(r"'[^']*'", " ", rest)
+    words = _REF.sub(" ", re.sub(r'"[^"]*"', " ", re.sub(r":\w+", " ", words)))
+    return columns, keys, {w.lower() for w in re.findall(r"[A-Za-z_]\w*", words)} - {"held_predicate"}
+
+
+def test_every_statement_reads_exactly_its_pinned_columns_and_json_keys():
     statements = _statements()
-    assert len(statements) >= 12
+    assert set(statements) == set(READ_COLUMNS), "a new statement needs its pin"
     for name, sql in statements.items():
+        columns, keys, words = _reads(sql)
+        want_columns, want_keys = READ_COLUMNS[name]
+        assert columns == want_columns, (name, sorted(columns ^ want_columns))
+        assert keys == want_keys, (name, sorted(keys ^ want_keys))
+        assert words <= _SQL_WORDS, (name, sorted(words - _SQL_WORDS), "a bare column or a new function")
+        named = {c.split(".", 1)[1] for c in columns} | {k.split(".", 1)[1].split("->")[0] for k in keys}
+        assert not (named - {"context", "metadata"}) & _BUYER_COLUMNS, name
         lowered = sql.lower()
-        assert "select *" not in lowered and ".*" not in lowered, name
-        for column in orders.NEVER_READ:
-            assert column not in lowered, (name, column)
+        assert "*" not in lowered, name
+        for whole in ("row_to_json", "to_json", "to_jsonb", "json_agg", "jsonb_agg", "json_build", "array_agg"):
+            assert whole not in lowered, (name, whole)
+
+
+def test_the_payment_ids_are_only_compared_never_selected():
+    for name in ("_A2A_LIST_SQL", "_A2A_ONE_SQL"):
+        flat = _flat(getattr(orders, name))
+        assert flat.count("payment_method_id") == flat.count("r.card_method_id = r.payment_method_id"), name
+        assert "THEN 1 ELSE 0 END AS card_is_current" in flat, name
+
+
+def test_the_reap_held_predicate_names_only_its_known_columns():
+    words = set(re.findall(r"[a-z_]+", re.sub(r"'[^']*'", " ", _held_case(orders._REAP_LIST_SQL))))
+    words -= {"case", "when", "state", "in", "and", "is", "not", "null", "substr", "coalesce", "chr", "or"}
+    assert words <= _HELD_WORDS, sorted(words - _HELD_WORDS)
 
 
 def test_the_a2a_operator_close_code_is_the_reports():
@@ -210,6 +325,133 @@ def test_a_legacy_order_is_marked_and_its_money_is_in_minor_units():
     assert orders.psp_row({**base, "payment_status": "unpaid"}, _NAMES, frozenset())["state"] == "in_progress"
 
 
+# ── what is answered: an allowlist per shape ────────────────────────────────────────────────
+
+_POISON = "POISON-buyer@example.test"
+
+
+def _poisoned(row):
+    """The row with every buyer column a careless SELECT could bring along, each holding a marker."""
+    return {**row, **{column: _POISON for column in _BUYER_COLUMNS}}
+
+
+def _legacy(**overrides):
+    row = {"id": "ORD_1", "merchant_id": "merch_1", "store_id": None, "psp_used": "stripe", "psp_id": None,
+           "agent_id": None, "status": "processing", "payment_status": "paid", "fulfillment_status": None,
+           "total": "12.50", "total_refunded": "0", "currency": "USD", "shopify_order_id": None,
+           "created_at": _AT, "paid_at": _AT, "shipped_at": None, "delivered_at": None, "cancelled_at": None}
+    row.update(overrides)
+    return row
+
+
+def _reap(**overrides):
+    row = {"id": "rp_1", "agent_id": "agent_p", "state": "completed", "merchant_domain": "brand.example",
+           "product_name": "Tint", "currency": "JPY", "final_total_minor": 3000, "quoted_total_minor": 3000,
+           "reap_order_id": "r1", "last_error_code": None, "refusal_reason": None, "created_at": _AT,
+           "terminal_at": _AT, "held": 0, "audit_operator_ref": None, "parent_id": None}
+    row.update(overrides)
+    return row
+
+
+def test_every_row_builder_answers_exactly_its_allowed_keys_and_never_a_buyer_value():
+    built = {
+        "a2a": orders.a2a_row(_poisoned(_a2a()), _NAMES, frozenset()),
+        "reap": orders.reap_row(_poisoned(_reap()), _NAMES, frozenset()),
+        "ucp": orders.ucp_row(_poisoned(_handoff()), _NAMES),
+        "integrated_psp": orders.psp_row(_poisoned(_legacy()), _NAMES, frozenset()),
+    }
+    for source, row in built.items():
+        assert set(row) == orders.ROW_KEYS[source], (source, sorted(set(row) ^ orders.ROW_KEYS[source]))
+        assert set(row["agent"]) == orders.AGENT_KEYS
+        assert row["confirmed_by"] is None or set(row["confirmed_by"]) <= orders.CONFIRMED_BY_KEYS
+        assert _POISON not in json.dumps(row, default=str), source
+
+
+# ── text in ──────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "a\x1fb", "a\x7fb", "a\x85b", "a\ud800b"],
+                         ids=["nul", "c0", "del", "c1", "lone_surrogate"])
+def test_a_control_character_or_a_lone_surrogate_is_refused_without_echoing_it(bad):
+    with pytest.raises(ValueError) as caught:
+        orders.check_text(bad, "search", max_length=100)
+    assert bad not in str(caught.value)
+    assert orders.check_text("brand.example 50% ü 漢", "search", max_length=100) == "brand.example 50% ü 漢"
+    with pytest.raises(ValueError):
+        orders.check_text("x" * 101, "search", max_length=100)
+
+
+def _reads_nothing(monkeypatch):
+    seen = []
+
+    async def fake_read(sql, values):
+        seen.append(sql)
+        return "ok", []
+
+    monkeypatch.setattr(orders, "_read", fake_read)
+    return seen
+
+
+async def test_bad_text_is_refused_before_any_read(monkeypatch):
+    seen = _reads_nothing(monkeypatch)
+    window = report.Window(date(2026, 12, 1), date(2026, 12, 10))
+    with pytest.raises(ValueError):
+        await orders.build_list(window, q="pp\x00")
+    with pytest.raises(ValueError):
+        await orders.build_list(window, cursor=orders.encode_cursor("2026-12-10T00:00:00+00:00", "a2a", "pp\x00"))
+    with pytest.raises(ValueError):
+        await orders.build_detail("a2a", "pp\x00")
+    with pytest.raises(ValueError):
+        await orders.build_detail("a2a", "p" * (orders.MAX_ID_LENGTH + 1))
+    assert seen == []
+
+
+# ── names and the name search ────────────────────────────────────────────────────────────────
+
+
+async def test_more_agents_than_the_cap_is_truncated_not_ok(monkeypatch):
+    asked = {}
+
+    async def fake_read(sql, values):
+        asked.update(values)
+        return "ok", [{"agent_id": f"agent_{i:05d}", "agent_name": f"N{i}"} for i in range(values["max_rows"])]
+
+    monkeypatch.setattr(orders, "_read", fake_read)
+    status, names = await orders._names()
+    assert asked["max_rows"] == report.ROW_CAP + 1
+    assert (status, len(names)) == ("truncated", report.ROW_CAP)
+
+
+async def test_a_detail_reads_only_its_own_agent_and_none_for_the_internal_key(monkeypatch):
+    from utils.agent_identity import INTERNAL_TRUSTED_AGENT_PREFIX
+
+    asked = []
+
+    async def fake_read(sql, values):
+        asked.append((sql, dict(values)))
+        return "ok", [{"agent_id": "agent_p ", "agent_name": "Partner one"}]
+
+    monkeypatch.setattr(orders, "_read", fake_read)
+    assert await orders._name_of(" agent_p") == {"agent_p": "Partner one"}
+    assert asked == [(orders._AGENT_NAME_SQL, {"ws": orders._WS, "agent": "agent_p"})]
+    asked.clear()
+    assert await orders._name_of(INTERNAL_TRUSTED_AGENT_PREFIX + "abc") == {}
+    assert await orders._name_of(None) == {}
+    assert asked == []
+
+
+def test_the_name_search_sends_caller_identity_keys_and_the_internal_label_finds_the_internal_key():
+    from utils.agent_identity import INTERNAL_TRUSTED_AGENT_PREFIX, caller_identity
+
+    names = {"agent_p": "Partner one", INTERNAL_TRUSTED_AGENT_PREFIX: report.INTERNAL_AGENT_LABEL}
+    got = orders._search_values("partner", names)
+    assert got["q_agents"] == ["agent_p"] and got["agent_prefix"] == INTERNAL_TRUSTED_AGENT_PREFIX
+    label = orders._search_values(report.INTERNAL_AGENT_LABEL[:6], {})
+    assert label["q_agents"] == [INTERNAL_TRUSTED_AGENT_PREFIX]
+    # The SQL side trims with exactly what str.strip() takes off an ASCII id.
+    assert all(caller_identity(f"{ch}agent_p{ch}") == "agent_p" for ch in orders._WS)
+
+
 # ── the route ────────────────────────────────────────────────────────────────────────────────
 
 
@@ -291,6 +533,39 @@ async def test_the_list_passes_its_filters_and_refuses_bad_ones(client):
     assert (await http.get("/employee/orders", params={"from": "2026-01-01", "to": "2026-12-01"})).status_code == 400
     assert (await http.get("/employee/orders", params={"limit": 101})).status_code == 422
     assert (await http.get("/employee/orders", params={"q": "x" * 101})).status_code == 422
+
+
+@pytest.mark.parametrize("params", [{"to": "9999-12-31"}, {"from": "0001-01-01", "to": "0001-01-02"},
+                                    {"to": "2026-13-01"}, {"from": "26-1-1"}, {"to": "2026-12-10T00"}],
+                         ids=["far_future", "far_past", "no_such_month", "not_a_day", "too_long"])
+async def test_a_day_outside_the_years_or_not_a_day_is_a_400_that_does_not_echo_it(client, params):
+    http, _, calls, _, _ = client
+    got = await http.get("/employee/orders", params=params)
+    assert got.status_code in (400, 422), got.text
+    if got.status_code == 400:
+        for value in params.values():
+            assert value not in got.text
+    assert calls == []
+
+
+async def test_a_nul_in_the_search_or_the_order_id_is_a_400_not_an_outage(monkeypatch):
+    from fastapi import FastAPI
+
+    from routes import employee_orders as route
+    from utils.auth import get_current_user
+
+    seen = _reads_nothing(monkeypatch)
+    app = FastAPI()
+    app.include_router(route.router)
+    app.dependency_overrides[get_current_user] = lambda: {"sub": "staff_1", "role": "admin"}
+    monkeypatch.setenv(route.ENABLED_ENV, "true")
+    route._reset_for_tests()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        listed = await http.get("/employee/orders?q=pp%00")
+        one = await http.get("/employee/orders/a2a/pp%00")
+    route._reset_for_tests()
+    assert (listed.status_code, one.status_code) == (400, 400), (listed.text, one.text)
+    assert seen == []
 
 
 async def test_one_order_answers_404_when_missing_and_503_when_its_source_cannot_be_read(client):

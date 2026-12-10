@@ -12,8 +12,10 @@ No answer is cached: a page and its cursor must agree with the rows as they are.
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections import defaultdict, deque
+from datetime import date, datetime, timezone
 from typing import Deque, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
@@ -56,6 +58,28 @@ def _reset_for_tests() -> None:
     _calls.clear()
 
 
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+#: The days a window may name. Outside them a date's arithmetic can overflow (to=9999-12-31), and no order
+#: exists there anyway.
+_FIRST_YEAR = 2000
+
+
+def _day(value: Optional[str], what: str) -> Optional[date]:
+    """A UTC day, or a 400 with a fixed message (never the value) for anything else."""
+    if value is None:
+        return None
+    if not _DAY.fullmatch(value):
+        raise HTTPException(status_code=400, detail=f"{what} must be a day, YYYY-MM-DD")
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{what} must be a day, YYYY-MM-DD")
+    last = datetime.now(timezone.utc).date().year + 1
+    if not _FIRST_YEAR <= day.year <= last:
+        raise HTTPException(status_code=400, detail=f"{what} is outside the years orders exist in")
+    return day
+
+
 def _staff(current_user: dict) -> None:
     if current_user.get("role") not in EMPLOYEE_STAFF_ROLES:
         raise HTTPException(status_code=403, detail="Not authorized")
@@ -69,8 +93,8 @@ def _staff(current_user: dict) -> None:
 
 @router.get("/orders")
 async def list_orders(
-    from_: Optional[str] = Query(None, alias="from", description="First UTC day, YYYY-MM-DD"),
-    to: Optional[str] = Query(None, description="Last UTC day, YYYY-MM-DD (inclusive)"),
+    from_: Optional[str] = Query(None, alias="from", max_length=10, description="First UTC day, YYYY-MM-DD"),
+    to: Optional[str] = Query(None, max_length=10, description="Last UTC day, YYYY-MM-DD (inclusive)"),
     rail: str = Query("all", max_length=32),
     status: str = Query("any", max_length=32),
     q: str = Query("", max_length=100),
@@ -82,11 +106,14 @@ async def list_orders(
     from services import agent_activity_report as report
     from services import employee_orders as orders
 
+    start, end = _day(from_, "from"), _day(to, "to")
     try:
-        window = report.resolve_window(from_, to)
+        window = report.resolve_window(start.isoformat() if start else None, end.isoformat() if end else None)
         return await orders.build_list(window, rail=rail, status=status, q=q, cursor=cursor, limit=limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except (ValueError, OverflowError) as exc:
+        # Every ValueError raised on this path carries a fixed message, never the caller's input.
+        detail = str(exc) if isinstance(exc, ValueError) else "the window is outside the days orders exist in"
+        raise HTTPException(status_code=400, detail=detail)
 
 
 @router.get("/orders/{source}/{order_id}")
@@ -102,6 +129,8 @@ async def get_order(
         raise HTTPException(status_code=404, detail="Not Found")
     try:
         body = await orders.build_detail(source, order_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except LookupError:
         raise HTTPException(status_code=503, detail="Order source unavailable")
     if body is None:

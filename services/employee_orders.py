@@ -26,8 +26,19 @@ WHO CLOSED IT (decision 4). A person's close is named only where an append-only 
 Reap). A completed A2A row closed by hand carries only `last_error_code = operator_confirmed_paid` and NO
 audit row (gap F1), so it answers `person`, `audited: false`, no operator.
 
-NO BUYER DATA. Every statement names its columns; none reads an email, an address, a name, a buyer ref or
-hash, a client secret or a payment intent or method id. tests/test_employee_orders.py checks the SQL text.
+NO BUYER DATA, BY ALLOWLIST. Every statement names its columns, and tests/test_employee_orders.py pins the
+exact set each one reads (READ_COLUMNS there) and the exact keys each answer carries (ROW_KEYS, FACT_KEYS,
+STEP_KEYS here): a new column or key fails until a person adds it in the test, where it is seen. No statement
+reads a JSON column whole; only named keys of it (pinned too). Two payment ids are COMPARED in SQL and never
+returned: `card_method_id = payment_method_id` on an A2A row answers only 0/1 (is the recorded card network the
+paying card's, the report's guard).
+
+HELD ORDERS are read across ALL time, not the page's window: a row held 35 days ago is still a person's job.
+The block reads the newest HELD_CAP open rows per rail and says `held_truncated` when there were more.
+
+TEXT IN. A search, a cursor id or an order id with a NUL, a control character or a lone surrogate is refused
+(ValueError, the route's 400) before any read: Postgres refuses NUL in text, which would otherwise read as
+every source being unavailable.
 
 PAGING. Rows sort by (created_at, source rank, id) descending; the cursor is the last row's key. Each source
 reads the rows after the cursor (its own LIMIT), the merge keeps the first `limit`, and `next_cursor` is set
@@ -50,9 +61,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
-#: Open rail rows read for the "held first" block.
+#: Open rail rows read per rail for the "held first" block (all time); more is answered `held_truncated`.
 HELD_CAP = 200
 MAX_QUERY_LENGTH = 100
+MAX_ID_LENGTH = 128
 
 SOURCES = ("a2a", "reap", "ucp", "integrated_psp")
 #: Tie-break between rows created in the same microsecond: higher first.
@@ -80,6 +92,18 @@ _NETWORK_FILTER = {"vic": "visa", "agent_pay": "mastercard"}
 PSP_PAID = "paid"
 #: The cursor bound of a one-order read (no window, no cursor).
 _FAR_FUTURE = datetime(3000, 1, 1, tzinfo=timezone.utc)
+#: The held block's lower bound: all time.
+_FAR_PAST = datetime(1970, 1, 1, tzinfo=timezone.utc)
+#: What str.strip() takes off an agent id (utils.agent_identity.caller_identity), as btrim's characters.
+_WS = " \t\n\v\f\r"
+
+
+def _agent_match(alias: str) -> str:
+    """The name search, on the same form as utils.agent_identity.caller_identity: the id trimmed, and every
+    internal trusted key as the shared prefix. `q_agents` holds caller_identity keys."""
+    trimmed = f"btrim({alias}.agent_id, CAST(:ws AS TEXT))"
+    return (f"(CASE WHEN starts_with({trimmed}, CAST(:agent_prefix AS TEXT)) THEN CAST(:agent_prefix AS TEXT) "
+            f"ELSE {trimmed} END) = ANY(CAST(:q_agents AS TEXT[]))")
 
 # ── the reads ────────────────────────────────────────────────────────────────────────────────
 #
@@ -117,10 +141,10 @@ _A2A_LIST_SQL = """
        AND (CAST(:q AS TEXT) = ''
             OR r.id ILIKE :q_like ESCAPE '!' OR r.merchant_domain ILIKE :q_like ESCAPE '!'
             OR r.agent_id ILIKE :q_like ESCAPE '!' OR r.merchant_order_id ILIKE :q_like ESCAPE '!'
-            OR r.agent_id = ANY(CAST(:q_agents AS TEXT[])))
+            OR {AGENT_MATCH_R})
      ORDER BY r.created_at DESC, r.id COLLATE "C" DESC
      LIMIT :max_rows
-"""
+""".replace("{AGENT_MATCH_R}", _agent_match("r"))
 
 #: `held` is the ledger's needs-a-human predicate, the same text as services/agent_activity_report's Reap
 #: read (tests/test_employee_orders.py holds the two equal). A refusal for a reused idempotency key is no
@@ -151,14 +175,15 @@ _REAP_LIST_SQL = """
        AND (CAST(:q AS TEXT) = ''
             OR r.id ILIKE :q_like ESCAPE '!' OR r.merchant_domain ILIKE :q_like ESCAPE '!'
             OR r.agent_id ILIKE :q_like ESCAPE '!' OR r.reap_order_id ILIKE :q_like ESCAPE '!'
-            OR r.agent_id = ANY(CAST(:q_agents AS TEXT[])))
+            OR {AGENT_MATCH_R})
      ORDER BY r.created_at DESC, r.id COLLATE "C" DESC
      LIMIT :max_rows
-"""
+""".replace("{AGENT_MATCH_R}", _agent_match("r"))
 
 #: The hand-off, its referral click and its newest converted edge, by the report's own join (the column names
 #: are the ones agent_activity_report.handoff_status reads). Unlike the report, test hand-offs are READ, and
-#: marked: the Orders page shows test orders.
+#: marked: the Orders page shows test orders. Unlike the report, the edge's metadata is never read whole: the
+#: lateral answers only whether it names a partner provenance (the report's `edge_rail_sourced` rule).
 _UCP_LIST_SQL = """
     SELECT h.click_id AS handoff_id, h.agent_id, h.created_at, h.issued_at, h.dest_domain, h.merchant_id,
            h.context->>'referral_click_id' AS referral_click_id,
@@ -171,7 +196,7 @@ _UCP_LIST_SQL = """
            e.edge_id, e.order_id AS edge_order_id, e.converted_at AS edge_converted_at,
            e.created_at AS edge_created_at, e.currency AS edge_currency,
            e.gross_attributed_gmv_cents AS edge_gross_cents, e.refund_amount_cents AS edge_refund_cents,
-           CASE WHEN e.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS edge_rail_sourced
+           e.rail_sourced AS edge_rail_sourced
       FROM surface_click_events h
       LEFT JOIN surface_click_events c
         ON c.click_id = h.context->>'referral_click_id'
@@ -179,7 +204,8 @@ _UCP_LIST_SQL = """
        AND COALESCE(CAST(c.context->>'test_traffic' AS TEXT), '') NOT IN ('true', '1')
       LEFT JOIN LATERAL (
             SELECT x.edge_id, x.order_id, x.converted_at, x.created_at, x.currency,
-                   x.gross_attributed_gmv_cents, x.refund_amount_cents, x.metadata
+                   x.gross_attributed_gmv_cents, x.refund_amount_cents,
+                   CASE WHEN x.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS rail_sourced
               FROM commerce_attribution_edges x
              WHERE c.click_id IS NOT NULL
                AND x.click_id = c.click_id AND x.state = 'converted'
@@ -199,10 +225,10 @@ _UCP_LIST_SQL = """
        AND (CAST(:q AS TEXT) = ''
             OR h.click_id ILIKE :q_like ESCAPE '!' OR h.dest_domain ILIKE :q_like ESCAPE '!'
             OR h.agent_id ILIKE :q_like ESCAPE '!' OR e.order_id ILIKE :q_like ESCAPE '!'
-            OR h.agent_id = ANY(CAST(:q_agents AS TEXT[])))
+            OR {AGENT_MATCH_H})
      ORDER BY h.created_at DESC, h.click_id COLLATE "C" DESC
      LIMIT :max_rows
-"""
+""".replace("{AGENT_MATCH_H}", _agent_match("h"))
 
 #: Legacy orders: no customer column (name, email, address), no client secret, no payment intent or method.
 _PSP_LIST_SQL = """
@@ -221,10 +247,10 @@ _PSP_LIST_SQL = """
        AND (CAST(:q AS TEXT) = ''
             OR o.order_id ILIKE :q_like ESCAPE '!' OR o.merchant_id ILIKE :q_like ESCAPE '!'
             OR o.agent_id ILIKE :q_like ESCAPE '!' OR o.shopify_order_id ILIKE :q_like ESCAPE '!'
-            OR o.agent_id = ANY(CAST(:q_agents AS TEXT[])))
+            OR {AGENT_MATCH_O})
      ORDER BY o.created_at DESC, o.order_id COLLATE "C" DESC
      LIMIT :max_rows
-"""
+""".replace("{AGENT_MATCH_O}", _agent_match("o"))
 
 # ── one order, for the detail panel ──────────────────────────────────────────────────────────
 
@@ -304,11 +330,41 @@ _PSP_ONE_SQL = """
      WHERE o.order_id = :id AND COALESCE(o.is_deleted, FALSE) = FALSE
 """
 
-_AGENT_NAMES_SQL = report._AGENT_NAMES_SQL
+#: Every agent's public name, for the list and its name search (at most report.ROW_CAP; more is `truncated`).
+_AGENT_NAMES_SQL = """
+    SELECT g.agent_id, g.agent_name FROM agents g ORDER BY g.agent_id LIMIT :max_rows
+"""
 
-#: Column names that must never appear in a statement of this module.
-NEVER_READ = ("buyer_email", "shipping_address", "customer_name", "customer_email", "client_secret",
-              "payment_intent_id", "agent_user_ref", "buyer_ref", "buyer_id", "contact")
+#: One agent's public name, for the detail panel: by the same trimmed form caller_identity uses.
+_AGENT_NAME_SQL = """
+    SELECT g.agent_id, g.agent_name FROM agents g
+     WHERE btrim(g.agent_id, CAST(:ws AS TEXT)) = :agent
+     ORDER BY g.agent_id
+     LIMIT 2
+"""
+
+# ── the answer's keys: an allowlist (tests hold every builder's output to exactly these) ─────────
+
+_ROW_COMMON = ("id", "source", "rail", "state", "state_detail", "store", "store_order_id", "product", "agent",
+               "amount_minor", "amount_kind", "currency", "confirmed_by", "is_test", "created_at", "ended_at")
+ROW_KEYS = {
+    "a2a": frozenset(_ROW_COMMON),
+    "reap": frozenset(_ROW_COMMON),
+    "ucp": frozenset(_ROW_COMMON + ("refunded_minor",)),
+    "integrated_psp": frozenset(_ROW_COMMON + ("refunded_minor", "legacy")),
+}
+AGENT_KEYS = frozenset({"id", "name", "internal"})
+CONFIRMED_BY_KEYS = frozenset({"kind", "audited", "operator", "psp"})
+_RAIL_FACTS = ("variant", "quantity", "our_price_minor", "quoted_total_minor", "final_total_minor",
+               "shipping_minor", "tax_minor", "error_code", "refusal_reason")
+FACT_KEYS = {
+    "a2a": frozenset(_RAIL_FACTS + ("card_network",)),
+    "reap": frozenset(_RAIL_FACTS),
+    "ucp": frozenset({"merchant_id", "quoted_total_minor", "quoted_currency"}),
+    "integrated_psp": frozenset({"psp", "store_id", "status", "payment_status", "fulfillment_status",
+                                 "subtotal_minor", "shipping_minor", "tax_minor"}),
+}
+STEP_KEYS = frozenset({"at", "text", "source", "tone"})
 
 # ── small rules ──────────────────────────────────────────────────────────────────────────────
 
@@ -339,6 +395,18 @@ def _major_to_minor(value: Any, currency: Any) -> Optional[int]:
     return to_minor_units(amount, report.currency_code(currency))
 
 
+def check_text(value: str, what: str, *, max_length: int) -> str:
+    """`value` unchanged, or ValueError (a fixed message, never the value) when it is too long or holds a NUL,
+    a control character (C0, DEL, C1) or a lone surrogate."""
+    if len(value) > max_length:
+        raise ValueError(f"{what} is too long")
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or 127 <= code <= 159 or 0xD800 <= code <= 0xDFFF:
+            raise ValueError(f"{what} has a character that is not allowed")
+    return value
+
+
 def _last_code(row: Mapping[str, Any]) -> str:
     return str(row.get("last_error_code") or "")
 
@@ -367,6 +435,10 @@ def decode_cursor(cursor: Optional[str]) -> Optional[Tuple[datetime, str, str]]:
         raise ValueError("bad cursor") from exc
     if moment is None or source not in _RANK or not row_id:
         raise ValueError("bad cursor")
+    try:
+        check_text(row_id, "cursor", max_length=MAX_ID_LENGTH)
+    except ValueError as exc:
+        raise ValueError("bad cursor") from exc
     return moment, source, row_id
 
 
@@ -602,17 +674,41 @@ def _keeps(row: Mapping[str, Any], status: str) -> bool:
     return False
 
 
+def _name_map(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    return {report.agent_key(r.get("agent_id")): r.get("agent_name") for r in rows if r.get("agent_id")}
+
+
 async def _names() -> Tuple[str, Dict[str, Any]]:
-    status, rows = await _read(_AGENT_NAMES_SQL, {"max_rows": report.ROW_CAP})
-    return status, {report.agent_key(r.get("agent_id")): r.get("agent_name") for r in rows if r.get("agent_id")}
+    """ok | truncated (more agents than report.ROW_CAP: some names, and the name search, are missing) |
+    unavailable."""
+    status, rows = await _read(_AGENT_NAMES_SQL, {"max_rows": report.ROW_CAP + 1})
+    if status == "ok" and len(rows) > report.ROW_CAP:
+        status, rows = "truncated", rows[: report.ROW_CAP]
+    return status, _name_map(rows)
+
+
+async def _name_of(agent_id: Any) -> Dict[str, Any]:
+    """The one agent of a detail panel, by its caller_identity key; the internal key needs no read."""
+    from utils.agent_identity import is_internal_trusted_identity
+
+    key = report.agent_key(agent_id)
+    if key == report.NO_AGENT or is_internal_trusted_identity(key):
+        return {}
+    _status, rows = await _read(_AGENT_NAME_SQL, {"ws": _WS, "agent": key})
+    return _name_map(rows)
 
 
 def _search_values(q: str, names: Mapping[str, Any]) -> Dict[str, Any]:
+    from utils.agent_identity import INTERNAL_TRUSTED_AGENT_PREFIX
+
+    common = {"ws": _WS, "agent_prefix": INTERNAL_TRUSTED_AGENT_PREFIX}
     if not q:
-        return {"q": "", "q_like": "", "q_agents": []}
+        return {**common, "q": "", "q_like": "", "q_agents": []}
     lowered = q.lower()
-    agents = sorted(key for key, name in names.items() if isinstance(name, str) and lowered in name.lower())
-    return {"q": q, "q_like": like_pattern(q), "q_agents": agents}
+    agents = {key for key, name in names.items() if isinstance(name, str) and lowered in name.lower()}
+    if lowered in report.INTERNAL_AGENT_LABEL.lower():
+        agents.add(INTERNAL_TRUSTED_AGENT_PREFIX)
+    return {**common, "q": q, "q_like": like_pattern(q), "q_agents": sorted(agents)}
 
 
 async def _read_source(source: str, values: Dict[str, Any], rail: str, status: str) -> Tuple[str, List[Dict[str, Any]]]:
@@ -653,9 +749,7 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
         raise ValueError("unknown rail")
     if status not in STATUS_FILTERS:
         raise ValueError("unknown status")
-    q = (q or "").strip()
-    if len(q) > MAX_QUERY_LENGTH:
-        raise ValueError("search is too long")
+    q = check_text((q or "").strip(), "search", max_length=MAX_QUERY_LENGTH)
     limit = max(1, min(int(limit), MAX_LIMIT))
     position = decode_cursor(cursor)
     test_ids = report.test_purchase_ids()
@@ -666,11 +760,16 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
     source_status: Dict[str, str] = {s: "not_read" for s in SOURCES}
 
     held: List[Dict[str, Any]] = []
+    held_truncated = False
     if position is None and status in ("any", "held"):
+        # All time, not the window: an order held before the window is still a person's job.
+        all_time = {"since": _FAR_PAST, "until": _FAR_FUTURE, "ts": _FAR_FUTURE, "tie_mode": 2, "tie_id": ""}
         for source in (s for s in sources if s in ("a2a", "reap")):
-            got, raws = await _read_source(source, {**base, **_cursor_values(source, None, window),
-                                                    "only_open": 1, "max_rows": HELD_CAP}, rail, "any")
+            got, raws = await _read_source(source, {**base, **all_time, "only_open": 1, "max_rows": HELD_CAP + 1},
+                                           rail, "any")
             source_status[source] = got
+            if len(raws) > HELD_CAP:
+                held_truncated, raws = True, raws[:HELD_CAP]
             held.extend(r for r in (_to_row(source, raw, names, test_ids) for raw in raws) if r["state"] == "held")
         held.sort(key=_row_key, reverse=True)
 
@@ -705,6 +804,8 @@ async def build_list(window: report.Window, *, rail: str = "all", status: str = 
         "names": names_status,
         "rail_refunds": "not_shown",
         "held": held,
+        "held_scope": "all_time",
+        "held_truncated": held_truncated,
         "rows": rows,
         "next_cursor": next_cursor,
     }
@@ -795,14 +896,14 @@ async def build_detail(source: str, order_id: str) -> Optional[Dict[str, Any]]:
     fails (the route answers 503)."""
     if source not in SOURCES:
         raise ValueError("unknown source")
+    check_text(order_id, "order id", max_length=MAX_ID_LENGTH)
     test_ids = report.test_purchase_ids()
-    _names_status, names = await _names()
     missing: List[str] = []
 
     if source == "ucp":
         sql, values = _UCP_ONE_SQL, {"id": order_id, "ts": _FAR_FUTURE,
                                      "tie_mode": 2, "tie_id": "", "only_reported": 0, "only_refunded": 0,
-                                     "q": "", "q_like": "", "q_agents": [], "max_rows": 1}
+                                     **_search_values("", {}), "max_rows": 1}
     else:
         sql = {"a2a": _A2A_ONE_SQL, "reap": _REAP_ONE_SQL, "integrated_psp": _PSP_ONE_SQL}[source]
         values = {"id": order_id}
@@ -811,7 +912,7 @@ async def build_detail(source: str, order_id: str) -> Optional[Dict[str, Any]]:
         raise LookupError(source)
     if raw is None:
         return None
-    row = _to_row(source, raw, names, test_ids)
+    row = _to_row(source, raw, await _name_of(raw.get("agent_id")), test_ids)
     facts: Dict[str, Any] = {}
 
     if source in ("a2a", "reap"):

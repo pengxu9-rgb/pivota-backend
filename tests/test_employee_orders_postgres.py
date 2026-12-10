@@ -240,6 +240,50 @@ async def test_the_filters_and_the_search(db):
     assert (await got(q="%"))[0] == set(), "a typed % is matched as itself"
 
 
+async def test_a_held_order_older_than_the_window_is_still_held_first(db):
+    from services import employee_orders as orders
+
+    old = await _a2a_held()
+    # The ledger stamps created_at itself; only this test moves it back, past the 30-day default window.
+    await db.execute("UPDATE a2a_rail_purchases SET created_at = now() - interval '40 days' WHERE id = :id",
+                     {"id": old})
+    for status in ("any", "held"):
+        out = await orders.build_list(_window(), status=status)
+        assert [r["id"] for r in out["held"]] == [old], status
+        assert (out["held_scope"], out["held_truncated"]) == ("all_time", False)
+        assert old not in _by_id(out["rows"]), "the list itself keeps to its window"
+
+
+async def test_more_open_rows_than_the_cap_says_the_held_block_is_cut(db, monkeypatch):
+    from services import employee_orders as orders
+
+    first, second = await _a2a_held(), await _a2a_held()
+    monkeypatch.setattr(orders, "HELD_CAP", 1)
+    out = await orders.build_list(_window(), status="held")
+    assert out["held_truncated"] is True and len(out["held"]) == 1
+    assert out["held"][0]["id"] in {first, second}
+    monkeypatch.setattr(orders, "HELD_CAP", 2)
+    out = await orders.build_list(_window(), status="held")
+    assert out["held_truncated"] is False and {r["id"] for r in out["held"]} == {first, second}
+
+
+async def test_the_name_search_matches_ids_on_the_caller_identity_form(db):
+    from services import agent_activity_report as report
+    from services import employee_orders as orders
+    from utils.agent_identity import INTERNAL_TRUSTED_AGENT_PREFIX
+
+    inside = (await _a2a_open(agent=INTERNAL_TRUSTED_AGENT_PREFIX + "orders_pg"))["id"]
+    partner = await _a2a_completed(network="visa", final=100)
+    found = _by_id((await orders.build_list(_window(), q=report.INTERNAL_AGENT_LABEL))["rows"])
+    assert inside in found and partner not in found
+    assert found[inside]["agent"] == {"id": INTERNAL_TRUSTED_AGENT_PREFIX, "name": report.INTERNAL_AGENT_LABEL,
+                                      "internal": True}
+    by_name = _by_id((await orders.build_list(_window(), q="Partner one"))["rows"])
+    assert partner in by_name and inside not in by_name
+    detail = await orders.build_detail("a2a", partner)
+    assert detail["order"]["agent"]["name"] == "Partner one", "the detail reads its one agent"
+
+
 async def test_a_test_order_is_shown_and_marked(db, monkeypatch):
     import db.agent_purchase_ledger as parents
     from services import agent_activity_report as report
