@@ -232,7 +232,7 @@ async def get_pending_actions() -> List[Dict[str, Any]]:
             """SELECT 
                 g.action_id, g.agent_id, g.action_type, g.triggered_by,
                 g.action_payload, g.reason, g.created_at,
-                a.name as agent_name, a.email as agent_email
+                a.agent_name AS agent_name, a.owner_email AS agent_email
                FROM governance_actions_log g
                JOIN agents a ON g.agent_id = a.agent_id
                WHERE g.status = 'pending'
