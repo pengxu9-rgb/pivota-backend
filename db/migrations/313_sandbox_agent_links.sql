@@ -21,6 +21,9 @@
 -- schema-guard-exempt: no startup heal; production applies this file by hand as a gated one-off after its PR has
 -- merged. The sandbox does not need this table (it is production's record).
 --
+-- The status CHECK is written `status::text IN (...)`, the one spelling PostgreSQL deparses the same after a dump and
+-- restore, so a restored copy reads exactly as the reviewed shape.
+--
 -- Every name is schema-qualified, and the function pins its search_path: pg_restore runs with an empty search_path,
 -- and a writer's temporary table of the same name must not shadow this one.
 
@@ -29,7 +32,7 @@ CREATE TABLE IF NOT EXISTS public.sandbox_agent_links (
     prod_agent_id VARCHAR(50) NOT NULL CHECK (length(prod_agent_id) BETWEEN 1 AND 50),
     user_id INTEGER NOT NULL CHECK (user_id > 0),
     sandbox_agent_id VARCHAR(50) NOT NULL CHECK (sandbox_agent_id ~ '^agent_[0-9a-f]{16}$'),
-    status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unlinked')),
+    status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status::text IN ('active', 'unlinked')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     unlinked_at TIMESTAMPTZ,
     CONSTRAINT ck_sandbox_agent_links_unlinked_at CHECK ((status = 'unlinked') = (unlinked_at IS NOT NULL)),
