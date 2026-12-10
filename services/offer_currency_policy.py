@@ -129,6 +129,12 @@ async def get_quarantined_sources(
     global _cache_value, _cache_at
     if database is None:
         return []
+    if _seller_exclusion_on():
+        # ADR-033 P4: keep the exclusion snapshot the synchronous backstop in filter_out_quarantined_rows reads
+        # fresh (at most one bounded read a minute; a failure keeps the last copy and is counted).
+        from services.seller_admission.exclusion_check import current_snapshot
+
+        await current_snapshot()
     ts = time.monotonic() if now is None else now
     if _cache_value is not None and (ts - _cache_at) < _CACHE_TTL_SECONDS:
         return list(_cache_value)
@@ -217,9 +223,28 @@ def filter_out_quarantined_rows(
     A row with no resolvable identity is KEPT. This gate stops a known-bad
     storefront from publishing; requiring every row to prove its provenance
     would empty the lane instead.
+
+    ADR-033 P4 BACKSTOP: with SELLER_EXCLUSION on, a row a person's exclusion
+    covers (by any of its storefront hosts or its merchant) is dropped here too,
+    decided from the in-process snapshot (services.seller_admission
+    .exclusion_check.snapshot_excludes_card; this filter is synchronous), which
+    `get_quarantined_sources` refreshes. Off, this is exactly what it was.
     """
     if not products:
         return list(products or [])
+    if _seller_exclusion_on():
+        from services.seller_admission.exclusion_check import snapshot_excludes_card
+
+        products = [
+            p for p in products
+            if not snapshot_excludes_card(p, product_hosts(p), surface="quarantine_backstop")
+        ]
     if not quarantines:
         return list(products)
     return [p for p in products if not is_quarantined_row(p, quarantines)]
+
+
+def _seller_exclusion_on() -> bool:
+    from services.seller_admission.exclusion_check import seller_exclusion_enabled
+
+    return seller_exclusion_enabled()

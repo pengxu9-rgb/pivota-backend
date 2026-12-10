@@ -155,6 +155,17 @@ async def record_storefront_handoff(
     partner = _adopted_partner(context)
     if partner is None:
         return _refuse(REFUSED_STATUS, "partner_identity_required")
+    # ADR-033 P4: no hand-off is recorded for a seller a person excluded (409 seller_excluded), nor while that
+    # cannot be checked and no snapshot can decide (503 seller_check_unavailable). Nothing read with the switch off.
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        await _sx.require_seller_not_excluded(
+            domain=body.seller_host, merchant_id=body.merchant_id, market=body.buyer_market,
+            surface="storefront_handoff",
+        )
+    except _sx.SellerRefused as exc:
+        return JSONResponse(status_code=exc.status, content=_sx.refusal_body(exc))
     try:
         outcome = await handoffs.record_handoff(handoffs.HandoffRecord(
             record_id=body.record_id,

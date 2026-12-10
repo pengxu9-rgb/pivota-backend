@@ -587,6 +587,7 @@ def url_hash(url: str) -> str:
 
 def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 3600) -> str:
     now = _now_ts()
+    payload = _with_seller_ctx(payload)
     body = {
         "v": 0,
         "t": "redirect",
@@ -599,6 +600,23 @@ def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 360
     sig = hmac.new(_signing_secret().encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
     return f"{payload_b64}.{sig_b64}"
+
+
+def _with_seller_ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """ADR-033 P4: a NEW link carries its seller, so `/r` can find it even when the destination is an affiliate
+    tracking host. A ctx that names no seller domain gets the destination's registrable domain (never an
+    affiliate host's); the merchant id and the brand ride in the ctx where the minter knows them (`merchant_id`,
+    `seller_brand`). The payload is returned untouched with SELLER_EXCLUSION and SELLER_LINK_FIELDS both off.
+    Old tokens keep working: `/r` falls back to the merchant id, seller_ref and the destination host."""
+    from services.seller_admission.exclusion_check import TOKEN_SELLER_DOMAIN_KEY, token_seller_ctx
+
+    ctx = payload.get("ctx")
+    if not isinstance(ctx, dict) or ctx.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    extra = token_seller_ctx(destination_url=str(payload.get("dest") or "") or None)
+    if not extra.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    return {**payload, "ctx": {**ctx, TOKEN_SELLER_DOMAIN_KEY: extra[TOKEN_SELLER_DOMAIN_KEY]}}
 
 
 def parse_redirect_token_verified(token: str) -> tuple[Dict[str, Any], bool]:
@@ -926,6 +944,17 @@ async def resolve_outbound_link(input: Dict[str, Any], request_base_url: str) ->
         raise ValueError(ALLOWLIST_MARKET_UNKNOWN_REASON)
     if not await _is_domain_allowed(market=market, destination_url=dest_with_tracking):
         raise ValueError("DOMAIN_NOT_ALLOWED")
+
+    # ADR-033 P4 (S6 "the rule-based outbound link resolver"): no link for an excluded seller (POST /api/links/resolve
+    # answers matched:false with this reason). Nothing is read with SELLER_EXCLUSION off; unreadable serves (counted).
+    from services.seller_admission import exclusion_check as _sx
+
+    _seller_merchant = str(context.get("merchantId") or context.get("merchant_id") or "").strip() or None
+    if any(await _sx.excluded_flags(
+        [_sx.SellerRef(domain=dest, brand=brand), _sx.SellerRef(merchant_id=_seller_merchant, brand=brand)],
+        surface="outbound_link_rule",
+    )):
+        raise ValueError("SELLER_EXCLUDED")
 
     token_payload = {
         "market": market,

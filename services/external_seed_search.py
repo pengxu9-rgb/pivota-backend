@@ -379,6 +379,18 @@ EXTERNAL_SEED_SERVING_COLUMNS = (
 EXTERNAL_SEED_SERVING_SELECT_LIST = ", ".join(EXTERNAL_SEED_SERVING_COLUMNS)
 
 
+def seed_exclusion_clause() -> str:
+    """ADR-033 P4: the SERVING-ONLY companion of `build_seed_quarantine_anti_join`, placed beside it at every serving
+    seed statement and before its LIMIT: `AND external_product_seeds.excluded_by_admission_id IS NULL` with
+    SELLER_EXCLUSION on, the EMPTY string off (so the statement is byte for byte what it was). Deliberately NOT
+    folded into the quarantine fragment: that fragment's non-serving users (scripts/ops/relgraph_freshness_refresh,
+    the external_referral_readiness refresh queue, routes/accounts_orders_api, the census scripts) must still see
+    an excluded seller's rows. See services/seller_admission/exclusion_check."""
+    from services.seller_admission.exclusion_check import seed_exclusion_clause as _clause
+
+    return _clause()
+
+
 def build_seed_quarantine_anti_join() -> str:
     """The shared quarantine anti-join, scoped to what a seed row can supply.
 
@@ -575,7 +587,8 @@ async def fetch_external_seed_rows(
     # the count would make total_count advertise rows the page cannot contain —
     # the caller then pages into a tail that is permanently empty.
     # The suppressed-product anti-join likewise.
-    quarantine_clause = build_seed_quarantine_anti_join()
+    # ADR-033 P4: the exclusion mark, serving only ("" with SELLER_EXCLUSION off: the text is unchanged).
+    quarantine_clause = build_seed_quarantine_anti_join() + seed_exclusion_clause()
     suppression_clause = SEED_SUPPRESSED_PRODUCT_ANTI_JOIN
 
     query_sql = f"""

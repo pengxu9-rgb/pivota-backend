@@ -555,6 +555,9 @@ async def _open_a2a_purchase(
         # A `product_url` (A2A opens here; Reap resolves its own from the raw body): OUR record's key, after
         # the replay lookup and the merchant gates, as on the Reap route.
         product_key = await reap_routes._resolved_product_key(None, product_url, market_country)
+    # ADR-033 P4: the seller, again, now that the product (and so its brand) is known.
+    await reap_routes._refuse_if_seller_excluded(
+        merchant_domain=merchant_domain, market_country=market_country, product_key=product_key)
     if req.variant_id is not None:
         # The buyer's storefront variant, resolved to the catalog's own sku (never a door's spelling).
         variant_key = await reap_routes._resolve_selected_variant_key(
