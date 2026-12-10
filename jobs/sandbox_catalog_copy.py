@@ -336,6 +336,8 @@ EXCLUDED_TABLES: Mapping[str, str] = {
 #: Checked when this module loads (a spec naming one cannot exist), by the export before it reads, and
 #: by the importer on the manifest.
 NEVER_COPY_TABLES = frozenset({
+    # Production's links from portal apps to sandbox agents (migration 313): which developer was given which agent.
+    "sandbox_agent_links",
     "agents", "api_keys", "agent_api_keys", "agent_identity_issuers", "agent_oauth_clients",
     "agent_issued_cards", "ap2_trusted_issuers", "orders", "order_events", "buyer_identity_links",
     "shop_users", "shop_user_memberships", "shop_login_otps", "reap_agentic_buyer_refs",
@@ -343,6 +345,9 @@ NEVER_COPY_TABLES = frozenset({
     "a2a_rail_ledger", "merchant_psps", "commissions", "users", "employees",
     # An operator's close of a held card request: who closed which purchase, on what evidence (migration 308).
     "a2a_rail_held_wait_close_audit",
+    # The sandbox provision service's own bookkeeping (migration 312): which developer made which sandbox agent,
+    # signed-request replay records and idempotency records. Each sandbox keeps its own; never copied from prod.
+    "sandbox_agent_owners", "provision_requests", "provision_idempotency",
 })
 _NEVER_COPY_NAME = re.compile(
     r"(^|_)(agents|api_keys?|keys|secrets?|tokens?|credentials?|auth|issuers?|buyers?|orders?|consents?|"

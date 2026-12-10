@@ -2746,6 +2746,13 @@ async def _fetch_external_fallback_items(request: PivotQueryRequest) -> List[Piv
     ]
 
 
+def _citable_lane_has_room(*, offer_backed: int, limit: int) -> bool:
+    """Whether a citable item could still be returned. search_pivot_catalog keeps the FIRST
+    `limit * 2` of (canonical + external + citable) before it sorts, citable last, so once the
+    offer-backed items alone fill `limit * 2` every citable item is cut unseen."""
+    return offer_backed < limit * 2
+
+
 async def search_pivot_catalog(request: PivotQueryRequest) -> PivotQueryResponse:
     started = time.perf_counter()
     query_semantic_class = classify_query_semantic_class(request.query)
@@ -2798,11 +2805,21 @@ async def search_pivot_catalog(request: PivotQueryRequest) -> PivotQueryResponse
     #       never executes, and recall is byte-identical to today.
     #   (b) NOT strict_serving_mode — when the surface is commerce-explicit
     #       (shopping intent), citation-only rows are SUPPRESSED.
+    #   (c) the offer-backed items leave room for it. The merge below takes the
+    #       FIRST `limit * 2` of (canonical + external + citable) before sorting,
+    #       and citable items come last, so once canonical + external already
+    #       hold `limit * 2` items no citable item can be returned. The lane's
+    #       SQL (~0.2 s in prod) would only be thrown away: skipped, and the
+    #       response is the same item for item.
     #
     # Best-effort: any failure in the citable lane is swallowed so it can never
     # break the offer-backed recall above.
     citable_items: List[PivotResultItem] = []
-    if _index_eligible_recall_enabled() and not request.strict_serving_mode:
+    if (
+        _index_eligible_recall_enabled()
+        and not request.strict_serving_mode
+        and _citable_lane_has_room(offer_backed=len(canonical_items) + len(external_items), limit=request.limit)
+    ):
         try:
             citable_rows = await _fetch_citable_canonical_rows(
                 query=request.query,

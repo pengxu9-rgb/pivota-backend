@@ -507,6 +507,80 @@ def build_shopify_cart_permalink(
     return url
 
 
+# WooCommerce checkout link (WooCommerce >= 10.0, woocommerce/woocommerce#58140):
+#   https://<store>/checkout-link/?products=<id>:<qty>&...
+# The store empties the visitor's cart, adds the product, and redirects to its checkout page,
+# passing every other query parameter through (CheckoutLink.php: "Preserve the query string--pass
+# it to the checkout page", minus products/coupon/checkout-link/session). So the utm_* below land
+# on /checkout, where WooCommerce core Order Attribution (8.5+) records them on the order as
+# `_wc_order_attribution_utm_*` meta: `utm_content` carries OUR click id, the order-side join that
+# services/woocommerce_conversion_poller.extract_click_id_from_wc_order already reads.
+WOO_CHECKOUT_LINK_PATH = "/checkout-link/"
+WOO_CHECKOUT_LINK_UTM_SOURCE = "pivota"
+WOO_CHECKOUT_LINK_UTM_MEDIUM = "agent"
+WOO_CHECKOUT_LINK_MAX_QUANTITY = 99
+# A WooCommerce post id: a positive integer, ASCII digits only (str.isdigit would accept "١٢").
+_WOO_PRODUCT_ID = re.compile(r"[1-9][0-9]{0,19}")
+# The shape new_click_id() mints. It must match the poller's _CLICK_ID_RE, or an order this link
+# produced could never be joined back to its click (pinned by a test against the real poller).
+_WOO_CLICK_ID = re.compile(r"clk_[A-Za-z0-9_-]{6,64}")
+# A DNS name with a letter TLD: no IP literal, no `localhost`, nothing `normalize_shop_host` could
+# have cut down from a URL with userinfo or a path into a different host.
+_WOO_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def build_woo_checkout_link(
+    *,
+    shop_domain: Optional[str],
+    product_id: Optional[str],
+    click_id: Optional[str],
+    quantity: int = 1,
+) -> Optional[str]:
+    """A WooCommerce checkout link for one product, carrying our click id; None when one cannot
+    be built.
+
+    `product_id` is the id WooCommerce adds to the cart: a simple product's id, or the concrete
+    VARIATION id of a variable product. A variable parent, or a variation with an "Any" attribute,
+    does not reach checkout (since 11.3 the store redirects to the product page to choose options),
+    so the caller must pass a variation it has proven; this function cannot tell the two apart.
+
+    Refused (None), never repaired: a shop domain that is not a bare DNS name (a scheme, path,
+    port, userinfo, IP literal or `localhost` is refused, not stripped); a product id that is not a positive ASCII integer; a
+    quantity that is not an int in 1..99 (bool refused; the same range the A2A ledger stores); a
+    click id that is not our minted ``clk_...`` shape, because without it the order cannot be
+    attributed. Unlike the Shopify permalink, a bad quantity is not clamped to 1: a purchase link
+    must buy what was asked or nothing.
+
+    Limits the caller owns: the link assumes WordPress pretty permalinks and WooCommerce at the
+    host root (a subdirectory install serves `/checkout-link/` under its own path); a store below
+    WooCommerce 10.0 has no checkout-link route. Prove both before handing the link to a buyer.
+    The link carries no buyer data.
+    """
+    raw_host = shop_domain.strip().lower() if isinstance(shop_domain, str) else ""
+    host = normalize_shop_host(raw_host)
+    # The bare host only: a scheme, path, port or userinfo is refused, not stripped, because a
+    # path may be a subdirectory install whose checkout-link lives under it.
+    if not host or host != raw_host.rstrip(".") or not _WOO_HOST.fullmatch(host):
+        return None
+    pid = product_id.strip() if isinstance(product_id, str) else ""
+    if not _WOO_PRODUCT_ID.fullmatch(pid):
+        return None
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        return None
+    if not 1 <= quantity <= WOO_CHECKOUT_LINK_MAX_QUANTITY:
+        return None
+    cid = click_id.strip() if isinstance(click_id, str) else ""
+    if not _WOO_CLICK_ID.fullmatch(cid):
+        return None
+    query = (
+        f"products={pid}:{quantity}"
+        f"&utm_source={WOO_CHECKOUT_LINK_UTM_SOURCE}"
+        f"&utm_medium={WOO_CHECKOUT_LINK_UTM_MEDIUM}"
+        f"&utm_content={cid}"
+    )
+    return f"https://{host}{WOO_CHECKOUT_LINK_PATH}?{query}"
+
+
 # Query values a redacted cart/checkout URL may keep. Everything else is replaced: a hop in
 # Shopify's redirect chain carries more than `checkout[...]` — the shop.app hop's
 # `shop_pay_token` is a JWT whose payload embeds the whole landing URL, email and address
