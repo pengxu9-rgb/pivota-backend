@@ -1187,6 +1187,9 @@ _APP_MIDDLEWARE = {
     # SELLER_HOLD_CLEAR_WRITE is off and for /internal/sellers/v1* while SELLER_ADMISSION_AGENT is off, and passes every
     # other request through untouched; it reads no body and writes nothing.
     "SellerHoldClearDarkMiddleware", "SellerLiveAdmissionDarkMiddleware",
+    # Reviewed (CPS deals 4a, 2026-12-10): routes/dark_prefix.py answers 404 for /employee/cps* while
+    # CPS_DEALS_ENABLED is off and passes every other request through untouched; it reads no body and writes nothing.
+    "CpsDarkMiddleware",
 }
 _APP_HTTP_MIDDLEWARE_FUNCTIONS = {"add_service_version_headers", "cors_preflight_passthrough"}
 

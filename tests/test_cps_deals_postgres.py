@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from services import cps_deals
-from services.cps_deals import DealError
+from services.cps_deals import DealError, Staff
 from tests.test_a2a_rail_held_wait_close_postgres import _pg_bin
 
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
@@ -29,9 +29,13 @@ _UP = _ROOT / "db/migrations/311_cps_deals.sql"
 _DOWN = _ROOT / "db/migrations/down/311_cps_deals_down.sql"
 _SAFE_DB_MARKERS = ("_test", "dialect_check")
 _DROP = ("DROP TABLE IF EXISTS public.cps_deal_events, public.cps_deal_terms_decisions, public.cps_deal_terms, "
-         "public.cps_deal_domains, public.cps_deals, public.merchant_onboarding CASCADE")
+         "public.cps_deal_domains, public.cps_deals, public.merchant_onboarding, public.auth_memberships, "
+         "public.employees CASCADE")
+_EMPLOYEES = _ROOT / "db/migrations/031_create_employees_table.sql"
 
-ALICE, BOB = "staff_alice", "staff_bob"
+#: Two admins, each an employees row with an active employee membership (as POST /api/auth/login proves them).
+ALICE, BOB = Staff("emp_alice", "mem_alice"), Staff("emp_bob", "mem_bob")
+STAFF = (ALICE, BOB)
 TERMS = {"base_rate_bp": 800, "category_rates": {"skincare": 1000}, "return_window_days": 30,
          "invoice_currency": "USD", "payment_due_days": 30, "agent_share_bp": 2000}
 
@@ -64,6 +68,7 @@ async def db():
     try:
         await database.execute(_DROP)
         await database.execute(str(CreateTable(merchant_onboarding).compile(dialect=postgresql.dialect())))
+        await _staff_tables(database)
         await _apply_311(database)
         yield database
     finally:
@@ -72,6 +77,34 @@ async def db():
         finally:
             if not was_connected and database.is_connected:
                 await database.disconnect()
+
+
+async def _staff_tables(db, staff=STAFF):
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    from db.auth_identity import auth_memberships
+
+    for statement in _statements(_EMPLOYEES):
+        await db.execute(statement)
+    await db.execute(str(CreateTable(auth_memberships).compile(dialect=postgresql.dialect())))
+    for index in auth_memberships.indexes:
+        await db.execute(str(CreateIndex(index).compile(dialect=postgresql.dialect())))
+    for person in staff:
+        await _employee(db, person)
+
+
+async def _employee(db, person, *, role="admin", membership_status="active", employee_status="active",
+                    membership_type="employee", entity_id=None):
+    name = str(person)
+    await db.execute("INSERT INTO public.employees (employee_id, name, email, role, status) VALUES "
+                     "(:id, :name, :email, :role, :status) ON CONFLICT (employee_id) DO NOTHING",
+                     {"id": name, "name": name, "email": f"{name}@staff.invalid", "role": role,
+                      "status": employee_status})
+    await db.execute("INSERT INTO public.auth_memberships (membership_id, identity_id, membership_type, role, status, "
+                     "entity_id) VALUES (:mid, :iid, :type, :role, :status, :entity)",
+                     {"mid": person.membership_id, "iid": "idn_" + name, "type": membership_type, "role": role,
+                      "status": membership_status, "entity": entity_id or name})
 
 
 async def _refused(call, *args):
@@ -94,19 +127,62 @@ async def _live_deal(domains=("shop.example.com",)):
 
 # ── the rules, through the service ──────────────────────────────────────────────────────────────────────────────
 
+class _Undo(Exception):
+    pass
+
+
+async def _ready_when(*statements):
+    """deals_ready() with the statements applied, in a transaction rolled back after."""
+    from db.database import database
+
+    answer = None
+    try:
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+            answer = await cps_deals.deals_ready()
+            raise _Undo
+    except _Undo:
+        pass
+    return answer
+
+
 async def test_311_applied_whole_is_ready_and_each_missing_guard_makes_it_not_ready(db):
     assert await cps_deals.deals_ready()
     for table, names in cps_deals.TRIGGERS.items():
         for name in names:
-            await db.execute(f"ALTER TABLE public.{table} DISABLE TRIGGER {name}")
-            assert not await cps_deals.deals_ready(), name
-            await db.execute(f"ALTER TABLE public.{table} ENABLE TRIGGER {name}")
-            await db.execute(f"DROP TRIGGER {name} ON public.{table}")
-            assert not await cps_deals.deals_ready(), name
-            await _apply_311(db)
-            assert await cps_deals.deals_ready()
+            assert not await _ready_when(f"ALTER TABLE public.{table} DISABLE TRIGGER {name}"), name
+            # Review: ENABLE REPLICA does not fire for ordinary sessions; it is not ready either.
+            assert not await _ready_when(f"ALTER TABLE public.{table} ENABLE REPLICA TRIGGER {name}"), name
+            assert await _ready_when(f"ALTER TABLE public.{table} ENABLE ALWAYS TRIGGER {name}"), name
+            assert not await _ready_when(f"DROP TRIGGER {name} ON public.{table}"), name
+    assert await cps_deals.deals_ready()
     await db.execute("DROP TABLE public.cps_deal_events")
     assert not await cps_deals.deals_ready()
+
+
+@pytest.mark.parametrize("weakening", [
+    "DROP INDEX public.uq_cps_deal_domains_held",
+    "DROP INDEX public.uq_cps_deal_domains_held;\n"
+    "CREATE UNIQUE INDEX uq_cps_deal_domains_held ON public.cps_deal_domains (domain, held_from)",
+    "ALTER TABLE public.cps_deal_terms_decisions DROP CONSTRAINT ck_cps_deal_terms_second_person",
+    "ALTER TABLE public.cps_deal_terms_decisions DROP CONSTRAINT fk_cps_deal_terms_decisions_decided_by",
+    "ALTER TABLE public.cps_deal_events DROP CONSTRAINT fk_cps_deal_events_terms",
+    "ALTER TABLE public.cps_deals DROP CONSTRAINT ck_cps_deals_status;\nALTER TABLE public.cps_deals ADD CONSTRAINT "
+    "ck_cps_deals_status CHECK (status IS NOT NULL) NOT VALID",
+    "ALTER FUNCTION public.cps_deal_domains_guard() RESET search_path",
+    "ALTER FUNCTION public.cps_deals_guard() SECURITY DEFINER",
+    "CREATE OR REPLACE FUNCTION public.cps_refuse_mutation() RETURNS trigger LANGUAGE plpgsql "
+    "SET search_path = pg_catalog, pg_temp AS $fn$ BEGIN RETURN NULL; END; $fn$",
+    "DROP TRIGGER cps_deal_events_insert_checked ON public.cps_deal_events;\nCREATE TRIGGER "
+    "cps_deal_events_insert_checked BEFORE UPDATE ON public.cps_deal_events FOR EACH ROW EXECUTE FUNCTION "
+    "public.cps_deal_events_insert_guard()",
+])
+async def test_a_weakened_311_is_not_ready(db, weakening):
+    """Review: readiness reads more than names. The held index with its predicate, every named constraint
+    (validated), every function's body and settings, and every trigger's function and events."""
+    assert not await _ready_when(*weakening.split(";\n"))
+    assert await cps_deals.deals_ready()
 
 
 async def test_a_deal_goes_from_draft_to_live_only_with_second_person_terms_and_a_domain():
@@ -188,6 +264,10 @@ async def test_a_merchant_link_must_name_a_real_merchant(db):
     detail = await cps_deals.create_deal(ALICE, {"display_name": "X", "domains": ["x.example.com"],
                                                  "merchant_id": "merch_1", "contract_signed_on": "2026-12-01"})
     assert detail["deal"]["merchant_id"] == "merch_1" and detail["deal"]["contract_signed_on"] == "2026-12-01"
+    # Review: a deleted merchant is not a real one.
+    await db.execute("UPDATE public.merchant_onboarding SET status = 'deleted' WHERE merchant_id = 'merch_1'")
+    assert await _refused(cps_deals.create_deal, ALICE, {"display_name": "Y", "domains": ["y.example.com"],
+                                                         "merchant_id": "merch_1"}) == (400, "merchant_not_found")
 
 
 async def test_two_writers_racing_for_one_domain_leave_it_with_one_deal(db):
@@ -329,42 +409,185 @@ async def test_a_row_written_past_the_service_starts_in_its_first_state_and_on_t
     assert terms_id
 
 
-async def test_a_dated_row_must_commit_within_60_seconds_of_its_transactions_start(db):
-    """CURRENT_TIMESTAMP is the transaction's start: a transaction held open would date an approval (or a hold, a
-    release, a status entry) before anyone could see it. 311 refuses such a commit. Three transactions, one per
-    dated table, each really held open 61 seconds, side by side (one minute in all)."""
+# ── review 1: one id per person ─────────────────────────────────────────────────────────────────────────────────
+
+async def test_one_person_cannot_approve_their_own_terms_under_a_second_id(db):
+    """Review HIGH: the same admin signed in by the legacy route (sub = employee id) and by the membership route
+    (sub = identity id) had two ids. A write is now recorded under the proved employee id only."""
+    deal_id = await _deal()
+    terms_id = (await cps_deals.propose_terms(ALICE, deal_id, TERMS))["terms"][-1]["terms_id"]
+    # Alice's identity id with her own membership: not an employee id, so nothing is proved.
+    assert await _refused(cps_deals.decide_terms, Staff("idn_emp_alice", "mem_alice"), deal_id, terms_id,
+                          "approve") == (403, "staff_unproven")
+    # Alice's employee id under Bob's membership: the membership names Bob.
+    assert await _refused(cps_deals.decide_terms, Staff("emp_alice", "mem_bob"), deal_id, terms_id,
+                          "approve") == (403, "staff_unproven")
+    # The database refuses a decider who is not an employee, and the same employee in another case.
+    await _employee(db, Staff("EMP_ALICE", "mem_alice_upper"))
+    for decider, words in (("idn_emp_alice", "written by an active employee only"),
+                           ("EMP_ALICE", "ck_cps_deal_terms_second_person"),
+                           (" emp_bob", "written by an active employee only|ck_cps_deal_terms_decisions_decided_by")):
+        with pytest.raises(Exception, match=words):
+            await db.execute("INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, "
+                             "decided_by) VALUES (:t, 'emp_alice', 'approved', :d)", {"t": terms_id, "d": decider})
+    await cps_deals.decide_terms(BOB, deal_id, terms_id, "approve")
+
+
+@pytest.mark.parametrize("change, code", [
+    ({"membership_status": "inactive"}, "staff_unproven"),
+    ({"role": "employee"}, "staff_unproven"),
+    ({"membership_type": "merchant"}, "staff_unproven"),
+    ({"entity_id": "emp_bob"}, "staff_unproven"),
+])
+async def test_a_write_needs_an_active_admin_employee_membership_for_that_id_now(db, change, code):
+    carol = Staff("emp_carol", "mem_carol")
+    await _employee(db, carol, **change)
+    assert await _refused(cps_deals.create_deal, carol, {"display_name": "C", "domains": ["c.example.com"]}) == (
+        403, code)
+
+
+async def test_an_employee_made_inactive_writes_nothing_even_past_the_service(db):
+    deal_id = await _deal()
+    await db.execute("UPDATE public.employees SET status = 'inactive' WHERE employee_id = 'emp_alice'")
+    assert await _refused(cps_deals.add_domain, ALICE, deal_id, "more.example.com") == (403, "staff_unproven")
+    with pytest.raises(Exception, match="written by an active employee only"):
+        await db.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) VALUES "
+                         "(:d, 'domain_added', 'emp_alice', 'x.example.com')", {"d": deal_id})
+
+
+# ── review 2-4: locks and the clock ─────────────────────────────────────────────────────────────────────────────
+
+async def test_two_releases_racing_on_a_live_deal_leave_it_a_domain(db):
+    """Review 4: each session released one of a live deal's two domains, and both committed. The guard now locks
+    the deal's row first, so the second waits, then sees the first's release."""
+    import asyncpg
+
+    deal_id, _ = await _live_deal(domains=("a.example.com", "b.example.com"))
+    dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    first, second = await asyncpg.connect(dsn), await asyncpg.connect(dsn)
+    try:
+        release = "UPDATE public.cps_deal_domains SET released_at = now() WHERE deal_id = $1 AND domain = $2"
+        tx1 = first.transaction()
+        await tx1.start()
+        await first.execute(release, deal_id, "a.example.com")
+        tx2 = second.transaction()
+        await tx2.start()
+        racing = asyncio.create_task(second.execute(release, deal_id, "b.example.com"))
+        await asyncio.sleep(0.5)
+        assert not racing.done(), "the second release waits for the deal's lock"
+        await tx1.commit()
+        with pytest.raises(asyncpg.RaiseError, match="a live deal keeps a domain"):
+            await racing
+        await tx2.rollback()
+    finally:
+        await first.close()
+        await second.close()
+    got = await db.fetch_one("SELECT COUNT(*) AS n FROM public.cps_deal_domains WHERE deal_id = :d "
+                             "AND released_at IS NULL", {"d": deal_id})
+    assert got["n"] == 1
+
+
+async def test_a_hold_taken_while_another_deal_releases_the_domain_starts_after_that_release(db):
+    """Review 3: B's transaction started at T1, waited, A released at T2 > T1, and B's hold was dated T1: two deals
+    held one domain over [T1, T2). Holds and releases of one domain now take turns, dated after the lock."""
+    import asyncpg
+
+    a = await _deal(domains=("shared.example.com",), name="A")
+    b = await _deal(domains=("b-own.example.com",), name="B")
+    dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    first, second = await asyncpg.connect(dsn), await asyncpg.connect(dsn)
+    try:
+        tx2 = second.transaction()
+        await tx2.start()
+        await second.execute("SELECT now()")  # B's transaction starts first
+        tx1 = first.transaction()
+        await tx1.start()
+        await first.execute("UPDATE public.cps_deal_domains SET released_at = now() WHERE deal_id = $1", a)
+        racing = asyncio.create_task(second.execute(
+            "INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES ($1, 'shared.example.com')", b))
+        await asyncio.sleep(0.5)
+        assert not racing.done(), "B's hold waits for A's release to commit"
+        await first.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) VALUES "
+                            "($1, 'domain_released', 'emp_alice', 'shared.example.com')", a)
+        await tx1.commit()
+        await racing
+        await tx2.commit()
+    finally:
+        await first.close()
+        await second.close()
+    rows = await db.fetch_all("SELECT deal_id, held_from, released_at FROM public.cps_deal_domains "
+                              "WHERE domain = 'shared.example.com' ORDER BY held_from")
+    assert [r["deal_id"] for r in rows] == [a, b]
+    assert rows[1]["held_from"] > rows[0]["released_at"]
+
+
+async def test_a_deal_does_not_go_live_in_the_transaction_that_created_it(db):
+    """The ledger's run locks every deal row it can see; a deal made and taken live in one transaction would never
+    have been seen. Going live needs a transaction after the creating one."""
     from db.database import database
 
-    deal_id = await _deal(domains=("slow.example.com",), name="Slow")
-    terms_id = (await cps_deals.propose_terms(ALICE, deal_id, TERMS))["terms"][-1]["terms_id"]
-    statements = {
-        "cps_deal_terms_decisions": f"INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, "
-                                    f"decided_by) VALUES ('{terms_id}', '{ALICE}', 'approved', '{BOB}')",
-        "cps_deal_domains": f"INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES ('{deal_id}', "
-                            "'late.example.com')",
-        "cps_deal_events": f"INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) VALUES ('{deal_id}', "
-                           f"'domain_added', '{ALICE}', 'x.example.com')",
-    }
+    deal_id, terms_id = "cpsd_" + "7" * 24, "cpst_" + "7" * 24
+    with pytest.raises(Exception, match="after the transaction that created it"):
+        async with database.transaction():
+            for sql in (
+                    f"INSERT INTO public.cps_deals (deal_id, display_name, status, created_by) VALUES "
+                    f"('{deal_id}', 'Same', 'draft', 'emp_alice')",
+                    f"INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES ('{deal_id}', 'same.example.com')",
+                    f"INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, basis, return_window_days, "
+                    f"invoice_currency, payment_due_days, agent_share_bp, proposed_by) VALUES ('{terms_id}', "
+                    f"'{deal_id}', 800, 'item_price_before_tax_and_shipping', 30, 'USD', 30, 0, 'emp_alice')",
+                    f"INSERT INTO public.cps_deal_terms_decisions (terms_id, proposed_by, decision, decided_by) "
+                    f"VALUES ('{terms_id}', 'emp_alice', 'approved', 'emp_bob')",
+                    f"UPDATE public.cps_deals SET status = 'live' WHERE deal_id = '{deal_id}'"):
+                await database.execute(sql)
 
-    async def held_open(statement):
-        try:
-            async with database.connection() as conn:
-                async with conn.transaction():
-                    await conn.execute(statement)
-                    await conn.execute("SELECT pg_sleep(61)")
-        except Exception as exc:  # noqa: BLE001 - the refusal is the answer
-            return str(exc)
-        return "committed"
 
-    answers = await asyncio.gather(*(asyncio.create_task(held_open(sql), context=contextvars.Context())
-                                     for sql in statements.values()))
-    for table, answer in zip(statements, answers):
-        assert f"{table}: a dated row must commit within 60 seconds" in answer, (table, answer)
-    got = await db.fetch_one(
-        "SELECT (SELECT COUNT(*) FROM public.cps_deal_terms_decisions WHERE terms_id = :t) AS decisions, "
-        "(SELECT COUNT(*) FROM public.cps_deal_domains WHERE domain = 'late.example.com') AS domains, "
-        "(SELECT COUNT(*) FROM public.cps_deal_events WHERE domain = 'x.example.com') AS events", {"t": terms_id})
-    assert (got["decisions"], got["domains"], got["events"]) == (0, 0, 0)
+async def test_a_write_waits_for_the_ledgers_run_then_answers_deal_busy(db, monkeypatch):
+    """The ledger's run (314) holds FOR SHARE on every deal while it reads them; a write waits LOCK_TIMEOUT."""
+    import asyncpg
+
+    monkeypatch.setattr(cps_deals, "_LOCK_TIMEOUT_SQL", "SET LOCAL lock_timeout = '300ms'")
+    deal_id = await _deal()
+    run = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = run.transaction()
+        await tx.start()
+        await run.execute("SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE")
+        # Bounded here too: without the lock timeout the write would wait for as long as the run holds the deal.
+        assert await asyncio.wait_for(_refused(cps_deals.add_domain, ALICE, deal_id, "later.example.com"), 10) == (
+            409, "deal_busy")
+        await tx.rollback()
+    finally:
+        await run.close()
+    await cps_deals.add_domain(ALICE, deal_id, "later.example.com")
+
+
+@pytest.mark.parametrize("sql, words", [
+    # Review 9: a history entry names its own deal's terms only.
+    ("INSERT INTO public.cps_deal_events (deal_id, kind, actor, terms_id) VALUES (:other, 'terms_proposed', "
+     "'emp_alice', :terms)", "fk_cps_deal_events_terms"),
+    # Review 9: category rates are checked by the database too.
+    ("INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, category_rates, basis, return_window_days, "
+     "invoice_currency, payment_due_days, agent_share_bp, proposed_by) VALUES ('cpst_' || repeat('8', 24), :deal, "
+     "800, '{\"skincare\": 10001}', 'item_price_before_tax_and_shipping', 30, 'USD', 30, 0, 'emp_alice')",
+     "a category rate is"),
+    ("INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, category_rates, basis, return_window_days, "
+     "invoice_currency, payment_due_days, agent_share_bp, proposed_by) VALUES ('cpst_' || repeat('8', 24), :deal, "
+     "800, '{\"skincare\": 1.5}', 'item_price_before_tax_and_shipping', 30, 'USD', 30, 0, 'emp_alice')",
+     "a category rate is"),
+    ("INSERT INTO public.cps_deal_terms (terms_id, deal_id, base_rate_bp, category_rates, basis, return_window_days, "
+     "invoice_currency, payment_due_days, agent_share_bp, proposed_by) VALUES ('cpst_' || repeat('8', 24), :deal, "
+     "800, '{\"Skin Care\": 100}', 'item_price_before_tax_and_shipping', 30, 'USD', 30, 0, 'emp_alice')",
+     "a category rate is"),
+    # Review 9: no IP address is held as a store domain.
+    ("INSERT INTO public.cps_deal_domains (deal_id, domain) VALUES (:deal, '10.0.0.1')", "ck_cps_deal_domains_domain"),
+])
+async def test_the_database_refuses_what_the_review_found_the_service_alone_refused(db, sql, words):
+    deal_id = await _deal()
+    other, terms_id = await _live_deal(domains=("other.example.com",))
+    values = {k: v for k, v in {"deal": deal_id, "other": deal_id, "terms": terms_id}.items() if f":{k}" in sql}
+    with pytest.raises(Exception, match=words):
+        await db.execute(sql, values)
 
 
 async def test_ending_a_live_deal_releases_its_domains_after_the_status_and_its_entry(db):
@@ -385,6 +608,7 @@ async def test_311_down_refuses_while_a_deal_exists_and_drops_everything_once_em
         await db.execute(_DOWN.read_text("utf-8"))
     assert await cps_deals.deals_ready()
     await db.execute(_DROP)
+    await _staff_tables(db)
     await _apply_311(db)
     await db.execute(_DOWN.read_text("utf-8"))
     left = await db.fetch_one(
@@ -393,6 +617,30 @@ async def test_311_down_refuses_while_a_deal_exists_and_drops_everything_once_em
     assert (left["tables"], left["functions"]) == (0, 0)
     await _apply_311(db)
     await _apply_311(db)  # and again: every statement may be re-run
+    assert await cps_deals.deals_ready()
+
+
+async def test_311_down_waits_for_a_deal_being_written_and_then_refuses(db):
+    """Review 6: the down file's check had no lock, so a deal committed while it ran could be dropped. It locks the
+    table first: the down file waits for the writer, then sees the deal."""
+    import asyncpg
+
+    dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    writer, down = await asyncpg.connect(dsn), await asyncpg.connect(dsn)
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute("INSERT INTO public.cps_deals (deal_id, display_name, status, created_by) VALUES "
+                             "('cpsd_' || repeat('6', 24), 'Late', 'draft', 'emp_alice')")
+        racing = asyncio.create_task(down.execute(_DOWN.read_text("utf-8")))
+        await asyncio.sleep(0.5)
+        assert not racing.done(), "the down file waits for the writer"
+        await tx.commit()
+        with pytest.raises(asyncpg.RaiseError, match="311 down refused"):
+            await racing
+    finally:
+        await writer.close()
+        await down.close()
     assert await cps_deals.deals_ready()
 
 
@@ -458,16 +706,19 @@ async def test_311_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
                                    "decided_by) SELECT terms_id, proposed_by, 'approved', proposed_by "
                                    "FROM public.cps_deal_terms LIMIT 1")
             nxt = await conn.fetchval("INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) "
-                                      "VALUES ($1, 'domain_added', 'staff_x', 'z.example.com') RETURNING event_id",
+                                      "VALUES ($1, 'domain_added', 'emp_alice', 'z.example.com') RETURNING event_id",
                                       deal_id)
             assert nxt == 6  # the event sequence came back at its value
             # ... and the INSERT guards came back with the tables.
             with pytest.raises(asyncpg.RaiseError, match="does not follow"):
                 await conn.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor) "
-                                   "VALUES ($1, 'paused', 'staff_x')", deal_id)
+                                   "VALUES ($1, 'paused', 'emp_alice')", deal_id)
             with pytest.raises(asyncpg.RaiseError, match="created draft"):
                 await conn.execute("INSERT INTO public.cps_deals (deal_id, display_name, status, created_by) "
-                                   "VALUES ('cpsd_' || repeat('9', 24), 'X', 'live', 'staff_x')")
+                                   "VALUES ('cpsd_' || repeat('9', 24), 'X', 'live', 'emp_alice')")
+            with pytest.raises(asyncpg.RaiseError, match="active employee"):
+                await conn.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor, domain) "
+                                   "VALUES ($1, 'domain_added', 'staff_x', 'q.example.com')", deal_id)
             with pytest.raises(asyncpg.RaiseError, match="history"):
                 await conn.execute("UPDATE public.cps_deals SET status = 'paused' WHERE deal_id = $1", deal_id)
         finally:

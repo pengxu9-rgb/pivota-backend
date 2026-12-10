@@ -1,9 +1,13 @@
 """/employee/cps/deals: direct CPS deals for staff (services/cps_deals). The employee portal's Revenue > Deals and
-the CPS deal page (Phase 4a, reports/employee_portal_phase4_plan_2026_12_10.md).
+the CPS deal page (Phase 4a).
 
-Dark behind CPS_DEALS_ENABLED (default off: 404, as if the route did not exist, before auth), the same pattern as
-routes/employee_orders. Reads: staff (utils.auth.EMPLOYEE_STAFF_ROLES). Writes: admins (utils.auth.ADMIN_ROLES),
-each recorded under the caller's user id; approving terms needs a second admin (plan decision 4).
+Dark behind CPS_DEALS_ENABLED: while it is off, CpsDarkMiddleware answers every request under /employee/cps but
+OPTIONS with an absent path's 404, before routing, body parsing and auth (so no 405 or 422 shows the surface exists).
+Reads: staff (utils.auth.EMPLOYEE_STAFF_ROLES). Writes: admins (utils.auth.ADMIN_ROLES) signed in through an
+EMPLOYEE MEMBERSHIP (POST /api/auth/login): each write is recorded under the token's employee_id claim, which the
+service proves against the membership in the write's transaction. A token with no employee membership (the legacy
+/auth/signin one, whose sub is the employee id, or any other) writes nothing: one id per person, so approving terms
+needs a second PERSON.
 
 While migration 311 is not applied whole (services/cps_deals.deals_ready), every route answers 503.
 Load: at most RATE_LIMIT_PER_MINUTE calls per staff user per minute (429 beyond). Every refusal's message is a
@@ -20,6 +24,7 @@ from typing import Any, Deque, Dict, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from routes.dark_prefix import DarkPrefixMiddleware
 from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_user
 
 ENABLED_ENV = "CPS_DEALS_ENABLED"
@@ -29,6 +34,11 @@ RATE_LIMIT_PER_MINUTE = 60
 
 def cps_deals_enabled() -> bool:
     return str(os.getenv(ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+class CpsDarkMiddleware(DarkPrefixMiddleware):
+    prefix = "/employee/cps"
+    enabled = staticmethod(cps_deals_enabled)
 
 
 def _require_enabled() -> None:
@@ -56,15 +66,28 @@ def _reset_for_tests() -> None:
     _calls.clear()
 
 
-def _caller(current_user: dict, roles) -> str:
+def _caller(current_user: dict, roles, *, write: bool = False):
+    """A reader's rate-limit key (its sub), or for a write a services.cps_deals.Staff: the
+    employee_id and membership_id claims of an employee-membership token, never the sub."""
+    from services.cps_deals import Staff
+
     if current_user.get("role") not in roles:
         raise HTTPException(status_code=403, detail="Not authorized")
     user_key = str(current_user.get("sub") or "").strip()
     if not user_key:
         raise HTTPException(status_code=403, detail="Not authorized")
+    staff = None
+    if write:
+        employee_id = current_user.get("employee_id")
+        membership_id = current_user.get("membership_id")
+        if (current_user.get("membership_type") != "employee" or not isinstance(employee_id, str)
+                or not isinstance(membership_id, str) or not employee_id.strip() or not membership_id.strip()):
+            raise HTTPException(status_code=403, detail="employee_membership_required")
+        staff = Staff(employee_id, membership_id)
+        user_key = employee_id
     if not _allow(user_key, time.monotonic()):
         raise HTTPException(status_code=429, detail="Too many requests")
-    return user_key
+    return staff if staff is not None else user_key
 
 
 async def _run(call):
@@ -126,36 +149,36 @@ async def get_deal(deal_id: str = _DEAL_ID, current_user: dict = Depends(get_cur
 
 @router.post("/deals", status_code=201)
 async def create_deal(body: NewDeal, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.create_deal(actor, body.model_dump()))
 
 
 @router.post("/deals/{deal_id}/domains")
 async def add_domain(body: DomainBody, deal_id: str = _DEAL_ID, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.add_domain(actor, deal_id, body.domain))
 
 
 @router.post("/deals/{deal_id}/domains/release")
 async def release_domain(body: DomainBody, deal_id: str = _DEAL_ID, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.release_domain(actor, deal_id, body.domain))
 
 
 @router.post("/deals/{deal_id}/terms", status_code=201)
 async def propose_terms(body: TermsBody, deal_id: str = _DEAL_ID, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.propose_terms(actor, deal_id, body.model_dump(exclude_none=True)))
 
 
 @router.post("/deals/{deal_id}/terms/{terms_id}/{action}")
 async def decide_terms(action: Literal["approve", "reject", "withdraw"], deal_id: str = _DEAL_ID,
                        terms_id: str = _TERMS_ID, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.decide_terms(actor, deal_id, terms_id, action))
 
 
 @router.post("/deals/{deal_id}/status")
 async def change_status(body: StatusBody, deal_id: str = _DEAL_ID, current_user: dict = Depends(get_current_user)):
-    actor = _caller(current_user, ADMIN_ROLES)
+    actor = _caller(current_user, ADMIN_ROLES, write=True)
     return await _run(lambda s: s.change_status(actor, deal_id, body.action))

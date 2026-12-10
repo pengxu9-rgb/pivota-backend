@@ -4,6 +4,7 @@ the flag, readiness and the refusal codes. The rules themselves run on Postgres 
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -34,6 +35,10 @@ def _code(call, *args):
     ("www.example.com", "example.com"),
     ("  example.co.uk. ", "example.co.uk"),
     ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+    # Review 8: "www." is taken off however many times it is there (the database refuses a leading one).
+    ("www.www.shop.example", "shop.example"),
+    ("WWW.www.Shop.Example", "shop.example"),
+    ("1password.example", "1password.example"),
 ])
 def test_a_domain_is_held_in_one_form(raw, host):
     assert cps_deals.normalize_domain(raw) == host
@@ -43,6 +48,8 @@ def test_a_domain_is_held_in_one_form(raw, host):
     "https://example.com", "example.com/path", "example.com:443", "user@example.com", "example", "",
     "bücher.example", "-bad.example", "bad-.example", "ex ample.com", "a" * 64 + ".com", 7, None,
     "example..com", ".example.com",
+    # Review 9: an IP address is not a store domain; ASCII is checked before lower case (KELVIN SIGN lowers to "k").
+    "10.0.0.1", "192.168.1.1.", "www.10.0.0.1", "shop.example.123", "\u212aelvin.example", "www.www.",
 ])
 def test_anything_but_a_plain_host_is_refused(raw):
     assert _code(cps_deals.normalize_domain, raw) == (400, "domain_invalid")
@@ -60,7 +67,7 @@ def test_the_python_domain_rule_is_the_migrations_rule():
     """Every host the service accepts, 311's CHECK accepts too (the same pattern, and no leading www.)."""
     up = _UP.read_text()
     assert "domain ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'" in up
-    assert "left(domain, 4) <> 'www.'" in up
+    assert "left(domain, 4) <> 'www.'" in up and "domain !~ '\\.[0-9]+$'" in up
     pattern = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
     for raw in ("Shop.Example.COM", "www.example.com", "xn--bcher-kva.example", "a-b.c-d.example"):
         assert pattern.match(cps_deals.normalize_domain(raw))
@@ -140,16 +147,41 @@ def test_311_states_how_it_is_applied_and_qualifies_every_name():
             assert re.search(rf"CREATE (?:OR REPLACE |CONSTRAINT )TRIGGER {name}\s+(?:BEFORE|AFTER) [A-Z ]+ ON "
                              rf"public\.{table}\b", up), name
     # The constraint trigger has no OR REPLACE: it is dropped first, so the file can be re-run.
-    for name, table in (("cps_deals_status_checked", "cps_deals"), ("cps_deal_domains_dated", "cps_deal_domains"),
-                        ("cps_deal_terms_decisions_dated", "cps_deal_terms_decisions"),
-                        ("cps_deal_events_dated", "cps_deal_events")):
-        assert f"DROP TRIGGER IF EXISTS {name} ON public.{table};" in up
+    assert "DROP TRIGGER IF EXISTS cps_deals_status_checked ON public.cps_deals;" in up
     assert "DEFERRABLE INITIALLY DEFERRED" in up
+    # Review: no plan file outside the repo is cited.
+    assert "reports/employee_portal_phase4_plan" not in up
+    assert "reports/employee_portal_phase4_plan" not in (_ROOT / "services/cps_deals.py").read_text()
+    assert "reports/employee_portal_phase4_plan" not in (_ROOT / "routes/employee_cps_deals.py").read_text()
+
+
+def test_readiness_knows_each_function_body_as_311_writes_it():
+    up = _UP.read_text()
+    bodies = dict(re.findall(r"CREATE OR REPLACE FUNCTION public\.(\w+)\(\) RETURNS trigger\nLANGUAGE plpgsql SET "
+                             r"search_path = pg_catalog, pg_temp AS \$fn\$(.*?)\$fn\$;", up, re.S))
+    assert {name: hashlib.md5(body.encode()).hexdigest() for name, body in bodies.items()} == cps_deals.FUNCTIONS
+    named = set(re.findall(r"CONSTRAINT ((?:pk|ck|fk|uq)_\w+)", up)) | {"cps_deals_status_checked"}
+    assert {entry.split(".", 1)[1].rsplit(":", 1)[0] for entry in cps_deals.CONSTRAINTS} == named
+    for table, triggers in cps_deals.TRIGGERS.items():
+        for name, (function, _) in triggers.items():
+            assert re.search(rf"TRIGGER {name}\s+(?:BEFORE|AFTER) [A-Z ]+ ON public\.{table}\b[^;]*"
+                             rf"EXECUTE FUNCTION public\.{function}\(\);", up), name
+
+
+def test_writes_are_admins_and_invoices_are_in_a_currency():
+    from services.payment_orchestration.checkout_amounts import _ISO_4217
+    from utils.auth import ADMIN_ROLES
+
+    assert list(cps_deals.WRITE_ROLES) == list(ADMIN_ROLES)
+    assert cps_deals.INVOICE_CURRENCIES == _ISO_4217 - cps_deals.NOT_INVOICE_CURRENCIES
+    assert cps_deals.NOT_INVOICE_CURRENCIES <= _ISO_4217
+    for bad in ("ABC", "XXX", "XAU", "usd", "US"):
+        assert _code(cps_deals.validate_terms, {**_GOOD, "invoice_currency": bad}) == (400, "invoice_currency_invalid")
 
 
 def test_the_second_person_rule_and_the_proposer_copy_are_in_the_schema():
     up = _UP.read_text()
-    assert "CHECK (decision <> 'approved' OR decided_by <> proposed_by)" in up
+    assert "CHECK (\n        decision <> 'approved' OR lower(decided_by) <> lower(proposed_by))" in up
     assert "CHECK (decision <> 'withdrawn' OR decided_by = proposed_by)" in up
     assert "FOREIGN KEY (terms_id, proposed_by)" in up and "UNIQUE (terms_id, proposed_by)" in up
     assert "ON public.cps_deal_domains (domain) WHERE released_at IS NULL" in up
@@ -163,6 +195,7 @@ def test_311_down_is_one_statement_that_refuses_while_a_deal_exists():
 
     assert len(split_statements(down)) == 1
     assert "IF EXISTS (SELECT 1 FROM public.cps_deals)" in down and "311 down refused" in down
+    assert down.index("LOCK TABLE public.cps_deals IN ACCESS EXCLUSIVE MODE;") < down.index("IF EXISTS (SELECT 1")
 
 
 def test_the_service_names_only_qualified_tables():
@@ -175,8 +208,16 @@ def test_the_service_names_only_qualified_tables():
 
 # ── routes ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def _app(user=None):
+#: An admin signed in through an employee membership (POST /api/auth/login's claims).
+def _staff(role="admin", **extra):
+    return {"sub": "idn_7", "email": "seven@example.test", "role": role, "membership_type": "employee",
+            "employee_id": "emp_7", "membership_id": "mem_7", **extra}
+
+
+def _app(user=None, *, dark=True):
     app = FastAPI()
+    if dark:
+        app.add_middleware(route.CpsDarkMiddleware)
     app.include_router(route.router)
     if user is not None:
         app.dependency_overrides[get_current_user] = lambda: dict(user)
@@ -224,7 +265,7 @@ async def test_while_311_is_not_applied_every_route_is_a_503(monkeypatch, method
         return False
 
     monkeypatch.setattr(cps_deals, "deals_ready", not_ready)
-    answer = await _http(_app({"sub": "staff_1", "role": "admin"}), method, path, json=body)
+    answer = await _http(_app(_staff()), method, path, json=body)
     assert (answer.status_code, answer.json()["detail"]) == (503, "cps_deals_not_set_up")
 
 
@@ -245,7 +286,7 @@ async def test_reads_are_for_staff_and_writes_for_admins(monkeypatch, method, pa
     for role, allowed in (("merchant", False), ("agent", False), ("outsourced", False),
                           ("employee", method == "GET"), ("admin", True), ("super_admin", True)):
         route._reset_for_tests()
-        answer = await _http(_app({"sub": "staff_1", "role": role}), method, path, json=body)
+        answer = await _http(_app(_staff(role)), method, path, json=body)
         assert (answer.status_code < 300) is allowed, (role, answer.status_code)
         if not allowed:
             assert answer.status_code == 403
@@ -264,11 +305,65 @@ async def test_a_write_is_recorded_under_the_callers_user_id_and_refusals_are_fi
 
     monkeypatch.setattr(cps_deals, "deals_ready", ready)
     monkeypatch.setattr(cps_deals, "decide_terms", decide)
-    app = _app({"sub": "staff_7", "email": "seven@example.test", "role": "admin"})
+    app = _app(_staff())
     answer = await _http(app, "POST", f"/employee/cps/deals/{_DEAL}/terms/{_TERMS}/approve")
     assert (answer.status_code, answer.json()) == (403, {"detail": "second_person_required"})
-    assert seen == [("staff_7", _DEAL, _TERMS, "approve")]
+    assert seen == [("emp_7", _DEAL, _TERMS, "approve")]
+    assert isinstance(seen[0][0], cps_deals.Staff) and seen[0][0].membership_id == "mem_7"
     assert (await _http(app, "POST", f"/employee/cps/deals/{_DEAL}/terms/{_TERMS}/sign")).status_code == 422
+
+
+@pytest.mark.parametrize("claims", [
+    # The legacy /auth/signin token: sub is the employee id, no membership.
+    {"sub": "emp_7", "email": "seven@example.test", "role": "admin"},
+    _staff(membership_type="merchant"),
+    _staff(employee_id=None),
+    _staff(employee_id="  "),
+    _staff(membership_id=None),
+    _staff(employee_id=7),
+])
+async def test_a_write_needs_an_employee_membership_token(monkeypatch, claims):
+    """Review HIGH: one person had two ids (legacy sub = employee id, membership sub = identity id). Writes take
+    only the employee_id claim of an employee membership; nothing else writes."""
+    monkeypatch.setenv(route.ENABLED_ENV, "true")
+    called = []
+
+    async def ready():
+        return True
+
+    async def decide(*args):
+        called.append(args)
+        return {}
+
+    monkeypatch.setattr(cps_deals, "deals_ready", ready)
+    monkeypatch.setattr(cps_deals, "decide_terms", decide)
+    claims = {k: v for k, v in claims.items() if v is not None}
+    answer = await _http(_app(claims), "POST", f"/employee/cps/deals/{_DEAL}/terms/{_TERMS}/approve")
+    assert (answer.status_code, answer.json()) == (403, {"detail": "employee_membership_required"})
+    assert called == []
+
+
+@pytest.mark.parametrize("method, path, kwargs", [
+    ("POST", "/employee/cps/deals", {"content": b"{not json", "headers": {"content-type": "application/json"}}),
+    ("PUT", "/employee/cps/deals", {}),
+    ("DELETE", f"/employee/cps/deals/{_DEAL}", {}),
+    ("GET", "/employee/cps", {}),
+    ("GET", "/employee/cps/commission/summary", {}),
+])
+async def test_while_the_flag_is_off_nothing_under_the_prefix_shows_it_exists(monkeypatch, method, path, kwargs):
+    """Review 7: the router's 404 came after body parsing (422) and method matching (405). The middleware answers
+    first; with the flag on, the same requests get the router's own answers."""
+    monkeypatch.delenv(route.ENABLED_ENV, raising=False)
+    answer = await _http(_app(_staff()), method, path, **kwargs)
+    assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
+
+
+async def test_with_the_flag_on_a_bad_body_and_a_wrong_method_get_their_own_answers(monkeypatch):
+    monkeypatch.setenv(route.ENABLED_ENV, "true")
+    app = _app(_staff())
+    assert (await _http(app, "POST", "/employee/cps/deals", content=b"{not json",
+                        headers={"content-type": "application/json"})).status_code == 422
+    assert (await _http(app, "PUT", "/employee/cps/deals")).status_code == 405
 
 
 async def test_a_caller_without_a_user_id_is_refused(monkeypatch):
@@ -284,7 +379,7 @@ async def test_bodies_with_unknown_fields_are_refused(monkeypatch):
         return True
 
     monkeypatch.setattr(cps_deals, "deals_ready", ready)
-    app = _app({"sub": "staff_1", "role": "admin"})
+    app = _app(_staff())
     answer = await _http(app, "POST", "/employee/cps/deals",
                          json={"display_name": "Example", "domains": ["example.com"], "status": "live"})
     assert answer.status_code == 422
