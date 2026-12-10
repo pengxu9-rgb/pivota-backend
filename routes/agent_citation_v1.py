@@ -21,7 +21,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import String, and_, column, literal_column, select, table
@@ -397,6 +397,27 @@ def _search_row_to_citation(row: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+def _first_row_per_content_key(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The recall rows, in their rank order, keeping only the first row for each
+    content_key.
+
+    _fetch_citable_canonical_rows over-fetches (`limit * 6`, at least 50) and
+    catalog_products can fan several product_keys onto one content_key, so the raw
+    rows hold repeats and many more than `limit`. Same rule as the search lane
+    (services.pivot_query_service._build_citable_items): one item per content_key,
+    and a row with no content_key is kept as it is."""
+    seen: set = set()
+    kept: List[Dict[str, Any]] = []
+    for row in rows:
+        content_key = str(row.get("content_key") or "").strip()
+        if content_key and content_key in seen:
+            continue
+        if content_key:
+            seen.add(content_key)
+        kept.append(row)
+    return kept
+
+
 # NOTE: /search MUST be registered before /{citation_id} or FastAPI matches the
 # literal "search" as a citation_id.
 @router.get("/search")
@@ -444,7 +465,7 @@ async def search_citations(
         return {"items": [], "count": 0, "query": query, "intent": "inform"}
 
     rows = await _fetch_citable_canonical_rows(query=query, merchant_id=None, limit=limit)
-    items = [_search_row_to_citation(r) for r in rows]
+    items = [_search_row_to_citation(r) for r in _first_row_per_content_key(rows)[:limit]]
     response.headers["Cache-Control"] = "public, max-age=120"
     response.headers["X-Pivota-Citation-Source"] = "Pivota"
     _spawn_log(endpoint="search", status=(STATUS_HIT if items else STATUS_EMPTY),
