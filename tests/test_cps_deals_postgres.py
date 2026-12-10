@@ -695,10 +695,23 @@ async def test_311_holds_under_an_empty_search_path_and_a_temporary_twin_never_t
                     await conn.execute("UPDATE public.cps_deal_events SET actor = 'x'")
 
 
+#: Every constraint on a cps_ table, as PostgreSQL prints it back (pg_get_constraintdef).
+CPS_CONSTRAINT_DEFS_SQL = """
+SELECT c.relname || '.' || k.conname AS name, pg_get_constraintdef(k.oid) AS def
+  FROM pg_catalog.pg_constraint k
+  JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND left(c.relname, 4) = 'cps_'
+ ORDER BY 1
+"""
+
+
 async def test_311_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database(db):
     import asyncpg
 
     deal_id, terms_id = await _live_deal()
+    before = {r["name"]: r["def"] for r in await db.fetch_all(CPS_CONSTRAINT_DEFS_SQL)}
+    assert len(before) >= 20, sorted(before)
     server = int((await db.fetch_one("SHOW server_version_num"))["server_version_num"]) // 10000
     bin_dir = _pg_bin(server)
     if bin_dir is None:
@@ -719,6 +732,10 @@ async def test_311_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
         assert done.returncode == 0, done.stderr.decode()[-2000:]
         conn = await asyncpg.connect(f"{base}/{dst}")
         try:
+            # A restored copy (DR, a sandbox built from a dump, the verify kits) must print every constraint exactly as
+            # the migrated database does, or a shape check on the copy reads "another shape" and refuses.
+            after = {r["name"]: r["def"] for r in await conn.fetch(CPS_CONSTRAINT_DEFS_SQL)}
+            assert after == before
             assert await conn.fetchval("SELECT status FROM public.cps_deals WHERE deal_id = $1", deal_id) == "live"
             assert await conn.fetchval("SELECT decided_by FROM public.cps_deal_terms_decisions WHERE terms_id = $1",
                                        terms_id) == BOB

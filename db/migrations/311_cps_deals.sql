@@ -46,6 +46,9 @@
 -- its PR has merged. Until then services/cps_deals.deals_ready answers False and every /employee/cps route answers
 -- 503. New, empty tables; public.employees (migration 031) must exist.
 --
+-- Each `col IN (...)` CHECK is written `col::text IN (...)`, as in 313: the one spelling PostgreSQL prints the same
+-- after a dump and restore, so a restored copy reads exactly as the reviewed shape.
+--
 -- Every name is schema-qualified and every function pins its search_path: pg_restore runs with an empty
 -- search_path, and a writer's temporary table of the same name must not shadow these. Every constraint is named:
 -- services/cps_deals.deals_ready checks each one is there.
@@ -64,7 +67,7 @@ CREATE TABLE IF NOT EXISTS public.cps_deals (
     CONSTRAINT ck_cps_deals_id CHECK (deal_id ~ '^cpsd_[0-9a-f]{24}$'),
     CONSTRAINT ck_cps_deals_display_name CHECK (length(btrim(display_name)) > 0),
     CONSTRAINT ck_cps_deals_merchant_id CHECK (merchant_id IS NULL OR merchant_id ~ '^[A-Za-z0-9_-]{1,64}$'),
-    CONSTRAINT ck_cps_deals_status CHECK (status IN ('draft', 'live', 'paused', 'ended')),
+    CONSTRAINT ck_cps_deals_status CHECK (status::text IN ('draft', 'live', 'paused', 'ended')),
     CONSTRAINT ck_cps_deals_created_by CHECK (
         created_by = btrim(created_by) AND length(created_by) > 0 AND position('@' in created_by) = 0),
     CONSTRAINT fk_cps_deals_created_by FOREIGN KEY (created_by) REFERENCES public.employees (employee_id)
@@ -128,7 +131,7 @@ CREATE TABLE IF NOT EXISTS public.cps_deal_terms_decisions (
     decided_by VARCHAR(50) NOT NULL,
     decided_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     CONSTRAINT pk_cps_deal_terms_decisions PRIMARY KEY (terms_id),
-    CONSTRAINT ck_cps_deal_terms_decisions_decision CHECK (decision IN ('approved', 'rejected', 'withdrawn')),
+    CONSTRAINT ck_cps_deal_terms_decisions_decision CHECK (decision::text IN ('approved', 'rejected', 'withdrawn')),
     CONSTRAINT ck_cps_deal_terms_decisions_decided_by CHECK (
         decided_by = btrim(decided_by) AND length(decided_by) > 0 AND position('@' in decided_by) = 0),
     CONSTRAINT fk_cps_deal_terms_decisions_decided_by FOREIGN KEY (decided_by)
@@ -150,7 +153,7 @@ CREATE TABLE IF NOT EXISTS public.cps_deal_events (
     domain VARCHAR(253) NULL,
     CONSTRAINT pk_cps_deal_events PRIMARY KEY (event_id),
     CONSTRAINT fk_cps_deal_events_deal FOREIGN KEY (deal_id) REFERENCES public.cps_deals (deal_id),
-    CONSTRAINT ck_cps_deal_events_kind CHECK (kind IN (
+    CONSTRAINT ck_cps_deal_events_kind CHECK (kind::text IN (
         'created', 'domain_added', 'domain_released', 'terms_proposed', 'terms_approved', 'terms_rejected',
         'terms_withdrawn', 'went_live', 'paused', 'resumed', 'ended')),
     CONSTRAINT ck_cps_deal_events_actor CHECK (actor = btrim(actor) AND length(actor) > 0 AND position('@' in actor) = 0),
