@@ -54,6 +54,12 @@ judge's own (services/identity_live_judge), unchanged:
      reads no image, so every `confirmed` from lj.judge is capped here at `likely` with reason
      `unknown:image` (and `likely` gains the same reason). Until an image gate exists, nothing is
      confirmed on the request path. The offline judge's combine is unchanged.
+  5. THE GROUNDING FLOOR (IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR, read per call: off by default and for any
+     unknown value, shadow, on; design reports/grounding_floor_design_2026_12_10.md). After the cap, an agent
+     `likely` whose reasons carry `unknown:line` (the line is not a grounded agree) is `not_shown` with
+     `floor:ungrounded` (on), or stays `likely` with `floor:would_drop` (shadow); its unknown:* reasons are kept.
+     Line only. Pairs rules-first settled and every not_shown are untouched. Off adds nothing; shadow and on add a
+     `grounding_floor` summary (codes and counts only) to the answer and the log line.
 
 The whole call is bounded by an ABSOLUTE deadline: the route takes it at handler entry (before the
 caller's key is checked), so auth and parsing count against it, and keeps DEADLINE_MARGIN_MS of the
@@ -149,6 +155,18 @@ REASON_NO_IMAGE_GATE = "unknown:image"
 REASON_BUDGET = "budget"
 REASON_PROMPT_TOO_LONG = "prompt_too_long"
 REASON_PARTNER_TRUNCATED = "partner_text_truncated"
+#: THE GROUNDING FLOOR (design reports/grounding_floor_design_2026_12_10.md, owner's go 2026-12-10, dark): on this path
+#: an agent `likely` stands only when the line is grounded agree, i.e. its reasons carry no `unknown:line` (lj.combine
+#: writes that token exactly when a role's line answer is not a grounded agree: an agent left it unknown, or _ground
+#: read the title cores below LINE_OVERLAP_MIN). Line only: brand cannot count (Shopify UCP store products name no
+#: brand, and the negatives share the brand by construction); size, shade, form, price and image are not identity.
+#: Agent verdicts only: rules-first settled pairs never reach the agents, and every not_shown is left as it is.
+#: lj.combine and the offline scores are unchanged: the floor is a request-path policy, beside the no-image cap.
+GROUNDING_FLOOR_ENV = "IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR"
+GROUNDING_FLOOR_MODES = ("off", "shadow", "on")
+REASON_UNKNOWN_LINE = "unknown:line"
+REASON_FLOOR_UNGROUNDED = "floor:ungrounded"  # on: the likely the floor turned into not_shown
+REASON_FLOOR_WOULD_DROP = "floor:would_drop"  # shadow: the likely stands, and says the floor would drop it
 VERDICTS = ("confirmed", "likely", "not_shown")
 #: The partner's own listing: it reaches a model vendor as product text only, and only as the anchor.
 PARTNER_SOURCE = "partner_input"
@@ -880,6 +898,25 @@ def reason_token(reason: str) -> str:
     return ":".join(reason.split(":")[:2]) if ":dropped:" in reason else reason
 
 
+def grounding_floor_mode() -> str:
+    """IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR, read per call: off (default, and for any unknown value), shadow, on."""
+    v = str(os.getenv(GROUNDING_FLOOR_ENV) or "").strip().lower()
+    return v if v in GROUNDING_FLOOR_MODES else "off"
+
+
+def grounding_floor(mode_: str, verdict: str, reasons: Sequence[str]) -> Tuple[str, List[str], Optional[str]]:
+    """(verdict, reasons, outcome) for one AGENT verdict, after the no-image cap. outcome: None when the floor did not
+    look (off, or not likely), "kept" (the line is grounded), "would_drop" (shadow) or "dropped" (on). A dropped pair
+    keeps its unknown:* reasons, so the cause stays readable; the reasons stay sorted (floor: sorts before unknown:)."""
+    if mode_ not in ("shadow", "on") or verdict != "likely":
+        return verdict, list(reasons), None
+    if REASON_UNKNOWN_LINE not in reasons:
+        return verdict, list(reasons), "kept"
+    if mode_ == "shadow":
+        return verdict, sorted(set(reasons) | {REASON_FLOOR_WOULD_DROP}), "would_drop"
+    return "not_shown", sorted(set(reasons) | {REASON_FLOOR_UNGROUNDED}), "dropped"
+
+
 def cap_without_image_gate(verdict: str, reasons: Sequence[str]) -> Tuple[str, List[str]]:
     """No image is read on the request path (Amendment 1 items 1 and 2): confirmed becomes likely,
     and a likely verdict says the image is unknown too."""
@@ -958,6 +995,8 @@ class RequestJudge:
         fields: List[Dict[str, str]] = [{} for _ in views]
         partner = [isinstance(v, Mapping) and is_partner_anchor(v) for v in views]
         rf_mode = rf.mode()  # RULES FIRST (identity_rules_first): off unless set, read per call
+        floor_mode = grounding_floor_mode()  # THE GROUNDING FLOOR: off unless set, read per call
+        floored: Dict[int, str] = {}  # pair -> the floor's outcome, for the agent likely verdicts it looked at
         settled: Dict[int, str] = {}
         settled_why: Dict[int, Dict[str, bool]] = {}
         unclear: List[int] = []
@@ -1048,6 +1087,9 @@ class RequestJudge:
             if truncated[i]:  # the model read less than the rules did: likely at most
                 verdict = "not_shown" if verdict == "not_shown" else "likely"
                 reasons = sorted(set(reasons) | {REASON_PARTNER_TRUNCATED})
+            verdict, reasons, outcome = grounding_floor(floor_mode, verdict, reasons)
+            if outcome is not None:
+                floored[i] = outcome
             finish(i, verdict, reasons)
 
         tasks = {i: asyncio.create_task(one(i)) for i in to_agents}
@@ -1097,6 +1139,18 @@ class RequestJudge:
                     said[v] = said.get(v, 0) + 1
                 summary["agents_on_settled"] = said
             extra["rules_first"] = summary
+        if floor_mode != "off":
+            # codes and counts only. The cause of a drop is the normaliser's own line reading (fields.line): unknown =
+            # the title cores share under LINE_OVERLAP_MIN of their words; agree = the text grounds it, an agent did not
+            hit = [i for i, o in floored.items() if o in ("would_drop", "dropped")]
+            extra["grounding_floor"] = {
+                "mode": floor_mode,
+                "checked": len(floored),
+                "would_drop": sum(1 for o in floored.values() if o == "would_drop"),
+                "dropped": sum(1 for o in floored.values() if o == "dropped"),
+                "cause_text": sum(1 for i in hit if fields[i].get("line") == "unknown"),
+                "cause_agent": sum(1 for i in hit if fields[i].get("line") == "agree"),
+            }
         return {
             **extra,
             "results": results,
@@ -1131,6 +1185,8 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}
     if isinstance(run.get("rules_first"), Mapping):
         line["rules_first"] = dict(run["rules_first"])
+    if isinstance(run.get("grounding_floor"), Mapping):
+        line["grounding_floor"] = dict(run["grounding_floor"])
     logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))
     return line
 
