@@ -432,6 +432,7 @@ from routes.outbound_links import router as outbound_links_router
 from routes.attribution_conversions import router as attribution_conversions_router
 from routes.merchant_events import router as merchant_events_router
 from routes.cafe24_integration import router as cafe24_integration_router
+from routes.magento_payment_acceptance import router as magento_payment_acceptance_router
 from routes.magento_integration import router as magento_integration_router
 from routes.adobe_commerce_events import router as adobe_commerce_events_router
 from routes.cafe24_webhooks import router as cafe24_webhooks_router
@@ -1453,6 +1454,7 @@ app.include_router(outbound_links_router)  # Outbound links (resolve + redirect 
 app.include_router(attribution_conversions_router)  # Non-custodial conversion-report / receipt-ingest API (#1482)
 app.include_router(merchant_events_router)  # Platform-neutral Agent Commerce event ingestion
 app.include_router(cafe24_integration_router)  # Cafe24 OAuth/manual connection and catalog adapter
+app.include_router(magento_payment_acceptance_router)
 app.include_router(magento_integration_router)  # Magento/Adobe Commerce native REST catalog adapter
 app.include_router(adobe_commerce_events_router)  # Signed Adobe I/O order/payment/refund events
 app.include_router(cafe24_webhooks_router)  # Cafe24 Data Bridge + order lifecycle events

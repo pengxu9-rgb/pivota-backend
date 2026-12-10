@@ -167,3 +167,14 @@ async def test_woo_card_without_handle_is_skipped(_woo_store) -> None:
     card = _card(platform="woocommerce", handle="", online_store_url="", variants=[])
     await gw._attach_connected_product_redirects([card], market="US")
     assert not card.get("external_redirect_url")
+
+
+@pytest.mark.asyncio
+async def test_magento_scoped_pdp_uses_existing_attributed_referral(_stores):
+    card = _card(platform="magento", online_store_url="https://brand.example/ca/serum.html")
+    await gw._attach_connected_product_redirects([card], market="CA", tool="find_products")
+    payload = _token_payload(card["external_redirect_url"])
+    assert payload["ctx"]["join_mode"] == "referral_only"
+    assert payload["ctx"]["merchant_id"] == "merch_conn"
+    assert "pvt_click_id=" in payload["dest"]
+    assert urlparse(payload["dest"]).path == "/ca/serum.html"

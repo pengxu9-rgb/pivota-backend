@@ -32,13 +32,16 @@ owner-scoped `_owner_view`. "Not yours" and "does not exist" are the same 404.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from typing import Any, Dict, Literal, Mapping, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from services.payment_orchestration import magento_acceptance
 
 import db.a2a_rail_ledger as a2a_ledger
 import db.agent_purchase_ledger as purchases
@@ -241,8 +244,16 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
     """The Reap route's create body, plus the caller's rail choice (optional). The Reap route parses
     the same body when a request is handed to it; it ignores `payment_preference`."""
 
+    item_source: Literal["reap_variant", "cart_link", "magento_guest_cart"] = "reap_variant"
+    magento_checkout: Optional[magento_acceptance.MagentoCheckoutScope] = None
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
+
+    @model_validator(mode="after")
+    def match_magento_source(self):
+        if (self.item_source == magento_acceptance.ITEM_SOURCE) != (self.magento_checkout is not None):
+            raise ValueError("Magento checkout scope must accompany a Magento guest cart")
+        return self
 
 
 class _LostKeyRace(Exception):
@@ -441,6 +452,9 @@ async def create_purchase(
             expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
         )
 
+        if req.magento_checkout:
+            request_hash = hashlib.sha256((request_hash + req.magento_checkout.model_dump_json()).encode()).hexdigest()
+
         # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
         replayed = await reap_routes._replayed_purchase_id(
             agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key, request_hash=request_hash)
@@ -458,14 +472,26 @@ async def create_purchase(
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
         preferred = req.payment_preference.rail if req.payment_preference else None
+        magento_refusals = None
+        if req.magento_checkout:
+            if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
+                raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+            try:
+                magento_refusals = await magento_acceptance.checkout_refusals(
+                    req.magento_checkout, host=merchant_host, market=market_country,
+                    currency=req.expected_currency, can_access=context.can_access_merchant,
+                )
+            except Exception as exc:
+                logger.warning("Magento partner evidence unavailable error_type=%s", type(exc).__name__)
+                raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
             item_source=req.item_source, currency=str(req.expected_currency or ""),
-            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
+            worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
             has_offer_code=offer_code is not None,
         )
         choice = rail_router.choose_rail(
-            **route_facts, preferred=preferred,
+            **route_facts, preferred=preferred, magento_refusals=magento_refusals,
             agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
         )
         if choice.rail == "reap":

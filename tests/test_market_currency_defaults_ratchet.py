@@ -177,6 +177,7 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "shopify_*", "bigcommerce_webhooks.py", "cafe24_webhooks.py", "prestashop_webhooks.py",
         "shopline_family_webhooks.py", "squarespace_webhooks.py", "webflow_webhooks.py", "wix_webhooks.py",
         "woocommerce_webhooks.py", "adobe_commerce_events.py", "cafe24_integration.py", "magento_integration.py",
+        "magento_payment_acceptance.py",
         "platform_connector_prefix.py", "platform_products_sync_api.py", "product_enrichment_routes.py",
         "product_quality_routes.py", "product_sync.py", "product_sync_monitoring.py", "refund_webhook_routes.py",
         "sfcc_events.py", "sfcc_integration.py", "shopline_integrations.py", "sync_all_platforms.py",

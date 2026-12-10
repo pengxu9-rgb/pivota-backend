@@ -1875,3 +1875,28 @@ async def test_a_pilot_purchase_made_with_the_service_key_is_the_service_agent_s
     assert (await client.get(f"{BASE}/{pid}")).status_code == 200
     CALLER.agent_id = AGENT
     assert (await client.get(f"{BASE}/{pid}")).status_code == 404
+
+
+@pytest.mark.parametrize("rail", [None, "a2a", "reap"])
+@pytest.mark.parametrize("program", ["vic", "mastercard_agent_pay"])
+async def test_magento_prepared_cart_is_never_dispatched_as_a_shopify_link_or_reap_variant(
+    client, stubs, monkeypatch, rail, program
+):
+    from services.payment_orchestration import magento_acceptance
+
+    seen = []
+
+    async def eligibility(scope, **facts):
+        seen.append((scope.program, scope.store_id, facts["market"], facts["currency"]))
+        return {r: magento_acceptance.transport_blocker(r, scope.program) for r in rail_router.RAILS}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    req = body(item_source="magento_guest_cart", magento_checkout={
+        "store_id": "store-test", "store_view_code": "default", "method": "card", "program": program,
+    }, payment_preference={"rail": rail})
+    resp = await client.post(BASE, req)
+    assert resp.status_code == 404
+    assert seen == [(program, "store-test", "US", "USD")]
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
+    await _nothing_written()
