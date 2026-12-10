@@ -25,36 +25,52 @@
 -- and the ledger routes answer 503. A new, empty table. Every name is schema-qualified; every function pins its
 -- search_path.
 
--- An entry's terms are its own deal's terms: the key below needs (terms_id, deal_id) to be unique on the terms.
--- terms_id alone already is (its primary key), so this index refuses nothing that exists.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_cps_deal_terms_terms_deal ON public.cps_deal_terms (terms_id, deal_id);
+-- An entry's terms are its own deal's terms: the key below rests on 311's uq_cps_deal_terms_terms_deal.
 
 CREATE TABLE IF NOT EXISTS public.cps_commission_entries (
-    entry_id VARCHAR(40) PRIMARY KEY CHECK (entry_id ~ '^cpse_[0-9a-f]{24}$'),
-    source_kind VARCHAR(16) NOT NULL CHECK (source_kind IN ('a2a', 'reap', 'ucp_handoff')),
-    source_ref VARCHAR(128) NOT NULL CHECK (length(source_ref) > 0 AND position('@' in source_ref) = 0),
-    confirmed_by VARCHAR(16) NOT NULL CHECK (confirmed_by IN ('our_rail', 'store_report')),
-    deal_id VARCHAR(40) NOT NULL REFERENCES public.cps_deals (deal_id),
+    entry_id VARCHAR(40) NOT NULL,
+    source_kind VARCHAR(16) NOT NULL,
+    source_ref VARCHAR(128) NOT NULL,
+    confirmed_by VARCHAR(16) NOT NULL,
+    deal_id VARCHAR(40) NOT NULL,
     terms_id VARCHAR(40) NOT NULL,
     store_domain VARCHAR(253) NOT NULL,
-    agent_id VARCHAR(128) NULL CHECK (agent_id IS NULL OR position('@' in agent_id) = 0),
+    agent_id VARCHAR(128) NULL,
     sold_at TIMESTAMPTZ NOT NULL,
-    currency VARCHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
-    basis_status VARCHAR(8) NOT NULL CHECK (basis_status IN ('known', 'unknown')),
+    currency VARCHAR(3) NOT NULL,
+    basis_status VARCHAR(8) NOT NULL,
     -- At most 10^12 minor units (services/cps_commission_accrual.MAX_BASIS_MINOR), so basis x rate cannot overflow
     -- the arithmetic check below.
-    basis_minor BIGINT NULL CHECK (basis_minor IS NULL OR (basis_minor >= 0 AND basis_minor <= 1000000000000)),
-    rate_bp INTEGER NOT NULL CHECK (rate_bp BETWEEN 0 AND 10000),
-    commission_minor BIGINT NULL CHECK (commission_minor IS NULL OR commission_minor >= 0),
-    agent_share_bp INTEGER NOT NULL CHECK (agent_share_bp BETWEEN 0 AND 10000),
-    agent_share_minor BIGINT NULL CHECK (agent_share_minor IS NULL OR agent_share_minor >= 0),
+    basis_minor BIGINT NULL,
+    rate_bp INTEGER NOT NULL,
+    commission_minor BIGINT NULL,
+    agent_share_bp INTEGER NOT NULL,
+    agent_share_minor BIGINT NULL,
     window_ends_at TIMESTAMPTZ NOT NULL,
-    stage VARCHAR(16) NOT NULL DEFAULT 'pending'
-        CHECK (stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')),
+    stage VARCHAR(16) NOT NULL DEFAULT 'pending',
     approved_at TIMESTAMPTZ NULL,
     reversed_at TIMESTAMPTZ NULL,
-    reversed_reason VARCHAR(24) NULL CHECK (reversed_reason IS NULL OR reversed_reason IN ('refund_reported', 'test_order')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    reversed_reason VARCHAR(24) NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT pk_cps_commission_entries PRIMARY KEY (entry_id),
+    CONSTRAINT ck_cps_commission_entries_id CHECK (entry_id ~ '^cpse_[0-9a-f]{24}$'),
+    CONSTRAINT ck_cps_commission_entries_source_kind CHECK (source_kind IN ('a2a', 'reap', 'ucp_handoff')),
+    CONSTRAINT ck_cps_commission_entries_source_ref CHECK (
+        length(source_ref) > 0 AND position('@' in source_ref) = 0),
+    CONSTRAINT ck_cps_commission_entries_confirmed_by CHECK (confirmed_by IN ('our_rail', 'store_report')),
+    CONSTRAINT fk_cps_commission_entries_deal FOREIGN KEY (deal_id) REFERENCES public.cps_deals (deal_id),
+    CONSTRAINT ck_cps_commission_entries_agent_id CHECK (agent_id IS NULL OR position('@' in agent_id) = 0),
+    CONSTRAINT ck_cps_commission_entries_currency CHECK (currency ~ '^[A-Z]{3}$'),
+    CONSTRAINT ck_cps_commission_entries_basis_status CHECK (basis_status IN ('known', 'unknown')),
+    CONSTRAINT ck_cps_commission_entries_basis_bounds CHECK (
+        basis_minor IS NULL OR (basis_minor >= 0 AND basis_minor <= 1000000000000)),
+    CONSTRAINT ck_cps_commission_entries_rate CHECK (rate_bp BETWEEN 0 AND 10000),
+    CONSTRAINT ck_cps_commission_entries_commission CHECK (commission_minor IS NULL OR commission_minor >= 0),
+    CONSTRAINT ck_cps_commission_entries_agent_share_bp CHECK (agent_share_bp BETWEEN 0 AND 10000),
+    CONSTRAINT ck_cps_commission_entries_agent_share CHECK (agent_share_minor IS NULL OR agent_share_minor >= 0),
+    CONSTRAINT ck_cps_commission_entries_stage CHECK (stage IN ('pending', 'approved', 'reversed', 'invoiced', 'paid')),
+    CONSTRAINT ck_cps_commission_entries_reversed_reason CHECK (
+        reversed_reason IS NULL OR reversed_reason IN ('refund_reported', 'test_order')),
     CONSTRAINT uq_cps_commission_entries_sale UNIQUE (source_kind, source_ref),
     CONSTRAINT fk_cps_commission_entries_terms FOREIGN KEY (terms_id, deal_id)
         REFERENCES public.cps_deal_terms (terms_id, deal_id),
@@ -134,7 +150,10 @@ BEGIN
        OR NEW.reversed_reason IS NOT NULL THEN
         RAISE EXCEPTION 'cps_commission_entries: an entry is written pending';
     END IF;
-    NEW.created_at := CURRENT_TIMESTAMP;
+    -- The deal's row is held while this reads its history, terms and domains: a deal writer (which locks it
+    -- first, 311) cannot change them underneath (the accrual's run already holds every deal).
+    PERFORM 1 FROM public.cps_deals d WHERE d.deal_id = NEW.deal_id FOR SHARE;
+    NEW.created_at := clock_timestamp();
     IF NEW.sold_at > clock_timestamp() THEN
         RAISE EXCEPTION 'cps_commission_entries: a sale from the future';
     END IF;

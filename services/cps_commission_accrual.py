@@ -26,20 +26,27 @@ STAGES. A new entry is pending until its return window passes, then approved. Re
 the Orders page too), or the sale is a test order (AGENT_ACTIVITY_TEST_PURCHASE_IDS, the list the activity report and the
 Orders page use; a sale named there later is reversed then). Invoiced and paid are Phase 4c's.
 
-THE CLOCKS, and why each:
+THE CLOCKS AND THE LOCK, and why each:
     a sale's sold_at          the rail's own stamp (terminal_at, clock_timestamp() when it completed), or the
                               store's report (converted_at) for a hand-off.
-    311's dates               CURRENT_TIMESTAMP of the writing transaction, which must commit within 60 seconds
-                              (311's deferred check): held_from, released_at, decided_at, the history's `at`.
-    the run's cutoff          clock_timestamp() - SETTLE_SECONDS, read ONCE from the database when the run starts,
-                              before the deals are read. Only sales at or before it are read. SETTLE_SECONDS (600)
-                              is longer than 311's 60 seconds, so every deal date at or before a sale the run reads
-                              was committed before the run started: the deals it loads are the deals that were in
-                              force for that sale, and 314's INSERT check (which reads them again) agrees with it.
-                              A sale whose own transaction commits late is read by a later run (each run reads every
-                              sale with no entry yet).
-    314's "not from the future"  clock_timestamp() at the INSERT.
-    `now` (the run's argument)   the app's clock, for approvals (window_ends_at <= now) and reversal stamps only.
+    311's dates               held_from, released_at, decided_at, proposed_at and the history's `at`: each is
+                              clock_timestamp() read by 311's trigger AFTER its writer locked the deal's row (and,
+                              for a hold or a release, the domain), never the writer's and never its transaction's
+                              start.
+    the run's cutoff          clock_timestamp() read ONCE when the run starts, BEFORE it takes FOR SHARE on every
+                              deal row (_HOLD_DEALS_SQL); only sales at or before it are read. A deal date at or
+                              before the cutoff was read by a writer that held that deal's row lock before the run
+                              asked for it, so the run waited for that writer to finish and its rows are seen. A
+                              deal the run could not lock (created by a transaction still open) cannot have gone
+                              live before it committed (311: a deal goes live after the transaction that created
+                              it), so it earns nothing up to the cutoff. While the run holds the deals nothing about
+                              them changes, so 314's INSERT check reads the same deals the run loaded. A deal held
+                              longer than RUN_LOCK_TIMEOUT by a writer skips the run (deals_busy); the next run reads
+                              every sale with no entry yet, and so does a run after a sale whose own transaction
+                              committed late.
+    314's "not from the future"  clock_timestamp() at the INSERT (the cutoff keeps a store's report dated ahead out).
+    `now` (the run's argument)   the app's clock, for approvals (window_ends_at <= now) and reversal stamps only: it
+                              moves an entry's stage, never which terms or deals apply.
 
 DARK: the job (audit_scheduler cps_commission_accrual_daily) is registered paused and also needs
 CPS_COMMISSION_ACCRUAL_ENABLED. One run at a time (a transaction-scoped advisory lock); each run is one
@@ -64,15 +71,52 @@ logger = logging.getLogger(__name__)
 ENABLED_ENV = "CPS_COMMISSION_ACCRUAL_ENABLED"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 TABLE = "cps_commission_entries"
-TRIGGERS = ("cps_commission_entries_guarded", "cps_commission_entries_no_truncate",
-            "cps_commission_entries_insert_checked")
+#: 314's triggers: {trigger: (its function, its pg_trigger.tgtype)}, each firing always or on origin.
+TRIGGERS = {
+    "cps_commission_entries_guarded": ("cps_commission_entries_guard", 27),
+    "cps_commission_entries_no_truncate": ("cps_commission_entries_guard", 34),
+    "cps_commission_entries_insert_checked": ("cps_commission_entries_insert_guard", 7),
+}
+#: 314's functions and the md5 of each body (tests/test_cps_commission_accrual.py recomputes them from the file).
+FUNCTIONS = {
+    "cps_commission_entries_guard": "2593a2704d1425ef21ff215a77267fbb",
+    "cps_commission_entries_insert_guard": "8254349aca9b4d1932dc3240c6e3d46d",
+}
+#: Every named constraint of 314, as table.name:contype.
+CONSTRAINTS = (
+    "cps_commission_entries.pk_cps_commission_entries:p",
+    "cps_commission_entries.ck_cps_commission_entries_id:c",
+    "cps_commission_entries.ck_cps_commission_entries_source_kind:c",
+    "cps_commission_entries.ck_cps_commission_entries_source_ref:c",
+    "cps_commission_entries.ck_cps_commission_entries_confirmed_by:c",
+    "cps_commission_entries.fk_cps_commission_entries_deal:f",
+    "cps_commission_entries.ck_cps_commission_entries_agent_id:c",
+    "cps_commission_entries.ck_cps_commission_entries_currency:c",
+    "cps_commission_entries.ck_cps_commission_entries_basis_status:c",
+    "cps_commission_entries.ck_cps_commission_entries_basis_bounds:c",
+    "cps_commission_entries.ck_cps_commission_entries_rate:c",
+    "cps_commission_entries.ck_cps_commission_entries_commission:c",
+    "cps_commission_entries.ck_cps_commission_entries_agent_share_bp:c",
+    "cps_commission_entries.ck_cps_commission_entries_agent_share:c",
+    "cps_commission_entries.ck_cps_commission_entries_stage:c",
+    "cps_commission_entries.ck_cps_commission_entries_reversed_reason:c",
+    "cps_commission_entries.uq_cps_commission_entries_sale:u",
+    "cps_commission_entries.fk_cps_commission_entries_terms:f",
+    "cps_commission_entries.ck_cps_commission_entries_basis:c",
+    "cps_commission_entries.ck_cps_commission_entries_arithmetic:c",
+    "cps_commission_entries.ck_cps_commission_entries_stage_times:c",
+    "cps_commission_entries.ck_cps_commission_entries_unknown_never_billed:c",
+    "cps_commission_entries.ck_cps_commission_entries_window:c",
+)
 BATCH = 500
 #: A run reads at most this many sales per source per interval, so one run is bounded; the rest wait a day.
 MAX_PER_INTERVAL = 5000
 _LOCK_KEY = "cps_commission_accrual"
-#: A run reads sales at least this old (the database's clock): longer than 311's 60-second commit bound.
-SETTLE_SECONDS = 600
-_CUTOFF_SQL = "SELECT clock_timestamp() - make_interval(secs => :settle) AS cutoff"
+RUN_LOCK_TIMEOUT = "60s"
+_RUN_LOCK_TIMEOUT_SQL = f"SET LOCAL lock_timeout = '{RUN_LOCK_TIMEOUT}'"
+_CUTOFF_SQL = "SELECT clock_timestamp() AS cutoff"
+#: Every deal row, held until the run commits: deal writers wait (services/cps_deals.LOCK_TIMEOUT, then 409).
+_HOLD_DEALS_SQL = "SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE"
 _FAR_FUTURE = datetime(9000, 1, 1, tzinfo=timezone.utc)
 #: A basis above this (10^12 minor units) is not believed: it is written as unknown, and basis x rate can never
 #: overflow 314's BIGINT arithmetic check and fail the whole run.
@@ -85,22 +129,22 @@ def is_enabled() -> bool:
 
 # ── readiness ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-_READY_SQL = """
-SELECT (SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = 'cps_commission_entries') AS tables,
-       (SELECT COUNT(*) FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relname = 'cps_commission_entries' AND NOT t.tgisinternal
-           AND t.tgenabled <> 'D' AND t.tgname = ANY(CAST(:triggers AS TEXT[]))) AS triggers
-"""
-
-
 async def ledger_ready() -> bool:
-    """311 whole (services/cps_deals.deals_ready) AND 314 whole: the table with both guard triggers enabled."""
+    """311 whole (services/cps_deals.deals_ready) AND 314 whole and unweakened, read the way deals_ready reads 311:
+    the table; each trigger on its function with its events, firing always or on origin; each function's body with
+    its search_path pinned; every named constraint, validated."""
     if not await cps_deals.deals_ready():
         return False
-    row = await database.fetch_one(_READY_SQL, {"triggers": list(TRIGGERS)})
-    return bool(row) and row["tables"] == 1 and row["triggers"] == len(TRIGGERS)
+    values = {
+        "tables": ["cps_commission_entries"],
+        "triggers": [f"cps_commission_entries.{name}={fn}:{tgtype}" for name, (fn, tgtype) in TRIGGERS.items()],
+        "functions": [f"{name}={digest}" for name, digest in FUNCTIONS.items()],
+        "constraints": list(CONSTRAINTS),
+        "held_index": cps_deals.HELD_INDEX_DEF,
+    }
+    row = await database.fetch_one(cps_deals._READY_SQL, values)
+    return bool(row) and (row["tables"], row["triggers"], row["functions"], row["constraints"], row["held_index"]) == (
+        1, len(TRIGGERS), len(FUNCTIONS), len(CONSTRAINTS), 1)
 
 
 # ── pricing ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -251,7 +295,7 @@ WHERE r.state = 'completed' AND r.terminal_at IS NOT NULL
 ORDER BY r.terminal_at, r.id COLLATE "C"
 LIMIT :batch
 """
-#: `until` is never past the run's cutoff (the database's clock, less SETTLE_SECONDS), so no statement reads a sale
+#: `until` is never past the run's cutoff (the database's clock when the run began), so no statement reads a sale
 #: dated after the database's clock (a store's report can be ahead of it): 314 refuses one, and one refused row
 #: would stop the whole run.
 #: The hand-off's referral click and that click's newest converted edge, by the Orders page's own join, minus
@@ -409,12 +453,26 @@ async def run_once(now: Optional[datetime] = None) -> Dict[str, Any]:
         summary["skipped"] = "ledger_not_set_up"
         return summary
     test_ids = _test_ids()
+    try:
+        await _run(now, summary, test_ids)
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) != "55P03" and exc.__class__.__name__ != "LockNotAvailableError":
+            raise
+        summary = {**{k: (0 if not isinstance(v, dict) else {kk: 0 for kk in v}) for k, v in summary.items()},
+                   "skipped": "deals_busy"}
+    logger.info("cps_commission_accrual: %s", summary)
+    return summary
+
+
+async def _run(now: datetime, summary: Dict[str, Any], test_ids) -> None:
     async with database.transaction():
         if not (await database.fetch_one(_LOCK_SQL, {"key": _LOCK_KEY}))["got"]:
             summary["skipped"] = "another_run"
-            return summary
-        # The cutoff first, then the deals (see THE CLOCKS above).
-        cutoff = _aware((await database.fetch_one(_CUTOFF_SQL, {"settle": SETTLE_SECONDS}))["cutoff"])
+            return
+        # The cutoff, then every deal held, then the deals read (see THE CLOCKS AND THE LOCK above).
+        await database.execute(_RUN_LOCK_TIMEOUT_SQL)
+        cutoff = _aware((await database.fetch_one(_CUTOFF_SQL))["cutoff"])
+        await database.fetch_all(_HOLD_DEALS_SQL)
         deals = await _load_deals()
         for deal_id, domain, since, until in intervals(deals):
             for source_kind in SALES_SQL:
@@ -440,8 +498,6 @@ async def run_once(now: Optional[datetime] = None) -> Dict[str, Any]:
             summary["reversed_refund"] = len(await database.fetch_all(
                 _REVERSE_SQL, {"ids": refunded, "now": now, "reason": "refund_reported"}))
         summary["approved"] = len(await database.fetch_all(_APPROVE_SQL, {"now": now}))
-    logger.info("cps_commission_accrual: %s", summary)
-    return summary
 
 
 # ── staff reads ─────────────────────────────────────────────────────────────────────────────────────────────────

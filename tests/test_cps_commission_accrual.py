@@ -235,11 +235,32 @@ def test_every_statement_names_exactly_its_pinned_columns(name):
 
 def test_every_select_in_the_module_is_pinned():
     named = {n for n in dir(accrual) if n.endswith("_SQL") and n.startswith("_")}
-    assert named == set(STATEMENTS) | set(BARE) | {"_READY_SQL", "_INSERT_SQL", "_REVERSE_SQL", "_APPROVE_SQL",
-                                                  "_LOCK_SQL", "_DOMAIN_SQL", "_CUTOFF_SQL"}
-    assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() - make_interval(secs => :settle) AS cutoff"
-    assert accrual.SETTLE_SECONDS > 60, "longer than 311's 60-second commit bound"
-    assert "interval '60 seconds'" in (_ROOT / "db/migrations/311_cps_deals.sql").read_text()
+    assert named == set(STATEMENTS) | set(BARE) | {"_INSERT_SQL", "_REVERSE_SQL", "_APPROVE_SQL", "_LOCK_SQL",
+                                                  "_DOMAIN_SQL", "_CUTOFF_SQL", "_HOLD_DEALS_SQL",
+                                                  "_RUN_LOCK_TIMEOUT_SQL"}
+    assert accrual._CUTOFF_SQL == "SELECT clock_timestamp() AS cutoff"
+    assert accrual._HOLD_DEALS_SQL == "SELECT deal_id FROM public.cps_deals ORDER BY deal_id FOR SHARE"
+
+
+def test_a_run_reads_its_clock_then_holds_every_deal_then_reads_them():
+    import inspect
+
+    source = inspect.getsource(accrual._run)
+    order = [source.index(name) for name in ("_LOCK_SQL", "_RUN_LOCK_TIMEOUT_SQL", "_CUTOFF_SQL", "_HOLD_DEALS_SQL",
+                                             "_load_deals()", "min(until, now, cutoff)")]
+    assert order == sorted(order)
+
+
+def test_readiness_knows_each_314_function_body_and_constraint():
+    import hashlib
+
+    up = (_ROOT / "db/migrations/314_cps_commission_entries.sql").read_text()
+    bodies = dict(re.findall(r"CREATE OR REPLACE FUNCTION public\.(\w+)\(\) RETURNS trigger\nLANGUAGE plpgsql SET "
+                             r"search_path = pg_catalog, pg_temp AS \$fn\$(.*?)\$fn\$;", up, re.S))
+    assert {name: hashlib.md5(body.encode()).hexdigest() for name, body in bodies.items()} == accrual.FUNCTIONS
+    assert {e.split(".", 1)[1].rsplit(":", 1)[0] for e in accrual.CONSTRAINTS} == set(
+        re.findall(r"CONSTRAINT ((?:pk|ck|fk|uq)_\w+)", up))
+    assert "uq_cps_deal_terms_terms_deal" not in up.split("rests on 311's uq_cps_deal_terms_terms_deal")[1]
     for name, text in BARE.items():
         assert " ".join(getattr(accrual, name).split()) == text
 

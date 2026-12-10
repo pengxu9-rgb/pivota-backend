@@ -23,6 +23,7 @@ from services import cps_commission_accrual as accrual
 from services import cps_deals
 from tests import test_agent_activity_report_postgres as activity
 from tests.test_a2a_rail_held_wait_close_postgres import _pg_bin
+from tests.test_cps_deals_postgres import ALICE, BOB, _staff_tables
 
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
@@ -34,13 +35,12 @@ _UP_314 = _ROOT / "db/migrations/314_cps_commission_entries.sql"
 _DOWN_314 = _ROOT / "db/migrations/down/314_cps_commission_entries_down.sql"
 _DROP_CPS = ("DROP TABLE IF EXISTS public.cps_commission_entries, public.cps_deal_events, "
              "public.cps_deal_terms_decisions, public.cps_deal_terms, public.cps_deal_domains, public.cps_deals, "
-             "public.merchant_onboarding CASCADE")
+             "public.merchant_onboarding, public.auth_memberships, public.employees CASCADE")
 #: 314's functions outlive its table's DROP; tests/test_cps_deals_postgres counts every cps_ function left behind.
 _DROP_GUARDS = ("DROP FUNCTION IF EXISTS public.cps_commission_entries_guard()",
                 "DROP FUNCTION IF EXISTS public.cps_commission_entries_insert_guard()")
 PARTNER = activity.PARTNER
 OWNER = activity.OWNER
-ALICE, BOB = "staff_alice", "staff_bob"
 RAIL_DOMAIN, HANDOFF_DOMAIN = "brand.example", "shop.example.com"
 TERMS = {"base_rate_bp": 800, "category_rates": {}, "return_window_days": 30, "invoice_currency": "USD",
          "payment_due_days": 30, "agent_share_bp": 2000}
@@ -72,8 +72,6 @@ async def db(monkeypatch):
     from services import commerce_attribution_service as cas
 
     activity._assert_throwaway_database()
-    # Sales here are written a moment before each run; the settle margin has its own test.
-    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 0)
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
@@ -85,6 +83,7 @@ async def db(monkeypatch):
         await activity._setup(database, monkeypatch, cas, postgresql, CreateIndex, CreateTable,
                               commerce_attribution_edges, surface_click_events, ensure_required_schema_light, made)
         await database.execute(str(CreateTable(merchant_onboarding).compile(dialect=postgresql.dialect())))
+        await _staff_tables(database)
         await _apply(database, _UP_311, _UP_314)
         yield database
     finally:
@@ -263,15 +262,47 @@ async def test_a_store_report_dated_ahead_of_the_clock_is_not_read_and_stops_not
     assert [e["source_ref"] for e in await _entries(db)] == [rail]
 
 
-async def test_a_run_reads_only_sales_older_than_its_settle_margin_on_the_databases_clock(db, monkeypatch):
-    """311's dates may commit up to 60 seconds after they are dated; a run reads only sales older than its margin,
-    measured on the database's clock when it starts, so the deals it loads are those in force for every sale."""
-    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 600)
-    await _live_deal()
-    await _a2a_sale()
-    summary = await accrual.run_once(_later(24))   # the app's clock a day ahead moves nothing
+async def test_a_run_waits_for_a_deal_write_in_flight_and_reads_the_deal_it_left(db):
+    """Review 2: a deal date may be read before its transaction commits. The run holds every deal row FOR SHARE
+    before it reads the deals, so it waits for a writer that holds one, then reads what that writer committed: a
+    pause dated before a sale keeps the sale out, though the pause committed after the run began."""
+    import asyncpg
+
+    deal_id, _ = await _live_deal()
+    writer = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute("UPDATE public.cps_deals SET status = 'paused' WHERE deal_id = $1", deal_id)
+        await writer.execute("INSERT INTO public.cps_deal_events (deal_id, kind, actor) VALUES ($1, 'paused', "
+                             "'emp_alice')", deal_id)
+        await _a2a_sale()  # sold after the pause was dated, before it committed
+        run = asyncio.create_task(accrual.run_once(_later()), context=contextvars.Context())
+        await asyncio.sleep(0.5)
+        assert not run.done(), "the run waits for the deal's writer"
+        await tx.commit()
+        summary = await run
+    finally:
+        await writer.close()
     assert summary["written"]["a2a"] == 0 and await _entries(db) == []
-    monkeypatch.setattr(accrual, "SETTLE_SECONDS", 0)
+
+
+async def test_a_deal_held_past_the_runs_lock_timeout_skips_the_run_and_writes_nothing(db, monkeypatch):
+    import asyncpg
+
+    monkeypatch.setattr(accrual, "_RUN_LOCK_TIMEOUT_SQL", "SET LOCAL lock_timeout = '300ms'")
+    deal_id, _ = await _live_deal()
+    await _a2a_sale()
+    writer = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        tx = writer.transaction()
+        await tx.start()
+        await writer.execute("SELECT 1 FROM public.cps_deals WHERE deal_id = $1 FOR NO KEY UPDATE", deal_id)
+        summary = await accrual.run_once(_later())
+        await tx.rollback()
+    finally:
+        await writer.close()
+    assert summary["skipped"] == "deals_busy" and await _entries(db) == []
     assert (await accrual.run_once(_later()))["written"]["a2a"] == 1
 
 
@@ -414,11 +445,11 @@ def _row(entry, **over):
     ({"basis_status": "unknown"}, "ck_cps_commission_entries_basis"),
     # Over the cap, with its money computed right: only the cap refuses it.
     ({"basis_minor": 10 ** 12 + 1, "commission_minor": (10 ** 12 + 1) * 800 // 10000,
-      "agent_share_minor": ((10 ** 12 + 1) * 800 // 10000) * 2000 // 10000}, "basis_minor_check"),
+      "agent_share_minor": ((10 ** 12 + 1) * 800 // 10000) * 2000 // 10000}, "ck_cps_commission_entries_basis_bounds"),
     ({"currency": "usd"}, "currency"),
     ({"agent_id": "a@b.test"}, "agent_id"),
     ({"source_ref": "x@y.test"}, "source_ref"),
-    ({"entry_id": "cpse_short"}, "entry_id"),
+    ({"entry_id": "cpse_short"}, "ck_cps_commission_entries_id"),
     ({"source_kind": "a2a"}, "uq_cps_commission_entries_sale"),
 ])
 async def test_the_database_refuses_an_entry_the_rules_do_not_allow(db, over, constraint):
@@ -508,20 +539,43 @@ async def test_an_unknown_basis_is_never_invoiced(db):
 
 # ── readiness, the down file, the search_path, a dump and restore ───────────────────────────────────────────────
 
+class _Undo(Exception):
+    pass
+
+
+async def _ledger_ready_when(*statements):
+    from db.database import database
+
+    answer = None
+    try:
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+            answer = await accrual.ledger_ready()
+            raise _Undo
+    except _Undo:
+        pass
+    return answer
+
+
 async def test_314_applied_whole_is_ready_and_each_missing_guard_makes_it_not_ready(db):
     assert await accrual.ledger_ready()
     for name in accrual.TRIGGERS:
-        await db.execute(f"ALTER TABLE public.cps_commission_entries DISABLE TRIGGER {name}")
-        assert not await accrual.ledger_ready(), name
-        assert (await accrual.run_once(_later()))["skipped"] == "ledger_not_set_up"
-        await db.execute(f"ALTER TABLE public.cps_commission_entries ENABLE TRIGGER {name}")
-        await db.execute(f"DROP TRIGGER {name} ON public.cps_commission_entries")
-        assert not await accrual.ledger_ready(), name
-        await _apply(db, _UP_314)
-        assert await accrual.ledger_ready()
-    await db.execute("ALTER TABLE public.cps_deal_events DISABLE TRIGGER cps_deal_events_immutable")
-    assert not await accrual.ledger_ready()
-    await db.execute("ALTER TABLE public.cps_deal_events ENABLE TRIGGER cps_deal_events_immutable")
+        assert not await _ledger_ready_when(f"ALTER TABLE public.cps_commission_entries DISABLE TRIGGER {name}"), name
+        assert not await _ledger_ready_when(
+            f"ALTER TABLE public.cps_commission_entries ENABLE REPLICA TRIGGER {name}"), name
+        assert await _ledger_ready_when(f"ALTER TABLE public.cps_commission_entries ENABLE ALWAYS TRIGGER {name}")
+        assert not await _ledger_ready_when(f"DROP TRIGGER {name} ON public.cps_commission_entries"), name
+    for weakening in ("ALTER TABLE public.cps_commission_entries DROP CONSTRAINT ck_cps_commission_entries_arithmetic",
+                      "ALTER TABLE public.cps_commission_entries DROP CONSTRAINT fk_cps_commission_entries_terms",
+                      "ALTER FUNCTION public.cps_commission_entries_insert_guard() RESET search_path",
+                      "CREATE OR REPLACE FUNCTION public.cps_commission_entries_guard() RETURNS trigger LANGUAGE "
+                      "plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ BEGIN RETURN NEW; END; $fn$",
+                      "ALTER TABLE public.cps_deal_events DISABLE TRIGGER cps_deal_events_immutable"):
+        assert not await _ledger_ready_when(weakening), weakening
+    await db.execute("ALTER TABLE public.cps_commission_entries DISABLE TRIGGER cps_commission_entries_guarded")
+    assert (await accrual.run_once(_later()))["skipped"] == "ledger_not_set_up"
+    await db.execute("ALTER TABLE public.cps_commission_entries ENABLE TRIGGER cps_commission_entries_guarded")
     assert await accrual.ledger_ready()
 
 
@@ -537,13 +591,15 @@ async def test_314_down_refuses_while_an_entry_exists_and_drops_everything_once_
     from db.merchant_onboarding import merchant_onboarding
 
     await db.execute(str(CreateTable(merchant_onboarding).compile(dialect=postgresql.dialect())))
+    await _staff_tables(db)
     await _apply(db, _UP_311, _UP_314)
     await db.execute(_DOWN_314.read_text("utf-8"))
     left = await db.fetch_one(
         "SELECT (SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'cps_commission_entries') AS tables, "
         "(SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'uq_cps_deal_terms_terms_deal') AS indexes, "
         "(SELECT COUNT(*) FROM pg_catalog.pg_proc WHERE proname LIKE 'cps\\_commission\\_entries%') AS functions")
-    assert (left["tables"], left["indexes"], left["functions"]) == (0, 0, 0)
+    # 311's (terms_id, deal_id) key is 311's: it stays.
+    assert (left["tables"], left["indexes"], left["functions"]) == (0, 1, 0)
     assert await cps_deals.deals_ready() and not await accrual.ledger_ready()
     await _apply(db, _UP_314)
     await _apply(db, _UP_314)  # and again: every statement may be re-run
