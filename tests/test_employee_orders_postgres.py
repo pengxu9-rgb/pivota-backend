@@ -6,7 +6,9 @@ fixture, so the two read the same rows the same way.
     DATABASE_URL=postgresql://postgres@localhost:5432/employeeorders_test_dialect_check \\
         python -m pytest tests/test_employee_orders_postgres.py
 
-With ORDERS_PORTAL_FIXTURE_DIR set, test_portal_fixtures writes the employee portal's Orders fixtures there.
+test_portal_fixtures always builds the employee portal's Orders fixtures and checks them; with ORDERS_PORTAL_FIXTURE_DIR
+set it writes them there (to regenerate the portal's copies), otherwise to a temporary folder. It never skips: the
+Postgres gate refuses a skip.
 """
 
 from __future__ import annotations
@@ -614,15 +616,14 @@ async def test_a_detail_whose_own_read_fails_raises_for_the_routes_503(db):
 # ── the portal's fixtures ────────────────────────────────────────────────────────────────────
 
 
-async def test_portal_fixtures(db, monkeypatch):
-    """Writes the employee portal's Orders fixtures from these rows, when ORDERS_PORTAL_FIXTURE_DIR is set."""
+async def test_portal_fixtures(db, monkeypatch, tmp_path):
+    """Builds the employee portal's Orders fixtures from these rows and checks them; writes them to
+    ORDERS_PORTAL_FIXTURE_DIR when set, else to a temporary folder (never skips: the Postgres gate refuses a skip)."""
     import db.agent_purchase_ledger as parents
     from services import agent_activity_report as report
     from services import employee_orders as orders
 
-    target = (os.getenv("ORDERS_PORTAL_FIXTURE_DIR") or "").strip()
-    if not target:
-        pytest.skip("ORDERS_PORTAL_FIXTURE_DIR not set")
+    target = (os.getenv("ORDERS_PORTAL_FIXTURE_DIR") or "").strip() or str(tmp_path / "orders-fixtures")
     ids = await _every_rail(db)
     tested = await _a2a_completed(network="visa", final=2198)
     monkeypatch.setenv(report.TEST_PURCHASE_IDS_ENV, await parents.ensure_a2a_parent(tested))
@@ -637,3 +638,7 @@ async def test_portal_fixtures(db, monkeypatch):
                               ("psp", "integrated_psp"))}
     for name, body in {**pages, **details}.items():
         (out / name).write_text(json.dumps(body, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    written = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in out.glob("*.json")}
+    assert set(written) == set(pages) | set(details)
+    assert first["next_cursor"] and len(first["rows"]) == 4 and pages["orders-empty.json"]["rows"] == []
+    assert all(written[name] is not None and written[name]["order"] for name in details)
