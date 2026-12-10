@@ -5,7 +5,7 @@
 
 Each test runs against a throwaway database of its own (made from DATABASE_URL's server, dropped after), so the
 files are applied exactly as the gated one-off applies them: the whole file, one simple-query batch, no runner.
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md (rev 2.1, ACKed), quality-gate worktree.
+Design: the portal -> sandbox provisioning design (2026-12-10).
 """
 
 from __future__ import annotations
@@ -111,12 +111,17 @@ async def test_313_applies_twice_and_every_check_refuses_one_bad_field(db):
                  ("agent_prodapp02", 42, "agent_" + "B2" * 8), ("agent_prodapp02", 42, "ak_test_" + "0" * 64)):
         with pytest.raises((asyncpg.CheckViolationError, asyncpg.StringDataRightTruncationError)):
             await conn.execute(_LINK, *args)
-    with pytest.raises(asyncpg.CheckViolationError):
-        await conn.execute("INSERT INTO public.sandbox_agent_links (prod_agent_id, user_id, sandbox_agent_id, status) "
-                           "VALUES ('agent_prodapp02', 42, $1, 'deleted')", AGENT2)
-    with pytest.raises(asyncpg.CheckViolationError):  # unlinked needs its time, active must not have one
-        await conn.execute("INSERT INTO public.sandbox_agent_links (prod_agent_id, user_id, sandbox_agent_id, status) "
-                           "VALUES ('agent_prodapp02', 42, $1, 'unlinked')", AGENT2)
+    # A link starts active: any other first status, or an unlink time on a new link, is refused by the guard.
+    for cols, vals in (("status", "'deleted'"), ("status", "'unlinked'"),
+                       ("status, unlinked_at", "'unlinked', now()"), ("unlinked_at", "now()")):
+        with pytest.raises(asyncpg.RaiseError, match="a link starts active"):
+            await conn.execute(f"INSERT INTO public.sandbox_agent_links (prod_agent_id, user_id, sandbox_agent_id, {cols}) "
+                               f"VALUES ('agent_prodapp02', 42, $1, {vals})", AGENT2)
+    # An unlink time before the link was made is refused by its CHECK (the guard lets the unlink itself through).
+    link = await conn.fetchval("SELECT id FROM public.sandbox_agent_links WHERE sandbox_agent_id = $1", AGENT)
+    with pytest.raises(asyncpg.CheckViolationError, match="ck_sandbox_agent_links_unlinked_after_created"):
+        await conn.execute("UPDATE public.sandbox_agent_links SET status = 'unlinked', "
+                           "unlinked_at = created_at - interval '1 second' WHERE id = $1", link)
 
 
 async def test_313_one_active_link_per_app_and_a_sandbox_agent_is_never_reused(db):
@@ -160,6 +165,33 @@ async def test_313_only_active_to_unlinked_may_change_even_under_an_empty_search
             await conn.execute(f"UPDATE public.sandbox_agent_links SET {change} WHERE id = $1", link)
 
 
+async def test_313_a_link_is_never_deleted_so_its_sandbox_agent_never_goes_to_another_app(db):
+    """The review's case: delete a link, then insert the same sandbox agent for another app and user. Both DELETE
+    (row by row, active or unlinked) and TRUNCATE are refused, under either search_path."""
+    import asyncpg
+
+    conn, _ = db
+    await _apply(conn, UP_B)
+    active = await conn.fetchval(_LINK, "agent_prodapp01", 42, AGENT)
+    gone = await conn.fetchval(_LINK, "agent_prodapp02", 42, AGENT2)
+    await conn.execute("UPDATE public.sandbox_agent_links SET status = 'unlinked', unlinked_at = now() WHERE id = $1", gone)
+    for path in ("public", "''"):
+        for link in (active, gone):
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL search_path = {path}")
+                with pytest.raises(asyncpg.RaiseError, match="links are never deleted"):
+                    await conn.execute("DELETE FROM public.sandbox_agent_links WHERE id = $1", link)
+        async with conn.transaction():
+            await conn.execute(f"SET LOCAL search_path = {path}")
+            with pytest.raises(asyncpg.RaiseError, match="links are never deleted"):
+                await conn.execute("TRUNCATE public.sandbox_agent_links")
+    assert await conn.fetchval("SELECT count(*) FROM public.sandbox_agent_links") == 2
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await conn.execute(_LINK, "agent_prodapp03", 77, AGENT2)
+    # A zero-row DELETE fires no row trigger, so it changes nothing and is allowed: nothing to guard.
+    assert await conn.execute("DELETE FROM public.sandbox_agent_links WHERE false") == "DELETE 0"
+
+
 async def test_313_a_temporary_twin_never_takes_a_link(db):
     conn, _ = db
     await _apply(conn, UP_B)
@@ -180,11 +212,15 @@ async def test_313_down_refuses_while_any_link_exists_then_drops_everything_once
     with pytest.raises(asyncpg.RaiseError, match="313 down refused: public.sandbox_agent_links holds links"):
         await conn.execute(down)  # an unlinked link is still a record
     assert await _exists(conn, "public.sandbox_agent_links")
-    await conn.execute("DELETE FROM public.sandbox_agent_links")
+    # Only an operator can empty it: with the row guard switched off, in one transaction (the erasure one-off's shape).
+    async with conn.transaction():
+        await conn.execute("ALTER TABLE public.sandbox_agent_links DISABLE TRIGGER sandbox_agent_links_guard")
+        await conn.execute("DELETE FROM public.sandbox_agent_links")
+        await conn.execute("ALTER TABLE public.sandbox_agent_links ENABLE TRIGGER sandbox_agent_links_guard")
     for _ in range(2):
         await conn.execute(down)
         assert not await _exists(conn, "public.sandbox_agent_links")
-        assert not await _function_exists(conn, "guard_sandbox_agent_link_update")
+        assert not await _function_exists(conn, "guard_sandbox_agent_link_change")
 
 
 async def test_313_down_refuses_outside_read_committed(db):
@@ -206,7 +242,7 @@ async def test_313_down_refusal_holds_under_a_plain_psql_f(db):
                           capture_output=True, text=True, timeout=60)
     assert "313 down refused" in done.stderr
     assert await conn.fetchval("SELECT count(*) FROM public.sandbox_agent_links") == 1
-    assert await _function_exists(conn, "guard_sandbox_agent_link_update")
+    assert await _function_exists(conn, "guard_sandbox_agent_link_change")
 
 
 async def test_313_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database(db):
@@ -233,6 +269,10 @@ async def test_313_survives_a_real_pg_dump_and_pg_restore_into_an_empty_database
             assert await other.fetchval("SELECT count(*) FROM public.sandbox_agent_links WHERE status = 'active'") == 1
             with pytest.raises(asyncpg.RaiseError, match="only active -> unlinked may change"):
                 await other.execute("UPDATE public.sandbox_agent_links SET user_id = 7")
+            with pytest.raises(asyncpg.RaiseError, match="links are never deleted"):
+                await other.execute("DELETE FROM public.sandbox_agent_links")
+            with pytest.raises(asyncpg.RaiseError, match="links are never deleted"):
+                await other.execute("TRUNCATE public.sandbox_agent_links")
             with pytest.raises(asyncpg.UniqueViolationError):
                 await other.execute(_LINK, "agent_prodapp01", 42, "agent_" + "f6" * 8)
             # The sequence came back past the restored ids: a new link gets a fresh id, not a collision.
@@ -263,7 +303,7 @@ async def test_313_the_guard_function_pins_its_search_path(db):
     await _apply(conn, UP_B)
     config = await conn.fetchval(
         "SELECT p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-        "WHERE n.nspname = 'public' AND p.proname = 'guard_sandbox_agent_link_update'")
+        "WHERE n.nspname = 'public' AND p.proname = 'guard_sandbox_agent_link_change'")
     assert config == ["search_path=pg_catalog, pg_temp"]
 
 

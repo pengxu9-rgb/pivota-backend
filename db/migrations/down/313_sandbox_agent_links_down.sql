@@ -16,6 +16,6 @@ BEGIN
         END IF;
         EXECUTE 'DROP TABLE public.sandbox_agent_links';
     END IF;
-    EXECUTE 'DROP FUNCTION IF EXISTS public.guard_sandbox_agent_link_update()';
+    EXECUTE 'DROP FUNCTION IF EXISTS public.guard_sandbox_agent_link_change()';
 END
 $down$;
