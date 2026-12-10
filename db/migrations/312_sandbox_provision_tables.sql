@@ -22,7 +22,7 @@
 -- key's sha256, as for every key).
 --
 -- schema-guard-exempt: no startup heal; production applies this file by hand as a gated one-off after its PR has
--- merged, and the sandbox gets it from the schema dump of production (docs/sandbox/schema_bootstrap.md).
+-- merged; the sandbox gets it from its own gated apply kit (the schema bootstrap refuses a non-empty database).
 --
 -- The op CHECKs are written `op::text IN (...)`, the one spelling PostgreSQL deparses the same after a dump and
 -- restore, so a restored copy reads exactly as the reviewed shape.
