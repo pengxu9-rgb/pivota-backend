@@ -266,6 +266,15 @@ def _marketplace_install_success_url(platform: str) -> str:
 
 
 _SHOPIFY_CLAIM_TOKEN_TTL_SECONDS = 60 * 60
+_SHOPIFY_CLAIM_TOKEN_TYP = "pivota_shopify_claim"
+# App Store installs of a merchant with no owner also get a one-time SESSION CODE beside the
+# claim token. The portal trades it at POST /integrations/shopify/session for a short
+# merchant-role session with no users row, so the installer lands signed in. The merchant
+# stays unowned: /shopify/claim is still the only way to become its owner.
+_SHOPIFY_INSTALL_SESSION_CODE_TYP = "pivota_shopify_install_session"
+_SHOPIFY_INSTALL_SESSION_CODE_TTL_SECONDS = 5 * 60
+# Same lifetime as the claim token, so the session and the "Finish setup" link end together.
+_SHOPIFY_INSTALL_SESSION_TTL_SECONDS = 60 * 60
 
 
 def _claim_signing_key() -> str:
@@ -296,10 +305,17 @@ def _sign_claim_token(payload: Dict[str, Any]) -> str:
     return f"{msg}.{_b64url(sig)}"
 
 
-def _verify_claim_token(token: str) -> Dict[str, Any]:
+def _verify_claim_token(
+    token: str,
+    *,
+    expected_typ: str = _SHOPIFY_CLAIM_TOKEN_TYP,
+    label: str = "claim token",
+) -> Dict[str, Any]:
+    """Check the signature and the `typ`. A claim token and an install session code share
+    the format and the key, so `typ` is what keeps one from ever acting as the other."""
     parts = (token or "").split(".")
     if len(parts) != 2:
-        raise HTTPException(status_code=400, detail="Invalid claim token")
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
     msg, sig = parts
     try:
         expected = hmac.new(
@@ -307,15 +323,15 @@ def _verify_claim_token(token: str) -> Dict[str, Any]:
         ).digest()
         got = _b64url_decode(sig)
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid claim token")
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
     if not hmac.compare_digest(expected, got):
-        raise HTTPException(status_code=401, detail="Invalid claim token signature")
+        raise HTTPException(status_code=401, detail=f"Invalid {label} signature")
     try:
         payload = json.loads(_b64url_decode(msg).decode("utf-8"))
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid claim token")
-    if not isinstance(payload, dict) or payload.get("typ") != "pivota_shopify_claim":
-        raise HTTPException(status_code=400, detail="Invalid claim token")
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
+    if not isinstance(payload, dict) or payload.get("typ") != expected_typ:
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
     return payload
 
 
@@ -376,13 +392,36 @@ async def _merchant_has_owner(merchant_id: str) -> bool:
 
 async def _mint_store_claim_token(*, merchant_id: str, shop_domain: str) -> Optional[str]:
     """Best-effort: an install must still succeed even if claim-token minting fails."""
+    return await _mint_one_time_install_token(
+        typ=_SHOPIFY_CLAIM_TOKEN_TYP,
+        ttl_seconds=_SHOPIFY_CLAIM_TOKEN_TTL_SECONDS,
+        merchant_id=merchant_id,
+        shop_domain=shop_domain,
+    )
+
+
+async def _mint_install_session_code(*, merchant_id: str, shop_domain: str) -> Optional[str]:
+    """Best-effort, like the claim token: a failed mint only means no auto sign-in."""
+    return await _mint_one_time_install_token(
+        typ=_SHOPIFY_INSTALL_SESSION_CODE_TYP,
+        ttl_seconds=_SHOPIFY_INSTALL_SESSION_CODE_TTL_SECONDS,
+        merchant_id=merchant_id,
+        shop_domain=shop_domain,
+    )
+
+
+async def _mint_one_time_install_token(
+    *, typ: str, ttl_seconds: int, merchant_id: str, shop_domain: str
+) -> Optional[str]:
+    """Sign a one-time token and record its jti in shopify_store_claim_tokens, where its
+    consumer spends it with one atomic UPDATE."""
     try:
         jti = secrets.token_urlsafe(24)
         now = datetime.now(timezone.utc)
-        exp = now + timedelta(seconds=_SHOPIFY_CLAIM_TOKEN_TTL_SECONDS)
+        exp = now + timedelta(seconds=ttl_seconds)
         token = _sign_claim_token(
             {
-                "typ": "pivota_shopify_claim",
+                "typ": typ,
                 "jti": jti,
                 "merchant_id": merchant_id,
                 "shop_domain": shop_domain,
@@ -405,7 +444,7 @@ async def _mint_store_claim_token(*, merchant_id: str, shop_domain: str) -> Opti
         )
         return token
     except Exception:
-        logger.warning("shopify claim-token mint failed merchant=%s", merchant_id, exc_info=True)
+        logger.warning("shopify %s mint failed merchant=%s", typ, merchant_id, exc_info=True)
         return None
 
 
@@ -1131,6 +1170,16 @@ async def _shopify_oauth_callback_impl(request: Request):
         )
         if claim_token:
             claim_params["claim_token"] = claim_token
+        # Only an App Store install (or a relaunch from the Shopify admin, which comes back
+        # through here) signs the installer in. The portal's own "Connect with Shopify"
+        # (install_source merchant_portal) never does, even for a merchant with no user yet:
+        # whoever started that is already signed in to the portal.
+        if install_source.lower() == "app_store":
+            session_code = await _mint_install_session_code(
+                merchant_id=merchant_id, shop_domain=canonical_myshopify_domain
+            )
+            if session_code:
+                claim_params["session_code"] = session_code
 
     return RedirectResponse(
         url=_append_query_params(
@@ -1313,6 +1362,109 @@ async def claim_shopify_store(body: ShopifyStoreClaimRequest):
             "role": role,
             "merchant_id": target_merchant_id,
             "full_name": (body.full_name or "").strip() or (user or {}).get("full_name") or shop_domain,
+        },
+        "shop_domain": shop_domain,
+    }
+
+
+class ShopifyInstallSessionRequest(BaseModel):
+    session_code: str = Field(..., min_length=1, max_length=4096)
+
+
+_INSTALL_SESSION_SPENT_DETAIL = (
+    "This sign-in link has already been used or has expired. "
+    "Open Pivota again from your Shopify admin."
+)
+
+
+@router.post("/shopify/session")
+async def exchange_shopify_install_session(body: ShopifyInstallSessionRequest):
+    """
+    Trade the one-time session code from an App Store install for a short merchant session.
+
+    The session has no users row behind it (sub = "shopify-install:<merchant_id>") and is
+    marked install_session = true, which middleware/install_session_guard.py refuses on
+    sensitive routes. Nothing is written to users or merchant_onboarding: the merchant stays
+    unowned until /shopify/claim, so a relaunch from the Shopify admin signs in again.
+    """
+    from routes.auth_routes import create_jwt_token
+    from db.auth_identity import PORTAL_TO_AUDIENCE
+
+    payload = _verify_claim_token(
+        body.session_code,
+        expected_typ=_SHOPIFY_INSTALL_SESSION_CODE_TYP,
+        label="session code",
+    )
+    merchant_id = str(payload.get("merchant_id") or "").strip()
+    shop_domain = str(payload.get("shop_domain") or "").strip().lower()
+    jti = str(payload.get("jti") or "").strip()
+    if not merchant_id or not shop_domain or not jti:
+        raise HTTPException(status_code=400, detail="Invalid session code")
+    try:
+        expired = int(datetime.now(timezone.utc).timestamp()) > int(payload.get("exp") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid session code")
+    if expired:
+        raise HTTPException(status_code=400, detail=_INSTALL_SESSION_SPENT_DETAIL)
+
+    await _ensure_shopify_oauth_tables()
+    # One-time: the UPDATE is the lock, so a replay or a concurrent exchange gets nothing.
+    consumed = await database.fetch_one(
+        """
+        UPDATE shopify_store_claim_tokens
+        SET used_at = NOW()
+        WHERE jti_sha256 = :jti_sha256
+          AND used_at IS NULL
+          AND expires_at > NOW()
+          AND merchant_id = :merchant_id
+          AND shop_domain = :shop_domain
+        RETURNING merchant_id
+        """,
+        {
+            "jti_sha256": hashlib.sha256(jti.encode("utf-8")).hexdigest(),
+            "merchant_id": merchant_id,
+            "shop_domain": shop_domain,
+        },
+    )
+    if not consumed:
+        raise HTTPException(status_code=400, detail=_INSTALL_SESSION_SPENT_DETAIL)
+
+    # Re-checked AFTER the code is spent: a claim that landed between the install and now
+    # makes the store someone's, and only their own sign-in opens it from then on.
+    if await _merchant_has_owner(merchant_id):
+        raise HTTPException(
+            status_code=409,
+            detail="This store is already linked to a Pivota account. Sign in to open it.",
+        )
+
+    subject = f"shopify-install:{merchant_id}"
+    now = datetime.now(timezone.utc)
+    token = create_jwt_token(
+        subject,
+        "merchant",  # hard-coded: never read from the code or the database
+        shop_domain,
+        {
+            "merchant_id": merchant_id,
+            "aud": PORTAL_TO_AUDIENCE["merchant"],
+            "scope": "merchant",
+            "membership_type": "merchant",
+            "install_session": True,
+            "shop_domain": shop_domain,
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(seconds=_SHOPIFY_INSTALL_SESSION_TTL_SECONDS)).timestamp()),
+        },
+    )
+    logger.info("shopify_install_session_issued merchant=%s shop=%s", merchant_id, shop_domain)
+    return {
+        "status": "success",
+        "token": token,
+        "expires_in": _SHOPIFY_INSTALL_SESSION_TTL_SECONDS,
+        "user": {
+            "email": shop_domain,
+            "role": "merchant",
+            "merchant_id": merchant_id,
+            "full_name": shop_domain,
+            "install_session": True,
         },
         "shop_domain": shop_domain,
     }
