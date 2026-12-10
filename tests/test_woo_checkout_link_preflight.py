@@ -204,9 +204,8 @@ def test_a_product_the_store_api_calls_invalid_is_gone():
 @pytest.mark.parametrize("route,reason", [
     (_json({"code": "rest_no_route", "message": "No route", "data": {"status": 404}}, 404), "product_route_404"),
     (_raw(404, b"<html>not found</html>"), "product_route_404"),
-    (_raw(410), "product_status_410_not_store_api"),
-    (_raw(200, b"<html>a homepage for every path</html>", content_type="text/html"), "product_status_200_not_store_api"),
-], ids=["wordpress-without-woo", "html-404", "410", "html-200"])
+    (_raw(410), "product_status_410"),
+], ids=["wordpress-without-woo", "html-404", "410"])
 def test_no_store_api_at_the_root(route, reason):
     store, got = check(happy_routes({(HOST, PRODUCT_PATH): route}))
     assert (got.verdict, got.reason, got.retryable) == (Verdict.STORE_API_ABSENT, reason, False)
@@ -351,7 +350,7 @@ def test_every_redirect_status_lands_the_same_way(status):
 
 
 def test_a_relative_location_on_a_custom_checkout_slug_lands():
-    loc = f"/kasse/?utm_source=pivota&utm_medium=agent&utm_content={CLICK}"
+    loc = f"/kasse/?utm_source=pivota&utm_medium=agent&utm_content={CLICK}&session=t1"
     _, got = check(happy_routes({(HOST, LINK_PATH): _redirect(loc)}))
     assert got.verdict is Verdict.ELIGIBLE
 
@@ -374,10 +373,10 @@ def test_a_redirect_off_the_store_is_refused(loc):
 
 
 @pytest.mark.parametrize("loc", [
-    f"https://{HOST}/checkout/",
-    f"https://{HOST}/checkout/?utm_source=pivota&utm_content=clk_other123456",
-    f"https://{HOST}/checkout/?utm_content={CLICK}",
-    f"https://{HOST}/checkout/?utm_source=pivota&utm_content={CLICK}&utm_content=clk_other123456",
+    f"https://{HOST}/checkout/?session=t1",
+    f"https://{HOST}/checkout/?utm_source=pivota&utm_content=clk_other123456&session=t1",
+    f"https://{HOST}/checkout/?utm_content={CLICK}&session=t1",
+    f"https://{HOST}/checkout/?utm_source=pivota&utm_content={CLICK}&utm_content=clk_other123456&session=t1",
 ], ids=["no-query", "another-click", "no-source", "two-clicks"])
 def test_a_landing_without_exactly_our_click_drops_it(loc):
     _, got = check(happy_routes({(HOST, LINK_PATH): _redirect(loc)}))
@@ -388,7 +387,7 @@ def test_a_landing_without_exactly_our_click_drops_it(loc):
     (_raw(404, b"<html>not found</html>"), "checkout_link_status_404"),
     (_raw(200, b"<html>a page</html>"), "checkout_link_status_200"),
     (_raw(410), "checkout_link_status_410"),
-    (_redirect(f"https://{HOST}/checkout-link/"), "redirect_to_itself"),
+    (_redirect(f"https://{HOST}/checkout-link/"), "redirect_not_from_handler"),
 ], ids=["404", "200", "410", "to-itself"])
 def test_no_checkout_link_handler(route, reason):
     _, got = check(happy_routes({(HOST, LINK_PATH): route}))
@@ -493,3 +492,202 @@ def test_the_fetcher_itself_refuses_a_host_that_is_not_a_bare_public_name(host):
     with pytest.raises(wp._Refused):
         asyncio.run(go())
     assert store.requests == [] and store.resolved == []
+
+
+
+# ── review fixes (controller, 2026-12-10) ────────────────────────────────────────────────────
+
+Q = f"utm_source=pivota&utm_medium=agent&utm_content={CLICK}&session=t1"
+
+
+@pytest.mark.parametrize("loc", [
+    f"/\\evil.test/checkout/?{Q}",
+    f"\\\\evil.test/checkout/?{Q}",
+    f"https://evil.test\\@{HOST}/checkout/?{Q}",
+    f"https://evil.test@{HOST}/checkout/?{Q}",
+    f"https://u:p@{HOST}/checkout/?{Q}",
+    f"//evil.test/checkout/?{Q}",
+    f"https:evil.test/checkout/?{Q}",
+    f"https:/{HOST}/checkout/?{Q}",
+    f"http://{HOST}/checkout/?{Q}",
+    f"javascript:alert(1)//?{Q}",
+    f"checkout/?{Q}",
+    f"/checkout/ ?{Q}",
+    f"/check\tout/?{Q}",
+    f"/checkout/\x00?{Q}",
+    f"https://{HOST}:443x/checkout/?{Q}",
+    "",
+], ids=["slash-backslash", "two-backslashes", "backslash-at", "at-in-authority", "userinfo", "scheme-relative",
+        "https-no-slashes", "https-one-slash", "http", "javascript", "relative-no-slash", "space", "tab", "nul",
+        "bad-port", "empty"])
+def test_a_location_a_browser_could_read_as_another_host_is_refused(loc):
+    store, got = check(happy_routes({(HOST, LINK_PATH): _redirect(loc)}))
+    assert got.verdict is Verdict.CHECKOUT_LINK_REFUSED, (loc, got)
+    assert got.retryable is False and got.click_id_kept is None
+
+
+def test_the_classifier_refuses_them_too():
+    for loc in (f"/\\evil.test/x?{Q}", f"\\\\evil.test/x?{Q}", f"https://evil.test\\@{HOST}/x?{Q}", f"https:evil.test/x?{Q}"):
+        assert wp.classify_checkout_link_redirect(HOST, loc, CLICK)[0] is Verdict.CHECKOUT_LINK_REFUSED, loc
+    assert wp.classify_checkout_link_redirect(HOST, f"/checkout/?{Q}", CLICK)[0] is Verdict.ELIGIBLE
+    assert wp.classify_checkout_link_redirect(HOST, f"https://www.{HOST}/checkout/?{Q}", CLICK)[0] is Verdict.ELIGIBLE
+
+
+@pytest.mark.parametrize("loc,reason", [
+    (f"/?{Q.replace('&session=t1', '')}", "redirect_without_session_token"),
+    (f"/cart/?{Q.replace('&session=t1', '')}", "redirect_without_session_token"),
+    (f"/checkout/?{Q}&session=t2", "redirect_without_session_token"),
+    (f"/checkout/?{Q.replace('t1', '')}", "redirect_without_session_token"),
+    (f"/en/checkout-link/?products={PID}:1&{Q}", "redirect_not_from_handler"),
+    (f"/checkout/?products={PID}:1&{Q}", "redirect_not_from_handler"),
+], ids=["home-no-session", "cart-no-session", "two-sessions", "empty-session", "another-checkout-link-path", "products-kept"])
+def test_eligible_needs_proof_that_the_handler_built_the_redirect(loc, reason):
+    _, got = check(happy_routes({(HOST, LINK_PATH): _redirect(loc)}))
+    assert (got.verdict, got.reason) == (Verdict.CHECKOUT_LINK_ABSENT, reason)
+
+
+@pytest.mark.parametrize("currency,unit,price,iso", [
+    ("USD", 2, "2198", 2198),
+    ("USD", 0, "22", 2200),
+    ("USD", 3, "21980", 2198),
+    ("USD", 1, "220", 2200),
+    ("JPY", 0, "1500", 1500),
+    ("JPY", 2, "150000", 1500),
+    ("KWD", 3, "5250", 5250),
+    ("KWD", 2, "525", 5250),
+], ids=lambda x: str(x))
+def test_the_price_is_read_in_iso_minor_units(currency, unit, price, iso):
+    doc = product_doc(prices={"price": price, "currency_code": currency, "currency_minor_unit": unit})
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}), expected_currency=currency, expected_price_minor=iso)
+    assert (got.verdict, got.price_minor) == (Verdict.ELIGIBLE, iso)
+
+
+@pytest.mark.parametrize("unit,price,drift", [(0, "2198", 219800 - 2198), (3, "2190", 219 - 2198), (1, "2198", 21980 - 2198)],
+                         ids=["unit-0-is-100x", "unit-3-is-a-tenth", "unit-1-is-10x"])
+def test_a_store_minor_unit_never_passes_for_another(unit, price, drift):
+    doc = product_doc(prices={"price": price, "currency_code": "USD", "currency_minor_unit": unit})
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}), expected_price_minor=2198)
+    assert (got.verdict, got.price_drift_minor) == (Verdict.PRICE_DRIFT, drift)
+
+
+def test_a_price_below_a_whole_iso_minor_unit_is_unreadable():
+    doc = product_doc(prices={"price": "21985", "currency_code": "USD", "currency_minor_unit": 3})
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
+    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_price_not_whole_minor_units")
+
+
+def test_iso_exponents():
+    assert (wp.iso_exponent("USD"), wp.iso_exponent("JPY"), wp.iso_exponent("KWD"), wp.iso_exponent("KRW")) == (2, 0, 3, 0)
+
+
+def test_an_unparseable_location_httpx_refuses_is_refused_not_retried():
+    _, got = check(happy_routes({(HOST, LINK_PATH): _raw(302, location="https:evil.test/x")}))
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.CHECKOUT_LINK_REFUSED, "redirect_unreadable", False)
+    assert got.guest_cart_maybe_created is True
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("reset")], ids=["timeout", "reset"])
+def test_a_transport_failure_on_the_checkout_link_is_not_retryable(exc):
+    _, got = check(happy_routes({(HOST, LINK_PATH): exc}))
+    assert (got.verdict, got.retryable, got.guest_cart_maybe_created) == (Verdict.TRANSPORT_ERROR, False, True)
+    assert got.reason.startswith("checkout_link_")
+
+
+def test_a_transport_failure_before_the_checkout_link_stays_retryable_and_made_no_cart():
+    _, got = check(happy_routes({(HOST, CART_PATH): httpx.ReadTimeout("slow")}))
+    assert (got.verdict, got.retryable, got.guest_cart_maybe_created) == (Verdict.TRANSPORT_ERROR, True, False)
+
+
+def test_a_throttled_checkout_link_stays_retryable_but_says_a_cart_may_exist():
+    _, got = check(happy_routes({(HOST, LINK_PATH): _raw(429, retry_after="5")}))
+    assert (got.verdict, got.retryable, got.guest_cart_maybe_created) == (Verdict.BLOCKED_UNKNOWN, True, True)
+
+
+def test_every_result_that_reached_the_checkout_link_says_so():
+    _, got = check(happy_routes())
+    assert got.guest_cart_maybe_created is True
+    _, got = check(happy_routes({(HOST, CART_PATH): _json(cart_doc(("cod",)))}))
+    assert got.guest_cart_maybe_created is False
+
+
+@pytest.mark.parametrize("route,reason", [
+    (_raw(200, b"<html>challenge</html>", content_type="text/html"), "product_200_not_json"),
+    (_raw(200, json.dumps(product_doc()).encode()), "product_200_not_json"),
+    (_raw(200, json.dumps(product_doc()).encode(), content_type="application/json", content_encoding="gzip"), "product_200_not_json"),
+    (_raw(200, b"\x1f\x8b\x08\x00rest", content_type="application/json"), "product_200_not_json"),
+    (_raw(200, b"{not json", content_type="application/json"), "product_200_unparseable"),
+], ids=["html-waf-page", "json-unlabelled", "gzip-header", "gzip-magic", "broken-json"])
+def test_a_200_that_is_not_readable_json_is_unknown_and_retryable_never_absent(route, reason):
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): route}))
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, reason, True)
+
+
+def test_an_unlabelled_cart_is_unknown():
+    _, got = check(happy_routes({(HOST, CART_PATH): _raw(200, json.dumps(cart_doc()).encode())}))
+    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "cart_not_json")
+
+
+@pytest.mark.parametrize("kw", [{"product_id": " 123"}, {"product_id": "123 "}, {"click_id": f" {CLICK}"}, {"click_id": f"{CLICK}\n"}],
+                         ids=["pid-lead", "pid-trail", "click-lead", "click-newline"])
+def test_inputs_with_surrounding_whitespace_are_refused(kw):
+    store, got = check(happy_routes(), **kw)
+    assert (got.verdict, got.reason) == (Verdict.INVALID_INPUT, "link_inputs") and store.requests == []
+
+
+def test_the_callers_client_leaves_with_no_cookie():
+    store = Store(happy_routes())
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(store.handler)) as client:
+            client.cookies.set("pre", "x", domain=HOST)
+            got = await wp.preflight(shop_domain=HOST, product_id=PID, click_id=CLICK, expected_currency="USD",
+                                     client=client, resolver=store.resolver)
+            return got, len(client.cookies.jar)
+
+    got, left = asyncio.run(go())
+    assert got.verdict is Verdict.ELIGIBLE and left == 0
+
+
+def test_a_throttled_redirect_is_not_hopped():
+    w = f"www.{HOST}"
+    hop = lambda r: httpx.Response(301, stream=_Body(b""), headers={"location": f"https://{w}{PRODUCT_PATH}", "cf-mitigated": "challenge"})
+    store, got = check(happy_routes({(HOST, PRODUCT_PATH): hop, (w, PRODUCT_PATH): _json(product_doc())}))
+    assert [r.url.host for r in store.requests] == [HOST]
+    assert (got.verdict, got.throttled) == (Verdict.BLOCKED_UNKNOWN, "challenge_301")
+
+
+def test_every_request_asks_for_an_unencoded_body():
+    store, _ = check(happy_routes())
+    assert [r.headers.get("accept-encoding") for r in store.requests] == ["identity"] * 3
+
+
+def test_a_boolean_id_never_matches_product_one():
+    doc = product_doc(id=True)
+    store, got = check(happy_routes({(HOST, "/wp-json/wc/store/v1/products/1"): _json(doc)}), product_id="1")
+    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_id_mismatch")
+
+
+class _Drip(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b'{"id":'
+        await asyncio.sleep(5)
+        yield b"123}"
+
+
+def test_a_slow_drip_body_is_cut_by_the_per_step_bound():
+    store = Store(happy_routes({(HOST, PRODUCT_PATH): lambda r: httpx.Response(200, stream=_Drip(), headers={"content-type": "application/json"})}))
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(store.handler)) as client:
+            return await wp.preflight(shop_domain=HOST, product_id=PID, click_id=CLICK, expected_currency="USD",
+                                      client=client, resolver=store.resolver, timeout=0.3)
+
+    got = asyncio.run(go())
+    assert (got.verdict, got.reason) == (Verdict.TRANSPORT_ERROR, "timeout")
+
+
+def test_a_non_ascii_location_as_a_server_sends_it_is_refused():
+    raw = f"/ch\u00e9ckout/?{Q}".encode("utf-8")
+    route = lambda r: httpx.Response(302, stream=_Body(b""), headers=[(b"location", raw)])
+    _, got = check(happy_routes({(HOST, LINK_PATH): route}))
+    assert (got.verdict, got.reason) == (Verdict.CHECKOUT_LINK_REFUSED, "redirect_unreadable")

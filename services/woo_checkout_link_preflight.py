@@ -32,10 +32,28 @@ string kept (minus products/coupon/checkout-link/session) plus, for a guest, a `
 token; when nothing could be added, to the cart page (or the product page, when the product needs
 options) with a `wc_error` query argument.
 
+WHAT COUNTS AS LANDING (review of 2026-12-10). The redirect must name the store (https, the host or
+its www sibling, port 443) in one of two plain shapes: `https://<authority>/...` with no `@` in the
+authority, or `/...` not followed by `/` or `\\`. A backslash, space, control or non-ASCII character
+anywhere refuses it: a browser reads `\\` as `/`, so `/\\evil.test/x` is another host to the buyer
+even where urlsplit sees this store. It must also carry proof that WooCommerce's handler built it:
+`products` removed and a single non-empty guest `session` token added (both since WooCommerce 10.0),
+and exactly our utm_source + utm_content. A home-page or cart redirect that echoes our query is not
+a landing.
+
+PRICES ARE ISO MINOR UNITS. The Store API gives a price in the STORE's minor unit
+(`currency_minor_unit`, its decimals setting); it is rescaled to the currency's ISO 4217 exponent
+before any comparison, and a price that does not land on a whole ISO minor unit is unreadable.
+
 THE ONE SIDE EFFECT is request 3: following WooCommerce's own handler it starts a guest session and
 a cart holding the product on the merchant's store (no order: the redirect is not followed, so the
 checkout page, which may create a draft order, is never loaded). Nothing is paid and no payment step
-is touched. It is asked only after 1 and 2 passed, so a store that fails earlier gets no cart.
+is touched. It is asked only after 1 and 2 passed, so a store that fails earlier gets no cart. Every
+result that reached it says `guest_cart_maybe_created=True`, and a transport failure there is NOT
+retryable (the request may have made a cart; a retry would make another).
+
+A 200 that is not JSON labelled as JSON (a WAF or cache page, a gzip body despite
+`Accept-Encoding: identity`) is BLOCKED_UNKNOWN and retryable, never "no Store API".
 
 NEVER EXPOSE THIS TO A USER-SUPPLIED OR ANONYMOUS DOMAIN. It is for Pivota's own store list, run
 from the cloud (never a laptop). A caller that could name the host could make us create carts under
@@ -84,6 +102,7 @@ from services.outbound_links_service import (
     build_woo_checkout_link,
 )
 from services.shopify_cart_link_preflight import throttle_signal
+from utils.money import ZERO_DECIMAL_CURRENCIES
 
 STORE_API_PRODUCT_PATH = "/wp-json/wc/store/v1/products/{product_id}"
 STORE_API_CART_PATH = "/wp-json/wc/store/v1/cart"
@@ -109,6 +128,12 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # a gateway id or a product ty
 _PRICE_DIGITS = re.compile(r"(?:0|[1-9][0-9]{0,14})")
 _CURRENCY = re.compile(r"[A-Z]{3}")
 _READ_CHUNK_BYTES = 16 * 1024
+# ISO 4217 currencies with THREE minor digits. Zero-digit ones come from utils.money; all others have two.
+THREE_DECIMAL_CURRENCIES = frozenset({"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"})
+# A Location is read only if it is plain printable ASCII with no backslash and no space: a browser
+# (WHATWG URL) reads `\` as `/`, so `/\evil.test/x` or `https://evil.test\@shop/x` would be one host
+# to urlsplit and another to the buyer's browser.
+_LOCATION_SAFE = re.compile(r"[!-~]+")
 # httpx parses a redirect's Location even when not following it, and raises this on one it cannot
 # parse (the Shopify preflight's `_INVALID_LOCATION_PREFIX`).
 _INVALID_LOCATION_PREFIX = "Invalid URL in location header"
@@ -163,6 +188,9 @@ class WooPreflightResult:
     card_available: Optional[bool] = None
     checkout_link_status: Optional[int] = None
     click_id_kept: Optional[bool] = None
+    # True once the checkout-link request may have reached the store: a guest cart may exist there.
+    # A caller that retries such a result makes another cart.
+    guest_cart_maybe_created: bool = False
     requests: int = 0
     shipping_verified: bool = False
     guest_checkout_verified: bool = False
@@ -205,6 +233,9 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
             return None, "product_currency_unreadable"
         if isinstance(unit, bool) or not isinstance(unit, int) or not 0 <= unit <= 4:
             return None, "product_minor_unit_unreadable"
+        price_minor = to_iso_minor(int(price), unit, currency)
+        if price_minor is None:
+            return None, "product_price_not_whole_minor_units"
         limits = doc.get("add_to_cart") if isinstance(doc.get("add_to_cart"), dict) else {}
         minimum, maximum = limits.get("minimum"), limits.get("maximum")
         return {
@@ -214,11 +245,29 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
             "sold_individually": doc.get("sold_individually") is True,
             "minimum": minimum if isinstance(minimum, int) and not isinstance(minimum, bool) else None,
             "maximum": maximum if isinstance(maximum, int) and not isinstance(maximum, bool) else None,
-            "price_minor": int(price),
+            "price_minor": price_minor,
             "currency": currency,
         }, None
     except Exception:  # noqa: BLE001 - a parser here never raises
         return None, "product_unparseable"
+
+
+def iso_exponent(currency: str) -> int:
+    """The ISO 4217 minor-unit exponent: 0, 3, or 2 for every other currency."""
+    if currency in ZERO_DECIMAL_CURRENCIES:
+        return 0
+    return 3 if currency in THREE_DECIMAL_CURRENCIES else 2
+
+
+def to_iso_minor(store_price: int, store_unit: int, currency: str) -> Optional[int]:
+    """A Store API price, given in the STORE's minor unit (its decimals setting), in ISO minor units.
+    A USD store set to 0 decimals answers "22" for $22.00 = 2200; one set to 3 answers "21980" for
+    $21.98 = 2198. A price that does not land on a whole ISO minor unit is None, never rounded."""
+    exponent = iso_exponent(currency)
+    if store_unit <= exponent:
+        return store_price * 10 ** (exponent - store_unit)
+    step = 10 ** (store_unit - exponent)
+    return store_price // step if store_price % step == 0 else None
 
 
 def read_payment_methods(doc: Any) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
@@ -246,31 +295,59 @@ def card_available(method_ids: Tuple[str, ...]) -> Optional[bool]:
     return None
 
 
+def location_target(base_url: str, location: Any) -> Tuple[Optional[Any], Optional[str]]:
+    """The URL a redirect's Location names, as (split URL, None), or (None, reason) when it is not one
+    this module will read. Only two shapes are read: `https://<authority>/...` with no `@` in the
+    authority, and a path `/...` whose second character is not `/` or `\\`. Anything else (a scheme-
+    relative `//host`, `https:host/x`, another scheme, a backslash, a space, a control or non-ASCII
+    character, an unparseable port) is refused, because a browser may read it as another host."""
+    if not isinstance(location, str) or not _LOCATION_SAFE.fullmatch(location) or "\\" in location:
+        return None, "redirect_unreadable"
+    if location.startswith("https://"):
+        authority = re.split(r"[/?#]", location[len("https://"):], maxsplit=1)[0]
+        if not authority or "@" in authority:
+            return None, "redirect_unreadable"
+    elif not (location.startswith("/") and location[1:2] not in ("/", "\\")):
+        return None, "redirect_unreadable"
+    try:
+        target = urlsplit(urljoin(base_url, location))
+        target.port  # noqa: B018 - raises ValueError on a bad port
+    except ValueError:
+        return None, "redirect_unreadable"
+    return target, None
+
+
 def classify_checkout_link_redirect(
     host: str, location: str, click_id: str
 ) -> Tuple[Verdict, str, Optional[bool]]:
     """What a checkout link's redirect says: (verdict, reason, click id kept). Never raises; the
-    Location itself is never returned."""
+    Location itself is never returned.
+
+    ELIGIBLE needs proof that WooCommerce's own handler built this Location (CheckoutLink.php, 10.0
+    through trunk): the request's `products` argument REMOVED, and the guest `session` cart token
+    ADDED. A redirect to the home page, the cart, or another path that merely echoes our query
+    carries neither."""
     try:
-        target = urlsplit(urljoin(f"https://{host}{WOO_CHECKOUT_LINK_PATH}", location or ""))
+        target, why = location_target(f"https://{host}{WOO_CHECKOUT_LINK_PATH}", location)
+        if target is None:
+            return Verdict.CHECKOUT_LINK_REFUSED, why or "redirect_unreadable", None
         target_host = (target.hostname or "").lower().rstrip(".")
-    except ValueError:
+        if target.scheme != "https" or target_host not in _family(host) or target.port not in (None, 443):
+            return Verdict.CHECKOUT_LINK_REFUSED, "redirect_off_store", None
+        query = parse_qs(target.query, keep_blank_values=True)
+        if "wc_error" in query:
+            return Verdict.CHECKOUT_LINK_REFUSED, "store_refused_product", None
+        if target.path.rstrip("/").endswith(WOO_CHECKOUT_LINK_PATH.rstrip("/")) or "products" in query:
+            return Verdict.CHECKOUT_LINK_ABSENT, "redirect_not_from_handler", None
+        session = query.get("session")
+        if not (isinstance(session, list) and len(session) == 1 and session[0]):
+            return Verdict.CHECKOUT_LINK_ABSENT, "redirect_without_session_token", None
+        kept = query.get("utm_content") == [click_id] and query.get("utm_source") == [WOO_CHECKOUT_LINK_UTM_SOURCE]
+        if not kept:
+            return Verdict.CLICK_ID_DROPPED, "redirect_without_click_id", False
+        return Verdict.ELIGIBLE, "lands_with_click_id", True
+    except Exception:  # noqa: BLE001 - never raises
         return Verdict.CHECKOUT_LINK_REFUSED, "redirect_unreadable", None
-    try:
-        port = target.port
-    except ValueError:
-        return Verdict.CHECKOUT_LINK_REFUSED, "redirect_unreadable", None
-    if target.scheme != "https" or target_host not in _family(host) or port not in (None, 443):
-        return Verdict.CHECKOUT_LINK_REFUSED, "redirect_off_store", None
-    query = parse_qs(target.query, keep_blank_values=True)
-    if "wc_error" in query:
-        return Verdict.CHECKOUT_LINK_REFUSED, "store_refused_product", None
-    if target.path.rstrip("/") == WOO_CHECKOUT_LINK_PATH.rstrip("/"):
-        return Verdict.CHECKOUT_LINK_ABSENT, "redirect_to_itself", None
-    kept = query.get("utm_content") == [click_id] and query.get("utm_source") == [WOO_CHECKOUT_LINK_UTM_SOURCE]
-    if not kept:
-        return Verdict.CLICK_ID_DROPPED, "redirect_without_click_id", False
-    return Verdict.ELIGIBLE, "lands_with_click_id", True
 
 
 def _family(host: str) -> Tuple[str, str]:
@@ -282,12 +359,12 @@ def _family(host: str) -> Tuple[str, str]:
 
 
 class _Answer:
-    __slots__ = ("status", "location", "body", "throttled", "too_large", "bad_location")
+    __slots__ = ("status", "location", "body", "throttled", "too_large", "bad_location", "not_json")
 
     def __init__(self, status: int, location: Optional[str], body: Optional[bytes], throttled: Optional[str],
-                 too_large: bool = False, bad_location: bool = False):
+                 too_large: bool = False, bad_location: bool = False, not_json: bool = False):
         self.status, self.location, self.body, self.throttled = status, location, body, throttled
-        self.too_large, self.bad_location = too_large, bad_location
+        self.too_large, self.bad_location, self.not_json = too_large, bad_location, not_json
 
 
 class _Refused(Exception):
@@ -312,6 +389,7 @@ class _Fetcher:
     def __init__(self, client: httpx.AsyncClient, resolver: Callable[[str], Any], timeout: float) -> None:
         self.client, self.resolver, self.timeout = client, resolver, timeout
         self.requests = 0
+        self.cart_step = False  # set just before the checkout-link request
 
     async def _guarded_get(self, host: str, path_and_query: str, *, json_body: bool) -> _Answer:
         if validate_merchant_domain(host) != host:
@@ -329,6 +407,10 @@ class _Fetcher:
             if not str(exc).startswith(_INVALID_LOCATION_PREFIX):
                 raise
             return _Answer(302, None, None, None, bad_location=True)
+        except httpx.InvalidURL:
+            # Our own URL is built from a validated host and a constant path, so this is the
+            # redirect's Location (e.g. `https:evil.test/x`), which httpx parses even unfollowed.
+            return _Answer(302, None, None, None, bad_location=True)
 
     async def _read(self, url: str, headers: Dict[str, str], json_body: bool) -> _Answer:
         async with self.client.stream("GET", url, headers=headers, follow_redirects=False) as response:
@@ -339,11 +421,19 @@ class _Fetcher:
             # A JSON body is read on a 200 and on a 404 (where the Store API names a missing product).
             if status not in (200, 404) or not json_body:
                 return _Answer(status, None, None, throttled)
+            # Accept-Encoding is identity; an encoded body, or JSON that is not labelled as JSON (a WAF
+            # or cache page served with 200), is never read as the store's answer.
+            encoding = (response.headers.get("content-encoding") or "").strip().lower()
+            labelled = "json" in (response.headers.get("content-type") or "").lower()
+            if encoding not in ("", "identity") or (status == 200 and not labelled):
+                return _Answer(status, None, None, throttled, not_json=True)
             body = bytearray()
             async for chunk in response.aiter_raw(_READ_CHUNK_BYTES):
                 body += chunk
                 if len(body) > MAX_BODY_BYTES:
                     return _Answer(status, None, None, throttled, too_large=True)
+            if bytes(body[:2]) == b"\x1f\x8b":  # gzip despite identity
+                return _Answer(status, None, None, throttled, not_json=True)
             return _Answer(status, None, bytes(body), throttled)
 
     async def get(self, host: str, path_and_query: str, *, json_body: bool) -> Tuple[_Answer, str]:
@@ -351,14 +441,12 @@ class _Fetcher:
         Returns the answer and the host that gave it."""
         answer = await asyncio.wait_for(self._guarded_get(host, path_and_query, json_body=json_body), self.timeout)
         if answer.status in _REDIRECT_STATUSES and answer.throttled is None and not answer.bad_location:
-            try:
-                target = urlsplit(urljoin(f"https://{host}{path_and_query}", answer.location or ""))
-                port = target.port
-            except ValueError:
+            target, _ = location_target(f"https://{host}{path_and_query}", answer.location)
+            if target is None:
                 return answer, host
             sibling = _family(host)[1]
             same_request = (target.path + (f"?{target.query}" if target.query else "")) == path_and_query
-            if target.scheme == "https" and (target.hostname or "").lower() == sibling and port in (None, 443) and same_request:
+            if target.scheme == "https" and (target.hostname or "").lower() == sibling and target.port in (None, 443) and same_request:
                 hop = await asyncio.wait_for(self._guarded_get(sibling, path_and_query, json_body=json_body), self.timeout)
                 return hop, sibling
         return answer, host
@@ -371,6 +459,9 @@ def _input_refusal(shop_domain: Any, product_id: Any, click_id: Any, quantity: A
                    expected_currency: Any, expected_price_minor: Any) -> Optional[str]:
     if not isinstance(shop_domain, str) or validate_merchant_domain(shop_domain) != shop_domain:
         return "shop_domain"
+    for value in (product_id, click_id):
+        if isinstance(value, str) and value != value.strip():
+            return "link_inputs"
     if build_woo_checkout_link(shop_domain=shop_domain, product_id=product_id, click_id=click_id, quantity=quantity) is None:
         return "link_inputs"
     if not isinstance(expected_currency, str) or not _CURRENCY.fullmatch(expected_currency):
@@ -417,8 +508,18 @@ async def preflight(
     finally:
         if own:
             await http.aclose()
+        else:
+            http.cookies.clear()  # a caller's client leaves with no cookie a store set
     verdict = facts.pop("verdict")
-    return WooPreflightResult(verdict=verdict, retryable=verdict in _RETRYABLE, requests=fetch.requests, **base, **facts)
+    retryable = verdict in _RETRYABLE
+    if fetch.cart_step:
+        facts["guest_cart_maybe_created"] = True
+        # A transport failure after the checkout-link request was sent may already have made a cart;
+        # retrying it would make another. A throttle or challenge answer did not, and stays retryable.
+        if verdict is Verdict.TRANSPORT_ERROR:
+            retryable = False
+            facts["reason"] = f"checkout_link_{facts.get('reason')}"
+    return WooPreflightResult(verdict=verdict, retryable=retryable, requests=fetch.requests, **base, **facts)
 
 
 def _unreadable(answer: _Answer, stage: str) -> Dict[str, Any]:
@@ -427,6 +528,10 @@ def _unreadable(answer: _Answer, stage: str) -> Dict[str, Any]:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"{stage}_throttled", "throttled": answer.throttled}
     if answer.bad_location:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"{stage}_redirect_unreadable"}
+    if answer.too_large:
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"{stage}_too_large"}
+    if answer.not_json:
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"{stage}_not_json"}
     return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"{stage}_status_{answer.status}"}
 
 
@@ -438,13 +543,17 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return _unreadable(answer, "product")
     if answer.too_large:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_too_large"}
+    if answer.not_json and answer.status == 200:
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_not_json"}
     doc = _load(answer.body)
     if answer.status == 404:
         if isinstance(doc, dict) and doc.get("code") == "woocommerce_rest_product_invalid_id":
             return {"verdict": Verdict.PRODUCT_GONE, "reason": "product_invalid_id"}
         return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_route_404"}
-    if answer.status == 410 or (answer.status == 200 and doc is None):
-        return {"verdict": Verdict.STORE_API_ABSENT, "reason": f"product_status_{answer.status}_not_store_api"}
+    if answer.status == 410:
+        return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_status_410"}
+    if answer.status == 200 and doc is None:
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_unparseable"}
     if answer.status != 200:
         return _unreadable(answer, "product")
     product, why = read_product(doc, pid)
@@ -468,7 +577,7 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
 
     # 2. The payment methods, on the empty guest cart.
     answer, _ = await fetch.get(host, STORE_API_CART_PATH, json_body=True)
-    if answer.status != 200 or answer.throttled or answer.too_large:
+    if answer.status != 200 or answer.throttled or answer.too_large or answer.not_json:
         return {**out, **_unreadable(answer, "cart")}
     methods, why = read_payment_methods(_load(answer.body))
     if methods is None:
@@ -482,6 +591,7 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
     # 3. The checkout link (its one side effect: a guest cart). Never followed past the redirect.
     link = build_woo_checkout_link(shop_domain=host, product_id=pid, click_id=click_id, quantity=quantity)
     parts = urlsplit(link or "")
+    fetch.cart_step = True
     answer, answered_by = await fetch.get(host, f"{parts.path}?{parts.query}", json_body=False)
     out["checkout_link_status"] = answer.status
     if answer.throttled:
