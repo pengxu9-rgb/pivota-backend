@@ -38,12 +38,21 @@ SUPER_ADMIN = "super_admin"
 # at once are served one after the other and the count of active super admins below is never stale. One key for
 # the whole table: changes are rare, and a single lock cannot deadlock.
 _GUARD_LOCK_SQL = "SELECT pg_advisory_xact_lock(7214055601) AS locked"
+# Status and role read as sign-in reads them (routes/auth.py _fetch_active_employee_identity): a NULL status is
+# active, and a role is trimmed and lowercased.
 _GUARD_TARGET_SQL = (
-    "SELECT employee_id, LOWER(TRIM(email)) AS email, role, status FROM employees "
-    "WHERE employee_id = :employee_id FOR UPDATE"
+    "SELECT employee_id, LOWER(TRIM(email)) AS email, LOWER(TRIM(COALESCE(role, 'employee'))) AS role, "
+    "COALESCE(status, 'active') = 'active' AS active FROM employees WHERE employee_id = :employee_id FOR UPDATE"
 )
-_ACTIVE_SUPERS_SQL = "SELECT COUNT(*) AS n FROM employees WHERE role = 'super_admin' AND status = 'active'"
-_CALLER_SQL = "SELECT role, status FROM employees WHERE LOWER(TRIM(email)) = :email LIMIT 2"
+_ACTIVE_SUPERS_SQL = (
+    "SELECT COUNT(*) AS n FROM employees "
+    "WHERE LOWER(TRIM(COALESCE(role, 'employee'))) = 'super_admin' AND COALESCE(status, 'active') = 'active'"
+)
+# Two rows with one email is an identity the guard cannot tell apart: refused (sign-in takes the first it finds).
+_CALLER_SQL = (
+    "SELECT LOWER(TRIM(COALESCE(role, 'employee'))) AS role, COALESCE(status, 'active') = 'active' AS active "
+    "FROM employees WHERE LOWER(TRIM(email)) = :email LIMIT 2"
+)
 
 
 async def _caller_role(current_user: dict) -> str:
@@ -51,7 +60,7 @@ async def _caller_role(current_user: dict) -> str:
     a deactivation. Refused unless the token's email names exactly one active admin or super admin row."""
     me = str(current_user.get("email") or "").strip().lower()
     rows = await database.fetch_all(_CALLER_SQL, {"email": me}) if me else []
-    if len(rows) != 1 or dict(rows[0])["status"] != "active" or dict(rows[0])["role"] not in ADMIN_ROLES:
+    if len(rows) != 1 or not dict(rows[0])["active"] or dict(rows[0])["role"] not in ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Your employee account is not an active admin")
     return dict(rows[0])["role"]
 
@@ -79,7 +88,7 @@ async def _guard_change(current_user: dict, employee_id: str, *, new_role: Optio
         raise HTTPException(status_code=403, detail="You cannot change your own account here")
     if (target["role"] == SUPER_ADMIN or new_role == SUPER_ADMIN) and my_role != SUPER_ADMIN:
         raise HTTPException(status_code=403, detail="Only a super admin can change a super admin or grant that role")
-    losing_super = target["role"] == SUPER_ADMIN and target["status"] == "active" and (
+    losing_super = target["role"] == SUPER_ADMIN and target["active"] and (
         deactivate or (new_role is not None and new_role != SUPER_ADMIN)
         or (new_status is not None and new_status != "active"))
     if losing_super and int((await database.fetch_one(_ACTIVE_SUPERS_SQL))["n"]) <= 1:

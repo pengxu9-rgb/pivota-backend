@@ -212,6 +212,31 @@ async def test_two_super_admins_demoting_each_other_at_once_leave_one(db):
     assert n["n"] == 1
 
 
+async def test_a_null_status_is_active_and_a_role_is_read_as_sign_in_reads_it(db):
+    """Review 2: sign-in takes a NULL status as active and trims and lowercases the role; so does the guard, or a
+    real admin could sign in and be refused every change, and a NULL-status super admin would not be counted."""
+    from routes import employees_security as es
+
+    await _person(db, "emp_me", "me@example.test", " Super_Admin ")
+    await db.execute("UPDATE employees SET status = NULL WHERE employee_id = 'emp_me'")
+    await _person(db, "emp_s", "sky@example.test", "super_admin")
+    await db.execute("UPDATE employees SET status = NULL WHERE employee_id = 'emp_s'")
+    await _person(db, "emp_a", "avery@example.test", "employee")
+    me = _me("super_admin")
+    assert (await es.update_employee("emp_a", role="outsourced", current_user=me))["status"] == "success"
+    # Sky (NULL status) counts as active, so with the caller there are two and Sky may be demoted.
+    assert (await es.update_employee("emp_s", role="admin", current_user=me))["status"] == "success"
+
+
+async def test_two_rows_with_the_callers_email_are_refused(db):
+    from routes import employees_security as es
+
+    await _person(db, "emp_me", "me@example.test", "admin")
+    await _person(db, "emp_me2", "ME@example.test", "admin")
+    await _person(db, "emp_a", "avery@example.test", "employee")
+    await _refused(es.update_employee("emp_a", role="outsourced", current_user=_me("admin")), 403)
+
+
 async def test_a_missing_employee_is_404_and_changes_nothing(db):
     from routes import employees_security as es
 

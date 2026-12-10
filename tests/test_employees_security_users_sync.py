@@ -13,7 +13,7 @@ async def _no_transaction():
 
 async def fake_fetch_all(query, values=None):
     # The change guard reads the caller's own employee row (the test token's email).
-    return [{"role": "admin", "status": "active"}] if "FROM employees" in str(query) else []
+    return [{"role": "admin", "active": True}] if "FROM employees" in str(query) else []
 
 
 def test_update_employee_syncs_users_table(monkeypatch):
@@ -29,7 +29,7 @@ def test_update_employee_syncs_users_table(monkeypatch):
 
     async def fake_fetch_one(query, values=None):
         if "FOR UPDATE" in str(query):  # the change guard's read of the row being changed
-            return {"employee_id": "emp_test", "email": "employee@example.com", "role": "employee", "status": "active"}
+            return {"employee_id": "emp_test", "email": "employee@example.com", "role": "employee", "active": True}
         if "SELECT email FROM employees" in str(query):
             return {"email": "employee@example.com"}
         return None
@@ -64,7 +64,7 @@ def test_delete_employee_deactivates_users_table(monkeypatch):
 
     async def fake_fetch_one(query, values=None):
         if "FOR UPDATE" in str(query):  # the change guard's read of the row being changed
-            return {"employee_id": "emp_test", "email": "employee@example.com", "role": "employee", "status": "active"}
+            return {"employee_id": "emp_test", "email": "employee@example.com", "role": "employee", "active": True}
         if "SELECT email FROM employees" in str(query):
             return {"email": "employee@example.com"}
         return None
