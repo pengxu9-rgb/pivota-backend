@@ -43,18 +43,33 @@ _GUARD_TARGET_SQL = (
     "WHERE employee_id = :employee_id FOR UPDATE"
 )
 _ACTIVE_SUPERS_SQL = "SELECT COUNT(*) AS n FROM employees WHERE role = 'super_admin' AND status = 'active'"
+_CALLER_SQL = "SELECT role, status FROM employees WHERE LOWER(TRIM(email)) = :email LIMIT 2"
+
+
+async def _caller_role(current_user: dict) -> str:
+    """The caller's role as the employees table has it now, not as their token says: a token outlives a demotion or
+    a deactivation. Refused unless the token's email names exactly one active admin or super admin row."""
+    me = str(current_user.get("email") or "").strip().lower()
+    rows = await database.fetch_all(_CALLER_SQL, {"email": me}) if me else []
+    if len(rows) != 1 or dict(rows[0])["status"] != "active" or dict(rows[0])["role"] not in ADMIN_ROLES:
+        raise HTTPException(status_code=403, detail="Your employee account is not an active admin")
+    return dict(rows[0])["role"]
 
 
 async def _guard_change(current_user: dict, employee_id: str, *, new_role: Optional[str] = None,
                         new_status: Optional[str] = None, deactivate: bool = False) -> None:
     """Refuses, inside the caller's transaction, a change staff must not make to an employee row:
 
+    - anything, unless your own row (found by your token's email) is an active admin or super admin now;
     - your own row (matched by the email in your token, never by anything the request sends);
-    - a super admin's row, or granting super admin, unless you are a super admin;
-    - demoting or deactivating the last active super admin (counted under the lock above).
+    - a super admin's row, or granting super admin, unless your row is a super admin;
+    - demoting or deactivating the last active super admin (counted under the lock above). With the caller's own
+      row required to be an active super admin for any change to a super admin, this cannot be reached today: it
+      stays as the last line if that rule ever changes.
 
     The portal hides these controls too; this is what stops a request sent around the portal."""
     await database.fetch_one(_GUARD_LOCK_SQL)
+    my_role = await _caller_role(current_user)
     target = await database.fetch_one(_GUARD_TARGET_SQL, {"employee_id": employee_id})
     if not target:
         raise HTTPException(status_code=404, detail="Employee not found")
@@ -62,7 +77,7 @@ async def _guard_change(current_user: dict, employee_id: str, *, new_role: Optio
     me = str(current_user.get("email") or "").strip().lower()
     if not me or target["email"] == me:
         raise HTTPException(status_code=403, detail="You cannot change your own account here")
-    if (target["role"] == SUPER_ADMIN or new_role == SUPER_ADMIN) and current_user.get("role") != SUPER_ADMIN:
+    if (target["role"] == SUPER_ADMIN or new_role == SUPER_ADMIN) and my_role != SUPER_ADMIN:
         raise HTTPException(status_code=403, detail="Only a super admin can change a super admin or grant that role")
     losing_super = target["role"] == SUPER_ADMIN and target["status"] == "active" and (
         deactivate or (new_role is not None and new_role != SUPER_ADMIN)
@@ -229,7 +244,8 @@ async def create_employee(
                 status_code=400,
                 detail=f"Invalid role. Must be one of: {', '.join(MANAGED_EMPLOYEE_ROLES)}"
             )
-        if request.role == SUPER_ADMIN and current_user.get("role") != SUPER_ADMIN:
+        my_role = await _caller_role(current_user)
+        if request.role == SUPER_ADMIN and my_role != SUPER_ADMIN:
             raise HTTPException(status_code=403, detail="Only a super admin can grant super admin")
         
         # Check if employee exists

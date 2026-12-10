@@ -73,7 +73,12 @@ async def _row(db, employee_id):
 
 
 def _me(role, email="me@example.test"):
+    """A token payload as get_current_user returns it. The guard trusts the caller's ROW, not this role."""
     return {"sub": "u1", "email": email, "role": role}
+
+
+async def _caller(db, role, email="me@example.test", status="active"):
+    await _person(db, f"emp_caller_{role}", email, role, status)
 
 
 async def _refused(call, code):
@@ -97,6 +102,7 @@ async def test_your_own_row_is_refused_whatever_the_case_or_spaces(db):
 async def test_a_token_without_an_email_changes_nothing(db):
     from routes import employees_security as es
 
+    await _caller(db, "admin")
     await _person(db, "emp_a", "avery@example.test", "employee")
     await _refused(es.update_employee("emp_a", role="outsourced", current_user=_me("admin", email="  ")), 403)
     assert await _row(db, "emp_a") == {"role": "employee", "status": "active"}
@@ -105,6 +111,7 @@ async def test_a_token_without_an_email_changes_nothing(db):
 async def test_an_admin_cannot_grant_super_admin_or_touch_a_super_admin(db):
     from routes import employees_security as es
 
+    await _caller(db, "admin")
     await _person(db, "emp_a", "avery@example.test", "employee")
     await _person(db, "emp_s", "sky@example.test", "super_admin")
     await _person(db, "emp_t", "tal@example.test", "super_admin")
@@ -122,18 +129,25 @@ async def test_an_admin_cannot_grant_super_admin_or_touch_a_super_admin(db):
 async def test_an_admin_still_changes_an_ordinary_employee(db):
     from routes import employees_security as es
 
+    await _caller(db, "admin")
     await _person(db, "emp_a", "avery@example.test", "employee")
     assert (await es.update_employee("emp_a", role="outsourced", current_user=_me("admin")))["status"] == "success"
     assert (await es.delete_employee("emp_a", current_user=_me("admin")))["status"] == "success"
     assert await _row(db, "emp_a") == {"role": "outsourced", "status": "inactive"}
 
 
-async def test_the_last_active_super_admin_is_never_demoted_or_deactivated(db):
+async def test_the_last_active_super_admin_is_never_demoted_or_deactivated(db, monkeypatch):
+    """A backstop: a super admin changing another needs their own active super admin row, so two are always active
+    when this is checked today. The caller's row is stood in for here so the rule itself is tested."""
     from routes import employees_security as es
 
+    async def a_super_with_no_row(current_user):
+        return "super_admin"
+
+    monkeypatch.setattr(es, "_caller_role", a_super_with_no_row)
     await _person(db, "emp_s", "sky@example.test", "super_admin")
     await _person(db, "emp_t", "tal@example.test", "super_admin", status="inactive")
-    me = _me("super_admin")  # a super admin whose own row is not in the table
+    me = _me("super_admin")
     assert "last active super admin" in await _refused(es.update_employee("emp_s", role="admin", current_user=me), 409)
     await _refused(es.update_employee("emp_s", status="inactive", current_user=me), 409)
     await _refused(es.delete_employee("emp_s", current_user=me), 409)
@@ -143,17 +157,45 @@ async def test_the_last_active_super_admin_is_never_demoted_or_deactivated(db):
     assert (await es.update_employee("emp_t", status="active", current_user=me))["status"] == "success"
 
 
-async def test_with_two_active_super_admins_one_may_be_demoted(db):
+async def test_a_super_admin_may_demote_another_and_keeps_their_own_row(db):
     from routes import employees_security as es
 
     await _person(db, "emp_s", "sky@example.test", "super_admin")
     await _person(db, "emp_t", "tal@example.test", "super_admin")
-    assert (await es.update_employee("emp_s", role="admin", current_user=_me("super_admin")))["status"] == "success"
-    await _refused(es.delete_employee("emp_t", current_user=_me("super_admin")), 409)
+    assert (await es.update_employee("emp_t", role="admin", current_user=_me("super_admin", "sky@example.test")))[
+        "status"] == "success"
+    await _refused(es.update_employee("emp_s", role="admin", current_user=_me("super_admin", "sky@example.test")), 403)
+    # Tal, demoted, still holds a super admin token: their row now says admin.
+    await _refused(es.update_employee("emp_s", role="admin", current_user=_me("super_admin", "tal@example.test")), 403)
+
+
+async def test_the_callers_row_not_their_token_decides(db):
+    """Review 1: a token outlives a demotion or deactivation; the guard reads the caller's row under the lock."""
+    from routes import employees_security as es
+
+    await _person(db, "emp_s", "sky@example.test", "super_admin")
+    await _person(db, "emp_a", "avery@example.test", "employee")
+    await _person(db, "emp_d", "dee@example.test", "admin")
+    await _person(db, "emp_x", "gone@example.test", "super_admin", status="inactive")
+    # The token says super admin, the row says admin: no change to a super admin, no super admin grant.
+    as_dee = _me("super_admin", "dee@example.test")
+    await _refused(es.update_employee("emp_s", role="employee", current_user=as_dee), 403)
+    await _refused(es.update_employee("emp_a", role="super_admin", current_user=as_dee), 403)
+    await _refused(es.create_employee(es.CreateEmployeeRequest(name="N", email="n@example.test", role="super_admin"),
+                                      current_user=as_dee), 403)
+    # A deactivated row, or no row at all, changes nothing, even an ordinary employee.
+    await _refused(es.update_employee("emp_a", role="outsourced", current_user=_me("super_admin", "gone@example.test")), 403)
+    await _refused(es.delete_employee("emp_a", current_user=_me("admin", "nobody@example.test")), 403)
+    await _refused(es.create_employee(es.CreateEmployeeRequest(name="N", email="n@example.test", role="employee"),
+                                      current_user=_me("admin", "nobody@example.test")), 403)
+    assert await _row(db, "emp_s") == {"role": "super_admin", "status": "active"}
+    assert await _row(db, "emp_a") == {"role": "employee", "status": "active"}
+    assert (await db.fetch_one("SELECT COUNT(*) AS n FROM employees WHERE email = 'n@example.test'"))["n"] == 0
 
 
 async def test_two_super_admins_demoting_each_other_at_once_leave_one(db):
-    """Counted under one lock: without it both see two active super admins and both demotions land."""
+    """Served under one lock: without it each reads the other's row before either commits, both still super admins,
+    and both demotions land, leaving none."""
     from routes import employees_security as es
 
     await _person(db, "emp_s", "sky@example.test", "super_admin")
@@ -163,8 +205,9 @@ async def test_two_super_admins_demoting_each_other_at_once_leave_one(db):
              es.update_employee("emp_s", role="admin", current_user=_me("super_admin", "tal@example.test")))
     tasks = [asyncio.create_task(call, context=contextvars.Context()) for call in calls]
     results = await asyncio.gather(*tasks, return_exceptions=True)
+    # Served in turn: the second finds its own row already demoted by the first, so it is refused.
     refused = [r for r in results if isinstance(r, HTTPException)]
-    assert len(refused) == 1 and refused[0].status_code == 409, results
+    assert len(refused) == 1 and refused[0].status_code == 403, results
     n = await db.fetch_one("SELECT COUNT(*) AS n FROM employees WHERE role = 'super_admin' AND status = 'active'")
     assert n["n"] == 1
 
@@ -172,5 +215,6 @@ async def test_two_super_admins_demoting_each_other_at_once_leave_one(db):
 async def test_a_missing_employee_is_404_and_changes_nothing(db):
     from routes import employees_security as es
 
+    await _caller(db, "admin")
     await _refused(es.update_employee("emp_none", role="employee", current_user=_me("admin")), 404)
     await _refused(es.delete_employee("emp_none", current_user=_me("admin")), 404)
