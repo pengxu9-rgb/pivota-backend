@@ -239,13 +239,15 @@ def check_actor(raw: Any) -> "Staff":
 
 
 #: The caller's membership, read in the write's transaction: active, an employee one, for this employee id, with an
-#: admin role now (a token outlives a demotion), and the employees row active.
+#: admin role now (a token outlives a demotion), and the employees row active. Both rows are held FOR SHARE until the
+#: write commits, so a demotion or deactivation either commits first (and this read sees it) or waits for the write.
 _STAFF_SQL = """
 SELECT e.employee_id FROM public.auth_memberships m
 JOIN public.employees e ON e.employee_id = m.entity_id
 WHERE m.membership_id = :membership_id AND m.membership_type = 'employee' AND m.status = 'active'
   AND m.entity_id = :employee_id AND m.role = ANY(CAST(:roles AS TEXT[]))
   AND COALESCE(e.status, 'active') = 'active'
+FOR SHARE OF m, e
 """
 _LOCK_TIMEOUT_SQL = f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"
 
@@ -279,6 +281,10 @@ SELECT (SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace 
          WHERE n.nspname = 'public' AND pn.nspname = 'public' AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
            AND c.relname || '.' || t.tgname || '=' || p.proname || ':' || t.tgtype
                = ANY(CAST(:triggers AS TEXT[]))) AS triggers,
+       (SELECT COUNT(*) FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND NOT t.tgisinternal
+           AND c.relname = ANY(CAST(:tables AS TEXT[]))) AS all_triggers,
        (SELECT COUNT(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
          WHERE n.nspname = 'public' AND NOT p.prosecdef
            AND p.proconfig = CAST(ARRAY['search_path=pg_catalog, pg_temp'] AS TEXT[])
@@ -307,12 +313,14 @@ def _ready_values() -> Dict[str, Any]:
 
 async def deals_ready() -> bool:
     """True only when 311 is applied whole and unweakened: all five tables; every guard trigger on its function,
-    with its events and firing always (not disabled, not replica-only); every function's body as written, with its
+    with its events and firing always (not disabled, not replica-only), and NO other trigger on them (one that fired
+    after a guard could rewrite what the guard set); every function's body as written, with its
     search_path pinned; every named constraint, validated; and the held-domain index with its predicate."""
     values = _ready_values()
     row = await database.fetch_one(_READY_SQL, values)
-    return bool(row) and (row["tables"], row["triggers"], row["functions"], row["constraints"], row["held_index"]) == (
-        len(TABLES), len(values["triggers"]), len(FUNCTIONS), len(CONSTRAINTS), 1)
+    return bool(row) and (row["tables"], row["triggers"], row["all_triggers"], row["functions"], row["constraints"],
+                          row["held_index"]) == (len(TABLES), len(values["triggers"]), len(values["triggers"]),
+                                                 len(FUNCTIONS), len(CONSTRAINTS), 1)
 
 
 # ── reads ───────────────────────────────────────────────────────────────────────────────────────────────────────

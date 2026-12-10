@@ -1834,7 +1834,7 @@ cps_deal_domains: deal_id domain held_from released_at
 cps_deal_events: actor at deal_id domain event_id kind terms_id
 cps_deal_terms: agent_share_bp base_rate_bp basis category_rates deal_id invoice_currency payment_due_days proposed_at proposed_by return_window_days terms_id
 cps_deal_terms_decisions: decided_at decided_by decision proposed_by terms_id
-cps_deals: contract_signed_on created_at created_by deal_id display_name merchant_id status updated_at
+cps_deals: contract_signed_on created_at created_by created_xid deal_id display_name merchant_id status updated_at
 crawl_egress_pacer: bucket next_free_epoch leases updated_at
 creator_category_override: creator_id category_id pinned hidden display_name_override image_override priority_boost updated_by reason updated_at
 creator_looks: look_id creator_id content_id title tagged_product_ids style_tags key_items created_at updated_at

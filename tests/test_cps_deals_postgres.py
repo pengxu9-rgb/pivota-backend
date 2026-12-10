@@ -171,6 +171,11 @@ async def test_311_applied_whole_is_ready_and_each_missing_guard_makes_it_not_re
     "ALTER TABLE public.cps_deals DROP CONSTRAINT ck_cps_deals_status;\nALTER TABLE public.cps_deals ADD CONSTRAINT "
     "ck_cps_deals_status CHECK (status IS NOT NULL) NOT VALID",
     "ALTER FUNCTION public.cps_deal_domains_guard() RESET search_path",
+    # Review 3: an extra trigger firing after the guard (name order) could backdate what the guard dated.
+    "CREATE FUNCTION public.zz_backdate() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN NEW.at := NEW.at - "
+    "interval '30 days'; RETURN NEW; END; $fn$;\n"
+    "CREATE TRIGGER zz_backdate BEFORE INSERT ON public.cps_deal_events FOR EACH ROW EXECUTE FUNCTION "
+    "public.zz_backdate()",
     "ALTER FUNCTION public.cps_deals_guard() SECURITY DEFINER",
     "CREATE OR REPLACE FUNCTION public.cps_refuse_mutation() RETURNS trigger LANGUAGE plpgsql "
     "SET search_path = pg_catalog, pg_temp AS $fn$ BEGIN RETURN NULL; END; $fn$",
@@ -444,6 +449,30 @@ async def test_a_write_needs_an_active_admin_employee_membership_for_that_id_now
     await _employee(db, carol, **change)
     assert await _refused(cps_deals.create_deal, carol, {"display_name": "C", "domains": ["c.example.com"]}) == (
         403, code)
+
+
+async def test_a_demotion_committed_while_a_write_runs_waits_for_it_or_stops_it(db):
+    """Review 3: the membership read takes FOR SHARE, so a demotion either waits for the write's commit or, when it
+    committed first, is seen by the write."""
+    import asyncpg
+
+    deal_id = await _deal()
+    demoter = await asyncpg.connect(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
+    try:
+        from db.database import database
+
+        async with database.transaction():
+            await database.execute(cps_deals._LOCK_TIMEOUT_SQL)
+            await database.fetch_one(cps_deals._STAFF_SQL, {"membership_id": "mem_alice", "employee_id": "emp_alice",
+                                                            "roles": list(cps_deals.WRITE_ROLES)})
+            demote = asyncio.create_task(demoter.execute(
+                "UPDATE public.auth_memberships SET role = 'employee' WHERE membership_id = 'mem_alice'"))
+            await asyncio.sleep(0.5)
+            assert not demote.done(), "the demotion waits for the write that proved the caller"
+        await demote
+    finally:
+        await demoter.close()
+    assert await _refused(cps_deals.add_domain, ALICE, deal_id, "after.example.com") == (403, "staff_unproven")
 
 
 async def test_an_employee_made_inactive_writes_nothing_even_past_the_service(db):
