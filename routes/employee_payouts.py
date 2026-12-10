@@ -98,13 +98,14 @@ async def list_all_payouts(
         if sort_by not in valid_sort_columns:
             sort_by = "created_at"
         
-        # Get payouts with merchant and agent info
+        # Get payouts with merchant and agent info. agents has agent_name / owner_email (db/agents.py);
+        # the legacy a.name / a.email 500'd every call ("column a.name does not exist", 2026-12-10).
         query = f"""
         SELECT 
             p.*,
             m.business_name as merchant_name,
-            a.name as agent_name,
-            a.email as agent_email
+            a.agent_name AS agent_name,
+            a.owner_email AS agent_email
         FROM agent_payouts p
         LEFT JOIN merchant_onboarding m ON p.merchant_id = m.merchant_id
         LEFT JOIN agents a ON p.agent_id = a.agent_id

@@ -2010,6 +2010,8 @@ products_cache_embeddings_fallback: merchant_id product_id provider model dim em
 prospect_products: prospect_brand prospect_domain url title vendor product_type discovery_source raw_extracted discovered_at last_audit_run_id last_audited_at claimed_at claimed_by_merchant_id
 protocol_definitions: id protocol_name version specification endpoints required_fields validation_rules status created_at updated_at
 protocol_events: id event_id agent_id protocol_name version event_type endpoint payload=x response=x status response_time_ms error_details=x created_at
+provision_idempotency: agent_id created_at idempotency_key key_id op owner_ref request_sha256
+provision_requests: created_at exp jti op owner_ref
 psp_performance_metrics: id psp_name period_start period_minutes total_attempts successful_attempts failed_attempts timeout_attempts avg_response_time_ms p95_response_time_ms p99_response_time_ms success_rate total_amount unique_merchants unique_agents failover_count created_at
 public_order_lookup_logs: id ip_address=c email_normalized=c order_id created_at
 quotes: quote_id merchant_id agent_id engine engine_ref request_fingerprint=f request_json=x snapshot_json=x quote_hash_sha256=f status expires_at consumed_at consumed_order_id created_at updated_at debug_id notes=x
@@ -2054,6 +2056,7 @@ routing_logs: id merchant_id agent_id order_id considered_psps chosen_psp decisi
 routing_migration_log: id migration_type old_table new_table records_migrated migration_date notes
 routing_policies: id owner_type owner_id policy is_active priority created_by created_at updated_at
 sandbox_agent_links: created_at id prod_agent_id sandbox_agent_id status unlinked_at user_id
+sandbox_agent_owners: agent_id created_at owner_ref
 scheduler_job_slots: job_id slot_date attempts first_started_at last_started_at completed_at
 schema_migrations: id applied_at
 schema_seeds: id applied_at
