@@ -133,13 +133,52 @@ def test_an_eligible_fresh_proof_at_our_price_loads_the_stores_product_id(world)
     facts, seller, woo_id, seed_kind = world.load()
     assert (seller, woo_id, seed_kind) == (SELLER, "4711", "brand_official")
     assert facts == {"shop_domain": HOST, "our_price_minor": 2198, "currency": "USD", "market_country": "US",
-                     "product_name": "Linen Tote", "product_key": PK, "variant_title": None}
+                     "product_name": "Linen Tote", "product_key": PK, "variant_title": None, "sku_key": SKU}
     assert world.proof_reads == [PK] and world.seed_currency_reads == 1
 
 
-def test_a_variation_proof_loads_too(world):
+REAL = PK + "::v:4799"
+
+
+def _variation_world(world):
+    world.proofs = [proof(product_type="variation", woo_product_id="4799", sku_key=REAL)]
+    world.db.skus[REAL] = {"sku_key": REAL, "source_variant_id": "4799", "variant_title": "Blue", "currency": "USD"}
+
+
+def test_a_variation_proof_on_the_placeholder_is_never_bought(world):
     world.proofs = [proof(product_type="variation", woo_product_id="4799")]
-    assert world.load()[2] == "4799"
+    assert world.refused().reason == "row_variant_unverified"
+    assert world.refused(variant_key=SKU).reason == "row_variant_unverified"
+    assert world.refused(selected_product_id="4799").reason == "row_variant_unverified"
+
+
+def test_a_variation_nobody_chose_is_not_bought(world):
+    _variation_world(world)
+    assert world.refused().reason == "row_variant_unverified"
+
+
+def test_a_variation_the_buyer_named_by_sku_is_bought(world):
+    _variation_world(world)
+    facts, _, woo_id, _ = world.load(variant_key=REAL)
+    assert (woo_id, facts["sku_key"]) == ("4799", REAL)
+
+
+def test_a_variation_the_buyer_selected_by_store_id_is_bought(world):
+    _variation_world(world)
+    assert world.load(selected_product_id="4799")[2] == "4799"
+
+
+def test_a_selection_of_another_store_id_is_refused(world):
+    _variation_world(world)
+    assert world.refused(selected_product_id="4800").reason == "row_variant_unverified"
+    world.proofs = [proof()]
+    assert world.refused(selected_product_id="4800").reason == "row_variant_unverified"
+    assert world.load(selected_product_id="4711")[2] == "4711"
+
+
+def test_a_named_sku_and_a_selection_must_agree(world):
+    _variation_world(world)
+    assert world.refused(variant_key=REAL, selected_product_id="4800").reason == "row_variant_unverified"
 
 
 def test_a_www_proof_host_is_the_same_storefront(world):
@@ -266,7 +305,7 @@ def test_an_unusable_second_proof_does_not_make_it_ambiguous(world):
 
 def test_a_named_sku_picks_its_proof(world):
     other = PK + "::v:2"
-    world.proofs = [proof(), proof(sku_key=other, woo_product_id="4712", price_minor=2500)]
+    world.proofs = [proof(), proof(sku_key=other, woo_product_id="4712", price_minor=2500, product_type="variation")]
     world.db.skus[other] = {"sku_key": other, "source_variant_id": "x", "variant_title": "Blue", "currency": "USD"}
     world.db.offers = [offer(price="25.00")]
     assert world.load(variant_key=other)[2] == "4712"
@@ -345,3 +384,17 @@ def test_on_names_only_listed_merchants_folded_like_the_route(monkeypatch, value
 
 def test_the_route_folds_the_host_the_same_way():
     assert reap_routes._merchant_domain_key("www.Shop.Example") == HOST
+
+
+def test_the_rule_itself_buys_a_variation_only_by_its_own_store_id():
+    """`proof_usable` alone (not only the loader's later filter): a variation is chosen by ITS id, not by any
+    selection at all."""
+    from routes.agent_commerce_woo_cart import proof_usable
+
+    var = proof(product_type="variation", woo_product_id="4799", sku_key=REAL)
+    kw = {"merchant_host": HOST, "currency": "USD", "now": NOW, "product_key": PK}
+    assert proof_usable(var, **kw, selected_product_id="4799")
+    assert not proof_usable(var, **kw, selected_product_id="4800")
+    assert proof_usable(var, **kw, variant_key=REAL)
+    assert not proof_usable(var, **kw, variant_key=PK + "::v:1")
+    assert not proof_usable(var, **kw)

@@ -16,8 +16,9 @@ db/enrichment_cart_variant_proofs.py pattern). db/migrations/315_woo_checkout_li
 record; tests/test_woo_checkout_link_proofs_postgres.py checks through the catalog that the two build the
 same table.
 
-ONE DIALECT DIFFERENCE. The currency CHECK is a regex on Postgres, which SQLite cannot parse; the SQLite
-build (tests only) spells the same rule with GLOB. A test pins that this is the only difference.
+TWO DIALECT DIFFERENCES. The currency CHECK is a regex on Postgres, which SQLite cannot parse; the SQLite
+build (tests only) spells the same rule with GLOB. And SQLite has no schemas, so its build names the table
+without `public.`. A test pins that these are the only differences.
 """
 
 from __future__ import annotations
@@ -49,11 +50,14 @@ SQLITE_CURRENCY_CHECK = "currency GLOB '[A-Z][A-Z][A-Z]'"
 # Mirrors db/migrations/315_woo_checkout_link_proofs.sql, character for character inside the statement
 # (tests/test_woo_checkout_link_proofs.py compares them).
 _CREATE_POSTGRES = """
-    CREATE TABLE IF NOT EXISTS woo_checkout_link_proofs (
+    CREATE TABLE IF NOT EXISTS public.woo_checkout_link_proofs (
       product_key     TEXT NOT NULL,
       sku_key         TEXT NOT NULL,
-      shop_host       TEXT NOT NULL,
-      woo_product_id  TEXT NOT NULL CHECK (length(woo_product_id) BETWEEN 1 AND 20),
+      shop_host       TEXT NOT NULL CHECK (length(shop_host) >= 1 AND length(shop_host) <= 255),
+      woo_product_id  TEXT NOT NULL CHECK (
+        length(woo_product_id) >= 1 AND length(woo_product_id) <= 20 AND ltrim(woo_product_id, '0123456789') = ''
+        AND woo_product_id NOT LIKE '0%'
+      ),
       product_type    TEXT,
       verdict         TEXT NOT NULL,
       price_minor     BIGINT CHECK (price_minor IS NULL OR price_minor >= 0),
@@ -72,7 +76,12 @@ _CREATE_POSTGRES = """
       PRIMARY KEY (product_key, sku_key)
     )
     """
-_CREATE_SQLITE = _CREATE_POSTGRES.replace(POSTGRES_CURRENCY_CHECK, SQLITE_CURRENCY_CHECK)
+#: SQLite has no schemas: its build names the table bare. The only other difference is the currency rule.
+POSTGRES_TABLE_NAME = f"public.{TABLE}"
+_CREATE_SQLITE = (_CREATE_POSTGRES.replace(POSTGRES_CURRENCY_CHECK, SQLITE_CURRENCY_CHECK)
+                  .replace(f"EXISTS {POSTGRES_TABLE_NAME} (", f"EXISTS {TABLE} ("))
+if "public." in _CREATE_SQLITE:  # the anchor moved: fail at import, not in a test DB
+    raise RuntimeError("the SQLite build still names a schema")
 
 _DDL_STATEMENTS = guarded_statements([_CREATE_POSTGRES] if IS_POSTGRES else [_CREATE_SQLITE])
 
@@ -82,11 +91,11 @@ _DDL_LABEL = "ensure_woo_checkout_link_proofs"
 #: refuses `CREATE TABLE IF NOT EXISTS` in a read-only transaction even when the table exists
 #: (db/enrichment_cart_variant_proofs.py, `_PROBE_POSTGRES`).
 _PROBE_POSTGRES = f"""
-    SELECT to_regclass('{TABLE}') IS NOT NULL AS table_exists,
+    SELECT to_regclass('public.{TABLE}') IS NOT NULL AS table_exists,
            current_setting('transaction_read_only') = 'on' AS read_only
 """
 
-_READY, _READABLE, _ABSENT, _FAILED = "ready", "readable", "absent", "failed"
+_READY, _ABSENT, _FAILED = "ready", "absent", "failed"
 
 
 async def _ensure() -> str:
@@ -156,7 +165,16 @@ async def fetch_proofs(product_key: str) -> List[Dict[str, Any]]:
         return []
     _FETCH_DDL_FAILED_AT = None
     rows = await database.fetch_all(_SELECT_PROOFS_SQL, {"product_key": product_key})
-    return [dict(row) for row in rows]
+    return [_as_read(dict(row)) for row in rows]
+
+
+def _as_read(row: Dict[str, Any]) -> Dict[str, Any]:
+    """SQLite (tests only) stores a BOOLEAN as 0/1: read back as the bool Postgres returns, so the reader's
+    `is True` means the same on both. Any other value is left as it is (and is not usable)."""
+    value = row.get("card_available")
+    if type(value) is int and value in (0, 1):
+        row["card_available"] = bool(value)
+    return row
 
 
 def _reset_for_tests() -> None:

@@ -33,7 +33,9 @@ pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres ru
 
 WOO = "shop.example"
 WOO_ID = "4711"
-WOO_FACTS = {**FACTS, "shop_domain": WOO, "our_price_minor": 2198, "product_name": "Linen Tote", "variant_title": None}
+WOO_SKU = "ext:wcl-linen-tote::0a1b2c3d::canonical"
+WOO_FACTS = {**FACTS, "shop_domain": WOO, "our_price_minor": 2198, "product_name": "Linen Tote", "variant_title": None,
+             "sku_key": WOO_SKU}
 
 
 class WooStub:
@@ -43,6 +45,7 @@ class WooStub:
         self.resolved = []
         self.refusal = None
         self.woo_id = WOO_ID
+        self.selected = []
 
 
 @pytest.fixture
@@ -52,8 +55,10 @@ def woo(monkeypatch, stubs):
     monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
     monkeypatch.setenv(woo_cart.MERCHANTS_ENV, WOO)
 
-    async def _load(*, merchant_host, product_key, variant_key, market_country, market_currency):
+    async def _load(*, merchant_host, product_key, variant_key, market_country, market_currency,
+                    selected_product_id=None):
         w.calls.append((merchant_host, product_key, variant_key, market_country, market_currency))
+        w.selected.append(selected_product_id)
         if w.refusal:
             raise reap_svc.PurchaseRefused(w.refusal)
         return dict(WOO_FACTS), "merch_obs_woo", w.woo_id, "brand_official"
@@ -95,6 +100,7 @@ async def test_a_listed_woo_store_opens_with_a_woocommerce_checkout_link(client,
     assert query["products"] == [f"{WOO_ID}:1"] and query["utm_source"] == ["pivota"]
     assert query["utm_content"] == [click.click_id] and click.destination_url == row["checkout_url"]
     assert click.context["platform"] == "woocommerce" and click.merchant_id == "merch_obs_woo"
+    assert click.context["variant_key"] == WOO_SKU and woo.selected == [None]
     # The WooCommerce loader, in the market's currency; neither Shopify read.
     assert woo.calls == [(WOO, "pk_1", None, "US", "USD")]
     assert stubs.catalog == [] and woo.tierb == []
@@ -136,7 +142,7 @@ async def test_more_than_one_unit_is_refused_before_any_catalog_read(client, stu
 async def test_a_woo_variant_id_is_held_to_the_proven_product_id_without_the_shopify_resolver(client, stubs, woo):
     resp = await client.post(BASE, woo_body(variant_id=WOO_ID))
     assert resp.status_code == 202, resp.text
-    assert woo.resolved == [] and woo.calls[0][2] is None
+    assert woo.resolved == [] and woo.calls[0][2] is None and woo.selected == [WOO_ID]
 
 
 async def test_a_woo_variant_id_that_is_not_the_proven_one_is_refused(client, stubs, woo):

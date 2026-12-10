@@ -137,7 +137,7 @@ async def test_the_self_heal_builds_what_migration_315_builds(_clean):
     assert types["checked_at"] == "timestamp with time zone"
     assert types["price_minor"] == "bigint" and types["card_available"] == "boolean"
     assert ("p", "PRIMARY KEY (product_key, sku_key)") in constraints
-    assert sum(1 for kind, _ in constraints if kind == "c") == 4, constraints
+    assert sum(1 for kind, _ in constraints if kind == "c") == 5, constraints
     assert names == ["ck_woo_checkout_link_proofs_eligible_has_evidence"]
     assert any("'^[A-Z]{3}$'" in d for kind, d in constraints if kind == "c"), constraints
     assert list(indexes) == [f"{_TABLE}_pkey"]
@@ -167,3 +167,52 @@ async def test_the_parity_fingerprint_sees_a_missing_check(_clean):
     assert narrowed != migration, "the control's edit no longer matches the migration text"
     await _apply_text(narrowed)
     assert (await _fingerprint())[1] != full[1]
+
+
+async def test_the_migration_and_its_down_apply_under_an_empty_search_path(_clean):
+    """Every name is qualified: the file builds the same table with `search_path` empty (as pg_restore runs),
+    a row goes in there, and the down removes it the same way."""
+    from db.sql_migrations import split_statements
+
+    proofs = _clean
+    database = await _connected()
+    async with database.transaction():
+        await database.execute("SET LOCAL search_path = ''")
+        for statement in split_statements(_MIGRATION.read_text(encoding="utf-8")):
+            await database.execute(statement)
+        await database.execute(
+            "INSERT INTO public.woo_checkout_link_proofs (product_key, sku_key, shop_host, woo_product_id, "
+            "product_type, verdict, price_minor, currency, card_available, checked_at) VALUES "
+            "('pk', 's', 'shop.example', '4711', 'simple', 'ELIGIBLE', 2198, 'USD', TRUE, now())")
+    assert await database.fetch_val("SELECT count(*) FROM public.woo_checkout_link_proofs") == 1
+    built = await _fingerprint()
+    await database.execute("DELETE FROM public.woo_checkout_link_proofs")
+    async with database.transaction():
+        await database.execute("SET LOCAL search_path = ''")
+        for statement in split_statements(_DOWN.read_text(encoding="utf-8")):
+            await database.execute(statement)
+    assert (await _fingerprint())[0] == []
+    assert await proofs.ensure_table()
+    assert await _fingerprint() == built
+
+
+async def test_every_check_prints_the_same_after_a_restore(_clean):
+    """pg_restore re-adds each CHECK from its printed text. Re-adding it here the same way must print the same text,
+    or a restored copy (the sandbox, a recovery) reads as another table to the exact-shape apply kit. A BETWEEN inside
+    an AND did not: the reparse flattened the parentheses."""
+    proofs = _clean
+    database = await _connected()
+    assert await proofs.ensure_table()
+    q = ("SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint "
+         "WHERE conrelid = to_regclass(:t) AND contype = 'c' ORDER BY conname")
+    built = [(r["conname"], r["def"]) for r in await database.fetch_all(q, {"t": "public." + _TABLE})]
+    assert len(built) == 5
+    await database.execute("DROP TABLE IF EXISTS public.kit_redeparse")
+    try:
+        await database.execute(f"CREATE TABLE public.kit_redeparse (LIKE public.{_TABLE})")
+        for name, definition in built:
+            await database.execute(f"ALTER TABLE public.kit_redeparse ADD CONSTRAINT {name} {definition}")
+        again = [(r["conname"], r["def"]) for r in await database.fetch_all(q, {"t": "public.kit_redeparse"})]
+    finally:
+        await database.execute("DROP TABLE IF EXISTS public.kit_redeparse")
+    assert again == built

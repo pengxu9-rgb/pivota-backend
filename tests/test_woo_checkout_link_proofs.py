@@ -58,7 +58,7 @@ def _statement_body(sql: str) -> str:
 
 def test_the_self_heal_statement_is_the_migrations_statement():
     migration = _statement_body(_MIGRATION.read_text(encoding="utf-8"))
-    assert migration.startswith("CREATE TABLE IF NOT EXISTS woo_checkout_link_proofs (")
+    assert migration.startswith("CREATE TABLE IF NOT EXISTS public.woo_checkout_link_proofs (")
     assert _statement_body(proofs._CREATE_POSTGRES) == migration
     if proofs.IS_POSTGRES:
         from db.schema_guard import guarded_statements
@@ -68,10 +68,17 @@ def test_the_self_heal_statement_is_the_migrations_statement():
         assert proofs._DDL_STATEMENTS == [proofs._CREATE_SQLITE]
 
 
-def test_the_sqlite_build_differs_from_postgres_only_in_the_currency_regex():
+def test_the_sqlite_build_differs_from_postgres_only_in_the_currency_regex_and_the_schema():
     pg, lite = proofs._CREATE_POSTGRES, proofs._CREATE_SQLITE
-    assert pg.count(proofs.POSTGRES_CURRENCY_CHECK) == 1 and lite != pg
-    assert lite.replace(proofs.SQLITE_CURRENCY_CHECK, proofs.POSTGRES_CURRENCY_CHECK) == pg
+    assert pg.count(proofs.POSTGRES_CURRENCY_CHECK) == 1 and pg.count("public.") == 1 and lite != pg
+    assert lite.replace(proofs.SQLITE_CURRENCY_CHECK, proofs.POSTGRES_CURRENCY_CHECK).replace(
+        f"EXISTS {proofs.TABLE} (", f"EXISTS public.{proofs.TABLE} (") == pg
+
+
+def test_every_name_in_the_migration_and_its_down_is_schema_qualified():
+    for path in (_MIGRATION, _DOWN):
+        body = _statement_body(path.read_text(encoding="utf-8"))
+        assert re.findall(r"\b(?:public\.)?woo_checkout_link_proofs\b", body) == ["public.woo_checkout_link_proofs"]
 
 
 def test_the_eligible_verdict_is_the_preflights():
@@ -93,7 +100,7 @@ def test_the_proven_product_types_are_the_preflights():
 def test_the_migration_is_additive_and_the_down_drops_only_this_table():
     body = _statement_body(_MIGRATION.read_text(encoding="utf-8"))
     assert not re.search(r"\b(ALTER|DROP|DELETE|UPDATE|INSERT|TRUNCATE)\b", body, re.I)
-    assert _statement_body(_DOWN.read_text(encoding="utf-8")) == "DROP TABLE IF EXISTS woo_checkout_link_proofs"
+    assert _statement_body(_DOWN.read_text(encoding="utf-8")) == "DROP TABLE IF EXISTS public.woo_checkout_link_proofs"
 
 
 def test_no_later_migration_touches_the_table():
@@ -133,7 +140,7 @@ async def test_a_full_proof_round_trips_with_a_long_key(proof_db):
     assert (got["product_key"], got["sku_key"], got["woo_product_id"], got["verdict"]) == (
         LONG_PK, sku_key, "4711", "ELIGIBLE")
     assert (got["price_minor"], got["currency"], got["product_type"]) == (2198, "USD", "simple")
-    assert bool(got["card_available"]) is True and got["checked_at"] is not None
+    assert got["card_available"] is True and got["checked_at"] is not None  # a bool on both dialects
     assert set(got) == {"product_key", "sku_key", "shop_host", "woo_product_id", "product_type", "verdict",
                         "price_minor", "currency", "card_available", "checked_at"}
 
@@ -184,10 +191,33 @@ async def test_a_refusal_may_carry_no_evidence(proof_db):
     {"currency": "usd"}, {"currency": "US"}, {"currency": "USDT"}, {"currency": "U$D"}, {"currency": ""},
     {"currency": "usd", "verdict": "PRICE_DRIFT"},
     {"price_minor": -1}, {"price_minor": -1, "verdict": "PRICE_DRIFT"},
-    {"woo_product_id": ""}, {"woo_product_id": "1" * 21},
+    {"woo_product_id": ""}, {"woo_product_id": "1" * 21}, {"woo_product_id": "0"}, {"woo_product_id": "0471"},
+    {"woo_product_id": "47a1"}, {"woo_product_id": " 4711"}, {"woo_product_id": "-4711"},
+    {"woo_product_id": "4711", "shop_host": ""}, {"woo_product_id": "12", "shop_host": "h" * 256},
+    {"woo_product_id": "47a1", "verdict": "PRICE_DRIFT"},
     {"shop_host": None}, {"woo_product_id": None}, {"verdict": None}, {"checked_at": None},
     {"product_key": None}, {"sku_key": None},
 ])
 async def test_the_table_refuses_a_malformed_row(proof_db, over):
     with pytest.raises(Exception, match=_CONSTRAINT):
         await database.execute(_INSERT, _row(**over))
+
+
+async def test_a_real_eligible_row_is_usable_by_the_real_reader(proof_db):
+    """THE CONTRACT: what the table returns is what the loader's rule accepts, on this dialect (SQLite returns
+    0/1 and text times; the reader normalises both)."""
+    from datetime import timedelta
+
+    from routes.agent_commerce_woo_cart import proof_usable
+
+    checked = datetime.now(timezone.utc) - timedelta(hours=1)
+    await database.execute(_INSERT, _row(checked_at=checked))
+    [got] = await proofs.fetch_proofs(_row()["product_key"])
+    assert proof_usable(got, merchant_host="shop.example", currency="USD", now=datetime.now(timezone.utc),
+                        product_key=_row()["product_key"])
+
+
+async def test_a_real_card_false_row_reads_false(proof_db):
+    await database.execute(_INSERT, _row(verdict="NO_CARD_PAYMENT", card_available=False))
+    [got] = await proofs.fetch_proofs(_row()["product_key"])
+    assert got["card_available"] is False

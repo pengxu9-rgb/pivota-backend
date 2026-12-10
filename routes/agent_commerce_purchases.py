@@ -574,10 +574,13 @@ async def _open_a2a_purchase(
             variant_id=req.variant_id, market_country=market_country)
     reap_routes._refuse_named_placeholder(variant_key, product_key)
     if woo:
-        # A `variant_id` on a WooCommerce store is the store's product or variation id: held to the proven one below.
+        # A `variant_id` on a WooCommerce store is the store's product or variation id: the loader buys only a proof
+        # of it (and only a chosen variation at all), and it is held to the proven one again below.
         facts, seller_ref, variant_id, seed_kind = await woo_cart.load_woo_cart_link_item(
             merchant_host=merchant_host, product_key=product_key, variant_key=variant_key,
-            market_country=market_country, market_currency=a2a_markets.currency_for(market_country))
+            market_country=market_country, market_currency=a2a_markets.currency_for(market_country),
+            selected_product_id=req.variant_id)
+        variant_key = facts["sku_key"]  # the catalog sku the proof covers, for the click record
     else:
         facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
             merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key,

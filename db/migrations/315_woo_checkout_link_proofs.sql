@@ -13,14 +13,22 @@
 -- branch (routes/agent_commerce_woo_cart.py), which runs only while A2A_WOO_CHECKOUT_LINK_ENABLED is on and the host is
 -- listed in A2A_WOO_MERCHANTS; an empty table refuses every such purchase.
 --
+-- Every name is schema-qualified (public.), so the file means the same under any search_path (restore runs with an
+-- empty one). The CHECKs call only pg_catalog functions (length, ltrim) and the ~ operator.
+-- Every CHECK is a flat AND/OR of comparisons (no BETWEEN, no nested AND): PostgreSQL prints that the same way
+-- after pg_dump/pg_restore, so a restored copy reads as exactly this table (a BETWEEN inside an AND does not).
+--
 -- Migrations do not self-apply in prod; ensure_table() in db/woo_checkout_link_proofs.py runs the identical CREATE at
 -- first use. This file is the record, and what the SQL gates plan against.
 
-CREATE TABLE IF NOT EXISTS woo_checkout_link_proofs (
+CREATE TABLE IF NOT EXISTS public.woo_checkout_link_proofs (
   product_key     TEXT NOT NULL,
   sku_key         TEXT NOT NULL,
-  shop_host       TEXT NOT NULL,
-  woo_product_id  TEXT NOT NULL CHECK (length(woo_product_id) BETWEEN 1 AND 20),
+  shop_host       TEXT NOT NULL CHECK (length(shop_host) >= 1 AND length(shop_host) <= 255),
+  woo_product_id  TEXT NOT NULL CHECK (
+    length(woo_product_id) >= 1 AND length(woo_product_id) <= 20 AND ltrim(woo_product_id, '0123456789') = ''
+    AND woo_product_id NOT LIKE '0%'
+  ),
   product_type    TEXT,
   verdict         TEXT NOT NULL,
   price_minor     BIGINT CHECK (price_minor IS NULL OR price_minor >= 0),

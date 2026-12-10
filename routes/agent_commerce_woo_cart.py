@@ -21,13 +21,21 @@ WHAT THE LOAD PROVES, IN ORDER (every refusal is a `PurchaseRefused` with an exi
      product or a variation, a card gateway seen, the market's currency, a price above zero, the same
      storefront, checked within `PROOF_MAX_AGE` (and not in the future). A named `variant_key` picks the
      proof of that sku; with none, two usable proofs are a choice nobody made (`row_variant_ambiguous`).
+     A VARIATION IS BOUGHT ONLY WHEN THE BUYER CHOSE IT (review of 60a144686, F1; the Shopify lane's
+     sole-variant rule): its proof must be on a real sku that the buyer named (`variant_key`) or whose
+     store id the buyer selected (`selected_product_id`, the request's `variant_id`), and never on the
+     product's `::canonical` placeholder, whose offer is a product-level price nobody vouched for on one
+     variation. A SIMPLE product is the only thing its page sells, so it needs no selection.
   4. The proof's sku is a live catalog sku, and OUR offers on it (this seller, the market's currency, the
      seed-currency rule) all carry ONE price, equal to the price the store's Store API showed. A store
      price we have not seen is not a price we vouch for.
 
 WHAT IT DOES NOT PROVE: shipping to the buyer's address, guest checkout, the checkout page's own next
-redirect, or a price change since `checked_at`. The A2A rail's card cap is minted from the checkout's
-own total at payment time, so a later price change cannot overspend.
+redirect, or a price change since `checked_at`. What a later price change can cost is bounded by the A2A
+rail's ceiling (`rail_router.amount_ok` and the card cap minted at payment time), not by this proof.
+
+NOT YET ON `/purchases/prepare`: the prepare route reads the Shopify loader only, so a WooCommerce product
+is refused there; an agent creates directly with the price it was shown.
 """
 
 from __future__ import annotations
@@ -102,10 +110,20 @@ def _checked_at(value: Any) -> Optional[datetime]:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def proof_usable(proof: Mapping[str, Any], *, merchant_host: str, currency: str, now: datetime) -> bool:
+def proof_usable(proof: Mapping[str, Any], *, merchant_host: str, currency: str, now: datetime,
+                 product_key: str, variant_key: Optional[str] = None,
+                 selected_product_id: Optional[str] = None) -> bool:
     """Whether one stored proof lets a purchase through now (rule 3 of the module docstring)."""
     price = proof.get("price_minor")
     checked = _checked_at(proof.get("checked_at"))
+    if proof.get("product_type") == "variation":
+        sku_key = proof.get("sku_key")
+        if sku_key == product_key + reap_routes._CANONICAL_SKU_SUFFIX:
+            return False  # a placeholder's product-level price never buys one variation
+        chosen = (variant_key is not None and sku_key == variant_key) or (
+            selected_product_id is not None and proof.get("woo_product_id") == selected_product_id)
+        if not chosen:
+            return False  # a variation nobody chose
     return (
         proof.get("verdict") == woo_proofs.VERDICT_ELIGIBLE
         and isinstance(proof.get("woo_product_id"), str) and bool(_WOO_ID.fullmatch(proof["woo_product_id"]))
@@ -130,12 +148,15 @@ def _seed_data(seed: Mapping[str, Any]) -> Any:
 
 async def load_woo_cart_link_item(
     *, merchant_host: str, product_key: str, variant_key: Optional[str], market_country: str,
-    market_currency: Optional[str], now: Optional[datetime] = None,
+    market_currency: Optional[str], selected_product_id: Optional[str] = None, now: Optional[datetime] = None,
 ) -> Tuple[Dict[str, Any], str, str, Optional[str]]:
     """`(facts, seller_ref, woo_product_id, seed_kind)` for the A2A create, or a `PurchaseRefused`.
 
     The same four-tuple shape as `_load_cart_link_item`; the third item is a WooCommerce product id
-    (a simple product or a variation), for `build_woo_checkout_link`, never a Shopify variant."""
+    (a simple product or a variation), for `build_woo_checkout_link`, never a Shopify variant.
+    `selected_product_id` is the buyer's selection (the request's `variant_id`): only a proof of that
+    store id can be bought, and it is what lets a variation be bought without a `variant_key`.
+    `facts["sku_key"]` is the catalog sku the proof covers (the click records it)."""
     from services.exact_retailer_cohorts import PROTECTED_RETAILER_LISTING_KEYS
 
     now = now or datetime.now(timezone.utc)
@@ -170,9 +191,13 @@ async def load_woo_cart_link_item(
     proofs = await woo_proofs.fetch_proofs(product_key)
     if len(proofs) > woo_proofs.MAX_PROOFS_PER_PRODUCT:
         raise svc.PurchaseRefused("row_variant_ambiguous", "too many proofs for one product")
-    usable = [p for p in proofs if proof_usable(p, merchant_host=merchant_host, currency=currency, now=now)]
+    usable = [p for p in proofs if proof_usable(
+        p, merchant_host=merchant_host, currency=currency, now=now, product_key=product_key,
+        variant_key=variant_key, selected_product_id=selected_product_id)]
     if variant_key is not None:
         usable = [p for p in usable if p.get("sku_key") == variant_key]
+    if selected_product_id is not None:
+        usable = [p for p in usable if p.get("woo_product_id") == selected_product_id]
     if not usable:
         raise svc.PurchaseRefused("row_variant_unverified", "no fresh eligible WooCommerce proof")
     if len(usable) > 1:
@@ -201,7 +226,7 @@ async def load_woo_cart_link_item(
     return (
         {"shop_domain": merchant_host, "our_price_minor": int(our_price), "currency": currency,
          "market_country": market_country, "product_name": clean_product_name(product.get("product_title")),
-         "product_key": product_key, "variant_title": None},
+         "product_key": product_key, "variant_title": None, "sku_key": proof["sku_key"]},
         seller_ref,
         proof["woo_product_id"],
         str(product.get("seed_kind") or "").strip() or None,
