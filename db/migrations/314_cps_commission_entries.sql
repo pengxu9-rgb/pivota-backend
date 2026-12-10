@@ -120,6 +120,62 @@ BEGIN
 END;
 $fn$;
 
+-- A new entry is what the accrual writes, whoever writes it: pending, dated now, priced under its deal's terms in
+-- force when the sale was made (the newest approved at or before sold_at: their rate, share and window), for a
+-- store domain the deal held while it was live at that moment, and never a sale from the future. Only the basis
+-- and the sale it names come from the writer.
+CREATE OR REPLACE FUNCTION public.cps_commission_entries_insert_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE
+    t RECORD;
+    last_kind TEXT;
+BEGIN
+    IF NEW.stage IS DISTINCT FROM 'pending' OR NEW.approved_at IS NOT NULL OR NEW.reversed_at IS NOT NULL
+       OR NEW.reversed_reason IS NOT NULL THEN
+        RAISE EXCEPTION 'cps_commission_entries: an entry is written pending';
+    END IF;
+    NEW.created_at := CURRENT_TIMESTAMP;
+    IF NEW.sold_at > clock_timestamp() THEN
+        RAISE EXCEPTION 'cps_commission_entries: a sale from the future';
+    END IF;
+    SELECT tt.base_rate_bp, tt.category_rates, tt.return_window_days, tt.agent_share_bp, x.decided_at INTO t
+      FROM public.cps_deal_terms tt
+      JOIN public.cps_deal_terms_decisions x ON x.terms_id = tt.terms_id AND x.decision = 'approved'
+     WHERE tt.terms_id = NEW.terms_id AND tt.deal_id = NEW.deal_id;
+    IF NOT FOUND OR t.decided_at > NEW.sold_at THEN
+        RAISE EXCEPTION 'cps_commission_entries: its terms were not this deal''s approved terms when it sold';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.cps_deal_terms o
+                 JOIN public.cps_deal_terms_decisions ox ON ox.terms_id = o.terms_id AND ox.decision = 'approved'
+                WHERE o.deal_id = NEW.deal_id AND o.terms_id <> NEW.terms_id
+                  AND ox.decided_at > t.decided_at AND ox.decided_at <= NEW.sold_at) THEN
+        RAISE EXCEPTION 'cps_commission_entries: newer terms were in force when it sold';
+    END IF;
+    IF NEW.agent_share_bp IS DISTINCT FROM t.agent_share_bp
+       OR NEW.window_ends_at IS DISTINCT FROM NEW.sold_at + make_interval(days => t.return_window_days)
+       OR NOT (NEW.rate_bp = t.base_rate_bp OR EXISTS (
+                   SELECT 1 FROM jsonb_each_text(t.category_rates) AS c(k, v) WHERE c.v = NEW.rate_bp::text)) THEN
+        RAISE EXCEPTION 'cps_commission_entries: its rate, share or window do not match its terms';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.cps_deal_domains d
+                    WHERE d.deal_id = NEW.deal_id AND d.domain = NEW.store_domain AND d.held_from <= NEW.sold_at
+                      AND (d.released_at IS NULL OR NEW.sold_at < d.released_at)) THEN
+        RAISE EXCEPTION 'cps_commission_entries: the deal did not hold that store when it sold';
+    END IF;
+    SELECT e.kind INTO last_kind FROM public.cps_deal_events e
+     WHERE e.deal_id = NEW.deal_id AND e.kind IN ('went_live', 'paused', 'resumed', 'ended') AND e.at <= NEW.sold_at
+     ORDER BY e.event_id DESC LIMIT 1;
+    IF last_kind IS NULL OR last_kind NOT IN ('went_live', 'resumed') THEN
+        RAISE EXCEPTION 'cps_commission_entries: the deal was not live when it sold';
+    END IF;
+    RETURN NEW;
+END;
+$fn$;
+
+CREATE OR REPLACE TRIGGER cps_commission_entries_insert_checked
+    BEFORE INSERT ON public.cps_commission_entries
+    FOR EACH ROW EXECUTE FUNCTION public.cps_commission_entries_insert_guard();
+
 CREATE OR REPLACE TRIGGER cps_commission_entries_guarded
     BEFORE UPDATE OR DELETE ON public.cps_commission_entries
     FOR EACH ROW EXECUTE FUNCTION public.cps_commission_entries_guard();

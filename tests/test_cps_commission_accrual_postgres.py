@@ -35,8 +35,9 @@ _DOWN_314 = _ROOT / "db/migrations/down/314_cps_commission_entries_down.sql"
 _DROP_CPS = ("DROP TABLE IF EXISTS public.cps_commission_entries, public.cps_deal_events, "
              "public.cps_deal_terms_decisions, public.cps_deal_terms, public.cps_deal_domains, public.cps_deals, "
              "public.merchant_onboarding CASCADE")
-#: 314's function outlives its table's DROP; tests/test_cps_deals_postgres counts every cps_ function left behind.
-_DROP_GUARD = "DROP FUNCTION IF EXISTS public.cps_commission_entries_guard()"
+#: 314's functions outlive its table's DROP; tests/test_cps_deals_postgres counts every cps_ function left behind.
+_DROP_GUARDS = ("DROP FUNCTION IF EXISTS public.cps_commission_entries_guard()",
+                "DROP FUNCTION IF EXISTS public.cps_commission_entries_insert_guard()")
 PARTNER = activity.PARTNER
 OWNER = activity.OWNER
 ALICE, BOB = "staff_alice", "staff_bob"
@@ -77,14 +78,15 @@ async def db(monkeypatch):
     made = {"agents_table": False}
     try:
         await database.execute(_DROP_CPS)
-        await database.execute(_DROP_GUARD)
+        for statement in _DROP_GUARDS:
+            await database.execute(statement)
         await activity._setup(database, monkeypatch, cas, postgresql, CreateIndex, CreateTable,
                               commerce_attribution_edges, surface_click_events, ensure_required_schema_light, made)
         await database.execute(str(CreateTable(merchant_onboarding).compile(dialect=postgresql.dialect())))
         await _apply(database, _UP_311, _UP_314)
         yield database
     finally:
-        for statement in (_DROP_CPS, _DROP_GUARD, *(f"DROP TABLE IF EXISTS {t} CASCADE"
+        for statement in (_DROP_CPS, *_DROP_GUARDS, *(f"DROP TABLE IF EXISTS {t} CASCADE"
                                        for t in (*activity._RAIL_TABLES, *activity._CLICK_TABLES))):
             try:
                 await database.execute(statement)
@@ -150,7 +152,8 @@ async def _handoff_sale(record_id, referral, *, gross=2500, metadata=None, curre
     """A UCP hand-off to shop.example.com whose referral click has a converted edge the store reported."""
     from services import storefront_handoff_record as handoffs
 
-    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    # Sold now (after the deal went live): a sale dated ahead of the database's clock is not read.
+    later = datetime.now(timezone.utc)
     await activity._referral_click(referral, PARTNER, clicked_at=later)
     assert await handoffs.record_handoff(activity._handoff(record_id, referral)) == "recorded"
     await activity._edge("edge_" + record_id[-6:], referral, at=later, gross=gross, agent_id=PARTNER,
@@ -405,10 +408,65 @@ async def test_the_database_refuses_an_entry_the_rules_do_not_allow(db, over, co
         await db.execute(f"INSERT INTO public.cps_commission_entries ({columns}) VALUES ({values})", row)
 
 
+@pytest.mark.parametrize("over, words", [
+    ({"stage": "approved", "approved_at": "now"}, "written pending"),
+    ({"stage": "paid", "approved_at": "now"}, "written pending"),
+    ({"stage": "reversed", "reversed_at": "now", "reversed_reason": "test_order"}, "written pending"),
+    ({"rate_bp": 801, "commission_minor": 144}, "rate, share or window"),
+    ({"agent_share_bp": 10000, "agent_share_minor": 144}, "rate, share or window"),
+    ({"window_ends_at": "+1d"}, "rate, share or window"),
+    ({"store_domain": "other.example"}, "did not hold that store"),
+    ({"sold_at": "-400d"}, "approved terms when it sold"),
+    ({"sold_at": "+1d"}, "a sale from the future"),
+])
+async def test_an_entry_written_past_the_accrual_must_be_what_the_accrual_writes(db, over, words):
+    """Review: the ledger guards INSERT too. Only the basis and the sale it names come from the writer."""
+    entry = await _one_entry(db)
+    fix = dict(over)
+    for key, value in list(fix.items()):
+        if value == "now":
+            fix[key] = datetime.now(timezone.utc)
+        elif isinstance(value, str) and value[-1:] == "d" and value[:1] in "+-":
+            base = entry["window_ends_at"] if key == "window_ends_at" else entry["sold_at"]
+            fix[key] = base + timedelta(days=int(value[:-1]))
+    if "sold_at" in fix:
+        fix["window_ends_at"] = fix["sold_at"] + timedelta(days=30)
+    row = _row(entry, **fix)
+    columns = ", ".join(row)
+    values = ", ".join(f":{k}" for k in row)
+    with pytest.raises(Exception, match=words):
+        await db.execute(f"INSERT INTO public.cps_commission_entries ({columns}) VALUES ({values})", row)
+
+
+async def test_an_entry_for_a_moment_the_deal_was_paused_or_under_newer_terms_is_refused(db):
+    deal_id, first = await _live_deal()
+    await _a2a_sale()
+    await accrual.run_once(_later())
+    entry = (await _entries(db))[0]
+    await cps_deals.change_status(ALICE, deal_id, "pause")
+    paused_at = datetime.now(timezone.utc)
+    with pytest.raises(Exception, match="not live when it sold"):
+        await db.execute(*_insert(_row(entry, entry_id="cpse_" + "1" * 24, source_ref="ap_paused", sold_at=paused_at,
+                                       window_ends_at=paused_at + timedelta(days=30))))
+    await cps_deals.change_status(ALICE, deal_id, "resume")
+    second = (await cps_deals.propose_terms(ALICE, deal_id, {**TERMS, "base_rate_bp": 1000}))["terms"][-1]["terms_id"]
+    await cps_deals.decide_terms(BOB, deal_id, second, "approve")
+    now = datetime.now(timezone.utc)
+    with pytest.raises(Exception, match="newer terms were in force"):
+        await db.execute(*_insert(_row(entry, entry_id="cpse_" + "2" * 24, source_ref="ap_old_terms", sold_at=now,
+                                       window_ends_at=now + timedelta(days=30), terms_id=first)))
+
+
+def _insert(row):
+    columns = ", ".join(row)
+    values = ", ".join(f":{k}" for k in row)
+    return f"INSERT INTO public.cps_commission_entries ({columns}) VALUES ({values})", row
+
+
 async def test_an_entrys_terms_must_be_its_own_deals(db):
     entry = await _one_entry(db)
     _, other_terms = await _live_deal(domains=("other.example",))
-    with pytest.raises(Exception, match="fk_cps_commission_entries_terms"):
+    with pytest.raises(Exception, match="not this deal's approved terms|fk_cps_commission_entries_terms"):
         await db.execute(
             "INSERT INTO public.cps_commission_entries (entry_id, source_kind, source_ref, confirmed_by, deal_id, "
             "terms_id, store_domain, sold_at, currency, basis_status, rate_bp, agent_share_bp, window_ends_at) "
@@ -460,7 +518,7 @@ async def test_314_down_refuses_while_an_entry_exists_and_drops_everything_once_
     left = await db.fetch_one(
         "SELECT (SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'cps_commission_entries') AS tables, "
         "(SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'uq_cps_deal_terms_terms_deal') AS indexes, "
-        "(SELECT COUNT(*) FROM pg_catalog.pg_proc WHERE proname = 'cps_commission_entries_guard') AS functions")
+        "(SELECT COUNT(*) FROM pg_catalog.pg_proc WHERE proname LIKE 'cps\\_commission\\_entries%') AS functions")
     assert (left["tables"], left["indexes"], left["functions"]) == (0, 0, 0)
     assert await cps_deals.deals_ready() and not await accrual.ledger_ready()
     await _apply(db, _UP_314)

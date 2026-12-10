@@ -49,7 +49,8 @@ logger = logging.getLogger(__name__)
 ENABLED_ENV = "CPS_COMMISSION_ACCRUAL_ENABLED"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 TABLE = "cps_commission_entries"
-TRIGGERS = ("cps_commission_entries_guarded", "cps_commission_entries_no_truncate")
+TRIGGERS = ("cps_commission_entries_guarded", "cps_commission_entries_no_truncate",
+            "cps_commission_entries_insert_checked")
 BATCH = 500
 #: A run reads at most this many sales per source per interval, so one run is bounded; the rest wait a day.
 MAX_PER_INTERVAL = 5000
@@ -212,7 +213,7 @@ SELECT r.id, r.agent_id, r.merchant_domain, r.currency, r.final_total_minor, r.s
        (SELECT p.id FROM public.agent_purchases p WHERE p.rail = 'a2a' AND p.rail_purchase_id = r.id) AS parent_id
 FROM public.a2a_rail_purchases r
 WHERE r.state = 'completed' AND r.terminal_at IS NOT NULL
-  AND r.terminal_at >= :since AND r.terminal_at < :until
+  AND r.terminal_at >= :since AND r.terminal_at < :until AND r.terminal_at <= clock_timestamp()
   AND {_DOMAIN_SQL.format(col="r.merchant_domain")} = :domain
   AND (r.terminal_at > :after_at OR (r.terminal_at = :after_at AND r.id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x WHERE x.source_kind = 'a2a' AND x.source_ref = r.id)
@@ -225,13 +226,15 @@ SELECT r.id, r.agent_id, r.merchant_domain, r.currency, r.final_total_minor, r.s
        (SELECT p.id FROM public.agent_purchases p WHERE p.rail = 'reap' AND p.rail_purchase_id = r.id) AS parent_id
 FROM public.reap_agentic_purchases r
 WHERE r.state = 'completed' AND r.terminal_at IS NOT NULL
-  AND r.terminal_at >= :since AND r.terminal_at < :until
+  AND r.terminal_at >= :since AND r.terminal_at < :until AND r.terminal_at <= clock_timestamp()
   AND {_DOMAIN_SQL.format(col="r.merchant_domain")} = :domain
   AND (r.terminal_at > :after_at OR (r.terminal_at = :after_at AND r.id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x WHERE x.source_kind = 'reap' AND x.source_ref = r.id)
 ORDER BY r.terminal_at, r.id COLLATE "C"
 LIMIT :batch
 """
+#: No statement reads a sale dated after the database's clock (a store's report can be ahead of it): 314 refuses one,
+#: and one refused row would stop the whole run.
 #: The hand-off's referral click and that click's newest converted edge, by the Orders page's own join, minus
 #: test traffic and minus rail-written edges (partner_provenance: an A2A or Reap sale, counted on its rail).
 _UCP_EDGE_LATERAL = """
@@ -256,7 +259,7 @@ FROM public.surface_click_events h
 {_UCP_EDGE_LATERAL}
 WHERE h.surface = 'ucp_storefront_handoff' AND h.context->>'kind' = 'ucp_storefront_handoff'
   AND COALESCE(CAST(h.context->>'test_traffic' AS TEXT), '') NOT IN ('true', '1')
-  AND s.converted_at >= :since AND s.converted_at < :until
+  AND s.converted_at >= :since AND s.converted_at < :until AND s.converted_at <= clock_timestamp()
   AND {_DOMAIN_SQL.format(col="h.dest_domain")} = :domain
   AND (s.converted_at > :after_at OR (s.converted_at = :after_at AND h.click_id COLLATE "C" > :after_id))
   AND NOT EXISTS (SELECT 1 FROM public.cps_commission_entries x
