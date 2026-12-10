@@ -309,4 +309,5 @@ async def judge(request: Request, started: float = Depends(_started_at),
         "deadline_hit": run["deadline_hit"],
         "results": run["results"],
         **({"rules_first": run["rules_first"]} if "rules_first" in run else {}),
+        **({"grounding_floor": run["grounding_floor"]} if "grounding_floor" in run else {}),
     }
