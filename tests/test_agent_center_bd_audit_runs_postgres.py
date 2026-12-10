@@ -51,7 +51,7 @@ async def db():
 async def _list(**kw):
     from routes.agent_center_bd_routes import list_audit_runs_for_staff
 
-    args = {"state": None, "kind": None, "cursor": None, "limit": 50, "current_user": STAFF}
+    args = {"state": None, "kind": None, "merchant_id": None, "cursor": None, "limit": 50, "current_user": STAFF}
     args.update(kw)
     return await list_audit_runs_for_staff(**args)
 
@@ -126,6 +126,16 @@ async def test_the_kind_filter(db, kind, want):
     assert [r["run_id"] for r in (await _list(kind=kind))["runs"]] == [ids[k] for k in want]
 
 
+async def test_one_merchants_runs(db):
+    from db.merchant_audit_runs import record_audit_run_started
+
+    ids = await _seed(db)
+    other = await record_audit_run_started(merchant_id="merch_test2", product_keys=["pk_2"])
+    assert [r["run_id"] for r in (await _list(merchant_id="merch_test1"))["runs"]] == [ids["mock"]]
+    assert [r["run_id"] for r in (await _list(merchant_id="merch_test2"))["runs"]] == [other]
+    assert (await _list(merchant_id="merch_nobody"))["runs"] == []
+
+
 async def test_an_old_row_with_status_completed_is_ready(db):
     ids = await _seed(db)
     # Pre-stage-era rows say 'completed' (db/merchant_audit_runs.py COMPLETED_RUN_STATUSES); nothing writes it today.
@@ -169,6 +179,9 @@ async def test_one_run_reads_with_its_report_and_an_unknown_one_is_404(db):
     ({"kind": "partner"}, "kind_invalid"),
     ({"limit": 0}, "limit_invalid"),
     ({"limit": 101}, "limit_invalid"),
+    ({"merchant_id": " "}, "merchant_id_invalid"),
+    ({"merchant_id": "prospect_0123456789ab"}, "merchant_id_invalid"),
+    ({"merchant_id": "m" * 201}, "merchant_id_invalid"),
     ({"cursor": "2026-12-10T00:00:00+00:00"}, "cursor_invalid"),
     ({"cursor": "2026-12-10T00:00:00|" + str(uuid.uuid4())}, "cursor_invalid"),
     ({"cursor": "2026-12-10T00:00:00+00:00|not-a-uuid"}, "cursor_invalid"),

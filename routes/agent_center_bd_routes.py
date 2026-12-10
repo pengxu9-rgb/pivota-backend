@@ -1417,6 +1417,7 @@ WHERE (CAST(:statuses AS TEXT[]) IS NULL OR status = ANY(CAST(:statuses AS TEXT[
        OR (CAST(:kind AS TEXT) = 'prospect' AND left(merchant_id, 9) = 'prospect_')
        OR (CAST(:kind AS TEXT) = 'funnel' AND merchant_id IS NULL)
        OR (CAST(:kind AS TEXT) = 'merchant' AND merchant_id IS NOT NULL AND left(merchant_id, 9) <> 'prospect_'))
+  AND (CAST(:merchant_id AS TEXT) IS NULL OR merchant_id = CAST(:merchant_id AS TEXT))
   AND (requested_at, run_id) < (CAST(:before_at AS TIMESTAMPTZ), CAST(:before_id AS UUID))
 ORDER BY requested_at DESC, run_id DESC
 LIMIT :limit
@@ -1520,6 +1521,7 @@ def _audit_runs_cursor(raw: Optional[str]):
 async def list_audit_runs_for_staff(
     state: Optional[str] = None,
     kind: Optional[str] = None,
+    merchant_id: Optional[str] = None,
     cursor: Optional[str] = None,
     limit: int = 50,
     current_user: Dict[str, Any] = Depends(get_current_employee),
@@ -1534,10 +1536,14 @@ async def list_audit_runs_for_staff(
         raise HTTPException(status_code=400, detail="kind_invalid")
     if not 1 <= limit <= AUDIT_RUNS_MAX_LIMIT:
         raise HTTPException(status_code=400, detail="limit_invalid")
+    # One real merchant's runs. A prospect id is never echoed, so it is not a filter either.
+    if merchant_id is not None and (not merchant_id.strip() or merchant_id.startswith("prospect_") or len(merchant_id) > 200):
+        raise HTTPException(status_code=400, detail="merchant_id_invalid")
     before_at, before_id = _audit_runs_cursor(cursor)
     rows = await database.fetch_all(_AUDIT_RUNS_SQL, {
         "statuses": list(_AUDIT_RUN_STATES[state]) if state else None,
         "kind": kind,
+        "merchant_id": merchant_id,
         "before_at": before_at,
         "before_id": before_id,
         "limit": limit + 1,
