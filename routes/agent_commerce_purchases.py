@@ -312,9 +312,10 @@ async def _replay_while_dark(replayed: Optional[str], *, item_source: str, agent
 
 
 def _names_the_callers_purchase(exc: reap_svc.PurchaseRefused) -> bool:
-    """A conflict naming the purchase the caller's own key opened (`_replayed_purchase_id` sets the id only
-    from the owner-scoped key row, and only for a well-formed rail purchase id)."""
-    return (getattr(exc, "reason", None) == "idempotency_conflict"
+    """A conflict (or a spent key, `idempotency_key_spent`) naming the purchase the caller's own key opened
+    (`_replayed_purchase_id` sets the id only from the owner-scoped key row, and only for a well-formed rail
+    purchase id)."""
+    return (getattr(exc, "reason", None) in reap_routes._NAMES_ITS_PURCHASE
             and isinstance(getattr(exc, "existing_purchase_id", None), str))
 
 

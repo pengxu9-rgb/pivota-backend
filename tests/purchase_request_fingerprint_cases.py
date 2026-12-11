@@ -22,6 +22,7 @@ import pytest
 import db.a2a_rail_ledger as a2a_ledger
 import db.purchase_key_retention as key_retention
 import db.reap_agentic_ledger as reap_ledger
+import db.shop_pay_rail_ledger as shop_pay_ledger
 import jobs.a2a_rail_contact_purge as purge_job
 import routes.agent_commerce_reap as reap
 import services.purchase_request_fingerprint as fp
@@ -200,15 +201,32 @@ async def _a2a(state: str) -> str:
     return row["id"]
 
 
+async def _shop_pay(state: str, monkeypatch) -> str:
+    """A Shop Pay rail purchase (ADR-036, migration 316) through its real writer, then put in `state`."""
+    monkeypatch.setenv(shop_pay_ledger.SHOP_PAY_RAIL_SCHEMA_ENABLED_ENV, "1")
+    await shop_pay_ledger.ensure_shop_pay_rail_schema()
+    row = await shop_pay_ledger.create_purchase(
+        agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain="brand.example",
+        checkout_url="https://brand.example/cart/1:1", market="US", currency="USD", our_price_minor=1500,
+        product_name="Test Serum", consent_version="v1")
+    if state != "opened":
+        # A terminal row carries its terminal_at (ck_shop_pay_purchases_terminal), a live one none.
+        ended = state in shop_pay_ledger.TERMINAL_STATES
+        await database.execute("UPDATE shop_pay_purchases SET state = :s, terminal_at = "
+                               + ("CURRENT_TIMESTAMP" if ended else "NULL") + " WHERE id = :i", {"s": state, "i": row["id"]})
+    return row["id"]
+
+
 async def _spend_all() -> int:
     return await key_retention.spend_stale_request_hashes(max_age_seconds=purge_job.PURGE_AGE_SECONDS)
 
 
-async def test_the_spend_overwrites_exactly_the_eligible_rows(client):
+async def test_the_spend_overwrites_exactly_the_eligible_rows(client, monkeypatch):
     await _seed_all()
     if IS_POSTGRES:
         await a2a_ledger.ensure_a2a_rail_schema()
     await database.execute("DELETE FROM a2a_rail_purchases")
+    shop_pay_terminal, shop_pay_live = await _shop_pay("expired", monkeypatch), await _shop_pay("opened", monkeypatch)
     outside, inside = WINDOW_MINUTES + 2, WINDOW_MINUTES - 2
     cases = {}  # key -> (minutes old, expected spent)
 
@@ -229,6 +247,9 @@ async def test_the_spend_overwrites_exactly_the_eligible_rows(client):
     for key, purchase_id, minutes, spent in (
             ("a2a-terminal-old", await _a2a("expired"), outside, True),
             ("a2a-live-old", await _a2a("opened"), outside * 2, False),
+            ("shop-pay-terminal-old", shop_pay_terminal, outside, True),
+            ("shop-pay-live-old", shop_pay_live, outside * 2, False),
+            ("orphan-sp-old", "sp_" + "0" * 24, outside, True),
             ("tombstone-old", "refused:merchant_not_eligible", outside, True),
             ("tombstone-young", "refused:merchant_not_eligible", inside, False),
             ("retirement-old", "refused:attempt_retired:" + "a" * 32, outside * 2, False),
@@ -251,17 +272,55 @@ async def test_the_spend_overwrites_exactly_the_eligible_rows(client):
     assert await _spend_all() == 0, "a spent row is never counted again"
 
 
-async def test_a_spent_key_is_a_conflict_naming_its_purchase_never_a_second_purchase(client):
+async def test_without_the_shop_pay_table_an_sp_key_is_left_alone(client, monkeypatch):
+    """Migration 316 is hand-applied: until it is, the statement never names the table, and an `sp_` key (which
+    could only be there if it were) is never guessed terminal. Every other branch still spends."""
+    await _seed_all()
+    await _keyed_row("sp-no-table", "sp_" + "1" * 24)
+    await _keyed_row("tombstone-no-table", "refused:merchant_not_eligible")
+    for key in ("sp-no-table", "tombstone-no-table"):
+        await _age_key(key, WINDOW_MINUTES + 2)
+
+    async def missing() -> bool:
+        return False
+
+    monkeypatch.setattr(key_retention, "_shop_pay_table_exists", missing)
+    assert "shop_pay_purchases" not in key_retention.spend_sql(postgres=IS_POSTGRES, shop_pay=False)
+    assert await _spend_all() == 1
+    stored = await _all_stored()
+    assert stored["tombstone-no-table"] == fp.SPENT and stored["sp-no-table"] != fp.SPENT
+
+
+async def test_a_spent_key_is_its_own_refusal_naming_its_purchase_never_a_second_purchase(client, monkeypatch):
+    """`idempotency_key_spent`, not `idempotency_conflict`: the conflict's remedy (resend the original body) can
+    never succeed against a spent value, so a client following the docs would loop. Same body, changed body,
+    create, recovery, and create switched off: one answer, naming the caller's purchase."""
     await _seed_all()
     made = await _created(client, "fp-spent")
     await reap_ledger.transition(made["purchase_id"], from_states=("resolving",), to_state="failed", last_error_code="test_failed")
     await _age_key("fp-spent", WINDOW_MINUTES + 2)
     assert await _spend_all() == 1
     before = await _counts()
+    names = (made["purchase_id"], "reap")
+    for url, body in ((CREATE, made["body"]), (CREATE, _changed(made["body"])), (RECOVER, made["body"])):
+        resp = await client.post(url, json=body)
+        assert resp.status_code == 409 and _error(resp) == "idempotency_key_spent", (url, resp.text)
+        assert (resp.json()["detail"]["purchase_id"], resp.json()["detail"]["rail"]) == names, resp.text
+    monkeypatch.setenv("REAP_AGENTIC_CREATE_ENABLED", "0")
     resp = await client.post(CREATE, json=made["body"])
-    assert resp.status_code == 409 and _error(resp) == "idempotency_conflict", resp.text
-    assert (resp.json()["detail"]["purchase_id"], resp.json()["detail"]["rail"]) == (made["purchase_id"], "reap")
+    assert resp.status_code == 409 and _error(resp) == "idempotency_key_spent", resp.text
+    assert (resp.json()["detail"]["purchase_id"], resp.json()["detail"]["rail"]) == names, resp.text
     assert await _counts() == before, "no second purchase under the spent key"
+
+
+async def test_a_spent_tombstone_names_no_purchase(client):
+    await _seed_all()
+    await _keyed_row("fp-spent-tombstone", "refused:merchant_not_eligible")
+    await _age_key("fp-spent-tombstone", WINDOW_MINUTES + 2)
+    assert await _spend_all() == 1
+    resp = await client.post(CREATE, json=_body(idempotency_key="fp-spent-tombstone"))
+    assert resp.status_code == 409 and _error(resp) == "idempotency_key_spent", resp.text
+    assert "purchase_id" not in resp.json()["detail"] and "rail" not in resp.json()["detail"]
 
 
 async def test_contact_resume_of_a_pre_change_key_restores_against_the_stored_value(client):

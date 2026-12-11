@@ -264,6 +264,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # skus. The lane never picks one; the caller names the sku or falls back.
     "row_variant_ambiguous": 409,
     "idempotency_conflict": 409,
+    # The key's request fingerprint was spent after retention (db/purchase_key_retention): no body can match
+    # it again, the original included. Its own code so a client never loops resending the original body.
+    "idempotency_key_spent": 409,
     "attempt_retired": 409,
     # ADR-033 P4: a person excluded this seller (services/seller_admission/exclusion_check). 409 like its
     # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
@@ -279,6 +282,10 @@ _REFUSAL_STATUS: Dict[str, int] = {
 
 _DEFAULT_REFUSAL_STATUS = 409
 
+#: The refusals that name the purchase the caller's own key opened (`existing_purchase_id`, set only by
+#: `_replayed_purchase_id` from the owner-scoped key row): a changed body, and a key spent after retention.
+_NAMES_ITS_PURCHASE = frozenset({"idempotency_conflict", "idempotency_key_spent"})
+
 
 def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     """A refusal on the wire: `{"error": "<reason>"}` and nothing else.
@@ -293,7 +300,7 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
         return JSONResponse(status_code=404, content={"error": "not_available_on_this_rail"})
     content: Dict[str, Any] = {"error": reason}
     existing = getattr(exc, "existing_purchase_id", None)
-    if reason == "idempotency_conflict" and isinstance(existing, str):
+    if reason in _NAMES_ITS_PURCHASE and isinstance(existing, str):
         # Set only by `_replayed_purchase_id`, from the owner-scoped key row: the caller's own purchase.
         from services.payment_orchestration.rails import RAIL_ID_PREFIX
 
@@ -342,7 +349,7 @@ def _while_create_off(exc: svc.PurchaseRefused, create_off: Optional[str]) -> sv
     the same 404 a dark rail always has, and is no probe for whether the rail is there."""
     if create_off is None or getattr(exc, "reason", None) == create_off:
         return exc
-    if getattr(exc, "reason", None) == "idempotency_conflict" and getattr(exc, "existing_purchase_id", None):
+    if getattr(exc, "reason", None) in _NAMES_ITS_PURCHASE and getattr(exc, "existing_purchase_id", None):
         return exc
     return svc.PurchaseRefused(create_off)
 
@@ -2579,17 +2586,25 @@ async def _replayed_purchase_id(
     # A durable attempt remains the same purchase beyond 24 hours. Age never authorizes a
     # second possibly charged checkout; a new intentional purchase requires a new key.
     stored_hash = str(record.get("request_hash") or "")
-    # A keyed row (`h2:`) is compared with the keyed digest, a pre-change row with the unsalted one; a
-    # SPENT row (past retention, db/purchase_key_retention) matches nothing, so it is a conflict naming
-    # its purchase. A keyed row with no key configured cannot be judged: 503, never a guess.
+    # A keyed row (`h2:`) is compared with the keyed digest, a pre-change row with the unsalted one. A
+    # SPENT row (past retention, db/purchase_key_retention) matches no body, the original included, so it
+    # has its own refusal, `idempotency_key_spent`, naming its purchase: answering `idempotency_conflict`
+    # would send a client that follows the docs ("send the exact original body") round a loop forever. A
+    # keyed row with no key configured cannot be judged: 503, never a guess.
+    spent = stored_hash == request_fingerprint.SPENT
     try:
-        same_request = request_fingerprint.matches(stored_hash, request_hash)
+        same_request = (not spent) and request_fingerprint.matches(stored_hash, request_hash)
     except request_fingerprint.FingerprintKeyUnavailable:
         raise svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key") from None
     if not same_request:
-        refusal = svc.PurchaseRefused(
-            "idempotency_conflict", "this key was used for a different request"
-        )
+        if spent:
+            refusal = svc.PurchaseRefused(
+                "idempotency_key_spent", "this key's request fingerprint was spent after retention"
+            )
+        else:
+            refusal = svc.PurchaseRefused(
+                "idempotency_conflict", "this key was used for a different request"
+            )
         # NAME THE PURCHASE THE KEY OPENED, when it opened one. The lookup above is scoped to THIS
         # agent and THIS end user, so the id is the caller's own. A retry whose details changed
         # under it (a re-keyed catalog row fills a different product_key) conflicts while that

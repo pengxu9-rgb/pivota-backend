@@ -21,9 +21,12 @@ THE PURCHASE KEYS TOO (both rails). After the contact purge each run also spends
 idempotency keys opened more than 71 h ago whose purchase is terminal or that never opened one
 (db/purchase_key_retention: the row stays, so the key still stops a second purchase; only `request_hash`, a
 digest of the request with the buyer's email and address in it, is overwritten). Same bounds, its own count
-(`request_hashes_spent`). A failure there is logged by type and reported as `"request_hashes": "failed"` in
-the summary; it never withholds the contact purge's heartbeat (which gates A2A creates on the CONTACT
-promise, not on this).
+(`request_hashes_spent`). It runs AFTER the contact purge's heartbeat is stamped, so it can never withhold
+it (the heartbeat gates A2A creates on the CONTACT promise, not on this): not by raising, and not by stalling
+until the scheduler's 120 s deadline cancels the run (a `CancelledError` is no `Exception`). It has its own
+budget, `SPEND_BUDGET_SECONDS`, well inside that deadline, so a stalled spend still ends in the summary line.
+A failure is logged by type and reported as `"request_hashes": "failed"`, a stall as `"request_hashes":
+"timeout"`.
 
 DARK UNTIL TURNED ON: PURCHASE_KEY_HASH_SPEND_ENABLED ("1", "true", "on", "yes", read per run). Off, the
 summary says `"request_hashes": "off"` and no key row is touched. The first run after turning it on
@@ -34,8 +37,8 @@ FAIL CLOSED. Every enabled run that finished its purge stamps its own heartbeat
 (db/a2a_rail_ledger.record_contact_purge_heartbeat, migration 299) and prints one summary line,
 `a2a_rail_contact_purge: {...}`, on the pivota logger. The create route opens no A2A purchase unless that
 heartbeat is under 50 minutes old (CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS), and the "went silent" alert
-in infra/gcp/monitoring/money_path_alerts.json reads the summary line. A disabled, failed or killed run
-stamps nothing and prints nothing, so the kill switch also stops new A2A purchases.
+in infra/gcp/monitoring/money_path_alerts.json reads the summary line. A disabled run, or one that failed or was killed
+before its purge finished, stamps nothing and prints nothing, so the kill switch also stops new A2A purchases.
 
 ON BY DEFAULT. A2A_RAIL_CONTACT_PURGE_DISABLED ("1", "true", "on", "yes", read per run) is the kill switch;
 anything else, unset included, leaves it running. It does not follow the rail's dials: rolling the rail
@@ -46,6 +49,7 @@ back leaves it on. It runs only where the scheduler registers jobs (the producti
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -68,6 +72,9 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 PURGE_AGE_SECONDS = a2a_ledger.CONTACT_RETENTION_SECONDS_DEFAULT - 3600
 BATCH = 200
 MAX_BATCHES = 25
+#: The key spend's share of a run, well inside the scheduler's 120 s deadline for this job
+#: (services/audit_scheduler): a stalled spend ends here, so the run still prints its summary line.
+SPEND_BUDGET_SECONDS = 45
 
 
 def is_enabled() -> bool:
@@ -111,12 +118,21 @@ async def run_a2a_rail_contact_purge() -> Dict[str, Any]:
     result: Dict[str, Any] = {"contact_purged": purged, "batches": batches}
     if batches >= MAX_BATCHES and n >= BATCH:
         result["more"] = True
-    result.update(await _spend_request_hashes())
+    # THE HEARTBEAT FIRST: the contact purge is done, and that is what it attests. Nothing after this line
+    # (the key spend: a raise, a stall, the scheduler's cancellation) can take the stamp back.
+    beat = True
     try:
         await a2a_ledger.record_contact_purge_heartbeat()
     except Exception as exc:  # noqa: BLE001 - the purge itself ran; creates close once the stamp ages out
         logger.warning("a2a_rail_contact_purge: heartbeat write failed error_type=%s", type(exc).__name__)
         result["heartbeat"] = "failed"
+        beat = False
+    try:
+        result.update(await asyncio.wait_for(_spend_request_hashes(), timeout=SPEND_BUDGET_SECONDS))
+    except asyncio.TimeoutError:
+        logger.warning("a2a_rail_contact_purge: request hash spend timed out after %ds", SPEND_BUDGET_SECONDS)
+        result["request_hashes"] = "timeout"
+    if not beat:
         return result
     # One line per finished run, counts only: the "went silent" alert's input.
     pivota_logger.info("%s%s", SUMMARY_PREFIX, json.dumps(result, sort_keys=True, separators=(",", ":")))

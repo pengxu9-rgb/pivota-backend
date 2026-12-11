@@ -31,8 +31,21 @@ the one writer, `routes.agent_commerce_reap._write_idempotency_key`).
 
 SPENT: after the retention window (db/purchase_key_retention.py) a key whose purchase is terminal, or that
 never opened one, keeps its row -- the row is what stops a second purchase under the same key -- but its
-`request_hash` becomes `SPENT`, which matches nothing: any retry is then `409 idempotency_conflict`, naming
-the purchase when the key opened one.
+`request_hash` becomes `SPENT`, which matches nothing: any retry is then `409 idempotency_key_spent` (never
+`idempotency_conflict`, whose remedy, resend the original body, could not succeed), naming the purchase when
+the key opened one.
+
+THE ONE EXCEPTION, KEPT ON PURPOSE: an operator's retirement (services/reap_unopened_attempt). Its two fence
+rows (`refused:attempt_retired:<receipt>`) and its receipt row in `reap_unopened_attempt_retirements`
+(`native_request_hash`, `cart_request_hash`) are never spent: recovery of a retired attempt re-checks the
+fence against the receipt and the request, and spending either side would make a retired attempt
+unrecoverable (and a deleted fence would revive it). Fences written since this change hold the keyed form, so
+they confirm nothing without the key; fences written before it keep their unsalted digests until a
+reviewed one-off re-keys them. The operator's retire flow computes the keyed form, so it needs
+PURCHASE_REQUEST_HASH_KEY mounted where it runs (docs/runbooks/reap_agentic_purchase.md).
+
+AT BOOT: `report_key_at_boot()` (main.app_lifespan) prints the missing-key ERROR once at startup, by name only,
+so a deploy without the key says so before its first purchase is refused.
 """
 
 from __future__ import annotations
@@ -100,6 +113,15 @@ def _key() -> Optional[bytes]:
 
 
 def key_configured() -> bool:
+    return _key() is not None
+
+
+def report_key_at_boot() -> bool:
+    """The readiness line: one ERROR at startup, naming the env var (never its value or length), when the key
+    is unset or too short; nothing when it is usable. True when usable. Never raises, never refuses the boot:
+    without the key only NEW purchase keys are refused (503), and every other route keeps serving."""
+    global _reported_missing
+    _reported_missing = False
     return _key() is not None
 
 

@@ -2278,6 +2278,14 @@ async def app_lifespan(_app: FastAPI):
         report_legacy_copy_matches_token_key()
     except Exception:  # noqa: BLE001 - a log line must never stop the boot
         pass
+    # The purchase door's request-fingerprint key: one ERROR, by name only, when PURCHASE_REQUEST_HASH_KEY is
+    # unset or too short (every new purchase key is then a 503 request_fingerprint_unavailable). Never fatal.
+    try:
+        from services.purchase_request_fingerprint import report_key_at_boot
+
+        report_key_at_boot()
+    except Exception:  # noqa: BLE001 - a log line must never stop the boot
+        pass
 
     await startup_event()
     await startup()
