@@ -92,7 +92,7 @@ from typing import Any, Callable, Dict, List, Optional
 from db import partner_agent_merchant_blocks as blocks
 from db.database import IS_POSTGRES, database
 from db.merchant_purchasability import normalize_domain
-from services.payment_orchestration.router import RAILS
+from services.payment_orchestration.router import PARTNER_AGENT_RAILS as RAILS
 from utils.database_readiness import connect_database_with_timeout
 
 EXIT_OK = 0
