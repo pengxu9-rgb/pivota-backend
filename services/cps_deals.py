@@ -133,7 +133,8 @@ MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP 
 SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS
 VED VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG ZWL
 """.split())
-_ID = {"deal": re.compile(r"cpsd_[0-9a-f]{24}"), "terms": re.compile(r"cpst_[0-9a-f]{24}")}
+_ID = {"deal": re.compile(r"cpsd_[0-9a-f]{24}"), "terms": re.compile(r"cpst_[0-9a-f]{24}"),
+       "entry": re.compile(r"cpse_[0-9a-f]{24}")}
 
 
 def normalize_domain(raw: Any) -> str:
