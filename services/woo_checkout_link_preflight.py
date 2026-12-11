@@ -265,7 +265,7 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
 def to_iso_minor(store_price: int, store_unit: int, currency: str) -> Optional[int]:
     """A Store API price, given in the STORE's minor unit (its decimals setting), in our minor units
     (utils.money.AGREED_MINOR_EXPONENTS, which match ISO 4217). A USD store set to 0 decimals answers
-    "22" for $22.00 = 2200; one set to 3 answers "21980" for $21.98 = 2198. A price that does not
+    "22" for $22.00 = 2200; one set to 3 answers "20750" for $20.75 = 2075. A price that does not
     land on a whole minor unit, or a currency outside the table, is None, never rounded or guessed."""
     exponent = agreed_minor_exponent(currency)
     if exponent is None:

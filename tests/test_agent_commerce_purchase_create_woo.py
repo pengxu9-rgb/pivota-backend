@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres ru
 WOO = "shop.example"
 WOO_ID = "4711"
 WOO_SKU = "ext:wcl-linen-tote::0a1b2c3d::canonical"
-WOO_FACTS = {**FACTS, "shop_domain": WOO, "our_price_minor": 2198, "product_name": "Linen Tote", "variant_title": None,
+WOO_FACTS = {**FACTS, "shop_domain": WOO, "our_price_minor": 2075, "product_name": "Linen Tote", "variant_title": None,
              "sku_key": WOO_SKU}
 
 
@@ -78,7 +78,7 @@ def woo(monkeypatch, stubs):
 
 
 def woo_body(**over):
-    return body(**{"merchant_domain": WOO, "expected_unit_price_minor": 2198, **over})
+    return body(**{"merchant_domain": WOO, "expected_unit_price_minor": 2075, **over})
 
 
 def error_of(resp) -> str:
@@ -92,7 +92,7 @@ async def test_a_listed_woo_store_opens_with_a_woocommerce_checkout_link(client,
     resp = await client.post(BASE, woo_body())
     assert resp.status_code == 202, resp.text
     row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
-    assert (row["merchant_domain"], row["our_price_minor"], row["currency"], row["quantity"]) == (WOO, 2198, "USD", 1)
+    assert (row["merchant_domain"], row["our_price_minor"], row["currency"], row["quantity"]) == (WOO, 2075, "USD", 1)
     url = urlsplit(row["checkout_url"])
     query = parse_qs(url.query)
     [click] = stubs.clicks

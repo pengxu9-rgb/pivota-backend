@@ -183,7 +183,7 @@ async def test_the_migration_and_its_down_apply_under_an_empty_search_path(_clea
         await database.execute(
             "INSERT INTO public.woo_checkout_link_proofs (product_key, sku_key, shop_host, woo_product_id, "
             "product_type, verdict, price_minor, currency, card_available, checked_at) VALUES "
-            "('pk', 's', 'shop.example', '4711', 'simple', 'ELIGIBLE', 2198, 'USD', TRUE, now())")
+            "('pk', 's', 'shop.example', '4711', 'simple', 'ELIGIBLE', 2075, 'USD', TRUE, now())")
     assert await database.fetch_val("SELECT count(*) FROM public.woo_checkout_link_proofs") == 1
     built = await _fingerprint()
     await database.execute("DELETE FROM public.woo_checkout_link_proofs")

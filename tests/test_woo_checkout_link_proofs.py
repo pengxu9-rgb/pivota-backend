@@ -42,7 +42,7 @@ def _row(**over):
         "woo_product_id": "4711",
         "product_type": "simple",
         "verdict": "ELIGIBLE",
-        "price_minor": 2198,
+        "price_minor": 2075,
         "currency": "USD",
         "card_available": True,
         "checked_at": datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc),
@@ -139,7 +139,7 @@ async def test_a_full_proof_round_trips_with_a_long_key(proof_db):
     [got] = await proofs.fetch_proofs(LONG_PK)
     assert (got["product_key"], got["sku_key"], got["woo_product_id"], got["verdict"]) == (
         LONG_PK, sku_key, "4711", "ELIGIBLE")
-    assert (got["price_minor"], got["currency"], got["product_type"]) == (2198, "USD", "simple")
+    assert (got["price_minor"], got["currency"], got["product_type"]) == (2075, "USD", "simple")
     assert got["card_available"] is True and got["checked_at"] is not None  # a bool on both dialects
     assert set(got) == {"product_key", "sku_key", "shop_host", "woo_product_id", "product_type", "verdict",
                         "price_minor", "currency", "card_available", "checked_at"}

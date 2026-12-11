@@ -32,7 +32,7 @@ def product_doc(**over: Any) -> Dict[str, Any]:
     doc = {
         "id": 123, "name": f"Thing {MARKER}", "type": "simple", "is_purchasable": True, "is_in_stock": True,
         "sold_individually": False, "add_to_cart": {"minimum": 1, "maximum": 9999, "multiple_of": 1},
-        "prices": {"price": "2198", "regular_price": "2198", "sale_price": "2198", "currency_code": "USD",
+        "prices": {"price": "2075", "regular_price": "2075", "sale_price": "2075", "currency_code": "USD",
                    "currency_minor_unit": 2, "currency_symbol": "$"},
     }  # fmt: skip
     doc.update(over)
@@ -130,12 +130,12 @@ def check(routes: Dict[Any, Any], **kw: Any):
 
 
 def test_an_eligible_product_asks_three_things_in_order_and_follows_nothing():
-    store, got = check(happy_routes(), expected_price_minor=2198)
+    store, got = check(happy_routes(), expected_price_minor=2075)
     assert got.verdict is Verdict.ELIGIBLE and got.eligible and got.retryable is False
     assert store.paths() == [PRODUCT_PATH, CART_PATH, LINK_PATH]  # the /checkout/ page is never loaded
     link = store.requests[2].url
     assert str(link) == build_woo_checkout_link(shop_domain=HOST, product_id=PID, click_id=CLICK)
-    assert (got.product_type, got.price_minor, got.currency, got.price_drift_minor) == ("simple", 2198, "USD", None)
+    assert (got.product_type, got.price_minor, got.currency, got.price_drift_minor) == ("simple", 2075, "USD", None)
     assert got.payment_method_ids == ("woocommerce_payments", "ppcp-gateway") and got.card_available is True
     assert (got.checkout_link_status, got.click_id_kept, got.reason) == (302, True, "lands_with_click_id")
     assert got.requests == 3
@@ -248,7 +248,7 @@ def test_another_currency_is_a_mismatch():
     assert store.paths() == [PRODUCT_PATH]
 
 
-@pytest.mark.parametrize("expected,drift", [(2199, -1), (1000, 1198), (0, 2198)])
+@pytest.mark.parametrize("expected,drift", [(2076, -1), (1000, 1075), (0, 2075)])
 def test_any_price_difference_is_drift_exact_in_minor_units(expected, drift):
     _, got = check(happy_routes(), expected_price_minor=expected)
     assert (got.verdict, got.price_drift_minor) == (Verdict.PRICE_DRIFT, drift)
@@ -263,12 +263,12 @@ def test_any_price_difference_is_drift_exact_in_minor_units(expected, drift):
     (product_doc(is_in_stock="yes"), "product_shape_unexpected"),
     (product_doc(is_purchasable=1), "product_shape_unexpected"),
     (product_doc(prices=None), "product_prices_missing"),
-    (product_doc(prices={"price": "21.98", "currency_code": "USD", "currency_minor_unit": 2}), "product_price_unreadable"),
+    (product_doc(prices={"price": "20.75", "currency_code": "USD", "currency_minor_unit": 2}), "product_price_unreadable"),
     (product_doc(prices={"price": "", "currency_code": "USD", "currency_minor_unit": 2}), "product_price_unreadable"),
-    (product_doc(prices={"price": 2198, "currency_code": "USD", "currency_minor_unit": 2}), "product_price_unreadable"),
-    (product_doc(prices={"price": "2198", "currency_code": "usd", "currency_minor_unit": 2}), "product_currency_unreadable"),
-    (product_doc(prices={"price": "2198", "currency_code": "USD", "currency_minor_unit": "2"}), "product_minor_unit_unreadable"),
-    (product_doc(prices={"price": "2198", "currency_code": "USD", "currency_minor_unit": True}), "product_minor_unit_unreadable"),
+    (product_doc(prices={"price": 2075, "currency_code": "USD", "currency_minor_unit": 2}), "product_price_unreadable"),
+    (product_doc(prices={"price": "2075", "currency_code": "usd", "currency_minor_unit": 2}), "product_currency_unreadable"),
+    (product_doc(prices={"price": "2075", "currency_code": "USD", "currency_minor_unit": "2"}), "product_minor_unit_unreadable"),
+    (product_doc(prices={"price": "2075", "currency_code": "USD", "currency_minor_unit": True}), "product_minor_unit_unreadable"),
 ], ids=lambda x: x if isinstance(x, str) else None)
 def test_a_product_answer_of_another_shape_is_unknown_and_retryable(doc, reason):
     store, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
@@ -421,7 +421,7 @@ def test_a_checkout_link_non_answer_is_unknown(route, reason, retryable):
     ({"expected_currency": "usd"}, "expected_currency"),
     ({"expected_currency": None}, "expected_currency"),
     ({"expected_price_minor": -1}, "expected_price_minor"),
-    ({"expected_price_minor": 21.98}, "expected_price_minor"),
+    ({"expected_price_minor": 20.75}, "expected_price_minor"),
     ({"expected_price_minor": True}, "expected_price_minor"),
 ], ids=lambda x: str(x) if not isinstance(x, dict) else "-".join(f"{k}={v}" for k, v in x.items()))
 def test_bad_inputs_are_refused_before_any_request(kw, reason):
@@ -547,9 +547,9 @@ def test_eligible_needs_proof_that_the_handler_built_the_redirect(loc, reason):
 
 
 @pytest.mark.parametrize("currency,unit,price,iso", [
-    ("USD", 2, "2198", 2198),
+    ("USD", 2, "2075", 2075),
     ("USD", 0, "22", 2200),
-    ("USD", 3, "21980", 2198),
+    ("USD", 3, "20750", 2075),
     ("USD", 1, "220", 2200),
     ("JPY", 0, "1500", 1500),
     ("JPY", 2, "150000", 1500),
@@ -562,16 +562,16 @@ def test_the_price_is_read_in_iso_minor_units(currency, unit, price, iso):
     assert (got.verdict, got.price_minor) == (Verdict.ELIGIBLE, iso)
 
 
-@pytest.mark.parametrize("unit,price,drift", [(0, "2198", 219800 - 2198), (3, "2190", 219 - 2198), (1, "2198", 21980 - 2198)],
+@pytest.mark.parametrize("unit,price,drift", [(0, "2075", 207500 - 2075), (3, "2190", 219 - 2075), (1, "2075", 20750 - 2075)],
                          ids=["unit-0-is-100x", "unit-3-is-a-tenth", "unit-1-is-10x"])
 def test_a_store_minor_unit_never_passes_for_another(unit, price, drift):
     doc = product_doc(prices={"price": price, "currency_code": "USD", "currency_minor_unit": unit})
-    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}), expected_price_minor=2198)
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}), expected_price_minor=2075)
     assert (got.verdict, got.price_drift_minor) == (Verdict.PRICE_DRIFT, drift)
 
 
 def test_a_price_below_a_whole_iso_minor_unit_is_unreadable_and_not_retried():
-    doc = product_doc(prices={"price": "21985", "currency_code": "USD", "currency_minor_unit": 3})
+    doc = product_doc(prices={"price": "20755", "currency_code": "USD", "currency_minor_unit": 3})
     _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
     assert (got.verdict, got.reason, got.retryable) == (
         Verdict.BLOCKED_UNKNOWN, "product_price_not_whole_minor_units", False)
@@ -579,7 +579,7 @@ def test_a_price_below_a_whole_iso_minor_unit_is_unreadable_and_not_retried():
 
 def test_the_rescale_uses_only_the_shared_table():
     assert wp.to_iso_minor(150, 3, "KWD") is None and wp.to_iso_minor(1500, 0, "ISK") is None
-    assert wp.to_iso_minor(2198, 2, "ZZZ") is None and wp.to_iso_minor(2198, 2, "usd") is None
+    assert wp.to_iso_minor(2075, 2, "ZZZ") is None and wp.to_iso_minor(2075, 2, "usd") is None
 
 
 def test_an_unparseable_location_httpx_refuses_is_refused_not_retried():

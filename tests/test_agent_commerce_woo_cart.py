@@ -49,13 +49,13 @@ def seed(**over):
 
 def proof(**over):
     row = {"product_key": PK, "sku_key": SKU, "shop_host": HOST, "woo_product_id": "4711",
-           "product_type": "simple", "verdict": "ELIGIBLE", "price_minor": 2198, "currency": "USD",
+           "product_type": "simple", "verdict": "ELIGIBLE", "price_minor": 2075, "currency": "USD",
            "card_available": True, "checked_at": NOW - timedelta(hours=3)}
     row.update(over)
     return row
 
 
-def offer(price="21.98", **over):
+def offer(price="20.75", **over):
     row = {"currency": "USD", "price": price, "source_system": "merchant_feed"}
     row.update(over)
     return row
@@ -132,7 +132,7 @@ def world(monkeypatch):
 def test_an_eligible_fresh_proof_at_our_price_loads_the_stores_product_id(world):
     facts, seller, woo_id, seed_kind = world.load()
     assert (seller, woo_id, seed_kind) == (SELLER, "4711", "brand_official")
-    assert facts == {"shop_domain": HOST, "our_price_minor": 2198, "currency": "USD", "market_country": "US",
+    assert facts == {"shop_domain": HOST, "our_price_minor": 2075, "currency": "USD", "market_country": "US",
                      "product_name": "Linen Tote", "product_key": PK, "variant_title": None, "sku_key": SKU}
     assert world.proof_reads == [PK] and world.seed_currency_reads == 1
 
@@ -275,7 +275,7 @@ def test_no_proof_is_refused(world):
     {"woo_product_id": "1" * 21}, {"product_type": "variable"}, {"product_type": None},
     {"card_available": False}, {"card_available": None}, {"card_available": 1},
     {"currency": "CAD"}, {"currency": None}, {"price_minor": 0}, {"price_minor": None}, {"price_minor": True},
-    {"price_minor": 2198.0}, {"shop_host": "other.example"}, {"shop_host": f"uk.{HOST}"}, {"shop_host": None},
+    {"price_minor": 2075.0}, {"shop_host": "other.example"}, {"shop_host": f"uk.{HOST}"}, {"shop_host": None},
     {"checked_at": NOW - timedelta(hours=48, seconds=1)}, {"checked_at": NOW + timedelta(minutes=6)},
     {"checked_at": None}, {"checked_at": "not a time"},
 ], ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items())[:60])
@@ -340,7 +340,7 @@ def test_the_seed_currency_rule_is_applied_to_our_offers(world, monkeypatch):
 
 
 @pytest.mark.parametrize("offers", [
-    [offer("21.98"), offer("22.50")], [offer("21.985")], [offer("abc")], [offer("-21.98")],
+    [offer("20.75"), offer("22.50")], [offer("20.755")], [offer("abc")], [offer("-20.75")],
 ], ids=["two-prices", "sub-cent", "junk", "negative"])
 def test_our_offers_must_carry_one_readable_price(world, offers):
     world.db.offers = offers
@@ -348,11 +348,11 @@ def test_our_offers_must_carry_one_readable_price(world, offers):
 
 
 def test_several_offers_at_one_price_agree(world):
-    world.db.offers = [offer("21.98"), offer("21.980")]
-    assert world.load()[0]["our_price_minor"] == 2198
+    world.db.offers = [offer("20.75"), offer("20.750")]
+    assert world.load()[0]["our_price_minor"] == 2075
 
 
-@pytest.mark.parametrize("price", ["21.97", "219.80", "2198"], ids=["a-cent-off", "10x", "100x"])
+@pytest.mark.parametrize("price", ["20.74", "207.50", "2075"], ids=["a-cent-off", "10x", "100x"])
 def test_the_stores_price_must_be_our_offers(world, price):
     world.db.offers = [offer(price)]
     assert world.refused().reason == "row_price_ambiguous"

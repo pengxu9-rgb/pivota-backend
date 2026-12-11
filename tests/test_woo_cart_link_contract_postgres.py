@@ -17,6 +17,7 @@ THIS MODULE MUST NOT IMPORT `main`. It leaves every shared table as it found it.
 from __future__ import annotations
 
 import json
+import re
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,6 +50,22 @@ WOO_ID = "4711"
 _CATALOG = ("catalog_offers", "catalog_skus", "catalog_products")
 
 
+def _seed_columns_from_044():
+    """(name, nullable DDL) for each column of 044's CREATE TABLE external_product_seeds, with its DEFAULT
+    kept and NOT NULL / PRIMARY KEY dropped (they cannot be added to a table that already has rows)."""
+    sql = (_MIGRATIONS_DIR / "044_external_product_seeds.sql").read_text("utf-8")
+    body = sql.split("CREATE TABLE IF NOT EXISTS external_product_seeds (", 1)[1].split(");", 1)[0]
+    out = []
+    for line in body.splitlines():
+        m = re.match(r"\s*([a-z_]+)\s+(DOUBLE PRECISION|TIMESTAMPTZ|TEXT|JSONB)\b(.*?),?\s*$", line)
+        if not m:
+            continue
+        default = re.search(r"DEFAULT\s+(.+?)$", m.group(3).replace("NOT NULL", "").replace("PRIMARY KEY", "").strip())
+        out.append((m.group(1), m.group(2) + (f" DEFAULT {default.group(1)}" if default else "")))
+    assert {"attached_variant_id", "status", "seed_data", "domain"} <= {n for n, _ in out}, out
+    return out
+
+
 @pytest.fixture
 async def woo_world(_db, monkeypatch):
     """Real catalog tables, a real seed table, the real proof table; every row this writes is removed after."""
@@ -66,7 +83,19 @@ async def woo_world(_db, monkeypatch):
     metadata.create_all(engine, tables=[catalog_products, catalog_skus, catalog_offers], checkfirst=True)
     engine.dispose()
     had_seeds = await database.fetch_val("SELECT to_regclass('public.external_product_seeds') IS NOT NULL")
-    if not had_seeds:
+    added_columns = []
+    if had_seeds:
+        # Another Postgres test may leave a cut-down external_product_seeds behind (some create it as
+        # `(id text)`). Give it 044's columns for this test only (nullable, with 044's defaults), and drop
+        # exactly those afterwards, so the residue is returned as found.
+        present = {r["column_name"] for r in await database.fetch_all(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+            "AND table_name = 'external_product_seeds'")}
+        for name, ddl in _seed_columns_from_044():
+            if name not in present:
+                await database.execute(f"ALTER TABLE external_product_seeds ADD COLUMN {name} {ddl}")
+                added_columns.append(name)
+    else:
         for statement in split_statements((_MIGRATIONS_DIR / "044_external_product_seeds.sql").read_text("utf-8")):
             await database.execute(statement)
     await database.execute(f"DROP TABLE IF EXISTS {woo_proofs.TABLE}")
@@ -81,7 +110,7 @@ async def woo_world(_db, monkeypatch):
             "INSERT INTO catalog_products (product_key, merchant_id, platform, source_product_id, title, brand, "
             "category, product_type, source_domain, source_system, source_ref, seller_ref, seed_kind) VALUES "
             "(:pk, :m, 'external_seed', :ext, 'Linen Tote', :brand, 'bags', 'Tote', :d, "
-            "'external_product_seeds_mirror_v1', :seed, NULL, 'brand_official')",
+            "'external_product_seeds_mirror_v1', :seed, NULL, NULL)",
             {"pk": PK, "m": seller, "ext": EXT, "brand": BRAND, "d": HOST, "seed": SEED})
         await database.execute(
             "INSERT INTO catalog_skus (sku_key, product_key, merchant_id, platform, source_product_id, "
@@ -89,7 +118,7 @@ async def woo_world(_db, monkeypatch):
             {"sk": PLACEHOLDER, "pk": PK, "m": seller, "ext": EXT})
         await database.execute(
             "INSERT INTO catalog_offers (offer_id, sku_key, product_key, merchant_id, currency, "
-            "merchant_effective_price, availability) VALUES ('off_woo_contract', :sk, :pk, :m, 'USD', 21.98, 'in_stock')",
+            "merchant_effective_price, availability) VALUES ('off_woo_contract', :sk, :pk, :m, 'USD', 20.75, 'in_stock')",
             {"sk": PLACEHOLDER, "pk": PK, "m": seller})
         await database.execute(
             "INSERT INTO external_product_seeds (id, market, destination_url, domain, attached_product_key, "
@@ -101,6 +130,8 @@ async def woo_world(_db, monkeypatch):
         await database.execute("DELETE FROM external_product_seeds WHERE id = :id", {"id": SEED})
         if not had_seeds:
             await database.execute("DROP TABLE IF EXISTS external_product_seeds")
+        for name in added_columns:
+            await database.execute(f"ALTER TABLE external_product_seeds DROP COLUMN IF EXISTS {name}")
         for table in _CATALOG:
             await database.execute(f"DELETE FROM {table} WHERE product_key = :pk", {"pk": PK})
         await database.execute(f"DROP TABLE IF EXISTS {woo_proofs.TABLE}")
@@ -110,7 +141,7 @@ async def woo_world(_db, monkeypatch):
 async def _write_proof(world, **over):
     assert await world["proofs"].ensure_table()
     row = {"pk": PK, "sk": PLACEHOLDER, "host": HOST, "id": WOO_ID, "type": "simple", "verdict": "ELIGIBLE",
-           "price": 2198, "ccy": "USD", "card": True,
+           "price": 2075, "ccy": "USD", "card": True,
            "checked": datetime.now(timezone.utc) - timedelta(hours=2), **over}
     await world["database"].execute(
         "INSERT INTO woo_checkout_link_proofs (product_key, sku_key, shop_host, woo_product_id, product_type, "
@@ -119,7 +150,7 @@ async def _write_proof(world, **over):
 
 
 def _contract_body(**over):
-    return body(**{"merchant_domain": HOST, "product_key": PK, "expected_unit_price_minor": 2198, **over})
+    return body(**{"merchant_domain": HOST, "product_key": PK, "expected_unit_price_minor": 2075, **over})
 
 
 async def test_a_real_proof_opens_a_real_woocommerce_purchase(client, stubs, woo_world):
@@ -130,7 +161,7 @@ async def test_a_real_proof_opens_a_real_woocommerce_purchase(client, stubs, woo
     assert resp.status_code == 202, resp.text
     row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
     assert (row["merchant_domain"], row["our_price_minor"], row["currency"], row["product_name"]) == (
-        HOST, 2198, "USD", "Linen Tote")
+        HOST, 2075, "USD", "Linen Tote")
     url = urlsplit(row["checkout_url"])
     [click] = stubs.clicks
     assert (url.hostname, url.path, parse_qs(url.query)["products"]) == (HOST, "/checkout-link/", [f"{WOO_ID}:1"])
