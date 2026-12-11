@@ -2,8 +2,8 @@
 
 Flag off: the transports and headers these lanes build are exactly today's (desktop-Chrome UA,
 plain AsyncHTTPTransport). Flag on with a key: every request is signed INNERMOST (under the pacer,
-so a pacing wait cannot lapse the signature) and carries the declared PivotaBot UA, which is what
-Shopify's Web Bot Auth registration names.
+so a pacing wait cannot lapse the signature) and carries the declared PivotaAgent UA, which the
+Web Bot Auth registrations must name.
 """
 import base64
 
@@ -37,7 +37,7 @@ def _sign_on(monkeypatch):
 CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/128.0"
 
 
-async def test_a_signed_request_declares_pivotabot_and_an_unsigned_one_keeps_its_lane_ua():
+async def test_a_signed_request_declares_pivotaagent_and_an_unsigned_one_keeps_its_lane_ua():
     seen = []
     signed = ci.SigningTransport(httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200)),
                                  ci.Signer(Ed25519PrivateKey.generate()))
@@ -116,7 +116,7 @@ def _mock_http(monkeypatch, handler):
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda *a, **k: httpx.MockTransport(handler))
 
 
-def _assert_every_request_signed_as_pivotabot(seen):
+def _assert_every_request_signed_as_the_declared_agent(seen):
     assert seen, "no request went out"
     for request in seen:
         assert request.headers["user-agent"] == ci.DECLARED_USER_AGENT, request.url
@@ -145,7 +145,7 @@ async def test_a_real_tierb_run_signs_every_request_it_sends(monkeypatch):
 
     await job.run(environ={job.GATE_ENV: "true"}, dry_run=True, merchants=[Merchant("judydoll.com", "US", "49819267301653")],
                   clock=lambda: now["t"], sleep=_sleep, emit=lambda line: None, stamp="T", retry_delay_s=0)
-    _assert_every_request_signed_as_pivotabot(seen)
+    _assert_every_request_signed_as_the_declared_agent(seen)
 
 
 async def test_the_preflight_without_a_client_signs_through_its_own(monkeypatch):
@@ -155,7 +155,7 @@ async def test_the_preflight_without_a_client_signs_through_its_own(monkeypatch)
     _mock_http(monkeypatch, lambda r: seen.append(r) or httpx.Response(200, text="<html></html>"))
     _sign_on(monkeypatch)
     await pf.preflight("judydoll.com", market="US", variant_id="49819267301653", click_id="c_test")
-    _assert_every_request_signed_as_pivotabot(seen)
+    _assert_every_request_signed_as_the_declared_agent(seen)
 
 
 def test_robots_are_evaluated_for_the_ua_the_wire_will_carry(monkeypatch):
@@ -165,7 +165,7 @@ def test_robots_are_evaluated_for_the_ua_the_wire_will_carry(monkeypatch):
     assert ci.robots_user_agent(override) == ci.DECLARED_USER_AGENT
 
 
-async def test_the_external_offer_fetch_asks_robots_about_pivotabot_when_signing(monkeypatch):
+async def test_the_external_offer_fetch_asks_robots_about_pivotaagent_when_signing(monkeypatch):
     from services import external_offers_service as eos
 
     asked = []
