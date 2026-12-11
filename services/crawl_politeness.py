@@ -40,13 +40,13 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from services import crawl_global_pacer, crawl_ip_throttle
+from services import crawl_global_pacer, crawl_identity, crawl_ip_throttle
 
 ROBOTS_TRANSPORT_FACTORY = ContextVar("robots_transport_factory", default=None)
 
@@ -152,10 +152,11 @@ _STATE: Dict[str, _DomainState] = {}
 # but a batch needs the streak to stop asking (controller review of be#2640, 2026-10-17: ichibanm
 # answered 239 requests with a 403 challenge and was never stopped).
 _CHALLENGE_STREAK: Dict[str, int] = {}
-# host -> (expires_at_monotonic, parser or None, crawl_delay or None). A None parser is a
-# positive cache of "asked, nothing to obey" — without it a site with no robots.txt would be
-# re-asked on every single fetch.
-_ROBOTS: Dict[str, Tuple[float, Optional[RobotFileParser], Optional[float]]] = {}
+# host -> (expires_at_monotonic, parser or None). A None parser is a positive cache of "asked,
+# nothing to obey" — without it a site with no robots.txt would be re-asked on every single fetch.
+# The Crawl-delay is NOT cached beside it: it depends on the agent asking, and lanes with different
+# agents share this cache, so it is read from the parser for each caller (`_crawl_delay`).
+_ROBOTS: Dict[str, Tuple[float, Optional[RobotFileParser]]] = {}
 # host -> the future of the fetch currently in flight, plus the loop those futures belong to.
 # Cleared whenever the running loop changes; see the note in _load_robots.
 _ROBOTS_INFLIGHT: Dict[str, "asyncio.Future[None]"] = {}
@@ -191,8 +192,56 @@ def reset_for_tests() -> None:
     _ROBOTS_INFLIGHT_LOOP = None
 
 
+def _robots_token(user_agent: str) -> str:
+    """The name robots.txt groups are matched on for a request carrying `user_agent` (its full
+    User-Agent). Asking `RobotFileParser` with the full string matches as "Mozilla"."""
+    return crawl_identity.robots_product_token(user_agent)
+
+
+def _product_token_agent_lines(lines: Iterable[str]) -> List[str]:
+    """`User-agent:` values cut to their product token (the text before the first "/").
+
+    `RobotFileParser` compares the WHOLE value, so `User-agent: PivotaBot/1.0` or `PivotaBot/*`
+    never matches the token "PivotaBot", while Google strips the version and applies the group.
+    Every other line is passed through untouched, blank lines included (they end a group).
+    """
+    out: List[str] = []
+    for line in lines:
+        field, colon, value = line.split("#", 1)[0].partition(":")
+        if colon and field.strip().lower() == "user-agent":
+            token = value.strip().split("/", 1)[0].strip()
+            if token:
+                line = f"User-agent: {token}"
+        out.append(line)
+    return out
+
+
+def _crawl_delay(parser: Optional[RobotFileParser], user_agent: str) -> Optional[float]:
+    """The `Crawl-delay` the group matching `user_agent`'s product token asks for, else None."""
+    if parser is None:
+        return None
+    try:
+        raw_delay = parser.crawl_delay(_robots_token(user_agent))
+        delay = float(raw_delay) if raw_delay is not None else None
+    except Exception:  # noqa: BLE001 - a malformed Crawl-delay is not a reason to stop
+        return None
+    # NaN would defeat the `Crawl-delay` cap in `await_slot` silently: every comparison against it
+    # is False, so it would slip past the ceiling check and then poison `next_allowed`
+    # (`start + nan` is nan, and `max(now, nan)` is nan forever after) for every later caller on
+    # this host. `inf` deliberately does NOT get this treatment — it is a finite question with an
+    # answer, and the cap refuses it. Today's stdlib parser gates on `isdigit()` so neither value
+    # can actually reach here; this is a guard on a value that is not ours, not a fix for an
+    # observed bug.
+    if delay is not None and math.isnan(delay):
+        return None
+    return delay
+
+
 async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFileParser], Optional[float]]:
-    """Fetch + parse robots.txt for `host`, TTL-cached.
+    """Fetch + parse robots.txt for `host`, TTL-cached; the parser and `user_agent`'s Crawl-delay.
+
+    `user_agent` is the FULL User-Agent: the robots fetch sends it, and groups are matched on its
+    product token (`_robots_token`).
 
     SINGLE-FLIGHTED, and it has to be. "Two concurrent first-callers may both fetch" was the
     original reasoning and it was wrong at the shape that matters: the audit routes fan out with
@@ -214,7 +263,7 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
     now = time.monotonic()
     cached = _ROBOTS.get(host)
     if cached and cached[0] > now:
-        return cached[1], cached[2]
+        return cached[1], _crawl_delay(cached[1], user_agent)
 
     loop = asyncio.get_running_loop()
     if _ROBOTS_INFLIGHT_LOOP is not loop:
@@ -231,7 +280,7 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
             pass
         again = _ROBOTS.get(host)
         if again:
-            return again[1], again[2]
+            return again[1], _crawl_delay(again[1], user_agent)
         return None, None
 
     leader = loop.create_future()
@@ -239,7 +288,6 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
 
     ttl = _f("CRAWL_ROBOTS_TTL_SECONDS", _ROBOTS_TTL_DEFAULT)
     parser: Optional[RobotFileParser] = None
-    delay: Optional[float] = None
     cancelled = False
     try:
         # THE ROBOTS FETCH IS AN ORIGIN REQUEST TOO, and a new host's first: with a run's global
@@ -281,22 +329,7 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
             parser = RobotFileParser()
             # Size-capped for the same reason `MAX_BODY_BYTES` caps the page fetch: an unbounded
             # `resp.text` here is memory an unauthenticated caller can ask a third party to spend.
-            parser.parse(resp.text[:_MAX_ROBOTS_BYTES].splitlines())
-            try:
-                raw_delay = parser.crawl_delay(user_agent)
-                delay = float(raw_delay) if raw_delay is not None else None
-                # NaN would defeat the `Crawl-delay` cap in `await_slot` silently: every
-                # comparison against it is False, so it would slip past the ceiling check and
-                # then poison `next_allowed` (`start + nan` is nan, and `max(now, nan)` is nan
-                # forever after) for every later caller on this host. `inf` deliberately does
-                # NOT get this treatment — it is a finite question with an answer, and the cap
-                # refuses it. Today's stdlib parser gates on `isdigit()` so neither value can
-                # actually reach here; this is a guard on a value that is not ours, not a fix
-                # for an observed bug.
-                if delay is not None and math.isnan(delay):
-                    delay = None
-            except Exception:  # noqa: BLE001 - a malformed Crawl-delay is not a reason to stop
-                delay = None
+            parser.parse(_product_token_agent_lines(resp.text[:_MAX_ROBOTS_BYTES].splitlines()))
         # Any non-200 (404 = no robots, 5xx = could not ask) caches as "nothing to obey".
     except crawl_global_pacer.GlobalPaceStopped:
         # NOT "robots unavailable": nothing was asked, so nothing may be cached for a TTL. Handled
@@ -320,15 +353,18 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
         # only part skipped on cancellation — the release is not.
         if not cancelled:
             _bounded(_ROBOTS)
-            _ROBOTS[host] = (now + ttl, parser, delay)
+            _ROBOTS[host] = (now + ttl, parser)
         if not leader.done():
             leader.set_result(None)
         _ROBOTS_INFLIGHT.pop(host, None)
-    return parser, delay
+    return parser, _crawl_delay(parser, user_agent)
 
 
 async def robots_allows(url: str, *, user_agent: str) -> bool:
-    """Is `url` — the FULL path, not the site root — crawlable for `user_agent`?"""
+    """Is `url` — the FULL path, not the site root — crawlable for `user_agent`?
+
+    `user_agent` is the request's full User-Agent; the group is chosen by its product token.
+    """
     if not _robots_enabled():
         return True
     host = host_of(url)
@@ -340,7 +376,7 @@ async def robots_allows(url: str, *, user_agent: str) -> bool:
     try:
         # The full URL, so a `Disallow: /products/` is actually consulted for a product page.
         # The old helper asked about `base + "/"` and therefore never saw path rules at all.
-        return bool(parser.can_fetch(user_agent, url))
+        return bool(parser.can_fetch(_robots_token(user_agent), url))
     except Exception:  # noqa: BLE001
         return True
 

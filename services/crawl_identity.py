@@ -85,6 +85,27 @@ _SIGNED_HEADERS = ("signature", "signature-input", "signature-agent")
 #: construction. A request that goes out unsigned (flag off, no key, fail-open, the sweep's proxy
 #: vantage) keeps whatever User-Agent its lane set.
 DECLARED_USER_AGENT = "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+#: `(compatible; NAME/...` -- the convention a crawler's full User-Agent names itself by.
+_COMPATIBLE_PRODUCT_RE = re.compile(r"\(compatible;\s*([^\s/;()]+)")
+
+
+def robots_product_token(user_agent: str) -> str:
+    """The product token robots.txt groups address a crawler by, from its full User-Agent.
+
+    Python's `RobotFileParser` keeps only the text before the first "/" of the agent it is asked
+    about, so asking with the whole declared string matches as "Mozilla" -- and a
+    `User-agent: PivotaBot` group (its Disallow lines and its Crawl-delay) is never applied; only
+    `*` groups are. The name inside `(compatible; NAME/...)` when there is one, else the text
+    before the first "/" (what the parser itself would take).
+    """
+    text = str(user_agent or "").strip()
+    named = _COMPATIBLE_PRODUCT_RE.search(text)
+    return named.group(1) if named else text.split("/", 1)[0].strip()
+
+
+#: The token robots.txt groups name this crawler by, derived from DECLARED_USER_AGENT so the two
+#: cannot drift apart.
+ROBOTS_PRODUCT_TOKEN = robots_product_token(DECLARED_USER_AGENT)
 #: An https ORIGIN and nothing else: the verifier fetches DIRECTORY_PATH from it, so a path, query,
 #: userinfo or a character an sf-string would have to escape can only make that fetch go wrong.
 _ORIGIN_RE = re.compile(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?")
@@ -438,7 +459,10 @@ def verify_directory(body: bytes, headers: Dict[str, str], *, authority: str, no
 def robots_user_agent(lane_user_agent: str) -> str:
     """The User-Agent robots.txt and Crawl-delay must be evaluated for: the one the request will
     actually carry. While signing, that is DECLARED_USER_AGENT (SigningTransport sets it), whatever a
-    lane's own string or an EXTERNAL_OFFER_USER_AGENT override says; otherwise the lane's own."""
+    lane's own string or an EXTERNAL_OFFER_USER_AGENT override says; otherwise the lane's own.
+
+    The FULL User-Agent, which the robots.txt fetch also sends as its header. `crawl_politeness`
+    matches groups on `robots_product_token` of it, not on this string."""
     return DECLARED_USER_AGENT if status() == "signed" else lane_user_agent
 
 

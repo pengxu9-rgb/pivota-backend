@@ -178,7 +178,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
-from services.crawl_identity import DECLARED_USER_AGENT
+from services.crawl_identity import DECLARED_USER_AGENT, ROBOTS_PRODUCT_TOKEN
 
 FLAG = "MERCHANT_PROTOCOL_PROFILE_SWEEP_ENABLED"
 
@@ -209,8 +209,7 @@ MAX_ROBOTS_RULES = 5000
 USER_AGENT = DECLARED_USER_AGENT
 # The product token robots.txt groups are matched on: the name inside the declared User-Agent. The
 # whole User-Agent starts with "Mozilla", which is not a name any robots.txt addresses this crawler by.
-_ROBOTS_TOKEN_MATCH = re.search(r"compatible;\s*([A-Za-z][A-Za-z0-9_-]*)/", USER_AGENT)
-ROBOTS_TOKEN = _ROBOTS_TOKEN_MATCH.group(1) if _ROBOTS_TOKEN_MATCH else USER_AGENT
+ROBOTS_TOKEN = ROBOTS_PRODUCT_TOKEN
 # `Accept-Encoding: identity`: the body cap is then a cap on the bytes that arrive, and a small
 # compressed body cannot expand past it. A server that compresses anyway is recorded, not decoded.
 _HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "identity"}

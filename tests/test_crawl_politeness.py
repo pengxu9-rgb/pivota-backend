@@ -127,11 +127,17 @@ def test_a_disallowed_path_is_refused_even_though_the_root_is_allowed(
 def test_a_disallow_aimed_at_our_agent_blocks_even_when_the_wildcard_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """With the agent every caller really passes -- the full declared User-Agent, not the literal
+    token, which hid that the full string matched as "Mozilla" and never reached this group."""
+    from services import crawl_identity
+
     _serve_robots(monkeypatch, {
         "brand.com": "User-agent: *\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /products/\n",
     })
+    real_agent = crawl_identity.robots_user_agent(crawl_identity.DECLARED_USER_AGENT)
+    assert real_agent == crawl_identity.DECLARED_USER_AGENT
     assert asyncio.run(
-        cp.robots_allows("https://brand.com/products/x", user_agent="PivotaBot")
+        cp.robots_allows("https://brand.com/products/x", user_agent=real_agent)
     ) is False
     # ...and a different crawler is unaffected, proving the block is agent-scoped, not blanket.
     cp.reset_for_tests()
