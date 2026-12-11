@@ -1,0 +1,172 @@
+"""The `door_live` variant proof: the merchant's own UCP door, read by the gateway at create time.
+
+WHAT IT IS. On the A2A cart-link create, a MIRRORED product's chosen variant is bought only when something proves
+it (routes/agent_commerce_reap.py `_load_cart_link_item`, mirror branch). Until now that was only the storefront
+proof stored on the product's seed (services/shopify_variant_identity.py, at most 7 days old). The gateway's
+`start_purchase` can now ask the store's own UCP door about that ONE variant, moments before the create
+(PIVOTA-Agent src/services/startPurchaseDoorRead.js), and post what the store said as `door_read`. This module
+decides what that read proves. It is the backend's rule; the gateway decides nothing.
+
+DARK. `A2A_DOOR_LIVE_PROOF_ENABLED` (read per call; default OFF). Off, a `door_read` in the body is ignored entirely
+(never parsed): the create decides exactly as it did before this module existed.
+
+THE RULE, when on and a `door_read` is present (the gateway sends one only when the store ANSWERED):
+  * it must be a well-formed read of THIS purchase -- the lookup source; the host the order goes to (one `www.`
+    fold, no subdomain or lookalike); the buyer's market; the chosen variant, exactly; read within the last
+    `DOOR_READ_MAX_AGE_S` seconds and not in the future beyond `DOOR_READ_FUTURE_SKEW_S` -- or it is REFUSED
+    (`row_variant_unverified`). A read we cannot trust is never quietly replaced by the stored proof: it is a
+    gateway or clock fault, and the purchase fails closed.
+  * `not_found` (the store says it has no such variant): REFUSED, `row_variant_unverified`. A live negative wins over
+    any stored proof.
+  * `found` and not available: REFUSED, `row_variant_unverified`.
+  * `found` for a product whose store handle is not the seed's own product page handle (the product we sell), or a
+    seed with no readable product page: REFUSED, `row_variant_unverified`. A store answers any variant number it
+    has, whichever product it belongs to; availability alone is not this product.
+  * `found` in a currency other than the market's: REFUSED, `row_currency_mismatch`.
+  * otherwise PROVEN: the variant is bought as itself, at OUR stored offer price, which must EQUAL the store's
+    price (checked by the caller after pricing: else `row_price_stale`; never repriced).
+  * NO `door_read` (the store said nothing: no door, a 429, a timeout...): this module is not asked, and the stored
+    7-day proof decides, as before.
+"""
+from __future__ import annotations
+
+import os
+import re
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping, NamedTuple, Optional
+from urllib.parse import unquote
+
+from services import reap_agentic_purchase as svc
+from services.curated_brand_feed import _same_storefront_host
+from services.shopify_variant_identity import product_js_url
+
+A2A_DOOR_LIVE_PROOF_ENABLED_ENV = "A2A_DOOR_LIVE_PROOF_ENABLED"
+_TRUTHY = frozenset({"1", "true", "on", "yes"})
+
+#: The proof scope a door read proves (beside shopify_variant_identity's sole / named).
+CART_PROOF_SCOPE_DOOR_LIVE = "door_live"
+#: The one source this module reads (the gateway's lookup_catalog read).
+DOOR_READ_SOURCE = "ucp_lookup_catalog"
+#: How old a door read may be. The gateway reads it immediately before the create; minutes are generous.
+DOOR_READ_MAX_AGE_S = 300
+#: How far in the future a read may claim to be (the two services' clocks).
+DOOR_READ_FUTURE_SKEW_S = 60
+
+_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+_VARIANT = re.compile(r"^[0-9]{6,20}$")
+_MARKET = re.compile(r"^[A-Z]{2}$")
+_CURRENCY = re.compile(r"^[A-Z]{3}$")
+_ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+_JS_HANDLE = re.compile(r"/products/([^/]+)\.js$")
+
+
+def enabled() -> bool:
+    """Is the door_live proof on? Read now; default OFF."""
+    return (os.getenv(A2A_DOOR_LIVE_PROOF_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+class DoorLiveProof(NamedTuple):
+    variant_id: str
+    #: The store's own price for the variant, in minor units of `currency` (the market's).
+    price_minor: int
+    currency: str
+
+
+def normalize_handle(raw: Any) -> Optional[str]:
+    """A Shopify product handle in the gateway's one comparison form (PIVOTA-Agent ucpLiveOfferRead.js
+    `normalizeProductHandle`): percent-decoded, NFC, lower case; letters, marks and digits of any script, `-`, `_`,
+    starting with a letter or digit. Anything else is None."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        h = unquote(raw.strip(), errors="strict")
+    except UnicodeDecodeError:
+        return None
+    h = unicodedata.normalize("NFC", h).lower()
+    if not h:
+        return None
+    for i, ch in enumerate(h):
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N"):
+            continue
+        if i > 0 and (cat[0] == "M" or ch in "-_"):
+            continue
+        return None
+    return h
+
+
+def seed_product_handle(seed: Mapping[str, Any]) -> Optional[str]:
+    """The handle of the seed's own product page (`canonical_url`, else `destination_url`: the page its stored
+    proofs were read from), or None."""
+    url = seed.get("canonical_url") or seed.get("destination_url")
+    js = product_js_url(str(url)) if url else None
+    m = _JS_HANDLE.search(js or "")
+    return normalize_handle(m.group(1)) if m else None
+
+
+def _refuse(reason: str) -> svc.PurchaseRefused:
+    return svc.PurchaseRefused("row_variant_unverified", f"door read: {reason}")
+
+
+def _read_at(raw: Any, now: datetime) -> bool:
+    if not isinstance(raw, str) or not _ISO_UTC.match(raw):
+        return False
+    try:
+        at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        return False
+    return now - timedelta(seconds=DOOR_READ_MAX_AGE_S) <= at <= now + timedelta(seconds=DOOR_READ_FUTURE_SKEW_S)
+
+
+def prove(
+    door_read: Any, *, merchant_host: str, seed: Mapping[str, Any], seed_host: Optional[str], variant_id: Optional[str],
+    market_country: str, market_currency: str, now: Optional[datetime] = None,
+) -> DoorLiveProof:
+    """What `door_read` proves about the chosen variant: a DoorLiveProof, or PurchaseRefused (see the module rule).
+
+    `merchant_host` is the host the order goes to (as posted); `seed` the product's seed row and `seed_host` its
+    storefront host (None when the seed is not this store's: `_seed_storefront_host`); `variant_id` the chosen
+    sku's numeric Shopify variant; `market_currency` the market's currency.
+    """
+    current = now or datetime.now(timezone.utc)
+    if not isinstance(door_read, Mapping):
+        raise _refuse("not an object")
+    if door_read.get("source") != DOOR_READ_SOURCE:
+        raise _refuse("unknown source")
+    host = door_read.get("host")
+    if not isinstance(host, str) or not _HOST.match(host) or not _same_storefront_host(merchant_host, host):
+        raise _refuse("another host")
+    market = door_read.get("market")
+    if not isinstance(market, str) or not _MARKET.match(market) or market != str(market_country or "").upper():
+        raise _refuse("another market")
+    read_variant = door_read.get("variant_id")
+    if (not isinstance(read_variant, str) or not _VARIANT.match(read_variant)
+            or not variant_id or read_variant != str(variant_id)):
+        raise _refuse("another variant")
+    if not _read_at(door_read.get("read_at"), current):
+        raise _refuse("not fresh")
+    outcome = door_read.get("outcome")
+    if outcome == "not_found":
+        raise _refuse("the store has no such variant")
+    if outcome != "found":
+        raise _refuse("unknown outcome")
+    available = door_read.get("available")
+    if type(available) is not bool:
+        raise _refuse("no availability")
+    if available is not True:
+        raise _refuse("the store has it unavailable")
+    # THE PRODUCT BINDING: the store's product for this variant is the product we sell (the seed's own page).
+    read_handle = door_read.get("product_handle")
+    own = seed_product_handle(seed) if seed_host else None
+    if not own or normalize_handle(read_handle) != own or read_handle != own:
+        raise _refuse("another product")
+    price = door_read.get("price_minor")
+    currency = door_read.get("currency")
+    if type(price) is not int or price <= 0 or not isinstance(currency, str) or not _CURRENCY.match(currency):
+        raise _refuse("no price")
+    if currency != str(market_currency or "").upper():
+        raise svc.PurchaseRefused("row_currency_mismatch", "door read: the store prices in another currency")
+    return DoorLiveProof(read_variant, price, currency)

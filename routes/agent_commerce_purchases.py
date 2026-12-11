@@ -51,6 +51,7 @@ from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from services import a2a_door_live_proof as door_live_proof
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink
 from services.payment_orchestration import a2a_markets
@@ -243,6 +244,12 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
 
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
+    #: The gateway's live read of the chosen variant at the store's own UCP door (services/a2a_door_live_proof.py).
+    #: Read ONLY while A2A_DOOR_LIVE_PROOF_ENABLED is on, on an A2A cart-link create that names `variant_id`, and
+    #: checked there field by field. `Any` on purpose: while the flag is off ANY body parses exactly as before (an
+    #: unparsed extra of any JSON type was already ignored). NOT in the idempotency fingerprint (`_request_hash`
+    #: names its fields): a retry carrying a newer read is the same purchase and replays it.
+    door_read: Any = None
 
 
 class _LostKeyRace(Exception):
@@ -564,9 +571,13 @@ async def _open_a2a_purchase(
             merchant_domain=merchant_host, product_key=product_key,
             variant_id=req.variant_id, market_country=market_country)
     reap_routes._refuse_named_placeholder(variant_key, product_key)
+    # The store's live read, only while its flag is on and the buyer named the variant. Off, the call is exactly
+    # the call it was before the read existed (no new argument at all).
+    door = ({"door_read": req.door_read}
+            if req.door_read is not None and req.variant_id is not None and door_live_proof.enabled() else {})
     facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
         merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key, market_country=market_country,
-        market_currency=a2a_markets.currency_for(market_country))
+        market_currency=a2a_markets.currency_for(market_country), **door)
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
