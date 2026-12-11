@@ -857,3 +857,82 @@ def test_the_callers_whole_url_stays_printable_ascii():
     with pytest.raises(svc.PurchaseRefused) as refused:
         merchant_item.normalize_product_url(URL + "?ref=caf\u00e9", DOMAIN)
     assert refused.value.reason == "invalid_request"
+
+
+# ── the store's host, spelled either way: the product read folds ONE `www.` ───────────────────────────
+#
+# The cart-link product read (`_CART_PRODUCT_SQL`) matched `lower(source_domain)` to the POSTed host EXACTLY, so a mirror
+# row that keeps its seed's spelling (`<store>`) was `row_not_found` for a door that POSTs the storefront's (`www.<store>`),
+# and the other way round, while every other read on the lane (Tier B, the seed, the seller id) already folded `www.`.
+# Each case runs through the real reads on all three doors: prepare, the Reap create and the A2A door. The A2A door is
+# stopped by a 1-cent cap AFTER its catalog load (`amount_over_limit`), so reaching that answer is the proof the load
+# found the row; the refusals are `row_not_found` on every door.
+
+WWW = "www." + DOMAIN
+
+
+async def spell_store(*, product, door):
+    """The fixture's store with the product row's `source_domain` spelled `product` and the seed (its domain, page and
+    storefront proof) spelled `door`, the host the door POSTs, as the mirror and the door spell them in production."""
+    await database.execute("UPDATE catalog_products SET source_domain = :d WHERE product_key = :pk",
+                           {"d": product, "pk": PRODUCT})
+    if door != DOMAIN:
+        await database.execute(
+            "UPDATE external_product_seeds SET domain = :door, destination_url = replace(destination_url, :old, :new), "
+            "seed_data = replace(seed_data, :old, :new) WHERE id = :id",
+            {"door": door, "old": f"https://{DOMAIN}/", "new": f"https://{door}/", "id": SEED})
+
+
+async def a2a_door(client, monkeypatch, request):
+    from services.payment_orchestration import router as rail_router
+
+    monkeypatch.setenv("PAYMENT_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LEDGER_ENABLED", "1")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:1")  # refused only AFTER the catalog load
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **kwargs: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail"))
+    return await client.post(DOOR, json=request)
+
+
+@pytest.mark.parametrize("product,door", [(DOMAIN, WWW), (WWW, DOMAIN), (WWW.upper(), DOMAIN)],
+                         ids=["bare-row-www-door", "www-row-bare-door", "upper-www-row-bare-door"])
+async def test_a_row_spelled_the_other_way_from_the_door_is_the_same_store(client, monkeypatch, door_mounted,
+                                                                           product, door):
+    await seed(monkeypatch)
+    await spell_store(product=product, door=door)
+    prepared = await client.post(BASE, json=body(merchant_domain=door))
+    assert prepared.status_code == 200, prepared.text
+    witness = prepared.json()["selection"]
+    assert witness["merchant_domain"] == door and witness["product_key"] == PRODUCT
+
+    a2a = await a2a_door(client, monkeypatch, create_body(witness, "host-a2a", by="variant_id"))
+    assert error(a2a) == "amount_over_limit", a2a.text
+
+    created = await client.post(CREATE, json=create_body(witness, "host-reap", by="variant_id"))
+    assert created.status_code == 202, created.text
+    row = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchases"))
+    assert row["product_key"] == PRODUCT
+    # The link and its proof keep the host the door OBSERVED: only the product match is folded.
+    assert str(row["cart_url"]).startswith(f"https://{door}/cart/{VARIANT}:1?"), row["cart_url"]
+
+
+@pytest.mark.parametrize("product", ["uk." + DOMAIN, "www2." + DOMAIN, "not" + DOMAIN, DOMAIN + ".invalid",
+                                     "www." + WWW, None],
+                         ids=["subdomain", "www2", "look-alike", "longer-host", "two-www", "null"])
+async def test_another_host_on_the_row_is_still_row_not_found_on_every_door(client, monkeypatch, door_mounted, product):
+    await seed(monkeypatch)
+    await spell_store(product=product, door=WWW)
+    request = body(merchant_domain=WWW)
+    prepared = await client.post(BASE, json=request)
+    assert prepared.status_code == 409 and error(prepared) == "row_not_found", prepared.text
+    # The witness the same store gives once its row is spelled right: the creates are refused at the product read.
+    await database.execute("UPDATE catalog_products SET source_domain = :d WHERE product_key = :pk",
+                           {"d": DOMAIN, "pk": PRODUCT})
+    witness = (await client.post(BASE, json=request)).json()["selection"]
+    await database.execute("UPDATE catalog_products SET source_domain = :d WHERE product_key = :pk",
+                           {"d": product, "pk": PRODUCT})
+    a2a = await a2a_door(client, monkeypatch, create_body(witness, "other-host-a2a", by="variant_id"))
+    assert error(a2a) == "row_not_found", a2a.text
+    created = await client.post(CREATE, json=create_body(witness, "other-host-reap", by="variant_id"))
+    assert error(created) == "row_not_found", created.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
