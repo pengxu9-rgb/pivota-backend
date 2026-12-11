@@ -567,9 +567,14 @@ async def _apply_answer(row: Dict[str, Any], worker_id: str, answer: CheckoutVie
 async def _settle(row: Dict[str, Any], worker_id: str, outcome: Outcome, *, failed: bool = False,
                   **fields: Any) -> Outcome:
     try:
-        written = await ledger.transition_as_holder(
-            row["id"], worker_id, from_states=["completing"], to_state="failed" if failed else "completed",
-            last_error_code=outcome.code if failed else None, **fields)
+        # Two literal targets, not one computed: tests/test_terminal_write_dispatch_invariant reads every ending write.
+        if failed:
+            written = await ledger.transition_as_holder(
+                row["id"], worker_id, from_states=["completing"], to_state="failed", last_error_code=outcome.code,
+                **fields)
+        else:
+            written = await ledger.transition_as_holder(
+                row["id"], worker_id, from_states=["completing"], to_state="completed", **fields)
     except Exception as err:  # noqa: BLE001
         logger.error("shop_pay_complete: settle write failed purchase=%s error_type=%s", row["id"],
                      type(err).__name__)
