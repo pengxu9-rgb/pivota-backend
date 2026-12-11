@@ -7,8 +7,11 @@ group naming this crawler (Disallow or Crawl-delay) was never applied, only `*` 
 the parser compares a group's WHOLE `User-agent:` value, so `PivotaAgent/1.0` never matched the
 token either, where Google strips the version and applies the group.
 
+Groups are now read by `services.robots_rules` (shared with the census job): names compared exactly,
+groups of one name merged, the longest matching rule wins.
+
 The crawler was named PivotaBot before it was PivotaAgent, and groups sites wrote for that name
-still bind it. The rule (`crawl_politeness._binding_tokens`): every group naming PivotaAgent or
+still bind it. The rule (`services.robots_rules`, shared with the census job): every group naming PivotaAgent or
 PivotaBot must allow a path; the `*` group decides only when neither is named; Crawl-delay is the
 largest any binding group asks for.
 
@@ -26,6 +29,7 @@ import pytest
 
 from services import crawl_identity as ci
 from services import crawl_politeness as cp
+from services import robots_rules
 
 #: What `jobs/reap_cart_proof_refresh.py`, `jobs/enrichment_cart_variant_proof.py` and
 #: `services/external_offers_service.py` hand to `crawl_politeness` today.
@@ -273,9 +277,141 @@ def test_the_robots_fetch_still_sends_the_full_user_agent(monkeypatch: pytest.Mo
     assert fetched == [("https://shop.example/robots.txt", ci.DECLARED_USER_AGENT)]
 
 
-def test_only_user_agent_values_are_cut_to_their_token() -> None:
-    lines = ["User-agent: PivotaAgent/1.0 # ours", "", "user-agent:Other/*", "User-agent: *",
-             "Disallow: /a/b/c", "Allow: /x/1.0", "Sitemap: https://shop.example/s.xml"]
-    assert cp._product_token_agent_lines(lines) == [
-        "User-agent: PivotaAgent", "", "User-agent: Other", "User-agent: *",
-        "Disallow: /a/b/c", "Allow: /x/1.0", "Sitemap: https://shop.example/s.xml"]
+def test_user_agent_values_are_cut_to_their_token_and_compared_exactly() -> None:
+    text = ("User-agent: PivotaAgent/1.0 # ours\n\nuser-agent:Other/*\nUser-agent: *\n"
+            "Disallow: /a/b/c\nAllow: /x/1.0\nSitemap: https://shop.example/s.xml\n")
+    got = robots_rules.parse(text, ci.ROBOTS_PRODUCT_TOKENS)
+    # blank lines do not end a group: the three agent lines are one group, and its rules are each name's
+    assert got.named == {"pivotaagent", "*"}
+    assert got.rules["pivotaagent"] == got.rules["*"] == [(False, "/a/b/c"), (True, "/x/1.0")]
+    assert robots_rules.agent_name("PivotaBot/*") == "pivotabot"
+
+
+# --- the review's cases: merged groups, groups of several names, exact names, longest match ---
+
+@pytest.mark.parametrize("first, second", [
+    ("PivotaAgent", "PivotaAgent"),
+    ("PivotaBot/1.0", "PivotaBot"),
+    ("pivotaagent", "PivotaAgent/2.0"),
+], ids=["same-name", "versioned-then-bare", "case-and-version"])
+def test_several_groups_for_one_name_are_merged(monkeypatch: pytest.MonkeyPatch, first: str, second: str) -> None:
+    """RFC 9309 2.2.1. The stdlib parser applied only the FIRST group naming us, so a later
+    Disallow for the same name was lost; cutting `/1.0` off made such pairs out of distinct lines."""
+    robots = f"User-agent: {first}\nAllow: /\n\nUser-agent: {second}\nDisallow: /products/\n"
+    assert _allows(monkeypatch, robots) is False
+    assert _allows(monkeypatch, robots, url="https://shop.example/about") is True
+    # with `*` also disallowing, the base parser blocked through `*`; ours must still block
+    assert _allows(monkeypatch, robots + "\nUser-agent: *\nDisallow: /products/\n") is False
+
+
+def test_a_group_naming_pivotabot_and_the_wildcard_binds_us_as_pivotabot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stdlib parser filed a group naming `*` as the default entry only, dropping the PivotaBot
+    name, so a PivotaAgent Allow then lifted a PivotaBot Disallow."""
+    robots = "User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nUser-agent: *\nDisallow: /products/\n"
+    assert _allows(monkeypatch, robots) is False
+    assert _allows(monkeypatch, robots, url="https://shop.example/about") is True
+    assert _allows(monkeypatch, robots, agent=AUDIT_AGENT) is False  # through `*`
+    reversed_names = "User-agent: *\nUser-agent: PivotaBot\nDisallow: /products/\n\nUser-agent: PivotaAgent\nAllow: /\n"
+    assert _allows(monkeypatch, reversed_names) is False
+
+
+@pytest.mark.parametrize("name", ["bot", "Pivota", "Agent", "PivotaAgentX", "PivotaBots", "Mozilla"])
+def test_a_name_that_only_contains_or_is_contained_in_ours_does_not_bind_us(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """The stdlib parser matched by substring: `User-agent: bot` bound every crawler named *bot*."""
+    assert _allows(monkeypatch, f"User-agent: {name}\nDisallow: /\n") is True
+    assert _delay(monkeypatch, f"User-agent: {name}\nCrawl-delay: 9\n") is None
+
+
+@pytest.mark.parametrize("rules, path, allowed", [
+    ("Disallow: /\nAllow: /products/", "/products/x", True),
+    ("Allow: /products/\nDisallow: /", "/products/x", True),
+    ("Disallow: /\nAllow: /products/", "/cart", False),
+    ("Allow: /\nDisallow: /products/", "/products/x", False),
+    ("Disallow: /products/x\nAllow: /products/x", "/products/x", True),
+    ("Disallow: /*?variant=", "/products/x?variant=1", False),
+    ("Disallow: /*?variant=", "/products/x", True),
+    ("Disallow: /*.json$", "/products/x.json", False),
+    ("Disallow: /*.json$", "/products/x.json?y=1", True),
+    ("Disallow: /products/*/reviews", "/products/x/reviews", False),
+], ids=["longer-allow-after", "longer-allow-before", "root-disallow-elsewhere", "longer-disallow",
+        "tie-allow-wins", "star-query", "star-query-miss", "anchored", "anchored-miss-with-query", "star-middle"])
+def test_the_longest_matching_rule_decides_through_robots_allows(
+    monkeypatch: pytest.MonkeyPatch, rules: str, path: str, allowed: bool,
+) -> None:
+    assert _allows(monkeypatch, f"User-agent: PivotaAgent\n{rules}\n", url=f"https://shop.example{path}") is allowed
+
+
+def test_more_rules_than_the_reader_takes_allows_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in the census: reading part of the file could allow what the rest forbids."""
+    assert robots_rules.MAX_RULES == 5000
+    ours = "User-agent: PivotaAgent\n" + "Disallow: /cart\n" * 5000
+    assert _allows(monkeypatch, ours) is True
+    assert _allows(monkeypatch, ours + "Disallow: /checkout\n") is False
+    # another crawler's rules are not read, so they are not counted
+    assert _allows(monkeypatch, "User-agent: otherbot\n" + "Disallow: /\n" * 6000) is True
+
+
+def test_a_disallow_too_large_to_evaluate_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _allows(monkeypatch, "User-agent: PivotaAgent\nDisallow: /" + "x" * 600 + "\n") is False
+
+
+# --- Crawl-delay through the shared reader ---------------------------------------------------
+
+def test_a_named_group_without_a_crawl_delay_drops_the_wildcard_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RFC-correct and intended: the `*` group does not bind us once a group names us."""
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 9\n\nUser-agent: PivotaAgent\nDisallow: /cart\n") is None
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 9\n") == 9.0
+
+
+def test_crawl_delays_of_merged_groups_and_decimal_delays(monkeypatch: pytest.MonkeyPatch) -> None:
+    robots = "User-agent: PivotaAgent\nCrawl-delay: 2.5\n\nUser-agent: PivotaAgent/1.0\nCrawl-delay: 4\n"
+    assert _delay(monkeypatch, robots) == 4.0
+    assert _delay(monkeypatch, "User-agent: PivotaAgent\nCrawl-delay: 2.5\n") == 2.5
+    for junk in ("nan", "inf", "-3", "1e9", "soon"):
+        assert _delay(monkeypatch, f"User-agent: PivotaAgent\nCrawl-delay: {junk}\n") is None, junk
+
+
+@pytest.mark.parametrize("leader, follower, leader_delay, follower_delay", [
+    (AUDIT_AGENT, REAL_AGENT, 3.0, 7.0),
+    (REAL_AGENT, AUDIT_AGENT, 7.0, 3.0),
+], ids=["audit-leads", "ours-leads"])
+def test_a_caller_waiting_on_the_in_flight_fetch_gets_its_own_crawl_delay(
+    monkeypatch: pytest.MonkeyPatch, leader: str, follower: str, leader_delay: float, follower_delay: float,
+) -> None:
+    """The follower path in `_load_robots`: a concurrent first caller adopts the leader's fetch and
+    must still read the delay for ITS agent, not None and not the leader's."""
+    robots = "User-agent: PivotaAgent\nCrawl-delay: 7\n\nUser-agent: *\nCrawl-delay: 3\n"
+    fetched: List[str] = []
+
+    async def go() -> Tuple[Any, Any]:
+        release = asyncio.Event()
+
+        class _Slow:
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_Slow":
+                return self
+
+            async def __aexit__(self, *a: Any) -> None:
+                return None
+
+            async def get(self, url: str) -> httpx.Response:
+                fetched.append(url)
+                await release.wait()
+                return httpx.Response(200, text=robots, request=httpx.Request("GET", url))
+
+        monkeypatch.setattr(cp, "httpx", type("_httpx", (), {"AsyncClient": _Slow}))
+        first = asyncio.create_task(cp._load_robots("shop.example", leader))
+        while not fetched:
+            await asyncio.sleep(0)
+        second = asyncio.create_task(cp._load_robots("shop.example", follower))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not second.done(), "the follower must wait on the leader's fetch"
+        release.set()
+        return await first, await second
+
+    (_, got_leader), (_, got_follower) = asyncio.run(go())
+    assert fetched == ["https://shop.example/robots.txt"]
+    assert (got_leader, got_follower) == (leader_delay, follower_delay)

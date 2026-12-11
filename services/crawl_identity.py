@@ -93,10 +93,10 @@ _COMPATIBLE_PRODUCT_RE = re.compile(r"\(compatible;\s*([^\s/;()]+)")
 def robots_product_token(user_agent: str) -> str:
     """The product token robots.txt groups address a crawler by, from its full User-Agent.
 
-    Python's `RobotFileParser` keeps only the text before the first "/" of the agent it is asked
-    about, so asking with the whole declared string matches as "Mozilla" -- and a group naming
-    this crawler (its Disallow lines and its Crawl-delay) is never applied; only `*` groups are. The name inside `(compatible; NAME/...)` when there is one, else the text
-    before the first "/" (what the parser itself would take).
+    Matching robots.txt with the whole declared string matches it as "Mozilla" (Python's
+    `RobotFileParser` keeps only the text before its first "/"), so a group naming this crawler
+    (its Disallow lines and its Crawl-delay) was never applied; only `*` groups were. The name
+    inside `(compatible; NAME/...)` when there is one, else the text before the first "/".
     """
     text = str(user_agent or "").strip()
     named = _COMPATIBLE_PRODUCT_RE.search(text)

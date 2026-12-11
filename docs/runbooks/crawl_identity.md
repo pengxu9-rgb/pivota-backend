@@ -44,10 +44,13 @@ its product token, `crawl_identity.ROBOTS_PRODUCT_TOKEN`, derived from it. A gro
 old name still binds us (`crawl_identity.LEGACY_ROBOTS_PRODUCT_TOKENS`): every group that names
 PivotaAgent or PivotaBot must allow a path, the `*` group decides only when neither is named, and
 `Crawl-delay` is the largest any of those groups asks for. So a PivotaAgent Allow does NOT lift a
-PivotaBot Disallow. Versioned group names (`PivotaAgent/1.0`, `PivotaBot/*`) match too. The rule is
-`services/crawl_politeness._binding_tokens`, mirrored by the protocol census's `_robots_rules`.
-A registration filed with the old User-Agent no longer describes the signed requests: re-file it
-(step 8 below).
+PivotaBot Disallow. Groups naming one name are merged, names are compared exactly (`User-agent: bot`
+does not bind us) and versioned group names (`PivotaAgent/1.0`, `PivotaBot/*`) match; the longest
+matching rule wins. A group naming us without a `Crawl-delay` means no delay from robots.txt, even if
+`*` has one, and a delay above `CRAWL_MAX_ROBOTS_DELAY_SECONDS` skips the host. One reader,
+`services/robots_rules.py`, serves both `crawl_politeness` and the protocol census.
+A registration filed with the old name or User-Agent no longer describes the signed requests:
+re-file it (step 8 below).
 
 **Tier B and the purchasability sweep: wired, but do NOT turn the flag on for them yet.** Two open
 questions (review of #2532, 2026-10-08):
@@ -152,6 +155,8 @@ the directory check passes, try `dictionary` on one job before concluding anythi
      ```
    - The cart-proof run report carries `web_bot_auth: signed | off | unsigned_<reason>`.
 8. File https://forms.gle/V88RD31uAVirqE4e9 with:
+   - the bot name: `PivotaAgent` (a registration filed before the rename says PivotaBot: re-file it,
+     bot name and User-Agent both);
    - the directory URL;
    - the User-Agent: `Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)` (every signed
      request carries it, and robots.txt is evaluated for it, whatever `EXTERNAL_OFFER_USER_AGENT` says);
