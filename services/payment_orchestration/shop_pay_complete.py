@@ -150,9 +150,13 @@ def _codes(message: str) -> Tuple[str, ...]:
 
 async def _post(
     merchant_domain: str, tool: str, arguments: Dict[str, Any], *, bearer: str,
-    idempotency_key: Optional[str] = None, _complete: Any = None,
+    idempotency_key: Optional[str] = None, _complete: Any = None, answered: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """One call to the store's pinned UCP door with the buyer's token. PRIVATE: every caller is in this module."""
+    """One call to the store's pinned UCP door with the buyer's token. PRIVATE: every caller is in this module.
+
+    A read or a create may take ONE apex<->www hop. `complete_checkout` NEVER follows a redirect (a second POST with the
+    same key and token is a second complete as far as anyone can prove): it is sent to the host that answered the
+    sender's fresh read (`answered`, appended with the host that gave each answer), and any 3xx is outcome-unknown."""
     if tool not in _TOOLS:
         raise StoreCallError("tool_not_allowed")
     if tool == "complete_checkout" and _complete is not _COMPLETE_PASS:
@@ -189,11 +193,12 @@ async def _post(
             url = f"https://{domain}{ucp_transport._MCP_PATH}"
             resp = await ucp_transport._read_bounded(client, "POST", url, content=body_bytes,
                                                      headers=headers_for(url))
-            if resp.status_code in ucp_transport._HOP_STATUSES:
+            if resp.status_code in ucp_transport._HOP_STATUSES and tool != "complete_checkout":
                 sibling = ucp_transport._sibling_host(domain, resp.headers.get("location", ""))
                 if not (sibling and validate_merchant_domain(sibling) == sibling and await _public(sibling)):
                     raise StoreCallError(f"http_{resp.status_code}")
                 url = f"https://{sibling}{ucp_transport._MCP_PATH}"
+                domain = sibling
                 resp = await ucp_transport._read_bounded(client, "POST", url, content=body_bytes,
                                                          headers=headers_for(url))
     except StoreCallError:
@@ -205,6 +210,8 @@ async def _post(
         raise StoreCallError("unreadable")
     if resp.status_code >= 300:
         raise StoreCallError(f"http_{resp.status_code}")
+    if answered is not None:
+        answered.append(domain)
     try:
         rpc = resp.json()
     except Exception:  # noqa: BLE001
@@ -238,8 +245,9 @@ async def create_checkout(row: Dict[str, Any], *, bearer: str) -> Dict[str, Any]
                        idempotency_key=ledger.create_idempotency_key(row["id"]))
 
 
-async def get_checkout(row: Dict[str, Any], *, bearer: str) -> Dict[str, Any]:
-    return await _post(row["merchant_domain"], "get_checkout", {"id": str(row["store_checkout_id"])}, bearer=bearer)
+async def get_checkout(row: Dict[str, Any], *, bearer: str, answered: Optional[List[str]] = None) -> Dict[str, Any]:
+    return await _post(row["merchant_domain"], "get_checkout", {"id": str(row["store_checkout_id"])}, bearer=bearer,
+                       answered=answered)
 
 
 # ── reading a checkout ───────────────────────────────────────────────────────────────────────
@@ -287,7 +295,7 @@ def _text(value: Any, pattern: "re.Pattern[str]" = _ID_RE) -> Optional[str]:
 
 
 def _totals(payload: Dict[str, Any]) -> Dict[str, Optional[int]]:
-    """UCP `totals[]`: `{type, amount}` in minor units (live cosrx, 2026-07-13). A type listed twice is unreadable."""
+    """UCP `totals[]`: `{type, amount}` in minor units (as live stores answer). A type listed twice is unreadable."""
     seen: Dict[str, List[Optional[int]]] = {}
     rows = payload.get("totals")
     for entry in rows if isinstance(rows, list) else []:
@@ -427,8 +435,11 @@ def payable_refusal(view: CheckoutView, row: Dict[str, Any]) -> Optional[str]:
 
 def _buyer_step_url(url: Optional[str], merchant_domain: str) -> Optional[str]:
     """An escalation page the buyer may be sent to: https, no credentials or port, on the store's host, its www
-    sibling, or shop.app."""
-    if not isinstance(url, str) or len(url) > 2048:
+    sibling, or shop.app. FIRST the ledger's own rule (a literal lower-case `https://`, no whitespace or NUL, at most
+    2048 characters): a URL this passes is one the ledger stores, so a vetted URL never fails the write it goes to."""
+    try:
+        ledger._require_https_url(url, "url", required=True)
+    except ValueError:
         return None
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -461,6 +472,18 @@ async def _send_complete(merchant_domain: str, checkout_id: str, instrument: Ins
                        idempotency_key=idempotency_key, _complete=_COMPLETE_PASS)
 
 
+#: How old a buyer's Pay tap may be when the complete is sent: the ledger's own limit, which its begin enforces.
+PAY_TAP_MAX_AGE_SECONDS = ledger.PAY_TAP_MAX_AGE_SECONDS
+
+
+def _tap_is_fresh(row: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    tapped = row.get("pay_confirmed_at")
+    if not isinstance(tapped, datetime):
+        return False
+    tapped = tapped if tapped.tzinfo else tapped.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) - tapped < timedelta(seconds=PAY_TAP_MAX_AGE_SECONDS)
+
+
 def _gate_refusal(row: Dict[str, Any], worker_id: str) -> Optional[str]:
     if not sender_enabled():
         return "complete_sender_off"
@@ -473,6 +496,8 @@ def _gate_refusal(row: Dict[str, Any], worker_id: str) -> Optional[str]:
             and row.get("pay_confirmed_at") and row.get("pay_checkout_fingerprint")
             and row.get("complete_started_at") is None):
         return "not_ready_to_complete"
+    if not _tap_is_fresh(row):
+        return "pay_tap_stale"
     if row.get("market") not in router.shop_pay_markets():
         return "market_unsupported"
     if str(row.get("agent_id") or "") not in router.shop_pay_pilot_agents():
@@ -492,10 +517,13 @@ async def complete_once(row: Dict[str, Any], worker_id: str) -> Outcome:
     token = shop_pay_login.open_buyer_token(row)
     if token is None:
         return Outcome("buyer_token_gone")
+    door: List[str] = []
     try:
-        fresh = read_checkout(await get_checkout(row, bearer=token))
+        fresh = read_checkout(await get_checkout(row, bearer=token, answered=door))
     except StoreCallError as err:
         return Outcome(f"pre_complete_read_{err.reason}"[:64], retry_seconds=30)
+    if len(door) != 1:
+        return Outcome("pre_complete_read_unreadable", retry_seconds=30)
     fp = fingerprint(fresh)
     # payable_refusal holds the cap (set: the gate above), the status, the lines, the market and the instrument rule.
     if (fresh.checkout_id != row["store_checkout_id"] or payable_refusal(fresh, row) is not None
@@ -503,13 +531,15 @@ async def complete_once(row: Dict[str, Any], worker_id: str) -> Outcome:
             or fresh.currency != row.get("pay_currency") or fresh.instrument is None
             or fresh.instrument.label != row.get("pay_instrument_label")):
         return Outcome("checkout_changed", retry_seconds=30)
-    begun = await ledger.begin_complete_as_holder(row["id"], worker_id, checkout_fingerprint=fp)
+    begun = await ledger.begin_complete_as_holder(row["id"], worker_id, checkout_fingerprint=fp,
+                                                  tap_max_age_seconds=PAY_TAP_MAX_AGE_SECONDS)
     if begun is None:
         return Outcome("journal_not_written", retry_seconds=30)
     # ── the journal is written: from here a complete may reach the store, and nothing below raises ──
     try:
+        # The host that answered the fresh read: the store's door, or its www sibling after one hop there.
         answer = read_checkout(await _send_complete(
-            row["merchant_domain"], row["store_checkout_id"], fresh.instrument, bearer=token,
+            door[0], row["store_checkout_id"], fresh.instrument, bearer=token,
             idempotency_key=ledger.complete_idempotency_key(row["id"])))
     except StoreCallError as err:
         if err.answered and err.codes and set(err.codes) <= NOTHING_CHARGED_CODES:
@@ -548,10 +578,16 @@ def _backoff(row: Dict[str, Any]) -> int:
 async def _apply_answer(row: Dict[str, Any], worker_id: str, answer: CheckoutView, *, first_answer: bool) -> Outcome:
     if answer.checkout_id is not None and answer.checkout_id != row.get("store_checkout_id"):
         return await _hold(row, worker_id, "held_answer_other_checkout", 300)
-    if answer.status == STATUS_COMPLETED and answer.order_id:
+    if answer.status == STATUS_COMPLETED and answer.order_id and answer.checkout_id is not None:
         order_url = _buyer_step_url(answer.order_url, str(row["merchant_domain"]))
-        return await _settle(row, worker_id, Outcome("completed", sent=True), merchant_order_id=answer.order_id,
-                             merchant_order_status_url=order_url)
+        # The order exists: completed, whatever it cost. A total or currency other than the buyer's tap is FLAGGED on
+        # the row (completed_amount_mismatch) for a person, never hidden and never a reason to hold an order.
+        mismatch = answer.total_minor != row.get("pay_total_minor") or answer.currency != row.get("pay_currency")
+        if mismatch:
+            logger.error("shop_pay_complete: completed amount differs from the tap purchase=%s", row["id"])
+        return await _settle(row, worker_id, Outcome("completed_amount_mismatch" if mismatch else "completed", sent=True),
+                             merchant_order_id=answer.order_id, merchant_order_status_url=order_url,
+                             flag=COMPLETED_AMOUNT_MISMATCH if mismatch else None)
     if answer.status in STATUS_BUYER_STEP and answer.continue_url:
         url = _buyer_step_url(answer.continue_url, str(row["merchant_domain"]))
         if url is None:
@@ -564,8 +600,12 @@ async def _apply_answer(row: Dict[str, Any], worker_id: str, answer: CheckoutVie
     return await _hold(row, worker_id, code, _backoff(row))
 
 
+#: The code a completed row carries when the store's total or currency is not the buyer's tap.
+COMPLETED_AMOUNT_MISMATCH = "completed_amount_mismatch"
+
+
 async def _settle(row: Dict[str, Any], worker_id: str, outcome: Outcome, *, failed: bool = False,
-                  **fields: Any) -> Outcome:
+                  flag: Optional[str] = None, **fields: Any) -> Outcome:
     try:
         # Two literal targets, not one computed: tests/test_terminal_write_dispatch_invariant reads every ending write.
         if failed:
@@ -574,7 +614,7 @@ async def _settle(row: Dict[str, Any], worker_id: str, outcome: Outcome, *, fail
                 **fields)
         else:
             written = await ledger.transition_as_holder(
-                row["id"], worker_id, from_states=["completing"], to_state="completed", **fields)
+                row["id"], worker_id, from_states=["completing"], to_state="completed", last_error_code=flag, **fields)
     except Exception as err:  # noqa: BLE001
         logger.error("shop_pay_complete: settle write failed purchase=%s error_type=%s", row["id"],
                      type(err).__name__)
