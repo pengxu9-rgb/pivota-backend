@@ -7,10 +7,12 @@ tests/test_shop_pay_login_postgres.py.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -38,7 +40,7 @@ STORE = "brand.example"
 SECRET = "test-client-secret-not-a-real-one"
 STATE_KEY = "s" * 40
 ROUTE_KEY = "r" * 40
-ISSUER = "https://shopify.com/authentication/14168"
+ISSUER = "https://shopify.com/authentication/1"
 STORE_TOKEN_URL = f"{ISSUER}/oauth/token"
 SHOP_TOKEN_URL = "https://accounts.shop.app/oauth/token"
 BUYER_TOKEN = "buyer-linked-jwt.payload.signature"
@@ -101,7 +103,7 @@ class FakeShop:
         self.code_answer = (200, {"access_token": "shop-access-token", "token_type": "Bearer", "expires_in": 3600})
         self.exchange_answer = (200, {"access_token": "grant-jwt", "token_type": "N_A", "expires_in": 60,
                                       "issued_token_type": "urn:ietf:params:oauth:token-type:jwt"})
-        self.redeem_answer = (200, {"access_token": BUYER_TOKEN})
+        self.redeem_answer = (200, {"access_token": BUYER_TOKEN, "expires_in": 3600})
         self.raise_on = None
 
     def posts(self):
@@ -120,7 +122,7 @@ class FakeShop:
                 return _resp(404)
             return _resp(status, body, headers)
         if request.method == "GET" and url == "https://shopify.com/.well-known/oauth-authorization-server" \
-                "/authentication/14168":
+                "/authentication/1":
             return _resp(self.issuer_meta[0], self.issuer_meta[1])
         if request.method == "POST" and url == SHOP_TOKEN_URL:
             form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
@@ -348,10 +350,10 @@ async def test_the_chain_seals_the_buyer_linked_token_once_and_moves_no_state(sh
     assert order == [
         ("GET", "accounts.shop.app", "/.well-known/oauth-authorization-server"),
         ("GET", STORE, "/.well-known/oauth-protected-resource"),
-        ("GET", "shopify.com", "/.well-known/oauth-authorization-server/authentication/14168"),
+        ("GET", "shopify.com", "/.well-known/oauth-authorization-server/authentication/1"),
         ("POST", "accounts.shop.app", "/oauth/token"),
         ("POST", "accounts.shop.app", "/oauth/token"),
-        ("POST", "shopify.com", "/authentication/14168/oauth/token"),
+        ("POST", "shopify.com", "/authentication/1/oauth/token"),
     ]
     after = await ledger.get_purchase_internal(row["id"])
     assert after["state"] == "awaiting_shop_login"
@@ -420,7 +422,7 @@ async def test_an_expired_state_spends_nothing(shop, monkeypatch):
 
 @pytest.mark.parametrize("case", [
     "no_resource", "issuer_off_list", "issuer_http", "issuer_meta_mismatch", "token_endpoint_elsewhere",
-    "no_servers", "resource_not_json", "redirect_elsewhere",
+    "no_servers", "resource_not_json", "redirect_elsewhere", "issuer_suffix_lookalike", "issuer_subdomain",
 ])
 async def test_a_store_with_no_authorization_server_we_accept_costs_no_shop_call(shop, case):
     row, _parent = await _waiting()
@@ -430,11 +432,15 @@ async def test_a_store_with_no_authorization_server_we_accept_costs_no_shop_call
     elif case == "issuer_off_list":
         shop.resource = (200, {"authorization_servers": ["https://evil.example/authentication/1"]}, {})
     elif case == "issuer_http":
-        shop.resource = (200, {"authorization_servers": ["http://shopify.com/authentication/14168"]}, {})
+        shop.resource = (200, {"authorization_servers": ["http://shopify.com/authentication/1"]}, {})
     elif case == "issuer_meta_mismatch":
         shop.issuer_meta = (200, {"issuer": "https://shopify.com/authentication/999", "token_endpoint": STORE_TOKEN_URL})
     elif case == "token_endpoint_elsewhere":
         shop.issuer_meta = (200, {"issuer": ISSUER, "token_endpoint": "https://evil.example/oauth/token"})
+    elif case == "issuer_suffix_lookalike":
+        shop.resource = (200, {"authorization_servers": ["https://evilshopify.com/authentication/1"]}, {})
+    elif case == "issuer_subdomain":
+        shop.resource = (200, {"authorization_servers": ["https://sub.shopify.com/authentication/1"]}, {})
     elif case == "no_servers":
         shop.resource = (200, {"authorization_servers": []}, {})
     elif case == "resource_not_json":
@@ -443,7 +449,8 @@ async def test_a_store_with_no_authorization_server_we_accept_costs_no_shop_call
         shop.resource = (302, {}, {"location": "https://evil.example/.well-known/oauth-protected-resource"})
     await _refused("store_not_supported", _finish(started, query))
     assert shop.posts() == []
-    assert all(host_of(str(r.url)) != "evil.example" for r in shop.requests)
+    assert all(host_of(str(r.url)) not in ("evil.example", "evilshopify.com", "sub.shopify.com")
+               for r in shop.requests)
 
 
 async def test_the_store_hop_is_only_apex_to_www(shop, monkeypatch):
@@ -509,6 +516,127 @@ async def test_a_store_promising_more_than_an_hour_is_kept_an_hour(shop):
     after = await ledger.get_purchase_internal(row["id"])
     left = after["buyer_token_expires_at"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
     assert timedelta(minutes=58) < left <= timedelta(minutes=59)
+
+
+async def test_a_www_hop_to_a_private_address_is_never_fetched(shop, monkeypatch):
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    monkeypatch.setattr(login, "resolves_only_public", lambda host: host != f"www.{STORE}")
+    shop.resource = (301, {}, {"location": f"https://www.{STORE}/.well-known/oauth-protected-resource"})
+    await _refused("store_not_supported", _finish(started, query))
+    assert all(host_of(str(r.url)) != f"www.{STORE}" for r in shop.requests)
+    assert shop.posts() == []
+
+
+async def test_the_real_client_follows_no_redirect_and_takes_no_proxy_from_the_env():
+    client = login._new_client()
+    try:
+        assert client.trust_env is False and client.follow_redirects is False
+    finally:
+        await client.aclose()
+
+
+async def test_the_address_check_runs_off_the_event_loop(shop, monkeypatch):
+    import threading
+
+    seen = []
+    monkeypatch.setattr(login, "resolves_only_public", lambda host: seen.append(threading.current_thread()) or True)
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    await _finish(started, query)
+    assert seen and all(t is not threading.main_thread() for t in seen)
+
+
+class _Drip(httpx.AsyncByteStream):
+    """A server that sends one byte every 50 ms, for ever: each read is quick, the whole never ends."""
+
+    async def __aiter__(self):
+        while True:
+            await asyncio.sleep(0.05)
+            yield b" "
+
+
+def _dripping(fake, url_part):
+    def handler(request):
+        if url_part in str(request.url):
+            fake.requests.append(request)
+            return httpx.Response(200, headers={"content-type": "application/json"}, stream=_Drip())
+        return fake.handler(request)
+    return handler
+
+
+@pytest.mark.parametrize("where", ["oauth-protected-resource", "authentication/1"])
+async def test_a_dripping_store_cannot_hold_a_callback_past_its_deadline(shop, monkeypatch, where):
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    monkeypatch.setattr(login, "CHAIN_DEADLINE_SECONDS", 0.5)
+    monkeypatch.setattr(login, "_new_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(_dripping(shop, where)), follow_redirects=False))
+    began = time.monotonic()
+    # Our own bound: without the module's deadline this FAILS (TimeoutError, not a refusal) instead of hanging.
+    await _refused("login_unavailable", asyncio.wait_for(_finish(started, query), 5))
+    assert time.monotonic() - began < 3
+    assert shop.posts() == []
+    assert (await ledger.get_purchase_internal(row["id"]))["buyer_token_ciphertext"] is None
+
+
+async def test_a_dripping_shop_cannot_hold_a_start_past_its_deadline(shop, monkeypatch):
+    row, _parent = await _waiting()
+    monkeypatch.setattr(login, "CHAIN_DEADLINE_SECONDS", 0.5)
+    monkeypatch.setattr(login, "_new_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(_dripping(shop, "accounts.shop.app")), follow_redirects=False))
+    began = time.monotonic()
+    await _refused("login_unavailable", asyncio.wait_for(login.begin(row["id"], AGENT, OWNER), 5))
+    assert time.monotonic() - began < 3
+
+
+def _jwt(claims):
+    def part(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+    return f"{part({'alg': 'none'})}.{part(claims)}.c2ln"
+
+
+@pytest.mark.parametrize("doc,token,expected", [
+    ({"expires_in": 1800}, "opaque", 1800),
+    ({"expires_in": 7200}, "opaque", 3600),
+    ({"expires_in": "3600"}, "opaque", None),
+    ({"expires_in": 0}, "opaque", None),
+    ({"expires_in": -5}, "opaque", None),
+    ({"expires_in": True}, "opaque", None),
+    ({"expires_in": None}, "opaque", None),
+    ({"expires_in": 3600.0}, "opaque", None),
+    ({}, _jwt({"exp": 1_000_000 + 1200}), 1200),
+    ({}, _jwt({"exp": 1_000_000 + 99_999}), 3600),
+    ({}, _jwt({"exp": 1_000_000 - 1}), None),
+    ({}, _jwt({"exp": "soon"}), None),
+    ({}, _jwt({"sub": "x"}), None),
+    ({}, _jwt(["exp"]), None),
+    ({}, "opaque-token", None),
+    ({}, "a.%%%.c", None),
+    ({}, "a.b.c.d", None),
+])
+def test_how_long_a_token_is_kept(doc, token, expected):
+    assert login.token_lifetime(doc, token, now=1_000_000) == expected
+
+
+async def test_an_answer_without_expires_in_is_kept_until_the_tokens_own_exp(shop):
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    token = _jwt({"exp": int(time.time()) + 1800})
+    shop.redeem_answer = (200, {"access_token": token})
+    await _finish(started, query)
+    after = await ledger.get_purchase_internal(row["id"])
+    left = after["buyer_token_expires_at"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+    assert timedelta(minutes=28) < left <= timedelta(minutes=29)
+    assert login.open_buyer_token(after) == token
+
+
+async def test_an_answer_with_no_readable_lifetime_is_refused(shop):
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    shop.redeem_answer = (200, {"access_token": "opaque-buyer-token"})
+    await _refused("store_refused", _finish(started, query))
+    assert (await ledger.get_purchase_internal(row["id"]))["buyer_token_ciphertext"] is None
 
 
 @pytest.mark.parametrize("down", ["accounts.shop.app", STORE, "shopify.com"])

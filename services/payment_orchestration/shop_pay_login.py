@@ -31,6 +31,7 @@ UCP calls (the worker's PR).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -74,6 +75,9 @@ DEFAULT_SCOPES: Tuple[str, ...] = ("openid", "dev.ucp.shopping.checkout:manage")
 DEFAULT_STORE_ISSUER_HOSTS: Tuple[str, ...] = ("shopify.com",)
 STATE_KEY_MIN_LENGTH = 32
 STATE_TTL_SECONDS = 600
+#: The WHOLE network part of a start or a callback, every read and every hop together. A per-read timeout alone lets
+#: a store that drips one byte at a time hold a request open indefinitely (PR 3 review).
+CHAIN_DEADLINE_SECONDS = 25.0
 #: "a JWT that expires after 60 minutes" and is not refreshed. The row keeps a minute less.
 TOKEN_LIFETIME_SECONDS = 3600
 TOKEN_EXPIRY_MARGIN_SECONDS = 60
@@ -416,13 +420,18 @@ def _issuer_parts(issuer: Any, allowed_hosts: FrozenSet[str]) -> Optional[Tuple[
     return host, path
 
 
+async def _public(host: str) -> bool:
+    """services/agent_card_issuance.resolves_only_public, off the event loop: its getaddrinfo blocks."""
+    return bool(await asyncio.to_thread(resolves_only_public, host))
+
+
 async def store_token_endpoint(client: Any, domain: str, cfg: LoginConfig) -> str:
     """The token endpoint of the store's authorization server (RFC 9728 then RFC 8414). LoginRefused
     `store_not_supported` when the store names none we accept; _WireError when it does not answer."""
     if validate_merchant_domain(domain) != domain:
         raise LoginRefused("store_not_supported")
     try:
-        public = resolves_only_public(domain)
+        public = await _public(domain)
     except (ValueError, UnicodeError):
         public = False
     if not public:
@@ -432,7 +441,7 @@ async def store_token_endpoint(client: Any, domain: str, cfg: LoginConfig) -> st
         sibling = ucp_transport._sibling_host(domain, headers.get("location", ""), _PROTECTED_RESOURCE_PATH)
         try:
             sibling_ok = bool(sibling) and validate_merchant_domain(sibling) == sibling \
-                and resolves_only_public(sibling)
+                and await _public(sibling)
         except (ValueError, UnicodeError):
             sibling_ok = False
         if sibling_ok:
@@ -465,11 +474,31 @@ def _token_from(doc: Optional[Dict[str, Any]]) -> Optional[str]:
     return token if isinstance(token, str) and _TOKEN_RE.match(token) else None
 
 
-def _expires_in(doc: Optional[Dict[str, Any]]) -> int:
-    value = (doc or {}).get("expires_in")
-    if isinstance(value, int) and not isinstance(value, bool) and 0 < value < TOKEN_LIFETIME_SECONDS:
-        return value
-    return TOKEN_LIFETIME_SECONDS
+def _whole_seconds(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def token_lifetime(doc: Optional[Dict[str, Any]], token: str, *, now: float) -> Optional[int]:
+    """Seconds the buyer-linked token may be kept, at most TOKEN_LIFETIME_SECONDS, or None (refuse it).
+
+    `expires_in`, when the answer has one, must be a positive whole number. Shopify's page shows the redemption answer
+    WITHOUT one ("a JWT that expires after 60 minutes"), so with none the JWT's own `exp` claim is read: unverified,
+    and used only to SHORTEN what we keep, never to trust the token. Neither readable: None."""
+    doc = doc or {}
+    if "expires_in" in doc:
+        seconds = _whole_seconds(doc["expires_in"])
+        return min(seconds, TOKEN_LIFETIME_SECONDS) if seconds is not None and seconds > 0 else None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        claims = json.loads(_unb64(parts[1]))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    exp = _whole_seconds(claims.get("exp")) if isinstance(claims, dict) else None
+    if exp is None or exp <= now:
+        return None
+    return min(int(exp - now), TOKEN_LIFETIME_SECONDS)
 
 
 # ── begin and finish ─────────────────────────────────────────────────────────────────────────
@@ -489,9 +518,11 @@ async def begin(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Lo
     if row.get("state") != "awaiting_shop_login" or row.get("buyer_token_expires_at") is not None:
         raise LoginRefused("login_closed")
     try:
-        async with _new_client() as client:
+        async with asyncio.timeout(CHAIN_DEADLINE_SECONDS), _new_client() as client:
             authorize_endpoint, _token_endpoint = await shop_endpoints(client)
-    except _WireError:
+    except (_WireError, TimeoutError) as exc:
+        if isinstance(exc, TimeoutError):
+            logger.warning("shop_pay_login: start passed its deadline")
         raise LoginRefused("login_unavailable") from None
     binding = _b64(secrets.token_bytes(32))
     state, nonce, expires = mint_state(cfg, purchase_id=purchase_id, agent_id=agent_id, binding=binding,
@@ -536,7 +567,7 @@ async def finish(*, state: Any, binding: Any, code: Any = None, error: Any = Non
     if row.get("state") != "awaiting_shop_login" or row.get("buyer_token_expires_at") is not None:
         raise LoginRefused("login_closed")
     try:
-        async with _new_client() as client:
+        async with asyncio.timeout(CHAIN_DEADLINE_SECONDS), _new_client() as client:
             store_endpoint = await store_token_endpoint(client, str(row.get("merchant_domain") or ""), cfg)
             _authorize, shop_token_endpoint = await shop_endpoints(client)
             secret = (os.getenv(CLIENT_SECRET_ENV) or "").strip()
@@ -564,10 +595,12 @@ async def finish(*, state: Any, binding: Any, code: Any = None, error: Any = Non
             token = _token_from(doc) if status < 300 else None
             if token is None:
                 raise LoginRefused("store_refused")
-            lifetime = _expires_in(doc)
-            if lifetime <= TOKEN_EXPIRY_MARGIN_SECONDS:
+            lifetime = token_lifetime(doc, token, now=time.time())
+            if lifetime is None or lifetime <= TOKEN_EXPIRY_MARGIN_SECONDS:
                 raise LoginRefused("store_refused")
-    except _WireError:
+    except (_WireError, TimeoutError) as exc:
+        if isinstance(exc, TimeoutError):
+            logger.warning("shop_pay_login: callback passed its deadline")
         raise LoginRefused("login_unavailable") from None
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=lifetime - TOKEN_EXPIRY_MARGIN_SECONDS)
     sealed = cipher.encrypt(token, aad=token_aad(purchase_id, agent_id, owner))
