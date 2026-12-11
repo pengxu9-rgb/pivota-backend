@@ -33,7 +33,7 @@ MAIN_WORKER_JOB_IDS = [
     "executor_run_worker_tick", "executor_run_lease_reaper", "verification_run_worker_tick",
     "verification_run_lease_reaper", "external_seed_catalog_materialization",
     "metering_expire_reservations", "stamp_attribution_reaper", "gmv_aggregation_daily",
-    "agent_share_accrual_daily", "gmv_invoice_credit_daily", "invoice_generation_monthly",
+    "agent_share_accrual_daily", "cps_commission_accrual_daily", "gmv_invoice_credit_daily", "invoice_generation_monthly",
     "partner_settlement_monthly", "settlement_file_generate", "settlement_file_transfer",
     "catalog_invariant_sweep", "pdp_scope_backfill", "catalog_row_trust_backfill",
     "catalog_row_trust_crawl_fresh_recheck",

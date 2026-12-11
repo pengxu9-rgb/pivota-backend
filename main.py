@@ -299,6 +299,7 @@ from routes.admin_debug_shopify_token import router as admin_debug_shopify_token
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_orders import router as employee_orders_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
+from routes.employee_cps_deals import CpsDarkMiddleware, router as employee_cps_deals_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
 from middleware.install_session_guard import InstallSessionGuardMiddleware
 from routes.employee_affiliate_programs import router as employee_affiliate_programs_router
@@ -627,6 +628,8 @@ app.add_middleware(SellerExclusionsDarkMiddleware)
 # And for ADR-033's seller clear and agent admission routes while their dials are off (routes/dark_prefix.py).
 app.add_middleware(SellerHoldClearDarkMiddleware)
 app.add_middleware(SellerLiveAdmissionDarkMiddleware)
+# And for the CPS deals routes while CPS_DEALS_ENABLED is off (routes/employee_cps_deals.py).
+app.add_middleware(CpsDarkMiddleware)
 # A Shopify install session (POST /integrations/shopify/session: no users row, 1 h) gets a 403 on
 # sensitive routes until the installer finishes setup. Inner like the dark guards above, so its 403
 # leaves through CORS and the headers middleware like any route's own answer.
@@ -1311,6 +1314,8 @@ app.include_router(employee_orders_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)
+# Direct CPS deals, their domains and terms (employee portal Phase 4a). Dark: CPS_DEALS_ENABLED (404 while off).
+app.include_router(employee_cps_deals_router)
 app.include_router(employee_content_router)
 app.include_router(admin_fix_agents_router)  # Admin fix agents data
 app.include_router(admin_fix_agent_metrics_router)  # Admin fix agent metrics
