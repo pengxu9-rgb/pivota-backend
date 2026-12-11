@@ -223,7 +223,8 @@ async def list_purchases(
 
 
 class PaymentPreference(BaseModel):
-    rail: Optional[Literal["reap", "a2a"]] = None
+    # `shop_pay` (ADR-036) is accepted so the router can refuse it BY NAME while the rail is dark, rather than a 422.
+    rail: Optional[Literal["reap", "a2a", "shop_pay"]] = None
 
 
 class CreatePurchaseBuyer(reap_routes.ReapBuyer):
@@ -302,7 +303,8 @@ async def _replay_while_dark(replayed: Optional[str], *, item_source: str, agent
         view = await reap_routes._owner_view(purchase_id=replayed, agent_id=agent_id, agent_user_ref_hash=owner)
         if view:
             return JSONResponse(status_code=202, content=_reap_replay_body(replayed, view, item_source))
-    elif replayed:
+    elif replayed and replayed.startswith("ap_"):
+        # Only an A2A id is read as one: a key naming any other rail's purchase is the dark 404.
         view = await a2a_purchase_view.owner_view(purchase_id=replayed, agent_id=agent_id, agent_user_ref_hash=owner)
         if view is not None:
             return _a2a_accepted_from_view(replayed, view)
@@ -342,7 +344,7 @@ async def _a2a_worker_alive(*, agent_id: str, preferred: Optional[str]) -> bool:
     its create dials on, the agent on its pilot list, and Reap not chosen explicitly (otherwise the router
     answers before it would look, and every create would pay for a read). A failed or slow read is "not
     alive": the rail is not offered. Both reads share the one timeout."""
-    if not rail_router.a2a_create_dials_on() or preferred == "reap" or agent_id not in rail_router.pilot_agents():
+    if not rail_router.a2a_create_dials_on() or preferred in ("reap", "shop_pay") or agent_id not in rail_router.pilot_agents():
         return False
     try:
         return await asyncio.wait_for(_a2a_heartbeats_fresh(), _HEARTBEAT_READ_TIMEOUT_S)
@@ -358,7 +360,7 @@ async def _a2a_agent_may_run(route_facts: Mapping[str, Any], *, merchant_host: s
     read only while it is enforced for that rail AND the rail would otherwise take this request: Reap not chosen
     explicitly and every other filter passing. Otherwise True, with nothing read, so a create the filter cannot
     change pays for no read and its answer cannot be told apart by timing. Keyed by the host the request names."""
-    if not rail_router.run_condition_enforced("a2a") or preferred == "reap":
+    if not rail_router.run_condition_enforced("a2a") or preferred in ("reap", "shop_pay"):
         return True
     if rail_router.a2a_unavailable_reason(**route_facts) is not None:
         return True
@@ -449,8 +451,13 @@ async def create_purchase(
         if replayed and replayed.startswith("rp_"):
             # The original is a Reap purchase: the Reap route replays it (and records the consent).
             return await reap_routes.start_reap_purchase(request, context, agent_user)
-        if replayed:
+        if replayed and replayed.startswith("ap_"):
             return await _a2a_accepted(replayed, agent_id, owner)
+        if replayed:
+            # No other rail opens a purchase through this door yet (the Shop Pay rail's open comes with its worker).
+            # A key naming one is never answered as an A2A purchase.
+            logger.warning("agent_purchases: replay names a rail this door does not open agent=%s", agent_id)
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
 
         if req.expected_unit_price_minor is None:
             # A new attempt binds the money the buyer was shown (the Reap route's rule). Refused BEFORE
@@ -467,6 +474,8 @@ async def create_purchase(
             worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
             has_offer_code=offer_code is not None,
         )
+        # `shop_pay_worker_alive` is not passed (False): this door opens no Shop Pay purchase until the rail's worker
+        # exists, so an explicit `shop_pay` is refused by the router and no create pays for the heartbeat read.
         choice = rail_router.choose_rail(
             **route_facts, preferred=preferred,
             agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
@@ -486,6 +495,12 @@ async def create_purchase(
         if choice.rail is None:
             # WARNING, not INFO: prod drops module-logger INFO, and an operator needs to see why.
             logger.warning("agent_purchases: explicit rail refused agent=%s reason=%s", agent_id, choice.refusal)
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+        if choice.rail != "a2a":
+            # EXPLICIT, NOT A FALL-THROUGH: only the A2A rail is opened below. The router answers `shop_pay` only while
+            # SHOP_PAY_RAIL_ENABLED is on, and this door cannot open a Shop Pay purchase until the rail's worker exists:
+            # refused by name, never opened on another rail.
+            logger.warning("agent_purchases: rail %s is not opened by this door agent=%s", choice.rail, agent_id)
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         if not a2a_markets.market_enabled(market_country):
             # THE A2A RAIL'S MARKETS ARE SWITCHED ON ONE BY ONE, in code (not only by the router's merchant list):
@@ -616,7 +631,12 @@ async def _open_a2a_purchase(
         # Ours is rolled back with its key write; the winner (on whichever rail) is the answer.
         if lost.winner.startswith("rp_"):
             raise
-        return await _a2a_accepted(lost.winner, agent_id, owner)
+        if lost.winner.startswith("ap_"):
+            return await _a2a_accepted(lost.winner, agent_id, owner)
+        # A winner on a rail this door does not open (the Shop Pay rail's comes with its worker), or a key row that
+        # names no purchase: never answered as an A2A purchase, as the replay branches refuse it.
+        logger.warning("agent_purchases: a lost key race names a rail this door does not open agent=%s", agent_id)
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
     except reap_svc.PurchaseRefused:
         raise
     except ValueError:
