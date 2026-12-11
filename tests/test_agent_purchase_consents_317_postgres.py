@@ -277,6 +277,20 @@ async def test_317_applied_but_not_yet_validated_already_admits_the_rails_consen
     assert await consents.shop_pay_consents_schema_ready() is True
 
 
+async def test_one_of_317s_two_checks_alone_is_not_ready(db, monkeypatch):
+    """Either list widened without the other (a part that stopped half-way, or a hand edit) is not 317: the rail
+    would be admitted with no step for it, or the step with no rail."""
+    import db.agent_purchase_consents as consents
+
+    for name, check in (("rail", consents._RAIL_CHECK), ("step", consents._STEP_CHECK)):
+        await db.execute(_DROP)
+        await _table_293(db, rows=False)
+        await db.execute(f"ALTER TABLE agent_purchase_consents DROP CONSTRAINT ck_agent_purchase_consents_{name}")
+        await db.execute(f"ALTER TABLE agent_purchase_consents ADD CONSTRAINT ck_agent_purchase_consents_{name} "
+                         f"CHECK ({check})")
+        assert await consents.shop_pay_consents_schema_ready() is False, name
+
+
 async def test_the_readiness_read_gives_up_on_a_held_lock_and_answers_not_ready(db):
     """A boot (or a consent call) never waits behind the kit's own ALTER: under the heal lock_timeout it answers
     not ready (fail closed)."""

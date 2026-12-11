@@ -185,3 +185,24 @@ async def test_production_never_applies_316_at_boot_even_with_the_flag_on(db, mo
         await ensure_required_schema_light()
     assert await ours() == []
     assert not [r for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage()]
+
+    # Each part of 316 is read, not only the first: the guard trigger dropped, then the parent's executor CHECK put
+    # back to 268's (its rail CHECK still 316's). Each is an ERROR from its own module, and still no DDL.
+    def logged():
+        return sorted(r.name for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage())
+
+    await database.execute("DROP TRIGGER trg_shop_pay_purchases_guard ON public.shop_pay_purchases")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.shop_pay_rail_ledger"]
+
+    executor_268 = {name: d for name, d, _ in before}["ck_agent_purchases_executor"]
+    await database.execute("ALTER TABLE public.agent_purchases DROP CONSTRAINT ck_agent_purchases_executor")
+    await database.execute(f"ALTER TABLE public.agent_purchases ADD CONSTRAINT ck_agent_purchases_executor {executor_268}")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.agent_purchase_ledger", "db.shop_pay_rail_ledger"]
