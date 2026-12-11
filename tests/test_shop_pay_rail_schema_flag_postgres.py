@@ -206,3 +206,17 @@ async def test_production_never_applies_316_at_boot_even_with_the_flag_on(db, mo
     with caplog.at_level(logging.ERROR):
         await ensure_required_schema_light()
     assert await ours() == [] and logged() == ["db.agent_purchase_ledger", "db.shop_pay_rail_ledger"]
+
+    # And the other way round: the executor CHECK 316's again (a staging boot heals both), the rail CHECK 268's.
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await ensure_required_schema_light()
+    await ours()
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    rail_268 = {name: d for name, d, _ in before}["ck_agent_purchases_rail"]
+    await database.execute("ALTER TABLE public.agent_purchases DROP CONSTRAINT ck_agent_purchases_rail")
+    await database.execute(f"ALTER TABLE public.agent_purchases ADD CONSTRAINT ck_agent_purchases_rail {rail_268}")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.agent_purchase_ledger"]
