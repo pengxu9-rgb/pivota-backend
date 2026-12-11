@@ -442,7 +442,7 @@ async def test_a_lost_key_race_to_a_reap_purchase_is_handed_to_the_reap_route(cl
     assert stubs.reap_routing == [None]
 
 
-@pytest.mark.parametrize("winner", ["sp_0123456789abcdef01234567", "refused:merchant_not_eligible", "x"])
+@pytest.mark.parametrize("winner", ["xp_0123456789abcdef01234567", "refused:merchant_not_eligible", "x"])
 async def test_a_lost_key_race_to_a_purchase_on_no_rail_this_door_opens_is_refused_never_read_as_a2a(
         client, stubs, monkeypatch, winner):
     async def _other_won(**kwargs):
@@ -567,7 +567,7 @@ async def test_an_explicit_a2a_choice_records_the_buyer_as_the_decider(client):
     assert plan["basis"] == "buyer_selected_rail" and plan["dropped"] == {"reap": "not_selected"}
 
 
-# ── the Shop Pay rail (ADR-036): dark in this door ───────────────────────────────────────────
+# ── the Shop Pay rail (ADR-036): refused unless every filter passes (opened: tests/test_shop_pay_purchase_open.py) ──
 
 
 def _shop_pay_on(monkeypatch):
@@ -588,10 +588,10 @@ async def test_an_explicit_shop_pay_choice_is_refused_by_name_never_opened_on_an
     await _nothing_written()
 
 
-async def test_a_shop_pay_answer_from_the_router_is_never_opened_as_a2a(client, stubs, monkeypatch):
-    """The door's own guard, whatever the router says: only `a2a` is opened past the Reap hand-off."""
+async def test_a_rail_the_door_does_not_open_is_never_opened_as_a2a(client, stubs, monkeypatch):
+    """The door's own guard, whatever the router says: only `a2a` and `shop_pay` are opened past the Reap hand-off."""
     monkeypatch.setattr(rail_router, "choose_rail", lambda **kw: rail_router.RailChoice(
-        rail="shop_pay", basis="buyer_selected_rail", dropped={"reap": "not_selected", "a2a": "not_selected"}))
+        rail="some_new_rail", basis="buyer_selected_rail", dropped={"reap": "not_selected", "a2a": "not_selected"}))
     resp = await client.post(BASE, body(payment_preference={"rail": "shop_pay"}))
     assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
     assert stubs.reap == [] and stubs.catalog == []
@@ -604,7 +604,7 @@ async def test_a_key_naming_another_rails_purchase_is_never_answered_as_a2a(clie
         monkeypatch.delenv(rail_router.PAYMENT_ORCHESTRATOR_ENABLED_ENV)
 
     async def _replayed(**kw):
-        return "sp_" + "0" * 24
+        return "xp_" + "0" * 24  # a rail id this door opens on no rail
 
     async def _no_a2a_read(**kw):
         raise AssertionError("an sp_ id was read as an A2A purchase")

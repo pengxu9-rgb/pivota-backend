@@ -17,6 +17,10 @@ from services.payment_orchestration.purchase_consent import LOOKUP
 from services.payment_orchestration.rails import buyer_action_kind, unified_state
 
 
+#: Steps the buyer takes on the AgenPaz page itself (ADR-036 D1): never a URL for an agent, whatever a detail holds.
+PAGE_ONLY_KINDS = frozenset({"wallet_sign_in", "pay_confirm"})
+
+
 def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """The rail-neutral shape. None when the rail state has no unified mapping, which a caller must
     treat as "say nothing" rather than tell an agent something made up about the purchase."""
@@ -39,7 +43,7 @@ def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Option
     # dropped it when it fails; an absent `hosted_url` therefore means "nowhere to send the buyer".
     kind = buyer_action_kind(str(parent.get("rail") or ""), state)
     marker = detail.get("buyer_step")
-    if kind and detail.get("hosted_url"):
+    if kind and detail.get("hosted_url") and kind not in PAGE_ONLY_KINDS:
         body["next_action"] = {
             "type": "open_url",
             "kind": kind,
@@ -71,6 +75,12 @@ def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Option
         # (services/payment_orchestration/a2a_purchase_view.card_choice_waits). A step on OUR page: no url here; the
         # gateway puts the buyer's AgenPas link in it, as for a consent-gated step.
         body["next_action"] = {"kind": "card_choice", "expires_at": choice.get("expires_at")}
+    page_step = detail.get("page_step")
+    if ("next_action" not in body and kind and isinstance(page_step, Mapping) and page_step.get("kind") == kind
+            and kind in PAGE_ONLY_KINDS):
+        # The Shop Pay rail's steps on the AgenPaz page (services/payment_orchestration/shop_pay_purchase_view): no
+        # url here, by construction; the gateway puts the buyer's AgenPaz link in it, as for `card_choice`.
+        body["next_action"] = {"kind": kind, "expires_at": page_step.get("expires_at")}
     if state == "completed" and detail.get("order_reference"):
         body["order_reference"] = detail["order_reference"]
     body["detail"] = dict(detail)
@@ -91,6 +101,13 @@ async def unified_purchase(
         detail = await a2a_purchase_view.owner_view(
             purchase_id=str(parent["rail_purchase_id"]), agent_id=agent_id,
             agent_user_ref_hash=agent_user_ref_hash, **extra,
+        )
+    elif parent["rail"] == "shop_pay":
+        # No consent snapshot: the rail's steps are on our page (shop_pay_purchase_view's docstring).
+        from services.payment_orchestration import shop_pay_purchase_view
+
+        detail = await shop_pay_purchase_view.owner_view(
+            purchase_id=str(parent["rail_purchase_id"]), agent_id=agent_id, agent_user_ref_hash=agent_user_ref_hash,
         )
     elif parent["rail"] == "reap":
         # Imported here: the rail route module imports the web stack, and this module is also used
