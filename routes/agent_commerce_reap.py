@@ -1474,15 +1474,33 @@ async def _load_catalog_row(
 # SKU is synthetic (`source_variant_id == product_key`). Its operator-entered
 # `attached_variant_id` is NOT proof of Shopify identity: it can be a numeric SKU. The mirror
 # therefore needs a product-bound seed with a sole variant stamped from storefront `.js` evidence.
+#: THE PRODUCT'S STORE IS MATCHED UNDER THE ONE-`www.` RULE, as `_PRODUCT_SQL` (the variant lane) and
+#: `_seed_storefront_host` (this lane's seed) already match it: the column folded by the same `CASE`
+#: (SQLite has no `regexp_replace`; see `_ELIGIBILITY_SQL`), the bind the POSTed host through
+#: `_merchant_domain_key` (`_cart_product_params`). The exact `lower(source_domain) = <POSTed host>` it
+#: replaces refused, as `row_not_found`, every mirror row whose stored host is spelled the other way from
+#: the host the door POSTs (`www.<store>` vs `<store>`, either way round): the mirror keeps the seed's
+#: spelling, and the door sends the storefront's. A subdomain (`uk.<store>`, `www2.<store>`) or a
+#: look-alike is still another store, and a NULL `source_domain` still matches nothing. `product_key` is
+#: still the lookup (one row per key), so the fold is a filter on that row, never a choice between rows.
+#: ONLY this match is folded: the permalink and the storefront proof keep the OBSERVED host (see
+#: `_merchant_domain_key`).
 _CART_PRODUCT_SQL = """
     SELECT p.product_key, p.merchant_id, p.seller_ref, p.seed_kind, p.platform,
            p.source_ref, p.source_system, p.title AS product_title, p.brand
       FROM catalog_products p
      WHERE p.product_key = :product_key
-       AND lower(p.source_domain) = :merchant_domain
+       AND CASE WHEN lower(p.source_domain) LIKE 'www.%'
+                THEN substr(lower(p.source_domain), 5)
+                ELSE lower(p.source_domain) END = :merchant_domain
        AND p.suppression_reason IS NULL
        AND p.suppressed_at IS NULL
 """
+
+
+def _cart_product_params(product_key: str, merchant_host: str) -> Dict[str, str]:
+    """`_CART_PRODUCT_SQL`'s binds: the key, and the POSTed host folded ONCE by `_merchant_domain_key`."""
+    return {"product_key": product_key, "merchant_domain": _merchant_domain_key(merchant_host)}
 # A CALLER-NAMED sku is read by its key, exactly (review of #2453): searching the bounded list
 # below for it refused a named variant that sorted past the cap on a product with many skus.
 _CART_SKU_BY_KEY_SQL = """
@@ -2041,9 +2059,7 @@ async def _load_cart_link_item(
                 variant_key=variant_key, market_country=market_country, priced_sku=priced_sku,
                 market_currency=market_currency,
             )
-    raw = await database.fetch_one(
-        _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_domain}
-    )
+    raw = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_domain))
     if raw is None:
         raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
     product = dict(raw)
@@ -2381,8 +2397,7 @@ async def _resolve_selected_variant_key(
         other refusal stands, the priced ones must agree (`row_price_ambiguous`), and the lowest sku_key wins.
     Reads only.
     """
-    product = await database.fetch_one(
-        _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_domain})
+    product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_domain))
     if product is None:
         raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
     skus = [dict(row) for row in await database.fetch_all(
@@ -3149,9 +3164,7 @@ async def prepare_reap_purchase_selection(
             await _refuse_if_seller_excluded(
                 merchant_domain=merchant_domain, market_country=market, product_key=product_key,
             )
-            product = await database.fetch_one(
-                _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host}
-            )
+            product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_host))
             if product is None:
                 raise svc.PurchaseRefused("row_not_found")
             product = dict(product)

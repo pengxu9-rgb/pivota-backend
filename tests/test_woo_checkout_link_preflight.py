@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+from services import crawl_identity
 from services import woo_checkout_link_preflight as wp
 from services.outbound_links_service import build_woo_checkout_link
 from services.woo_checkout_link_preflight import Verdict
@@ -146,7 +147,8 @@ def test_nothing_the_store_sent_is_kept_and_no_cookie_is_sent():
     store, got = check(happy_routes())
     assert MARKER not in repr(got)  # not the product name, not the session token, not a cookie
     assert all("cookie" not in r.headers for r in store.requests)
-    assert all(r.headers["user-agent"].startswith("Mozilla/5.0 (compatible; PivotaBot") for r in store.requests)
+    assert all(r.headers["user-agent"] == crawl_identity.DECLARED_USER_AGENT for r in store.requests)
+    assert "PivotaAgent/" in crawl_identity.DECLARED_USER_AGENT
 
 
 def test_a_variation_is_eligible_too():
@@ -394,14 +396,14 @@ def test_no_checkout_link_handler(route, reason):
     assert (got.verdict, got.reason) == (Verdict.CHECKOUT_LINK_ABSENT, reason)
 
 
-@pytest.mark.parametrize("route,reason", [
-    (_raw(403), "checkout_link_status_403"),
-    (_raw(503, retry_after="60"), "checkout_link_throttled"),
-    (_raw(302, location=success_location(), cf_mitigated="challenge"), "checkout_link_throttled"),
+@pytest.mark.parametrize("route,reason,retryable", [
+    (_raw(403), "checkout_link_status_403", False),  # a cart may exist: never retried
+    (_raw(503, retry_after="60"), "checkout_link_throttled", True),
+    (_raw(302, location=success_location(), cf_mitigated="challenge"), "checkout_link_throttled", True),
 ], ids=["403", "503-retry-after", "challenged-redirect"])
-def test_a_checkout_link_non_answer_is_unknown(route, reason):
+def test_a_checkout_link_non_answer_is_unknown(route, reason, retryable):
     _, got = check(happy_routes({(HOST, LINK_PATH): route}))
-    assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, reason, True)
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, reason, retryable)
 
 
 # ── inputs, guards, failures ─────────────────────────────────────────────────────────────────
@@ -553,8 +555,8 @@ def test_eligible_needs_proof_that_the_handler_built_the_redirect(loc, reason):
     ("USD", 1, "220", 2200),
     ("JPY", 0, "1500", 1500),
     ("JPY", 2, "150000", 1500),
-    ("KWD", 3, "5250", 5250),
-    ("KWD", 2, "525", 5250),
+    ("KRW", 0, "39000", 39000),
+    ("EUR", 3, "19990", 1999),
 ], ids=lambda x: str(x))
 def test_the_price_is_read_in_iso_minor_units(currency, unit, price, iso):
     doc = product_doc(prices={"price": price, "currency_code": currency, "currency_minor_unit": unit})
@@ -576,8 +578,9 @@ def test_a_price_below_a_whole_iso_minor_unit_is_unreadable():
     assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_price_not_whole_minor_units")
 
 
-def test_iso_exponents():
-    assert (wp.iso_exponent("USD"), wp.iso_exponent("JPY"), wp.iso_exponent("KWD"), wp.iso_exponent("KRW")) == (2, 0, 3, 0)
+def test_the_rescale_uses_only_the_shared_table():
+    assert wp.to_iso_minor(150, 3, "KWD") is None and wp.to_iso_minor(1500, 0, "ISK") is None
+    assert wp.to_iso_minor(2198, 2, "ZZZ") is None and wp.to_iso_minor(2198, 2, "usd") is None
 
 
 def test_an_unparseable_location_httpx_refuses_is_refused_not_retried():
@@ -705,3 +708,116 @@ def test_a_hop_location_with_a_backslash_is_not_hopped():
     store, got = check(happy_routes({(HOST, PRODUCT_PATH): _raw(301, location=loc), (w, PRODUCT_PATH): _json(product_doc())}))
     assert [r.url.host for r in store.requests] == [HOST]
     assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_status_301")
+
+
+
+# ── pre-caller fixes (controller ACK of 00b981367) ───────────────────────────────────────────
+
+from decimal import Decimal  # noqa: E402
+
+from services import agent_card_issuance  # noqa: E402
+from services.shopify_cart_link_preflight import amount_to_minor  # noqa: E402
+from utils import money  # noqa: E402
+
+
+@pytest.mark.parametrize("currency", sorted(money.AGREED_MINOR_EXPONENTS))
+def test_every_agreed_exponent_matches_every_real_converter(currency):
+    """The table is only sound while the producers of OUR minor units agree with it."""
+    exp = money.AGREED_MINOR_EXPONENTS[currency]
+    one = 10 ** exp
+    assert money.to_minor_units("1", currency) == one
+    assert money.from_minor_units(one, currency) == 1
+    assert agent_card_issuance.to_minor_units("1", currency) == one
+    assert amount_to_minor("1", currency) == one
+    # a Woo store on the same decimals answers the same number
+    assert wp.to_iso_minor(one * 1998, exp, currency) == one * 1998
+
+
+@pytest.mark.parametrize("currency", ["KWD", "BHD", "JOD", "OMR", "TND", "IQD", "LYD", "ISK", "CLF", "UYW", "ZZZ", "XAU", "TWD", "INR"])
+def test_a_currency_outside_the_table_is_refused_before_any_request(currency):
+    store, got = check(happy_routes(), expected_currency=currency)
+    assert (got.verdict, got.reason) == (Verdict.INVALID_INPUT, "expected_currency_unsupported") and store.requests == []
+
+
+def test_the_kwd_case_that_passed_ten_times_cheaper_no_longer_can():
+    assert money.to_minor_units(Decimal("1.5"), "KWD") == 150  # our side says x100
+    doc = product_doc(prices={"price": "150", "currency_code": "KWD", "currency_minor_unit": 3})
+    store, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}), expected_currency="KWD", expected_price_minor=150)
+    assert got.verdict is Verdict.INVALID_INPUT and store.requests == []
+
+
+def test_a_store_in_a_currency_outside_the_table_is_a_mismatch():
+    doc = product_doc(prices={"price": "150", "currency_code": "KWD", "currency_minor_unit": 3})
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
+    assert (got.verdict, got.price_minor, got.currency) == (Verdict.CURRENCY_MISMATCH, None, "KWD")
+
+
+def test_the_table_has_no_three_digit_currency_and_no_isk():
+    assert not {"KWD", "BHD", "JOD", "OMR", "TND", "IQD", "LYD", "ISK"} & set(money.AGREED_MINOR_EXPONENTS)
+    assert money.agreed_minor_exponent("usd") is None and money.agreed_minor_exponent(None) is None
+
+
+@pytest.mark.parametrize("route", [
+    _raw(500), _raw(502), _raw(403), _raw(401), _raw(400),
+], ids=["500", "502", "403", "401", "400"])
+def test_after_the_checkout_link_request_only_a_throttle_is_retryable(route):
+    _, got = check(happy_routes({(HOST, LINK_PATH): route}))
+    assert (got.verdict, got.retryable, got.guest_cart_maybe_created) == (Verdict.BLOCKED_UNKNOWN, False, True)
+
+
+@pytest.mark.parametrize("route", [_raw(429, retry_after="5"), _raw(503, retry_after="30")], ids=["429", "503-retry-after"])
+def test_a_throttled_checkout_link_answer_stays_retryable(route):
+    _, got = check(happy_routes({(HOST, LINK_PATH): route}))
+    assert got.throttled and got.retryable is True and got.guest_cart_maybe_created is True
+
+
+def test_a_refusal_before_the_checkout_link_request_made_no_cart():
+    calls = []
+
+    def resolver(host):
+        calls.append(host)
+        return len(calls) < 3  # product and cart pass; the checkout-link host check fails
+
+    store = Store(happy_routes())
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(store.handler)) as client:
+            return await wp.preflight(shop_domain=HOST, product_id=PID, click_id=CLICK, expected_currency="USD",
+                                      client=client, resolver=resolver)
+
+    got = asyncio.run(go())
+    assert len(store.requests) == 2
+    assert (got.verdict, got.retryable, got.guest_cart_maybe_created) == (Verdict.BLOCKED_UNKNOWN, True, False)
+
+
+@pytest.mark.parametrize("loc,ok", [
+    (f"https://{HOST}./checkout/?{Q}", True),
+    (f"https://{HOST}../checkout/?{Q}", False),
+    (f"https://{HOST}.../checkout/?{Q}", False),
+], ids=["one-root-dot", "two-dots", "three-dots"])
+def test_only_one_root_dot_is_the_store(loc, ok):
+    verdict = wp.classify_checkout_link_redirect(HOST, loc, CLICK)[0]
+    assert (verdict is Verdict.ELIGIBLE) is ok, verdict
+    if not ok:
+        assert verdict is Verdict.CHECKOUT_LINK_REFUSED
+
+
+def test_a_price_of_zero_is_unavailable_on_the_card_rail():
+    doc = product_doc(prices={"price": "0", "currency_code": "USD", "currency_minor_unit": 2})
+    store, got = check(happy_routes({(HOST, PRODUCT_PATH): _json(doc)}))
+    assert (got.verdict, got.reason, got.price_minor) == (Verdict.PRODUCT_UNAVAILABLE, "price_zero", 0)
+    assert len(store.requests) == 1
+
+
+@pytest.mark.parametrize("route", [
+    _raw(404, json.dumps({"code": "woocommerce_rest_product_invalid_id"}).encode(), content_type="application/json", content_encoding="gzip"),
+    _raw(404, b"\x1f\x8b\x08\x00rest", content_type="application/json"),
+], ids=["gzip-header", "gzip-magic"])
+def test_an_encoded_404_is_unknown_never_absent(route):
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): route}))
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, "product_404_not_json", True)
+
+
+def test_a_plain_html_404_is_still_no_store_api():
+    _, got = check(happy_routes({(HOST, PRODUCT_PATH): _raw(404, b"<html>nope</html>", content_type="text/html")}))
+    assert got.verdict is Verdict.STORE_API_ABSENT

@@ -359,6 +359,21 @@ async def test_one_log_line_per_call_without_listing_text(client, agents, caplog
     assert line["deadline_hit"] is False
 
 
+async def test_the_call_line_names_each_roles_times_and_thinking(client, monkeypatch, caplog):
+    m, s_ = FakeAgent(), FakeAgent()
+    monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
+        m, s_, matcher_model="gemini-test-m", sceptic_model="gemini-test-s",
+        thinking={"matcher": "LOW", "sceptic": "MEDIUM"}))
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await post(client, body())
+    assert res.status_code == 200
+    assert "roles" not in res.json() and "thinking" not in res.json()  # the log line only: the gateway's reply is as before
+    line = json.loads([r.getMessage() for r in caplog.records if r.name == rj.logger.name][0])
+    assert line["thinking"] == {"matcher": "LOW", "sceptic": "MEDIUM"}
+    assert line["roles"]["matcher"]["calls"] == line["roles"]["sceptic"]["calls"] == 1
+    assert line["roles"]["matcher"]["ok"] == 1 and isinstance(line["roles"]["sceptic"]["ms_max"], int)
+
+
 async def test_a_slow_judge_answers_inside_the_deadline(client, monkeypatch):
     class Slow:
         async def __call__(self, view, *, deadline, on_post):
