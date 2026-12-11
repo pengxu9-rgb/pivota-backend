@@ -1,5 +1,12 @@
-"""Exercise PostgreSQL temp-table reconciliation on isolated temporary relations only."""
+"""Exercise PostgreSQL temp-table reconciliation on isolated temporary relations only.
+
+Named `test_*_postgres.py`, so the Postgres dialect gate runs it against its shared
+DATABASE_URL. Every table it touches is a TEMP table created inside one rolled-back
+transaction: a temp table hides the shared table of the same name for this session
+(the prune SQL never schema-qualifies), and nothing outlives the transaction.
+"""
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,13 +14,23 @@ from databases import Database
 
 from services import catalog_sync_service as svc
 
+_URL = str(os.getenv("DATABASE_URL") or "")
+_SOCKET = os.getenv("MAGENTO_TEST_PG_SOCKET")
+
+
+def _database() -> Database:
+    if _URL.startswith("postgres"):
+        return Database(_URL)
+    # Local alternative: a throwaway cluster on a Unix socket.
+    return Database("postgresql:///magento_catalog_test", host=str(Path(_SOCKET).resolve()),
+                    port=int(os.environ["MAGENTO_TEST_PG_PORT"]))
+
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not os.getenv("MAGENTO_TEST_PG_SOCKET"), reason="requires isolated test PostgreSQL Unix socket")
+@pytest.mark.skipif(not (_URL.startswith("postgres") or _SOCKET),
+                    reason="needs a real Postgres DATABASE_URL (or MAGENTO_TEST_PG_SOCKET) — production-dialect gate")
 async def test_market_and_keyset_boundaries_retire_only_missing_product_and_child(monkeypatch):
-    from pathlib import Path
-    socket_dir = str(Path(os.environ["MAGENTO_TEST_PG_SOCKET"]).resolve())
-    db = Database("postgresql:///magento_catalog_test", host=socket_dir, port=int(os.environ["MAGENTO_TEST_PG_PORT"]))
+    db = _database()
     monkeypatch.setattr(svc, "database", db)
     monkeypatch.setattr(svc, "write_writer_audit_log", AsyncMock())
     monkeypatch.setattr(svc, "upsert_catalog_row_trust_many", AsyncMock())
