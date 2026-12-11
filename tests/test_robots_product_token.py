@@ -366,6 +366,8 @@ def test_a_named_group_without_a_crawl_delay_drops_the_wildcard_delay(monkeypatc
 def test_crawl_delays_of_merged_groups_and_decimal_delays(monkeypatch: pytest.MonkeyPatch) -> None:
     robots = "User-agent: PivotaAgent\nCrawl-delay: 2.5\n\nUser-agent: PivotaAgent/1.0\nCrawl-delay: 4\n"
     assert _delay(monkeypatch, robots) == 4.0
+    larger_first = "User-agent: PivotaAgent\nCrawl-delay: 4\n\nUser-agent: PivotaAgent/1.0\nCrawl-delay: 2.5\n"
+    assert _delay(monkeypatch, larger_first) == 4.0
     assert _delay(monkeypatch, "User-agent: PivotaAgent\nCrawl-delay: 2.5\n") == 2.5
     for junk in ("nan", "inf", "-3", "1e9", "soon"):
         assert _delay(monkeypatch, f"User-agent: PivotaAgent\nCrawl-delay: {junk}\n") is None, junk
