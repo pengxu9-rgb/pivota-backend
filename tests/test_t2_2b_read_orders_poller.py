@@ -12,6 +12,7 @@ shape as test_t2_2_external_conversion_closure).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -447,3 +448,42 @@ async def test_the_summary_carries_the_skipped_claimed_counter_from_the_start(mo
         merchant_id="merch_test", credentials=CREDS
     )
     assert summary["skipped_claimed"] == 0
+
+
+# --- what the shopper paid with, and the fields every page asks for ------------------------------
+
+
+@pytest.mark.asyncio
+async def test_poller_stores_what_the_shopper_paid_with(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(poller, "database", fake)
+    monkeypatch.setattr(svc, "database", fake)
+    calls = _install_fetch(monkeypatch, [[_order(payment_gateway_names=["paypal"])]])
+
+    await poller.poll_external_conversions_for_merchant(merchant_id="merch_test", credentials=CREDS)
+
+    assert "payment_gateway_names" in calls[0]["fields"].split(",")
+    md = json.loads(fake.edges[("merch_test", "7001")]["metadata"])
+    assert md["payment_methods"] == ["paypal"] and md["payment_gateways"] == ["paypal"]
+
+
+@pytest.mark.asyncio
+async def test_every_page_asks_for_the_trimmed_fields(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(poller, "database", fake)
+    monkeypatch.setattr(svc, "database", fake)
+    seen: List[Dict[str, Any]] = []
+    pages = [([_order()], "cursor_page_2"), ([_order(id=7002)], None)]
+
+    async def fake_fetch(*, shop_domain, access_token, api_version, params):
+        seen.append(dict(params))
+        return pages[len(seen) - 1]
+
+    monkeypatch.setattr(poller, "_fetch_orders_page", fake_fetch)
+    await poller.poll_external_conversions_for_merchant(merchant_id="merch_test", credentials=CREDS)
+
+    assert len(seen) == 2
+    assert seen[1]["page_info"] == "cursor_page_2"
+    # Shopify allows only limit (and fields) with a cursor: no filters on page 2.
+    assert set(seen[1]) == {"limit", "page_info", "fields"}
+    assert seen[0]["fields"] == seen[1]["fields"] == poller._ORDER_FIELDS
