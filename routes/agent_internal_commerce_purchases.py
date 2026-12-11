@@ -753,7 +753,8 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
     try:
         parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
         if parent is None:
-            heal = purchases.ensure_reap_parent if rail == "reap" else purchases.ensure_a2a_parent
+            heal = {"reap": purchases.ensure_reap_parent, "a2a": purchases.ensure_a2a_parent,
+                    "shop_pay": purchases.ensure_shop_pay_parent}[rail]
             await heal(rail_id, basis="backfill")
             parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
         return str(parent["id"]) if parent else None
