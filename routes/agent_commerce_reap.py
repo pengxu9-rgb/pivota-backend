@@ -2575,8 +2575,9 @@ async def _replayed_purchase_id(
     return stored or None
 
 
-#: A rail's own purchase id, as a key row stores it (Reap `rp_`, the A2A rail `ap_`).
-_RAIL_PURCHASE_ID_RE = re.compile(r"(?:rp|ap)_[0-9a-f]{24}")
+#: A rail's own purchase id, as a key row stores it (Reap `rp_`, the A2A rail `ap_`, the Shop Pay rail `sp_`, ADR-036:
+#: db/shop_pay_rail_ledger._ID_RE). A conflict names it so the caller reads that purchase instead of buying again.
+_RAIL_PURCHASE_ID_RE = re.compile(r"(?:rp|ap|sp)_[0-9a-f]{24}")
 
 #: `reap_agentic_purchase_keys.purchase_id` of a key whose request was REFUSED (not a purchase).
 _REFUSED_KEY_PREFIX = "refused:"

@@ -116,7 +116,7 @@ async def test_the_self_heal_builds_the_same_schema_as_migrations_264_268_and_31
         await database.execute(statement)
     # 268 widened the rail CHECK, 316 (the Shop Pay rail) the rail and the executor; the module's one CREATE TABLE
     # carries the widened lists.
-    for name in ("268_a2a_rail_ledger.sql", "316_shop_pay_rail_ledger.sql"):
+    for name in ("268_a2a_rail_ledger.sql", "316_shop_pay_rail_ledger.sql.disabled"):
         for statement in split_statements((_MIGRATION.parent / name).read_text(encoding="utf-8")):
             if "agent_purchases " in statement and "CONSTRAINT" in statement:
                 await database.execute(statement)

@@ -442,6 +442,38 @@ async def test_a_lost_key_race_to_a_reap_purchase_is_handed_to_the_reap_route(cl
     assert stubs.reap_routing == [None]
 
 
+@pytest.mark.parametrize("winner", ["sp_0123456789abcdef01234567", "refused:merchant_not_eligible", "x"])
+async def test_a_lost_key_race_to_a_purchase_on_no_rail_this_door_opens_is_refused_never_read_as_a2a(
+        client, stubs, monkeypatch, winner):
+    async def _other_won(**kwargs):
+        return winner
+
+    read_as_a2a = []
+    real = unified_routes._a2a_accepted
+
+    async def _spy(purchase_id, *a, **k):
+        read_as_a2a.append(purchase_id)
+        return await real(purchase_id, *a, **k)
+
+    monkeypatch.setattr(reap_routes, "_claim_idempotency_key", _other_won)
+    monkeypatch.setattr(unified_routes, "_a2a_accepted", _spy)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, resp.text
+    assert read_as_a2a == [] and await _count("a2a_rail_purchases") == 0
+
+
+def test_a_conflict_names_the_callers_own_purchase_on_every_rail():
+    for purchase_id in ("rp_0123456789abcdef01234567", "ap_0123456789abcdef01234567", "sp_0123456789abcdef01234567"):
+        assert reap_routes._RAIL_PURCHASE_ID_RE.fullmatch(purchase_id)
+        exc = unified_routes.reap_svc.PurchaseRefused("idempotency_conflict")
+        exc.existing_purchase_id = purchase_id
+        got = json.loads(reap_routes._refused(exc).body)
+        assert got["purchase_id"] == purchase_id and got["rail"] == {"rp": "reap", "ap": "a2a", "sp": "shop_pay"}[
+            purchase_id[:2]]
+    for not_one in ("sp_0123", "xp_0123456789abcdef01234567", "refused:merchant_not_eligible"):
+        assert not reap_routes._RAIL_PURCHASE_ID_RE.fullmatch(not_one)
+
+
 # ── routing ──────────────────────────────────────────────────────────────────────────────────
 
 

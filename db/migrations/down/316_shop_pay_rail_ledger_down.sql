@@ -1,7 +1,8 @@
 -- Reverses 316, ONE statement: refused while any Shop Pay purchase exists, in its own table or as a parent row (they
 -- are the record of what Pivota sent to a store on the buyer's behalf), so nothing is dropped. Both tables are locked
 -- first (ACCESS EXCLUSIVE), so no purchase is committed between the check and the drop. Empty: the parent's CHECKs go
--- back to 268's lists and both tables go.
+-- back to 268's lists, both tables go (the guard trigger with its table), and the guard function.
+-- Applied the same way as 316: by hand, as a gated one-off.
 DO $down$
 BEGIN
     SET LOCAL lock_timeout = '5s';
@@ -21,5 +22,6 @@ BEGIN
     ALTER TABLE public.agent_purchases ADD CONSTRAINT ck_agent_purchases_executor CHECK (executor IN ('rail_managed'));
     DROP TABLE IF EXISTS public.shop_pay_purchases;
     DROP TABLE IF EXISTS public.shop_pay_rail_worker_heartbeat;
+    DROP FUNCTION IF EXISTS public.shop_pay_purchases_guard();
 END
 $down$;

@@ -22,8 +22,9 @@ rows that function and the rail's worker move; it calls nothing outside the data
    login PR) is NULLed by every terminal write, and a CHECK refuses a terminal row that still holds one. No address,
    email or phone is stored on this rail: the address is read through for display only.
 
-The same DDL is in db/migrations/316_shop_pay_rail_ledger.sql; `ensure_shop_pay_rail_schema` runs it at boot on
-both dialects (db/schema_guard.ensure_required_schema_light). Two new, empty tables: they lock nothing that exists.
+The same DDL is in db/migrations/316_shop_pay_rail_ledger.sql.disabled (HAND-APPLIED, in parts, by its kit);
+`ensure_shop_pay_rail_schema` runs it at boot on SQLite always and on Postgres only with SHOP_PAY_RAIL_SCHEMA_ENABLED
+on (db/schema_guard.ensure_required_schema_light). A BEFORE UPDATE trigger holds the moves a CHECK cannot see.
 """
 
 from __future__ import annotations
@@ -148,8 +149,11 @@ CREATE TABLE IF NOT EXISTS shop_pay_purchases (
         complete_started_at IS NULL OR state::text IN ('completing', 'completed', 'failed')),
     CONSTRAINT ck_shop_pay_purchases_completing CHECK (
         state <> 'completing' OR (complete_started_at IS NOT NULL AND store_checkout_id IS NOT NULL
-                                  AND pay_confirmed_at IS NOT NULL)),
+                                  AND pay_confirmed_at IS NOT NULL AND pay_checkout_fingerprint IS NOT NULL
+                                  AND pay_total_minor IS NOT NULL AND pay_currency IS NOT NULL)),
     CONSTRAINT ck_shop_pay_purchases_completed CHECK (state <> 'completed' OR complete_started_at IS NOT NULL),
+    CONSTRAINT ck_shop_pay_purchases_terminal CHECK (
+        (state::text IN ('completed', 'failed', 'refused', 'expired')) = (terminal_at IS NOT NULL)),
     CONSTRAINT ck_shop_pay_purchases_token_ends CHECK (terminal_at IS NULL OR buyer_token_ciphertext IS NULL)
 )
 """
@@ -166,6 +170,61 @@ CREATE INDEX IF NOT EXISTS idx_shop_pay_purchases_owner
 _CREATE_PURCHASES_DUE_INDEX = """
 CREATE INDEX IF NOT EXISTS idx_shop_pay_purchases_due
     ON shop_pay_purchases (state, next_poll_at)
+"""
+#: One store checkout is one purchase's: two purchases never share it.
+_CREATE_PURCHASES_STORE_CHECKOUT_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS uq_shop_pay_purchases_store_checkout
+    ON shop_pay_purchases (merchant_domain, store_checkout_id) WHERE store_checkout_id IS NOT NULL
+"""
+#: THE MOVES A CHECK CANNOT SEE (a CHECK reads one row version, never the one before it). Before every UPDATE:
+#:   * the complete's journal stamp, once written, is never changed or cleared;
+#:   * the store checkout, once recorded, is never replaced; it is cleared (NULL) only on an ended row that stays
+#:     ended (the staging scrub's link clearing; a `completing` row is held there and never written);
+#:   * `completing` is left only for the store's answer (completed | failed);
+#:   * an ended row (completed, failed, refused, expired) never changes state again.
+#: Each refusal is SQLSTATE 23514 (check_violation), as a CHECK's is. Installed once (the boot heal's guard looks for
+#: the trigger by name): a change to it ships as a new migration, as 246's did.
+_GUARD_FUNCTION_PG = """
+CREATE OR REPLACE FUNCTION shop_pay_purchases_guard() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF OLD.complete_started_at IS NOT NULL AND NEW.complete_started_at IS DISTINCT FROM OLD.complete_started_at THEN
+        RAISE EXCEPTION 'shop_pay_purchases: the journal stamp is never changed' USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.store_checkout_id IS NOT NULL AND NEW.store_checkout_id IS DISTINCT FROM OLD.store_checkout_id
+       AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state) THEN
+        RAISE EXCEPTION 'shop_pay_purchases: the store checkout is never replaced' USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.state = 'completing' AND NEW.state NOT IN ('completing', 'completed', 'failed') THEN
+        RAISE EXCEPTION 'shop_pay_purchases: completing ends only as completed or failed'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.state IN ('completed', 'failed', 'refused', 'expired') AND NEW.state <> OLD.state THEN
+        RAISE EXCEPTION 'shop_pay_purchases: an ended purchase never changes state' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$fn$
+"""
+_CREATE_GUARD_TRIGGER_PG = """
+CREATE TRIGGER trg_shop_pay_purchases_guard BEFORE UPDATE ON shop_pay_purchases
+    FOR EACH ROW EXECUTE FUNCTION shop_pay_purchases_guard()
+"""
+_GUARD_TRIGGER_MISSING = (
+    "NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('shop_pay_purchases') "
+    "AND tgname = 'trg_shop_pay_purchases_guard' AND NOT tgisinternal)"
+)
+#: The same four rules on SQLite (local and test databases).
+_CREATE_GUARD_TRIGGER_SQLITE = """
+CREATE TRIGGER IF NOT EXISTS trg_shop_pay_purchases_guard BEFORE UPDATE ON shop_pay_purchases
+FOR EACH ROW WHEN
+    (OLD.complete_started_at IS NOT NULL AND NEW.complete_started_at IS NOT OLD.complete_started_at)
+    OR (OLD.store_checkout_id IS NOT NULL AND NEW.store_checkout_id IS NOT OLD.store_checkout_id
+        AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state))
+    OR (OLD.state = 'completing' AND NEW.state NOT IN ('completing', 'completed', 'failed'))
+    OR (OLD.state IN ('completed', 'failed', 'refused', 'expired') AND NEW.state <> OLD.state)
+BEGIN
+    SELECT RAISE(ABORT, 'shop_pay_purchases guard: a move no CHECK can see');
+END
 """
 #: ONE row, stamped by every tick of the rail's worker that will step purchases, read by the create route.
 _CREATE_WORKER_HEARTBEAT_PG = """
@@ -199,13 +258,20 @@ async def ensure_shop_pay_rail_schema() -> None:
         # Built only while missing, under the heal lock_timeout (see db/agent_purchase_ledger).
         from db.schema_guard import _ensure_index
 
-        for statement in (_CREATE_PURCHASES_OWNER_INDEX, _CREATE_PURCHASES_DUE_INDEX):
+        for statement in (_CREATE_PURCHASES_OWNER_INDEX, _CREATE_PURCHASES_DUE_INDEX,
+                          _CREATE_PURCHASES_STORE_CHECKOUT_INDEX):
             await _ensure_index(statement)
+        from db.schema_guard import _heal_guarded
+
+        await _heal_guarded("shop_pay_purchases", _GUARD_TRIGGER_MISSING,
+                            _GUARD_FUNCTION_PG + ";\n" + _CREATE_GUARD_TRIGGER_PG + ";")
         await database.execute(_CREATE_WORKER_HEARTBEAT_PG)
     else:
         await database.execute(_CREATE_PURCHASES_SQLITE)
         await database.execute(_CREATE_PURCHASES_OWNER_INDEX)
         await database.execute(_CREATE_PURCHASES_DUE_INDEX)
+        await database.execute(_CREATE_PURCHASES_STORE_CHECKOUT_INDEX)
+        await database.execute(_CREATE_GUARD_TRIGGER_SQLITE)
         await database.execute(_CREATE_WORKER_HEARTBEAT_SQLITE)
 
 

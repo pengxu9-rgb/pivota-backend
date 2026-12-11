@@ -628,7 +628,12 @@ async def _open_a2a_purchase(
         # Ours is rolled back with its key write; the winner (on whichever rail) is the answer.
         if lost.winner.startswith("rp_"):
             raise
-        return await _a2a_accepted(lost.winner, agent_id, owner)
+        if lost.winner.startswith("ap_"):
+            return await _a2a_accepted(lost.winner, agent_id, owner)
+        # A winner on a rail this door does not open (the Shop Pay rail's comes with its worker), or a key row that
+        # names no purchase: never answered as an A2A purchase, as the replay branches refuse it.
+        logger.warning("agent_purchases: a lost key race names a rail this door does not open agent=%s", agent_id)
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
     except reap_svc.PurchaseRefused:
         raise
     except ValueError:

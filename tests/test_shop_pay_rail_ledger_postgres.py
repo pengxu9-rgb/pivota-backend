@@ -24,10 +24,12 @@ _IS_PG = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("po
 pytestmark = pytest.mark.skipif(not _IS_PG, reason="needs a Postgres DATABASE_URL")
 
 _ROOT = Path(__file__).resolve().parent.parent
-_UP = _ROOT / "db/migrations/316_shop_pay_rail_ledger.sql"
+_UP = _ROOT / "db/migrations/316_shop_pay_rail_ledger.sql.disabled"
 _DOWN = _ROOT / "db/migrations/down/316_shop_pay_rail_ledger_down.sql"
 _SAFE_DB_MARKERS = ("_test", "dialect_check")
 _DROP = "DROP TABLE IF EXISTS public.shop_pay_purchases, public.shop_pay_rail_worker_heartbeat, public.agent_purchases"
+_DROP_GUARD = "DROP FUNCTION IF EXISTS public.shop_pay_purchases_guard()"
+_RUNNER = _ROOT / "scripts/ops/apply_parted_migration.py"
 
 AGENT, OWNER = "agent_shoppay_pg", "c" * 64
 FP = "d" * 64
@@ -58,9 +60,30 @@ async def _parent_268(db):
         await db.execute(statement)
 
 
+def _runner():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("apply_parted_migration", _RUNNER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_kit(*args: str, options: str = ""):
+    """316 as its kit applies it: scripts/ops/apply_parted_migration.py, part by part, each part in its own transaction."""
+    from urllib.parse import quote
+
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    if options:
+        url = f"{url}{'&' if '?' in url else '?'}options={quote(options)}"
+    lines = []
+    code = _runner().run([str(_UP), "--apply", *args], url=url, out=lines.append)
+    return code, lines
+
+
 async def _apply_316(db):
-    for statement in _statements(_UP):
-        await db.execute(statement)
+    code, lines = _run_kit()
+    assert code == 0, lines
 
 
 @pytest.fixture(autouse=True)
@@ -78,12 +101,14 @@ async def db(monkeypatch):
         await database.connect()
     try:
         await database.execute(_DROP)
+        await database.execute(_DROP_GUARD)
         await _parent_268(database)
         await _apply_316(database)
         yield database
     finally:
         try:
             await database.execute(_DROP)
+            await database.execute(_DROP_GUARD)
         finally:
             if not was_connected and database.is_connected:
                 await database.disconnect()
@@ -108,6 +133,13 @@ _SHAPE_SQL = {
           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = 'public' AND c.relname IN ('shop_pay_purchases', 'shop_pay_rail_worker_heartbeat',
                                                       'agent_purchases')""",
+    "triggers": """
+        SELECT t.tgname AS k, pg_get_triggerdef(t.oid) || ' | ' || t.tgenabled::text AS v FROM pg_catalog.pg_trigger t
+         WHERE t.tgrelid IN (to_regclass('public.shop_pay_purchases'), to_regclass('public.agent_purchases'))
+           AND NOT t.tgisinternal""",
+    "functions": """
+        SELECT p.proname AS k, p.prosrc AS v FROM pg_catalog.pg_proc p
+         WHERE p.pronamespace = 'public'::regnamespace AND p.proname = 'shop_pay_purchases_guard'""",
 }
 
 
@@ -123,7 +155,9 @@ async def test_316_and_the_boot_heal_build_the_same_schema(db):
     import db.shop_pay_rail_ledger as ledger
 
     migrated = await _shape(db)
-    assert len(migrated["constraints"]) >= 12 and "shop_pay_purchases.ck_shop_pay_purchases_token_ends" in \
+    assert list(migrated["triggers"]) == ["trg_shop_pay_purchases_guard"] and list(migrated["functions"])
+    assert "uq_shop_pay_purchases_store_checkout" in migrated["indexes"]
+    assert len(migrated["constraints"]) >= 13 and "shop_pay_purchases.ck_shop_pay_purchases_token_ends" in \
         migrated["constraints"]
     # The heal's guards compare with exactly what PostgreSQL prints for the migrated CHECKs.
     assert migrated["constraints"]["agent_purchases.ck_agent_purchases_rail"] == purchases._RAIL_CHECK_PG_DEF + " | true"
@@ -145,18 +179,33 @@ async def test_316_and_the_boot_heal_build_the_same_schema(db):
 
 
 async def test_316_runs_twice_and_holds_under_an_empty_search_path(db):
-    from db.database import database
-
-    await _apply_316(db)
     before = await _shape(db)
-    await db.execute(_DROP)
-    await _parent_268(db)
-    async with database.connection() as conn:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL search_path = ''")
-            for statement in _statements(_UP):
-                await conn.execute(statement)
+    code, lines = _run_kit()
+    assert code == 0, lines
     assert await _shape(db) == before
+    await db.execute(_DROP)
+    await db.execute(_DROP_GUARD)
+    await _parent_268(db)
+    code, lines = _run_kit(options="-c search_path=")
+    assert code == 0, lines
+    assert await _shape(db) == before
+
+
+def test_316_is_hand_applied_in_parts_and_never_read_by_the_boot_runner():
+    from db.sql_migrations import is_hand_applied_migration, list_migration_files, split_parts
+
+    assert is_hand_applied_migration(str(_UP))
+    assert not [f for f in list_migration_files() if "316_" in os.path.basename(f)]
+    parts = split_parts(_UP.read_text("utf-8"))
+    assert [(name, mode) for name, mode, _ in parts] == [
+        ("1-tables", "transaction"), ("2-parent-checks", "transaction"), ("3-parent-validate", "transaction")]
+    # The parent's CHECKs: added NOT VALID under a short lock_timeout, validated in a part of their own.
+    _, _, checks = parts[1]
+    assert checks[0] == "SET LOCAL lock_timeout = '500ms'" and checks[2].count(") NOT VALID;") == 2
+    assert all("VALIDATE" not in st for st in checks)
+    assert [st for st in parts[2][2] if "VALIDATE" in st] == [
+        "ALTER TABLE public.agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_rail;".rstrip(";"),
+        "ALTER TABLE public.agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_executor;".rstrip(";")]
 
 
 # ── the money CHECKs, on Postgres, through the writers and around them ──────────────────────────
@@ -209,6 +258,78 @@ async def test_the_money_rules_hold_on_postgres(db):
                                              merchant_order_id="gid_order_1")
     assert done["state"] == "completed" and done["buyer_token_ciphertext"] is None
     assert done["terminal_at"].tzinfo is not None
+
+
+async def test_every_move_the_review_reproduced_is_refused_by_a_direct_update(db):
+    """F4 of the be review (12-11): each of these direct UPDATEs was ACCEPTED on PG 17 before the terminal CHECK, the
+    whole Pay tap in the completing CHECK, the partial UNIQUE and the guard trigger."""
+    import asyncpg
+    import db.shop_pay_rail_ledger as ledger
+
+    live = await _awaiting_pay_tapped()  # awaiting_pay, checkout gid_1, the Pay tap recorded
+    other = await ledger.create_purchase(agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain="brand.example",
+                                         checkout_url="https://brand.example/cart/2:1", market="US", currency="USD",
+                                         our_price_minor=4650)
+    failed = await ledger.create_purchase(agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain="brand.example",
+                                          checkout_url="https://brand.example/cart/3:1", market="US", currency="USD",
+                                          our_price_minor=4650)
+    assert [r for r in await ledger.claim_due_purchases("w2") if r["id"] == failed["id"]]
+    assert (await ledger.transition_as_holder(failed["id"], "w2", from_states=["opened"], to_state="failed",
+                                              last_error_code="store_refused"))["state"] == "failed"
+    dsn = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    raw = await asyncpg.connect(dsn)
+
+    async def refused(error, sql, *args):
+        before = await raw.fetchrow("SELECT * FROM public.shop_pay_purchases WHERE id = $1", args[0])
+        with pytest.raises(error):
+            await raw.execute(sql, *args)
+        assert await raw.fetchrow("SELECT * FROM public.shop_pay_purchases WHERE id = $1", args[0]) == before
+
+    try:
+        check, unique = asyncpg.CheckViolationError, asyncpg.UniqueViolationError
+        # The store checkout, once recorded, is never replaced; another purchase never takes it.
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_9' WHERE id = $1", live["id"])
+        # Nor cleared while the purchase is live (it would free the checkout for another purchase).
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1", live["id"])
+        await refused(unique, "UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_1' WHERE id = $1",
+                      other["id"])
+        # A row is ended exactly when terminal_at is set: `failed` with no terminal_at (and its token kept) is refused.
+        await refused(check, "UPDATE public.shop_pay_purchases SET state = 'failed', buyer_token_ciphertext = 'tc1.k.x' "
+                             "WHERE id = $1", other["id"])
+        await refused(check, "UPDATE public.shop_pay_purchases SET terminal_at = now() WHERE id = $1", other["id"])
+
+        got = await ledger.begin_complete_as_holder(live["id"], "w1", checkout_fingerprint=FP)
+        assert got["state"] == "completing"
+        # completing holds the buyer's whole Pay tap.
+        for column in ("pay_checkout_fingerprint", "pay_total_minor", "pay_currency"):
+            await refused(check, f"UPDATE public.shop_pay_purchases SET {column} = NULL WHERE id = $1", live["id"])
+        # The journal stamp is never cleared, so completing is never left except for the store's answer.
+        for state in ("refused", "awaiting_pay", "expired"):
+            await refused(check, "UPDATE public.shop_pay_purchases SET state = $2::text, complete_started_at = NULL, "
+                                 "terminal_at = CASE WHEN $2::text = 'awaiting_pay' THEN NULL ELSE now() END "
+                                 "WHERE id = $1",
+                          live["id"], state)
+        await refused(check, "UPDATE public.shop_pay_purchases SET complete_started_at = now() - interval '1 day' "
+                             "WHERE id = $1", live["id"])
+
+        done = await ledger.transition_as_holder(live["id"], "w1", from_states=["completing"], to_state="completed",
+                                                 merchant_order_id="gid_order_1")
+        assert done["state"] == "completed"
+        # An ended row never changes state again.
+        await refused(check, "UPDATE public.shop_pay_purchases SET state = 'failed' WHERE id = $1", live["id"])
+        await refused(check, "UPDATE public.shop_pay_purchases SET state = 'completing', terminal_at = NULL "
+                             "WHERE id = $1", failed["id"])
+        await refused(check, "UPDATE public.shop_pay_purchases SET state = 'opened', terminal_at = NULL WHERE id = $1",
+                      failed["id"])
+        # Nor cleared in the same statement that would change an ended row's state.
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = NULL, state = 'failed' "
+                             "WHERE id = $1", live["id"])
+        # The one change to a recorded checkout: cleared on an ended row that stays ended (the staging scrub's).
+        await raw.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1", live["id"])
+        assert await raw.fetchval("SELECT store_checkout_id FROM public.shop_pay_purchases WHERE id = $1",
+                                  live["id"]) is None
+    finally:
+        await raw.close()
 
 
 async def test_the_heartbeat_on_postgres(db):
@@ -271,6 +392,17 @@ async def test_316_survives_a_real_pg_dump_and_pg_restore(db):
     try:
         await admin.execute(f'DROP DATABASE IF EXISTS "{dst}"')
         await admin.execute(f'CREATE DATABASE "{dst}"')
+        # `pg_dump -t` takes tables, never functions: the guard's function comes from 316's own statement, as a
+        # whole-database dump would carry it.
+        from db.sql_migrations import split_parts
+
+        guard = [st for st in split_parts(_UP.read_text("utf-8"))[0][2] if "CREATE OR REPLACE FUNCTION" in st]
+        assert len(guard) == 1
+        first = await asyncpg.connect(f"{base}/{dst}")
+        try:
+            await first.execute(guard[0])
+        finally:
+            await first.close()
         tables = [arg for t in _TABLES for arg in ("-t", f"public.{t}")]
         blob = subprocess.run([dump, "-Fc", "--no-owner", "--no-privileges", *tables, f"{base}/{name}"],
                               capture_output=True, check=True).stdout
@@ -289,6 +421,10 @@ async def test_316_survives_a_real_pg_dump_and_pg_restore(db):
                                        row["id"]) == FP
             with pytest.raises(asyncpg.CheckViolationError):
                 await conn.execute("UPDATE public.shop_pay_purchases SET state = 'completed' WHERE id = $1", row["id"])
+            # The guard came back too, firing.
+            with pytest.raises(asyncpg.CheckViolationError, match="never replaced"):
+                await conn.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_9' WHERE id = $1",
+                                   row["id"])
         finally:
             await conn.close()
     finally:

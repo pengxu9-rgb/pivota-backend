@@ -9,7 +9,7 @@
 - **ADR-016 (proposed):** Pivota is non-custodial. This rail keeps that: Shop Pay charges the buyer and the store is merchant of record. Pivota names the buyer's saved instrument by id, holds no card data and no funds.
 - **ADR-029 (proposed):** one payment router. This adds a third rail to it.
 - **ADR-030 (proposed):** Pivota as a protocol platform. This rail uses the store's own UCP door and Shop's wallet. It integrates no store and holds no merchant key.
-- Design: `reports/agenpaz_shop_pay_and_link_design_rev2_2026_12_11.md` (sections 3 and 5). This ADR records what was decided from it.
+- Design: the AgenPaz Shop Pay and Link design, rev 2 (2026-12-11, sections 3 and 5; an internal note, not in this repository). This ADR records what was decided from it.
 
 ## Context
 
@@ -42,13 +42,13 @@ The router takes `shop_pay` on an EXPLICIT choice only. The no-choice rule (A2A 
 ### D2. The block lifts in ONE backend function, nowhere else
 
 - `services/payment_orchestration/shop_pay_complete.py` holds the only code path that sends `complete_checkout`. `merchant_ucp_checkout._ALLOWED_TOOLS` gains nothing. The send path is reachable only from that function, as `RELAY_ONLY_ACTIONS` is for the A2A relay.
-- It refuses unless every one of these holds: the rail flag and the sender flag are on and the kill switch is off; the purchase is an `sp_` row in `completing` with its dispatch journal row written; the market and the agent are on the pilot lists; a fresh `get_checkout` still matches the buyer's recorded Pay tap (total, currency, address, instrument, checkout fingerprint); the instrument is one Shop Pay instrument from the latest checkout response, by `id`, with no `credential` member. The function has no parameter through which a card or token could be passed.
+- It refuses unless every one of these holds: the rail flag and the sender flag are on and the kill switch is off; the purchase is an `sp_` row in `completing` with its dispatch journal stamp (`complete_started_at`, a column on the row) written; the market and the agent are on the pilot lists; a fresh `get_checkout` still matches the buyer's recorded Pay tap (total, currency, address, instrument, checkout fingerprint); the instrument is one Shop Pay instrument from the latest checkout response, by `id`, with no `credential` member. The function has no parameter through which a card or token could be passed.
 - The gateway does NOT change: `ucpBuyerAgentClient.js` keeps its throw, and `ucpCompletionGate.js` stays unconnected.
 
 ### D3. Money safety
 
-- One checkout per purchase: `checkout_id` is written once (compare-and-set); `create_checkout` carries `pvt-<sp id>-create`; a create timeout is `outcome_unknown`, never resent.
-- One complete per purchase: the journal row and the key `pvt-<sp id>-complete` are written BEFORE the send and never regenerated. A timeout or unreadable answer is the HELD code `complete_outcome_unknown`, then reads only (`get_checkout` with backoff). No automatic resend.
+- One checkout per purchase: `store_checkout_id` is written once (compare-and-set) and never replaced (a trigger; it is cleared only on an ended row), and no two purchases hold the same store checkout (a partial UNIQUE on `merchant_domain, store_checkout_id`); `create_checkout` carries `pvt-<sp id>-create`; a create timeout is `outcome_unknown`, never resent.
+- One complete per purchase: the journal stamp (`complete_started_at`) and the key `pvt-<sp id>-complete` are written BEFORE the send and never regenerated. The schema holds it too: the stamp is never changed, `completing` needs the stamp and the buyer's whole Pay tap and ends only as `completed` or `failed`, and an ended row (exactly the rows with `terminal_at`) never changes state. A timeout or unreadable answer is the HELD code `complete_outcome_unknown`, then reads only (`get_checkout` with backoff). No automatic resend.
 - No "you weren't charged" unless the store's answer proves it.
 
 ### D4. Tokens and buyer data
@@ -68,7 +68,7 @@ The existing agent profile stays byte-identical (`payment_handlers: {}`, `comple
 
 ## What Shopify must grant (not self-serve)
 
-The checkout-completion permission on our client, and the wallet scopes that list the buyer's saved instruments. Neither has a public application. The questions are in `reports/shop_pay_questions_for_shopify_2026_12_11.md` (Q1-Q6, sent by the owner). If Shopify does not grant both, this rail cannot run, and nothing here is a substitute.
+The checkout-completion permission on our client, and the wallet scopes that list the buyer's saved instruments. Neither has a public application. The questions (Q1-Q6) were sent by the owner on 2026-12-11; they are kept outside this repository. If Shopify does not grant both, this rail cannot run, and nothing here is a substitute.
 
 ## Phases
 

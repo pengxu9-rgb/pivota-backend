@@ -282,6 +282,9 @@ VALUES: Dict[Any, Any] = {
     ("reap_checkout_dispatch_resolution_audit", "checkout_id_source"): "'journal_observed'",
     ("reap_checkout_dispatch_resolution_audit", "resolved_state"): "'awaiting_approval'",
     ("a2a_rail_purchases", "state"): "'completed'", ("reap_agentic_purchases", "state"): "'completed'",
+    # A live row, so the token the filler writes is allowed (an ended row holds none) and the scrub ends it first.
+    # Named, since 316's terminal CHECK also lists states and the first word of a list would be 'completed'.
+    ("shop_pay_purchases", "state"): "'opened'",
     ("reap_agentic_enrollments", "status"): "'dead'",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
@@ -890,7 +893,8 @@ async def test_live_shop_pay_purchases_end_within_their_own_checks_and_a_sent_co
     assert await db.fetchval("SELECT store_checkout_id FROM shop_pay_purchases WHERE id = 'sp_over'") is None
 
     await _fill(db, "shop_pay_purchases", id="'sp_sent'", state="'completing'", complete_started_at="now()",
-                terminal_at="NULL", pay_confirmed_at="now()")
+                terminal_at="NULL", pay_confirmed_at="now()", pay_checkout_fingerprint="'fp'", pay_total_minor="1",
+                pay_currency="'USD'")
     before = await db.fetchrow("SELECT * FROM shop_pay_purchases WHERE id = 'sp_sent'")
     code, lines = await _run(db, "scrub", "--apply", only=["shop_pay_purchases"])
     assert code == P.EXIT_STOP

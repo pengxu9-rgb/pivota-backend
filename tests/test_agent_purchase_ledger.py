@@ -85,10 +85,10 @@ def _last_widening(column: str) -> str:
     """The CHECK the LAST migration that re-adds ck_agent_purchases_<column> leaves (268 widened the rail; 316, the
     Shop Pay rail, widened the rail and the executor). Each re-add is preceded by its DROP."""
     found = None
-    for name in ("268_a2a_rail_ledger.sql", "316_shop_pay_rail_ledger.sql"):
+    for name in ("268_a2a_rail_ledger.sql", "316_shop_pay_rail_ledger.sql.disabled"):
         text = (_REPO / "db/migrations" / name).read_text("utf-8")
         match = re.search(
-            rf"ADD CONSTRAINT ck_agent_purchases_{column} (CHECK \({column}(?:::text)? IN \([^)]*\)\))", text)
+            rf"ADD CONSTRAINT ck_agent_purchases_{column}\s+(CHECK \({column}(?:::text)? IN \([^)]*\)\))", text)
         if match:
             assert re.search(rf"DROP CONSTRAINT IF EXISTS (public\.)?ck_agent_purchases_{column}\b", text), name
             found = match.group(1)

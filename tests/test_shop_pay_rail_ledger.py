@@ -88,9 +88,12 @@ async def _raw(sql, **values):
 
 
 async def _refused_by_a_check(sql, **values):
+    """Refused by the schema: a CHECK, or the guard trigger (it runs BEFORE the row's CHECKs, for the moves a CHECK
+    cannot see)."""
     with pytest.raises(Exception) as caught:
         await _raw(sql, **values)
-    assert "CHECK constraint failed" in str(caught.value), caught.value
+    assert any(word in str(caught.value) for word in ("CHECK constraint failed", "shop_pay_purchases guard")), \
+        caught.value
 
 
 # ── the map ──────────────────────────────────────────────────────────────────────────────────────
@@ -260,6 +263,32 @@ async def test_a_refusal_racing_the_journal_is_a_lost_write():
 
 
 # ── the CHECKs, around the writers ───────────────────────────────────────────────────────────────
+
+
+async def test_the_guard_and_the_tightened_checks_refuse_the_moves_the_review_found():
+    """The SQLite side of tests/test_shop_pay_rail_ledger_postgres.py's proof (F4 of the 12-11 review)."""
+    live = await _awaiting_pay()
+    await _tapped(live)
+    other = await _open(checkout_url="https://brand.example/cart/2:1")
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET store_checkout_id = 'gid_9' WHERE id = :id", id=live["id"])
+    with pytest.raises(Exception, match="UNIQUE constraint failed"):
+        await _raw("UPDATE shop_pay_purchases SET store_checkout_id = 'gid_1' WHERE id = :id", id=other["id"])
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET state = 'failed' WHERE id = :id", id=other["id"])
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET terminal_at = CURRENT_TIMESTAMP WHERE id = :id",
+                              id=other["id"])
+    live = await ledger.begin_complete_as_holder(live["id"], "w1", checkout_fingerprint=FP)
+    for column in ("pay_checkout_fingerprint", "pay_total_minor", "pay_currency"):
+        await _refused_by_a_check(f"UPDATE shop_pay_purchases SET {column} = NULL WHERE id = :id", id=live["id"])
+    for state in ("refused", "awaiting_pay"):
+        await _refused_by_a_check("UPDATE shop_pay_purchases SET state = :s, complete_started_at = NULL WHERE id = :id",
+                                  s=state, id=live["id"])
+    done = await _to(live, "completed", merchant_order_id="gid_order_1")
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET state = 'failed' WHERE id = :id", id=done["id"])
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET state = 'completing', terminal_at = NULL WHERE id = :id",
+                              id=done["id"])
+    # Cleared on an ended row that stays ended: the staging scrub's one change to a recorded checkout.
+    await _raw("UPDATE shop_pay_purchases SET store_checkout_id = NULL WHERE id = :id", id=done["id"])
+    assert (await ledger.get_purchase_internal(done["id"]))["store_checkout_id"] is None
 
 
 async def test_the_checks_refuse_what_the_writers_never_write():

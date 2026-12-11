@@ -24,9 +24,28 @@ _DROP = "DROP TABLE IF EXISTS public.shop_pay_purchases, public.shop_pay_rail_wo
 _ENV = "SHOP_PAY_RAIL_SCHEMA_ENABLED"
 
 
-def _ours(ident: str) -> bool:
-    """A DDL command's object is one of 316's: the three tables, or an index or constraint on them."""
-    return "agent_purchases" in ident or "shop_pay_" in ident
+_TABLES_316 = frozenset({"public.agent_purchases", "public.shop_pay_purchases", "public.shop_pay_rail_worker_heartbeat"})
+_GUARD_FUNCTION = "public.shop_pay_purchases_guard()"
+
+
+def _ours(rel: str, ident: str) -> bool:
+    """A DDL command's object is one of 316's: one of its three tables, or an index, constraint or trigger ON one of
+    them (read by the table it is on, never by its name), or the guard function."""
+    return rel in _TABLES_316 or ident == _GUARD_FUNCTION
+
+
+#: The table a DDL command's object is on: the table itself, an index's table, a constraint's or a trigger's.
+_REL_OF = """
+    (SELECT n.nspname || '.' || c.relname FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.oid = CASE r.classid
+          WHEN 'pg_catalog.pg_class'::regclass THEN coalesce(
+              (SELECT i.indrelid FROM pg_catalog.pg_index i WHERE i.indexrelid = r.objid), r.objid)
+          WHEN 'pg_catalog.pg_constraint'::regclass THEN
+              (SELECT k.conrelid FROM pg_catalog.pg_constraint k WHERE k.oid = r.objid)
+          WHEN 'pg_catalog.pg_trigger'::regclass THEN
+              (SELECT t.tgrelid FROM pg_catalog.pg_trigger t WHERE t.oid = r.objid)
+      END)"""
 
 
 @pytest.fixture
@@ -47,17 +66,18 @@ async def db(monkeypatch):
         await database.execute(_DROP)
         # The parent as production has it: 268's lists, 264's indexes.
         await _parent_268(database)
-        await database.execute(f"CREATE TABLE {seen} (tag text, ident text)")
+        await database.execute(f"CREATE TABLE {seen} (tag text, ident text, rel text)")
         await database.execute(
             f"CREATE FUNCTION {fn}() RETURNS event_trigger LANGUAGE plpgsql AS $f$ DECLARE r record; BEGIN "
             f"FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP "
-            f"INSERT INTO {seen} VALUES (r.command_tag, coalesce(r.object_identity, '')); END LOOP; END $f$")
+            f"INSERT INTO {seen} VALUES (r.command_tag, coalesce(r.object_identity, ''), coalesce({_REL_OF}, '')); "
+            f"END LOOP; END $f$")
         await database.execute(f"CREATE EVENT TRIGGER {trigger} ON ddl_command_end EXECUTE FUNCTION {fn}()")
 
         async def ours():
-            rows = await database.fetch_all(f"SELECT tag, ident FROM {seen}")
+            rows = await database.fetch_all(f"SELECT tag, ident, rel FROM {seen}")
             await database.execute(f"DELETE FROM {seen}")
-            return sorted((r["tag"], r["ident"]) for r in rows if _ours(r["ident"]))
+            return sorted((r["tag"], r["ident"]) for r in rows if _ours(r["rel"], r["ident"]))
 
         yield database, ours
     finally:
@@ -89,6 +109,14 @@ async def test_a_boot_with_the_flag_off_issues_no_ddl_on_316s_tables_and_with_it
     from db.schema_guard import ensure_required_schema_light
 
     database, ours = db
+    # The recorder reads an object by the table it is on, not by its name (F8 of the 12-11 review): an index named
+    # for nothing of 316's, on the parent, is seen; one on another table is not.
+    await database.execute("CREATE INDEX zz_probe_unnamed ON public.agent_purchases (id)")
+    await database.execute("CREATE TABLE public.zz_probe_other_shop_pay_ (id int)")
+    await database.execute("CREATE INDEX zz_probe_other_idx ON public.zz_probe_other_shop_pay_ (id)")
+    assert await ours() == [("CREATE INDEX", "public.zz_probe_unnamed")]
+    await database.execute("DROP TABLE public.zz_probe_other_shop_pay_")
+    await database.execute("DROP INDEX public.zz_probe_unnamed")
     before = await _defs(database)
     assert any("'a2a'" in d and "shop_pay" not in d for _, d, _ in before), before
 
@@ -109,6 +137,9 @@ async def test_a_boot_with_the_flag_off_issues_no_ddl_on_316s_tables_and_with_it
     assert ("ALTER TABLE", "public.agent_purchases") in built, built
     assert ("CREATE TABLE", "public.shop_pay_purchases") in built, built
     assert ("CREATE TABLE", "public.shop_pay_rail_worker_heartbeat") in built, built
+    assert ("CREATE INDEX", "public.uq_shop_pay_purchases_store_checkout") in built, built
+    assert ("CREATE FUNCTION", _GUARD_FUNCTION) in built, built
+    assert [t for t, i in built if t == "CREATE TRIGGER"] == ["CREATE TRIGGER"], built
     after = {name: (d, valid) for name, d, valid in await _defs(database)}
     assert after["ck_agent_purchases_rail"] == (purchases._RAIL_CHECK_PG_DEF, True)
     assert after["ck_agent_purchases_executor"] == (purchases._EXECUTOR_CHECK_PG_DEF, True)

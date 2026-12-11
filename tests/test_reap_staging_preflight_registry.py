@@ -950,9 +950,10 @@ _QUIET = {
     "reap_agentic_purchases": {"state": "completed"}, "reap_agentic_enrollments": {"status": "dead"},
     "password_reset_tokens": {"used": "1"}, "catalog_sync_events": {"status": "processed"}, "buyer_save_challenges": {"redeemed_at": "2026"},
     "a2a_rail_purchases": {"state": "completed", "our_price_minor": 5, "quantity": 1},
-    # No terminal_at: the filler puts a value in every marked column, the encrypted token included, and the
-    # ledger's CHECK refuses a token on a row that has ended.
-    "shop_pay_purchases": {"state": "refused", "our_price_minor": 5, "quantity": 1, "market": "US"},
+    # Ended (a row is ended exactly when terminal_at is set), so it holds no token: the ledger's CHECK refuses one on
+    # an ended row. The token is covered with the live rows (_LIVE), where the scrub clears it.
+    "shop_pay_purchases": {"state": "refused", "terminal_at": "2026", "buyer_token_ciphertext": None,
+                           "our_price_minor": 5, "quantity": 1, "market": "US"},
     "acp_checkout_sessions": {"status": "completed"}, "acp_delegate_allowances": {"used": 1},
     "agent_issued_cards": {"status": "revoked"}, "agent_purchase_events": {"event_type": "purchase.failed",
                                                                            "status": "handed_over"},
@@ -992,7 +993,9 @@ def _put(conn, table, **values):
 
 _MARKED = sorted(t for t, columns in P.REGISTRY.items() if any(columns.values()))
 #: A value in these makes the row live or held by itself: covered with those rows.
-_ELSEWHERE = {("shop_link_attempts", "state_hash"), ("service_bookings", "deposit_payment_intent")}
+_ELSEWHERE = {("shop_link_attempts", "state_hash"), ("service_bookings", "deposit_payment_intent"),
+              # A Shop Pay token is held only by a live row (the ledger's CHECK): covered with the live rows (_LIVE).
+              ("shop_pay_purchases", "buyer_token_ciphertext")}
 _WHOLE_HOLD = sorted(set(P.HOLD_REASONS) - P.PARTIAL_HOLD)
 
 
@@ -1109,7 +1112,7 @@ def test_sqlite_a_missing_rail_table_is_a_stop(lite, table):
 #: table, a row of it that is live, and what is left of the row's state when a scrub has ended it.
 _LIVE = [
     ("a2a_rail_purchases", {"state": "opened"}, {"state": "expired"}),
-    ("shop_pay_purchases", {"state": "awaiting_pay", "buyer_token_ciphertext": "tc1.k.x"},
+    ("shop_pay_purchases", {"state": "awaiting_pay", "terminal_at": None, "buyer_token_ciphertext": "tc1.k.x"},
      {"state": "expired", "buyer_token_ciphertext": None}),
     ("agent_purchase_events", {"status": "pending"}, {"status": "abandoned"}),
     ("agent_webhook_deliveries", {"status": "pending"}, {"status": "failed"}),
@@ -1184,8 +1187,9 @@ def test_sqlite_a_live_row_alone_is_a_stop_and_is_ended(lite, table, row, ended)
 #: Rows where money may be moving. Nothing of them is written, a rail purchase's contact apart.
 _MONEY = [
     ("a2a_rail_purchases", {"state": "paying"}),
-    ("shop_pay_purchases", {"state": "completing", "complete_started_at": "2026", "store_checkout_id": "c",
-                            "pay_confirmed_at": "2026"}),
+    ("shop_pay_purchases", {"state": "completing", "terminal_at": None, "complete_started_at": "2026",
+                            "store_checkout_id": "c", "pay_confirmed_at": "2026", "pay_checkout_fingerprint": "fp",
+                            "pay_total_minor": 1, "pay_currency": "USD"}),
     ("a2a_rail_purchases", {"state": "opened", "pending_write": "token.create"}),
     ("a2a_rail_purchases", {"state": "quoting", "last_error_code": "money_result_seen"}),
     ("reap_agentic_purchases", {"state": "processing"}),
@@ -1267,7 +1271,8 @@ def test_sqlite_a_money_row_is_not_written_and_is_a_stop(lite, table, row):
 
 #: child, its row, the held parent and its row: the child is live and full of a buyer's data, and is not written.
 #: A Shop Pay purchase whose complete was sent and whose end is not recorded (its ROW_HOLDS rule).
-_SP_HELD = {"state": "completing", "complete_started_at": "2026", "store_checkout_id": "c", "pay_confirmed_at": "2026"}
+_SP_HELD = {"state": "completing", "terminal_at": None, "complete_started_at": "2026", "store_checkout_id": "c", "pay_confirmed_at": "2026",
+            "pay_checkout_fingerprint": "fp", "pay_total_minor": 1, "pay_currency": "USD"}
 
 _BELONGING = [
     ("acp_delegate_allowances", {"used": "0", "checkout_session_id": "s1"},
