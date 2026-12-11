@@ -1635,7 +1635,7 @@ def _inner_transport(via: Optional[str]) -> httpx.AsyncBaseTransport:
     proxy = via or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
     transport = httpx.AsyncHTTPTransport(proxy=proxy)
     # The DIRECT vantage is signed (Web Bot Auth) innermost, under the pacer, and then declares
-    # PivotaBot (see jobs/tierb_cart_link_eligibility.py). The proxy vantage stands in for a buyer's
+    # PivotaAgent (see jobs/tierb_cart_link_eligibility.py). The proxy vantage stands in for a buyer's
     # network (docs/runbooks/merchant_purchasability.md) and leaves from an unregistered address:
     # it is never signed and keeps its lane User-Agent.
     return transport if via else crawl_identity.crawl_transport(transport)

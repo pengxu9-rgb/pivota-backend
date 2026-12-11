@@ -382,7 +382,7 @@ def _default_resolver(host: str) -> bool:
 
 
 def _own_client_transport() -> dict:
-    """Signed (Web Bot Auth, declared PivotaBot UA) when this process signs; else `{}`. The process
+    """Signed (Web Bot Auth, declared PivotaAgent UA) when this process signs; else `{}`. The process
     HTTPS proxy is honoured explicitly, because passing a transport switches off httpx's own
     environment-proxy lookup (the Shopify preflight's rule)."""
     if crawl_identity.status() != "signed":

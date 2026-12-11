@@ -1350,7 +1350,9 @@ _FLAG_OFF_CASES = [
     ("mac_folded_named", MAC_HOST, MAC_PK, f"{MAC_PK}::v:{MAC_SHADES[0][0]}", "row_variant_unverified"),
     ("mac_stub", MAC_HOST, MAC_STUB_PK, None, "row_variant_unverified"),
     ("bluemercury", BM_HOST, BM_PK, None, "row_variant_unverified"),
-    ("www_post", f"www.{TARTE_HOST}", TARTE_PK, None, "row_not_found"),
+    # The product read folds ONE `www.` (`_CART_PRODUCT_SQL`): a `www.` POST reaches the same row as the bare host and
+    # answers as it does (not `row_not_found`). Still refused, nothing bought; the look-alike below is still not this store.
+    ("www_post", f"www.{TARTE_HOST}", TARTE_PK, None, "row_variant_unverified"),
     ("lookalike", "eviltartecosmetics.com", TARTE_PK, None, "row_not_found"),
 ]
 
