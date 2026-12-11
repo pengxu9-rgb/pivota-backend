@@ -49,7 +49,7 @@ pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm")
 BASE = "/agent/v2/commerce/purchases"
 AGENT = "agent_shop_pay_door"
 USER_REF = "user-shop-pay-door"
-SHOP = "brand.example"
+SHOP = "shoppay-open.example"
 VARIANT = "49922977038613"
 EMAIL = "buyer@example.test"
 ADDRESS = {"firstName": "Test", "lastName": "Buyer", "phone": "+15550100", "addressLine1": "1 Test Street",
