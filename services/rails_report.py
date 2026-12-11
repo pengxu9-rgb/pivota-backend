@@ -66,6 +66,9 @@ MCP_LATENCY_EDGES = (25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600)
 MCP_ERROR_OUTCOMES = frozenset({"tool_error", "rpc_error", "internal_error", "shed"})
 #: A tool's p95 is shown only from this many calls up: below it one slow call IS the p95.
 MCP_P95_MIN_CALLS = 20
+# The gateway's caller-cap labels (PIVOTA-Agent src/services/mcpToolCallRollup.js OVERFLOW_*).
+MCP_OVERFLOW_AGENT = "overflow_agent"
+MCP_OVERFLOW_OTHER = "overflow"
 MCP_TOP_PARTNERS = 20
 MCP_TOP_CODES = 10
 
@@ -420,7 +423,11 @@ def tally_mcp(rows: Iterable[Mapping[str, Any]], names: Mapping[str, Any]) -> Di
         "synthetic_calls_excluded": synthetic,
         "partners": len(partners),
         "top_partners": partners[:MCP_TOP_PARTNERS],
-        "unidentified_calls": sum(n for c, n in by_caller.items() if not c.startswith(("agent:", "oauth:"))),
+        # No key: the gateway labels a call with neither an agent nor an OAuth client by its tier.
+        "unidentified_calls": sum(n for c, n in by_caller.items() if c.startswith("tier:")),
+        # Over the gateway's per-process, per-hour caller caps: these calls HAD a caller, counted without its
+        # name ('overflow_agent' past 1000 agents, 'overflow' past 200 OAuth or tier callers). Never "no key".
+        "over_cap_calls": {"agent": by_caller.get(MCP_OVERFLOW_AGENT, 0), "other": by_caller.get(MCP_OVERFLOW_OTHER, 0)},
         "errors": errors,
         "failures": dict(reasons.most_common()),
         "tool_error_codes": dict(tool_error_codes.most_common(MCP_TOP_CODES)),

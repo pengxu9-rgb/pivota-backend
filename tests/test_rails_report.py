@@ -259,10 +259,27 @@ def test_the_rollup_sums_hours_partners_errors_and_failures():
     assert out["partners"] == 3, "agent_a, agent_b, oauth client_9; a tier is no partner"
     assert out["top_partners"][0] == {"caller": "agent:agent_a", "kind": "agent", "name": "Agent A", "calls": 42}
     assert out["unidentified_calls"] == 4
+    assert out["over_cap_calls"] == {"agent": 0, "other": 0}
     assert out["errors"] == 5, "tool 3 + internal 1 + shed 1; refusals are not errors"
     assert out["failures"] == {"invalid_key": 4, "tool_error": 3, "rate_limited": 2, "internal_error": 1, "shed": 1}
     assert out["tool_error_codes"] == {"UPSTREAM_TIMEOUT": 3}
     assert out["calls_by_tool"]["search_catalog"] == 42
+
+
+def test_calls_over_the_gateways_caller_caps_are_not_calls_with_no_key():
+    # The review's case: 36 calls from verified callers, most past the gateway's caller cap.
+    rows = [_hour("2026-12-11T10", {
+        "c|search_catalog|mcp|ok|-|agent:agent_a": 5,
+        "c|search_catalog|mcp|ok|-|overflow_agent": 21,
+        "c|search_catalog|mcp|ok|-|oauth:client_9": 5,
+        "c|search_catalog|mcp|ok|-|overflow": 5,
+        "c|search_catalog|mcp|refused|HTTP_401|tier:unauthenticated": 3,
+    })]
+    out = rails.tally_mcp(rows, {})
+    assert out["calls"] == 39
+    assert out["unidentified_calls"] == 3, "only the tier caller had no key"
+    assert out["over_cap_calls"] == {"agent": 21, "other": 5}
+    assert out["partners"] == 2 and all(not p["caller"].startswith("overflow") for p in out["top_partners"])
 
 
 def test_a_row_stored_as_text_is_read_and_junk_is_skipped():
