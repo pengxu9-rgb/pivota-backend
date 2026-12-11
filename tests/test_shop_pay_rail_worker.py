@@ -104,6 +104,8 @@ class FakeStore:
 
     def __init__(self):
         self.calls = []
+        #: tool -> a redirect status the store's apex door answers with (to its www sibling), which then answers.
+        self.redirect = {}
         self.answers = {"create_checkout": checkout(), "get_checkout": checkout(),
                         "complete_checkout": checkout(status="completed", order={
                             "id": "gid://shopify/Order/77", "permalink_url": f"https://{STORE}/orders/77"})}
@@ -112,10 +114,15 @@ class FakeStore:
         return [c["tool"] for c in self.calls]
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        assert request.url.host == STORE and request.url.path == "/api/ucp/mcp" and request.method == "POST"
+        assert request.url.host in (STORE, f"www.{STORE}") and request.url.path == "/api/ucp/mcp"
+        assert request.method == "POST"
         body = json.loads(request.content)
         tool = body["params"]["name"]
-        self.calls.append({"tool": tool, "args": body["params"]["arguments"], "headers": dict(request.headers)})
+        self.calls.append({"tool": tool, "args": body["params"]["arguments"], "headers": dict(request.headers),
+                           "host": request.url.host})
+        if request.url.host == STORE and tool in self.redirect:
+            return httpx.Response(self.redirect[tool], headers={"location": f"https://www.{STORE}/api/ucp/mcp"},
+                                  stream=httpx.ByteStream(b""))
         answer = self.answers[tool]
         if isinstance(answer, Exception):
             raise answer
@@ -381,9 +388,9 @@ async def test_a_journal_that_loses_its_race_sends_nothing(fake, monkeypatch):
     await _tap(pid)
     real = ledger.begin_complete_as_holder
 
-    async def retapped(purchase_id, worker_id, *, checkout_fingerprint):
+    async def retapped(purchase_id, worker_id, *, checkout_fingerprint, **kw):
         await database.execute("UPDATE shop_pay_purchases SET pay_checkout_fingerprint = :f", {"f": "e" * 64})
-        return await real(purchase_id, worker_id, checkout_fingerprint=checkout_fingerprint)
+        return await real(purchase_id, worker_id, checkout_fingerprint=checkout_fingerprint, **kw)
 
     monkeypatch.setattr(ledger, "begin_complete_as_holder", retapped)
     await _due(pid)
@@ -678,3 +685,163 @@ def test_the_scrub_setting_is_set_only_by_set_local_in_the_scrub():
             setters.append((str(path.relative_to(ROOT)), match.group(1).strip().lower()))
     assert setters and all(p == "scripts/ops/reap_staging_preflight.py" for p, _ in setters), setters
     assert all(how.startswith("set local") for _, how in setters), setters
+
+
+# ── the controller's review (H1-H4, L1) and the mutants it found surviving ───────────────────
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_complete_never_follows_a_redirect_and_is_held_unknown(fake, status):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    fake.redirect["complete_checkout"] = status
+    await _due(pid)
+    assert (await _tick()) == {"complete_outcome_unknown": 1}
+    assert fake.tools().count("complete_checkout") == 1 and fake.calls[-1]["host"] == STORE
+    row = await _row(pid)
+    assert row["state"] == "completing" and row["last_error_code"] == "complete_outcome_unknown"
+
+
+async def test_a_store_whose_door_answers_at_www_gets_its_one_complete_there(fake):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    fake.redirect["get_checkout"] = 301
+    await _due(pid)
+    assert (await _tick()) == {"completed": 1}
+    completes = [c for c in fake.calls if c["tool"] == "complete_checkout"]
+    assert [c["host"] for c in completes] == [f"www.{STORE}"]
+
+
+@pytest.mark.parametrize("url", [f"HTTPS://{STORE}/orders/77", f"https://{STORE}/orders/77\t", f"https://{STORE}/o\n"])
+async def test_an_order_page_the_ledger_would_refuse_is_dropped_never_fails_the_settle(fake, url):
+    fake.answers["complete_checkout"] = checkout(status="completed", order={"id": "gid://shopify/Order/77",
+                                                                            "permalink_url": url})
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"completed": 1}
+    row = await _row(pid)
+    assert row["merchant_order_id"] == "gid://shopify/Order/77" and row["merchant_order_status_url"] is None
+
+
+async def test_a_buyer_step_the_ledger_would_refuse_is_held_unvetted(fake):
+    fake.answers["complete_checkout"] = checkout(status="requires_escalation",
+                                                 continue_url=f"HTTPS://{STORE}/challenge")
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"held_buyer_step_unvetted": 1}
+    assert (await _row(pid))["buyer_action_url"] is None
+
+
+@pytest.mark.parametrize("over", [
+    {"totals": [{"type": "subtotal", "amount": 1999}, {"type": "total", "amount": 99999}]},
+    {"currency": "CAD"},
+])
+async def test_a_completed_order_for_another_amount_is_completed_and_flagged(fake, over):
+    fake.answers["complete_checkout"] = checkout(status="completed", order={"id": "gid://shopify/Order/77"}, **over)
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"completed_amount_mismatch": 1}
+    row = await _row(pid)
+    assert row["state"] == "completed" and row["last_error_code"] == "completed_amount_mismatch"
+    assert row["merchant_order_id"] == "gid://shopify/Order/77"
+
+
+async def test_a_completed_answer_with_no_checkout_id_is_not_settled(fake):
+    answer = checkout(status="completed", order={"id": "gid://shopify/Order/77"})
+    answer.pop("id")
+    fake.answers["complete_checkout"] = answer
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"held_complete_answer_unknown": 1}
+    assert (await _row(pid))["state"] == "completing"
+
+
+async def test_a_stale_pay_tap_is_never_sent(fake):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await database.execute("UPDATE shop_pay_purchases SET pay_confirmed_at = :t", {
+        "t": (datetime.now(timezone.utc) - timedelta(seconds=store.PAY_TAP_MAX_AGE_SECONDS + 60)).strftime(
+            "%Y-%m-%d %H:%M:%S")})
+    await _due(pid)
+    assert (await _tick()) == {"pay_tap_stale": 1}
+    assert "complete_checkout" not in fake.tools() and (await _row(pid))["complete_started_at"] is None
+
+
+async def test_the_begin_itself_refuses_a_stale_tap_and_another_holder(fake):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    fp = (await _row(pid))["pay_checkout_fingerprint"]
+    await database.execute("UPDATE shop_pay_purchases SET claimed_by = :w, claimed_at = CURRENT_TIMESTAMP",
+                           {"w": WORKER})
+    # Another worker's begin: nothing.
+    assert await ledger.begin_complete_as_holder(pid, "sp-someone-else", checkout_fingerprint=fp) is None
+    # A tap older than the limit, by the database's clock: nothing.
+    await database.execute("UPDATE shop_pay_purchases SET pay_confirmed_at = datetime('now', '-11 minutes')")
+    assert await ledger.begin_complete_as_holder(pid, WORKER, checkout_fingerprint=fp) is None
+    await database.execute("UPDATE shop_pay_purchases SET pay_confirmed_at = datetime('now', '-9 minutes')")
+    assert (await ledger.begin_complete_as_holder(pid, WORKER, checkout_fingerprint=fp))["state"] == "completing"
+    for bad in (0, -1, 3601, True, "600"):
+        with pytest.raises(ValueError):
+            await ledger.begin_complete_as_holder(pid, WORKER, checkout_fingerprint=fp, tap_max_age_seconds=bad)
+
+
+@pytest.mark.parametrize("host", [f"evil{STORE}", f"{STORE}.evil.example", f"evilshop.app", "shop.app.evil.example"])
+async def test_a_buyer_step_on_a_lookalike_host_is_unvetted(fake, host):
+    fake.answers["complete_checkout"] = checkout(status="requires_escalation", continue_url=f"https://{host}/c")
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"held_buyer_step_unvetted": 1}
+
+
+def test_the_fingerprint_covers_shipping_and_the_destination():
+    base = store.read_checkout(checkout())
+    cheaper = checkout(totals=[{"type": "subtotal", "amount": 1999}, {"type": "fulfillment", "amount": 400},
+                               {"type": "tax", "amount": 100}, {"type": "total", "amount": 2599}])
+    assert store.fingerprint(store.read_checkout(cheaper)) != store.fingerprint(base)
+    moved = checkout()
+    moved["fulfillment"]["methods"][0]["destinations"][0]["postal_code"] = "90002"
+    assert store.fingerprint(store.read_checkout(moved)) != store.fingerprint(base)
+
+
+async def test_an_answer_about_another_checkout_never_settles(fake):
+    fake.answers["complete_checkout"] = checkout(id="gid://shopify/Checkout/other", status="completed",
+                                                 order={"id": "gid://shopify/Order/77"})
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    assert (await _tick()) == {"held_answer_other_checkout": 1}
+    row = await _row(pid)
+    assert row["state"] == "completing" and row["merchant_order_id"] is None
+
+
+async def test_a_fresh_claim_of_another_worker_is_not_taken_back(fake):
+    pid = await _open()
+    # Five minutes old: inside the worker's 10-minute lease, and past the ledger's 60-second floor (so a worker
+    # threshold below five minutes would take it back).
+    await database.execute("UPDATE shop_pay_purchases SET claimed_by = 'sp-other', "
+                           "claimed_at = datetime('now', '-300 seconds'), next_poll_at = '2000-01-01 00:00:00'")
+    assert await _tick() == {}
+    assert (await _row(pid))["claimed_by"] == "sp-other"
+    await database.execute("UPDATE shop_pay_purchases SET claimed_at = datetime('now', '-11 minutes')")
+    assert await _tick() == {"stale_leases_reclaimed": 1, "awaiting_shop_login": 1}
+
+
+async def test_a_settle_whose_write_is_lost_is_held_not_reported_completed(fake, monkeypatch):
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    real = ledger.transition_as_holder
+
+    async def lost(purchase_id, worker_id, *, to_state, **kw):
+        if to_state == "completed":
+            return None
+        return await real(purchase_id, worker_id, to_state=to_state, **kw)
+
+    monkeypatch.setattr(ledger, "transition_as_holder", lost)
+    await _due(pid)
+    assert (await _tick()) == {"held_settle_not_written": 1}
+    row = await _row(pid)
+    assert row["state"] == "completing" and row["last_error_code"] == "held_settle_not_written"
