@@ -618,6 +618,9 @@ async def record_pay_confirm(
 
 # ── the complete's journal: written BEFORE the send ─────────────────────────────────────────
 
+#: How old the buyer's Pay tap may be when the one complete is begun (database time). Older, nothing is sent.
+PAY_TAP_MAX_AGE_SECONDS = 600
+
 _BEGIN_COMPLETE_SQL = """
     UPDATE shop_pay_purchases
        SET state = 'completing',
@@ -634,19 +637,27 @@ _BEGIN_COMPLETE_SQL = """
        AND store_checkout_id IS NOT NULL
        AND pay_confirmed_at IS NOT NULL
        AND pay_checkout_fingerprint = :checkout_fingerprint
+       AND pay_confirmed_at > clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')
        AND complete_started_at IS NULL
     RETURNING *
 """
-_BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+_BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace(
+    "clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')",
+    "datetime('now', '-' || :tap_max_age_seconds || ' seconds')",
+).replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
 
 async def begin_complete_as_holder(
-    purchase_id: str, worker_id: str, *, checkout_fingerprint: str,
+    purchase_id: str, worker_id: str, *, checkout_fingerprint: str, tap_max_age_seconds: int = PAY_TAP_MAX_AGE_SECONDS,
 ) -> Optional[Dict[str, Any]]:
     """Enter `completing` and stamp the journal, in one statement, BEFORE the one complete_checkout is sent. Only
     for the checkout version the buyer tapped Pay on (`checkout_fingerprint`, the sender's fresh read). None means
-    DO NOT SEND: the state moved, the claim was lost, the tap is missing, or the buyer confirmed another version."""
+    DO NOT SEND: the state moved, the claim was lost, the tap is missing or older than `tap_max_age_seconds` (database
+    time), or the buyer confirmed another version."""
+    if type(tap_max_age_seconds) is not int or not 1 <= tap_max_age_seconds <= 3600:
+        raise ValueError("tap_max_age_seconds is out of range")
     values = {
+        "tap_max_age_seconds": tap_max_age_seconds,
         "id": purchase_id,
         "holder": _require(_WORKER_RE, worker_id, "worker_id"),
         "checkout_fingerprint": _require(_FINGERPRINT_RE, checkout_fingerprint, "checkout_fingerprint"),
