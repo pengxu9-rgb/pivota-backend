@@ -3,7 +3,8 @@
 Plain text in, decisions out; nothing here fetches.
 
 GROUPS. A group is a run of `User-agent:` lines and the rules after it; a `User-agent:` line that
-follows a rule starts the next group, and blank lines change nothing (RFC 9309 2.1). Every group
+follows an Allow or Disallow line starts the next group, and blank lines and `Crawl-delay:` lines do
+not (RFC 9309 2.1). Every group
 naming a name is MERGED into one rule list for that name (RFC 9309 2.2.1), and a group naming several
 names (`*` among them) gives its rules to each.
 
@@ -39,6 +40,8 @@ MAX_PATTERN_CHARS = 512
 MAX_PATTERN_STARS = 16
 # Rules kept for the names asked about plus `*`; groups of other names are neither kept nor counted.
 MAX_RULES = 5000
+# Longest path (plus `?query`) evaluated; a longer one is not allowed.
+MAX_PATH_CHARS = 8192
 
 Rule = Tuple[bool, str]  # (allow, pattern)
 
@@ -68,6 +71,7 @@ def parse(text: str, names: Iterable[str], *, max_rules: int = MAX_RULES) -> Rob
     wanted = {agent_name(name) for name in names if agent_name(name)} | {"*"}
     rules: Dict[str, List[Rule]] = {}
     delays: Dict[str, float] = {}
+    group_delays: List[Tuple[set, float]] = []  # (the group's agent set, still growing, delay)
     named: set = set()
     agents: set = set()
     listing_agents = False
@@ -94,10 +98,14 @@ def parse(text: str, names: Iterable[str], *, max_rules: int = MAX_RULES) -> Rob
             if count > max_rules:
                 raise TooManyRules()
         elif key == "crawl-delay":
-            listing_agents = False
-            if _DELAY_RE.fullmatch(value):
-                for name in agents:
-                    delays[name] = max(delays.get(name, 0.0), float(value))
+            # NOT the end of the agent list: only Allow/Disallow end it, so `User-agent: PivotaBot`,
+            # `Crawl-delay: 5`, `User-agent: *`, `Disallow: /x` is one group of two names. The delay
+            # belongs to the group, including agent lines that follow it.
+            if _DELAY_RE.fullmatch(value):  # `agents` may still be empty: later lines fill it
+                group_delays.append((agents, float(value)))
+    for group, delay in group_delays:
+        for name in group:
+            delays[name] = max(delays.get(name, 0.0), delay)
     return Robots(frozenset(named), rules, delays)
 
 
@@ -115,29 +123,32 @@ def glob_matches(pattern: str, path: str) -> bool:
     the pattern to the end of the path, anything else is literal (percent-encoding is compared as
     written), and without `$` the pattern is a prefix.
 
-    Two pointers and one remembered `*`: at most len(pattern) x len(path) steps, never the
-    exponential search a regular expression built from a run of `*` falls into."""
-    if pattern.endswith("$"):
+    LINEAR. The pattern is split on `*`: the first piece must be a prefix of the path, each middle
+    piece is found (`str.find`) after the previous one, and the last piece is found after them --
+    or, with `$`, must end the path without overlapping them. Taking each piece at its leftmost
+    place never loses a match, so nothing is retried: the cost is about len(pattern) + len(path),
+    not their product (a quadratic matcher, fed hostile patterns and a long caller-chosen path,
+    held the event loop for a minute)."""
+    anchored = pattern.endswith("$")
+    if anchored:
         pattern = pattern[:-1]
-    elif not pattern.endswith("*"):
-        pattern += "*"
-    p = t = 0
-    star, mark = -1, 0
-    while t < len(path):
-        if p < len(pattern) and pattern[p] == "*":
-            star, mark = p, t
-            p += 1
-        elif p < len(pattern) and pattern[p] == path[t]:
-            p += 1
-            t += 1
-        elif star >= 0:
-            mark += 1
-            p, t = star + 1, mark
-        else:
-            return False
-    while p < len(pattern) and pattern[p] == "*":
-        p += 1
-    return p == len(pattern)
+    pieces = pattern.split("*")
+    first = pieces[0]
+    if not path.startswith(first):
+        return False
+    if len(pieces) == 1:
+        return len(path) == len(first) if anchored else True
+    pos = len(first)
+    for piece in pieces[1:-1]:
+        if piece:
+            found = path.find(piece, pos)
+            if found < 0:
+                return False
+            pos = found + len(piece)
+    last = pieces[-1]
+    if anchored:
+        return path.endswith(last) and len(path) - len(last) >= pos
+    return path.find(last, pos) >= 0
 
 
 def path_allowed(rules: Sequence[Rule], path: str) -> bool:
@@ -162,7 +173,12 @@ def path_allowed(rules: Sequence[Rule], path: str) -> bool:
 
 
 def allows(robots: Robots, names: Sequence[str], path: str) -> bool:
-    """Is `path` (path plus `?query`, as written) allowed for an agent answering to `names`?"""
+    """Is `path` (path plus `?query`, as written) allowed for an agent answering to `names`?
+
+    A path longer than `MAX_PATH_CHARS` is not evaluated and is NOT allowed (fail closed): servers
+    commonly refuse request lines that long (414), and every rule costs time in its length."""
+    if len(path) > MAX_PATH_CHARS:
+        return False
     return all(path_allowed(robots.rules.get(name, ()), path) for name in binding(robots, names))
 
 

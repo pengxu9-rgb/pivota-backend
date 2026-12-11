@@ -224,8 +224,8 @@ def test_the_crawl_delay_is_the_largest_of_our_groups(monkeypatch: pytest.Monkey
     flipped = "User-agent: PivotaAgent\nCrawl-delay: 9\n\nUser-agent: PivotaBot\nCrawl-delay: 2\n"
     assert _delay(monkeypatch, flipped) == 9.0
     # a binding group with no Crawl-delay adds none; `*` is not consulted once we are named
-    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 30\n\nUser-agent: PivotaAgent\nCrawl-delay: 4\n\n"
-                               "User-agent: PivotaBot\nDisallow: /cart\n") == 4.0
+    assert _delay(monkeypatch, "User-agent: *\nDisallow: /tmp\nCrawl-delay: 30\n\nUser-agent: PivotaAgent\n"
+                               "Disallow: /tmp\nCrawl-delay: 4\n\nUser-agent: PivotaBot\nDisallow: /cart\n") == 4.0
 
 
 def test_a_crawl_delay_over_the_cap_refuses_in_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -237,7 +237,7 @@ def test_a_crawl_delay_over_the_cap_refuses_in_before_request(monkeypatch: pytes
 def test_the_crawl_delay_is_read_per_agent_not_cached_for_the_first_caller(monkeypatch: pytest.MonkeyPatch) -> None:
     """Lanes with different agents share the per-host robots cache. The audit lane asking first
     must not leave its `*` delay behind for us, nor ours for the audit lane."""
-    fetched = _serve(monkeypatch, {"shop.example": "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaAgent\nCrawl-delay: 7\n"})
+    fetched = _serve(monkeypatch, {"shop.example": "User-agent: *\nDisallow: /tmp\nCrawl-delay: 1\n\nUser-agent: PivotaAgent\nDisallow: /tmp\nCrawl-delay: 7\n"})
 
     async def both() -> Tuple[Optional[float], Optional[float], Optional[float]]:
         _p, audit = await cp._load_robots("shop.example", AUDIT_AGENT)
@@ -359,7 +359,7 @@ def test_a_disallow_too_large_to_evaluate_blocks(monkeypatch: pytest.MonkeyPatch
 
 def test_a_named_group_without_a_crawl_delay_drops_the_wildcard_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     """RFC-correct and intended: the `*` group does not bind us once a group names us."""
-    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 9\n\nUser-agent: PivotaAgent\nDisallow: /cart\n") is None
+    assert _delay(monkeypatch, "User-agent: *\nDisallow: /tmp\nCrawl-delay: 9\n\nUser-agent: PivotaAgent\nDisallow: /cart\n") is None
     assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 9\n") == 9.0
 
 
@@ -382,7 +382,7 @@ def test_a_caller_waiting_on_the_in_flight_fetch_gets_its_own_crawl_delay(
 ) -> None:
     """The follower path in `_load_robots`: a concurrent first caller adopts the leader's fetch and
     must still read the delay for ITS agent, not None and not the leader's."""
-    robots = "User-agent: PivotaAgent\nCrawl-delay: 7\n\nUser-agent: *\nCrawl-delay: 3\n"
+    robots = "User-agent: PivotaAgent\nDisallow: /tmp\nCrawl-delay: 7\n\nUser-agent: *\nCrawl-delay: 3\n"
     fetched: List[str] = []
 
     async def go() -> Tuple[Any, Any]:
@@ -417,3 +417,94 @@ def test_a_caller_waiting_on_the_in_flight_fetch_gets_its_own_crawl_delay(
     (_, got_leader), (_, got_follower) = asyncio.run(go())
     assert fetched == ["https://shop.example/robots.txt"]
     assert (got_leader, got_follower) == (leader_delay, follower_delay)
+
+
+# --- round 2: a linear matcher, a path cap, and Crawl-delay inside an agent list ---------------
+
+def _two_pointer_reference(pattern: str, path: str) -> bool:
+    """The matcher this module had before (two pointers and one remembered `*`), kept here only
+    as the reference the linear one must agree with."""
+    if pattern.endswith("$"):
+        pattern = pattern[:-1]
+    elif not pattern.endswith("*"):
+        pattern += "*"
+    p = t = 0
+    star, mark = -1, 0
+    while t < len(path):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif p < len(pattern) and pattern[p] == path[t]:
+            p += 1
+            t += 1
+        elif star >= 0:
+            mark += 1
+            p, t = star + 1, mark
+        else:
+            return False
+    while p < len(pattern) and pattern[p] == "*":
+        p += 1
+    return p == len(pattern)
+
+
+def test_the_linear_matcher_agrees_with_the_two_pointer_one() -> None:
+    import random
+
+    rng = random.Random(9309)
+    for _ in range(50_000):
+        pattern = "".join(rng.choice("ab*$/") for _ in range(rng.randint(0, 8)))
+        path = "".join(rng.choice("ab$/") for _ in range(rng.randint(0, 10)))
+        assert robots_rules.glob_matches(pattern, path) is _two_pointer_reference(pattern, path), (pattern, path)
+
+
+def test_hostile_patterns_and_a_long_path_answer_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round-2 review: 1000 `Disallow: /*aaa...b` lines (each under the 512-char and 16-star caps)
+    and a 2000-char path held the event loop for ~57 s under the quadratic matcher. The file is
+    cached, so every new path would have paid it again."""
+    import time
+
+    hostile = "User-agent: *\n" + ("Disallow: /*" + "a" * 505 + "b\n") * 1000
+    cp.reset_for_tests()
+    _serve(monkeypatch, {"shop.example": hostile})
+    started = time.perf_counter()
+    for length in (1000, 2000, 8000):
+        url = "https://shop.example/" + "a" * length
+        assert asyncio.run(cp.robots_allows(url, user_agent=REAL_AGENT)) is True
+    url = "https://shop.example/" + "a" * 1999 + "b"
+    assert asyncio.run(cp.robots_allows(url, user_agent=REAL_AGENT)) is False
+    assert time.perf_counter() - started < 1.0
+
+
+def test_a_path_longer_than_the_cap_is_not_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert robots_rules.MAX_PATH_CHARS == 8192
+    robots = "User-agent: *\nDisallow: /cart\n"
+    at_cap = "https://shop.example/" + "a" * (robots_rules.MAX_PATH_CHARS - 1)
+    assert _allows(monkeypatch, robots, url=at_cap) is True
+    assert _allows(monkeypatch, robots, url=at_cap + "a") is False
+    assert _allows(monkeypatch, robots, url="https://shop.example/a?" + "q" * 8190) is False  # the query counts
+
+
+@pytest.mark.parametrize("gap", ["", "\n"], ids=["no-blank-line", "blank-line"])
+def test_a_crawl_delay_line_does_not_end_the_agent_list(monkeypatch: pytest.MonkeyPatch, gap: str) -> None:
+    """Only Allow/Disallow end the agent list: this is ONE group naming PivotaBot and `*`."""
+    from jobs import merchant_protocol_profile_census as census
+
+    robots = f"User-agent: PivotaBot\nCrawl-delay: 5\n{gap}User-agent: *\nDisallow: /.well-known/\n"
+    assert _allows(monkeypatch, robots, url="https://shop.example/.well-known/ucp") is False
+    assert _allows(monkeypatch, robots, url="https://shop.example/about") is True
+    assert census.read_robots("shop.example", (200, robots.encode()))[0] == "disallowed"
+    assert _delay(monkeypatch, robots) == 5.0
+    # the group's delay reaches an agent named after the Crawl-delay line too
+    assert _delay(monkeypatch, robots, agent=AUDIT_AGENT) == 5.0
+
+
+def test_a_group_with_only_a_crawl_delay_runs_on_into_the_next_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cost of the rule above, pinned so it is a decision and not a surprise: with no Allow or
+    Disallow between them, a delay-only group and the agent lines after it are ONE group. It errs
+    toward obeying -- slower, or blocked -- never toward a path a site meant to close."""
+    # a `*` delay followed by another crawler's ban: the ban reaches `*`, so it binds us too
+    assert _allows(monkeypatch, "User-agent: *\nCrawl-delay: 10\n\nUser-agent: otherbot\nDisallow: /\n") is False
+    # a `*` delay followed by our own group: the delay is ours too
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 30\n\nUser-agent: PivotaAgent\nAllow: /\n") == 30.0
+    # an Allow or Disallow between them ends the first group, as before
+    assert _allows(monkeypatch, "User-agent: *\nDisallow: /tmp\nCrawl-delay: 10\n\nUser-agent: otherbot\nDisallow: /\n") is True
