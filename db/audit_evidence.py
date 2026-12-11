@@ -377,7 +377,7 @@ evidence_items = Table(
     # paired with partial unique index for ON CONFLICT DO NOTHING.
     Column("idempotency_key", Text, nullable=True),
     Column("expires_at", DateTime(timezone=True), nullable=True),
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index("idx_evidence_items_audit_run", "audit_run_id", "created_at"),
     Index("idx_evidence_items_type", "evidence_type", "audit_run_id"),
     extend_existing=True,
@@ -396,12 +396,12 @@ execution_routes = Table(
     Column("claimed_at", DateTime(timezone=True), nullable=True),
     Column("profile_fingerprint", Text, nullable=True),
     Column("last_audit_run_id", UUID(as_uuid=False), nullable=True),
-    Column("first_detected_at", DateTime(timezone=True), nullable=False),
+    Column("first_detected_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("last_verified_at", DateTime(timezone=True), nullable=True),
     Column("expires_at", DateTime(timezone=True), nullable=True),
     Column("is_active", Boolean, nullable=False, server_default="true"),
-    Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     UniqueConstraint(
         "normalized_domain", "route_kind", "endpoint_normalized",
         name="uq_execution_routes_domain_kind_endpoint",
@@ -424,7 +424,7 @@ readiness_findings = Table(
     Column("confidence", Integer, nullable=True),
     Column("short_summary", Text, nullable=True),
     Column("idempotency_key", Text, nullable=True),  # P5.8.1
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index("idx_findings_audit_run", "audit_run_id", "created_at"),
     Index("idx_findings_type", "finding_type", "audit_run_id"),
     extend_existing=True,
@@ -450,7 +450,7 @@ action_plan_items = Table(
     Column("depends_on", ARRAY(UUID(as_uuid=False)), nullable=True),
     Column("materialized_task_id", UUID(as_uuid=False), nullable=True),
     Column("idempotency_key", Text, nullable=True),  # P5.8.1
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index(
         "idx_actions_audit_run",
         "audit_run_id", "severity", "created_at",
@@ -472,7 +472,7 @@ verification_runs = Table(
     Column("evidence_jsonb", JSONB, nullable=True),
     Column("error_message", Text, nullable=True),
     Column("last_checked_at", DateTime(timezone=True), nullable=True),
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("completed_at", DateTime(timezone=True), nullable=True),
     # P5.1: durable work-queue columns. See db/migrations/
     # 087_verification_runs_durability.sql for column commentary.
@@ -496,7 +496,7 @@ report_projections = Table(
     Column("audience", Text, nullable=False),
     Column("payload_jsonb", JSONB, nullable=False),
     Column("builder_version", Text, nullable=False),
-    Column("built_at", DateTime(timezone=True), nullable=False),
+    Column("built_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     UniqueConstraint(
         "audit_run_id", "audience",
         name="uq_report_projections_audit_audience",
@@ -546,7 +546,7 @@ citation_observations = Table(
         "is_primary_destination", Boolean, nullable=False,
         server_default=expression.false(),
     ),
-    Column("observed_at", DateTime(timezone=True), nullable=False),
+    Column("observed_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("idempotency_key", Text, nullable=False),
     extend_existing=True,
 )

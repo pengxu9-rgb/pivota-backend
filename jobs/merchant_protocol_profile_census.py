@@ -146,7 +146,10 @@ and the totals with four more:
 `wc/ucp/v1` (WooCommerce's own UCP, 11.3+); both are false on a 404/410 (no REST index at the root:
 not WordPress, or WordPress with plain permalinks or in a subfolder, so false means "not found here")
 and null when the answer settles nothing (robots, 401/403 from a security plugin, a body that does
-not parse, the deadline). `wp` is the status or a short code. The three keys never touch `robots`,
+not parse, the deadline). One more answer is false (added 2026-12-11): a 400 from a host that served
+a readable UCP profile at /.well-known/ucp in the same row. The first staging run found 244 of 300
+domains answering so, every one a hosted-platform UCP profile; a WordPress REST index does not answer
+its own root with 400, so these are "not found here" too. A 400 with no readable profile stays null. `wp` is the status or a short code. The three keys never touch `robots`,
 `err` or the stored fact. A domain costs at most 8 requests instead of 6, and the plan line says so.
 Without `--woo` every line is what it was before the option existed.
 
@@ -262,6 +265,9 @@ NETWORK_TOKEN = "network_token"
 ACP_SERVICE_CHECKOUT = "checkout"
 #: Statuses that are a clean "this merchant publishes nothing here".
 _PUBLISHES_NOTHING = frozenset({404, 410})
+# With --woo: the /wp-json/ answer that is "not found here" only when the same host served a UCP
+# profile that parses (see `woo_fields`).
+_NOT_WP_WITH_UCP = 400
 #: A row key that is never printed: the ACP document's SERVICES, without its extensions.
 _ACP_SERVICES = "_acp_services"
 
@@ -851,20 +857,22 @@ def parse_wp_namespaces(doc: Any) -> Dict[str, Any]:
         return {"ok": False, "reason": "unparseable"}
 
 
-def woo_fields(fetched: Sequence[Any]) -> Dict[str, Any]:
+def woo_fields(fetched: Sequence[Any], ucp_profile_read: bool = False) -> Dict[str, Any]:
     """The three keys `--woo` adds to a row: `wp` (the HTTP status, or a short code when none was
     read), `woo` and `wc_ucp` (True / False, or None when the answer does not settle it).
 
     A 200 that lists namespaces settles both. A 404 or 410 says this is not a WordPress REST index
     at the root (a WordPress with plain permalinks or in a subfolder answers so too, so False is
-    "not found here", not "not WooCommerce"). Anything else settles nothing. Never raises."""
+    "not found here", not "not WooCommerce"). So does a 400 when `ucp_profile_read` (the same host
+    served a UCP profile that parses): a hosted platform's answer, not a WordPress index's. Anything
+    else settles nothing. Never raises."""
     code = None if fetched[0] == CODE_DEADLINE else fetched[0]
     if code == 200:
         facts = parse_wp_namespaces(fetched[1])
         if facts["ok"]:
             return {"wp": 200, "woo": facts["woo"], "wc_ucp": facts["wc_ucp"]}
         return {"wp": f"wp_{facts['reason']}", "woo": None, "wc_ucp": None}
-    if code in _PUBLISHES_NOTHING:
+    if code in _PUBLISHES_NOTHING or (code == _NOT_WP_WITH_UCP and ucp_profile_read is True):
         return {"wp": code, "woo": False, "wc_ucp": False}
     return {"wp": code, "woo": None, "wc_ucp": None}
 
@@ -1098,7 +1106,9 @@ async def run(
                                 wp = await fetch_well_known(client, host, WP_JSON_PATH, **ask)
                             else:
                                 wp = (refusal, None)
-                            row.update(woo_fields(wp))
+                            ucp = fetched[UCP_PATH]
+                            ucp_read = ucp[0] == 200 and parse_ucp_profile(ucp[1])["ok"] is True
+                            row.update(woo_fields(wp, ucp_profile_read=ucp_read))
             except Exception:  # noqa: BLE001 - a per-domain failure never stops the run
                 row = empty_row(domain)
                 row["err"] = "row_failed"
