@@ -17,7 +17,6 @@ THIS MODULE MUST NOT IMPORT `main`. It leaves every shared table as it found it.
 from __future__ import annotations
 
 import json
-import re
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,20 +49,8 @@ WOO_ID = "4711"
 _CATALOG = ("catalog_offers", "catalog_skus", "catalog_products")
 
 
-def _seed_columns_from_044():
-    """(name, nullable DDL) for each column of 044's CREATE TABLE external_product_seeds, with its DEFAULT
-    kept and NOT NULL / PRIMARY KEY dropped (they cannot be added to a table that already has rows)."""
-    sql = (_MIGRATIONS_DIR / "044_external_product_seeds.sql").read_text("utf-8")
-    body = sql.split("CREATE TABLE IF NOT EXISTS external_product_seeds (", 1)[1].split(");", 1)[0]
-    out = []
-    for line in body.splitlines():
-        m = re.match(r"\s*([a-z_]+)\s+(DOUBLE PRECISION|TIMESTAMPTZ|TEXT|JSONB)\b(.*?),?\s*$", line)
-        if not m:
-            continue
-        default = re.search(r"DEFAULT\s+(.+?)$", m.group(3).replace("NOT NULL", "").replace("PRIMARY KEY", "").strip())
-        out.append((m.group(1), m.group(2) + (f" DEFAULT {default.group(1)}" if default else "")))
-    assert {"attached_variant_id", "status", "seed_data", "domain"} <= {n for n, _ in out}, out
-    return out
+#: Where a seeds table another test left behind waits while this test runs on 044's real table.
+_SEEDS_ASIDE = "external_product_seeds__woo_contract_aside"
 
 
 @pytest.fixture
@@ -82,22 +69,16 @@ async def woo_world(_db, monkeypatch):
     engine = sqlalchemy.create_engine(DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://"))
     metadata.create_all(engine, tables=[catalog_products, catalog_skus, catalog_offers], checkfirst=True)
     engine.dispose()
-    had_seeds = await database.fetch_val("SELECT to_regclass('public.external_product_seeds') IS NOT NULL")
-    added_columns = []
-    if had_seeds:
-        # Another Postgres test may leave a cut-down external_product_seeds behind (some create it as
-        # `(id text)`). Give it 044's columns for this test only (nullable, with 044's defaults), and drop
-        # exactly those afterwards, so the residue is returned as found.
-        present = {r["column_name"] for r in await database.fetch_all(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
-            "AND table_name = 'external_product_seeds'")}
-        for name, ddl in _seed_columns_from_044():
-            if name not in present:
-                await database.execute(f"ALTER TABLE external_product_seeds ADD COLUMN {name} {ddl}")
-                added_columns.append(name)
-    else:
-        for statement in split_statements((_MIGRATIONS_DIR / "044_external_product_seeds.sql").read_text("utf-8")):
-            await database.execute(statement)
+    # Other Postgres tests in the shard leave their own cut-down external_product_seeds behind, in
+    # many shapes (`(id text)`, seed_data TEXT, an INTEGER id ...). Patching one shape fixes none of the
+    # others, so any table found is set aside under another name, this test runs on 044's real table,
+    # and the one found is put back afterwards.
+    await database.execute(f"DROP TABLE IF EXISTS {_SEEDS_ASIDE}")
+    set_aside = await database.fetch_val("SELECT to_regclass('public.external_product_seeds') IS NOT NULL")
+    if set_aside:
+        await database.execute(f"ALTER TABLE external_product_seeds RENAME TO {_SEEDS_ASIDE}")
+    for statement in split_statements((_MIGRATIONS_DIR / "044_external_product_seeds.sql").read_text("utf-8")):
+        await database.execute(statement)
     await database.execute(f"DROP TABLE IF EXISTS {woo_proofs.TABLE}")
     woo_proofs._reset_for_tests()
 
@@ -127,11 +108,9 @@ async def woo_world(_db, monkeypatch):
              "sd": json.dumps({"snapshot": {"brand": BRAND, "title": "Linen Tote"}})})
         yield {"seller": seller, "proofs": woo_proofs, "database": database}
     finally:
-        await database.execute("DELETE FROM external_product_seeds WHERE id = :id", {"id": SEED})
-        if not had_seeds:
-            await database.execute("DROP TABLE IF EXISTS external_product_seeds")
-        for name in added_columns:
-            await database.execute(f"ALTER TABLE external_product_seeds DROP COLUMN IF EXISTS {name}")
+        await database.execute("DROP TABLE IF EXISTS external_product_seeds")
+        if set_aside:
+            await database.execute(f"ALTER TABLE {_SEEDS_ASIDE} RENAME TO external_product_seeds")
         for table in _CATALOG:
             await database.execute(f"DELETE FROM {table} WHERE product_key = :pk", {"pk": PK})
         await database.execute(f"DROP TABLE IF EXISTS {woo_proofs.TABLE}")
