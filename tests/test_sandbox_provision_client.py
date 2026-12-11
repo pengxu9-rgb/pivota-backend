@@ -28,7 +28,7 @@ AGENT = "agent_0123456789abcdef"
 KEY = "ak_test_" + "ab" * 32
 PREFIX = KEY[:12]
 SUB = "u:42"
-KMS_VERSION = "projects/pivota-prod-1/locations/global/keyRings/portal/cryptoKeys/provision/cryptoKeyVersions/3"
+KMS_VERSION = "projects/example-kms-project/locations/global/keyRings/portal/cryptoKeys/provision/cryptoKeyVersions/3"
 
 
 def local_signer(data: bytes) -> bytes:

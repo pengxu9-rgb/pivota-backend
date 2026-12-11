@@ -1,6 +1,6 @@
 """Production's record of which sandbox agent a portal app uses (migration 313, `sandbox_agent_links`).
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, 4.1 [R] "Production" and 4.2.
+Design: the sandbox portal provisioning design, rev 2.3, 4.1 [R] "Production" and 4.2.
 
 Production stores ids only: the portal app (`prod_agent_id`), the portal user who made the link (`user_id`,
 users.id) and the sandbox's agent id. Never a sandbox key, its hash or its prefix.

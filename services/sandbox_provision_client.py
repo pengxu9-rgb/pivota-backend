@@ -1,6 +1,6 @@
 """Production's client for the sandbox's `provision` service (portal -> sandbox provisioning).
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, sections 4.1 (what the sandbox
+Design: the sandbox portal provisioning design, rev 2.3, sections 4.1 (what the sandbox
 answers) and 4.2 (production's side). The wire contract (paths, claims, canonical body bytes, the JWS) is
 services/sandbox_provision_contract.py; this module is the I/O around it:
 

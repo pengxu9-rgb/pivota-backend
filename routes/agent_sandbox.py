@@ -2,7 +2,7 @@
 its two readiness checks. Every action is carried out BY THE SANDBOX, through its signed `provision` service;
 production only records which sandbox agent each app uses.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, 4.1 [R] "Production", 4.2 and 5.
+Design: the sandbox portal provisioning design, rev 2.3, 4.1 [R] "Production", 4.2 and 5.
 
   GET    /agents/me/sandbox/{prod_agent_id}                       is this app set up? (no sandbox call)
   POST   /agents/me/sandbox/{prod_agent_id}/setup                 Get started: make the app's sandbox agent once
