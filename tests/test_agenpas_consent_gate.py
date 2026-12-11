@@ -2233,6 +2233,30 @@ async def test_shop_pay_a_consent_for_another_step_state_agent_or_with_the_table
     assert not [r for r in await _rows() if r["rail_purchase_id"] == sp["id"]]
 
 
+async def test_shop_pay_without_317s_lists_the_rail_is_offered_no_consent_and_a_write_is_refused(gate, shop_pay_schema):
+    """Production before 317's kit (its boot never applies 317): the rail's table is there and its flag on, but the
+    consent table does not admit the rail. The read offers no consent and the write is the unknown-purchase 404,
+    nothing written; once 317 is in place the same purchase is offered its sign-in consent."""
+    import db.agent_purchase_consents as consents_db
+
+    shop_pay_schema.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    sp = await _shop_pay_waiting()
+    ready = {"now": False}
+
+    async def schema_ready():
+        return ready["now"]
+
+    shop_pay_schema.setattr(consents_db, "shop_pay_consents_schema_ready", schema_ready)
+    consent = (await _internal(sp["id"])).json()["consent"]
+    # The step is named, but there is no offer: the page says "not available right now" and never opens Shop.
+    assert (consent["step"], consent["available"], "offer" in consent) == ("wallet_sign_in", False, False)
+    assert (await _post(sp["id"], _offer(sp["id"], "wallet_sign_in"))).status_code == 404
+    assert (await _post(sp["parent"], _offer(sp["parent"], "wallet_sign_in"))).status_code == 404
+    assert not [r for r in await _rows() if r["rail_purchase_id"] == sp["id"]]
+    ready["now"] = True
+    assert (await _internal(sp["id"])).json()["consent"]["step"] == "wallet_sign_in"
+
+
 def test_shop_pay_asks_only_the_sign_in_step_and_only_while_it_waits_for_the_login():
     import db.shop_pay_rail_ledger as sp_ledger
 

@@ -195,6 +195,105 @@ async def test_317_runs_twice_and_holds_under_an_empty_search_path(db):
     assert await _shape(db) == wide
 
 
+@pytest.fixture
+async def ddl_seen(db):
+    """Every DDL command on agent_purchase_consents (or an index or constraint on it), on any connection, through an
+    event trigger, as tests/test_shop_pay_rail_schema_flag_postgres.py sees 316's."""
+    import uuid
+
+    tag = uuid.uuid4().hex[:10]
+    seen, fn, trigger = f"public.ddl_seen_{tag}", f"public.ddl_record_{tag}", f"ddl_record_{tag}"
+    await db.execute(f"CREATE TABLE {seen} (tag text, ident text)")
+    await db.execute(
+        f"CREATE FUNCTION {fn}() RETURNS event_trigger LANGUAGE plpgsql AS $f$ DECLARE r record; BEGIN "
+        f"FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP "
+        f"INSERT INTO {seen} VALUES (r.command_tag, coalesce(r.object_identity, '')); END LOOP; END $f$")
+    await db.execute(f"CREATE EVENT TRIGGER {trigger} ON ddl_command_end EXECUTE FUNCTION {fn}()")
+
+    async def ours():
+        rows = await db.fetch_all(f"SELECT tag, ident FROM {seen} WHERE ident LIKE '%agent_purchase_consents%'")
+        await db.execute(f"DELETE FROM {seen}")
+        return sorted((r["tag"], r["ident"]) for r in rows)
+
+    try:
+        yield ours
+    finally:
+        await db.execute(f"DROP EVENT TRIGGER IF EXISTS {trigger}")
+        await db.execute(f"DROP FUNCTION IF EXISTS {fn}()")
+        await db.execute(f"DROP TABLE IF EXISTS {seen}")
+
+
+async def test_production_never_applies_317_at_boot_and_refuses_shop_pay_consents_until_its_kit_does(
+        db, ddl_seen, monkeypatch, caplog):
+    """The flag on before the kit has applied 317: production's boot issues no DDL on the table, logs one ERROR, and
+    the rail is offered no consent; a write of one is refused by the CHECK. Off production the same boot heals it
+    (the positive control: the recorder sees the heal's DDL)."""
+    import logging
+
+    import db.agent_purchase_consents as consents
+
+    narrow = await _shape(db)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    with caplog.at_level(logging.ERROR, logger="db.agent_purchase_consents"):
+        await consents.ensure_agent_purchase_consents_schema()
+        await consents.ensure_agent_purchase_consents_schema()
+    assert await ddl_seen() == []
+    assert await _shape(db) == narrow
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR and "317" in r.getMessage()]
+    assert len(errors) == 2, [r.getMessage() for r in caplog.records]  # one per boot
+    assert await consents.shop_pay_consents_schema_ready() is False
+    assert await consents.rail_purchase_for_agent("shop_pay", "sp_" + "a" * 24, "agent_317_pg") is None
+    with pytest.raises(Exception):
+        await db.execute(_INSERT, {"id": "c317_prod", "rail": "shop_pay", "rid": "sp_317_prod", "step": "wallet_sign_in"})
+    assert await _count(db) == 3
+
+    # Off production, the same boot heals it: the recorder does see DDL.
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await consents.ensure_agent_purchase_consents_schema()
+    assert ("ALTER TABLE", "public.agent_purchase_consents") in await ddl_seen()
+    assert await consents.shop_pay_consents_schema_ready() is True
+
+    # Once it is in place (here by the heal; in production by the kit), production's boot reads it, quietly.
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="db.agent_purchase_consents"):
+        await consents.ensure_agent_purchase_consents_schema()
+    assert await ddl_seen() == []
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+    await db.execute(_INSERT, {"id": "c317_prod", "rail": "shop_pay", "rid": "sp_317_prod", "step": "wallet_sign_in"})
+
+
+async def test_317_applied_but_not_yet_validated_already_admits_the_rails_consents(db, monkeypatch):
+    """The kit's first part alone (NOT VALID): the CHECKs already admit new rows, so the rail is ready."""
+    import db.agent_purchase_consents as consents
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    for name in ("rail", "step"):
+        await db.execute(f"ALTER TABLE agent_purchase_consents DROP CONSTRAINT ck_agent_purchase_consents_{name}")
+    await db.execute(f"ALTER TABLE agent_purchase_consents ADD CONSTRAINT ck_agent_purchase_consents_rail "
+                     f"CHECK ({consents._RAIL_CHECK}) NOT VALID")
+    await db.execute(f"ALTER TABLE agent_purchase_consents ADD CONSTRAINT ck_agent_purchase_consents_step "
+                     f"CHECK ({consents._STEP_CHECK}) NOT VALID")
+    assert await consents.shop_pay_consents_schema_ready() is True
+
+
+async def test_the_readiness_read_gives_up_on_a_held_lock_and_answers_not_ready(db):
+    """A boot (or a consent call) never waits behind the kit's own ALTER: under the heal lock_timeout it answers
+    not ready (fail closed)."""
+    import asyncio
+
+    import asyncpg
+
+    import db.agent_purchase_consents as consents
+
+    holder = await asyncpg.connect(_url())
+    try:
+        await holder.execute("BEGIN; LOCK TABLE public.agent_purchase_consents IN ACCESS EXCLUSIVE MODE")
+        assert await asyncio.wait_for(consents.shop_pay_consents_schema_ready(), timeout=5) is False
+    finally:
+        await holder.close()
+
+
 def test_317_is_hand_applied_in_parts_and_never_read_by_the_boot_runner():
     from db.sql_migrations import is_hand_applied_migration, list_migration_files, split_parts
 

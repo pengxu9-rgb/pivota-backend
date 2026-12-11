@@ -27,12 +27,15 @@ Opens no transactions. Every statement is a module-level literal; dialect splits
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, Optional, Tuple
 
 from db.database import IS_POSTGRES, database
 from db.reap_agentic_ledger import _bind_dt, _normalize_row
+
+logger = logging.getLogger(__name__)
 
 #: The buyer steps a consent unlocks. The CHECK below holds the same strings; a test parses them back. A step
 #: is at most 16 characters (the column): "shipping_address" is exactly 16, "wallet_sign_in" 14.
@@ -128,6 +131,25 @@ _HEAL_317 = (
      "ALTER TABLE agent_purchase_consents VALIDATE CONSTRAINT ck_agent_purchase_consents_step;"),
 )
 
+#: The guards that say 317's lists are missing (a NOT VALID CHECK already admits new rows, so VALIDATE is not needed
+#: for the rail's consents to be written).
+_WIDE_ABSENT_317 = (_HEAL_317[0][0], _HEAL_317[2][0])
+
+
+async def shop_pay_consents_schema_ready() -> bool:
+    """True when the table admits rail `shop_pay` and step `wallet_sign_in` (317's lists, validated or not). Always
+    True on SQLite, whose CREATE has them. Read each time (two catalog reads, on the Shop Pay rail's consent calls
+    only), never cached: a cached answer would outlive a down file."""
+    if not IS_POSTGRES:
+        return True
+    from db.schema_guard import heal_still_needed
+
+    for needed in _WIDE_ABSENT_317:
+        if await heal_still_needed(needed):
+            return False
+    return True
+
+
 #: One consent per (rail purchase, step, approval). The rail id leads, so the reads below use it.
 _CREATE_UNIQUE_INDEX = """
 CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_purchase_consents_step
@@ -153,19 +175,27 @@ async def ensure_agent_purchase_consents_schema() -> None:
         except Exception as exc:
             if not is_lock_timeout(exc):
                 raise
-            import logging
-
-            logging.getLogger(__name__).warning("agent_purchase_consents: step CHECK widening deferred to next boot")
+            logger.warning("agent_purchase_consents: step CHECK widening deferred to next boot")
         from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
 
         # 317's widening of a live table runs at boot only once 317 is meant to be there (applied by its kit, then
         # SHOP_PAY_RAIL_SCHEMA_ENABLED on, as for 316): a deploy never changes these CHECKs by itself. 293's heal
         # above never narrows them back (it looks only for 'shipping_address', which 317's list keeps).
         if shop_pay_rail_schema_enabled():
-            from db.schema_guard import _heal_guarded
+            from config.platform import is_production
 
-            for needed, ddl in _HEAL_317:
-                await _heal_guarded("agent_purchase_consents", needed, ddl)
+            if is_production():
+                # Production never builds 317 at boot, even with the flag on: its kit applies it under its own go.
+                # Not in place, the rail's consents are refused (rail_purchase_for_agent answers None).
+                if not await shop_pay_consents_schema_ready():
+                    logger.error(
+                        "agent_purchase_consents: SHOP_PAY_RAIL_SCHEMA_ENABLED is on but migration 317 is not applied; "
+                        "production never applies it at boot. Shop Pay consents are refused until its kit applies it.")
+            else:
+                from db.schema_guard import _heal_guarded
+
+                for needed, ddl in _HEAL_317:
+                    await _heal_guarded("agent_purchase_consents", needed, ddl)
     else:
         await database.execute(_CREATE_TABLE_SQLITE)
         await database.execute(_CREATE_UNIQUE_INDEX)
@@ -306,8 +336,10 @@ async def rail_purchase_for_agent(rail: str, rail_purchase_id: str, agent_id: st
     elif rail == "shop_pay":
         from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
 
-        # The rail's table exists only once its migration is meant to be there: off, there is no such purchase.
-        if not shop_pay_rail_schema_enabled():
+        # The rail's table exists only once its migration is meant to be there: off, there is no such purchase. And
+        # its consents need 317's lists: without them (production before its kit, which no boot applies there) the
+        # purchase is not offered a consent at all.
+        if not shop_pay_rail_schema_enabled() or not await shop_pay_consents_schema_ready():
             return None
         row = await database.fetch_one(_SELECT_SHOP_PAY_FOR_AGENT_SQL, params)
     else:

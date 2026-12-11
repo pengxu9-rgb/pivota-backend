@@ -225,6 +225,11 @@ _GUARD_TRIGGER_MISSING = (
     "NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('shop_pay_purchases') "
     "AND tgname = 'trg_shop_pay_purchases_guard' AND NOT tgisinternal)"
 )
+#: 316's rail objects missing, read with no DDL (production's boot): either table, or the guard trigger.
+_RAIL_TABLES_ABSENT = (
+    "to_regclass('shop_pay_purchases') IS NULL OR to_regclass('shop_pay_rail_worker_heartbeat') IS NULL OR "
+    + _GUARD_TRIGGER_MISSING
+)
 #: The same rules on SQLite (local and test databases), where no session setting can be read: a checkout a complete
 #: was sent for is never cleared there.
 _CREATE_GUARD_TRIGGER_SQLITE = """
@@ -268,6 +273,18 @@ async def ensure_shop_pay_rail_schema() -> None:
     statement at all, while SHOP_PAY_RAIL_SCHEMA_ENABLED is off."""
     if IS_POSTGRES:
         if not shop_pay_rail_schema_enabled():
+            return
+        from config.platform import is_production
+
+        if is_production():
+            # Production never builds 316 at boot, even with the flag on: its kit applies it under its own go. Not in
+            # place, the rail's statements fail on the missing table (nothing written): fail closed.
+            from db.schema_guard import heal_still_needed
+
+            if await heal_still_needed(_RAIL_TABLES_ABSENT):
+                logger.error(
+                    "shop_pay_purchases: SHOP_PAY_RAIL_SCHEMA_ENABLED is on but migration 316's tables are not applied; "
+                    "production never applies them at boot. The Shop Pay rail fails closed until its kit applies it.")
             return
         await database.execute(_CREATE_PURCHASES_PG)
         # Built only while missing, under the heal lock_timeout (see db/agent_purchase_ledger).

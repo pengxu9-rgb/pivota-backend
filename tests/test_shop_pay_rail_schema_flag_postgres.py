@@ -151,3 +151,37 @@ async def test_a_boot_with_the_flag_off_issues_no_ddl_on_316s_tables_and_with_it
     monkeypatch.delenv(_ENV)
     await ensure_required_schema_light()
     assert await ours() == []
+
+
+async def test_production_never_applies_316_at_boot_even_with_the_flag_on(db, monkeypatch, caplog):
+    """The flag turned on before 316's kit has run: production's real boot issues no DDL on 316's tables or the
+    parent (a deploy or a flag flip never takes a table lock for a hand-applied migration) and logs an ERROR for the
+    parent's CHECKs and for the rail's tables. Off production the same boot builds them (the positive control), and
+    production's boot after that is quiet."""
+    import logging
+
+    from db.schema_guard import ensure_required_schema_light
+
+    database, ours = db
+    before = await _defs(database)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(_ENV, "true")
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == []
+    assert await _defs(database) == before
+    assert await _shop_pay_tables(database) == 0
+    errors = sorted(r.name for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage())
+    assert errors == ["db.agent_purchase_ledger", "db.shop_pay_rail_ledger"], [r.getMessage() for r in caplog.records]
+
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await ensure_required_schema_light()
+    built = await ours()
+    assert ("ALTER TABLE", "public.agent_purchases") in built and ("CREATE TABLE", "public.shop_pay_purchases") in built
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == []
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage()]

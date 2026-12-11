@@ -394,12 +394,15 @@ async def get_purchase_for_gateway(
             consents = await purchase_consent.snapshot(agent_id, [(parent["rail"], str(parent["rail_purchase_id"]))])
             body, error = await public._unified_for(parent, agent_id, owner, consents)
             if error is None:
+                # Reap asks the agent for the buyer's contact again first: no consent until it is back. Shop Pay's
+                # consents need migration 317's lists (production before its kit): no offer until they are there.
+                blocked = (body.get("detail") or {}).get("contact_reentry_required") is True
+                if parent["rail"] == "shop_pay" and not blocked:
+                    blocked = not await consents_db.shop_pay_consents_schema_ready()
                 block = purchase_consent.consent_block(
                     rail=str(parent["rail"]), rail_purchase_id=str(parent["rail_purchase_id"]),
                     unified=str(body.get("state") or ""), consents=consents, agent_id=agent_id,
-                    detail=body.get("detail"),
-                    # Reap asks the agent for the buyer's contact again first: no consent until it is back.
-                    blocked=(body.get("detail") or {}).get("contact_reentry_required") is True)
+                    detail=body.get("detail"), blocked=blocked)
                 if block is not None:
                     body["consent"] = block
     except Exception as exc:  # noqa: BLE001 - a rail read or view fault is "try again", never a 500
