@@ -298,6 +298,7 @@ from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_route
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_orders import router as employee_orders_router
+from routes.employee_rails import router as employee_rails_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
 from routes.employee_cps_deals import CpsDarkMiddleware, router as employee_cps_deals_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
@@ -1312,6 +1313,8 @@ app.include_router(employee_agent_mgmt_router)
 # Per-agent purchase activity for staff. Dark: EMPLOYEE_AGENT_ACTIVITY_ENABLED (404 while off).
 app.include_router(employee_agent_activity_router)
 app.include_router(employee_orders_router)
+# The last 24 h on each rail (UCP, VIC, Agent Pay, the MCP door), for staff. Dark: EMPLOYEE_RAILS_ENABLED.
+app.include_router(employee_rails_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)

@@ -12,6 +12,7 @@ shape as test_t2_2_external_conversion_closure).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -447,3 +448,110 @@ async def test_the_summary_carries_the_skipped_claimed_counter_from_the_start(mo
         merchant_id="merch_test", credentials=CREDS
     )
     assert summary["skipped_claimed"] == 0
+
+
+# --- what the shopper paid with, and the fields every page asks for ------------------------------
+
+
+@pytest.mark.asyncio
+async def test_poller_stores_what_the_shopper_paid_with(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(poller, "database", fake)
+    monkeypatch.setattr(svc, "database", fake)
+    calls = _install_fetch(monkeypatch, [[_order(payment_gateway_names=["paypal"])]])
+
+    await poller.poll_external_conversions_for_merchant(merchant_id="merch_test", credentials=CREDS)
+
+    assert "payment_gateway_names" in calls[0]["fields"].split(",")
+    md = json.loads(fake.edges[("merch_test", "7001")]["metadata"])
+    assert md["payment_methods"] == ["paypal"] and md["payment_gateways"] == ["paypal"]
+
+
+@pytest.mark.asyncio
+async def test_every_page_asks_for_the_trimmed_fields(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(poller, "database", fake)
+    monkeypatch.setattr(svc, "database", fake)
+    seen: List[Dict[str, Any]] = []
+    pages = [([_order()], "cursor_page_2"), ([_order(id=7002)], None)]
+
+    async def fake_fetch(*, shop_domain, access_token, api_version, params):
+        seen.append(dict(params))
+        return pages[len(seen) - 1]
+
+    monkeypatch.setattr(poller, "_fetch_orders_page", fake_fetch)
+    await poller.poll_external_conversions_for_merchant(merchant_id="merch_test", credentials=CREDS)
+
+    assert len(seen) == 2
+    assert seen[1]["page_info"] == "cursor_page_2"
+    # Shopify allows only limit (and fields) with a cursor: no filters on page 2.
+    assert set(seen[1]) == {"limit", "page_info", "fields"}
+    assert seen[0]["fields"] == seen[1]["fields"] == poller._ORDER_FIELDS
+
+
+class _RecordingOrder(dict):
+    """An order that writes down every top-level key anything reads from it."""
+
+    def __init__(self, *a: Any, read: set, **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self._read = read
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key: Any) -> Any:
+        self._read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key: Any) -> bool:
+        self._read.add(key)
+        return super().__contains__(key)
+
+    def __iter__(self):  # a reader that walks every key would read fields nobody asked for
+        self._read.add("*")
+        return super().__iter__()
+
+    def keys(self):
+        self._read.add("*")
+        return super().keys()
+
+    def items(self):
+        self._read.add("*")
+        return super().items()
+
+
+@pytest.mark.asyncio
+async def test_every_key_the_close_reads_from_an_order_is_one_every_page_asks_for(monkeypatch):
+    """The real path (_process_order, shopify_order_total_to_cents, the closer's shopify_order copy,
+    classify_test_traffic) reads each order; every key it reads must be in _ORDER_FIELDS, or a page that
+    asks only for those fields hands the reader None for it."""
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(poller, "database", fake)
+    monkeypatch.setattr(svc, "database", fake)
+    monkeypatch.setenv("TEST_TRAFFIC_STAMP_ENABLED", "true")
+    read: set = set()
+    order = _RecordingOrder(
+        _order(order_number=1001, payment_gateway_names=["bogus"], test=True,
+               total_price_set={"shop_money": {"amount": "49.99", "currency_code": "USD"}}),
+        read=read)
+    pages = [([_order(id=7002, note_attributes=[])], "cursor_page_2"), ([order], None)]
+    seen: List[Dict[str, Any]] = []
+
+    async def fake_fetch(*, shop_domain, access_token, api_version, params):
+        seen.append(dict(params))
+        return pages[len(seen) - 1]
+
+    monkeypatch.setattr(poller, "_fetch_orders_page", fake_fetch)
+    await poller.poll_external_conversions_for_merchant(merchant_id="merch_test", credentials=CREDS)
+
+    asked = set(poller._ORDER_FIELDS.split(","))
+    assert "*" not in read, "something walks every key of an order"
+    assert {"test", "payment_gateway_names", "financial_status", "note_attributes"} <= read, read
+    assert read <= asked, f"read but never asked for: {sorted(read - asked)}"
+    # The test order came on page 2, asked for with the same fields: it is stamped test traffic.
+    assert seen[1]["fields"] == poller._ORDER_FIELDS
+    md = json.loads(fake.edges[("merch_test", "7001")]["metadata"])
+    from services import test_traffic
+
+    assert test_traffic.is_stamped_test(md)

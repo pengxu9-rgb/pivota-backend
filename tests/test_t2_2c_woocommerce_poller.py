@@ -14,6 +14,7 @@ Proves the Woo lane end to end with no live API:
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -263,3 +264,17 @@ def test_api_key_unpack_variants() -> None:
     assert woo._unpack_wc_api_key("ck_1:cs_2") == ("ck_1", "cs_2")
     assert woo._unpack_wc_api_key("ck_only") == ("ck_only", "")
     assert woo._unpack_wc_api_key(None) == ("", "")
+
+
+@pytest.mark.asyncio
+async def test_poll_stores_the_gateway_id_never_its_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = FakeDB(click_row=_click_row())
+    _install_db(monkeypatch, db)
+    _install_wc_fetch(monkeypatch, [[_wc_order(payment_method="ppcp-gateway", payment_method_title="PayPal, call Kim")]])
+
+    await woo.poll_wc_conversions_for_merchant(merchant_id="merch_woo", credentials=_CREDS)
+
+    edge = db.edges[("merch_woo", "5501")]
+    md = json.loads(edge["metadata"]) if isinstance(edge["metadata"], str) else edge["metadata"]
+    assert md["payment_methods"] == ["paypal"] and md["payment_gateways"] == ["ppcp-gateway"]
+    assert "Kim" not in json.dumps(md)

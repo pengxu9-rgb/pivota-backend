@@ -255,3 +255,32 @@ async def test_invalid_hmac_in_production_rejects_and_never_closes(
         )
     assert exc.value.status_code == 401
     assert calls == []  # closure never reached — it is behind the HMAC gate
+
+
+@pytest.mark.asyncio
+async def test_orders_paid_passes_what_the_shopper_paid_with_and_no_card_data(monkeypatch):
+    calls: List[Dict[str, Any]] = []
+
+    async def close_spy(**kwargs: Any):
+        calls.append(kwargs)
+        return {"replayed": False}
+
+    async def log_spy(**kwargs: Any):
+        return None
+
+    _install_common_stubs(monkeypatch, stores=[], close_spy=close_spy, log_spy=log_spy)
+    body = json.loads(_paid_payload([{"name": "pivota_click_id", "value": "clk_live1"}]))
+    body["payment_gateway_names"] = ["gift_card", "shopify_payments"]
+    body["payment_details"] = {"credit_card_bin": "424242", "credit_card_number": "•••• 4242", "credit_card_name": "Kim Test"}
+    resp = await wr.handle_shopify_webhook(
+        merchant_id="merch_test",
+        request=_FakeRequest(json.dumps(body).encode()),
+        background_tasks=BackgroundTasks(),
+        x_shopify_hmac_sha256="whatever",
+        x_shopify_topic="orders/paid",
+        x_shopify_shop_domain="teststore.myshopify.com",
+    )
+    assert resp["status"] == "success"
+    assert len(calls) == 1
+    assert calls[0]["payment_methods"] == ["gift_card", "shopify_payments"]
+    assert calls[0]["payment_gateways"] == ["gift_card", "shopify_payments"]

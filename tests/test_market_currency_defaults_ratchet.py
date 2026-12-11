@@ -163,7 +163,7 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "employee_pdp_governance.py", "employee_reviews.py", "employee_routing_dashboard.py",
         "employee_settlement_rules.py", "employee_shopify_orders.py", "employee_store_psp_fixes.py", "employees_security.py",
         "channel_graph_routes.py", "questions_api.py", "routing_governance.py",
-        "employee_cps_deals.py",
+        "employee_cps_deals.py", "employee_rails.py",
     ),
     "merchant portal and dashboard, behind a merchant or dashboard-user login: a merchant looking "
     "at its own store, audits, billing, payouts, PSPs and settings": (

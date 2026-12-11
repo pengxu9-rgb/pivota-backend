@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from db.database import database
 from services.commerce_attribution_service import close_external_order_conversion
+from services import payment_method_names
 from services.external_conversion_poller import (
     CLICK_RECENCY_WINDOW_DAYS,
     FIRST_RUN_LOOKBACK_DAYS,
@@ -255,6 +256,8 @@ async def _process_wc_order(
         or _parse_wc_dt(order.get("date_created_gmt"))
         or converted_at_default
     )
+    # What the shopper paid with: the order's gateway id only, never its merchant-set title.
+    paid_with, paid_gateways = payment_method_names.from_woo_order(order)
     await close_external_order_conversion(
         merchant_id=merchant_id,
         click_id=click_id,
@@ -265,6 +268,8 @@ async def _process_wc_order(
         # NOT the raw order: the closure's forensics copier assumes a Shopify
         # shape (metadata["shopify_order"]); a Woo payload there would mislead.
         note_attrs_or_payload=None,
+        payment_methods=paid_with,
+        payment_gateways=paid_gateways,
         # ADR-009 §D3: the polled store IS the converting store-of-record.
         converting_shop_domain=store_host,
     )

@@ -21,6 +21,23 @@ ZERO_DECIMAL_CURRENCIES = frozenset(
 )
 
 
+# The currencies whose minor-unit exponent EVERY converter in this repo agrees on AND that matches
+# ISO 4217: this module (x1 / x100), agent_card_issuance.to_minor_units (the card cap) and the
+# Shopify preflight's amount_to_minor. Three-digit currencies (KWD, BHD ...) are absent on purpose:
+# the converters here use x100 for them where ISO says 3, as are ISK (ISO 0; x100 here, x1 in
+# card issuance) and any code not listed. A comparison of a merchant's minor units with ours is
+# only sound for a currency in this table; refuse the rest rather than guess.
+AGREED_MINOR_EXPONENTS = {
+    "USD": 2, "CAD": 2, "AUD": 2, "NZD": 2, "SGD": 2, "HKD": 2, "EUR": 2, "GBP": 2,
+    "JPY": 0, "KRW": 0,
+}  # fmt: skip
+
+
+def agreed_minor_exponent(currency: Any) -> Union[int, None]:
+    """The exponent from AGREED_MINOR_EXPONENTS for an exact upper-case ISO code, else None."""
+    return AGREED_MINOR_EXPONENTS.get(currency) if isinstance(currency, str) else None
+
+
 def to_minor_units(amount: Any, currency: Any) -> int:
     """Convert a major-unit amount to PSP minor units for `currency`.
 
