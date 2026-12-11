@@ -81,7 +81,6 @@ REFUSED_LB_IP_DIGESTS: Tuple[str, ...] = ()
 _HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOST_RE = re.compile(r"(?:%s\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z" % _HOST_LABEL)
 _LOCAL_SUFFIXES = (".local", ".internal", ".localhost")
-_PATH_RE = re.compile(r"[\x21-\x7e]*\Z")  # printable ASCII, no space
 
 _NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
@@ -112,6 +111,8 @@ def check_url(url: object) -> Tuple[str, str]:
     """``(host, target)`` for a URL that passes the name checks, else :class:`PinnedFetchRefused`. No I/O."""
     if not isinstance(url, str) or not url or len(url) > MAX_URL_LENGTH or not url.isascii():
         raise PinnedFetchRefused("bad_url")
+    # ASCII already; no whitespace, control character, DEL or backslash anywhere (the request target is then
+    # printable ASCII with no space, as HTTP/1.1 needs).
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url) or "\\" in url:
         raise PinnedFetchRefused("bad_url")
     try:
@@ -143,8 +144,6 @@ def check_url(url: object) -> Tuple[str, str]:
     target = parts.path or "/"
     if parts.query:
         target += "?" + parts.query
-    if not _PATH_RE.match(target):
-        raise PinnedFetchRefused("bad_url")
     return host, target
 
 

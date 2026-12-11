@@ -370,7 +370,9 @@ async def test_a_minted_id_that_exists_is_never_adopted(env, monkeypatch):
 
     theirs = await _new_agent(env, sub="u:2")
     await _operator_agent(env)
-    orphan, issuer_only, purchase_only = ("agent_" + d * 16 for d in "abc")
+    orphan, issuer_only, purchase_only, owner_only = ("agent_" + d * 16 for d in "abce")
+    await env.admin.execute("INSERT INTO sandbox_agent_owners (agent_id, owner_ref) VALUES ($1, $2)",
+                            owner_only, owner_ref("u:9"))
     await env.admin.execute("INSERT INTO api_keys (agent_id, name, key_hash, key_prefix) VALUES ($1,'k',$2,'p')",
                             orphan, "d" * 64)
     await env.admin.execute("INSERT INTO agent_identity_issuers (agent_id, issuer, jwks_uri, audience) "
@@ -386,7 +388,7 @@ async def test_a_minted_id_that_exists_is_never_adopted(env, monkeypatch):
     assert await env.count("SELECT count(*) FROM sandbox_agent_owners WHERE agent_id = $1", OPERATOR_AGENT) == 0
     assert await env.count("SELECT owner_ref FROM sandbox_agent_owners WHERE agent_id = $1",
                            theirs["agent_id"]) == owner_ref("u:2")
-    for agent_id in (orphan, issuer_only, purchase_only):
+    for agent_id in (orphan, issuer_only, purchase_only, owner_only):
         ids = iter([agent_id, agent_id, agent_id])
         monkeypatch.setattr(store, "mint_agent_id", lambda: next(ids))
         await env.refused("agent.create", {"name": "x", "idempotency_key": "app-%s:x" % agent_id[-4:]},
@@ -397,6 +399,34 @@ async def test_a_minted_id_that_exists_is_never_adopted(env, monkeypatch):
         assert set(old) <= set(new)
     assert await env.count("SELECT count(*) FROM api_keys WHERE agent_id = $1", OPERATOR_AGENT) == 1
     assert await env.count("SELECT count(*) FROM sandbox_agent_owners WHERE owner_ref = $1", owner_ref("u:3")) == 0
+    for agent_id in (orphan, issuer_only, purchase_only, owner_only):
+        assert await env.count("SELECT count(*) FROM agents WHERE agent_id = $1", agent_id) == 0
+
+
+async def test_a_collision_after_the_owner_row_undoes_that_try_only(env, monkeypatch):
+    """The agents row appears between the taken check and the agents insert (a racer, played here by a trigger
+    on the owner insert): that try's owner row is undone with it (a savepoint), the next fresh id is used."""
+    from db import sandbox_provision_store as store
+
+    raced, fresh = "agent_" + "9" * 16, "agent_0123456789abcdef"
+    await env.admin.execute(f"""
+        CREATE FUNCTION public.racer() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+        BEGIN
+            IF NEW.agent_id = '{raced}' THEN
+                INSERT INTO public.agents (agent_id, agent_name, agent_type, api_key, api_key_hash, is_active)
+                VALUES (NEW.agent_id, 'Racer', 'basic', 'redacted:' || NEW.agent_id, repeat('f', 64), TRUE);
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER racer BEFORE INSERT ON public.sandbox_agent_owners FOR EACH ROW EXECUTE FUNCTION public.racer();
+    """)
+    ids = iter([raced, fresh])
+    monkeypatch.setattr(store, "mint_agent_id", lambda: next(ids))
+    out = await env.ok("agent.create", {"name": "Mine", "idempotency_key": "app-1:first"})
+    assert out["agent_id"] == fresh
+    assert await env.count("SELECT count(*) FROM sandbox_agent_owners WHERE agent_id = $1", raced) == 0
+    assert await env.count("SELECT count(*) FROM api_keys WHERE agent_id = $1", raced) == 0
+    assert [r["agent_id"] for r in await env.admin.fetch("SELECT agent_id FROM sandbox_agent_owners")] == [fresh]
 
 
 async def test_three_collisions_refuse_and_write_nothing(env, monkeypatch):
@@ -581,8 +611,10 @@ async def test_issuer_put_refusals(env, monkeypatch):
     from services import pinned_fetch
 
     answers = {}
+    fetched = []
 
     async def fake_fetch(url):
+        fetched.append(url)
         result = answers.get(url, JWKS)
         if isinstance(result, Exception):
             raise result
@@ -594,7 +626,9 @@ async def test_issuer_put_refusals(env, monkeypatch):
     theirs = (await _new_agent(env, sub="u:2"))["agent_id"]
     base = {"issuer": "https://idp.example", "jwks_uri": "https://idp.example/jwks.json", "audience": "aud"}
     await env.ok("issuer.put", dict(base, agent_id=theirs), sub="u:2")
+    fetched.clear()
     await env.refused("issuer.put", dict(base, agent_id=mine), "issuer_taken", 409)
+    assert fetched == []  # an issuer held by another agent is refused before any outbound fetch
     await env.refused("issuer.put", dict(base, agent_id=mine, issuer="https://accounts.pivota.example/"),
                       "invalid_issuer", 422)
     await env.refused("issuer.put", dict(base, agent_id=mine, issuer="https://b.example",
@@ -633,6 +667,35 @@ async def test_issuer_taken_by_the_unique_index_when_the_precheck_raced(env, mon
 
     monkeypatch.setattr(issuers, "find_active_owner_row", nobody)
     await env.refused("issuer.put", dict(base, agent_id=mine), "issuer_taken", 409)
+
+
+async def test_the_store_rechecks_the_holder_under_the_lock_before_writing(env, monkeypatch):
+    """The route's pre-check saw no holder, but one registered before the lock: the store's own look under the
+    lock refuses, and no issuer write is even tried."""
+    from db import agent_identity_issuers as issuers
+    from services import pinned_fetch
+
+    async def fake_fetch(url):
+        return JWKS
+
+    monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
+    mine = (await _new_agent(env))["agent_id"]
+    theirs = (await _new_agent(env, sub="u:2"))["agent_id"]
+    base = {"issuer": "https://idp.example", "jwks_uri": "https://idp.example/jwks.json", "audience": "aud"}
+    await env.ok("issuer.put", dict(base, agent_id=theirs), sub="u:2")
+    real = issuers.find_active_owner_row
+    looks = []
+
+    async def first_look_sees_nobody(issuer, *, db=None):
+        looks.append(issuer)
+        return None if len(looks) == 1 else await real(issuer, db=db)
+
+    monkeypatch.setattr(issuers, "find_active_owner_row", first_look_sees_nobody)
+    env.svc.statements.clear()
+    await env.refused("issuer.put", dict(base, agent_id=mine), "issuer_taken", 409)
+    assert len(looks) == 2
+    assert not [q for q in env.svc.statements if "agent_identity_issuers" in q and
+                q.lstrip().upper().startswith(("INSERT", "UPDATE", "WITH"))]
 
 
 async def test_readiness_reads_the_rail_row_state(env):
@@ -708,6 +771,9 @@ async def test_the_request_insert_prunes_at_most_a_hundred_old_rows_of_each_tabl
     await _new_agent(env)
     assert await env.count("SELECT count(*) FROM provision_requests WHERE jti LIKE 'old-jti-%'") == 0
     assert await env.count("SELECT count(*) FROM provision_idempotency WHERE idempotency_key LIKE 'old-key-%'") == 0
+    # Inside their windows (exp less than an hour ago; created less than a day ago) they are never pruned.
+    assert await env.count("SELECT count(*) FROM provision_requests WHERE jti LIKE 'young-jti-%'") == 5
+    assert await env.count("SELECT count(*) FROM provision_idempotency WHERE idempotency_key = 'fresh-key-1'") == 1
 
 
 async def test_the_thirty_first_request_in_a_minute_is_slow_down(env):

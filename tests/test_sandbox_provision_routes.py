@@ -29,9 +29,15 @@ def _pem(priv):
 
 
 class NoDatabase:
-    """Fails the test on any use: these refusals happen before step 4."""
+    """Fails the test on any use: these refusals happen before step 4. Every use is also RECORDED, because the
+    route answers any exception with an opaque 503, which would hide the AssertionError; the fixture checks the
+    record after each test."""
+
+    def __init__(self):
+        object.__setattr__(self, "touched", [])
 
     def __getattr__(self, name):
+        self.touched.append(name)
         raise AssertionError("the database was touched (%s)" % name)
 
 
@@ -39,12 +45,14 @@ class NoDatabase:
 def route(monkeypatch):
     from routes import sandbox_provision
 
-    monkeypatch.setattr(sandbox_provision, "database", NoDatabase())
+    no_db = NoDatabase()
+    monkeypatch.setattr(sandbox_provision, "database", no_db)
     monkeypatch.setenv("SANDBOX_PROVISION_ENABLED", "true")
     monkeypatch.setenv("SANDBOX_PROVISION_PUBLIC_KEY_1", _pem(PRIV))
     monkeypatch.delenv("SANDBOX_PROVISION_PUBLIC_KEY_2", raising=False)
     monkeypatch.setenv("SANDBOX_PROVISION_OWNER_SECRET", "s" * 40)
-    return sandbox_provision
+    yield sandbox_provision
+    assert no_db.touched == [], "the database was touched before step 4"
 
 
 def _token(op="key.list", body=b"{}", priv=PRIV, now=None, **over):
@@ -62,6 +70,7 @@ async def _asgi(path, *, method="POST", chunks=(b"",), headers=(), receive_forbi
 
     async def receive():
         if receive_forbidden:
+            read.append("FORBIDDEN: the body was read")  # recorded: the route turns any exception into a 503
             raise AssertionError("the body was read")
         if pending:
             chunk = pending.pop(0)
@@ -153,6 +162,7 @@ async def test_the_second_slot_verifies_and_a_bad_second_slot_is_loud(route, mon
     # Verified by slot 2, then step 4 touches the (forbidden) database: proof the token passed.
     with pytest.raises(AssertionError, match="database was touched"):
         await route._serve("key.list", _FakeRequest(b"{}", _token()), {"agent_id": None})
+    route.database.touched.clear()
     monkeypatch.setenv("SANDBOX_PROVISION_PUBLIC_KEY_1", _pem(OTHER))
     monkeypatch.setenv("SANDBOX_PROVISION_PUBLIC_KEY_2", "garbage")
     assert (await _post("key.list", token=_token()))[2] == {"error": "unavailable"}
@@ -243,6 +253,7 @@ async def test_a_good_token_reaches_the_database_only_after_the_checks(route):
     body = c.canonical_json({"agent_id": "agent_0123456789abcdef"})
     with pytest.raises(AssertionError, match="database was touched"):
         await route._serve("key.list", _FakeRequest(body, _token(body=body)), {"agent_id": None})
+    route.database.touched.clear()
 
 
 def test_the_error_table_covers_every_code_the_store_raises():

@@ -115,6 +115,12 @@ class Server:
                 writer.write(bytes([byte]))
                 await writer.drain()
                 await asyncio.sleep(0.2)
+        elif mode == "declares_too_much":
+            # Declares one byte past the cap, then sends nothing: only the declared length can refuse it in time.
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                         % (pf.MAX_BODY_BYTES + 1))
+            await writer.drain()
+            await asyncio.sleep(3)
         elif mode == "gzip":
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n"
                          b"Connection: close\r\n\r\n%s" % (len(body), body))
@@ -386,6 +392,12 @@ async def test_a_body_of_64_kib_is_read_and_one_byte_more_is_refused(net, mode):
     server.body = b"x" * (pf.MAX_BODY_BYTES + 1)
     assert await _refused() == "too_large"
     assert pf.MAX_BODY_BYTES == 64 * 1024
+
+
+async def test_a_declared_length_over_the_cap_is_refused_before_any_body_arrives(net):
+    server, _, _ = net
+    server.mode = "declares_too_much"
+    assert await _refused() == "too_large"
 
 
 async def test_a_compressed_body_is_refused(net):
