@@ -37,8 +37,11 @@ REAL_AGENT = ci.robots_user_agent(ci.DECLARED_USER_AGENT)
 #: The User-Agent this crawler declared before the rename (an EXTERNAL_OFFER_USER_AGENT override
 #: may still send it).
 OLD_AGENT = "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
-#: A lane's own unsigned agent (the audit lanes'), which must NOT pick up this crawler's groups.
-AUDIT_AGENT = "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; audits)"
+#: The audit crawler's agent, a separate identity that must NOT pick up this crawler's groups
+#: (what `services/external_seed_destination_liveness.py` sends).
+AUDIT_AGENT = ci.audit_user_agent("checks that published product links still resolve")
+#: The audit crawler's User-Agent before its rename.
+OLD_AUDIT_AGENT = "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; audits)"
 
 
 @pytest.fixture(autouse=True)
@@ -105,8 +108,10 @@ def test_which_names_an_agent_answers_to() -> None:
     assert ci.robots_tokens(OLD_AGENT) == ("PivotaAgent", "PivotaBot")
     assert ci.robots_tokens("pivotabot") == ("PivotaAgent", "PivotaBot")
     # another lane's crawler answers to its own name only
-    assert ci.robots_product_token(AUDIT_AGENT) == "PivotaAuditBot"
-    assert ci.robots_tokens(AUDIT_AGENT) == ("PivotaAuditBot",)
+    assert ci.robots_product_token(AUDIT_AGENT) == "PivotaAuditAgent"
+    assert ci.robots_tokens(AUDIT_AGENT) == ("PivotaAuditAgent", "PivotaAuditBot")
+    assert ci.robots_tokens(OLD_AUDIT_AGENT) == ("PivotaAuditAgent", "PivotaAuditBot")
+    assert ci.robots_tokens("Mozilla/5.0 (compatible; SomeoneElse/2.0)") == ("SomeoneElse",)
 
 
 def test_the_census_uses_the_shared_tokens() -> None:
@@ -508,3 +513,48 @@ def test_a_group_with_only_a_crawl_delay_runs_on_into_the_next_group(monkeypatch
     assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 30\n\nUser-agent: PivotaAgent\nAllow: /\n") == 30.0
     # an Allow or Disallow between them ends the first group, as before
     assert _allows(monkeypatch, "User-agent: *\nDisallow: /tmp\nCrawl-delay: 10\n\nUser-agent: otherbot\nDisallow: /\n") is True
+
+
+# --- the audit crawler: PivotaAuditAgent, and PivotaAuditBot before it -------------------------
+
+def test_the_audit_identity_is_pivotaauditagent_and_every_audit_lane_sends_it() -> None:
+    from services import brand_product_discovery, co_occurrence_finder, external_seed_destination_liveness
+    from services import official_domain_liveness
+
+    assert ci.AUDIT_ROBOTS_PRODUCT_TOKEN == "PivotaAuditAgent" == ci.robots_product_token(ci.audit_user_agent("x"))
+    assert ci.AUDIT_ROBOTS_PRODUCT_TOKENS == ("PivotaAuditAgent", "PivotaAuditBot")
+    assert not set(n.lower() for n in ci.AUDIT_ROBOTS_PRODUCT_TOKENS) & set(n.lower() for n in ci.ROBOTS_PRODUCT_TOKENS)
+    for agent in (brand_product_discovery._USER_AGENT, co_occurrence_finder._USER_AGENT,
+                  external_seed_destination_liveness.USER_AGENT, official_domain_liveness.USER_AGENT):
+        assert agent.startswith(ci.AUDIT_USER_AGENT_PREFIX) and "PivotaAuditBot" not in agent
+        assert ci.robots_tokens(agent) == ci.AUDIT_ROBOTS_PRODUCT_TOKENS
+
+
+@pytest.mark.parametrize("agent", [AUDIT_AGENT, OLD_AUDIT_AGENT], ids=["new-audit-agent", "old-audit-agent"])
+@pytest.mark.parametrize("agent_line", ["PivotaAuditAgent", "PivotaAuditAgent/1.0", "PivotaAuditBot", "pivotaauditbot/*"])
+def test_an_audit_group_by_either_name_binds_the_audit_lane(monkeypatch: pytest.MonkeyPatch, agent: str, agent_line: str) -> None:
+    robots = f"User-agent: *\nAllow: /\n\nUser-agent: {agent_line}\nDisallow: /products/\n"
+    assert _allows(monkeypatch, robots, agent=agent) is False
+    assert _allows(monkeypatch, robots, agent=agent, url="https://shop.example/about") is True
+
+
+def test_an_audit_agent_allow_does_not_lift_an_audit_bot_disallow(monkeypatch: pytest.MonkeyPatch) -> None:
+    robots = "User-agent: PivotaAuditAgent\nAllow: /\n\nUser-agent: PivotaAuditBot\nDisallow: /products/\n"
+    assert _allows(monkeypatch, robots, agent=AUDIT_AGENT) is False
+    assert _delay(monkeypatch, "User-agent: PivotaAuditAgent\nDisallow: /tmp\nCrawl-delay: 2\n\n"
+                               "User-agent: PivotaAuditBot\nCrawl-delay: 6\n", agent=AUDIT_AGENT) == 6.0
+
+
+@pytest.mark.parametrize("ours", ["PivotaAgent", "PivotaBot"])
+@pytest.mark.parametrize("audit", ["PivotaAuditAgent", "PivotaAuditBot"])
+def test_neither_identity_is_bound_by_the_others_groups(monkeypatch: pytest.MonkeyPatch, ours: str, audit: str) -> None:
+    ours_closed = f"User-agent: *\nAllow: /\n\nUser-agent: {ours}\nDisallow: /\nCrawl-delay: 9\n"
+    assert _allows(monkeypatch, ours_closed) is False
+    assert _allows(monkeypatch, ours_closed, agent=AUDIT_AGENT) is True
+    assert _allows(monkeypatch, ours_closed, agent=OLD_AUDIT_AGENT) is True
+    assert _delay(monkeypatch, ours_closed, agent=AUDIT_AGENT) is None
+    audit_closed = f"User-agent: *\nAllow: /\n\nUser-agent: {audit}\nDisallow: /\nCrawl-delay: 9\n"
+    assert _allows(monkeypatch, audit_closed, agent=AUDIT_AGENT) is False
+    assert _allows(monkeypatch, audit_closed) is True
+    assert _allows(monkeypatch, audit_closed, agent=OLD_AGENT) is True
+    assert _delay(monkeypatch, audit_closed) is None

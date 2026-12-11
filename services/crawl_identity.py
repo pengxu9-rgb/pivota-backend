@@ -113,16 +113,41 @@ LEGACY_ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = ("PivotaBot",)
 ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = (ROBOTS_PRODUCT_TOKEN, *LEGACY_ROBOTS_PRODUCT_TOKENS)
 
 
+#: The audit crawler, a separate identity: the BD cold-start, co-occurrence and seed-link liveness
+#: lanes. Unsigned (no Web Bot Auth). It was named PivotaAuditBot before PivotaAuditAgent.
+#: The page the UA points at is unchanged.
+AUDIT_USER_AGENT_PREFIX = "PivotaAuditAgent/1.0 (+https://pivota.cc/about/audit-bot; "
+
+
+def audit_user_agent(purpose: str) -> str:
+    """The audit crawler's full User-Agent for one lane: `PivotaAuditAgent/1.0 (+...; <purpose>)`."""
+    return f"{AUDIT_USER_AGENT_PREFIX}{purpose})"
+
+
+#: The token robots.txt groups name the audit crawler by, derived from its User-Agent.
+AUDIT_ROBOTS_PRODUCT_TOKEN = robots_product_token(audit_user_agent("audits"))
+#: The names the audit crawler declared before AUDIT_ROBOTS_PRODUCT_TOKEN; they still bind it.
+LEGACY_AUDIT_ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = ("PivotaAuditBot",)
+#: Every name robots.txt may address the audit crawler by: the declared one first.
+AUDIT_ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = (AUDIT_ROBOTS_PRODUCT_TOKEN, *LEGACY_AUDIT_ROBOTS_PRODUCT_TOKENS)
+
+#: Each crawler identity with every name it answers to. The families are disjoint: one identity's
+#: groups never bind another's.
+_ROBOTS_FAMILIES: Tuple[Tuple[str, ...], ...] = (ROBOTS_PRODUCT_TOKENS, AUDIT_ROBOTS_PRODUCT_TOKENS)
+
+
 def robots_tokens(user_agent: str) -> Tuple[str, ...]:
     """The robots.txt names a request carrying `user_agent` must obey.
 
-    ROBOTS_PRODUCT_TOKENS when the agent names this crawler by any of them (the declared agent, or
-    an older one an override still sends); otherwise the agent's own product token alone (another
-    lane's crawler, such as the audit bot, is not bound by this crawler's groups).
+    Every name of the identity the agent names itself by (the declared name, or an older one an
+    override still sends): ROBOTS_PRODUCT_TOKENS for this crawler, AUDIT_ROBOTS_PRODUCT_TOKENS for
+    the audit crawler. Any other agent is bound by its own product token alone. No identity is
+    bound by another's groups.
     """
     token = robots_product_token(user_agent)
-    if token.lower() in {name.lower() for name in ROBOTS_PRODUCT_TOKENS}:
-        return ROBOTS_PRODUCT_TOKENS
+    for family in _ROBOTS_FAMILIES:
+        if token.lower() in {name.lower() for name in family}:
+            return family
     return (token,)
 #: An https ORIGIN and nothing else: the verifier fetches DIRECTORY_PATH from it, so a path, query,
 #: userinfo or a character an sf-string would have to escape can only make that fetch go wrong.

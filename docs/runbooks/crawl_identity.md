@@ -52,6 +52,13 @@ matching rule wins. A group naming us without a `Crawl-delay` means no delay fro
 A registration filed with the old name or User-Agent no longer describes the signed requests:
 re-file it (step 8 below).
 
+**The audit crawler is PivotaAuditAgent; it was PivotaAuditBot.** The BD cold-start discovery,
+co-occurrence and seed-link liveness lanes send `crawl_identity.audit_user_agent(...)`
+(`PivotaAuditAgent/1.0 (+https://pivota.cc/about/audit-bot; <purpose>)`), unsigned. Its robots names
+are `crawl_identity.AUDIT_ROBOTS_PRODUCT_TOKENS` (PivotaAuditAgent, and PivotaAuditBot still
+binds), under the same rule as above. The two identities are separate: PivotaAgent/PivotaBot groups
+never bind the audit crawler, and PivotaAuditAgent/PivotaAuditBot groups never bind PivotaAgent.
+
 **Tier B and the purchasability sweep: wired, but do NOT turn the flag on for them yet.** Two open
 questions (review of #2532, 2026-10-08):
 
