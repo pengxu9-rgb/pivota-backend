@@ -155,8 +155,13 @@ page is re-read. Sales never move `updated_at` (Magento records them as
 reservations), so sale-driven stock is left to the serving-time live check.
 
 Neither `GET /V1/products` nor `/configurable-products/{sku}/children` returns
-`stock_item` on Magento 2.4.8. Catalog rows read through REST therefore carry no
-stock, and variants read as unavailable until a stock source is added.
+`stock_item` on Magento 2.4.8. Each scoped page therefore makes one storefront
+GraphQL read (`products(filter: {sku: {in: ...}})`, `Store` = the granted view) for
+its parent SKUs. Magento's `stock_status` (salable, MSI reservations included)
+sets each variant's `available`; a child is available only with its parent, and a
+SKU the storefront does not return (out of stock and hidden, not visible, disabled)
+is unavailable. Quantities stay unknown (0). If that read fails the page fails and
+the cursor stays. Legacy page-number reads are unchanged and still carry no stock.
 
 The checkpoint binds
 origin, store, and view. It advances only after page acceptance. `--full` detects

@@ -110,6 +110,8 @@ async def test_scoped_page_orders_cursor_and_forwards_typed_variants(configure, 
     monkeypatch.setattr(catalog, "catalog_store_config", AsyncMock(return_value={
         "website_id": 2, "secure_base_link_url": "https://example.test/ca/", "product_url_suffix": ".html",
     }))
+    salable = AsyncMock(return_value={"TEE": True, "TEE-BLUE": True})
+    monkeypatch.setattr(catalog, "storefront_salable", salable)
     ingest = AsyncMock(return_value={"products_ingested": 1})
     monkeypatch.setattr(route, "ingest_standard_products", ingest)
     monkeypatch.setattr(route, "upsert_product_cache", AsyncMock())
@@ -129,6 +131,9 @@ async def test_scoped_page_orders_cursor_and_forwards_typed_variants(configure, 
     assert payload["platform_metadata"]["market"] == "CA"
     assert payload["variants"][0]["barcode"] == "00036000291452"
     assert payload["online_store_url"] == "https://example.test/ca/configurable-tee.html"
+    # One storefront stock read per page, by parent SKU; its verdict decides availability.
+    assert salable.await_args.args[1] == ["TEE"]
+    assert payload["variants"][0]["available"] is True and payload["orderable"] is True
 
 
 @pytest.mark.asyncio
@@ -204,3 +209,80 @@ async def test_expiring_read_only_discovery_never_ingests(configure, monkeypatch
     assert result["products"] == [{"sku": "exact"}]
     assert "no-store" in response.headers["Cache-Control"]
     ingest.assert_not_awaited()
+
+
+SCOPE = catalog.MagentoScope("s1", "https://shop.example", "us", "US", "USD", "durable",
+                             matching=True, live=False, discovery=True)
+
+
+@pytest.mark.asyncio
+async def test_storefront_salable_reads_parent_and_children_and_ignores_strangers(monkeypatch):
+    graphql = AsyncMock(return_value={"products": {"total_count": 3, "items": [
+        {"sku": "TEE", "stock_status": "IN_STOCK", "variants": [
+            {"product": {"sku": "TEE-S", "stock_status": "IN_STOCK"}},
+            {"product": {"sku": "TEE-M", "stock_status": "OUT_OF_STOCK"}}]},
+        {"sku": "HAT", "stock_status": "OUT_OF_STOCK", "variants": [
+            {"product": {"sku": "HAT-ONE", "stock_status": "IN_STOCK"}}]},
+        {"sku": "NOT-ASKED", "stock_status": "IN_STOCK"},
+    ]}})
+    monkeypatch.setattr(catalog, "graphql", graphql)
+    result = await catalog.storefront_salable(SCOPE, ["TEE", "HAT", "BAG", "TEE"])
+    assert graphql.await_args.args[2] == {"skus": ["TEE", "HAT", "BAG"]}
+    # A child sells only with its parent; a SKU the storefront did not return is absent (= not salable).
+    assert result == {"TEE": True, "TEE-S": True, "TEE-M": False, "HAT": False, "HAT-ONE": False}
+    assert await catalog.storefront_salable(SCOPE, []) == {}
+    with pytest.raises(catalog.MagentoReadError):
+        await catalog.storefront_salable(SCOPE, [f"S{i}" for i in range(101)])
+    graphql.return_value = {"products": {"total_count": 101, "items": []}}
+    with pytest.raises(catalog.MagentoReadError):
+        await catalog.storefront_salable(SCOPE, ["TEE"])
+
+
+def _stockless(raw):
+    """Magento 2.4.8 REST: neither /products nor /children carries stock_item."""
+    raw = dict(raw)
+    raw["extension_attributes"] = {k: v for k, v in (raw.get("extension_attributes") or {}).items() if k != "stock_item"}
+    return raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup, available, orderable, error", [
+    (AsyncMock(return_value={"TEE": True, "TEE-BLUE": True}), True, True, None),
+    (AsyncMock(return_value={"TEE": True, "TEE-BLUE": False}), False, False, None),
+    (AsyncMock(return_value={}), False, False, None),
+    (AsyncMock(side_effect=catalog.MagentoReadError("down")), None, None, "Storefront stock unavailable"),
+])
+async def test_scoped_page_takes_availability_from_the_storefront(monkeypatch, lookup, available, orderable, error):
+    from tests.test_magento_adapter import _configurable_child, _configurable_parent
+
+    parent = _stockless({**_configurable_parent(), "extension_attributes": {
+        **_configurable_parent()["extension_attributes"], "website_ids": [1]}})
+    child = _stockless(_configurable_child())
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, **kwargs):
+            from httpx import Response
+            return Response(200, json=({"items": [parent], "total_count": 1} if url.endswith("/products") else [child]))
+
+    monkeypatch.setattr(adapter, "_validate_public_https_target", AsyncMock(return_value=("example.test", "8.8.8.8")))
+    monkeypatch.setattr(adapter.httpx, "AsyncClient", Client)
+    products, _, err = await adapter.MagentoProductAdapter.fetch_products(
+        store_url="shop.example", access_token="t", merchant_id="m", after_entity_id=0, website_id=1,
+        salable_lookup=lookup)
+    assert lookup.await_args.args[0] == ["TEE"]
+    assert err == error
+    if error:
+        assert products == []
+    else:
+        product, = products
+        assert product.variants[0].available is available and product.variants[0].inventory_quantity == 0
+        assert product.orderable is orderable and product.in_stock is orderable

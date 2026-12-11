@@ -56,6 +56,12 @@ async def test_local_authorized_repository_full_and_delta(monkeypatch):
         return subprocess.run(compose + list(args), cwd=directory, check=True,
                               capture_output=True, timeout=60).stdout.decode().strip()
 
+    def set_stock(sku, status):
+        # Piped from this checkout, whichever checkout the running container mounts at /sandbox.
+        script = (directory / "stock-status.php").read_bytes()
+        subprocess.run(compose + ["exec", "-T", "app", "php", "--", sku, status], cwd=directory, check=True,
+                       input=script, capture_output=True, timeout=120)
+
     assert cli("port", "app", "8080") == "127.0.0.1:18080"
     cli("exec", "-T", "app", "test", "-f", "var/pivota-sample-ready")
     php = ["exec", "-T", "app", "php"]
@@ -86,7 +92,9 @@ async def test_local_authorized_repository_full_and_delta(monkeypatch):
             response.raise_for_status()
             parent = response.json()
         monkeypatch.setattr(magento_adapter, "_validate_public_https_target", target)
-        monkeypatch.setattr(magento_adapter.httpx, "AsyncClient", lambda **kw: real_client(transport=RestLoopback(), **kw))
+        # httpx is one module: keep a caller's own transport (the storefront read brings LocalLumaTransport).
+        monkeypatch.setattr(magento_adapter.httpx, "AsyncClient",
+                            lambda **kw: real_client(**{"transport": RestLoopback(), **kw}))
         options = dict(store_url="https://luma.invalid", access_token=token, merchant_id="local-test", limit=1,
                        website_id=1, after_entity_id=parent["id"] - 1)
         # Full read, and a delta from before the install: WS12 and its exact child are read.
@@ -101,6 +109,41 @@ async def test_local_authorized_repository_full_and_delta(monkeypatch):
         products, cursor, error = await magento_adapter.MagentoProductAdapter.fetch_products(
             **options, updated_since=datetime.now(timezone.utc) + timedelta(days=1))
         assert error is None and products == [] and cursor == str(parent["id"]), error
+
+        # REST carries no stock_item, so without the storefront read nothing is servable.
+        from services.product_exposure_service import pick_first_eligible_variant_from_standard_product
+        monkeypatch.setattr(magento_catalog, "PublicHTTPSTransport", LocalLumaTransport)
+        scope = magento_catalog.MagentoScope(store_id="local", store_url="https://luma.invalid", view="default",
+                                             market="US", currency="USD", storage="durable", matching=True,
+                                             live=False, discovery=True)
+
+        async def read_ws12(lookup):
+            batch, _, error = await magento_adapter.MagentoProductAdapter.fetch_products(
+                **options, updated_since=None, salable_lookup=lookup)
+            assert error is None and [p.sku for p in batch] == ["WS12"], error
+            return batch[0]
+
+        stockless = await read_ws12(None)
+        assert stockless.orderable is False
+        assert pick_first_eligible_variant_from_standard_product(stockless.model_dump(mode="json")) is None
+
+        def lookup(skus):
+            return magento_catalog.storefront_salable(scope, skus)
+
+        servable = await read_ws12(lookup)
+        assert servable.orderable is True and all(v.available for v in servable.variants)
+        assert pick_first_eligible_variant_from_standard_product(servable.model_dump(mode="json")) is not None
+
+        # One variant out of stock in Magento (MSI source item) reads as not available; restored after.
+        try:
+            set_stock("WS12-M-Orange", "0")
+            partial = await read_ws12(lookup)
+            by_sku = {v.sku: v.available for v in partial.variants}
+            assert by_sku.pop("WS12-M-Orange") is False and all(by_sku.values())
+            assert partial.orderable is True
+        finally:
+            set_stock("WS12-M-Orange", "1")
+        assert all(v.available for v in (await read_ws12(lookup)).variants)
 
         if os.getenv("MAGENTO_OSS_FULL_SCAN") == "1":
             scopes = []

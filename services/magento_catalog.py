@@ -149,6 +149,45 @@ async def storefront_capabilities(scope: MagentoScope) -> dict:
         return {"storefront_graphql": None, "products": None, "guest_cart": None, "add_to_cart": None}
 
 
+_SALABLE = """query MagentoSalable($skus: [String!]) {
+  storeConfig { store_code }
+  products(filter: {sku: {in: $skus}}, pageSize: 100) { total_count items {
+    sku stock_status
+    ... on ConfigurableProduct { variants { product { sku stock_status } } }
+  } }
+}"""
+
+
+async def storefront_salable(scope: MagentoScope, skus: list[str]) -> dict[str, bool]:
+    """What this store view can sell now, for one catalog page of parent SKUs.
+
+    Magento's storefront applies its own salability (MSI reservations included). A SKU it
+    does not return (out of stock and hidden, not visible in this view, disabled) reads as
+    not salable; a child is salable only with its parent. Quantities are not exposed."""
+    wanted = list(dict.fromkeys(sku for sku in skus if isinstance(sku, str) and sku))
+    if not wanted:
+        return {}
+    if len(wanted) > 100:
+        raise MagentoReadError("Too many SKUs for one storefront stock read")
+    data = await graphql(scope, _SALABLE, {"skus": wanted})
+    page = data.get("products") or {}
+    items = page.get("items")
+    if not isinstance(items, list) or not isinstance(page.get("total_count"), int) or page["total_count"] > 100:
+        raise MagentoReadError("Storefront stock read incomplete")
+    requested = set(wanted)
+    salable: dict[str, bool] = {}
+    for item in items:
+        if not isinstance(item, dict) or item.get("sku") not in requested:
+            continue  # Never let a returned row speak for a SKU we did not ask about.
+        parent_ok = item.get("stock_status") == "IN_STOCK"
+        salable[item["sku"]] = parent_ok
+        for row in item.get("variants") or []:
+            child = (row or {}).get("product") or {}
+            if isinstance(child.get("sku"), str):
+                salable[child["sku"]] = parent_ok and child.get("stock_status") == "IN_STOCK"
+    return salable
+
+
 async def verify_live_offer(scope: MagentoScope, *, parent_sku: str, variant_sku: str) -> dict:
     if not scope.live:
         raise MagentoGrantError("Live quote use requires a store-view grant")

@@ -357,6 +357,7 @@ async def _catalog_page(store, credentials, scope, body):
         limit=body.limit, updated_since=body.updated_since, after_entity_id=body.after_entity_id,
         withdrawn_entity_ids=withdrawn, website_id=config["website_id"],
         product_url_suffix=config.get("product_url_suffix"),
+        salable_lookup=lambda skus: magento_catalog.storefront_salable(scope, skus),
     )
     if error:
         raise HTTPException(502, error)

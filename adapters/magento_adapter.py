@@ -6,7 +6,7 @@ import logging
 import re
 import socket
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
@@ -322,6 +322,7 @@ class MagentoProductAdapter:
         store_url: str,
         label_map: Dict[Tuple[str, str], str],
         scoped: bool = False,
+        salable: Optional[Dict[str, bool]] = None,
     ) -> StandardProductVariant:
         attributes = _custom_attributes(raw)
         options: Dict[str, str] = {}
@@ -333,6 +334,9 @@ class MagentoProductAdapter:
         quantity, _, available = _stock_state(raw, scoped=scoped)
         scoped_fields: Dict[str, Any] = {}
         if scoped:
+            if salable is not None:
+                # The storefront's salable verdict; quantity stays what REST reported (unknown = 0).
+                available = salable.get(str(raw.get("sku") or "")) is True
             if _as_int(raw.get("status")) != 1:
                 quantity, available = 0, False
             scoped_fields = {"available": available, "barcode": _barcode(attributes)}
@@ -361,6 +365,7 @@ class MagentoProductAdapter:
         children: Optional[List[Dict[str, Any]]] = None,
         product_url_suffix: Optional[str] = None,
         scoped: bool = False,
+        salable: Optional[Dict[str, bool]] = None,
     ) -> StandardProduct:
         product_id = str(raw.get("id") or raw.get("sku") or "").strip()
         if not product_id:
@@ -373,6 +378,7 @@ class MagentoProductAdapter:
                 store_url=store_url,
                 label_map=label_map,
                 scoped=scoped,
+                salable=salable,
             )
             for child in (children or [])
             if isinstance(child, dict)
@@ -384,6 +390,7 @@ class MagentoProductAdapter:
                     store_url=store_url,
                     label_map=label_map,
                     scoped=scoped,
+                    salable=salable,
                 )
             ]
         own_quantity, own_in_stock, own_orderable = _stock_state(raw, scoped=scoped)
@@ -402,9 +409,14 @@ class MagentoProductAdapter:
             and (visibility in (2, 3, 4) if scoped else visibility != 1)
             and (not scoped or raw.get("type_id") != "configurable" or bool(children))
             and (
-                any(variant.inventory_quantity > 0 for variant in variants)
-                if children
-                else own_orderable
+                (any(variant.available for variant in variants) if children
+                 else salable.get(str(raw.get("sku") or "")) is True)
+                if scoped and salable is not None
+                else (
+                    any(variant.inventory_quantity > 0 for variant in variants)
+                    if children
+                    else own_orderable
+                )
             )
         )
         images = _product_images(raw, store_url)
@@ -454,6 +466,8 @@ class MagentoProductAdapter:
         product.orderable = bool(product.orderable and validated)
         product.orderable_validation = validation
         product.in_stock = bool(product.inventory_quantity and product.orderable)
+        if scoped and salable is not None:
+            product.in_stock = bool(product.orderable)
         return product
 
     @staticmethod
@@ -471,6 +485,7 @@ class MagentoProductAdapter:
         updated_since: Optional[datetime] = None,
         withdrawn_entity_ids: Optional[List[str]] = None,
         website_id: Optional[int] = None,
+        salable_lookup: Optional[Callable[[List[str]], Awaitable[Dict[str, bool]]]] = None,
     ) -> Tuple[List[StandardProduct], Optional[str], Optional[str]]:
         normalized_url = normalize_magento_store_url(store_url)
         if not normalized_url or not str(access_token or "").strip():
@@ -598,6 +613,7 @@ class MagentoProductAdapter:
                     return changed is None or bool({_as_int(link) for link in links} & changed)
 
                 products: List[StandardProduct] = []
+                pending: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
                 for raw in raw_products:
                     if not isinstance(raw, dict):
                         continue
@@ -662,6 +678,9 @@ class MagentoProductAdapter:
                         if withdrawn_entity_ids is not None:
                             withdrawn_entity_ids.append(str(raw["id"]))
                         continue
+                    if scoped:
+                        pending.append((raw, children))
+                        continue
                     try:
                         products.append(
                             MagentoProductAdapter.convert_product(
@@ -678,6 +697,32 @@ class MagentoProductAdapter:
                         if scoped:
                             return [], None, "Magento returned an invalid product"
                         logger.warning("Skipping invalid Magento product id=%s: %s", raw.get("id"), exc)
+
+            if scoped and pending:
+                # REST product reads carry no stock_item (Magento 2.4.8: neither /products nor
+                # /children). The store view's storefront says what is salable, one read per page.
+                salable: Optional[Dict[str, bool]] = None
+                if salable_lookup is not None:
+                    try:
+                        salable = await salable_lookup([str(raw.get("sku")) for raw, _ in pending])
+                    except Exception:
+                        return [], None, "Storefront stock unavailable"
+                for raw, children in pending:
+                    try:
+                        products.append(
+                            MagentoProductAdapter.convert_product(
+                                raw,
+                                merchant_id=merchant_id,
+                                store_url=normalized_url,
+                                currency=currency,
+                                children=children,
+                                product_url_suffix=product_url_suffix,
+                                scoped=True,
+                                salable=salable,
+                            )
+                        )
+                    except Exception:
+                        return [], None, "Magento returned an invalid product"
 
             if after_entity_id is not None:
                 count = payload.get("total_count")
