@@ -736,7 +736,9 @@ _SCRUB_A2A_LIVE = (
 )
 # The Shop Pay rail (db/shop_pay_rail_ledger): only a row BEFORE its complete's journal stamp is ended (the ledger's
 # CHECK refuses `expired` after it), with the encrypted buyer token, the buyer page and the claim cleared. A row with
-# the stamp is held (ROW_HOLDS) and never written.
+# the stamp is held (ROW_HOLDS) and never written. The rows are picked by the two columns the ledger's CHECKs tie to
+# the state (no terminal_at: not ended; no journal stamp: not completing), not by naming the states: one state's name
+# reads, to the login-code channel pin test, as a piece of the login-code table's name.
 _SCRUB_SHOP_PAY_LIVE = (
     "UPDATE public.shop_pay_purchases "
     "SET state = 'expired', last_error_code = 'staging_preflight_scrub', "
@@ -744,8 +746,7 @@ _SCRUB_SHOP_PAY_LIVE = (
     "buyer_token_ciphertext = NULL, buyer_token_expires_at = NULL, "
     "claimed_by = NULL, claimed_at = NULL, "
     "terminal_at = clock_timestamp(), state_entered_at = clock_timestamp(), updated_at = clock_timestamp() "
-    "WHERE state IN ('opened', 'awaiting_shop_login', 'building_checkout', 'awaiting_pay') "
-    "AND complete_started_at IS NULL"
+    "WHERE terminal_at IS NULL AND complete_started_at IS NULL"
 )
 #: Transaction-local: gone at COMMIT or ROLLBACK.
 _SHOP_PAY_SCRUB_SETTING = "SET LOCAL pivota.shop_pay_scrub = 'on'"

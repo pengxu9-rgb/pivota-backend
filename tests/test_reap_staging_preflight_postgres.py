@@ -1032,6 +1032,43 @@ def _rail_rule(sql: str, pattern: str) -> str:
 
 
 @on_one_loop
+async def test_the_shop_pay_scrub_ends_exactly_the_rows_before_the_journal_stamp(db):
+    """One row in every Shop Pay state (each as the ledger's CHECKs allow it). The statement ALONE, in a transaction
+    rolled back: it ends the four states before a complete and touches no completing or ended row (the ledger's
+    CHECK and guard would refuse those writes and fail the whole scrub)."""
+    import db.shop_pay_rail_ledger as ledger
+
+    stamp = {"complete_started_at": "now()", "store_checkout_id": None, "pay_confirmed_at": "now()",
+             "pay_checkout_fingerprint": "'" + "f" * 64 + "'", "pay_total_minor": "100", "pay_currency": "'USD'"}
+    ended = {"terminal_at": "now()", "buyer_token_ciphertext": "NULL", "buyer_token_expires_at": "NULL"}
+    grid = {
+        "opened": {}, "awaiting_shop_login": {}, "building_checkout": {}, "awaiting_pay": {},
+        "completing": dict(stamp, terminal_at="NULL"),
+        "completed": dict(stamp, **ended), "failed_after_stamp": dict(stamp, **ended),
+        "failed": ended, "refused": ended, "expired": ended,
+    }
+    for i, (name, extra) in enumerate(grid.items()):
+        row = {k: (f"'gid_{i}'" if v is None else v) for k, v in extra.items()}
+        if "complete_started_at" not in row:
+            row.update(complete_started_at="NULL", store_checkout_id="NULL")
+        if "terminal_at" not in row:
+            row["terminal_at"] = "NULL"
+        await _fill(db, "shop_pay_purchases", id=f"'sp_{i:024x}'", state=f"'{name.replace('_after_stamp', '')}'", **row)
+    tx = db.transaction()
+    await tx.start()
+    try:
+        touched = sorted(r["id"] for r in await db.fetch(P._SCRUB_SHOP_PAY_LIVE + " RETURNING id"))
+    finally:
+        await tx.rollback()
+    live = [f"sp_{i:024x}" for i, name in enumerate(grid) if name in (
+        "opened", "awaiting_shop_login", "building_checkout", "awaiting_pay")]
+    assert touched == live
+    # The four are exactly the ledger's states that are neither ended nor completing.
+    assert {n for n in grid if f"sp_{list(grid).index(n):024x}" in touched} == (
+        ledger.PURCHASE_STATES - ledger.TERMINAL_STATES - {"completing"})
+
+
+@on_one_loop
 async def test_the_scrub_ends_no_reap_row_the_rails_own_sweeps_leave_alone(db):
     """Read from the rail, not copied: what its exhaustion sweep and its lapse exclude, what it counts as a checkout
     that may exist, and the two codes it parks such a row under. The statement ALONE is judged, not behind the hold."""
