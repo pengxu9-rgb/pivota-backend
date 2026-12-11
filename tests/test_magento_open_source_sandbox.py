@@ -89,13 +89,18 @@ async def test_local_authorized_repository_full_and_delta(monkeypatch):
         monkeypatch.setattr(magento_adapter.httpx, "AsyncClient", lambda **kw: real_client(transport=RestLoopback(), **kw))
         options = dict(store_url="https://luma.invalid", access_token=token, merchant_id="local-test", limit=1,
                        website_id=1, after_entity_id=parent["id"] - 1)
-        for since in (None, datetime.now(timezone.utc) + timedelta(days=1)):
+        # Full read, and a delta from before the install: WS12 and its exact child are read.
+        for since in (None, datetime(2000, 1, 1, tzinfo=timezone.utc)):
             products, cursor, error = await magento_adapter.MagentoProductAdapter.fetch_products(
                 **options, updated_since=since)
             assert error is None and len(products) == 1, error
             assert cursor == str(parent["id"])
             assert products[0].sku == "WS12"
             assert "WS12-M-Orange" in {child.sku for child in products[0].variants}
+        # Nothing changed since tomorrow: the cursor still advances past WS12, which is not re-read.
+        products, cursor, error = await magento_adapter.MagentoProductAdapter.fetch_products(
+            **options, updated_since=datetime.now(timezone.utc) + timedelta(days=1))
+        assert error is None and products == [] and cursor == str(parent["id"]), error
 
         if os.getenv("MAGENTO_OSS_FULL_SCAN") == "1":
             scopes = []
@@ -117,10 +122,32 @@ async def test_local_authorized_repository_full_and_delta(monkeypatch):
                     pytest.fail("Luma fixture exceeded expected pagination bound")
                 scopes.append(seen)
             full, delta = scopes
-            expected = {pid for pid, kind in full.items() if kind == "configurable"}
-            assert expected and expected == set(delta)
-            assert len(full) > len(delta)
-            print(f"Luma full visible products={len(full)} configurable delta parents={len(delta)}")
+            assert any(kind == "configurable" for kind in full.values())
+            # Nothing changed after `since`: no configurable parent is re-read.
+            assert delta == {}
+
+            # One child edit re-reads exactly its parent. Only this disposable fixture's row moves.
+            sql = ["exec", "-T", "db", "mariadb", "-umagento", "-plocal-only", "magento", "-N", "-e"]
+            child_at = cli(*sql, "SELECT updated_at FROM catalog_product_entity WHERE sku = 'WS12-M-Orange'")
+            try:
+                cli(*sql, "UPDATE catalog_product_entity SET updated_at = UTC_TIMESTAMP() + INTERVAL 2 DAY "
+                          "WHERE sku = 'WS12-M-Orange'")
+                touched, cursor = {}, 0
+                for _ in range(100):
+                    batch, next_id, error = await magento_adapter.MagentoProductAdapter.fetch_products(
+                        **{**options, "after_entity_id": cursor, "limit": 100},
+                        updated_since=datetime.now(timezone.utc) + timedelta(days=1))
+                    assert error is None, error
+                    touched.update({product.sku: product for product in batch})
+                    if next_id is None:
+                        break
+                    cursor = int(next_id)
+                assert set(touched) == {"WS12"}
+                assert "WS12-M-Orange" in {child.sku for child in touched["WS12"].variants}
+            finally:
+                cli(*sql, f"UPDATE catalog_product_entity SET updated_at = '{child_at}' WHERE sku = 'WS12-M-Orange'")
+            print(f"Luma full visible products={len(full)} unchanged delta parents={len(delta)} "
+                  f"after one child edit={sorted(touched)}")
     finally:
         try:
             cli(*php, "/sandbox/catalog-token.php", "revoke")

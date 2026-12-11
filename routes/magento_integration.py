@@ -327,7 +327,7 @@ async def magento_capabilities(store_id: str, body: MagentoViewRequest, current_
     catalog_read = None
     if scope.storage == "durable" and scope.matching:
         probe = await MagentoAdapter({**credentials, "store_url": scope.store_url,
-                                      "store_view_code": scope.view}).test_connection()
+                                      "store_view_code": scope.view}).test_connection(strict=True)
         catalog_read = probe["success"]
     return {"catalog_read": catalog_read, **await magento_catalog.storefront_capabilities(scope)}
 

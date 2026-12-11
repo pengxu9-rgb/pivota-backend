@@ -6834,6 +6834,20 @@ async def _handle_offers_resolve(
     internal_offers: List[Dict[str, Any]] = []
     magento_scopes = {}
     magento_targets = {}
+
+    async def _mint_magento_catalog_referral(*, scope, merchant_id, destination, referral_id, product_id, variant_id):
+        # The link's market is the granted store view's. It counts as observed only when the
+        # buyer's request named that same market (never because the grant names one).
+        return await _make_external_redirect_url(
+            market=scope.market,
+            market_observed=request_market_observed(
+                observed_market_hint, listing_market=scope.market, require_same=True),
+            tool=tool_hint or "offers.resolve", destination_url=destination, utm_template=None,
+            ctx={"eventType": "outbound_opened", "source": "offers.resolve.catalog_offer", "offerId": referral_id},
+            merchant_id=merchant_id, product_id=product_id, variant_id=variant_id,
+            cart_variant_id=None, seller_ref=merchant_id, seed_kind="retailer_offer",
+            issued_clicks=_issued_clicks,
+        )
     canonical_group_id: Optional[str] = None
     canonical_member: Optional[Dict[str, Any]] = None
     internal_first_checkout = True
@@ -7260,14 +7274,9 @@ async def _handle_offers_resolve(
                     if not destination or not chosen_variant_id:
                         continue
                     referral_id = f"magento:{merchant_id}:{pid}:{chosen_variant_id}"
-                    redirect_url = await _make_external_redirect_url(
-                        market=magento_scope.market, market_observed=True,
-                        tool=tool_hint or "offers.resolve", destination_url=destination, utm_template=None,
-                        ctx={"eventType": "outbound_opened", "source": "offers.resolve.catalog_offer",
-                             "offerId": referral_id},
-                        merchant_id=merchant_id, product_id=pid, variant_id=chosen_variant_id,
-                        cart_variant_id=None, seller_ref=merchant_id, seed_kind="retailer_offer",
-                        issued_clicks=_issued_clicks,
+                    redirect_url = await _mint_magento_catalog_referral(
+                        scope=magento_scope, merchant_id=merchant_id, destination=destination,
+                        referral_id=referral_id, product_id=pid, variant_id=chosen_variant_id,
                     )
                     referral = _catalog_offer_entry({
                         "offer_id": referral_id, "merchant_id": merchant_id,

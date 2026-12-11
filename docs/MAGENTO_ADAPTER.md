@@ -146,8 +146,19 @@ python scripts/sync_magento_catalog.py --base-url "$PIVOTA_TEST_ORIGIN" \
 ```
 
 The runner performs a full pass first. Later runs include products updated since
-the start of the preceding successful pass and all configurable parents, since a
-child-only change may leave its parent timestamp untouched. The checkpoint binds
+the start of the preceding successful pass. A child-only change may leave its
+parent's timestamp untouched, so each delta page also lists configurable parents
+and asks Magento once for the IDs updated since the cursor. A parent's children
+are re-read only when the parent or one of its `configurable_product_links`
+changed. If that ID list is unreadable or over 1,000 IDs, every parent on the
+page is re-read. Sales never move `updated_at` (Magento records them as
+reservations), so sale-driven stock is left to the serving-time live check.
+
+Neither `GET /V1/products` nor `/configurable-products/{sku}/children` returns
+`stock_item` on Magento 2.4.8. Catalog rows read through REST therefore carry no
+stock, and variants read as unavailable until a stock source is added.
+
+The checkpoint binds
 origin, store, and view. It advances only after page acceptance. `--full` detects
 hard deletions and assignment changes that produced no update event. Use periodic
 full passes in addition to deltas. Pages reflect successive merchant reads, not

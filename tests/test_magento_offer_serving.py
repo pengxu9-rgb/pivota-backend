@@ -65,6 +65,8 @@ def test_resolve_magento_prices_exact_child_as_scoped_referral(monkeypatch):
         assert offer["affiliate_url"] and offer["url"] == destination
         assert offer["purchase_route"] == "affiliate_outbound" and not offer["internal_checkout_items"]
         assert redirect.await_args.kwargs["cart_variant_id"] is None
+        # The buyer's request named US, the grant's market: the token may say market_observed.
+        assert redirect.await_args.kwargs["market"] == "US" and redirect.await_args.kwargs["market_observed"] is True
         assert graphql.await_args.args[0] == scope and graphql.await_args.args[2] == {"sku": "TOWEL"}
         assert request("US", "TOWEL-BLUE")[0]["source"]["variant_id"] == "12"
         assert request("US", "unknown-child") == []
