@@ -37,13 +37,16 @@ PAGE = "https://pay.rail.test/approve/1"
 
 
 @pytest.fixture(autouse=True)
-async def _db():
+async def _db(monkeypatch):
     from db.database import database
     from db.schema_guard import ensure_required_schema_light
 
     dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
     if not any(m in dbname or m in DATABASE_URL for m in _SAFE_DB_MARKERS):
         pytest.skip(f"refusing to drop the a2a rail tables in {dbname!r}: throwaway only")
+    # The parent heal widens the rail CHECK only with migration 316 meant to be there (ADR-036); these tests are
+    # about that heal. tests/test_shop_pay_rail_schema_flag_postgres.py pins the boot with it off.
+    monkeypatch.setenv("SHOP_PAY_RAIL_SCHEMA_ENABLED", "true")
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()

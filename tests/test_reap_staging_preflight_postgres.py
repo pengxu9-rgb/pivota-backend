@@ -633,6 +633,21 @@ async def test_a_missing_rail_table_is_a_stop(db):
 
 
 @on_one_loop
+async def test_a_database_without_the_shop_pay_tables_is_not_a_stop(db):
+    """Migration 316 is applied by its own go after the code is deployed (ADR-036), and staging is a restored copy of
+    production: until then its census and scrub run as before, naming neither table."""
+    assert "shop_pay_purchases" not in P.REQUIRED_TABLES
+    await db.execute("DROP TABLE shop_pay_purchases, shop_pay_rail_worker_heartbeat")
+    code, lines = await _run(db, "census")
+    assert code == P.EXIT_OK, lines
+    assert not [ln for ln in lines if "shop_pay" in ln or ln.startswith("MISSING")], lines
+    await _fill(db, "a2a_rail_purchases", state="'opened'")
+    code, lines = await _run(db, "scrub", "--apply")
+    assert code == P.EXIT_OK, lines
+    assert not [ln for ln in lines if "shop_pay" in ln], lines
+
+
+@on_one_loop
 async def test_another_database_and_a_large_object_are_not_covered(db):
     await db.execute("SELECT lo_from_bytea(0, 'x'::bytea)")
     other = GATE_DB  # any database whose name is not `pivota` or the server's own

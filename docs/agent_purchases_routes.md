@@ -746,6 +746,24 @@ checkout dials and the run condition stop it, and those dials act on every marke
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
 
+### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
+
+Migration 316 builds the Shop Pay rail's two tables and widens two CHECKs of the LIVE `agent_purchases` (rail
+`shop_pay`, executor `ucp_complete`). On Postgres the boot builds none of it while `SHOP_PAY_RAIL_SCHEMA_ENABLED` is
+off (the default, read at startup): a deploy never applies 316. Nothing reads the two tables until then: the door
+refuses `shop_pay` before any read, and the legacy buyer-hash lookup and the staging scrub skip a table that is not
+there. (SQLite, local and test databases only, always builds them.)
+
+**In this order**:
+1. Apply 316 by its kit, under its own go (copy pattern; the kit first reads that `ck_agent_purchases_rail` already
+   lists `'a2a'`, migration 268).
+2. Set `SHOP_PAY_RAIL_SCHEMA_ENABLED=true` (a restart). Every boot after finds 316 built and its heal issues no DDL
+   (`tests/test_shop_pay_rail_schema_flag_postgres.py`).
+3. Only then the rail's own dials (`SHOP_PAY_RAIL_ENABLED`, `SHOP_PAY_RAIL_CREATE_ENABLED`), each its own go.
+
+Turning the flag on BEFORE step 1 makes the next boot apply 316 itself (guarded, NOT VALID then VALIDATE, under the
+heal lock_timeout): don't. Turning it off again changes nothing: the boot then runs no heal, and the tables stay.
+
 ### Held A2A checkouts (operator path)
 
 The A2A rail's checkout step HOLDS a purchase whenever it cannot prove what happened at the rail provider:

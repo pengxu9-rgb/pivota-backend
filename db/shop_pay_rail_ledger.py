@@ -29,6 +29,7 @@ both dialects (db/schema_guard.ensure_required_schema_light). Two new, empty tab
 from __future__ import annotations
 
 import logging
+import os
 import re
 import uuid
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence
@@ -176,9 +177,24 @@ CREATE TABLE IF NOT EXISTS shop_pay_rail_worker_heartbeat (
 _CREATE_WORKER_HEARTBEAT_SQLITE = _CREATE_WORKER_HEARTBEAT_PG.replace("TIMESTAMPTZ", "TIMESTAMP")
 
 
+#: On Postgres the boot builds migration 316's objects (these two tables, and the parent's widened rail and executor
+#: CHECKs in db/agent_purchase_ledger) only while this is on. Default OFF: on production 316 is applied by its kit under
+#: its own go, never as a side effect of a deploy. The order (FLAG_MANIFEST.md): apply 316, then turn this on; every
+#: boot after finds 316 built and its heal issues no DDL. SQLite (local and test databases) always builds them.
+SHOP_PAY_RAIL_SCHEMA_ENABLED_ENV = "SHOP_PAY_RAIL_SCHEMA_ENABLED"
+_TRUTHY = frozenset({"1", "true", "on", "yes"})
+
+
+def shop_pay_rail_schema_enabled() -> bool:
+    return (os.getenv(SHOP_PAY_RAIL_SCHEMA_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
 async def ensure_shop_pay_rail_schema() -> None:
-    """Self-heal parity with migration 316. Idempotent; called at every startup."""
+    """Self-heal parity with migration 316. Idempotent; called at every startup. On Postgres a no-op, with no
+    statement at all, while SHOP_PAY_RAIL_SCHEMA_ENABLED is off."""
     if IS_POSTGRES:
+        if not shop_pay_rail_schema_enabled():
+            return
         await database.execute(_CREATE_PURCHASES_PG)
         # Built only while missing, under the heal lock_timeout (see db/agent_purchase_ledger).
         from db.schema_guard import _ensure_index

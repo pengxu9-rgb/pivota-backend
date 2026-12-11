@@ -64,9 +64,12 @@ async def _apply_316(db):
 
 
 @pytest.fixture(autouse=True)
-async def db():
+async def db(monkeypatch):
     from db.database import database
 
+    # The boot heal builds 316 only with SHOP_PAY_RAIL_SCHEMA_ENABLED on (its parity with the file is what is tested
+    # here; tests/test_shop_pay_rail_schema_flag_postgres.py pins the boot with it off).
+    monkeypatch.setenv("SHOP_PAY_RAIL_SCHEMA_ENABLED", "true")
     dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
     if not any(m in dbname for m in _SAFE_DB_MARKERS):
         pytest.skip(f"refusing to drop tables in {dbname!r}; throwaway only")

@@ -211,11 +211,18 @@ async def ensure_agent_purchase_schema() -> None:
     if IS_POSTGRES:
         await database.execute(_CREATE_TABLE_PG)
         from db.schema_guard import _heal_guarded
+        from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
 
-        await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
-        await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
-        await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
-        await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
+        # 316's widening of a live table runs at boot only once 316 is meant to be there (applied by its kit, then
+        # SHOP_PAY_RAIL_SCHEMA_ENABLED on): a deploy never changes these CHECKs by itself. With it off the boot runs
+        # no heal here at all, 268's included: these guards compare with 316's text, so a 268-only heal would narrow
+        # an applied 316 back. 268 is on every database this boots against (production's A2A rail writes 'a2a'
+        # parents; a fresh database gets the CREATE above, which has the full lists); the 316 kit reads it first.
+        if shop_pay_rail_schema_enabled():
+            await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
+            await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
+            await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
+            await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
         # A bare CREATE INDEX IF NOT EXISTS takes the table's SHARE lock BEFORE it looks for the name,
         # so on this live table every boot would queue behind any open writer, and every later
         # writer behind the boot. schema_guard._ensure_index builds only while the index is missing
