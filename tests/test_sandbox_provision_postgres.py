@@ -3,7 +3,7 @@
     DATABASE_URL=postgresql://postgres:postgres@localhost:5432/pivota_dialect_check \\
         pytest tests/test_sandbox_provision_postgres.py
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, section 4.1. Each test gets a database
+Design: the sandbox portal provisioning design, rev 2.3, section 4.1. Each test gets a database
 of its own (made on DATABASE_URL's server, dropped after) holding the tables the service touches, built from
 the repo's own definitions (the agents model, the api_keys DDL, migrations 193, 224 and 312), and:
 

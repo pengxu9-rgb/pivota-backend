@@ -1,7 +1,7 @@
 """The sandbox's ``provision`` service: production's portal makes sandbox agents, ``ak_test_`` keys and
 buyer-token issuers for portal developers through signed requests. Mounted ONLY by provision_app.py.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, section 4.1. The wire contract (paths,
+Design: the sandbox portal provisioning design, rev 2.3, section 4.1. The wire contract (paths,
 token, claims, limits) is services/sandbox_provision_contract.py, shared with production's client.
 
 SETTINGS (all read per request, so a revision's env is the whole story)

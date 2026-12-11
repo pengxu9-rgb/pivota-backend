@@ -1,6 +1,6 @@
 """One pinned HTTPS GET of a caller-picked URL, for the sandbox provision service's JWKS fetch.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, section 4.1 "The JWKS fetch from
+Design: the sandbox portal provisioning design, rev 2.3, section 4.1 "The JWKS fetch from
 the sandbox" [C2], and build note 10 (a)/(b). ``issuer.put`` fetches a URL that a portal developer typed, from
 inside the sandbox's network, so the URL is treated as hostile:
 

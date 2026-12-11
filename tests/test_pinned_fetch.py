@@ -342,12 +342,14 @@ async def test_a_name_with_no_answer_is_refused(net):
     assert connected == []
 
 
-async def test_a_prod_lb_address_is_refused_by_its_digest(net, monkeypatch):
-    """A foreign name pointing at prod's load balancer: public, so only the digest list stops it."""
+async def test_an_address_on_the_refused_list_is_refused_by_its_digest(net, monkeypatch):
+    """A foreign name pointing at an address on the refused list: public, so only the digest list stops it.
+    The listed address must be a globally routable one (a documentation range would be refused earlier, as
+    not global); the test's own stand-in public address is used, not any real load balancer's."""
     _, dns, connected = net
-    prod_lb = "34.120.55.66"
-    monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", (pf.lb_ip_digest("34.120.0.1"), pf.lb_ip_digest(prod_lb)))
-    dns.answers[NAME] = [[PUBLIC, prod_lb]]
+    listed = PUBLIC_2
+    monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", (pf.lb_ip_digest(listed),))
+    dns.answers[NAME] = [[PUBLIC, listed]]
     assert await _refused() == "refused_lb_address"
     assert connected == []
     dns.answers[NAME] = [[PUBLIC]]  # an address not on the list still fetches with the list in force

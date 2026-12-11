@@ -1,6 +1,6 @@
 """The sandbox provision service's database work (routes/sandbox_provision.py). No DDL, ever.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, section 4.1. Every table here exists
+Design: the sandbox portal provisioning design, rev 2.3, section 4.1. Every table here exists
 from migrations (312 for the service's own three; agents, api_keys, agent_identity_issuers and
 reap_agentic_purchases from the sandbox's schema), and the service's role may only:
 

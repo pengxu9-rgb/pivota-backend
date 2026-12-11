@@ -1,6 +1,6 @@
 """The sandbox's ``provision`` service: its own small FastAPI app, run as ``uvicorn provision_app:app``.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, section 4.1 "Entry point [C3]".
+Design: the sandbox portal provisioning design, rev 2.3, section 4.1 "Entry point [C3]".
 
 It shares the backend image with ``web`` but none of ``main``'s start-up: ``main.app_lifespan`` runs DDL under
 an advisory lock and starts workers, schedulers and loops, none of which belong in a public service with a
