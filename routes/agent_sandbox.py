@@ -54,6 +54,8 @@ NO_STORE = "no-store"
 #: users.id is an INTEGER column, and 313's user_id is too.
 MAX_USER_ID = 2**31 - 1
 MAX_ID = sandbox.KEY_ID_MAX
+#: The sandbox's api_keys ids are int4 (routes/sandbox_provision.MAX_KEY_ID); a bigger one is refused here.
+MAX_KEY_ID = 2**31 - 1
 #: The sandbox agent's name: the app's name, trimmed, printable, at most this long.
 MAX_AGENT_NAME = 100
 
@@ -61,8 +63,9 @@ APP_NAME_SQL = "SELECT agent_name FROM public.agents WHERE agent_id = CAST(:prod
 
 #: The sandbox's refusals the portal shows as they are (status, code).
 _PASSED_ON = {
-    "too_many_agents": 409, "too_many_keys": 409, "idempotency_key_reused": 409,
-    "slow_down": 429, "invalid_request": 422, sandbox.TOO_LARGE: 413, "not_owner": 403,
+    "too_many_agents": 409, "too_many_keys": 409, "idempotency_key_reused": 409, "issuer_taken": 409,
+    "key_not_found": 404, "issuer_not_found": 404, "slow_down": 429, sandbox.INVALID_REQUEST: 422,
+    sandbox.JWKS_UNREACHABLE: 422, sandbox.TOO_LARGE: 413, "not_owner": 403,
 }
 #: The sandbox (or production's signer) can't serve the request: one answer the portal words as
 #: "The sandbox isn't answering".
@@ -87,9 +90,11 @@ def _refuse(status: int, code: str) -> HTTPException:
 def _sandbox_refusal(exc: sandbox.SandboxProvisionError) -> HTTPException:
     if exc.code in _PASSED_ON:
         return _refuse(_PASSED_ON[exc.code], exc.code)
+    if sandbox.INVALID_FIELD_RE.match(exc.code):  # issuer.put: which field the sandbox refused
+        return _refuse(422, exc.code)
     if exc.code in _UNAVAILABLE:
         return _refuse(503, sandbox.SANDBOX_UNAVAILABLE)
-    # unauthorized, replay, bad_response, anything new: production's or the sandbox's fault, not the user's.
+    # unauthorized, replayed, bad_response, anything new: production's or the sandbox's fault, not the user's.
     logger.error("sandbox_provision refused: code=%s status=%s", exc.code, exc.status)
     return _refuse(502, "sandbox_error")
 
@@ -282,7 +287,7 @@ async def create_sandbox_key(prod_agent_id: str, request: Request, response: Res
 
 @router.delete("/{prod_agent_id}/keys/{key_id}")
 async def revoke_sandbox_key(prod_agent_id: str, response: Response,
-                             key_id: int = Path(..., gt=0, le=MAX_ID),
+                             key_id: int = Path(..., gt=0, le=MAX_KEY_ID),
                              current_user: dict = Depends(get_current_user)):
     user_id = await _authorize(current_user, prod_agent_id)
     agent_id = await _linked_agent(prod_agent_id, user_id)

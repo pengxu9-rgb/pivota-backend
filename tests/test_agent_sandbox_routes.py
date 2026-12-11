@@ -473,7 +473,8 @@ async def test_list_revoke_issuers_and_readiness(env):
 
 
 @pytest.mark.parametrize("path", [BASE + "/keys/0", BASE + "/keys/-1", BASE + "/keys/abc",
-                                  BASE + "/issuers/0", BASE + "/keys/" + str(2**63)])
+                                  BASE + "/issuers/0", BASE + "/keys/" + str(2**63),
+                                  BASE + "/keys/" + str(2**31)])
 async def test_ids_in_the_path_must_be_positive_integers(env, path):
     env.links.link()
     resp = await send(env, "DELETE", path)
@@ -491,7 +492,15 @@ async def test_ids_in_the_path_must_be_positive_integers(env, path):
     (500, {}, 503, "sandbox_unavailable"),
     (503, {}, 503, "sandbox_unavailable"),
     (401, {"error": "unauthorized"}, 502, "sandbox_error"),
-    (409, {"error": "replay"}, 502, "sandbox_error"),
+    (409, {"error": "replayed"}, 502, "sandbox_error"),
+    (409, {"error": "issuer_taken"}, 409, "issuer_taken"),
+    (404, {"error": "key_not_found"}, 404, "key_not_found"),
+    (404, {"error": "issuer_not_found"}, 404, "issuer_not_found"),
+    (404, {"error": "agent_not_found"}, 502, "sandbox_error"),
+    (422, {"error": "invalid_jwks_uri"}, 422, "invalid_jwks_uri"),
+    (422, {"error": "jwks_unreachable"}, 422, "jwks_unreachable"),
+    (422, {"error": "invalid_JWKS"}, 422, "invalid_request"),
+    (400, {"error": "bad_request"}, 502, "sandbox_error"),
     (200, {"result": "created"}, 502, "sandbox_error"),
 ])
 async def test_sandbox_refusals_map_to_portal_answers(env, status, answer, portal_status, code):

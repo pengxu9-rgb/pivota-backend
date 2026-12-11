@@ -81,10 +81,16 @@ BAD_RESPONSE = "bad_response"
 #: A request production refused to send (its body is over the contract's cap).
 TOO_LARGE = "too_large"
 
-#: The sandbox's own refusal codes, by HTTP status. 409 carries several; its body names which.
-_STATUS_CODES = {401: "unauthorized", 403: "not_owner", 404: SANDBOX_OFF, 413: TOO_LARGE,
-                 422: "invalid_request", 429: "slow_down"}
-_CONFLICT_CODES = frozenset({"too_many_agents", "too_many_keys", "idempotency_key_reused", "replay"})
+#: The sandbox's refusals (routes/sandbox_provision.py): ``{"error": code}``. One code per status here; 404, 409
+#: and 422 carry several and the body names which (see ``_interpret``).
+_STATUS_CODES = {401: "unauthorized", 403: "not_owner", 413: TOO_LARGE, 429: "slow_down"}
+_CONFLICT_CODES = frozenset({"too_many_agents", "too_many_keys", "idempotency_key_reused", "replayed",
+                             "issuer_taken"})
+_NOT_FOUND_CODES = frozenset({"key_not_found", "issuer_not_found"})
+#: issuer.put's field refusals (invalid_<field>) and its JWKS refusal: passed on so the developer sees which.
+JWKS_UNREACHABLE = "jwks_unreachable"
+INVALID_FIELD_RE = re.compile(r"^invalid_[a-z_]{1,40}$")
+INVALID_REQUEST = "invalid_request"
 
 
 class SandboxProvisionError(Exception):
@@ -343,11 +349,11 @@ def _readiness(doc: Mapping[str, Any]) -> Readiness:
 
 
 def _plain_result(doc: Mapping[str, Any], expected: str) -> Dict[str, Any]:
-    """key.revoke answers {"result": "revoked"}. issuer.put / issuer.delete answer a result word and maybe
-    the issuer's id; only those two fields are passed on."""
-    result = doc.get("result")
-    if not isinstance(result, str) or (expected and result != expected) or not re.match(r"^[a-z_]{1,32}$", result):
+    """key.revoke answers {"result": "revoked"}, issuer.put {"result": "registered", "issuer_id"} and
+    issuer.delete {"result": "removed", "issuer_id"}; only the result word and the issuer's id are passed on."""
+    if doc.get("result") != expected:
         raise SandboxProvisionError(BAD_RESPONSE)
+    result = expected
     out: Dict[str, Any] = {"result": result}
     if doc.get("issuer_id") is not None:
         out["issuer_id"] = _positive_int(doc.get("issuer_id"))
@@ -444,9 +450,20 @@ class SandboxProvisionClient:
             if not isinstance(doc, dict):
                 raise SandboxProvisionError(BAD_RESPONSE, status)
             return doc
+        code = doc.get("error") if isinstance(doc, dict) else None
+        if status == 404:
+            # The sandbox's service dark answers {"detail": "Not Found"}: no "error" field at all. Its own 404s
+            # name what was not found; anything else is not one of its answers.
+            if not isinstance(doc, dict) or "error" not in doc:
+                raise SandboxProvisionError(SANDBOX_OFF, status)
+            raise SandboxProvisionError(code if code in _NOT_FOUND_CODES else BAD_RESPONSE, status)
         if status == 409:
-            code = doc.get("error") if isinstance(doc, dict) else None
             raise SandboxProvisionError(code if code in _CONFLICT_CODES else BAD_RESPONSE, status)
+        if status == 422:
+            named = isinstance(code, str) and (code == JWKS_UNREACHABLE or INVALID_FIELD_RE.match(code) is not None)
+            raise SandboxProvisionError(code if named else INVALID_REQUEST, status)
+        # 400 bad_request (production checks every body first, so it is a bug, not the user's) and any other
+        # status: bad_response.
         raise SandboxProvisionError(_STATUS_CODES.get(status, BAD_RESPONSE), status)
 
     # -- the ops -----------------------------------------------------------------------------------------
@@ -472,11 +489,11 @@ class SandboxProvisionClient:
     async def issuer_put(self, *, sub: str, agent_id: str, registration: Mapping[str, Any]) -> Dict[str, Any]:
         body = {k: v for k, v in registration.items() if v is not None}
         body["agent_id"] = _request_agent_id(agent_id)
-        return _plain_result(await self.call("issuer.put", sub=sub, body=body), "")
+        return _plain_result(await self.call("issuer.put", sub=sub, body=body), "registered")
 
     async def issuer_delete(self, *, sub: str, agent_id: str, issuer_id: int) -> Dict[str, Any]:
         body = {"agent_id": _request_agent_id(agent_id), "issuer_id": _request_int(issuer_id)}
-        return _plain_result(await self.call("issuer.delete", sub=sub, body=body), "")
+        return _plain_result(await self.call("issuer.delete", sub=sub, body=body), "removed")
 
     async def readiness_get(self, *, sub: str, agent_id: str) -> Readiness:
         return _readiness(await self.call("readiness.get", sub=sub, body={"agent_id": _request_agent_id(agent_id)}))
