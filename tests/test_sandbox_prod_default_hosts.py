@@ -54,7 +54,6 @@ INVENTORY = {
     ('config/settings.py', 'gateway.pivota.cc'): (GUARD_REQUIRED, 'PIVOTA_AGENT_INTERNAL_URL and OUTBOUND_WARM_HANDOFF_RESOLVE_URL defaults; the guard requires both settings'),
     ('config/settings.py', 'merchant.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('config/settings.py', 'pivota.ai'): (DISPLAY, 'a sender/support address or link in an email; the guard refuses every email-provider key'),
-    ('jobs/enrichment_cart_variant_proof.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('jobs/scheduled_audit_job.py', 'merchant.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('middleware/cors.py', 'admin.pivota.cc'): (DISPLAY, 'a browser origin allowed by CORS, never fetched'),
     ('middleware/cors.py', 'agent.pivota.cc'): (DISPLAY, 'a browser origin allowed by CORS, never fetched'),
@@ -96,18 +95,13 @@ INVENTORY = {
     ('services/agent_webhook_service.py', 'api.pivota.cc'): (GUARD_RESOLVED, 'used only when the resolved public URL is local, which the guard refuses'),
     ('services/audit_pivota_commitments_builder.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('services/brand_claim_service.py', 'pivota.ai'): (DISPLAY, 'a sender/support address or link in an email; the guard refuses every email-provider key'),
-    ('services/brand_product_discovery.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/canonical_inci_resolver.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/catalog_sync_service.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
-    ('services/co_occurrence_finder.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/crawl_identity.py', 'api.pivota.cc'): (BEHIND_REFUSED_FLAG, 'a header on crawls; every crawl flag is refused ON'),
     ('services/crawl_identity.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, 'a header on crawls; every crawl flag is refused ON'),
     ('services/curated_brand_feed.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/executor_agents/gsc_url_submission.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
-    ('services/external_offers_service.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
-    ('services/external_seed_destination_liveness.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/funnel_metrics_service.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
-    ('services/live_offer_verification.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/merchant_ucp_checkout.py', 'agent.pivota.cc'): (BEHIND_REFUSED_FLAG, 'referring domain sent only by the merchant UCP checkout; MERCHANT_UCP_CHECKOUT_ENABLED is refused ON'),
     ('services/merchant_ucp_checkout.py', 'ucp.pivota.cc'): (BEHIND_REFUSED_FLAG, 'sent to merchants only by the merchant UCP checkout; MERCHANT_UCP_CHECKOUT_ENABLED is refused ON'),
     ('services/order_confirmation_email_service.py', 'agent.pivota.cc'): (DISPLAY, 'a sender/support address or link in an email; the guard refuses every email-provider key'),
@@ -120,7 +114,6 @@ INVENTORY = {
     ('services/reap_agentic_client.py', 'pivota.cc'): (DISPLAY, 'comment text in a string, never fetched'),
     ('services/reap_agentic_client.py', 'reap.global'): (DISPLAY, "the docs URL in a comment string; calls go to REAP_API_BASE_URL, which the guard pins to Reap's sandbox"),
     ('services/report_deck_builder.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
-    ('services/retailer_ingest/sitemap_crawler.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/storefront_currency.py', 'pivota.cc'): (BEHIND_REFUSED_FLAG, "our crawler's User-Agent text; every crawl/live-read/fetch flag is refused ON"),
     ('services/verifiers/_product_context.py', 'agent.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('services/verifiers/frontend_agent_cite.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
@@ -190,7 +183,10 @@ def test_the_scan_finds_what_it_should():
     found = _scan()
     assert ("routes/accounts_orders_api.py", "gateway.pivota.cc") in found
     assert ("services/reap_agentic_client.py", "api.pivota.cc") in found  # a bare host tuple
-    assert len(found) >= 90
+    # 83: two under the 85 pairs found. It was 90 (two under 92) until the crawler's User-Agent text
+    # stopped being repeated in four files and came from `crawl_identity.DECLARED_USER_AGENT` alone,
+    # then 86 until the audit crawler's came from `crawl_identity.audit_user_agent` in three more.
+    assert len(found) >= 83
 
 
 @pytest.mark.parametrize("value,host", [
