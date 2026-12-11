@@ -81,6 +81,7 @@ def test_started_counts_the_window_and_ended_counts_when_it_ended():
     assert vic["started"] == 3, "created in the window: new, paying, refused"
     assert vic["reached_payment"] == 2, "a task sent, or paying/completed; never a refusal"
     assert vic["completed"] == 1 and vic["money"] == {"USD": 2198}
+    assert vic["operator_closed"] == 0, "completed by the worker, not closed by hand"
     assert vic["ended"] == 2
     assert vic["ended_reasons"] == {"vic_authorization_declined": 1, "buyer_approval_missing": 1}
 

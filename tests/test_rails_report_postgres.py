@@ -113,7 +113,7 @@ async def test_a2a_counts_by_network_with_reasons_and_holds_of_any_age(db, monke
     nets = out["a2a"]["networks"]
     vic, agent_pay = nets["vic"], nets["agent_pay"]
     assert (vic["started"], vic["reached_payment"], vic["completed"], vic["held"]) == (2, 2, 1, 1)
-    assert vic["money"] == {"USD": 2198}
+    assert vic["money"] == {"USD": 2198} and vic["operator_closed"] == 0
     assert vic["held_codes"] == {hold: 1}
     assert (agent_pay["started"], agent_pay["completed"], agent_pay["operator_closed"]) == (1, 1, 1)
     assert agent_pay["held"] == 1, "a hold three days old is still waiting for a person"
