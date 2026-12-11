@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import db.shop_pay_rail_ledger as ledger
 from services.payment_orchestration import shop_pay_complete as store
@@ -63,7 +63,7 @@ async def _release(row: Dict[str, Any], worker_id: str, code: Optional[str], sec
     return code or "waiting"
 
 
-async def _move(row: Dict[str, Any], worker_id: str, to_state: str, poll_in_seconds: int, **fields: Any) -> str:
+async def _move_purchase(row: Dict[str, Any], worker_id: str, to_state: str, poll_in_seconds: int, **fields: Any) -> str:
     """A move that does not end the purchase, then the lease back with the next poll (a transition keeps the claim)."""
     written = await ledger.transition_as_holder(
         row["id"], worker_id, from_states=[row["state"]], to_state=to_state, **fields)
@@ -73,9 +73,11 @@ async def _move(row: Dict[str, Any], worker_id: str, to_state: str, poll_in_seco
     return to_state
 
 
-async def _end(row: Dict[str, Any], worker_id: str, to_state: str, code: str) -> str:
+async def _end_purchase(row: Dict[str, Any], worker_id: str, from_states: List[str], to_state: str, code: str) -> str:
+    """End the purchase. `from_states` is written out at every call (tests/test_terminal_write_dispatch_invariant
+    reads each refused / expired ending's source states off the call)."""
     written = await ledger.transition_as_holder(
-        row["id"], worker_id, from_states=[row["state"]], to_state=to_state,
+        row["id"], worker_id, from_states=from_states, to_state=to_state,
         refusal_reason=code if to_state == "refused" else None, last_error_code=code)
     if written is None:
         return "lost_race"
@@ -89,9 +91,9 @@ async def step(row: Dict[str, Any], worker_id: str) -> str:
         return (await store.read_completing(row, worker_id)).code
     created = _aware(row.get("created_at"))
     if created is not None and _now() - created > timedelta(seconds=PURCHASE_CEILING_SECONDS):
-        return await _end(row, worker_id, "expired", "purchase_ceiling")
+        return await _end_purchase(row, worker_id, ["opened", "awaiting_shop_login", "building_checkout", "awaiting_pay"], "expired", "purchase_ceiling")
     if state == "opened":
-        return await _move(row, worker_id, "awaiting_shop_login", 30, buyer_action_kind="wallet_sign_in",
+        return await _move_purchase(row, worker_id, "awaiting_shop_login", 30, buyer_action_kind="wallet_sign_in",
                            buyer_action_expires_at=_later(LOGIN_WINDOW_SECONDS))
     if state == "awaiting_shop_login":
         return await _step_login(row, worker_id)
@@ -105,42 +107,42 @@ async def step(row: Dict[str, Any], worker_id: str) -> str:
 async def _step_login(row: Dict[str, Any], worker_id: str) -> str:
     if row.get("buyer_token_ciphertext"):
         if shop_pay_login.open_buyer_token(row) is None:
-            return await _end(row, worker_id, "expired", "wallet_session_expired")
-        return await _move(row, worker_id, "building_checkout", 0)
+            return await _end_purchase(row, worker_id, ["awaiting_shop_login"], "expired", "wallet_session_expired")
+        return await _move_purchase(row, worker_id, "building_checkout", 0)
     entered = _aware(row.get("state_entered_at"))
     if entered is not None and _now() - entered > timedelta(seconds=LOGIN_WINDOW_SECONDS):
-        return await _end(row, worker_id, "expired", "wallet_sign_in_timeout")
+        return await _end_purchase(row, worker_id, ["awaiting_shop_login"], "expired", "wallet_sign_in_timeout")
     return await _release(row, worker_id, None, 30)
 
 
 async def _step_build(row: Dict[str, Any], worker_id: str) -> str:
     if row.get("store_checkout_id") is None and row.get("last_error_code") == ledger.CREATE_SENT_MARKER:
         # First, whatever the token: a create may have reached the store, and it is never sent again.
-        return await _end(row, worker_id, "failed", "create_outcome_unknown")
+        return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "create_outcome_unknown")
     token = shop_pay_login.open_buyer_token(row)
     if token is None:
-        return await _end(row, worker_id, "expired", "wallet_session_expired")
+        return await _end_purchase(row, worker_id, ["building_checkout"], "expired", "wallet_session_expired")
     if row.get("store_checkout_id") is None:
         try:
             store._variant_line(row)
         except store.StoreCallError:
-            return await _end(row, worker_id, "failed", "cart_link_unreadable")
+            return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "cart_link_unreadable")
         if await ledger.mark_create_sent_as_holder(row["id"], worker_id) is None:
             return "lost_race"
         try:
             view = store.read_checkout(await store.create_checkout(row, bearer=token))
         except store.StoreCallError as err:
             if err.answered:
-                return await _end(row, worker_id, "refused", "store_refused_checkout")
-            return await _end(row, worker_id, "failed", "create_outcome_unknown")
+                return await _end_purchase(row, worker_id, ["building_checkout"], "refused", "store_refused_checkout")
+            return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "create_outcome_unknown")
         if view.checkout_id is None or view.total_minor is None:
-            return await _end(row, worker_id, "failed", "create_outcome_unknown")
+            return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "create_outcome_unknown")
         try:
             recorded = await ledger.record_checkout_once_as_holder(
                 row["id"], worker_id, store_checkout_id=view.checkout_id, store_total_minor=view.total_minor,
                 store_shipping_minor=view.shipping_minor, store_tax_minor=view.tax_minor)
         except Exception:  # noqa: BLE001 - an id the ledger refuses, or one another purchase already holds
-            return await _end(row, worker_id, "failed", "checkout_unstorable")
+            return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "checkout_unstorable")
         if recorded is None:
             return "lost_race"
         row = recorded
@@ -150,19 +152,19 @@ async def _step_build(row: Dict[str, Any], worker_id: str) -> str:
         except store.StoreCallError as err:
             return await _release(row, worker_id, f"checkout_read_{err.reason}"[:64], 30)
         if view.checkout_id != row["store_checkout_id"]:
-            return await _end(row, worker_id, "failed", "checkout_read_mismatch")
+            return await _end_purchase(row, worker_id, ["building_checkout"], "failed", "checkout_read_mismatch")
     refusal = store.payable_refusal(view, row)
     if refusal:
-        return await _end(row, worker_id, "refused", refusal)
+        return await _end_purchase(row, worker_id, ["building_checkout"], "refused", refusal)
     expires = _aware(row.get("buyer_token_expires_at"))
-    return await _move(row, worker_id, "awaiting_pay", 60, buyer_action_kind="pay_confirm",
+    return await _move_purchase(row, worker_id, "awaiting_pay", 60, buyer_action_kind="pay_confirm",
                        buyer_action_expires_at=(expires - timedelta(seconds=PAY_MARGIN_SECONDS)) if expires else None)
 
 
 async def _step_pay(row: Dict[str, Any], worker_id: str) -> str:
     expires = _aware(row.get("buyer_token_expires_at"))
     if expires is None or expires - timedelta(seconds=PAY_MARGIN_SECONDS) <= _now():
-        return await _end(row, worker_id, "expired", "wallet_session_expired")
+        return await _end_purchase(row, worker_id, ["awaiting_pay"], "expired", "wallet_session_expired")
     if row.get("pay_confirmed_at") is None:
         return await _release(row, worker_id, None, 60)
     outcome = await store.complete_once(row, worker_id)
