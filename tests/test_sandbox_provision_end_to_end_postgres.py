@@ -290,11 +290,15 @@ async def test_every_op_from_the_portal_routes_to_the_sandbox_and_back(world, ne
     assert await w.ok("GET", BASE + "/readiness") == {"issuer_registered": False, "test_purchase_completed": False}
     await w.refused("PUT", BASE + "/issuers", 422, "invalid_algs", json=dict(ISSUER, algs=["HS256"]))
     assert server.requests == []  # refused before any fetch
+    server.mode = "redirect"  # pinned_fetch follows no redirect: the JWKS is unreachable, and the portal says so
+    await w.refused("PUT", BASE + "/issuers", 422, "jwks_unreachable", json=ISSUER)
+    assert len(server.requests) == 1 and await w.sandbox_rows("agent_identity_issuers") == []
+    server.mode = "ok"
     put = await w.ok("PUT", BASE + "/issuers", json=ISSUER)
     assert put["result"] == "registered" and isinstance(put["issuer_id"], int) and set(put) == {"result",
                                                                                                 "issuer_id"}
-    assert dns.calls == [JWKS_HOST] and connected == [(JWKS_HOST_ADDRESS, 443)]
-    assert server.sni == [JWKS_HOST] and len(server.requests) == 1
+    assert dns.calls == [JWKS_HOST] * 2 and connected == [(JWKS_HOST_ADDRESS, 443)] * 2
+    assert server.sni == [JWKS_HOST] * 2 and len(server.requests) == 2
     rows = await w.sandbox_rows("agent_identity_issuers")
     assert [(r["id"], r["agent_id"], r["status"], r["jwks_uri"]) for r in rows] == [
         (put["issuer_id"], agent_id, "active", JWKS_URI)]
