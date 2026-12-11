@@ -1,6 +1,6 @@
 """The wire contract between production's portal and the sandbox's `provision` service.
 
-Design: reports/sandbox_portal_provisioning_design_2026_12_10.md rev 2.3, sections 4.1 and 4.2.
+Design: the sandbox portal provisioning design, rev 2.3, sections 4.1 and 4.2.
 
 Production signs every request with a Cloud KMS ES256 key; the sandbox verifies it against two pinned
 public keys and nothing else. Both sides import THIS module, so the path, the claims and the body hash
@@ -57,7 +57,7 @@ MAX_LIFETIME_SECONDS = 60
 MAX_SKEW_SECONDS = 30
 TOKEN_LIFETIME_SECONDS = 50  # what production asks for; under MAX_LIFETIME_SECONDS
 
-#: The limits (Peng, design section 9.3). The sandbox enforces them; production only shows them.
+#: The limits (design section 9.3). The sandbox enforces them; production only shows them.
 MAX_AGENTS_PER_OWNER = 3
 MAX_ACTIVE_KEYS_PER_AGENT = 2
 MAX_REQUESTS_PER_MINUTE = 30
