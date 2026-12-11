@@ -41,16 +41,25 @@ even where urlsplit sees this store. It must also carry proof that WooCommerce's
 and exactly our utm_source + utm_content. A home-page or cart redirect that echoes our query is not
 a landing.
 
-PRICES ARE ISO MINOR UNITS. The Store API gives a price in the STORE's minor unit
-(`currency_minor_unit`, its decimals setting); it is rescaled to the currency's ISO 4217 exponent
-before any comparison, and a price that does not land on a whole ISO minor unit is unreadable.
+PRICES ARE OUR MINOR UNITS. The Store API gives a price in the STORE's minor unit
+(`currency_minor_unit`, its decimals setting); it is rescaled to the exponent in
+utils.money.AGREED_MINOR_EXPONENTS (where every converter here and ISO 4217 agree) before any
+comparison. A currency outside that table is refused as an input and is a CURRENCY_MISMATCH from
+the store; a price that does not land on a whole minor unit is unreadable; a price of 0 is
+PRODUCT_UNAVAILABLE (nothing for a card to pay).
 
 THE ONE SIDE EFFECT is request 3: following WooCommerce's own handler it starts a guest session and
 a cart holding the product on the merchant's store (no order: the redirect is not followed, so the
 checkout page, which may create a draft order, is never loaded). Nothing is paid and no payment step
 is touched. It is asked only after 1 and 2 passed, so a store that fails earlier gets no cart. Every
-result that reached it says `guest_cart_maybe_created=True`, and a transport failure there is NOT
-retryable (the request may have made a cart; a retry would make another).
+result whose checkout-link request was sent says `guest_cart_maybe_created=True`, and is retryable
+only when the answer was a throttle or challenge: a 5xx, 403, timeout or reset there may already have
+made a cart, and a retry would make another. A caller that CANCELS the preflight task after the cart
+request (step 2 done) gets no result at all, and a cart may exist: count it as such.
+
+Known limit: ELIGIBLE reads only the checkout link's first redirect, never where the checkout page
+itself goes next; and the `session` token rule rests on reading WooCommerce's CheckoutLink.php
+(10.0.0, 10.4.0, 11.3.1). If a version drops it, the result is CHECKOUT_LINK_ABSENT (fails safe).
 
 A 200 that is not JSON labelled as JSON (a WAF or cache page, a gzip body despite
 `Accept-Encoding: identity`) is BLOCKED_UNKNOWN and retryable, never "no Store API".
@@ -102,7 +111,7 @@ from services.outbound_links_service import (
     build_woo_checkout_link,
 )
 from services.shopify_cart_link_preflight import throttle_signal
-from utils.money import ZERO_DECIMAL_CURRENCIES
+from utils.money import AGREED_MINOR_EXPONENTS, agreed_minor_exponent
 
 STORE_API_PRODUCT_PATH = "/wp-json/wc/store/v1/products/{product_id}"
 STORE_API_CART_PATH = "/wp-json/wc/store/v1/cart"
@@ -128,8 +137,6 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # a gateway id or a product ty
 _PRICE_DIGITS = re.compile(r"(?:0|[1-9][0-9]{0,14})")
 _CURRENCY = re.compile(r"[A-Z]{3}")
 _READ_CHUNK_BYTES = 16 * 1024
-# ISO 4217 currencies with THREE minor digits. Zero-digit ones come from utils.money; all others have two.
-THREE_DECIMAL_CURRENCIES = frozenset({"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"})
 # A Location is read only if it is plain printable ASCII with no backslash and no space: a browser
 # (WHATWG URL) reads `\` as `/`, so `/\evil.test/x` or `https://evil.test\@shop/x` would be one host
 # to urlsplit and another to the buyer's browser.
@@ -233,9 +240,11 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
             return None, "product_currency_unreadable"
         if isinstance(unit, bool) or not isinstance(unit, int) or not 0 <= unit <= 4:
             return None, "product_minor_unit_unreadable"
-        price_minor = to_iso_minor(int(price), unit, currency)
-        if price_minor is None:
-            return None, "product_price_not_whole_minor_units"
+        price_minor: Optional[int] = None
+        if agreed_minor_exponent(currency) is not None:  # any other currency fails the currency check
+            price_minor = to_iso_minor(int(price), unit, currency)
+            if price_minor is None:
+                return None, "product_price_not_whole_minor_units"
         limits = doc.get("add_to_cart") if isinstance(doc.get("add_to_cart"), dict) else {}
         minimum, maximum = limits.get("minimum"), limits.get("maximum")
         return {
@@ -252,18 +261,14 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
         return None, "product_unparseable"
 
 
-def iso_exponent(currency: str) -> int:
-    """The ISO 4217 minor-unit exponent: 0, 3, or 2 for every other currency."""
-    if currency in ZERO_DECIMAL_CURRENCIES:
-        return 0
-    return 3 if currency in THREE_DECIMAL_CURRENCIES else 2
-
-
 def to_iso_minor(store_price: int, store_unit: int, currency: str) -> Optional[int]:
-    """A Store API price, given in the STORE's minor unit (its decimals setting), in ISO minor units.
-    A USD store set to 0 decimals answers "22" for $22.00 = 2200; one set to 3 answers "21980" for
-    $21.98 = 2198. A price that does not land on a whole ISO minor unit is None, never rounded."""
-    exponent = iso_exponent(currency)
+    """A Store API price, given in the STORE's minor unit (its decimals setting), in our minor units
+    (utils.money.AGREED_MINOR_EXPONENTS, which match ISO 4217). A USD store set to 0 decimals answers
+    "22" for $22.00 = 2200; one set to 3 answers "21980" for $21.98 = 2198. A price that does not
+    land on a whole minor unit, or a currency outside the table, is None, never rounded or guessed."""
+    exponent = agreed_minor_exponent(currency)
+    if exponent is None:
+        return None
     if store_unit <= exponent:
         return store_price * 10 ** (exponent - store_unit)
     step = 10 ** (store_unit - exponent)
@@ -331,7 +336,8 @@ def classify_checkout_link_redirect(
         target, why = location_target(f"https://{host}{WOO_CHECKOUT_LINK_PATH}", location)
         if target is None:
             return Verdict.CHECKOUT_LINK_REFUSED, why or "redirect_unreadable", None
-        target_host = (target.hostname or "").lower().rstrip(".")
+        target_host = (target.hostname or "").lower()
+        target_host = target_host[:-1] if target_host.endswith(".") else target_host  # one root dot only
         if target.scheme != "https" or target_host not in _family(host) or target.port not in (None, 443):
             return Verdict.CHECKOUT_LINK_REFUSED, "redirect_off_store", None
         query = parse_qs(target.query, keep_blank_values=True)
@@ -389,7 +395,7 @@ class _Fetcher:
     def __init__(self, client: httpx.AsyncClient, resolver: Callable[[str], Any], timeout: float) -> None:
         self.client, self.resolver, self.timeout = client, resolver, timeout
         self.requests = 0
-        self.cart_step = False  # set just before the checkout-link request
+        self.cart_step = False  # set just before the checkout-link request is sent
 
     async def _guarded_get(self, host: str, path_and_query: str, *, json_body: bool) -> _Answer:
         if validate_merchant_domain(host) != host:
@@ -397,6 +403,8 @@ class _Fetcher:
         if await asyncio.wait_for(asyncio.to_thread(self.resolver, host), self.timeout) is not True:
             raise _Refused("host_not_public")
         self.client.cookies.clear()  # no cookie is ever sent: every request is a fresh guest
+        if path_and_query.startswith(WOO_CHECKOUT_LINK_PATH):
+            self.cart_step = True  # from here on a guest cart may exist on the store
         headers = {"User-Agent": crawl_identity.DECLARED_USER_AGENT, "Accept-Encoding": "identity",
                    "Accept": "application/json" if json_body else "text/html,*/*;q=0.8"}
         self.requests += 1
@@ -466,6 +474,8 @@ def _input_refusal(shop_domain: Any, product_id: Any, click_id: Any, quantity: A
         return "link_inputs"
     if not isinstance(expected_currency, str) or not _CURRENCY.fullmatch(expected_currency):
         return "expected_currency"
+    if expected_currency not in AGREED_MINOR_EXPONENTS:
+        return "expected_currency_unsupported"
     if expected_price_minor is not None and (
         isinstance(expected_price_minor, bool) or not isinstance(expected_price_minor, int) or expected_price_minor < 0
     ):
@@ -514,10 +524,10 @@ async def preflight(
     retryable = verdict in _RETRYABLE
     if fetch.cart_step:
         facts["guest_cart_maybe_created"] = True
-        # A transport failure after the checkout-link request was sent may already have made a cart;
-        # retrying it would make another. A throttle or challenge answer did not, and stays retryable.
+        # Once the checkout-link request was sent a cart may exist; a retry would make another. Only
+        # a throttle or challenge answer (the store refused before its handler ran) stays retryable.
+        retryable = retryable and bool(facts.get("throttled"))
         if verdict is Verdict.TRANSPORT_ERROR:
-            retryable = False
             facts["reason"] = f"checkout_link_{facts.get('reason')}"
     return WooPreflightResult(verdict=verdict, retryable=retryable, requests=fetch.requests, **base, **facts)
 
@@ -543,8 +553,8 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return _unreadable(answer, "product")
     if answer.too_large:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_too_large"}
-    if answer.not_json and answer.status == 200:
-        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_not_json"}
+    if answer.not_json:  # an encoded 404 is unreadable too, never "no Store API"
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"product_{answer.status}_not_json"}
     doc = _load(answer.body)
     if answer.status == 404:
         if isinstance(doc, dict) and doc.get("code") == "woocommerce_rest_product_invalid_id":
@@ -571,6 +581,8 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return {**out, "verdict": Verdict.PRODUCT_UNAVAILABLE, "reason": "quantity_out_of_bounds"}
     if product["currency"] != currency:
         return {**out, "verdict": Verdict.CURRENCY_MISMATCH, "reason": "currency"}
+    if product["price_minor"] == 0:  # nothing for a card to pay: free or a price-on-request listing
+        return {**out, "verdict": Verdict.PRODUCT_UNAVAILABLE, "reason": "price_zero"}
     if expected_price_minor is not None and product["price_minor"] != expected_price_minor:
         return {**out, "verdict": Verdict.PRICE_DRIFT, "reason": "price",
                 "price_drift_minor": product["price_minor"] - expected_price_minor}
@@ -591,7 +603,6 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
     # 3. The checkout link (its one side effect: a guest cart). Never followed past the redirect.
     link = build_woo_checkout_link(shop_domain=host, product_id=pid, click_id=click_id, quantity=quantity)
     parts = urlsplit(link or "")
-    fetch.cart_step = True
     answer, answered_by = await fetch.get(host, f"{parts.path}?{parts.query}", json_body=False)
     out["checkout_link_status"] = answer.status
     if answer.throttled:
