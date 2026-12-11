@@ -225,6 +225,7 @@ _OWNER_KEYED_TABLES = (
     "reap_unopened_attempt_retirements",
     "a2a_rail_buyer_refs",
     "a2a_rail_purchases",
+    "shop_pay_purchases",
 )
 
 _MISSING_SECRET_REPORT_INTERVAL_SECONDS = 3600.0

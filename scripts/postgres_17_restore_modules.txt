@@ -8,6 +8,7 @@ tests/test_sandbox_schema_apply_postgres.py | real pg_dump of one database resto
 tests/test_sandbox_schema_functions_postgres.py | 303's CHECK functions in a real dump; which DDL statements run one
 tests/test_sandbox_catalog_copy_postgres.py | rows, sequences and locks of an export and its import
 tests/test_sandbox_catalog_export_role_postgres.py | the export role's grants and refusals; check 2's MAINTAIN exists from 17
+tests/test_shop_pay_rail_ledger_postgres.py | 316 up and down; every CHECK's text after a real dump and restore
 
 # the migration runner and the boot's DDL
 tests/test_sql_migrations_runner_postgres.py | the db/migrations runner: transactions, CONCURRENTLY, ledger

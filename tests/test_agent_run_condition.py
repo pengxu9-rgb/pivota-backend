@@ -38,7 +38,7 @@ def test_the_setting_names_rails_and_nothing_else(monkeypatch, raw, rails):
     else:
         monkeypatch.setenv(RAILS_ENV, raw)
     assert rail_router.run_condition_rails() == rails
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert rail_router.run_condition_enforced(rail) == (rail in rails)
 
 
@@ -173,13 +173,13 @@ async def _block(rail: str, domain: str = SHOP, purchase: str = "ap_test_0001") 
 
 
 async def test_no_stored_fact_is_not_met(records):
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert await run_condition.unmet_cause(rail, SHOP) == run_condition.NO_CHECKOUT_FACT
 
 
 async def test_a_fresh_positive_with_no_open_event_is_met_on_both_rails(records):
     assert await facts.record_check(SHOP, POSITIVE_UCP)
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert await run_condition.unmet_cause(rail, SHOP) is None
 
 

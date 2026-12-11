@@ -835,6 +835,10 @@ async def test_every_marked_column_a_check_names_is_one_somebody_looked_at(db):
         "shop_account_links.claimed_sub_hash", "shop_account_links.refresh_token_ct",
         "shop_account_links.shop_sub_hash", "shop_checkouts.mandate_hash", "shop_checkouts.order_ref_hash",
         "shop_link_attempts.code_verifier_ct", "shop_link_attempts.nonce_hash", "shop_link_attempts.state_hash",
+        # Its CHECK binds `completing` rows only, and those are held: a cleared row is never one.
+        "shop_pay_purchases.store_checkout_id",
+        # NULL is what its CHECK asks of an ended row.
+        "shop_pay_purchases.buyer_token_ciphertext",
     }, found
 
 
@@ -854,6 +858,29 @@ async def test_live_shop_links_and_attempts_end_within_their_own_checks(db):
     assert tuple(await db.fetchrow("SELECT status, refresh_token_ct, claimed_sub_hash, shop_sub_hash "
                                    "FROM shop_account_links")) == ("revoked", None, None, "0" * 64)
     assert await db.fetchval("SELECT code_verifier_ct FROM shop_link_attempts") is None
+
+
+@on_one_loop
+async def test_live_shop_pay_purchases_end_within_their_own_checks_and_a_sent_complete_is_held(db):
+    await _fill(db, "shop_pay_purchases", id="'sp_live'", state="'awaiting_pay'", terminal_at="NULL",
+                complete_started_at="NULL", buyer_token_ciphertext="'" + BUYER + "'")
+    await _fill(db, "shop_pay_purchases", id="'sp_over'", state="'completed'", complete_started_at="now()",
+                terminal_at="now()", buyer_token_ciphertext="NULL")
+    code, lines = await _run(db, "scrub", "--apply", only=["shop_pay_purchases"])
+    assert code == P.EXIT_OK, lines
+    live = await db.fetchrow("SELECT state, buyer_token_ciphertext, buyer_action_url, terminal_at FROM "
+                             "shop_pay_purchases WHERE id = 'sp_live'")
+    assert (live["state"], live["buyer_token_ciphertext"], live["buyer_action_url"]) == ("expired", None, None)
+    assert live["terminal_at"] is not None
+    assert await db.fetchval("SELECT store_checkout_id FROM shop_pay_purchases WHERE id = 'sp_over'") is None
+
+    await _fill(db, "shop_pay_purchases", id="'sp_sent'", state="'completing'", complete_started_at="now()",
+                terminal_at="NULL", pay_confirmed_at="now()")
+    before = await db.fetchrow("SELECT * FROM shop_pay_purchases WHERE id = 'sp_sent'")
+    code, lines = await _run(db, "scrub", "--apply", only=["shop_pay_purchases"])
+    assert code == P.EXIT_STOP
+    assert any(ln.startswith("HELD shop_pay_purchases") for ln in lines), lines
+    assert await db.fetchrow("SELECT * FROM shop_pay_purchases WHERE id = 'sp_sent'") == before
 
 
 @on_one_loop

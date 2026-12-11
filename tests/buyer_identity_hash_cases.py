@@ -41,6 +41,7 @@ OWNER_TABLES = (
     "reap_unopened_attempt_retirements",
     "a2a_rail_buyer_refs",
     "a2a_rail_purchases",
+    "shop_pay_purchases",
 )
 
 

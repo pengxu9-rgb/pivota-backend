@@ -417,9 +417,9 @@ async def test_the_parent_heal_finishes_a_widening_interrupted_before_validation
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     assert (await _rail_check_state())[1] is False
     await purchases.ensure_agent_purchase_schema()
     assert await _rail_check_state() == (purchases._RAIL_CHECK_PG_DEF, True)
@@ -453,9 +453,9 @@ async def test_validation_does_not_block_writers_and_writers_do_not_block_it():
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     writer = await asyncpg.connect(DATABASE_URL)
     try:
         tx = writer.transaction()

@@ -58,8 +58,8 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 #: The vocabularies. The CHECKs in `_CREATE_TABLE_PG` hold the same strings; a test parses them
 #: back out so the two cannot disagree. The CHECKs are NAMED so the next rail's migration can
 #: `DROP CONSTRAINT ck_agent_purchases_rail` and re-add it (CREATE TABLE IF NOT EXISTS never alters).
-RAILS = ("reap", "a2a")
-EXECUTORS = ("rail_managed",)
+RAILS = ("reap", "a2a", "shop_pay")
+EXECUTORS = ("rail_managed", "ucp_complete")
 
 
 def is_enabled() -> bool:
@@ -80,9 +80,9 @@ def is_enabled() -> bool:
 _CREATE_TABLE_PG = """
 CREATE TABLE IF NOT EXISTS agent_purchases (
     id VARCHAR(64) PRIMARY KEY,
-    rail VARCHAR(16) NOT NULL CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')),
+    rail VARCHAR(16) NOT NULL CONSTRAINT ck_agent_purchases_rail CHECK (rail::text IN ('reap', 'a2a', 'shop_pay')),
     executor VARCHAR(24) NOT NULL
-        CONSTRAINT ck_agent_purchases_executor CHECK (executor IN ('rail_managed')),
+        CONSTRAINT ck_agent_purchases_executor CHECK (executor::text IN ('rail_managed', 'ucp_complete')),
     rail_purchase_id VARCHAR(64) NOT NULL,
     agent_id VARCHAR(128),
     agent_user_ref_hash VARCHAR(64),
@@ -94,6 +94,7 @@ _CREATE_TABLE_SQLITE = (
     _CREATE_TABLE_PG.replace("TIMESTAMPTZ", "TIMESTAMP")
     .replace("JSONB", "TEXT")
     .replace("now()", "CURRENT_TIMESTAMP")
+    .replace("::text IN (", " IN (")  # SQLite has no `::` cast
 )
 
 #: One parent per rail purchase. This is the index every healer's ON CONFLICT names.
@@ -109,8 +110,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_purchases_owner
 """
 
 
-#: Migration 268 widened the rail CHECK. A table built before it keeps the narrow one (CREATE TABLE IF
-#: NOT EXISTS never alters), so the heal re-adds it. On Postgres, on a LIVE table, in two guarded steps
+#: Migrations 268 and 316 widened the rail CHECK (316 the executor CHECK too: the Shop Pay rail, ADR-036). A table
+#: built before them keeps the narrow ones (CREATE TABLE IF NOT EXISTS never alters), so the heal re-adds them. On Postgres, on a LIVE table, in two guarded steps
 #: (schema_guard.guarded_ddl: each runs only while a lock-free catalog read says it is still needed,
 #: under the heal lock_timeout, and a timeout defers it to the next boot):
 #:   1. DROP + ADD ... NOT VALID, in one transaction: ACCESS EXCLUSIVE only for a catalog change, no
@@ -122,12 +123,13 @@ CREATE INDEX IF NOT EXISTS idx_agent_purchases_owner
 #: behind an ACCESS EXCLUSIVE holder, and guarded_ddl sets its lock_timeout inside the IF, after the
 #: guard, so that wait is bounded by the startup DDL deadline rather than by the heal's 500 ms.)
 #: On SQLite, which cannot alter a CHECK, by rebuilding the table (local and test databases only).
-_RAIL_CHECK_PG_DEF = (
-    "CHECK (((rail)::text = ANY ((ARRAY['reap'::character varying, 'a2a'::character varying])::text[])))"
-)
+#: Written `rail::text IN (...)` since 316 (as 311 and 313 write theirs): the one spelling PostgreSQL prints back the
+#: same after a dump and restore, so a restored database matches this text and its boot takes no lock here. (264's
+#: `rail IN (...)` printed back as another text after a restore: every boot of a restored copy re-did the ALTER.)
+_RAIL_CHECK_PG_DEF = "CHECK (((rail)::text = ANY (ARRAY['reap'::text, 'a2a'::text, 'shop_pay'::text])))"
 _WIDEN_RAIL_CHECK_PG = """
     ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail;
-    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID;
+    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail::text IN ('reap', 'a2a', 'shop_pay')) NOT VALID;
 """
 _VALIDATE_RAIL_CHECK_PG = """
     ALTER TABLE agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_rail;
@@ -142,6 +144,24 @@ _RAIL_CHECK_WIDE_ABSENT = (
 _RAIL_CHECK_UNVALIDATED = (
     "EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
     "AND conname = 'ck_agent_purchases_rail' AND NOT convalidated)"
+)
+#: The executor CHECK, the same two guarded steps (migration 316).
+_EXECUTOR_CHECK_PG_DEF = "CHECK (((executor)::text = ANY (ARRAY['rail_managed'::text, 'ucp_complete'::text])))"
+_WIDEN_EXECUTOR_CHECK_PG = """
+    ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_executor;
+    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_executor CHECK (executor::text IN ('rail_managed', 'ucp_complete')) NOT VALID;
+"""
+_VALIDATE_EXECUTOR_CHECK_PG = """
+    ALTER TABLE agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_executor;
+"""
+_EXECUTOR_CHECK_WIDE_ABSENT = (
+    "NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
+    "AND conname = 'ck_agent_purchases_executor' "
+    "AND replace(pg_get_constraintdef(oid), ' NOT VALID', '') = $def$" + _EXECUTOR_CHECK_PG_DEF + "$def$)"
+)
+_EXECUTOR_CHECK_UNVALIDATED = (
+    "EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
+    "AND conname = 'ck_agent_purchases_executor' AND NOT convalidated)"
 )
 _SQLITE_TABLES_SQL = (
     "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
@@ -173,7 +193,9 @@ async def _sqlite_widen_rail_check() -> None:
     if IS_POSTGRES:
         return
     tables = await _sqlite_tables()
-    if "agent_purchases" in tables and "'a2a'" not in tables["agent_purchases"] and "agent_purchases_pre268" not in tables:
+    # The newest vocabulary decides: a table without 'shop_pay' (migration 316) is rebuilt, whatever it has. The
+    # scratch table keeps its 268 name, so a rebuild a 268-era boot left half-done is finished the same way.
+    if "agent_purchases" in tables and "'shop_pay'" not in tables["agent_purchases"] and "agent_purchases_pre268" not in tables:
         await database.execute(_SQLITE_RENAME_OLD)
         tables = await _sqlite_tables()
     await database.execute(_CREATE_TABLE_SQLITE)
@@ -183,7 +205,7 @@ async def _sqlite_widen_rail_check() -> None:
 
 
 async def ensure_agent_purchase_schema() -> None:
-    """Self-heal parity with migrations 264 and 268. Idempotent; called at every startup."""
+    """Self-heal parity with migrations 264, 268 and 316. Idempotent; called at every startup."""
     # `if`/`else` statements, not a conditional expression: the PREPARE gate resolves only a literal or a
     # module-level name as the first argument, and an IfExp hides BOTH statements from it.
     if IS_POSTGRES:
@@ -192,6 +214,8 @@ async def ensure_agent_purchase_schema() -> None:
 
         await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
         await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
+        await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
+        await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
         # A bare CREATE INDEX IF NOT EXISTS takes the table's SHARE lock BEFORE it looks for the name,
         # so on this live table every boot would queue behind any open writer, and every later
         # writer behind the boot. schema_guard._ensure_index builds only while the index is missing

@@ -373,6 +373,9 @@ shop_account_claims.shop_sub_hash!f
 shop_account_links.shop_sub_hash=fh shop_account_links.claimed_sub_hash=f shop_account_links.refresh_token_ct=t
 shop_browse_history_events.image_url=l
 shop_checkouts.shown_totals=x shop_checkouts.mandate_hash=fh shop_checkouts.order_ref_hash=fh
+shop_pay_purchases.agent_user_ref_hash=f shop_pay_purchases.checkout_url=l shop_pay_purchases.store_checkout_id=l
+shop_pay_purchases.pay_instrument_label=k shop_pay_purchases.buyer_action_url=l
+shop_pay_purchases.merchant_order_status_url=l shop_pay_purchases.buyer_token_ciphertext=t
 shop_link_attempts.state_hash=t shop_link_attempts.code_verifier_ct=t shop_link_attempts.nonce_hash=t
 shop_login_otps.email_normalized=c shop_login_otps.phone=c shop_login_otps.otp_code=f shop_login_otps.ip_address=c
 shop_user_passwords.password_hash=t
@@ -477,7 +480,7 @@ def test_every_table_with_a_payment_in_it_has_a_hold_or_a_reason():
 _NAMES = {"order_id": ("orders",), "quote_id": ("quotes",), "payment_id": ("payments",),
           "intent_id": ("checkout_intents",), "checkout_id": ("readiness_checkout_sessions",),
           "checkout_session_id": ("checkout_sessions", "acp_checkout_sessions"), "booking_id": ("service_bookings",),
-          "rail_purchase_id": ("reap_agentic_purchases", "a2a_rail_purchases"), "refund_id": ("refund_records",),
+          "rail_purchase_id": ("reap_agentic_purchases", "a2a_rail_purchases", "shop_pay_purchases"), "refund_id": ("refund_records",),
           "card_id": ("agent_issued_cards",), "enrollment_id": ("reap_agentic_enrollments",),
           "purchase_id": ("agent_purchases", "reap_agentic_purchases", "a2a_rail_purchases"),
           "payment_intent_id": ("orders",), "member_id": ("a2a_rail_buyer_refs",)}
@@ -887,11 +890,13 @@ def lite_image():
     import db.a2a_rail_ledger as a2a
     import db.agent_purchase_events as events
     import db.agent_purchase_ledger as parents
+    import db.shop_pay_rail_ledger as shop_pay
 
     conn = SqliteConn()
     real = {
         "a2a_rail_purchases": a2a._CREATE_PURCHASES_SQLITE, "a2a_rail_buyer_refs": a2a._CREATE_BUYER_REFS_SQLITE,
         "agent_purchases": parents._CREATE_TABLE_SQLITE, "agent_purchase_events": events._CREATE_TABLE_SQLITE,
+        "shop_pay_purchases": shop_pay._CREATE_PURCHASES_SQLITE,
     }
     conn.raw.execute("BEGIN")
     for table, ddl in real.items():
@@ -945,6 +950,9 @@ _QUIET = {
     "reap_agentic_purchases": {"state": "completed"}, "reap_agentic_enrollments": {"status": "dead"},
     "password_reset_tokens": {"used": "1"}, "catalog_sync_events": {"status": "processed"}, "buyer_save_challenges": {"redeemed_at": "2026"},
     "a2a_rail_purchases": {"state": "completed", "our_price_minor": 5, "quantity": 1},
+    # No terminal_at: the filler puts a value in every marked column, the encrypted token included, and the
+    # ledger's CHECK refuses a token on a row that has ended.
+    "shop_pay_purchases": {"state": "refused", "our_price_minor": 5, "quantity": 1, "market": "US"},
     "acp_checkout_sessions": {"status": "completed"}, "acp_delegate_allowances": {"used": 1},
     "agent_issued_cards": {"status": "revoked"}, "agent_purchase_events": {"event_type": "purchase.failed",
                                                                            "status": "handed_over"},
@@ -1101,6 +1109,8 @@ def test_sqlite_a_missing_rail_table_is_a_stop(lite, table):
 #: table, a row of it that is live, and what is left of the row's state when a scrub has ended it.
 _LIVE = [
     ("a2a_rail_purchases", {"state": "opened"}, {"state": "expired"}),
+    ("shop_pay_purchases", {"state": "awaiting_pay", "buyer_token_ciphertext": "tc1.k.x"},
+     {"state": "expired", "buyer_token_ciphertext": None}),
     ("agent_purchase_events", {"status": "pending"}, {"status": "abandoned"}),
     ("agent_webhook_deliveries", {"status": "pending"}, {"status": "failed"}),
     ("agent_webhook_deliveries", {"status": "retrying", "next_retry_at": "2026"}, {"next_retry_at": None}),
@@ -1174,6 +1184,8 @@ def test_sqlite_a_live_row_alone_is_a_stop_and_is_ended(lite, table, row, ended)
 #: Rows where money may be moving. Nothing of them is written, a rail purchase's contact apart.
 _MONEY = [
     ("a2a_rail_purchases", {"state": "paying"}),
+    ("shop_pay_purchases", {"state": "completing", "complete_started_at": "2026", "store_checkout_id": "c",
+                            "pay_confirmed_at": "2026"}),
     ("a2a_rail_purchases", {"state": "opened", "pending_write": "token.create"}),
     ("a2a_rail_purchases", {"state": "quoting", "last_error_code": "money_result_seen"}),
     ("reap_agentic_purchases", {"state": "processing"}),
@@ -1254,6 +1266,9 @@ def test_sqlite_a_money_row_is_not_written_and_is_a_stop(lite, table, row):
 
 
 #: child, its row, the held parent and its row: the child is live and full of a buyer's data, and is not written.
+#: A Shop Pay purchase whose complete was sent and whose end is not recorded (its ROW_HOLDS rule).
+_SP_HELD = {"state": "completing", "complete_started_at": "2026", "store_checkout_id": "c", "pay_confirmed_at": "2026"}
+
 _BELONGING = [
     ("acp_delegate_allowances", {"used": "0", "checkout_session_id": "s1"},
      "acp_checkout_sessions", {"id": "s1", "status": "completing"}),
@@ -1290,6 +1305,11 @@ _BELONGING = [
     ("agent_purchases", {"rail": "reap", "rail_purchase_id": "p1"},
      "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
     ("agent_purchases", {"rail": "a2a", "rail_purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
+    ("agent_purchases", {"rail": "shop_pay", "executor": "ucp_complete", "rail_purchase_id": "p1"},
+     "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
+    ("agent_purchase_events", {"status": "pending", "purchase_id": "p1"}, "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
+    ("buyer_identity_links", {"agent_id": "a1", "agent_user_ref_hash": "h1"},
+     "shop_pay_purchases", {"agent_id": "a1", "agent_user_ref_hash": "h1", **_SP_HELD}),
     ("agent_purchase_events", {"status": "pending", "purchase_id": "p1"},
      "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
     ("agent_purchase_events", {"status": "pending", "purchase_id": "p1"},

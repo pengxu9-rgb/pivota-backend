@@ -70,7 +70,7 @@ async def _parent_rows():
 
 
 def _check_values(ddl: str, column: str) -> tuple:
-    match = re.search(rf"CONSTRAINT ck_agent_purchases_{column} CHECK \({column} IN \(([^)]*)\)\)", ddl)
+    match = re.search(rf"CONSTRAINT ck_agent_purchases_{column} CHECK \({column}(?:::text)? IN \(([^)]*)\)\)", ddl)
     assert match, f"no CHECK for {column}"
     return tuple(v.strip().strip("'") for v in match.group(1).split(","))
 
@@ -78,15 +78,31 @@ def _check_values(ddl: str, column: str) -> tuple:
 _RAIL_CHECK_264 = "CHECK (rail IN ('reap'))"
 
 
+_EXECUTOR_CHECK_264 = "CHECK (executor IN ('rail_managed'))"
+
+
+def _last_widening(column: str) -> str:
+    """The CHECK the LAST migration that re-adds ck_agent_purchases_<column> leaves (268 widened the rail; 316, the
+    Shop Pay rail, widened the rail and the executor). Each re-add is preceded by its DROP."""
+    found = None
+    for name in ("268_a2a_rail_ledger.sql", "316_shop_pay_rail_ledger.sql"):
+        text = (_REPO / "db/migrations" / name).read_text("utf-8")
+        match = re.search(
+            rf"ADD CONSTRAINT ck_agent_purchases_{column} (CHECK \({column}(?:::text)? IN \([^)]*\)\))", text)
+        if match:
+            assert re.search(rf"DROP CONSTRAINT IF EXISTS (public\.)?ck_agent_purchases_{column}\b", text), name
+            found = match.group(1)
+    assert found, column
+    return found
+
+
 def _migrated_ddl() -> str:
-    """Migration 264's DDL with migration 268's widened rail CHECK applied: what the migrations
-    leave behind, to compare with the one CREATE TABLE the module holds."""
+    """Migration 264's DDL with the later widened CHECKs applied (268 rail; 316 rail and executor): what the
+    migrations leave behind, to compare with the one CREATE TABLE the module holds."""
     m264 = (_REPO / "db/migrations/264_agent_purchases.sql").read_text("utf-8")
-    m268 = (_REPO / "db/migrations/268_a2a_rail_ledger.sql").read_text("utf-8")
-    widened = re.search(r"ADD CONSTRAINT ck_agent_purchases_rail (CHECK \(rail IN \([^)]*\)\))", m268)
-    assert widened and "DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail" in m268
-    assert m264.count(_RAIL_CHECK_264) == 1
-    return m264.replace(_RAIL_CHECK_264, widened.group(1))
+    assert m264.count(_RAIL_CHECK_264) == 1 and m264.count(_EXECUTOR_CHECK_264) == 1
+    return m264.replace(_RAIL_CHECK_264, _last_widening("rail")).replace(
+        _EXECUTOR_CHECK_264, _last_widening("executor"))
 
 
 @pytest.mark.parametrize("source", ["module", "migration"])
@@ -111,12 +127,19 @@ def test_the_heal_widens_the_rail_check_to_the_module_vocabulary():
     assert "VALIDATE" not in purchases._WIDEN_RAIL_CHECK_PG
     assert _check_values(purchases._WIDEN_RAIL_CHECK_PG.replace("ADD CONSTRAINT", "CONSTRAINT"), "rail") == purchases.RAILS
     for rail in purchases.RAILS:
-        assert f"'{rail}'::character varying" in purchases._RAIL_CHECK_PG_DEF
+        assert f"'{rail}'::text" in purchases._RAIL_CHECK_PG_DEF
+
+
+def _narrow_sqlite_ddl() -> str:
+    """The module's SQLite table with 264's rail list (asserted: a replacement that finds nothing narrows nothing)."""
+    wide = "('reap', 'a2a', 'shop_pay')"
+    assert purchases._CREATE_TABLE_SQLITE.count(wide) == 1
+    return purchases._CREATE_TABLE_SQLITE.replace(wide, "('reap')")
 
 
 async def test_the_sqlite_heal_rebuilds_a_table_with_the_narrow_check_and_keeps_its_rows():
     await database.execute("DROP TABLE IF EXISTS agent_purchases")
-    await database.execute(purchases._CREATE_TABLE_SQLITE.replace("('reap', 'a2a')", "('reap')"))
+    await database.execute(_narrow_sqlite_ddl())
     await database.execute(
         "INSERT INTO agent_purchases (id, rail, executor, rail_purchase_id) VALUES ('pp_x', 'reap', 'rail_managed', 'rp_x')"
     )
@@ -134,7 +157,7 @@ async def test_the_sqlite_heal_rebuilds_a_table_with_the_narrow_check_and_keeps_
 async def _narrow_table_with_a_row():
     await database.execute("DROP TABLE IF EXISTS agent_purchases")
     await database.execute("DROP TABLE IF EXISTS agent_purchases_pre268")
-    await database.execute(purchases._CREATE_TABLE_SQLITE.replace("('reap', 'a2a')", "('reap')"))
+    await database.execute(_narrow_sqlite_ddl())
     await database.execute(purchases._CREATE_RAIL_INDEX)
     await database.execute(
         "INSERT INTO agent_purchases (id, rail, executor, rail_purchase_id) VALUES ('pp_x', 'reap', 'rail_managed', 'rp_x')"
