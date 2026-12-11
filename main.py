@@ -423,6 +423,7 @@ from routes.agent_internal_products import router as agent_internal_products_rou
 from routes.agent_internal_decision_slates import router as agent_internal_decision_slates_router
 from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
+import routes.agent_internal_shop_pay_login as agent_internal_shop_pay_login
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
 from routes.buyer_api import router as buyer_router
@@ -1532,6 +1533,7 @@ app.include_router(agent_internal_decision_slates_router)  # Gateway-served slat
 # IDENTITY_REQUEST_JUDGE is shadow or on, read per call (ADR-032 Amendments 1 and 2).
 app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
+agent_internal_shop_pay_login.mount(app)  # Shop Pay rail sign-in for the AgenPas gateway (ADR-036 D4); registered only with SHOP_PAY_LOGIN_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
 app.include_router(refund_api_router)  # Refund processing
