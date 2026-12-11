@@ -71,3 +71,32 @@ def test_every_mapped_value_is_a_listed_method():
     for table in (pm._SHOPIFY, pm._WOO):
         assert set(table.values()) <= pm.METHODS
     assert {name for _, name in pm._CONTAINS} <= pm.METHODS
+
+
+def test_a_spaced_display_name_never_becomes_a_gateway_id():
+    """`_norm` turns spaces into `_`; a merchant's display name can carry a person's name or number."""
+    for raw, method in (
+        ("Bank Transfer to Jane Example", "other"),
+        ("Zelle 5551234567", "other"),
+        ("Venmo\tKim Example", "other"),
+        ("PayPal for Jane Example", "paypal"),
+    ):
+        methods, gateways = pm.from_shopify_order({"payment_gateway_names": [raw]})
+        assert methods == [method] and gateways == [], raw
+        assert pm.from_woo_order({"payment_method": raw}) == ([method], []), raw
+
+
+def test_a_gateway_id_with_a_long_number_or_a_newline_inside_is_not_kept():
+    for raw in ("zelle5551234567", "acct_12345678", "acme-pay\nkim"):
+        assert pm.from_shopify_order({"payment_gateway_names": [raw]})[1] == [], raw
+    # Read from an order, the edges are stripped first; the writer's check (clean) takes no newline at all.
+    assert pm.from_shopify_order({"payment_gateway_names": ["acme-pay\n"]})[1] == ["acme-pay"]
+    assert pm.from_shopify_order({"payment_gateway_names": ["acme_pay_v2025"]})[1] == ["acme_pay_v2025"]
+
+
+def test_clean_refuses_anything_but_a_list_or_tuple():
+    assert pm.clean("paypal", "stripe") == ([], [])
+    assert pm.clean(5, 7) == ([], [])
+    assert pm.clean({"paypal": 1}, {"stripe": 1}) == ([], [])
+    assert pm.clean(("paypal",), ("stripe",)) == (["paypal"], ["stripe"])
+    assert pm.clean(["paypal"], ["stripe\n", "zelle_5551234567", "bank_transfer_to_jane"]) == (["paypal"], ["bank_transfer_to_jane"])

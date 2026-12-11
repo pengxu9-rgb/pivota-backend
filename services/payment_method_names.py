@@ -19,9 +19,12 @@ order's transactions, a separate call.
 Output, per order:
   * methods  — names from `METHODS`, deduped, in the order the store listed them, at most 4. A
                gateway this module does not know is "other", so a new gateway shows up as a count.
-  * gateways — the store's own gateway tokens that are short machine ids (`_TOKEN_RE`), at most 4,
-               so an "other" can be looked up and added to the map. Merchant-set display names
-               ("Cash on Delivery (COD)") fail the pattern and are left out.
+  * gateways — the store's own gateway ids, at most 4, so an "other" can be looked up and added to
+               the map. Kept only when the store's raw value is already a machine id: no whitespace
+               at all, the whole value matching `_TOKEN_RE`, and no run of 6 or more digits. A
+               merchant-set display name ("Cash on Delivery (COD)", "Bank Transfer to <a person>",
+               "Zelle <a phone number>") can carry a person's name or number, so it is never kept,
+               though its method is still counted.
 """
 from __future__ import annotations
 
@@ -50,7 +53,10 @@ METHODS = frozenset(
 
 MAX_METHODS = 4
 MAX_GATEWAYS = 4
-_TOKEN_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+# Matched whole (fullmatch): `$` would also pass a value ending in a newline.
+_TOKEN_RE = re.compile(r"[a-z0-9_.-]{1,64}")
+# A gateway id is a name, never a number: a run this long can be a phone or account number.
+_DIGIT_RUN_RE = re.compile(r"[0-9]{6,}")
 # A raw value longer than this is not read at all (no lower-casing of a megabyte).
 _RAW_MAX = 256
 
@@ -140,6 +146,21 @@ def _method(token: str, table: Mapping[str, str]) -> str:
     return "other"
 
 
+def is_gateway_id(value: Any) -> bool:
+    """A value that may be stored as a gateway id: a whole `_TOKEN_RE` match with no long digit run."""
+    return isinstance(value, str) and bool(_TOKEN_RE.fullmatch(value)) and not _DIGIT_RUN_RE.search(value)
+
+
+def _gateway_id(raw: str) -> Optional[str]:
+    """The raw value as a gateway id, or None. Judged on the RAW value: `_norm` turns spaces into `_`,
+    which would make "Zelle 5551234567" or a person's name look like an id."""
+    text = raw.strip()
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    token = text.lower()
+    return token if is_gateway_id(token) else None
+
+
 def _collect(raws: Iterable[Any], table: Mapping[str, str]) -> Tuple[List[str], List[str]]:
     methods: List[str] = []
     gateways: List[str] = []
@@ -152,8 +173,9 @@ def _collect(raws: Iterable[Any], table: Mapping[str, str]) -> Tuple[List[str], 
         name = _method(token, table)
         if name not in methods and len(methods) < MAX_METHODS:
             methods.append(name)
-        if _TOKEN_RE.match(token) and token not in gateways and len(gateways) < MAX_GATEWAYS:
-            gateways.append(token)
+        gateway = _gateway_id(raw)
+        if gateway is not None and gateway not in gateways and len(gateways) < MAX_GATEWAYS:
+            gateways.append(gateway)
     return methods, gateways
 
 
@@ -175,14 +197,15 @@ def from_woo_order(order: Any) -> Tuple[List[str], List[str]]:
 
 
 def clean(methods: Optional[Sequence[Any]], gateways: Optional[Sequence[Any]]) -> Tuple[List[str], List[str]]:
-    """The writer's own check: only names in `METHODS` and only `_TOKEN_RE` tokens, bounded and deduped,
-    whatever a caller passed."""
+    """The writer's own check: only names in `METHODS` and only gateway ids (`is_gateway_id`), bounded
+    and deduped, whatever a caller passed. Anything but a list or tuple is nothing (a string is not split
+    into its letters)."""
     out_m: List[str] = []
-    for m in list(methods or ())[:16]:
+    for m in list(methods)[:16] if isinstance(methods, (list, tuple)) else ():
         if isinstance(m, str) and m in METHODS and m not in out_m and len(out_m) < MAX_METHODS:
             out_m.append(m)
     out_g: List[str] = []
-    for g in list(gateways or ())[:16]:
-        if isinstance(g, str) and _TOKEN_RE.match(g) and g not in out_g and len(out_g) < MAX_GATEWAYS:
+    for g in list(gateways)[:16] if isinstance(gateways, (list, tuple)) else ():
+        if is_gateway_id(g) and g not in out_g and len(out_g) < MAX_GATEWAYS:
             out_g.append(g)
     return out_m, out_g

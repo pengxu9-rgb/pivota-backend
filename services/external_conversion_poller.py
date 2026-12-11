@@ -122,10 +122,14 @@ _INTER_MERCHANT_SLEEP_ENV = "EXTERNAL_CONVERSION_POLLER_INTER_MERCHANT_SLEEP_S"
 _MAX_MERCHANTS_PER_TICK_ENV = "EXTERNAL_CONVERSION_POLLER_MAX_MERCHANTS_PER_TICK"
 
 # Trim the payload: only the fields the closure needs.
+# Every top-level key the close reads from an order, and nothing else: _process_order,
+# shopify_order_total_to_cents, the closer's `shopify_order` copy, and `test` for
+# test_traffic.classify_test_traffic (a Shopify test order is stamped test traffic, never store GMV).
+# Pinned by tests/test_t2_2b_read_orders_poller.py, which records what the real path reads.
 _ORDER_FIELDS = (
     "id,name,order_number,financial_status,note_attributes,"
     "total_price,current_total_price,total_price_set,current_total_price_set,"
-    "currency,created_at,processed_at,updated_at,payment_gateway_names"
+    "currency,created_at,processed_at,updated_at,payment_gateway_names,test"
 )
 
 _POLLER_ENABLED_ENV = "EXTERNAL_CONVERSION_POLLER_ENABLED"
