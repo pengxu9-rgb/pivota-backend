@@ -211,17 +211,51 @@ def tally_a2a(window_rows: Iterable[Mapping[str, Any]], open_rows: Iterable[Mapp
 # ── UCP ──────────────────────────────────────────────────────────────────────────────────────
 
 
+# What the store advertised (namespaces, services/storefront_handoff_record.PAYMENT_HANDLER_RE) and what the shopper
+# paid with (names, services/payment_method_names.METHODS), re-checked on read: a row is data, not a promise.
+_HANDLER_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9_-]+)+$")
+_METHOD_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+_LIST_MAX = 10
+
+
+def _json_list(raw: Any, pattern: "re.Pattern[str]") -> List[str]:
+    """A JSON list of short names from a text column: the names that match, deduped, at most 10."""
+    if isinstance(raw, str):
+        if len(raw) > 4096:
+            return []
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    for item in raw[:_LIST_MAX]:
+        if isinstance(item, str) and len(item) <= 64 and pattern.match(item) and item not in out:
+            out.append(item)
+    return out
+
+
 def tally_ucp(handoff_rows: Iterable[Mapping[str, Any]], cart_rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     """The activity report's hand-off and cart-referral rules, summed over every agent."""
     from services import agent_activity_report as report
     from services import storefront_handoff_record as handoff
 
     out = {"handed_off": 0, "buyer_followed_link": 0, "store_reported": 0, "rail_sale_excluded": 0,
-           "money": {}, "cart_referred": 0, "cart_followed": 0}
+           "money": {}, "cart_referred": 0, "cart_followed": 0,
+           "paid_with": {"methods": {}, "not_reported": 0},
+           "advertised": {"handlers": {}, "handoffs_with_handlers": 0, "sources": {}}}
     seen_edges: set = set()
     earliest = datetime.min.replace(tzinfo=timezone.utc)
     for row in sorted(handoff_rows, key=lambda r: report._aware(r.get("created_at")) or earliest):
         out["handed_off"] += 1
+        handlers = _json_list(row.get("payment_handlers_json"), _HANDLER_RE)
+        source = row.get("payment_handlers_source")
+        if handlers and source in ("cart", "profile"):
+            out["advertised"]["handoffs_with_handlers"] += 1
+            out["advertised"]["sources"][source] = out["advertised"]["sources"].get(source, 0) + 1
+            for name in handlers:
+                out["advertised"]["handlers"][name] = out["advertised"]["handlers"].get(name, 0) + 1
         status, followed, rail_sourced = report.handoff_status(row)
         if followed:
             out["buyer_followed_link"] += 1
@@ -235,6 +269,11 @@ def tally_ucp(handoff_rows: Iterable[Mapping[str, Any]], cart_rows: Iterable[Map
             continue
         seen_edges.add(edge_id)
         out["store_reported"] += 1
+        methods = _json_list(row.get("edge_payment_methods_json"), _METHOD_RE)
+        if not methods:
+            out["paid_with"]["not_reported"] += 1
+        for name in methods:
+            out["paid_with"]["methods"][name] = out["paid_with"]["methods"].get(name, 0) + 1
         report._add(out["money"], row.get("edge_currency"),
                     report.edge_cents_to_minor(row.get("edge_gross_cents"), row.get("edge_currency")))
     for row in cart_rows:

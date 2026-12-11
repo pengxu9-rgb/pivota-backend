@@ -174,6 +174,40 @@ def test_a_sale_before_the_handoff_is_not_the_stores_report_of_it():
     assert rails.tally_ucp(rows, [])["store_reported"] == 0
 
 
+def test_ucp_counts_what_was_advertised_per_handoff_and_paid_with_per_sale():
+    later = IN + timedelta(minutes=5)
+    sale = dict(referral_click_count=1, referral_last_click_at=later, edge_converted_at=later, edge_currency="USD",
+                edge_gross_cents=100)
+    rows = [
+        _handoff(handoff_id="h1", payment_handlers_json='["dev.shopify.shop_pay", "com.google.pay"]',
+                 payment_handlers_source="cart", edge_id="e1", edge_payment_methods_json='["gift_card", "shopify_payments"]',
+                 **sale),
+        # the same sale reached by a second hand-off: its method counted once, the hand-off's handlers again
+        _handoff(handoff_id="h2", created_at=IN + timedelta(minutes=1), payment_handlers_json='["dev.shopify.shop_pay"]',
+                 payment_handlers_source="profile", edge_id="e1", edge_payment_methods_json='["gift_card"]', **sale),
+        _handoff(handoff_id="h3", edge_id="e2", edge_payment_methods_json=None, **sale),
+        _handoff(handoff_id="h4", payment_handlers_json='["dev.shopify.shop_pay"]', payment_handlers_source=None),
+        _handoff(handoff_id="h5", payment_handlers_json='{"dev.shopify.shop_pay": {"config": {"shop_id": "1"}}}',
+                 payment_handlers_source="cart"),
+        _handoff(handoff_id="h6", payment_handlers_json='["gpay", "Dev.X.Y", "dev.x.y", "dev.x.y"]', payment_handlers_source="cart",
+                 edge_id="e3", edge_payment_methods_json='["Visa 4242", "paypal", "not json', **sale),
+    ]
+    out = rails.tally_ucp(rows, [])
+    assert out["store_reported"] == 3
+    assert out["paid_with"] == {"methods": {"gift_card": 1, "shopify_payments": 1}, "not_reported": 2}
+    assert out["advertised"] == {
+        "handlers": {"dev.shopify.shop_pay": 2, "com.google.pay": 1, "dev.x.y": 1},
+        "handoffs_with_handlers": 3,
+        "sources": {"cart": 2, "profile": 1},
+    }
+
+
+def test_ucp_with_nothing_recorded_yet_counts_zero_and_names_no_method():
+    out = rails.tally_ucp([_handoff()], [])
+    assert out["paid_with"] == {"methods": {}, "not_reported": 0}
+    assert out["advertised"] == {"handlers": {}, "handoffs_with_handlers": 0, "sources": {}}
+
+
 # ── MCP ──────────────────────────────────────────────────────────────────────────────────────
 
 
