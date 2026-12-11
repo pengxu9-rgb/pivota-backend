@@ -1655,3 +1655,75 @@ def test_the_url_builder_takes_the_wp_constant_and_nothing_near_it():
     for path in ("/wp-json/", "/wp-json/?_fields=namespaces&x=1", "/wp-json/wc/store/v1"):
         with pytest.raises(ValueError):
             census.well_known_url("shop-a.example", path)
+
+
+# ── --woo: a 400 beside a readable UCP profile is "not found here" (2026-12-11) ───────────────
+
+
+@pytest.mark.parametrize("ucp_route,woo", [
+    (_json(UCP_0825), False),
+    (_raw(404), None),
+    (_raw(401), None),
+    (_raw(200, b"<html>shop</html>", content_type="text/html"), None),
+    (_json({"ucp": "not a profile"}), None),
+], ids=["profile-read", "no-profile", "profile-401", "profile-html", "profile-unparseable"])
+def test_a_400_settles_only_beside_a_readable_ucp_profile(monkeypatch, ucp_route, woo):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): ucp_route, ("shop-a.example", W): _raw(400)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (400, woo, woo)
+    assert got.summary["woo_no" if woo is False else "woo_unread"] == 1
+    assert got.summary["woo_yes"] == 0
+
+
+@pytest.mark.parametrize("code", [401, 403, 429, 500, 503])
+def test_other_refusals_beside_a_readable_profile_still_settle_nothing(monkeypatch, code):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", W): _raw(code)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (code, None, None)
+
+
+def test_a_readable_profile_never_hides_a_listed_store_api(monkeypatch):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", W): _json(WP_WOO)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"]) == (200, True)
+
+
+def test_a_profile_on_a_different_host_does_not_count(monkeypatch):
+    # The profile and the 400 must be the same host's: here the UCP path redirects off-host
+    # (refused), so no profile was read and the 400 settles nothing.
+    _, got = _woo_census(monkeypatch, {
+        ("shop-a.example", U): _redirect("https://elsewhere.example/.well-known/ucp"),
+        ("elsewhere.example", U): _json(UCP_0825),
+        ("shop-a.example", W): _raw(400),
+    })
+    row = got.row("shop-a.example")
+    assert (row["ucp"], row["wp"], row["woo"]) == ("redirect_refused", 400, None)
+
+
+def test_robots_disallowing_wp_json_beside_a_profile_still_settles_nothing(monkeypatch):
+    net, got = _woo_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\nDisallow: /wp-json/\n"),
+        ("shop-a.example", U): _json(UCP_0825),
+        ("shop-a.example", W): _raw(400),
+    })
+    assert all("wp-json" not in u for u in net.urls())
+    assert (got.row("shop-a.example")["wp"], got.row("shop-a.example")["woo"]) == ("robots_disallowed", None)
+
+
+@pytest.mark.parametrize("fetched,read,woo", [
+    ((400, b"{}"), True, False),
+    ((400, b"{}"), False, None),
+    ((400, None), True, False),
+    (("timeout", None), True, None),
+    ((403, None), True, None),
+    ((404, None), False, False),
+])
+def test_woo_fields_400_rule(fetched, read, woo):
+    got = census.woo_fields(fetched, ucp_profile_read=read)
+    assert (got["woo"], got["wc_ucp"]) == (woo, woo)
+
+
+def test_woo_fields_needs_a_real_true_for_the_400_rule():
+    # Only `True` counts: a truthy stand-in (a dict, 1) is not a read profile.
+    for stand_in in ({"ok": True}, 1, "yes"):
+        assert census.woo_fields((400, None), ucp_profile_read=stand_in)["woo"] is None

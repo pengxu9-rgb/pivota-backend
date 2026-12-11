@@ -33,7 +33,7 @@ The partner is never taken from the body. See services/storefront_handoff_record
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, Literal, Optional, Type, TypeVar
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Type, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -88,6 +88,25 @@ class HandoffRecordBody(BaseModel):
     # The seller's cart was sent with Shopify catalog-attributed ids. Only `true` is accepted: the gateway omits the
     # member otherwise, and a JSON false, a string or a number is refused like any malformed member.
     catalog_attributed: Optional[StrictBool] = None
+    # The store's advertised UCP payment handler namespaces and where the gateway read them (see
+    # services/storefront_handoff_record.PAYMENT_HANDLER_RE). Both or neither.
+    payment_handlers: Optional[
+        List[Annotated[str, Field(max_length=handoffs.PAYMENT_HANDLER_MAX_LEN, pattern=_anchored(handoffs.PAYMENT_HANDLER_RE.pattern))]]
+    ] = Field(default=None, min_length=1, max_length=handoffs.PAYMENT_HANDLERS_MAX)
+    payment_handlers_source: Optional[Literal["cart", "profile"]] = None
+
+    @field_validator("payment_handlers")
+    @classmethod
+    def _handlers_unique(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("payment_handlers repeats a handler")
+        return value
+
+    @model_validator(mode="after")
+    def _handlers_name_their_source(self) -> "HandoffRecordBody":
+        if (self.payment_handlers is None) != (self.payment_handlers_source is None):
+            raise ValueError("payment_handlers and payment_handlers_source come together")
+        return self
 
     @field_validator("catalog_attributed")
     @classmethod
@@ -181,6 +200,8 @@ async def record_storefront_handoff(
             price_as_of=body.price_as_of,
             merchant_id=body.merchant_id,
             catalog_attributed=body.catalog_attributed is True,
+            payment_handlers=tuple(body.payment_handlers or ()),
+            payment_handlers_source=body.payment_handlers_source,
         ))
     except Exception as exc:  # noqa: BLE001 -- the gateway hands the id out unrecorded; say so
         logger.warning("storefront_handoff.record_failed error_type=%s", type(exc).__name__)
