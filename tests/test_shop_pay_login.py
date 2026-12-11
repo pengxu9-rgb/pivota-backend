@@ -75,6 +75,7 @@ async def _db():
     for table in ("shop_pay_purchases", "shop_pay_rail_worker_heartbeat"):
         await database.execute(f"DROP TABLE IF EXISTS {table}")
     await ensure_required_schema_light()
+    await purchases.ensure_agent_purchase_schema()
     await database.execute("DELETE FROM agent_purchases WHERE agent_id IN (:a, :b)", {"a": AGENT, "b": OTHER_AGENT})
     yield
 
@@ -498,6 +499,16 @@ async def test_a_refused_or_unreadable_step_writes_nothing(shop, caplog, step, a
     assert (await ledger.get_purchase_internal(row["id"]))["buyer_token_ciphertext"] is None
     for value in _NEVER_LOGGED:
         assert value not in caplog.text, value
+
+
+async def test_a_store_promising_more_than_an_hour_is_kept_an_hour(shop):
+    row, _parent = await _waiting()
+    started, query = await _begin(shop, row)
+    shop.redeem_answer = (200, {"access_token": BUYER_TOKEN, "expires_in": 7200})
+    await _finish(started, query)
+    after = await ledger.get_purchase_internal(row["id"])
+    left = after["buyer_token_expires_at"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+    assert timedelta(minutes=58) < left <= timedelta(minutes=59)
 
 
 @pytest.mark.parametrize("down", ["accounts.shop.app", STORE, "shopify.com"])
