@@ -182,3 +182,33 @@ async def test_every_statement_runs_in_the_window_with_no_source_unavailable(kv)
 
     out = await rails.build_rails(datetime.now(timezone.utc) - timedelta(minutes=1))
     assert out["sources_unavailable"] == []
+
+
+async def test_ucp_paid_with_and_advertised_come_through_the_shared_handoff_read(db):
+    # The writers of these two values are a separate change (backend feat/ucp-payment-methods): until both land,
+    # this stores them the way those writers do (a JSON list in the hand-off context and in the edge metadata).
+    from services import rails_report as rails
+    from services import storefront_handoff_record as handoffs
+
+    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    sold, browsed = "clk_" + "v" * 24, "clk_" + "w" * 24
+    await base._referral_click(sold, base.PARTNER, clicked_at=later)
+    await base._referral_click(browsed, base.PARTNER, clicked_at=later)
+    for record_id, referral in (("esh_" + "P" * 22, sold), ("esh_" + "Q" * 22, browsed)):
+        assert await handoffs.record_handoff(base._handoff(record_id, referral)) == "recorded"
+    await db.execute(
+        "UPDATE surface_click_events SET context = CAST(context AS jsonb) || CAST(:extra AS jsonb) WHERE click_id = :c",
+        {"c": "esh_" + "P" * 22,
+         "extra": json.dumps({"payment_handlers": ["dev.shopify.shop_pay", "com.google.pay"], "payment_handlers_source": "cart"})},
+    )
+    await base._edge("edge_paid", sold, at=later, gross=2500, agent_id=base.PARTNER,
+                     metadata={"payment_methods": ["shopify_payments"], "payment_gateways": ["shopify_payments"]})
+
+    out = await rails.build_rails(datetime.now(timezone.utc) + timedelta(minutes=10))
+    assert "ucp_handoffs" not in out["sources_unavailable"]
+    ucp = out["ucp"]
+    assert ucp["handed_off"] == 2 and ucp["store_reported"] == 1
+    assert ucp["paid_with"] == {"methods": {"shopify_payments": 1}, "not_reported": 0}
+    assert ucp["advertised"] == {
+        "handlers": {"dev.shopify.shop_pay": 1, "com.google.pay": 1}, "handoffs_with_handlers": 1, "sources": {"cart": 1},
+    }
