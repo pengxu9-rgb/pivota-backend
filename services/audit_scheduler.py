@@ -150,6 +150,7 @@ _JOB_RUN_DEADLINES = {
     "identity_reconcile_sweep": 7200,
     "gmv_aggregation_daily": 3600,
     "agent_share_accrual_daily": 3600,
+    "cps_commission_accrual_daily": 3600,
     "gmv_invoice_credit_daily": 3600,
     "audit_stability_canary": 1800,
     # 6-hourly catalog sweeps (bounded per run, stalest-first)
@@ -1143,6 +1144,32 @@ async def start_scheduler() -> None:
             max_instances=1,
         )
 
+        # CPS commission accrual, daily at 02:45 UTC (PAUSED): one ledger row per sale sent to a store under a
+        # live direct CPS deal, priced under the terms in force when it sold; pending entries past their return
+        # window approved; test orders and reported refunds reversed (services/cps_commission_accrual, migration
+        # 314). Resuming it is its own go, and it also needs CPS_COMMISSION_ACCRUAL_ENABLED; with 311/314 not
+        # applied it writes nothing (ledger_ready).
+        async def _run_cps_commission_accrual() -> None:
+            from services.cps_commission_accrual import is_enabled as _cps_enabled, run_once as _cps_run
+
+            if not _cps_enabled():
+                return
+            summary = await _cps_run()
+            logger.info("audit_scheduler: cps_commission_accrual_daily -> %s", summary)
+
+        _add_job(
+            _run_cps_commission_accrual,
+            "cron",
+            hour=2,
+            minute=45,
+            id="cps_commission_accrual_daily",
+            replace_existing=True,
+            misfire_grace_time=900,
+            coalesce=True,
+            max_instances=1,
+            next_run_time=None,  # paused: resuming is its own go
+        )
+
         # GMV invoice credits, daily at 02:15 UTC: what recent refunds took off days already invoiced,
         # computed as PENDING credits. Nothing reaches Stripe here; an admin approves each credit
         # (/admin/billing/invoice-credits). Also decides the channel partner's share of issued
@@ -1692,6 +1719,7 @@ async def start_scheduler() -> None:
             "+ gmv_aggregation_daily (02:00 UTC, ACTIVE) "
             "+ gmv_invoice_credit_daily (02:15 UTC, pending credits only) "
             "+ agent_share_accrual_daily (02:30 UTC, flag AGENT_SHARE_ACCRUAL_ENABLED) "
+            "+ cps_commission_accrual_daily (02:45 UTC, PAUSED, and flag CPS_COMMISSION_ACCRUAL_ENABLED) "
             "+ invoice_generation_monthly (day 2 03:00 UTC, PAUSED, and flag "
             "INVOICE_GENERATION_MONTHLY_ENABLED resolved now as %s) "
             "+ partner_settlement_monthly (day 3 04:00 UTC, PAUSED, and flag "

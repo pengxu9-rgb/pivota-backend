@@ -9,7 +9,9 @@ service proves against the membership in the write's transaction. A token with n
 /auth/signin one, whose sub is the employee id, or any other) writes nothing: one id per person, so approving terms
 needs a second PERSON.
 
-While migration 311 is not applied whole (services/cps_deals.deals_ready), every route answers 503.
+While migration 311 is not applied whole (services/cps_deals.deals_ready), every route answers 503; the two
+commission ledger reads (Phase 4b) answer 503 until 314 is applied whole too
+(services/cps_commission_accrual.ledger_ready).
 Load: at most RATE_LIMIT_PER_MINUTE calls per staff user per minute (429 beyond). Every refusal's message is a
 fixed code; none carries a value the caller sent.
 """
@@ -132,6 +134,35 @@ class TermsBody(_Strict):
 
 class StatusBody(_Strict):
     action: Literal["go_live", "pause", "resume", "end"]
+
+
+async def _run_ledger(call):
+    from services import cps_commission_accrual, cps_deals
+
+    if not await cps_commission_accrual.ledger_ready():
+        raise HTTPException(status_code=503, detail="cps_ledger_not_set_up")
+    try:
+        return await call(cps_commission_accrual)
+    except cps_deals.DealError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code)
+
+
+@router.get("/commission/summary")
+async def commission_summary(deal_id: Optional[str] = Query(None, max_length=40),
+                             current_user: dict = Depends(get_current_user)):
+    """Per currency, per stage: sales and money. Never added across currencies."""
+    _caller(current_user, EMPLOYEE_STAFF_ROLES)
+    return await _run_ledger(lambda a: a.summary(deal_id))
+
+
+@router.get("/deals/{deal_id}/commission")
+async def deal_commission(deal_id: str = _DEAL_ID, stage: Optional[str] = Query(None, max_length=16),
+                          cursor: Optional[str] = Query(None, max_length=80),
+                          limit: int = Query(50, ge=1, le=100),
+                          current_user: dict = Depends(get_current_user)):
+    """One deal's commission entries, newest sale first."""
+    _caller(current_user, EMPLOYEE_STAFF_ROLES)
+    return await _run_ledger(lambda a: a.entries(deal_id, stage, cursor, limit))
 
 
 @router.get("/deals")

@@ -1830,6 +1830,7 @@ connector_credentials: id merchant_id connector credential_label credentials_enc
 consent_audit_logs: log_id consent_id action admin_user agent_id details=x created_at
 content_canonical_election: content_key canonical_sig_id election_reason elected_at updated_at
 conversion_click_claims: click_id claimed_by external_order_id claimed_at
+cps_commission_entries: agent_id agent_share_bp agent_share_minor approved_at basis_minor basis_status commission_minor confirmed_by created_at currency deal_id entry_id rate_bp reversed_at reversed_reason sold_at source_kind source_ref stage store_domain terms_id window_ends_at
 cps_deal_domains: deal_id domain held_from released_at
 cps_deal_events: actor at deal_id domain event_id kind terms_id
 cps_deal_terms: agent_share_bp base_rate_bp basis category_rates deal_id invoice_currency payment_due_days proposed_at proposed_by return_window_days terms_id
