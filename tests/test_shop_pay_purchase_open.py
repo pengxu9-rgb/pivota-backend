@@ -408,6 +408,58 @@ async def test_another_buyer_or_agent_reads_nothing(client):
     assert (await client.get(f"{BASE}/{purchase_id}")).status_code == 404
 
 
+async def test_owner_view_answers_only_the_owner_and_its_agent(client):
+    """owner_view itself, below the routes: another owner, another agent or both get None, as a missing id does
+    (a scope-free read, ledger.get_purchase_internal say, would answer all of them)."""
+    purchase_id = await _open(client)
+    parent = await database.fetch_one("SELECT id, rail_purchase_id FROM agent_purchases WHERE id = :i OR rail_purchase_id = :i",
+                                      {"i": purchase_id})
+    parent_id, rail_id = parent["id"], parent["rail_purchase_id"]
+    assert rail_id.startswith("sp_")
+    mine = await sp_view.owner_view(purchase_id=rail_id, agent_id=AGENT, agent_user_ref_hash=OWNER)
+    assert mine is not None and mine["id"] == rail_id
+    other_owner = hash_agent_user_ref("user-someone-else")
+    for agent_id, owner in ((AGENT, other_owner), ("agent_other", OWNER), ("agent_other", other_owner)):
+        assert await sp_view.owner_view(purchase_id=rail_id, agent_id=agent_id, agent_user_ref_hash=owner) is None
+    assert await sp_view.owner_view(purchase_id="sp_" + "0" * 24, agent_id=AGENT, agent_user_ref_hash=OWNER) is None
+
+
+async def test_the_doors_parent_lookup_answers_only_the_owner_and_heals_nothing_for_anyone_else(client):
+    """routes/agent_commerce_purchases._parent_for itself, by the rail id: another owner or agent gets None, and a
+    missing parent is never healed for them."""
+    purchase_id = await _open(client)
+    parent = await database.fetch_one("SELECT id, rail_purchase_id FROM agent_purchases WHERE id = :i OR rail_purchase_id = :i",
+                                      {"i": purchase_id})
+    rail_id = parent["rail_purchase_id"]
+    other_owner = hash_agent_user_ref("user-someone-else")
+    for agent_id, owner in ((AGENT, other_owner), ("agent_other", OWNER)):
+        assert await unified_routes._parent_for(rail_id, agent_id, owner) is None
+        assert await unified_routes._parent_for(parent["id"], agent_id, owner) is None
+    assert (await unified_routes._parent_for(rail_id, AGENT, OWNER))["id"] == parent["id"]
+    await database.execute("DELETE FROM agent_purchases WHERE id = :i", {"i": parent["id"]})
+    assert await unified_routes._parent_for(rail_id, AGENT, other_owner) is None
+    assert await _count("agent_purchases") == 0, "no parent healed for another owner"
+    assert (await unified_routes._parent_for(rail_id, AGENT, OWNER))["rail_purchase_id"] == rail_id
+
+
+async def test_another_buyer_or_agent_reads_nothing_by_either_id(client):
+    """The door's read by the parent's pp_ id and by the rail's sp_ id: the owner check holds on both paths."""
+    purchase_id = await _open(client)
+    parent = await database.fetch_one("SELECT id, rail_purchase_id FROM agent_purchases WHERE id = :i OR rail_purchase_id = :i",
+                                      {"i": purchase_id})
+    parent_id, rail_id = parent["id"], parent["rail_purchase_id"]
+    assert parent_id.startswith("pp_")
+    for read_id in (parent_id, rail_id):
+        assert (await client.get(f"{BASE}/{read_id}")).status_code == 200, read_id
+        CALLER.agent_user_ref = "user-someone-else"
+        try:
+            assert (await client.get(f"{BASE}/{read_id}")).status_code == 404, read_id
+            CALLER.agent_user_ref, CALLER.agent_id = USER_REF, "agent_other"
+            assert (await client.get(f"{BASE}/{read_id}")).status_code == 404, read_id
+        finally:
+            CALLER.agent_user_ref, CALLER.agent_id = USER_REF, AGENT
+
+
 async def test_a_missing_parent_is_healed_on_read_and_on_the_list(client):
     purchase_id = await _open(client)
     await database.execute("DELETE FROM agent_purchases")
