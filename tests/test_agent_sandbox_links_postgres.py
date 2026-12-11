@@ -180,11 +180,32 @@ async def test_a_lock_wait_is_bounded(pg):
         loop = asyncio.get_running_loop()
         started = loop.time()
         with pytest.raises(asyncpg.LockNotAvailableError):
-            await _fresh(L.record_link("app_1", USER, _agent(1)))
+            # wait_for: without the lock_timeout this would wait for ever; fail instead of hanging the suite.
+            await asyncio.wait_for(_fresh(L.record_link("app_1", USER, _agent(1))), 10)
         assert 2.5 < loop.time() - started < 6
     finally:
         await pg.raw.execute("SELECT pg_advisory_unlock($1, $2)", L.LINK_LOCK_CLASS, USER)
     assert await _links(pg.raw) == []
+
+
+async def test_another_users_link_landing_first_is_read_back_not_raised(pg):
+    """Two users on one app are not serialised by the per-user lock: the one-active-per-app index is. Another
+    session inserts the app's link and holds its transaction open; record_link's insert waits on the index,
+    then ON CONFLICT DO NOTHING answers nothing and the re-read finds the winner's row."""
+    from db import sandbox_agent_links as L
+
+    tx = pg.raw.transaction()
+    await tx.start()
+    await pg.raw.execute("INSERT INTO public.sandbox_agent_links (prod_agent_id, user_id, sandbox_agent_id) "
+                         "VALUES ('app_1', $1, $2)", USER + 1, _agent(1))
+    task = _fresh(L.record_link("app_1", USER, _agent(2)))
+    await asyncio.sleep(0.3)
+    assert not task.done()  # waiting on the other session's unique-index entry
+    await tx.commit()
+    got = await task
+    assert got.outcome == L.APP_ALREADY_LINKED
+    assert (got.link["user_id"], got.link["sandbox_agent_id"]) == (USER + 1, _agent(1))
+    assert len(await _links(pg.raw)) == 1
 
 
 # --- the setup route, concurrently, against a fake sandbox ------------------------------------------------

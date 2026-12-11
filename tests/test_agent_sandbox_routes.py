@@ -220,6 +220,22 @@ async def test_only_the_apps_own_portal_user_passes(env, user, method, path, bod
     assert not env.links.calls and not env.db.queries and not env.sandbox.calls
 
 
+@pytest.mark.parametrize("method,path,body", [r for r in ROUTES if r[2] is not None])
+async def test_a_foreign_caller_with_a_malformed_body_is_refused_before_the_body_is_read(env, method, path, body):
+    env.user["value"] = owner(agent_id=OTHER_APP)
+    resp = await env.http.request(method, path, content=b"{not json" + b" " * (c.MAX_BODY_BYTES + 1),
+                                  headers={"content-type": "application/json"})
+    assert resp.status_code == 403
+
+
+async def test_an_app_id_longer_than_313_allows_is_never_looked_up(env):
+    long_app = "a" * 51
+    env.user["value"] = owner(agent_id=long_app)
+    resp = await send(env, "POST", "/agents/me/sandbox/%s/setup" % long_app)
+    assert (resp.status_code, resp.json()) == (404, {"detail": {"error": "not_set_up"}})
+    assert not env.links.calls and not env.sandbox.calls
+
+
 @pytest.mark.parametrize("user_id", [None, "", "0", "-1", "abc", "042", "2147483648", "1e3", True, 4.2,
                                      "ident-1"])
 async def test_a_login_without_a_portal_user_id_is_refused(env, user_id):

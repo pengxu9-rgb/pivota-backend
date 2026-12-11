@@ -312,7 +312,7 @@ def _created(doc: Mapping[str, Any], *, agent_id: Optional[str]) -> Created:
     key, prefix = doc.get("key"), doc.get("prefix")
     if not isinstance(key, str) or not contract.TEST_KEY_RE.match(key):
         raise SandboxProvisionError(BAD_RESPONSE)
-    if not isinstance(prefix, str) or not prefix or not key.startswith(prefix) or len(prefix) >= len(key):
+    if not isinstance(prefix, str) or not 0 < len(prefix) <= 20 or not key.startswith(prefix):
         raise SandboxProvisionError(BAD_RESPONSE)
     return Created(result=result, agent_id=got_agent, key_id=key_id, key=key, prefix=prefix)
 

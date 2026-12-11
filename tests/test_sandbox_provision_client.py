@@ -38,8 +38,9 @@ def local_signer(data: bytes) -> bytes:
 class Sandbox:
     """Records each request; answers (status, json-able or bytes) from `answer`, or raises it."""
 
-    def __init__(self, answer=(200, {}), delay=0.0):
+    def __init__(self, answer=(200, {}), delay=0.0, location=None):
         self.answer = answer
+        self.location = location
         self.delay = delay
         self.requests = []
 
@@ -51,7 +52,10 @@ class Sandbox:
             raise self.answer
         status, body = self.answer
         content = body if isinstance(body, bytes) else json.dumps(body).encode()
-        return httpx.Response(status, content=content, headers={"content-type": "application/json"})
+        headers = {"content-type": "application/json"}
+        if self.location:
+            headers["location"] = self.location
+        return httpx.Response(status, content=content, headers=headers)
 
 
 def client(sandbox: Sandbox, *, signer=local_signer, kid="7", deadline=sp.REQUEST_DEADLINE_SECONDS):
@@ -113,7 +117,7 @@ async def test_a_token_for_one_op_does_not_verify_on_another():
 
 
 async def test_no_redirect_is_followed():
-    sb = Sandbox((302, {}))
+    sb = Sandbox((302, {}), location="https://sandbox.example.test/elsewhere")
     with pytest.raises(sp.SandboxProvisionError) as e:
         await client(sb).key_list(sub=SUB, agent_id=AGENT)
     assert e.value.code == sp.BAD_RESPONSE and len(sb.requests) == 1
@@ -182,6 +186,7 @@ async def test_key_list_and_readiness_and_revoke_and_issuers():
     ("agent", {"result": "created", "agent_id": AGENT, "key": "ak_live_" + "ab" * 32, "key_id": 9, "prefix": "ak_live_ab"}),
     ("agent", {"result": "created", "agent_id": AGENT, "key": KEY, "key_id": 9, "prefix": "ak_test_ff"}),
     ("agent", {"result": "created", "agent_id": AGENT, "key": KEY, "key_id": 9, "prefix": KEY}),
+    ("agent", {"result": "created", "agent_id": AGENT, "key": KEY, "key_id": 9, "prefix": KEY[:21]}),
     # a repeat that carries a key, an unknown result, a bad agent id, a bad key id
     ("agent", {"result": "already_done", "agent_id": AGENT, "key_id": 9, "key": KEY}),
     ("agent", {"result": "made", "agent_id": AGENT, "key_id": 9}),
@@ -282,6 +287,20 @@ async def test_a_failing_signer_sends_nothing():
     with pytest.raises(sp.SandboxProvisionError) as e:
         await client(sb, signer=broken).key_list(sub=SUB, agent_id=AGENT)
     assert e.value.code == sp.SIGNER_UNAVAILABLE and not sb.requests
+
+
+async def test_a_slow_signer_is_cut_off_at_its_deadline():
+    import time as _time
+
+    sb = Sandbox((200, {"keys": []}))
+    cl = sp.SandboxProvisionClient(base_url="https://sandbox.example.test",
+                                   signer=lambda d: _time.sleep(1.0) or local_signer(d), kid="7",
+                                   transport=httpx.MockTransport(sb), sign_deadline=0.2, clock=lambda: NOW)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(sp.SandboxProvisionError) as e:
+        await cl.key_list(sub=SUB, agent_id=AGENT)
+    assert e.value.code == sp.SIGNER_UNAVAILABLE and loop.time() - started < 0.9 and not sb.requests
 
 
 # --- the KMS signer ---------------------------------------------------------------------------------------
