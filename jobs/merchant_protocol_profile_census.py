@@ -147,11 +147,11 @@ and the totals with four more:
 not WordPress, or WordPress with plain permalinks or in a subfolder, so false means "not found here")
 and null when the answer settles nothing (robots, 401/403 from a security plugin, a body that does
 not parse, the deadline). One more answer is false (added 2026-12-11): a 400 from a host that served
-a readable UCP profile at /.well-known/ucp in the same row. The first staging run found 244 of 300
-domains answering so, every one a hosted-platform UCP profile; a WordPress REST index does not answer
-its own root with 400, so these are "not found here" too. A 400 with no readable profile stays null. `wp` is the status or a short code. The three keys never touch `robots`,
-`err` or the stored fact. A domain costs at most 8 requests instead of 6, and the plan line says so.
-Without `--woo` every line is what it was before the option existed.
+a readable UCP profile at /.well-known/ucp in the same row. A WordPress REST index does not answer
+its own root with 400, so these are "not found here" too. A 400 with no readable profile stays null.
+`wp` is the status or a short code. The three keys never touch `robots`, `err` or the stored fact.
+A domain costs at most 8 requests instead of 6, and the plan line says so. Without `--woo` every
+line is what it was before the option existed.
 
 KNOWN LIMITS, deliberately left (review of 2026-11-10):
   * `--from-directory` is the raw content of the two tables, wider than the listed directory (no
