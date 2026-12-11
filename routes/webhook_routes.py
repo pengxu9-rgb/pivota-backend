@@ -36,6 +36,7 @@ from config.settings import settings
 from utils.logger import logger
 from services.dispute_records_service import stripe_dispute_pack_status
 from services.shopify_webhook_ingest import verify_shopify_hmac, ingest_shopify_webhook
+from services import payment_method_names
 from services.shopify_webhook_payload_rule import minimize_webhook_payload
 from services.shopify_commerce_event_ingest import (
     apply_shopify_refund_to_attribution_edges,
@@ -3217,6 +3218,7 @@ async def _process_shopify_webhook_event(
                     )
                     if click_id:
                         amount_cents, order_currency = shopify_order_total_to_cents(data)
+                        _paid_with = payment_method_names.from_shopify_order(data)
                         # mig 230: a cart-link Reap purchase's click is ALSO closed by
                         # Reap, under a different key. The helper claims the click
                         # first-writer-wins for THOSE clicks only, and calls the same
@@ -3232,6 +3234,10 @@ async def _process_shopify_webhook_event(
                             currency=order_currency,
                             converted_at=occurred_at,
                             note_attrs_or_payload=data if isinstance(data, dict) else None,
+                            # What the shopper paid with: the order's gateway names only, mapped to
+                            # a fixed list (never payment_details, which holds card data).
+                            payment_methods=_paid_with[0],
+                            payment_gateways=_paid_with[1],
                             # ADR-009 §D3 seller-mismatch guard: pass the SAME shop
                             # domain this handler authenticated. `got_canon` is the
                             # canonicalized `X-Shopify-Shop-Domain`; in production it
