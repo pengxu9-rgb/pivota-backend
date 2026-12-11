@@ -11,21 +11,31 @@ is moved to now (a read is minutes old at most); every other field is posted as 
 
 The A2A door is stopped by a 1-cent cap AFTER its catalog load (`amount_over_limit`), so reaching that answer is the
 proof the load accepted the variant; every refusal here is decided at the load, before anything opens.
+
+WHO MAY SEND ONE. A read counts only with the gateway's identity token (services/a2a_door_live_proof.py
+`from_gateway`). `create` sends one the way the gateway does, a Google-shaped RS256 token signed by a key made here;
+the REAL verifier (utils/gateway_oidc_auth.py) checks it against that key through its one certs seam, so nothing here
+touches the network and every identity refusal below is the real verifier's.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from db.database import database
 import routes.agent_commerce_reap as reap
 import services.a2a_door_live_proof as door_live
 import services.reap_agentic_purchase as svc
+import utils.gateway_oidc_auth as oidc
 from reap_merchant_item_ref_cases import DOOR, a2a_door, door_mounted  # noqa: F401  (door_mounted is a fixture)
 from reap_selection_prepare_cases import (  # noqa: F401  (prepare_seed_cleanup is an autouse fixture)
     BASE, DOMAIN, PRODUCT, SEED, SKU, VARIANT, body, create_body, error, prepare_seed_cleanup, seed,
@@ -39,6 +49,63 @@ GOLDEN_SHA256 = {
 }
 FLAG = door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV
 STALE = 8  # days: the stored proof has aged out (its limit is 7), the world the door read exists for
+
+# ── the gateway's identity, minted here and checked by the REAL verifier ─────────────────────────────────
+AUDIENCE = "https://backend.example"
+GATEWAY_SA = "sa-gateway@project.example.iam.gserviceaccount.com"
+OTHER_SA = "sa-worker@project.example.iam.gserviceaccount.com"
+KID = "door-live-test-kid"
+IDH = door_live.GATEWAY_IDENTITY_HEADER
+_KEYS = {}
+
+
+def _pem(name):
+    if name not in _KEYS:
+        _KEYS[name] = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = _KEYS[name]
+    private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                           serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    return private, public
+
+
+def mint(*, key="gateway", kid=KID, **claims):
+    """A Google-shaped RS256 identity token; any claim overridden (None drops it)."""
+    from google.auth import crypt
+    from google.auth import jwt as google_jwt
+    now = int(time.time())
+    payload = {"iss": "https://accounts.google.com", "aud": AUDIENCE, "sub": "1", "email": GATEWAY_SA,
+               "email_verified": True, "iat": now - 30, "exp": now + 3600}
+    payload.update(claims)
+    payload = {k: v for k, v in payload.items() if v is not None}
+    signer = crypt.RSASigner.from_string(_pem(key)[0], kid)
+    return google_jwt.encode(signer, payload, header={"kid": kid}).decode()
+
+
+@pytest.fixture(autouse=True)
+def gateway_identity(monkeypatch):
+    """The verifier armed for the gateway's account, its certs served from this process and COUNTED."""
+    fetched = []
+
+    def certs(url):
+        fetched.append(url)
+        return {KID: _pem("gateway")[1]}
+
+    def no_network(*a, **k):  # pragma: no cover - must never run
+        raise AssertionError("the outbound certs transport was used")
+    monkeypatch.setenv(oidc.AUDIENCE_ENV, AUDIENCE)
+    monkeypatch.setenv(oidc.SERVICE_ACCOUNTS_ENV, GATEWAY_SA)
+    monkeypatch.setattr(oidc, "_http_fetch_certs", certs)
+    monkeypatch.setattr(oidc, "_certs_request", no_network, raising=False)
+    oidc._reset_warn_state_for_test()
+    oidc._reset_certs_cache_for_test()
+    yield fetched
+    oidc._reset_warn_state_for_test()
+    oidc._reset_certs_cache_for_test()
+
+
+_GATEWAY = object()
 
 
 def golden(name):
@@ -77,11 +144,27 @@ async def test_the_witness_is_what_prepare_gives_while_the_stored_proof_is_fresh
     assert {k: selection[k] for k in await witness(client)} == await witness(client)
 
 
-async def create(client, monkeypatch, *, door_read=None, key="door-live", by="variant_id"):
+async def create(client, monkeypatch, *, door_read=None, key="door-live", by="variant_id", identity=_GATEWAY,
+                 headers=None, cap="USD:1"):
+    """The A2A create as the gateway sends it: a read goes WITH the gateway's identity token unless `identity` says
+    otherwise (None: no token; a string: that header value)."""
+    from services.payment_orchestration import router as rail_router
+
     request = create_body(await witness(client), key, by=by)
+    sent = dict(headers or {})
     if door_read is not None:
         request["door_read"] = door_read
-    return await a2a_door(client, monkeypatch, request)
+        if identity is _GATEWAY:
+            sent[IDH] = mint()
+        elif identity is not None:
+            sent[IDH] = identity
+    # a2a_door's own setup (reap_merchant_item_ref_cases.py), with headers.
+    monkeypatch.setenv("PAYMENT_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LEDGER_ENABLED", "1")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, cap)
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **kwargs: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail"))
+    return await client.post(DOOR, json=request, headers=sent)
 
 
 def test_the_fixtures_are_the_gateways_bytes():
@@ -231,9 +314,21 @@ async def test_on_a_seed_page_naming_no_product_cannot_bind_the_read(client, mon
     await seed(monkeypatch, proof_age_days=STALE)
     await database.execute("UPDATE external_product_seeds SET destination_url = :u WHERE id = :id",
                            {"u": f"https://{DOMAIN}/pages/lip-ink", "id": SEED})
+    refusals = []
+    real_prove = door_live.prove
+
+    def spy(*a, **k):
+        try:
+            return real_prove(*a, **k)
+        except svc.PurchaseRefused as exc:
+            refusals.append(exc.args)
+            raise
+    monkeypatch.setattr(door_live, "prove", spy)
     r = await create(client, monkeypatch, door_read=found())
-    assert error(r) in {"row_variant_unverified", "row_not_found"}, r.text
-    assert error(r) != "amount_over_limit"
+    assert error(r) == "row_variant_unverified", r.text
+    # It is the HANDLE check that refused (the seed names no product), not an earlier one.
+    assert len(refusals) == 1 and "another product" in " ".join(map(str, refusals[0])), refusals
+    assert door_live.seed_product_handle({"destination_url": f"https://{DOMAIN}/pages/lip-ink"}) is None
 
 
 async def test_on_a_create_that_names_no_variant_id_reads_no_door(client, monkeypatch, door_mounted):
@@ -275,6 +370,223 @@ async def test_a_door_read_is_not_part_of_the_idempotency_fingerprint(client, mo
             request["door_read"] = read
         await a2a_door(client, monkeypatch, request)
     assert len(seen) == 4 and len(set(seen)) == 1
+
+
+# ── the windows, pinned ──────────────────────────────────────────────────────────────────────────────────
+
+def test_the_read_windows_are_five_minutes_old_and_one_minute_ahead():
+    assert door_live.DOOR_READ_MAX_AGE_S == 300
+    assert door_live.DOOR_READ_FUTURE_SKEW_S == 60
+
+
+@pytest.mark.parametrize("seconds,ok", [(-290, True), (-310, False), (50, True), (70, False)],
+                         ids=["290s-old", "310s-old", "50s-ahead", "70s-ahead"])
+async def test_on_the_read_windows_at_their_edges(client, monkeypatch, door_mounted, seconds, ok):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, door_read=found(read_at=_at(timedelta(seconds=seconds))), key=f"edge-{seconds}")
+    assert error(r) == ("amount_over_limit" if ok else "row_variant_unverified"), r.text
+
+
+# ── past the cap: the purchase a door read opens ─────────────────────────────────────────────────────────
+
+async def _ledgers_ready():
+    """The purchase tables a create past the cap writes (the SQLite harness has them; a bare PG database may not)."""
+    from db.a2a_rail_ledger import ensure_a2a_rail_schema
+    from db.agent_purchase_ledger import ensure_agent_purchase_schema
+    await ensure_agent_purchase_schema()
+    await ensure_a2a_rail_schema()
+
+
+async def _title_the_stored_proof(title, variant=VARIANT):
+    raw = await database.fetch_val("SELECT seed_data FROM external_product_seeds WHERE id = :id", {"id": SEED})
+    data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    data["snapshot"]["shopify_cart_proof"].update({"variant_title": title, "variant_id": variant})
+    await database.execute("UPDATE external_product_seeds SET seed_data = :d WHERE id = :id",
+                           {"d": json.dumps(data), "id": SEED})
+    await _ledgers_ready()
+
+
+async def test_on_a_door_read_opens_the_purchase_with_its_cart_link_and_the_stored_title(client, monkeypatch,
+                                                                                          door_mounted):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    await _title_the_stored_proof("07 Zq Shade")
+    r = await create(client, monkeypatch, door_read=found(), key="past-cap", cap="USD:100000")
+    assert r.status_code in (200, 201, 202), r.text
+    body = r.json()
+    assert body.get("variant_title") == "07 Zq Shade", body
+    row = await database.fetch_one(
+        "SELECT checkout_url FROM a2a_rail_purchases ORDER BY created_at DESC LIMIT 1")
+    assert row is not None and f"{VARIANT}:1" in str(row["checkout_url"]) and DOMAIN in str(row["checkout_url"]), row
+
+
+async def test_on_a_stored_title_for_another_variant_is_not_shown(client, monkeypatch, door_mounted):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    await _title_the_stored_proof("09 Other Shade", variant="40000000000999")
+    r = await create(client, monkeypatch, door_read=found(), key="past-cap-other", cap="USD:100000")
+    assert r.status_code in (200, 201, 202), r.text
+    assert r.json().get("variant_title") is None, r.json()
+
+
+def test_the_stored_title_is_display_text_for_the_same_variant_only():
+    data = {"snapshot": {"shopify_cart_proof": {"variant_id": VARIANT, "variant_title": " 07\u202e Ink "}}}
+    assert door_live.stored_variant_title(data, VARIANT) == "07 Ink"
+    assert door_live.stored_variant_title(data, int(VARIANT)) == "07 Ink"
+    assert door_live.stored_variant_title(data, "40000000000999") is None
+    assert door_live.stored_variant_title(data, None) is None
+    assert door_live.stored_variant_title({}, VARIANT) is None
+    assert door_live.stored_variant_title("not a mapping", VARIANT) is None
+
+
+# ── who may send a read: only the gateway ────────────────────────────────────────────────────────────────
+# Any agent holding a key can post to this route. Without the gateway's identity a read is IGNORED, never refused:
+# the stored proof decides exactly as if none had been sent, so a forged fresh `found` cannot stand in for a stale
+# proof, and a forged negative cannot block a good one either.
+
+async def test_identity_a_forged_found_read_without_the_gateway_token_buys_nothing(client, monkeypatch, door_mounted,
+                                                                                  gateway_identity):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    called = []
+    monkeypatch.setattr(door_live, "prove", lambda *a, **k: called.append(1))
+    r = await create(client, monkeypatch, door_read=found(), identity=None, key="forged-none")
+    assert error(r) == "row_variant_unverified", r.text
+    assert called == []
+    assert gateway_identity == []  # no token: nothing verified, nothing fetched
+
+
+async def test_identity_a_forged_negative_without_the_gateway_token_blocks_nothing(client, monkeypatch, door_mounted):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch)
+    r = await create(client, monkeypatch, door_read=golden("not_found.json"), identity=None)
+    assert error(r) == "amount_over_limit", r.text
+
+
+def _bad_tokens():
+    now = int(time.time())
+    return {
+        "other-service-account": lambda: mint(email=OTHER_SA),
+        "other-audience": lambda: mint(aud="https://elsewhere.example"),
+        "audience-trailing-slash": lambda: mint(aud=AUDIENCE + "/"),
+        "other-issuer": lambda: mint(iss="https://issuer.example"),
+        "email-unverified": lambda: mint(email_verified=False),
+        "email-verified-truthy": lambda: mint(email_verified="true"),
+        "no-email": lambda: mint(email=None),
+        "expired": lambda: mint(iat=now - 7200, exp=now - 3600),
+        "not-yet-valid": lambda: mint(iat=now + 3600, exp=now + 7200),
+        "other-signing-key": lambda: mint(key="stranger"),
+        "unknown-kid": lambda: mint(kid="other-kid"),
+        "garbage": lambda: "not.a.token",
+        "empty": lambda: " ",
+        "oversized": lambda: "a" * 9000,
+    }
+
+
+@pytest.mark.parametrize("bad", list(_bad_tokens()))
+async def test_identity_a_token_that_is_not_the_gateways_is_no_identity(client, monkeypatch, door_mounted, bad):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, door_read=found(), identity=_bad_tokens()[bad](), key=f"bad-{bad}")
+    assert error(r) == "row_variant_unverified", r.text
+
+
+async def test_identity_the_gateway_token_anywhere_but_its_own_header_is_no_identity(client, monkeypatch, door_mounted):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    for i, header in enumerate(["Authorization", "X-Pivota-Gateway", "X-Gateway-Identity"]):
+        value = f"Bearer {mint()}" if header == "Authorization" else mint()
+        r = await create(client, monkeypatch, door_read=found(), identity=None, headers={header: value},
+                         key=f"elsewhere-{i}")
+        assert error(r) == "row_variant_unverified", r.text
+
+
+@pytest.mark.parametrize("unset", [oidc.AUDIENCE_ENV, oidc.SERVICE_ACCOUNTS_ENV, "both"])
+async def test_identity_with_the_verifier_unconfigured_no_token_counts(client, monkeypatch, door_mounted, unset,
+                                                                       gateway_identity):
+    monkeypatch.setenv(FLAG, "1")
+    for env in ([oidc.AUDIENCE_ENV, oidc.SERVICE_ACCOUNTS_ENV] if unset == "both" else [unset]):
+        monkeypatch.delenv(env, raising=False)
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, door_read=found())
+    assert error(r) == "row_variant_unverified", r.text
+    assert gateway_identity == []
+
+
+async def test_identity_the_gateway_token_is_what_lets_the_read_count(client, monkeypatch, door_mounted,
+                                                                      gateway_identity):
+    """The control for every case above: the same read, the same stale proof, the real token: it buys."""
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, door_read=found())
+    assert error(r) == "amount_over_limit", r.text
+    assert len(gateway_identity) == 1  # one certs read, served here
+
+
+async def test_identity_is_asked_only_for_a_read_that_could_count(client, monkeypatch, door_mounted):
+    """An anonymous caller must not be able to make us verify (and fetch certs): off, no read, or no variant -- the
+    token is never looked at."""
+    asked = []
+
+    async def spy(headers):
+        asked.append(1)
+        return True
+    monkeypatch.setattr(door_live, "from_gateway", spy)
+    await seed(monkeypatch)
+    monkeypatch.delenv(FLAG, raising=False)
+    await create(client, monkeypatch, door_read=found(), key="ask-off")
+    monkeypatch.setenv(FLAG, "1")
+    await create(client, monkeypatch, headers={IDH: mint()}, key="ask-no-read")
+    await create(client, monkeypatch, door_read=found(), by="variant_key", key="ask-no-variant")
+    assert asked == []
+    await create(client, monkeypatch, door_read=found(), key="ask-yes")
+    assert asked == [1]
+
+
+async def test_identity_a_verifier_that_hangs_or_breaks_ignores_the_read(client, monkeypatch, door_mounted):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    monkeypatch.setattr(oidc, "VERIFY_TIMEOUT_SECONDS", 0.05)
+
+    def slow(token):
+        time.sleep(0.5)
+        return {"role": oidc.GATEWAY_IDENTITY_ROLE}
+    monkeypatch.setattr(oidc, "verify_gateway_identity", slow)
+    r = await create(client, monkeypatch, door_read=found(), key="hang")
+    assert error(r) == "row_variant_unverified", r.text
+
+    def broken(token):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(oidc, "verify_gateway_identity", broken)
+    r = await create(client, monkeypatch, door_read=found(), key="broken")
+    assert error(r) == "row_variant_unverified", r.text
+
+
+async def test_identity_the_token_is_never_logged(client, monkeypatch, door_mounted, caplog):
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    caplog.set_level(logging.DEBUG)
+    good, bad = mint(), mint(email=OTHER_SA)
+    await create(client, monkeypatch, door_read=found(), key="log-good", identity=good)
+    await create(client, monkeypatch, door_read=found(), key="log-bad", identity=bad)
+    text = caplog.text
+    for token in (good, bad):
+        for part in token.split("."):
+            assert part not in text
+    assert "a2a door_read ignored" in text
+
+
+@pytest.mark.parametrize("headers,want", [
+    ({}, False), ({IDH: ""}, False), ({IDH: "  "}, False), (None, False), (object(), False),
+], ids=["none", "empty", "blank", "null-bag", "unreadable-bag"])
+async def test_from_gateway_never_raises_and_says_no(headers, want):
+    assert await door_live.from_gateway(headers) is want
+
+
+async def test_from_gateway_says_yes_only_for_the_gateways_token():
+    assert await door_live.from_gateway({IDH: mint()}) is True
+    assert await door_live.from_gateway({IDH: mint(email=OTHER_SA)}) is False
 
 
 # ── the rule itself, without a route ─────────────────────────────────────────────────────────────────────

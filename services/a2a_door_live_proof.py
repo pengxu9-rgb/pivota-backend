@@ -27,9 +27,20 @@ THE RULE, when on and a `door_read` is present (the gateway sends one only when 
     price (checked by the caller after pricing: else `row_price_stale`; never repriced).
   * NO `door_read` (the store said nothing: no door, a 429, a timeout...): this module is not asked, and the stored
     7-day proof decides, as before.
+
+WHO MAY SEND ONE. Only the gateway. The create route authenticates the AGENT (its API key) and the buyer (their
+token), and the gateway forwards the partner agent's own key, so any agent holding a key could otherwise post its own
+`door_read` and a forged fresh `found` would stand in for a stale proof. A `door_read` is therefore read only when the
+request also carries the gateway's Google-signed Cloud Run identity token in `GATEWAY_IDENTITY_HEADER`, verified by
+utils/gateway_oidc_auth.py `verify_gateway_identity` (the same audience and service-account allow-list as the ops
+route; both envs unset = nothing verifies). A `door_read` without a verified identity is IGNORED -- never parsed,
+never an error, the stored proof decides exactly as if none had been sent -- so a forged read buys nothing and a
+gateway whose token failed loses only the live read.
 """
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
 import unicodedata
@@ -37,9 +48,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, NamedTuple, Optional
 from urllib.parse import unquote
 
+from starlette.concurrency import run_in_threadpool
+
 from services import reap_agentic_purchase as svc
 from services.curated_brand_feed import _same_storefront_host
 from services.shopify_variant_identity import product_js_url
+from utils import gateway_oidc_auth
+
+logger = logging.getLogger(__name__)
 
 A2A_DOOR_LIVE_PROOF_ENABLED_ENV = "A2A_DOOR_LIVE_PROOF_ENABLED"
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
@@ -64,6 +80,38 @@ _JS_HANDLE = re.compile(r"/products/([^/]+)\.js$")
 def enabled() -> bool:
     """Is the door_live proof on? Read now; default OFF."""
     return (os.getenv(A2A_DOOR_LIVE_PROOF_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+#: The header carrying the gateway's own identity token (NOT `Authorization`: there the agent's API key may ride).
+GATEWAY_IDENTITY_HEADER = "X-Pivota-Gateway-Identity"
+
+
+async def from_gateway(headers: Any) -> bool:
+    """True only when `headers` carry a gateway identity token that verifies. Never raises; any failure is False.
+
+    The verification is synchronous and may fetch Google's certificates, so it runs in a threadpool under the ops
+    route's own ceiling. The token is never logged; a refusal logs a short code only."""
+    token = ""
+    try:
+        token = str(headers.get(GATEWAY_IDENTITY_HEADER) or "").strip()
+    except Exception:  # noqa: BLE001 - a header bag we cannot read is no identity
+        token = ""
+    if not token:
+        logger.warning("a2a door_read ignored: no_gateway_identity")
+        return False
+    if not gateway_oidc_auth.gateway_identity_enabled():
+        logger.warning("a2a door_read ignored: gateway_identity_unconfigured")
+        return False
+    try:
+        await asyncio.wait_for(run_in_threadpool(gateway_oidc_auth.verify_gateway_identity, token),
+                               timeout=gateway_oidc_auth.VERIFY_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("a2a door_read ignored: gateway_identity_timeout")
+        return False
+    except Exception as exc:  # noqa: BLE001 - FAIL CLOSED: a bug here must ignore the read, never admit it
+        logger.warning("a2a door_read ignored: gateway_identity_%s", getattr(exc, "code", "refused"))
+        return False
+    return True
 
 
 class DoorLiveProof(NamedTuple):
@@ -103,6 +151,17 @@ def seed_product_handle(seed: Mapping[str, Any]) -> Optional[str]:
     js = product_js_url(str(url)) if url else None
     m = _JS_HANDLE.search(js or "")
     return normalize_handle(m.group(1)) if m else None
+
+
+def stored_variant_title(seed_data: Any, variant_id: Any) -> Optional[str]:
+    """DISPLAY ONLY: the stored proof's title for the variant a door read proved, when that proof names the SAME
+    variant (fresh or not: a title is not a proof). Otherwise None, as for any untitled variant."""
+    from services.shopify_variant_identity import _cart_proof, clean_variant_title
+
+    proof = _cart_proof(seed_data) or {}
+    if variant_id is None or str(proof.get("variant_id") or "") != str(variant_id):
+        return None
+    return clean_variant_title(proof.get("variant_title"))
 
 
 def _refuse(reason: str) -> svc.PurchaseRefused:

@@ -2153,7 +2153,8 @@ async def _load_cart_link_item(
                 door_read, merchant_host=merchant_domain, seed=seed, seed_host=seed_host, variant_id=sku_variant,
                 market_country=market_country, market_currency=_cart_market_currency(market_country, market_currency),
             )
-            proven = ProvenCartVariant(door_proof.variant_id, door_live_proof.CART_PROOF_SCOPE_DOOR_LIVE, None)
+            proven = ProvenCartVariant(door_proof.variant_id, door_live_proof.CART_PROOF_SCOPE_DOOR_LIVE,
+                                       door_live_proof.stored_variant_title(seed_data, door_proof.variant_id))
         else:
             # Sole-variant proof, or a named-variant proof (a multi-variant product whose seed names
             # ONE variant) -- which also requires the catalog's chosen variant to be that one.
