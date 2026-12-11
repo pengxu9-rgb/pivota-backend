@@ -686,7 +686,11 @@ jobs:
           # 37 OVER -- tripped on the push run with every test PASSING, so the deploy gate refused 321a999c9.
           # Re-floated within the printed window (6,094..6,703) at the same ~97%: 6,500, ~203 of deletion
           # headroom, cap 7,150.
-          SUBTREES = {'tests.services': 6500, 'readiness.tests': 120}
+          # tests.services: 7,158 executed on 2026-12-11 at 77738b4c2 (#3078) against the 6,500 floor (cap 7,150),
+          # 8 OVER -- tripped on the push run with every test PASSING, so the deploy gate refused 77738b4c2.
+          # Re-floated within the printed window (6,508..7,158) at the same ~97%: 6,943, ~215 of deletion
+          # headroom, cap 7,637.
+          SUBTREES = {'tests.services': 6943, 'readiness.tests': 120}
           try:
               root = ET.parse('sweep.xml').getroot()
           except Exception as e:

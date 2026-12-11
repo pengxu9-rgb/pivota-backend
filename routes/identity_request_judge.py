@@ -300,7 +300,8 @@ async def judge(request: Request, started: float = Depends(_started_at),
     run = {**run, "platform_lookup": lookup}
     stages = {"parse_ms": int(round((parsed - started) * 1000)),
               "platform_lookup_ms": int(round((looked_up - parsed) * 1000)), **run["stages_ms"]}
-    rj.log_call(request_id=body.request_id, mode_=mode, run=run, models=judge_.models, stages_ms=stages)
+    rj.log_call(request_id=body.request_id, mode_=mode, run=run, models=judge_.models, stages_ms=stages,
+                thinking=getattr(judge_, "thinking", None))
     return {
         "judge_version": rj.JUDGE_VERSION,
         "models": dict(judge_.models),
@@ -309,4 +310,5 @@ async def judge(request: Request, started: float = Depends(_started_at),
         "deadline_hit": run["deadline_hit"],
         "results": run["results"],
         **({"rules_first": run["rules_first"]} if "rules_first" in run else {}),
+        **({"grounding_floor": run["grounding_floor"]} if "grounding_floor" in run else {}),
     }

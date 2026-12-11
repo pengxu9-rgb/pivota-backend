@@ -54,6 +54,12 @@ judge's own (services/identity_live_judge), unchanged:
      reads no image, so every `confirmed` from lj.judge is capped here at `likely` with reason
      `unknown:image` (and `likely` gains the same reason). Until an image gate exists, nothing is
      confirmed on the request path. The offline judge's combine is unchanged.
+  5. THE GROUNDING FLOOR (IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR, read per call: off by default and for any
+     unknown value, shadow, on; design reports/grounding_floor_design_2026_12_10.md). After the cap, an agent
+     `likely` whose reasons carry `unknown:line` (the line is not a grounded agree) is `not_shown` with
+     `floor:ungrounded` (on), or stays `likely` with `floor:would_drop` (shadow); its unknown:* reasons are kept.
+     Line only. Pairs rules-first settled and every not_shown are untouched. Off adds nothing; shadow and on add a
+     `grounding_floor` summary (codes and counts only) to the answer and the log line.
 
 The whole call is bounded by an ABSOLUTE deadline: the route takes it at handler entry (before the
 caller's key is checked), so auth and parsing count against it, and keeps DEADLINE_MARGIN_MS of the
@@ -96,6 +102,7 @@ import json
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import unicodedata
@@ -111,6 +118,33 @@ from services.llm_fence import MAX_FENCED_CHARS, PRODUCT_DATA_FENCE
 
 logger = logging.getLogger(__name__)
 
+
+class _StdoutLine(logging.Formatter):
+    """The call line (INFO, already one JSON object) as it is, so Cloud Run reads it as a structured entry; any
+    other record as one JSON object with its severity, so a warning keeps its level on stdout."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        if record.levelno == logging.INFO and msg.startswith("{"):
+            return msg
+        return json.dumps({"severity": record.levelname, "message": msg}, separators=(",", ":"))
+
+
+def _install_stdout_handler() -> None:
+    """The call line is INFO, and nothing in the server gives this module a handler or the root logger a level
+    below WARNING: without its own handler every call line was dropped (12-10). Once per logger. Records still
+    propagate (tests read them there); the root has no handler in the server, so nothing is written twice."""
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+    if not any(getattr(h, "_request_judge_stdout", False) for h in logger.handlers):
+        h = logging.StreamHandler(sys.stdout)
+        h._request_judge_stdout = True  # type: ignore[attr-defined]
+        h.setFormatter(_StdoutLine())
+        logger.addHandler(h)
+
+
+_install_stdout_handler()
+
 MODE_ENV = "IDENTITY_REQUEST_JUDGE"
 MODES = ("off", "shadow", "on")
 LANE_INTAKE_ENV = "IDENTITY_LANE_INTAKE"
@@ -120,6 +154,8 @@ CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_CONCURRENCY"
 PROCESS_CONCURRENCY_ENV = "IDENTITY_REQUEST_JUDGE_PROCESS_CONCURRENCY"
 CALL_BUDGET_ENV = "IDENTITY_REQUEST_JUDGE_MAX_CALLS_PER_MIN"
 MAX_DEADLINE_ENV = "IDENTITY_REQUEST_JUDGE_MAX_DEADLINE_MS"
+MATCHER_THINKING_ENV = "IDENTITY_REQUEST_JUDGE_MATCHER_THINKING"
+SCEPTIC_THINKING_ENV = "IDENTITY_REQUEST_JUDGE_SCEPTIC_THINKING"
 #: `on` serves only once the write-back (ADR-032 Am1 item 7) and the M11 fix-first items (item 8)
 #: exist. Until then `on` behaves as shadow, with one warning per process.
 REQUEST_JUDGE_ON_PERMITTED = False
@@ -133,6 +169,7 @@ MAX_PROCESS_CONCURRENCY = 64
 DEFAULT_CALLS_PER_MIN = 120
 MAX_CALLS_PER_MIN = 2000
 CALLS_PER_PAIR = 2  # the matcher and the sceptic
+ROLES = lj.ROLES  # the matcher and the sceptic, in the order run() asks them
 MAX_CANDIDATES = 8
 MAX_DEADLINE_MS = 2500  # the server's cap on the client's deadline_ms, unless MAX_DEADLINE_ENV sets another
 MAX_DEADLINE_CEILING_MS = 15000  # MAX_DEADLINE_ENV can never raise the cap past this
@@ -149,6 +186,18 @@ REASON_NO_IMAGE_GATE = "unknown:image"
 REASON_BUDGET = "budget"
 REASON_PROMPT_TOO_LONG = "prompt_too_long"
 REASON_PARTNER_TRUNCATED = "partner_text_truncated"
+#: THE GROUNDING FLOOR (design reports/grounding_floor_design_2026_12_10.md, owner's go 2026-12-10, dark): on this path
+#: an agent `likely` stands only when the line is grounded agree, i.e. its reasons carry no `unknown:line` (lj.combine
+#: writes that token exactly when a role's line answer is not a grounded agree: an agent left it unknown, or _ground
+#: read the title cores below LINE_OVERLAP_MIN). Line only: brand cannot count (Shopify UCP store products name no
+#: brand, and the negatives share the brand by construction); size, shade, form, price and image are not identity.
+#: Agent verdicts only: rules-first settled pairs never reach the agents, and every not_shown is left as it is.
+#: lj.combine and the offline scores are unchanged: the floor is a request-path policy, beside the no-image cap.
+GROUNDING_FLOOR_ENV = "IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR"
+GROUNDING_FLOOR_MODES = ("off", "shadow", "on")
+REASON_UNKNOWN_LINE = "unknown:line"
+REASON_FLOOR_UNGROUNDED = "floor:ungrounded"  # on: the likely the floor turned into not_shown
+REASON_FLOOR_WOULD_DROP = "floor:would_drop"  # shadow: the likely stands, and says the floor would drop it
 VERDICTS = ("confirmed", "likely", "not_shown")
 #: The partner's own listing: it reaches a model vendor as product text only, and only as the anchor.
 PARTNER_SOURCE = "partner_input"
@@ -234,6 +283,29 @@ def check_models(matcher_model: str, sceptic_model: str) -> None:
             raise JudgeMisconfigured(f"not a Gemini model id: {m!r}")
     if matcher_model == sceptic_model:
         raise JudgeMisconfigured("the matcher and the sceptic must be two different models")
+
+
+_thinking_env_warned: Dict[str, bool] = {}
+
+
+def _thinking(name: str) -> str:
+    raw = str(os.getenv(name) or "").strip()
+    if not raw:
+        return jg.DEFAULT_THINKING
+    v = raw.upper()
+    if v in jg.THINKING_LEVELS:
+        return v
+    if not _thinking_env_warned.get(name):
+        _thinking_env_warned[name] = True
+        logger.warning(f"{LOG_EVENT}: {name} is not one of {'/'.join(jg.THINKING_LEVELS)}; using {jg.DEFAULT_THINKING}")
+    return jg.DEFAULT_THINKING
+
+
+def request_thinking() -> Tuple[str, str]:
+    """(matcher, sceptic) thinking levels: IDENTITY_REQUEST_JUDGE_MATCHER_THINKING / _SCEPTIC_THINKING, read when the
+    judge is built. Unset or empty is jg.DEFAULT_THINKING (MEDIUM); any value not in jg.THINKING_LEVELS (case
+    ignored) is the default too, with one warning per variable."""
+    return _thinking(MATCHER_THINKING_ENV), _thinking(SCEPTIC_THINKING_ENV)
 
 
 def request_models() -> Tuple[str, str]:
@@ -880,6 +952,25 @@ def reason_token(reason: str) -> str:
     return ":".join(reason.split(":")[:2]) if ":dropped:" in reason else reason
 
 
+def grounding_floor_mode() -> str:
+    """IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR, read per call: off (default, and for any unknown value), shadow, on."""
+    v = str(os.getenv(GROUNDING_FLOOR_ENV) or "").strip().lower()
+    return v if v in GROUNDING_FLOOR_MODES else "off"
+
+
+def grounding_floor(mode_: str, verdict: str, reasons: Sequence[str]) -> Tuple[str, List[str], Optional[str]]:
+    """(verdict, reasons, outcome) for one AGENT verdict, after the no-image cap. outcome: None when the floor did not
+    look (off, or not likely), "kept" (the line is grounded), "would_drop" (shadow) or "dropped" (on). A dropped pair
+    keeps its unknown:* reasons, so the cause stays readable; the reasons stay sorted (floor: sorts before unknown:)."""
+    if mode_ not in ("shadow", "on") or verdict != "likely":
+        return verdict, list(reasons), None
+    if REASON_UNKNOWN_LINE not in reasons:
+        return verdict, list(reasons), "kept"
+    if mode_ == "shadow":
+        return verdict, sorted(set(reasons) | {REASON_FLOOR_WOULD_DROP}), "would_drop"
+    return "not_shown", sorted(set(reasons) | {REASON_FLOOR_UNGROUNDED}), "dropped"
+
+
 def cap_without_image_gate(verdict: str, reasons: Sequence[str]) -> Tuple[str, List[str]]:
     """No image is read on the request path (Amendment 1 items 1 and 2): confirmed becomes likely,
     and a likely verdict says the image is unknown too."""
@@ -907,13 +998,15 @@ class RequestJudge:
 
     def __init__(self, matcher: AsyncAgent, sceptic: AsyncAgent, *, matcher_model: str, sceptic_model: str,
                  max_concurrency: int = DEFAULT_CONCURRENCY, clock: Callable[[], float] = time.monotonic,
-                 budget: Optional["CallBudget"] = None):
+                 budget: Optional["CallBudget"] = None, thinking: Optional[Mapping[str, str]] = None):
         check_models(matcher_model, sceptic_model)
         self.budget = budget  # None: the server's per-process budget (call_budget())
         if not isinstance(max_concurrency, int) or max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
         self.matcher, self.sceptic = matcher, sceptic
         self.models = {"matcher": matcher_model, "sceptic": sceptic_model}
+        # for the log line only: what the agents were built with (from_env), else what the caller says
+        self.thinking = dict(thinking) if thinking is not None else {r: jg.DEFAULT_THINKING for r in ROLES}
         self.prompt_versions = dict(lj.PROMPT_VERSIONS)
         self.max_concurrency = max_concurrency
         self._clock = clock
@@ -926,19 +1019,32 @@ class RequestJudge:
         m_env, s_env = request_models()
         m, s = matcher_model or m_env, sceptic_model or s_env
         check_models(m, s)
+        m_think, s_think = request_thinking()
         kw = {"post": post} if post else {}
-        return cls(AsyncGeminiAgent("matcher", m, **kw), AsyncGeminiAgent("sceptic", s, **kw),
+        return cls(AsyncGeminiAgent("matcher", m, thinking=m_think, **kw),
+                   AsyncGeminiAgent("sceptic", s, thinking=s_think, **kw),
                    matcher_model=m, sceptic_model=s,
                    max_concurrency=max_concurrency if max_concurrency is not None else concurrency(),
-                   budget=budget)
+                   budget=budget, thinking={"matcher": m_think, "sceptic": s_think})
 
     async def _ask(self, agent: AsyncAgent, view: Mapping[str, Any], deadline: float,
-                   on_post: Callable[[], None]):
-        """One agent call (its slot is held by the pair, see run)."""
+                   on_post: Callable[[], None], timing: Optional[Callable[[str, float], None]] = None):
+        """One agent call (its slot is held by the pair, see run). `timing(outcome, seconds)` is told how the call
+        ended, also when it is cancelled at the deadline: ok, timeout (AgentTimeout), error, or cancelled."""
+        t0, outcome = self._clock(), "cancelled"
         try:
-            return await agent(view, deadline=deadline, on_post=on_post), None
-        except Exception as exc:  # an agent error: the pair is not shown
+            answer = await agent(view, deadline=deadline, on_post=on_post)
+            outcome = "ok"
+            return answer, None
+        except AgentTimeout as exc:
+            outcome = "timeout"
             return None, exc
+        except Exception as exc:  # an agent error: the pair is not shown
+            outcome = "error"
+            return None, exc
+        finally:
+            if timing is not None:
+                timing(outcome, self._clock() - t0)
 
     async def run(self, views: Sequence[Mapping[str, Any]], *, deadline_ms: Optional[int] = None,
                   deadline: Optional[float] = None) -> Dict[str, Any]:
@@ -958,6 +1064,8 @@ class RequestJudge:
         fields: List[Dict[str, str]] = [{} for _ in views]
         partner = [isinstance(v, Mapping) and is_partner_anchor(v) for v in views]
         rf_mode = rf.mode()  # RULES FIRST (identity_rules_first): off unless set, read per call
+        floor_mode = grounding_floor_mode()  # THE GROUNDING FLOOR: off unless set, read per call
+        floored: Dict[int, str] = {}  # pair -> the floor's outcome, for the agent likely verdicts it looked at
         settled: Dict[int, str] = {}
         settled_why: Dict[int, Dict[str, bool]] = {}
         unclear: List[int] = []
@@ -965,9 +1073,13 @@ class RequestJudge:
         truncated = [bool(p) and isinstance(v.get("a"), Mapping) and partner_text_truncated(v["a"])
                      for p, v in zip(partner, views)]
         calls = [0]
+        role_calls: Dict[str, List[Tuple[str, float]]] = {r: [] for r in ROLES}
 
         def posted() -> None:
             calls[0] += 1
+
+        def timing_of(role: str) -> Callable[[str, float], None]:
+            return lambda outcome, seconds: role_calls[role].append((outcome, seconds))
 
         def finish(i: int, verdict: str, reasons: Sequence[str]) -> None:
             results[i] = {"index": i, "verdict": verdict, "reasons": [reason_token(r) for r in reasons],
@@ -1035,8 +1147,8 @@ class RequestJudge:
                         finish(i, "not_shown", [REASON_BUDGET])
                         return
                     (m, m_err), (s, s_err) = await asyncio.gather(
-                        self._ask(self.matcher, mview, deadline, posted),
-                        self._ask(self.sceptic, mview, deadline, posted))
+                        self._ask(self.matcher, mview, deadline, posted, timing_of("matcher")),
+                        self._ask(self.sceptic, mview, deadline, posted, timing_of("sceptic")))
                 finally:
                     pool.release(need)
             if isinstance(m_err, AgentTimeout) or isinstance(s_err, AgentTimeout):
@@ -1048,6 +1160,9 @@ class RequestJudge:
             if truncated[i]:  # the model read less than the rules did: likely at most
                 verdict = "not_shown" if verdict == "not_shown" else "likely"
                 reasons = sorted(set(reasons) | {REASON_PARTNER_TRUNCATED})
+            verdict, reasons, outcome = grounding_floor(floor_mode, verdict, reasons)
+            if outcome is not None:
+                floored[i] = outcome
             finish(i, verdict, reasons)
 
         tasks = {i: asyncio.create_task(one(i)) for i in to_agents}
@@ -1097,11 +1212,24 @@ class RequestJudge:
                     said[v] = said.get(v, 0) + 1
                 summary["agents_on_settled"] = said
             extra["rules_first"] = summary
+        if floor_mode != "off":
+            # codes and counts only. The cause of a drop is the normaliser's own line reading (fields.line): unknown =
+            # the title cores share under LINE_OVERLAP_MIN of their words; agree = the text grounds it, an agent did not
+            hit = [i for i, o in floored.items() if o in ("would_drop", "dropped")]
+            extra["grounding_floor"] = {
+                "mode": floor_mode,
+                "checked": len(floored),
+                "would_drop": sum(1 for o in floored.values() if o == "would_drop"),
+                "dropped": sum(1 for o in floored.values() if o == "dropped"),
+                "cause_text": sum(1 for i in hit if fields[i].get("line") == "unknown"),
+                "cause_agent": sum(1 for i in hit if fields[i].get("line") == "agree"),
+            }
         return {
             **extra,
             "results": results,
             "deadline_hit": bool(pending) or bool(timed_out),
             "calls": calls[0],
+            "roles": {r: role_summary(role_calls[r]) for r in ROLES},
             "partner_anchor_pairs": sum(partner),
             "by_view_version": {VIEW_VERSION: len(views) - sum(partner), PARTNER_VIEW_VERSION: sum(partner)},
             "stages_ms": {"rules_ms": int(round((rules_done - start) * 1000)),
@@ -1112,8 +1240,28 @@ class RequestJudge:
 
 # --- the log line and latency summaries -------------------------------------------------------
 
+ROLE_OUTCOMES = ("ok", "timeout", "error", "cancelled")
+
+
+def _ms_at(sorted_ms: Sequence[int], q: float) -> Optional[int]:
+    """The nearest-rank q-quantile of sorted whole ms, or None when there are none."""
+    if not sorted_ms:
+        return None
+    return sorted_ms[min(len(sorted_ms) - 1, max(0, math.ceil(q * len(sorted_ms)) - 1))]
+
+
+def role_summary(ended: Sequence[Tuple[str, float]]) -> Dict[str, Any]:
+    """One role's calls in one request, counts and whole ms only: how many ended each way, and p50 / p90 / max of the
+    time every call took (a timed-out or cancelled call counts the time it ran)."""
+    ms = sorted(int(round(max(0.0, sec) * 1000)) for _, sec in ended)
+    out: Dict[str, Any] = {"calls": len(ended)}
+    for o in ROLE_OUTCOMES:
+        out[o] = sum(1 for k, _ in ended if k == o)
+    out.update({"ms_p50": _ms_at(ms, 0.5), "ms_p90": _ms_at(ms, 0.9), "ms_max": ms[-1] if ms else None})
+    return out
+
 def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Mapping[str, str],
-             stages_ms: Mapping[str, int]) -> Dict[str, Any]:
+             stages_ms: Mapping[str, int], thinking: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """One structured line per call: ids, counts and timings only, never listing text."""
     by_verdict = {v: 0 for v in VERDICTS}
     by_reason: Dict[str, int] = {}
@@ -1131,6 +1279,12 @@ def log_call(*, request_id: str, mode_: str, run: Mapping[str, Any], models: Map
             "stages_ms": dict(stages_ms), "deadline_hit": bool(run.get("deadline_hit"))}
     if isinstance(run.get("rules_first"), Mapping):
         line["rules_first"] = dict(run["rules_first"])
+    if isinstance(run.get("grounding_floor"), Mapping):
+        line["grounding_floor"] = dict(run["grounding_floor"])
+    if isinstance(run.get("roles"), Mapping):
+        line["roles"] = {r: dict(v) for r, v in run["roles"].items() if isinstance(v, Mapping)}
+    if thinking is not None:
+        line["thinking"] = dict(thinking)
     logger.info(json.dumps(line, sort_keys=True, separators=(",", ":")))
     return line
 

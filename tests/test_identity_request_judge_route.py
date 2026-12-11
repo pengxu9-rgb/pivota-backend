@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any, Dict, Optional
 
@@ -356,6 +357,21 @@ async def test_one_log_line_per_call_without_listing_text(client, agents, caplog
     assert line["models"] == {"matcher": "gemini-test-m", "sceptic": "gemini-test-s"}
     assert set(line["stages_ms"]) == {"parse_ms", "platform_lookup_ms", "rules_ms", "agents_ms", "total_ms"}
     assert line["deadline_hit"] is False
+
+
+async def test_the_call_line_names_each_roles_times_and_thinking(client, monkeypatch, caplog):
+    m, s_ = FakeAgent(), FakeAgent()
+    monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
+        m, s_, matcher_model="gemini-test-m", sceptic_model="gemini-test-s",
+        thinking={"matcher": "LOW", "sceptic": "MEDIUM"}))
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        res = await post(client, body())
+    assert res.status_code == 200
+    assert "roles" not in res.json() and "thinking" not in res.json()  # the log line only: the gateway's reply is as before
+    line = json.loads([r.getMessage() for r in caplog.records if r.name == rj.logger.name][0])
+    assert line["thinking"] == {"matcher": "LOW", "sceptic": "MEDIUM"}
+    assert line["roles"]["matcher"]["calls"] == line["roles"]["sceptic"]["calls"] == 1
+    assert line["roles"]["matcher"]["ok"] == 1 and isinstance(line["roles"]["sceptic"]["ms_max"], int)
 
 
 async def test_a_slow_judge_answers_inside_the_deadline(client, monkeypatch):
@@ -721,3 +737,77 @@ async def test_rules_first_reads_the_bodys_gtins_and_no_agent_sees_them(client, 
     assert res.json()["rules_first"]["settled_gtin"] == 1
     assert agents["matcher"].calls  # shadow: the agents still read the pair
     assert "4006381333931" not in json.dumps(agents["matcher"].calls[0]["a"]) + json.dumps(agents["matcher"].calls[0]["b"])
+
+
+# --- the grounding floor (services/identity_request_judge.py, IDENTITY_REQUEST_JUDGE_GROUNDING_FLOOR) ---------------
+
+#: The gateway contract fixture: the answer THIS route gives for one request, under shadow and under on, written by the
+#: test below and copied byte for byte into the gateway (tests/fixtures/, its sha pinned there). Only the members the
+#: gateway reads are kept (mode, deadline_hit, results, grounding_floor), and each result's elapsed_ms is 0, so the file
+#: changes only when the contract does. Regenerate with GROUNDING_FLOOR_FIXTURE_WRITE=1 and re-pin the gateway's copy.
+FLOOR_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "identity_request_judge_grounding_floor.backend.json")
+
+
+class FloorAgent:
+    """The sceptic leaves the line unknown on candidate #2 (equal titles: an agent's doing, not the text's)."""
+
+    def __init__(self, role):
+        self.role, self.calls = role, []
+
+    async def __call__(self, view, *, deadline, on_post=lambda: None):
+        self.calls.append(view["pair_id"])
+        on_post()
+        out = ok_answer()
+        if self.role == "sceptic" and view["pair_id"].endswith("#2"):
+            out["fields"]["line"] = "unknown"
+        return out
+
+
+def floor_body():
+    return body(request_id="zq-floor-1", candidates=[
+        listing("Glow Serum 30 ml", host="store-b.invalid", price=22),                       # grounded: kept
+        listing("Glow Radiance Night Serum Drops 30 ml", host="store-c.invalid", price=21),  # cores 0.4: cause_text
+        listing("Glow Serum 30ml", host="store-d.invalid", price=20),                        # sceptic: cause_agent
+        listing("Glow Serum 50ml", host="store-e.invalid"),                                   # the size veto
+    ])
+
+
+async def _floor_answer(client, monkeypatch, mode_):
+    monkeypatch.setenv(rj.GROUNDING_FLOOR_ENV, mode_)
+    monkeypatch.setattr(route, "_make_judge", lambda: rj.RequestJudge(
+        FloorAgent("matcher"), FloorAgent("sceptic"), matcher_model="gemini-test-m", sceptic_model="gemini-test-s"))
+    rj._reset_process_slots()
+    res = await post(client, floor_body())
+    assert res.status_code == 200
+    out = res.json()
+    return {"mode": out["mode"], "deadline_hit": out["deadline_hit"],
+            "results": [{**r, "elapsed_ms": 0} for r in out["results"]],
+            **({"grounding_floor": out["grounding_floor"]} if "grounding_floor" in out else {})}
+
+
+async def test_the_floor_off_adds_nothing_to_the_answer(client, agents, monkeypatch):
+    monkeypatch.delenv(rj.GROUNDING_FLOOR_ENV, raising=False)
+    res = await post(client, body())
+    assert res.status_code == 200 and "grounding_floor" not in res.json()
+
+
+async def test_the_floor_answers_and_the_gateway_contract_fixture(client, monkeypatch, caplog):
+    with caplog.at_level(logging.INFO, logger=rj.logger.name):
+        got = {"shadow": await _floor_answer(client, monkeypatch, "shadow"), "on": await _floor_answer(client, monkeypatch, "on")}
+    for mode_, token, verdict in (("shadow", "floor:would_drop", "likely"), ("on", "floor:ungrounded", "not_shown")):
+        res = got[mode_]["results"]
+        assert [r["verdict"] for r in res] == ["likely", verdict, verdict, "not_shown"]
+        assert [token in r["reasons"] for r in res] == [False, True, True, False]
+        assert res[1]["reasons"][0] == res[2]["reasons"][0] == token  # the first reason: evalExpect's not_shown:floor
+        assert got[mode_]["grounding_floor"] == {
+            "mode": mode_, "checked": 3, "would_drop": 2 if mode_ == "shadow" else 0,
+            "dropped": 2 if mode_ == "on" else 0, "cause_text": 1, "cause_agent": 1}
+    logged = [json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith("{")]
+    assert [x["grounding_floor"]["mode"] for x in logged if "grounding_floor" in x] == ["shadow", "on"]
+    text = json.dumps(got, sort_keys=True, indent=1) + "\n"
+    assert "Glow" not in text and "store-" not in text  # codes and counts only
+    if os.environ.get("GROUNDING_FLOOR_FIXTURE_WRITE") == "1":
+        with open(FLOOR_FIXTURE, "w") as f:
+            f.write(text)
+    with open(FLOOR_FIXTURE) as f:
+        assert f.read() == text, "the answer changed: regenerate the fixture and re-pin the gateway's copy"
