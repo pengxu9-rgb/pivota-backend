@@ -318,6 +318,50 @@ async def test_the_same_key_for_a_different_body_is_a_conflict_that_names_the_ke
     assert await _count("a2a_rail_purchases") == 1
 
 
+async def _stored_request_hash() -> str:
+    return await database.fetch_val("SELECT request_hash FROM reap_agentic_purchase_keys WHERE idempotency_key = 'key-1'")
+
+
+async def test_the_a2a_key_stores_only_a_keyed_fingerprint_of_the_body(client):
+    """services/purchase_request_fingerprint: the A2A door writes the shared key table through the Reap
+    route's one writer, so its row is `h2:` keyed, never the unsalted digest of the buyer's contact."""
+    from services.purchase_request_fingerprint import KEYED_RE, LEGACY_RE
+
+    pid = (await client.post(BASE, body())).json()["purchase_id"]
+    assert pid.startswith("ap_")
+    stored = await _stored_request_hash()
+    assert KEYED_RE.fullmatch(stored) and not LEGACY_RE.fullmatch(stored), stored
+    assert stored == str(_body_hash(body())) and stored != _body_hash(body()).legacy_sha256
+    again = await client.post(BASE, body())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid
+    changed = body()
+    changed["buyer"]["email"] = "grace@example.test"
+    assert (await client.post(BASE, changed)).status_code == 409
+    assert await _stored_request_hash() == stored
+
+
+async def test_an_a2a_key_written_before_the_keyed_fingerprint_still_replays_and_conflicts(client):
+    pid = (await client.post(BASE, body())).json()["purchase_id"]
+    legacy = _body_hash(body()).legacy_sha256
+    await database.execute("UPDATE reap_agentic_purchase_keys SET request_hash = :h WHERE idempotency_key = 'key-1'",
+                           {"h": legacy})
+    again = await client.post(BASE, body())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid, again.text
+    resp = await client.post(BASE, body(quantity=2))
+    assert resp.status_code == 409 and "idempotency_conflict" in resp.text
+    assert await _stored_request_hash() == legacy and await _count("a2a_rail_purchases") == 1
+
+
+async def test_without_the_fingerprint_key_a_new_a2a_attempt_is_a_503_and_writes_nothing(client, stubs, monkeypatch):
+    from services.purchase_request_fingerprint import KEY_ENV, REFUSAL
+
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 503 and REFUSAL in resp.text, resp.text
+    await _nothing_written()
+    assert stubs.clicks == [] and stubs.catalog == [] and stubs.reap == []
+
+
 async def test_a_conflict_never_names_another_owners_purchase_or_a_marker(client, stubs):
     # Another end user's key with the same name: not this caller's row, so no conflict and no id at all.
     await client.post(BASE, body())

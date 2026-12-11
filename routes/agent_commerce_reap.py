@@ -84,7 +84,6 @@ and no values — and it is mapped to a bare reason code below rather than forwa
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -114,6 +113,7 @@ from services import market_registry
 import services.reap_agentic_client as rc
 import services.reap_agentic_purchase as svc
 import services.merchant_item_resolver as merchant_item
+import services.purchase_request_fingerprint as request_fingerprint
 from db.buyer_vault import mint_pairwise_buyer_ref, resolve_agent_user_ref_hash
 from db.commerce_attribution import surface_click_events
 from db.database import IS_POSTGRES, database
@@ -272,6 +272,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
     # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
     "seller_check_unavailable": 503,
+    # PURCHASE_REQUEST_HASH_KEY is not configured: no new idempotency key can be fingerprinted, nor a
+    # keyed one judged (services/purchase_request_fingerprint). Refused before any write; retryable.
+    request_fingerprint.REFUSAL: 503,
 }
 
 _DEFAULT_REFUSAL_STATUS = 409
@@ -2474,8 +2477,14 @@ def _request_hash(
     offer_code: Optional[str] = None,
     expected_unit_price_minor: Optional[int] = None,
     expected_currency: Optional[str] = None,
-) -> str:
+) -> request_fingerprint.RequestFingerprint:
     """A stable fingerprint of the fields that DECIDE this purchase.
+
+    KEYED (services/purchase_request_fingerprint): the value is `h2:` + an HMAC of the canonical JSON
+    below under PURCHASE_REQUEST_HASH_KEY, so a stored one confirms no guess of the buyer's email or
+    address. It also carries the pre-change unsalted digest, which is only ever COMPARED, against rows
+    written before the change, and never stored. With no key configured the keyed value is absent and
+    every write of it is refused (`503 request_fingerprint_unavailable`).
 
     WHAT IS IN IT is everything a buyer would notice being different: the merchant, the product,
     the variant, how many, who it goes to and where, and where they come back to afterwards.
@@ -2528,7 +2537,15 @@ def _request_hash(
         separators=(",", ":"),
         ensure_ascii=True,
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return request_fingerprint.fingerprint(canonical)
+
+
+def _require_keyed_fingerprint(request_hash: Any) -> str:
+    """The value a NEW key row stores, or `request_fingerprint_unavailable` (503) before any write."""
+    try:
+        return request_fingerprint.require_keyed(request_hash)
+    except request_fingerprint.FingerprintKeyUnavailable:
+        raise svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key") from None
 
 
 async def _replayed_purchase_id(
@@ -2562,7 +2579,14 @@ async def _replayed_purchase_id(
     # A durable attempt remains the same purchase beyond 24 hours. Age never authorizes a
     # second possibly charged checkout; a new intentional purchase requires a new key.
     stored_hash = str(record.get("request_hash") or "")
-    if not stored_hash or stored_hash != request_hash:
+    # A keyed row (`h2:`) is compared with the keyed digest, a pre-change row with the unsalted one; a
+    # SPENT row (past retention, db/purchase_key_retention) matches nothing, so it is a conflict naming
+    # its purchase. A keyed row with no key configured cannot be judged: 503, never a guess.
+    try:
+        same_request = request_fingerprint.matches(stored_hash, request_hash)
+    except request_fingerprint.FingerprintKeyUnavailable:
+        raise svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key") from None
+    if not same_request:
         refusal = svc.PurchaseRefused(
             "idempotency_conflict", "this key was used for a different request"
         )
@@ -2632,13 +2656,18 @@ async def _write_idempotency_key(
     *, agent_id: str, agent_user_ref_hash: str, idempotency_key: str, purchase_id: str,
     request_hash: str,
 ) -> bool:
-    """Land a new immutable key mapping. True when this insert won."""
+    """Land a new immutable key mapping. True when this insert won.
+
+    THE ONE WRITER of `reap_agentic_purchase_keys`, so the one place the stored shape is enforced: a
+    keyed `h2:` value or nothing (`request_fingerprint_unavailable`). The pre-change unsalted digest a
+    fingerprint carries for comparison is never what is bound here.
+    """
     values = {
         "agent_id": agent_id,
         "agent_user_ref_hash": agent_user_ref_hash,
         "idempotency_key": idempotency_key,
         "purchase_id": purchase_id,
-        "request_hash": request_hash,
+        "request_hash": _require_keyed_fingerprint(request_hash),
     }
     if IS_POSTGRES:
         row = await database.fetch_one(
@@ -3439,6 +3468,9 @@ async def start_reap_purchase(
             raise svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required"
             )
+        # A NEW attempt writes a key row, and a key row holds only a keyed fingerprint: with no key
+        # configured, 503 here, before the identity, consent, click or purchase write.
+        _require_keyed_fingerprint(request_hash)
 
         # A `product_url` request is pre-checked here (everything but the product), and resolved to OUR
         # record inside the cart-link branch, AFTER the merchant-level gates, so its refusal for a merchant

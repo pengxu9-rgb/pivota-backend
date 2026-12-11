@@ -1013,7 +1013,7 @@ HOLD_REASONS = {
     "pcs_evidence_packs": "immutable by version, signed",
     "pcs_order_facts": "append-only, hash chained",
     "pcs_shopify_webhook_events": "the payload's hash is a link of a hash chain",
-    "reap_agentic_purchase_keys": "rows are never deleted or changed: the key is what stops a second purchase",
+    "reap_agentic_purchase_keys": "rows are never deleted: the key is what stops a second purchase (only the request hash is spent after retention)",
     "reap_checkout_dispatch_events": "append-only by trigger",
     "reap_checkout_dispatch_resolution_audit": "append-only audit",
     "reap_checkout_manual_resolution_audit": "append-only audit",

@@ -457,6 +457,9 @@ async def create_purchase(
             # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
+        # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
+        # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
+        reap_routes._require_keyed_fingerprint(request_hash)
         preferred = req.payment_preference.rail if req.payment_preference else None
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
