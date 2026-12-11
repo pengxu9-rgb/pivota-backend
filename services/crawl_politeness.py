@@ -192,17 +192,36 @@ def reset_for_tests() -> None:
     _ROBOTS_INFLIGHT_LOOP = None
 
 
-def _robots_token(user_agent: str) -> str:
-    """The name robots.txt groups are matched on for a request carrying `user_agent` (its full
-    User-Agent). Asking `RobotFileParser` with the full string matches as "Mozilla"."""
-    return crawl_identity.robots_product_token(user_agent)
+def _binding_tokens(parser: RobotFileParser, user_agent: str) -> List[str]:
+    """The names whose robots.txt groups bind a request carrying `user_agent` (its FULL User-Agent).
+
+    THE RULE. Our crawler answers to several names (`crawl_identity.robots_tokens`: PivotaAgent,
+    and PivotaBot, the name it had before). Every group that names ANY of them binds us, and a path
+    is allowed only if each of those groups allows it; the `*` group decides only when no group
+    names us at all. So:
+      - a PivotaBot-only Disallow still blocks, and a PivotaAgent Disallow blocks;
+      - a PivotaAgent Allow beside a PivotaBot Disallow BLOCKS: the PivotaBot line was written for
+        this crawler and nothing on the site withdrew it. A site that wants us in drops that line;
+      - `*` Disallow with a PivotaAgent (or PivotaBot) Allow allows, as RFC 9309's "most specific
+        group" does for a single name;
+      - `Crawl-delay` is the largest any binding group asks for (`_crawl_delay`).
+    Group matching is `RobotFileParser`'s own (case-insensitive; a group name contained in the
+    token also matches), after `_product_token_agent_lines` cut versions such as `/1.0` off.
+
+    Asking `RobotFileParser` with the full User-Agent instead matches as "Mozilla", which no group
+    names: our groups were never applied, only `*`.
+    """
+    tokens = crawl_identity.robots_tokens(user_agent)
+    named = [token for token in tokens if any(entry.applies_to(token) for entry in parser.entries)]
+    # None named: asking with any of our names falls through to the `*` group.
+    return named or [tokens[0]]
 
 
 def _product_token_agent_lines(lines: Iterable[str]) -> List[str]:
     """`User-agent:` values cut to their product token (the text before the first "/").
 
-    `RobotFileParser` compares the WHOLE value, so `User-agent: PivotaBot/1.0` or `PivotaBot/*`
-    never matches the token "PivotaBot", while Google strips the version and applies the group.
+    `RobotFileParser` compares the WHOLE value, so `User-agent: PivotaAgent/1.0` or `PivotaBot/*`
+    never matches the token, while Google strips the version and applies the group.
     Every other line is passed through untouched, blank lines included (they end a group).
     """
     out: List[str] = []
@@ -217,31 +236,34 @@ def _product_token_agent_lines(lines: Iterable[str]) -> List[str]:
 
 
 def _crawl_delay(parser: Optional[RobotFileParser], user_agent: str) -> Optional[float]:
-    """The `Crawl-delay` the group matching `user_agent`'s product token asks for, else None."""
+    """The largest `Crawl-delay` any group binding `user_agent` asks for (`_binding_tokens`), else
+    None."""
     if parser is None:
         return None
+    delays = []
     try:
-        raw_delay = parser.crawl_delay(_robots_token(user_agent))
-        delay = float(raw_delay) if raw_delay is not None else None
+        for token in _binding_tokens(parser, user_agent):
+            raw_delay = parser.crawl_delay(token)
+            delay = float(raw_delay) if raw_delay is not None else None
+            if delay is not None and not math.isnan(delay):
+                delays.append(delay)
     except Exception:  # noqa: BLE001 - a malformed Crawl-delay is not a reason to stop
         return None
-    # NaN would defeat the `Crawl-delay` cap in `await_slot` silently: every comparison against it
-    # is False, so it would slip past the ceiling check and then poison `next_allowed`
-    # (`start + nan` is nan, and `max(now, nan)` is nan forever after) for every later caller on
-    # this host. `inf` deliberately does NOT get this treatment — it is a finite question with an
-    # answer, and the cap refuses it. Today's stdlib parser gates on `isdigit()` so neither value
-    # can actually reach here; this is a guard on a value that is not ours, not a fix for an
-    # observed bug.
-    if delay is not None and math.isnan(delay):
-        return None
-    return delay
+    # Each value is checked for NaN above: NaN would defeat the `Crawl-delay` cap in `await_slot`
+    # silently (every comparison against it is False, so it would slip past the ceiling check and
+    # then poison `next_allowed` -- `start + nan` is nan, and `max(now, nan)` is nan forever after)
+    # for every later caller on this host, and `max` over a list holding it is order-dependent.
+    # `inf` deliberately does NOT get this treatment — it is a finite question with an answer, and
+    # the cap refuses it. Today's stdlib parser gates on `isdigit()` so neither value can actually
+    # reach here; this is a guard on a value that is not ours, not a fix for an observed bug.
+    return max(delays) if delays else None
 
 
 async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFileParser], Optional[float]]:
     """Fetch + parse robots.txt for `host`, TTL-cached; the parser and `user_agent`'s Crawl-delay.
 
     `user_agent` is the FULL User-Agent: the robots fetch sends it, and groups are matched on its
-    product token (`_robots_token`).
+    product tokens (`_binding_tokens`).
 
     SINGLE-FLIGHTED, and it has to be. "Two concurrent first-callers may both fetch" was the
     original reasoning and it was wrong at the shape that matters: the audit routes fan out with
@@ -363,7 +385,8 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
 async def robots_allows(url: str, *, user_agent: str) -> bool:
     """Is `url` — the FULL path, not the site root — crawlable for `user_agent`?
 
-    `user_agent` is the request's full User-Agent; the group is chosen by its product token.
+    `user_agent` is the request's full User-Agent; the groups that bind it, and the rule when
+    several do, are `_binding_tokens`'s.
     """
     if not _robots_enabled():
         return True
@@ -376,7 +399,7 @@ async def robots_allows(url: str, *, user_agent: str) -> bool:
     try:
         # The full URL, so a `Disallow: /products/` is actually consulted for a product page.
         # The old helper asked about `base + "/"` and therefore never saw path rules at all.
-        return bool(parser.can_fetch(_robots_token(user_agent), url))
+        return all(parser.can_fetch(token, url) for token in _binding_tokens(parser, user_agent))
     except Exception:  # noqa: BLE001
         return True
 

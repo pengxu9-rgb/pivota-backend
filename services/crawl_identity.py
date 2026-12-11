@@ -79,12 +79,13 @@ REQUEST_TTL_S = 60
 DIRECTORY_TTL_S = 86400
 DIRECTORY_MAX_AGE_S = 3600
 _SIGNED_HEADERS = ("signature", "signature-input", "signature-agent")
-#: The User-Agent EVERY signed request carries: the one Shopify's Web Bot Auth registration names, and
-#: the one the external-offer / cart-proof lanes already send. SigningTransport sets it on exactly the
-#: requests it signs, so "signed" and "declares PivotaBot" are the same set on every lane, by
+#: The User-Agent EVERY signed request carries: the one the Web Bot Auth registrations must name, and
+#: the default of the external-offer / cart-proof lanes. SigningTransport sets it on exactly the
+#: requests it signs, so "signed" and "declares PivotaAgent" are the same set on every lane, by
 #: construction. A request that goes out unsigned (flag off, no key, fail-open, the sweep's proxy
-#: vantage) keeps whatever User-Agent its lane set.
-DECLARED_USER_AGENT = "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+#: vantage) keeps whatever User-Agent its lane set. The crawler was named PivotaBot before; see
+#: LEGACY_ROBOTS_PRODUCT_TOKENS.
+DECLARED_USER_AGENT = "Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)"
 #: `(compatible; NAME/...` -- the convention a crawler's full User-Agent names itself by.
 _COMPATIBLE_PRODUCT_RE = re.compile(r"\(compatible;\s*([^\s/;()]+)")
 
@@ -93,9 +94,8 @@ def robots_product_token(user_agent: str) -> str:
     """The product token robots.txt groups address a crawler by, from its full User-Agent.
 
     Python's `RobotFileParser` keeps only the text before the first "/" of the agent it is asked
-    about, so asking with the whole declared string matches as "Mozilla" -- and a
-    `User-agent: PivotaBot` group (its Disallow lines and its Crawl-delay) is never applied; only
-    `*` groups are. The name inside `(compatible; NAME/...)` when there is one, else the text
+    about, so asking with the whole declared string matches as "Mozilla" -- and a group naming
+    this crawler (its Disallow lines and its Crawl-delay) is never applied; only `*` groups are. The name inside `(compatible; NAME/...)` when there is one, else the text
     before the first "/" (what the parser itself would take).
     """
     text = str(user_agent or "").strip()
@@ -106,6 +106,24 @@ def robots_product_token(user_agent: str) -> str:
 #: The token robots.txt groups name this crawler by, derived from DECLARED_USER_AGENT so the two
 #: cannot drift apart.
 ROBOTS_PRODUCT_TOKEN = robots_product_token(DECLARED_USER_AGENT)
+#: The names this crawler declared before ROBOTS_PRODUCT_TOKEN. A site's robots.txt group written
+#: for an old name was written for this crawler, so it still binds it.
+LEGACY_ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = ("PivotaBot",)
+#: Every name robots.txt may address this crawler by: the declared one first.
+ROBOTS_PRODUCT_TOKENS: Tuple[str, ...] = (ROBOTS_PRODUCT_TOKEN, *LEGACY_ROBOTS_PRODUCT_TOKENS)
+
+
+def robots_tokens(user_agent: str) -> Tuple[str, ...]:
+    """The robots.txt names a request carrying `user_agent` must obey.
+
+    ROBOTS_PRODUCT_TOKENS when the agent names this crawler by any of them (the declared agent, or
+    an older one an override still sends); otherwise the agent's own product token alone (another
+    lane's crawler, such as the audit bot, is not bound by this crawler's groups).
+    """
+    token = robots_product_token(user_agent)
+    if token.lower() in {name.lower() for name in ROBOTS_PRODUCT_TOKENS}:
+        return ROBOTS_PRODUCT_TOKENS
+    return (token,)
 #: An https ORIGIN and nothing else: the verifier fetches DIRECTORY_PATH from it, so a path, query,
 #: userinfo or a character an sf-string would have to escape can only make that fetch go wrong.
 _ORIGIN_RE = re.compile(r"https://[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?")

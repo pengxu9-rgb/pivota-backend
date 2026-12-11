@@ -33,17 +33,28 @@ fingerprint or UA disguise) is out of scope.
 | Tier B, purchasability sweep, `scripts/ops/refresh_tierb_seed_hints.py` (`jobs/tierb_cart_link_eligibility.py::_default_inner_transport`, `jobs/merchant_purchasability_sweep.py::_inner_transport`, the preflight's own client) | WIRED, DO NOT ENABLE YET (see below). Signed innermost; the sweep's proxy vantage is never signed |
 | curated brand feed, retailer-ingest drain, destination sweep | NOT YET |
 
-**Every signed request declares PivotaBot.** `SigningTransport` sets `User-Agent` to
+**Every signed request declares PivotaAgent.** `SigningTransport` sets `User-Agent` to
 `crawl_identity.DECLARED_USER_AGENT` on exactly the requests it signs. A request that goes out
 unsigned (flag off, no key, fail-open, the sweep's proxy vantage) keeps its lane's User-Agent. So the
 registration's "User-Agent string" holds for every signed request, on every lane.
+
+**The crawler is named PivotaAgent; it was PivotaBot.** `DECLARED_USER_AGENT` is
+`Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)` and robots.txt groups are matched on
+its product token, `crawl_identity.ROBOTS_PRODUCT_TOKEN`, derived from it. A group a site wrote for the
+old name still binds us (`crawl_identity.LEGACY_ROBOTS_PRODUCT_TOKENS`): every group that names
+PivotaAgent or PivotaBot must allow a path, the `*` group decides only when neither is named, and
+`Crawl-delay` is the largest any of those groups asks for. So a PivotaAgent Allow does NOT lift a
+PivotaBot Disallow. Versioned group names (`PivotaAgent/1.0`, `PivotaBot/*`) match too. The rule is
+`services/crawl_politeness._binding_tokens`, mirrored by the protocol census's `_robots_rules`.
+A registration filed with the old User-Agent no longer describes the signed requests: re-file it
+(step 8 below).
 
 **Tier B and the purchasability sweep: wired, but do NOT turn the flag on for them yet.** Two open
 questions (review of #2532, 2026-10-08):
 
 1. **robots.txt.** The preflight fetches `/cart/<variant>:1` and the `/checkouts/...` page it
    redirects to, to confirm a product can be bought. Shopify's default robots.txt disallows `/cart`
-   and `/checkouts/` for every User-Agent. A declared, signed PivotaBot fetching them contradicts the
+   and `/checkouts/` for every User-Agent. A declared, signed PivotaAgent fetching them contradicts the
    registration form's attestation ("will operate in accordance with ... the robots.txt directives
    published by individual stores"). This is for the owner and counsel
    (reports/shopify_crawl_access_2026_10_08/LEGAL_QUESTIONS.md, question 7).
@@ -142,7 +153,7 @@ the directory check passes, try `dictionary` on one job before concluding anythi
    - The cart-proof run report carries `web_bot_auth: signed | off | unsigned_<reason>`.
 8. File https://forms.gle/V88RD31uAVirqE4e9 with:
    - the directory URL;
-   - the User-Agent: `Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)` (every signed
+   - the User-Agent: `Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)` (every signed
      request carries it, and robots.txt is evaluated for it, whatever `EXTERNAL_OFFER_USER_AGENT` says);
    - the egress IP 136.67.250.98 (`pivota-crawl-egress-ip-2`, since 2026-10-16; 34.82.199.35 before
      it, kept reserved for rollback -- name both if the registration predates the swap);

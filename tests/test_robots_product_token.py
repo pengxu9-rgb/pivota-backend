@@ -1,13 +1,18 @@
-"""robots.txt groups are matched on our PRODUCT TOKEN, through the real call path.
+"""robots.txt groups are matched on our PRODUCT TOKENS, through the real call path.
 
 Every robots caller passes `crawl_identity.robots_user_agent(...)` -- the full declared
-User-Agent, "Mozilla/5.0 (compatible; PivotaBot/1.0; ...)". `urllib.robotparser` keeps only the
-text before the first "/" of the agent it is asked about, so that string matched as "Mozilla":
-a `User-agent: PivotaBot` group (Disallow or Crawl-delay) was never applied, only `*` groups were.
-And the parser compares a group's WHOLE `User-agent:` value, so `PivotaBot/1.0` never matched the
+User-Agent, "Mozilla/5.0 (compatible; PivotaAgent/1.0; ...)". `urllib.robotparser` keeps only the
+text before the first "/" of the agent it is asked about, so that string matched as "Mozilla": a
+group naming this crawler (Disallow or Crawl-delay) was never applied, only `*` groups were. And
+the parser compares a group's WHOLE `User-agent:` value, so `PivotaAgent/1.0` never matched the
 token either, where Google strips the version and applies the group.
 
-Nothing here passes the literal "PivotaBot": every agent is the real DECLARED_USER_AGENT, as the
+The crawler was named PivotaBot before it was PivotaAgent, and groups sites wrote for that name
+still bind it. The rule (`crawl_politeness._binding_tokens`): every group naming PivotaAgent or
+PivotaBot must allow a path; the `*` group decides only when neither is named; Crawl-delay is the
+largest any binding group asks for.
+
+Nothing here passes a literal token as the agent: it is the real DECLARED_USER_AGENT, as the
 callers send it. Hosts are reserved example names.
 """
 
@@ -25,7 +30,10 @@ from services import crawl_politeness as cp
 #: What `jobs/reap_cart_proof_refresh.py`, `jobs/enrichment_cart_variant_proof.py` and
 #: `services/external_offers_service.py` hand to `crawl_politeness` today.
 REAL_AGENT = ci.robots_user_agent(ci.DECLARED_USER_AGENT)
-#: A lane's own unsigned agent (the audit lanes'), which must NOT pick up PivotaBot's group.
+#: The User-Agent this crawler declared before the rename (an EXTERNAL_OFFER_USER_AGENT override
+#: may still send it).
+OLD_AGENT = "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+#: A lane's own unsigned agent (the audit lanes'), which must NOT pick up this crawler's groups.
 AUDIT_AGENT = "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; audits)"
 
 
@@ -67,53 +75,100 @@ def _serve(monkeypatch: pytest.MonkeyPatch, bodies: Dict[str, str]) -> List[Tupl
     return fetched
 
 
-def _allows(url: str, agent: str = REAL_AGENT) -> bool:
+def _allows(monkeypatch: pytest.MonkeyPatch, robots: str, agent: str = REAL_AGENT,
+            url: str = "https://shop.example/products/x") -> bool:
+    cp.reset_for_tests()
+    _serve(monkeypatch, {"shop.example": robots})
     return asyncio.run(cp.robots_allows(url, user_agent=agent))
 
 
-# --- the token ------------------------------------------------------------------------------
+def _delay(monkeypatch: pytest.MonkeyPatch, robots: str, agent: str = REAL_AGENT) -> Optional[float]:
+    cp.reset_for_tests()
+    _serve(monkeypatch, {"shop.example": robots})
+    return asyncio.run(cp._load_robots("shop.example", agent))[1]
 
-def test_the_product_token_is_derived_from_the_declared_agent_not_written_twice() -> None:
-    assert ci.ROBOTS_PRODUCT_TOKEN == "PivotaBot"
-    assert f"(compatible; {ci.ROBOTS_PRODUCT_TOKEN}/" in ci.DECLARED_USER_AGENT
-    assert ci.robots_product_token(ci.DECLARED_USER_AGENT) == ci.ROBOTS_PRODUCT_TOKEN
-    # A lane's own `Name/1.0 (...)` agent keeps its own name; a bare token is itself.
+
+# --- the identity ----------------------------------------------------------------------------
+
+def test_the_declared_identity_is_pivotaagent_and_its_token_is_derived_from_it() -> None:
+    assert "(compatible; PivotaAgent/1.0;" in ci.DECLARED_USER_AGENT
+    assert ci.ROBOTS_PRODUCT_TOKEN == "PivotaAgent" == ci.robots_product_token(ci.DECLARED_USER_AGENT)
+    assert ci.ROBOTS_PRODUCT_TOKENS == ("PivotaAgent", "PivotaBot")
+
+
+def test_which_names_an_agent_answers_to() -> None:
+    assert ci.robots_tokens(REAL_AGENT) == ("PivotaAgent", "PivotaBot")
+    assert ci.robots_tokens(OLD_AGENT) == ("PivotaAgent", "PivotaBot")
+    assert ci.robots_tokens("pivotabot") == ("PivotaAgent", "PivotaBot")
+    # another lane's crawler answers to its own name only
     assert ci.robots_product_token(AUDIT_AGENT) == "PivotaAuditBot"
-    assert ci.robots_product_token("PivotaBot") == "PivotaBot"
+    assert ci.robots_tokens(AUDIT_AGENT) == ("PivotaAuditBot",)
 
 
-def test_the_census_uses_the_shared_token() -> None:
+def test_the_census_uses_the_shared_tokens() -> None:
     from jobs import merchant_protocol_profile_census as census
 
     assert census.ROBOTS_TOKEN is ci.ROBOTS_PRODUCT_TOKEN
+    assert census.ROBOTS_TOKENS is ci.ROBOTS_PRODUCT_TOKENS
+
+
+def test_no_lane_default_still_declares_the_old_name() -> None:
+    """The env-default User-Agents that used to repeat the old string now read the shared one."""
+    from jobs import enrichment_cart_variant_proof as enrichment
+    from services import external_offers_service as eos
+    from services import live_offer_verification as live
+    from services.retailer_ingest import sitemap_crawler
+
+    for agent in (eos.DEFAULT_UA, enrichment.USER_AGENT, live._USER_AGENT, sitemap_crawler.USER_AGENT):
+        assert agent == ci.DECLARED_USER_AGENT
 
 
 # --- Disallow --------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("agent_line", ["PivotaBot", "pivotabot", "PivotaBot/1.0", "PivotaBot/*",
-                                        "PivotaBot/1.0 # our crawler"])
-def test_a_pivotabot_group_disallow_blocks_the_real_agent(
-    monkeypatch: pytest.MonkeyPatch, agent_line: str
-) -> None:
-    _serve(monkeypatch, {"shop.example": f"User-agent: *\nAllow: /\n\nUser-agent: {agent_line}\nDisallow: /\n"})
-    assert _allows("https://shop.example/products/x") is False, agent_line
+@pytest.mark.parametrize("agent_line", ["PivotaAgent", "pivotaagent", "PivotaAgent/1.0", "PivotaAgent/*",
+                                        "PivotaAgent/1.0 # our crawler"])
+def test_a_pivotaagent_disallow_blocks(monkeypatch: pytest.MonkeyPatch, agent_line: str) -> None:
+    assert _allows(monkeypatch, f"User-agent: *\nAllow: /\n\nUser-agent: {agent_line}\nDisallow: /\n") is False
 
 
-def test_the_pivotabot_group_does_not_reach_another_lanes_agent(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, {"shop.example": "User-agent: *\nAllow: /\n\nUser-agent: PivotaBot/1.0\nDisallow: /\n"})
-    assert _allows("https://shop.example/products/x", AUDIT_AGENT) is True
+@pytest.mark.parametrize("agent_line", ["PivotaBot", "PivotaBot/1.0", "PivotaBot/*"])
+def test_a_pivotabot_only_disallow_still_blocks(monkeypatch: pytest.MonkeyPatch, agent_line: str) -> None:
+    assert _allows(monkeypatch, f"User-agent: *\nAllow: /\n\nUser-agent: {agent_line}\nDisallow: /\n") is False
 
 
-def test_before_request_raises_robots_disallowed_for_a_pivotabot_group(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_pivotaagent_allow_does_not_lift_a_pivotabot_disallow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DECIDED: blocked. The PivotaBot line was written for this crawler and nothing withdrew it."""
+    for robots in ("User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot/1.0\nDisallow: /products/\n",
+                   "User-agent: PivotaBot\nDisallow: /products/\n\nUser-agent: PivotaAgent/1.0\nAllow: /\n"):
+        assert _allows(monkeypatch, robots) is False, robots
+    # ...and a path neither group forbids stays allowed
+    assert _allows(monkeypatch, "User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /products/\n",
+                   url="https://shop.example/pages/about") is True
+
+
+def test_a_pivotabot_allow_does_not_lift_a_pivotaagent_disallow(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _allows(monkeypatch, "User-agent: PivotaBot\nAllow: /\n\nUser-agent: PivotaAgent\nDisallow: /\n") is False
+
+
+def test_the_old_agent_obeys_the_new_name_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _allows(monkeypatch, "User-agent: PivotaAgent\nDisallow: /\n", agent=OLD_AGENT) is False
+
+
+def test_our_groups_do_not_reach_another_lanes_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    robots = "User-agent: *\nAllow: /\n\nUser-agent: PivotaAgent/1.0\nDisallow: /\n\nUser-agent: PivotaBot\nDisallow: /\n"
+    assert _allows(monkeypatch, robots, agent=AUDIT_AGENT) is True
+
+
+def test_before_request_raises_robots_disallowed_for_our_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """The gate the batch jobs call (`before_request`), with the agent they pass."""
-    _serve(monkeypatch, {"shop.example": "User-agent: PivotaBot/1.0\nDisallow: /products/\n"})
+    _serve(monkeypatch, {"shop.example": "User-agent: PivotaAgent/1.0\nDisallow: /products/\n"})
     with pytest.raises(cp.RobotsDisallowed):
         asyncio.run(cp.before_request("https://shop.example/products/x", user_agent=REAL_AGENT, max_wait=0))
 
 
 async def test_the_external_offer_fetch_obeys_a_pivotabot_group_while_signing(monkeypatch: pytest.MonkeyPatch) -> None:
     """End to end through a real caller: signing makes `robots_user_agent` the declared agent,
-    and the page is never fetched."""
+    a group for the OLD name still stops it, and the page is never fetched."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -151,13 +206,25 @@ async def test_the_external_offer_fetch_obeys_a_pivotabot_group_while_signing(mo
 
 # --- Crawl-delay -----------------------------------------------------------------------------
 
-def test_a_pivotabot_group_crawl_delay_applies_to_the_real_agent(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, {"shop.example": "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaBot/1.0\nCrawl-delay: 7\n"})
-    _parser, delay = asyncio.run(cp._load_robots("shop.example", REAL_AGENT))
-    assert delay == 7.0
+def test_a_pivotaagent_crawl_delay_applies(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaAgent/1.0\nCrawl-delay: 7\n") == 7.0
 
 
-def test_a_pivotabot_crawl_delay_over_the_cap_refuses_in_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_pivotabot_crawl_delay_still_applies(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaBot/1.0\nCrawl-delay: 7\n") == 7.0
+
+
+def test_the_crawl_delay_is_the_largest_of_our_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    both = "User-agent: PivotaAgent\nCrawl-delay: 2\n\nUser-agent: PivotaBot\nCrawl-delay: 9\n"
+    assert _delay(monkeypatch, both) == 9.0
+    flipped = "User-agent: PivotaAgent\nCrawl-delay: 9\n\nUser-agent: PivotaBot\nCrawl-delay: 2\n"
+    assert _delay(monkeypatch, flipped) == 9.0
+    # a binding group with no Crawl-delay adds none; `*` is not consulted once we are named
+    assert _delay(monkeypatch, "User-agent: *\nCrawl-delay: 30\n\nUser-agent: PivotaAgent\nCrawl-delay: 4\n\n"
+                               "User-agent: PivotaBot\nDisallow: /cart\n") == 4.0
+
+
+def test_a_crawl_delay_over_the_cap_refuses_in_before_request(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, {"shop.example": "User-agent: *\nAllow: /\n\nUser-agent: PivotaBot\nCrawl-delay: 86400\n"})
     with pytest.raises(cp.CrawlDelayTooLong):
         asyncio.run(cp.before_request("https://shop.example/products/x", user_agent=REAL_AGENT, max_wait=0))
@@ -165,8 +232,8 @@ def test_a_pivotabot_crawl_delay_over_the_cap_refuses_in_before_request(monkeypa
 
 def test_the_crawl_delay_is_read_per_agent_not_cached_for_the_first_caller(monkeypatch: pytest.MonkeyPatch) -> None:
     """Lanes with different agents share the per-host robots cache. The audit lane asking first
-    must not leave its `*` delay behind for PivotaBot, nor PivotaBot's for the audit lane."""
-    fetched = _serve(monkeypatch, {"shop.example": "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaBot\nCrawl-delay: 7\n"})
+    must not leave its `*` delay behind for us, nor ours for the audit lane."""
+    fetched = _serve(monkeypatch, {"shop.example": "User-agent: *\nCrawl-delay: 1\n\nUser-agent: PivotaAgent\nCrawl-delay: 7\n"})
 
     async def both() -> Tuple[Optional[float], Optional[float], Optional[float]]:
         _p, audit = await cp._load_robots("shop.example", AUDIT_AGENT)
@@ -181,31 +248,34 @@ def test_the_crawl_delay_is_read_per_agent_not_cached_for_the_first_caller(monke
 # --- `*` rules unchanged ---------------------------------------------------------------------
 
 def test_wildcard_rules_still_apply_when_no_group_names_us(monkeypatch: pytest.MonkeyPatch) -> None:
-    _serve(monkeypatch, {"shop.example": "User-agent: OtherBot/2.0\nDisallow: /\n\nUser-agent: *\nDisallow: /cart\nCrawl-delay: 3\n"})
-    assert _allows("https://shop.example/cart") is False
-    assert _allows("https://shop.example/products/x") is True
-    assert asyncio.run(cp._load_robots("shop.example", REAL_AGENT))[1] == 3.0
+    robots = "User-agent: OtherBot/2.0\nDisallow: /\n\nUser-agent: *\nDisallow: /cart\nCrawl-delay: 3\n"
+    assert _allows(monkeypatch, robots, url="https://shop.example/cart") is False
+    assert _allows(monkeypatch, robots) is True
+    assert _delay(monkeypatch, robots) == 3.0
+    # names that merely start like ours are other crawlers
+    assert _allows(monkeypatch, "User-agent: PivotaAgentX\nDisallow: /\n\nUser-agent: *\nAllow: /\n") is True
 
 
-def test_a_pivotabot_group_replaces_the_wildcard_group(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ours", ["PivotaAgent/1.0", "PivotaBot"])
+def test_a_group_naming_us_replaces_the_wildcard_group(monkeypatch: pytest.MonkeyPatch, ours: str) -> None:
     """The most specific group wins: a `*` Disallow does not apply once a group names us."""
-    _serve(monkeypatch, {"shop.example": "User-agent: *\nDisallow: /\n\nUser-agent: PivotaBot/1.0\nAllow: /\n"})
-    assert _allows("https://shop.example/products/x") is True
-    assert _allows("https://shop.example/products/x", AUDIT_AGENT) is False
+    robots = f"User-agent: *\nDisallow: /\n\nUser-agent: {ours}\nAllow: /\n"
+    assert _allows(monkeypatch, robots) is True
+    assert _allows(monkeypatch, robots, agent=AUDIT_AGENT) is False
 
 
 # --- the fetch itself ------------------------------------------------------------------------
 
 def test_the_robots_fetch_still_sends_the_full_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only the MATCHING uses the token; the request carries the agent the lane declared."""
+    """Only the MATCHING uses the tokens; the request carries the agent the lane declared."""
     fetched = _serve(monkeypatch, {"shop.example": "User-agent: *\nAllow: /\n"})
-    assert _allows("https://shop.example/products/x") is True
+    assert asyncio.run(cp.robots_allows("https://shop.example/products/x", user_agent=REAL_AGENT)) is True
     assert fetched == [("https://shop.example/robots.txt", ci.DECLARED_USER_AGENT)]
 
 
 def test_only_user_agent_values_are_cut_to_their_token() -> None:
-    lines = ["User-agent: PivotaBot/1.0 # ours", "", "user-agent:Other/*", "User-agent: *",
+    lines = ["User-agent: PivotaAgent/1.0 # ours", "", "user-agent:Other/*", "User-agent: *",
              "Disallow: /a/b/c", "Allow: /x/1.0", "Sitemap: https://shop.example/s.xml"]
     assert cp._product_token_agent_lines(lines) == [
-        "User-agent: PivotaBot", "", "User-agent: Other", "User-agent: *",
+        "User-agent: PivotaAgent", "", "User-agent: Other", "User-agent: *",
         "Disallow: /a/b/c", "Allow: /x/1.0", "Sitemap: https://shop.example/s.xml"]

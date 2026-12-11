@@ -178,7 +178,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
-from services.crawl_identity import DECLARED_USER_AGENT, ROBOTS_PRODUCT_TOKEN
+from services.crawl_identity import DECLARED_USER_AGENT, ROBOTS_PRODUCT_TOKEN, ROBOTS_PRODUCT_TOKENS
 
 FLAG = "MERCHANT_PROTOCOL_PROFILE_SWEEP_ENABLED"
 
@@ -210,6 +210,8 @@ USER_AGENT = DECLARED_USER_AGENT
 # The product token robots.txt groups are matched on: the name inside the declared User-Agent. The
 # whole User-Agent starts with "Mozilla", which is not a name any robots.txt addresses this crawler by.
 ROBOTS_TOKEN = ROBOTS_PRODUCT_TOKEN
+# Every name a robots.txt may address this crawler by (the declared one, then older ones).
+ROBOTS_TOKENS = ROBOTS_PRODUCT_TOKENS
 # `Accept-Encoding: identity`: the body cap is then a cap on the bytes that arrive, and a small
 # compressed body cannot expand past it. A server that compresses anyway is recorded, not decoded.
 _HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "identity"}
@@ -746,13 +748,17 @@ def glob_matches(pattern: str, path: str) -> bool:
     return p == len(pattern)
 
 
-def _robots_rules(text: str) -> List[Tuple[bool, str]]:
-    """The (allow, pattern) rules that apply to this crawler: those of every group naming its
-    token, else those of every `*` group. One pass over the lines."""
-    token = ROBOTS_TOKEN.lower()
-    ours: List[Tuple[bool, str]] = []
+def _robots_rules(text: str) -> List[List[Tuple[bool, str]]]:
+    """The (allow, pattern) rule lists that bind this crawler; a path must be allowed by EVERY one.
+
+    One list per name in ROBOTS_TOKENS that some group names (all of that name's groups merged),
+    else the one list of every `*` group. So a group written for an older name still binds, and a
+    PivotaAgent Allow does not lift a PivotaBot Disallow -- the same rule as
+    `services.crawl_politeness._binding_tokens`. One pass over the lines."""
+    tokens = [name.lower() for name in ROBOTS_TOKENS]
+    ours: Dict[str, List[Tuple[bool, str]]] = {name: [] for name in tokens}
     everyone: List[Tuple[bool, str]] = []
-    named = False
+    named: set = set()
     agents: set = set()
     listing_agents = False
     for line in text.splitlines():
@@ -764,17 +770,17 @@ def _robots_rules(text: str) -> List[Tuple[bool, str]]:
             if not listing_agents:
                 agents, listing_agents = set(), True
             agents.add(value.split("/", 1)[0].strip().lower())
-            named = named or token in agents
+            named |= agents.intersection(tokens)
         elif field in ("allow", "disallow"):
             listing_agents = False
             if not value:
                 continue  # an empty pattern matches nothing
-            for wanted, rules in ((token, ours), ("*", everyone)):
+            for wanted, rules in (*ours.items(), ("*", everyone)):
                 if wanted in agents:
                     rules.append((field == "allow", value))
-            if len(ours) + len(everyone) > MAX_ROBOTS_RULES:
+            if sum(len(rules) for rules in ours.values()) + len(everyone) > MAX_ROBOTS_RULES:
                 raise _TooManyRules()
-    return ours if named else everyone
+    return [ours[name] for name in tokens if name in named] or [everyone]
 
 
 def robots_allows(rules: Sequence[Tuple[bool, str]], path: str) -> bool:
@@ -822,10 +828,10 @@ def read_robots(
         if not text.strip():
             return ROBOTS_ABSENT, everything, None
         try:
-            rules = _robots_rules(text)
+            rule_lists = _robots_rules(text)
         except _TooManyRules:
             return ROBOTS_UNAVAILABLE, nothing, "too_many_rules"
-        allowed = {path: robots_allows(rules, path) for path in nothing}
+        allowed = {path: all(robots_allows(rules, path) for rules in rule_lists) for path in nothing}
         state = ROBOTS_OK if allowed[UCP_PATH] and allowed[ACP_PATH] else ROBOTS_DISALLOWED
         return state, allowed, None
     except Exception:  # noqa: BLE001 - a robots file this cannot read allows nothing
