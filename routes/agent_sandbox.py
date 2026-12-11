@@ -142,8 +142,8 @@ async def _app_name(prod_agent_id: str) -> str:
     return name or prod_agent_id
 
 
-def _created_answer(result: str, created: sandbox.Created) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"result": result, "sandbox_agent_id": created.agent_id, "key_id": created.key_id,
+def _created_answer(created: sandbox.Created) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"result": created.result, "sandbox_agent_id": created.agent_id, "key_id": created.key_id,
                            "key": None, "prefix": None}
     if created.result == "created":
         out["key"], out["prefix"] = created.key, created.prefix
@@ -230,12 +230,12 @@ async def set_up_sandbox(prod_agent_id: str, response: Response, current_user: d
 
     recorded = await links.record_link(prod_agent_id, user_id, created.agent_id)
     if recorded.outcome == links.INSERTED:
-        return _created_answer(created.result, created)
+        return _created_answer(created)
     if recorded.outcome == links.APP_ALREADY_LINKED and recorded.link is not None:
         _check_link_owner(recorded.link, user_id)
         if recorded.link["sandbox_agent_id"] == created.agent_id:
             # A concurrent first visit recorded the same agent first; a key the sandbox made is still this app's.
-            return _created_answer(created.result, created)
+            return _created_answer(created)
         logger.warning("sandbox_provision setup: unlinked sandbox agent %s (app %s already linked)",
                        created.agent_id, prod_agent_id)
         return {"result": "already_set_up", "sandbox_agent_id": recorded.link["sandbox_agent_id"], "key_id": None,
@@ -277,7 +277,7 @@ async def create_sandbox_key(prod_agent_id: str, request: Request, response: Res
     except sandbox.SandboxProvisionError as exc:
         raise _sandbox_refusal(exc) from None
     response.headers["Cache-Control"] = NO_STORE
-    return _created_answer(created.result, created)
+    return _created_answer(created)
 
 
 @router.delete("/{prod_agent_id}/keys/{key_id}")
