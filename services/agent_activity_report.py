@@ -177,7 +177,12 @@ _HANDOFF_ROWS_SQL = """
            e.edge_id, e.converted_at AS edge_converted_at, e.created_at AS edge_created_at,
            e.currency AS edge_currency, e.gross_attributed_gmv_cents AS edge_gross_cents,
            e.refund_amount_cents AS edge_refund_cents,
-           CASE WHEN e.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS edge_rail_sourced
+           CASE WHEN e.metadata->'partner_provenance' IS NOT NULL THEN 1 ELSE 0 END AS edge_rail_sourced,
+           -- For the Rails report only (services/rails_report.tally_ucp): what the store advertised at hand-off,
+           -- and what the shopper paid with as the store reported the sale. Text; the reader parses and checks it.
+           h.context->>'payment_handlers' AS payment_handlers_json,
+           h.context->>'payment_handlers_source' AS payment_handlers_source,
+           e.metadata->>'payment_methods' AS edge_payment_methods_json
       FROM surface_click_events h
       LEFT JOIN surface_click_events c
         ON c.click_id = h.context->>'referral_click_id'

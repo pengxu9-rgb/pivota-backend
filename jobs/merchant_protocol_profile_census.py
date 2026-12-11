@@ -40,9 +40,11 @@ same path (`redirect_sibling`, the rule the merchant-door lane applies in
 services/merchant_ucp_checkout); the next URL is rebuilt from the host and the path constant, and
 the new host goes through both guards. Anything else is recorded as `redirect_refused`.
 
-ROBOTS. The fetched robots.txt is read by this module's own small RFC 9309 reader (plain text in,
-no fetching, linear time): the group that names this crawler's token is used, else the `*` group;
-among the rules of that group that match a path the LONGEST pattern wins, and Allow wins a tie.
+ROBOTS. The fetched robots.txt is read by the shared RFC 9309 reader `services.robots_rules` (plain
+text in, no fetching, linear time), the one crawl_politeness uses: every group naming one of this
+crawler's names (PivotaAgent, or PivotaBot, its name before) binds, merged per name, and a path must
+be allowed by each; the `*` group decides only when none names us. Among the rules that match a path
+the LONGEST pattern wins, and Allow wins a tie.
 `*` and a trailing `$` are understood. A Disallow pattern too large to evaluate (over 512
 characters, or more than 16 `*` once runs of `*` are collapsed) disallows; such an Allow is
 ignored. `robots` in the row is:
@@ -146,7 +148,10 @@ and the totals with four more:
 `wc/ucp/v1` (WooCommerce's own UCP, 11.3+); both are false on a 404/410 (no REST index at the root:
 not WordPress, or WordPress with plain permalinks or in a subfolder, so false means "not found here")
 and null when the answer settles nothing (robots, 401/403 from a security plugin, a body that does
-not parse, the deadline). `wp` is the status or a short code. The three keys never touch `robots`,
+not parse, the deadline). One more answer is false (added 2026-12-11): a 400 from a host that served
+a readable UCP profile at /.well-known/ucp in the same row. The first staging run found 244 of 300
+domains answering so, every one a hosted-platform UCP profile; a WordPress REST index does not answer
+its own root with 400, so these are "not found here" too. A 400 with no readable profile stays null. `wp` is the status or a short code. The three keys never touch `robots`,
 `err` or the stored fact. A domain costs at most 8 requests instead of 6, and the plan line says so.
 Without `--woo` every line is what it was before the option existed.
 
@@ -178,7 +183,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
-from services.crawl_identity import DECLARED_USER_AGENT
+from services import robots_rules
+from services.crawl_identity import DECLARED_USER_AGENT, ROBOTS_PRODUCT_TOKEN, ROBOTS_PRODUCT_TOKENS
 
 FLAG = "MERCHANT_PROTOCOL_PROFILE_SWEEP_ENABLED"
 
@@ -202,15 +208,16 @@ WOO_STORE_NAMESPACE = "wc/store/v1"
 WOO_UCP_NAMESPACE = "wc/ucp/v1"
 MAX_WP_NAMESPACES = 512
 MAX_ROW_LIST = 32
-MAX_ROBOTS_PATTERN_CHARS = 512
-MAX_ROBOTS_PATTERN_STARS = 16
-MAX_ROBOTS_RULES = 5000
+MAX_ROBOTS_PATTERN_CHARS = robots_rules.MAX_PATTERN_CHARS
+MAX_ROBOTS_PATTERN_STARS = robots_rules.MAX_PATTERN_STARS
+MAX_ROBOTS_RULES = robots_rules.MAX_RULES
 
 USER_AGENT = DECLARED_USER_AGENT
 # The product token robots.txt groups are matched on: the name inside the declared User-Agent. The
 # whole User-Agent starts with "Mozilla", which is not a name any robots.txt addresses this crawler by.
-_ROBOTS_TOKEN_MATCH = re.search(r"compatible;\s*([A-Za-z][A-Za-z0-9_-]*)/", USER_AGENT)
-ROBOTS_TOKEN = _ROBOTS_TOKEN_MATCH.group(1) if _ROBOTS_TOKEN_MATCH else USER_AGENT
+ROBOTS_TOKEN = ROBOTS_PRODUCT_TOKEN
+# Every name a robots.txt may address this crawler by (the declared one, then older ones).
+ROBOTS_TOKENS = ROBOTS_PRODUCT_TOKENS
 # `Accept-Encoding: identity`: the body cap is then a cap on the bytes that arrive, and a small
 # compressed body cannot expand past it. A server that compresses anyway is recorded, not decoded.
 _HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "identity"}
@@ -262,6 +269,9 @@ NETWORK_TOKEN = "network_token"
 ACP_SERVICE_CHECKOUT = "checkout"
 #: Statuses that are a clean "this merchant publishes nothing here".
 _PUBLISHES_NOTHING = frozenset({404, 410})
+# With --woo: the /wp-json/ answer that is "not found here" only when the same host served a UCP
+# profile that parses (see `woo_fields`).
+_NOT_WP_WITH_UCP = 400
 #: A row key that is never printed: the ACP document's SERVICES, without its extensions.
 _ACP_SERVICES = "_acp_services"
 
@@ -710,93 +720,20 @@ async def fetch_well_known(
     return Fetched("redirect_refused", None, None)  # the one hop was spent on another redirect
 
 
-# ── robots.txt (RFC 9309, the part two fixed paths need) ─────────────────────────────────────
+# ── robots.txt (RFC 9309): `services.robots_rules`, shared with crawl_politeness ───────────────
+
+_TooManyRules = robots_rules.TooManyRules
+glob_matches = robots_rules.glob_matches
+robots_allows = robots_rules.path_allowed
 
 
-class _TooManyRules(Exception):
-    pass
+def _robots_rules(text: str) -> robots_rules.Robots:
+    """What `text` says to this crawler's names (ROBOTS_TOKENS) and `*`; raises `_TooManyRules`.
 
-
-def glob_matches(pattern: str, path: str) -> bool:
-    """Does a robots path pattern match `path`? `*` is any run of characters, a trailing `$` ties
-    the pattern to the end of the path, anything else is literal (percent-encoding is compared as
-    written), and without `$` the pattern is a prefix.
-
-    Two pointers and one remembered `*`: at most len(pattern) x len(path) steps, never the
-    exponential search a regular expression built from a run of `*` falls into."""
-    if pattern.endswith("$"):
-        pattern = pattern[:-1]
-    elif not pattern.endswith("*"):
-        pattern += "*"
-    p = t = 0
-    star, mark = -1, 0
-    while t < len(path):
-        if p < len(pattern) and pattern[p] == "*":
-            star, mark = p, t
-            p += 1
-        elif p < len(pattern) and pattern[p] == path[t]:
-            p += 1
-            t += 1
-        elif star >= 0:
-            mark += 1
-            p, t = star + 1, mark
-        else:
-            return False
-    while p < len(pattern) and pattern[p] == "*":
-        p += 1
-    return p == len(pattern)
-
-
-def _robots_rules(text: str) -> List[Tuple[bool, str]]:
-    """The (allow, pattern) rules that apply to this crawler: those of every group naming its
-    token, else those of every `*` group. One pass over the lines."""
-    token = ROBOTS_TOKEN.lower()
-    ours: List[Tuple[bool, str]] = []
-    everyone: List[Tuple[bool, str]] = []
-    named = False
-    agents: set = set()
-    listing_agents = False
-    for line in text.splitlines():
-        field, colon, value = line.split("#", 1)[0].partition(":")
-        if not colon:
-            continue
-        field, value = field.strip().lower(), value.strip()
-        if field == "user-agent":
-            if not listing_agents:
-                agents, listing_agents = set(), True
-            agents.add(value.split("/", 1)[0].strip().lower())
-            named = named or token in agents
-        elif field in ("allow", "disallow"):
-            listing_agents = False
-            if not value:
-                continue  # an empty pattern matches nothing
-            for wanted, rules in ((token, ours), ("*", everyone)):
-                if wanted in agents:
-                    rules.append((field == "allow", value))
-            if len(ours) + len(everyone) > MAX_ROBOTS_RULES:
-                raise _TooManyRules()
-    return ours if named else everyone
-
-
-def robots_allows(rules: Sequence[Tuple[bool, str]], path: str) -> bool:
-    """Longest matching pattern wins; Allow wins a tie; no matching rule allows."""
-    best: Optional[Tuple[int, bool]] = None
-    for allow, raw in rules:
-        if len(raw) > MAX_ROBOTS_PATTERN_CHARS and "*" not in raw:
-            too_large = True
-        else:
-            pattern = re.sub(r"\*+", "*", raw)  # a run of `*` means what one does
-            too_large = len(pattern) > MAX_ROBOTS_PATTERN_CHARS or pattern.count("*") > MAX_ROBOTS_PATTERN_STARS
-        if too_large:
-            # Not evaluated. FAIL CLOSED: as a Disallow it disallows, as an Allow it is not there.
-            if allow:
-                continue
-            return False
-        if glob_matches(pattern, path):
-            candidate = (len(pattern), allow)
-            if best is None or candidate > best:
-                best = candidate
-    return best is None or best[1]
+    Every group naming one of our names binds and they are merged per name, so a group written for
+    an older name still binds and a PivotaAgent Allow does not lift a PivotaBot Disallow -- the
+    same reader and rule as `services.crawl_politeness`."""
+    return robots_rules.parse(text, ROBOTS_TOKENS, max_rules=MAX_ROBOTS_RULES)
 
 
 def read_robots(
@@ -823,10 +760,10 @@ def read_robots(
         if not text.strip():
             return ROBOTS_ABSENT, everything, None
         try:
-            rules = _robots_rules(text)
+            robots = _robots_rules(text)
         except _TooManyRules:
             return ROBOTS_UNAVAILABLE, nothing, "too_many_rules"
-        allowed = {path: robots_allows(rules, path) for path in nothing}
+        allowed = {path: robots_rules.allows(robots, ROBOTS_TOKENS, path) for path in nothing}
         state = ROBOTS_OK if allowed[UCP_PATH] and allowed[ACP_PATH] else ROBOTS_DISALLOWED
         return state, allowed, None
     except Exception:  # noqa: BLE001 - a robots file this cannot read allows nothing
@@ -851,20 +788,22 @@ def parse_wp_namespaces(doc: Any) -> Dict[str, Any]:
         return {"ok": False, "reason": "unparseable"}
 
 
-def woo_fields(fetched: Sequence[Any]) -> Dict[str, Any]:
+def woo_fields(fetched: Sequence[Any], ucp_profile_read: bool = False) -> Dict[str, Any]:
     """The three keys `--woo` adds to a row: `wp` (the HTTP status, or a short code when none was
     read), `woo` and `wc_ucp` (True / False, or None when the answer does not settle it).
 
     A 200 that lists namespaces settles both. A 404 or 410 says this is not a WordPress REST index
     at the root (a WordPress with plain permalinks or in a subfolder answers so too, so False is
-    "not found here", not "not WooCommerce"). Anything else settles nothing. Never raises."""
+    "not found here", not "not WooCommerce"). So does a 400 when `ucp_profile_read` (the same host
+    served a UCP profile that parses): a hosted platform's answer, not a WordPress index's. Anything
+    else settles nothing. Never raises."""
     code = None if fetched[0] == CODE_DEADLINE else fetched[0]
     if code == 200:
         facts = parse_wp_namespaces(fetched[1])
         if facts["ok"]:
             return {"wp": 200, "woo": facts["woo"], "wc_ucp": facts["wc_ucp"]}
         return {"wp": f"wp_{facts['reason']}", "woo": None, "wc_ucp": None}
-    if code in _PUBLISHES_NOTHING:
+    if code in _PUBLISHES_NOTHING or (code == _NOT_WP_WITH_UCP and ucp_profile_read is True):
         return {"wp": code, "woo": False, "wc_ucp": False}
     return {"wp": code, "woo": None, "wc_ucp": None}
 
@@ -1098,7 +1037,9 @@ async def run(
                                 wp = await fetch_well_known(client, host, WP_JSON_PATH, **ask)
                             else:
                                 wp = (refusal, None)
-                            row.update(woo_fields(wp))
+                            ucp = fetched[UCP_PATH]
+                            ucp_read = ucp[0] == 200 and parse_ucp_profile(ucp[1])["ok"] is True
+                            row.update(woo_fields(wp, ucp_profile_read=ucp_read))
             except Exception:  # noqa: BLE001 - a per-domain failure never stops the run
                 row = empty_row(domain)
                 row["err"] = "row_failed"
