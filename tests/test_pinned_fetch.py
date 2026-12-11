@@ -255,7 +255,7 @@ async def test_the_certificate_is_checked_against_the_name(net, tmp_path):
     ("https://api.pivota.cc/jwks.json", "prod_reference"),
     ("https://x.staging.pivota.cc/jwks.json", "prod_reference"),
     ("https://id.agenpaz.com/jwks.json", "prod_reference"),
-    ("https://web-production-fedb.up.railway.app/jwks.json", "prod_reference"),
+    ("https://jwks.up.railway.app/jwks.json", "prod_reference"),
     ("https://pivota-prod.example.com/jwks.json", "prod_reference"),
     ("https://2130706433/jwks.json", "bad_host"),
     ("https://0x7f.1/jwks.json", "bad_host"),
