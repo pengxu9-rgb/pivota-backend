@@ -15,8 +15,11 @@
 --                                  row is ended exactly when terminal_at is set, and holds no token then; one store
 --                                  checkout belongs to one purchase (a partial UNIQUE). A BEFORE UPDATE trigger holds
 --                                  the moves a CHECK cannot see: the journal stamp and the store checkout are never
---                                  changed once written (the checkout is cleared only on an ended row), `completing`
---                                  ends only as completed or failed, an ended row never changes state.
+--                                  changed once written (the checkout is cleared only from an ended row no complete
+--                                  was sent for, or by the staging scrub's transaction, SET LOCAL
+--                                  pivota.shop_pay_scrub = 'on'; an ended row takes none), `completing` ends only as
+--                                  completed or failed, an ended row never changes state. The guard's search_path is
+--                                  pinned (pg_catalog, pg_temp).
 --                                  No buyer contact is stored.
 -- shop_pay_rail_worker_heartbeat:  ONE row, the rail worker's last tick, read by the create route.
 --
@@ -112,14 +115,20 @@ CREATE INDEX IF NOT EXISTS idx_shop_pay_purchases_due
 CREATE UNIQUE INDEX IF NOT EXISTS uq_shop_pay_purchases_store_checkout
     ON public.shop_pay_purchases (merchant_domain, store_checkout_id) WHERE store_checkout_id IS NOT NULL;
 
-CREATE OR REPLACE FUNCTION public.shop_pay_purchases_guard() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION public.shop_pay_purchases_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
     IF OLD.complete_started_at IS NOT NULL AND NEW.complete_started_at IS DISTINCT FROM OLD.complete_started_at THEN
         RAISE EXCEPTION 'shop_pay_purchases: the journal stamp is never changed' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.store_checkout_id IS NOT NULL AND NEW.store_checkout_id IS DISTINCT FROM OLD.store_checkout_id
-       AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state) THEN
+       AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state
+                AND (OLD.complete_started_at IS NULL
+                     OR coalesce(current_setting('pivota.shop_pay_scrub', true), '') = 'on')) THEN
         RAISE EXCEPTION 'shop_pay_purchases: the store checkout is never replaced' USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.store_checkout_id IS NULL AND NEW.store_checkout_id IS NOT NULL AND OLD.terminal_at IS NOT NULL THEN
+        RAISE EXCEPTION 'shop_pay_purchases: an ended purchase takes no store checkout' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.state = 'completing' AND NEW.state NOT IN ('completing', 'completed', 'failed') THEN
         RAISE EXCEPTION 'shop_pay_purchases: completing ends only as completed or failed'

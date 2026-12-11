@@ -30,6 +30,8 @@ _SAFE_DB_MARKERS = ("_test", "dialect_check")
 _DROP = "DROP TABLE IF EXISTS public.shop_pay_purchases, public.shop_pay_rail_worker_heartbeat, public.agent_purchases"
 _DROP_GUARD = "DROP FUNCTION IF EXISTS public.shop_pay_purchases_guard()"
 _RUNNER = _ROOT / "scripts/ops/apply_parted_migration.py"
+#: What the staging scrub runs first in its transaction (scripts/ops/reap_staging_preflight._SHOP_PAY_SCRUB_SETTING).
+_SCRUB_SETTING = "SET LOCAL pivota.shop_pay_scrub = 'on'"
 
 AGENT, OWNER = "agent_shoppay_pg", "c" * 64
 FP = "d" * 64
@@ -79,6 +81,14 @@ def _run_kit(*args: str, options: str = ""):
     lines = []
     code = _runner().run([str(_UP), "--apply", *args], url=url, out=lines.append)
     return code, lines
+
+
+def _run_down():
+    """316's down file as its runbook applies it: scripts/ops/apply_parted_migration.py."""
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    lines = []
+    code = _runner().run([str(_DOWN), "--apply"], url=url, out=lines.append)
+    return code, "\n".join(lines)
 
 
 async def _apply_316(db):
@@ -138,7 +148,8 @@ _SHAPE_SQL = {
          WHERE t.tgrelid IN (to_regclass('public.shop_pay_purchases'), to_regclass('public.agent_purchases'))
            AND NOT t.tgisinternal""",
     "functions": """
-        SELECT p.proname AS k, p.prosrc AS v FROM pg_catalog.pg_proc p
+        SELECT p.proname AS k, p.prosrc || ' | ' || coalesce(array_to_string(p.proconfig, ','), '') AS v
+          FROM pg_catalog.pg_proc p
          WHERE p.pronamespace = 'public'::regnamespace AND p.proname = 'shop_pay_purchases_guard'""",
 }
 
@@ -155,7 +166,9 @@ async def test_316_and_the_boot_heal_build_the_same_schema(db):
     import db.shop_pay_rail_ledger as ledger
 
     migrated = await _shape(db)
-    assert list(migrated["triggers"]) == ["trg_shop_pay_purchases_guard"] and list(migrated["functions"])
+    assert list(migrated["triggers"]) == ["trg_shop_pay_purchases_guard"]
+    # R3: the guard's search_path is pinned, by the file and by the heal alike (the parity below).
+    assert migrated["functions"]["shop_pay_purchases_guard"].endswith(" | search_path=pg_catalog, pg_temp")
     assert "uq_shop_pay_purchases_store_checkout" in migrated["indexes"]
     assert len(migrated["constraints"]) >= 13 and "shop_pay_purchases.ck_shop_pay_purchases_token_ends" in \
         migrated["constraints"]
@@ -324,10 +337,29 @@ async def test_every_move_the_review_reproduced_is_refused_by_a_direct_update(db
         # Nor cleared in the same statement that would change an ended row's state.
         await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = NULL, state = 'failed' "
                              "WHERE id = $1", live["id"])
-        # The one change to a recorded checkout: cleared on an ended row that stays ended (the staging scrub's).
-        await raw.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1", live["id"])
+        # R1 (12-11): a checkout a complete was sent for stays on its row, even once the row has ended, so the
+        # partial UNIQUE keeps it from any other purchase...
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1", live["id"])
+        # ...unless the transaction is the staging scrub's (SET LOCAL, so it ends with the transaction).
+        async with raw.transaction():
+            await raw.execute(_SCRUB_SETTING)
+            await raw.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1",
+                              live["id"])
         assert await raw.fetchval("SELECT store_checkout_id FROM public.shop_pay_purchases WHERE id = $1",
                                   live["id"]) is None
+        assert await raw.fetchval("SELECT current_setting('pivota.shop_pay_scrub', true)") in (None, "")
+        # An ended row takes no checkout, not even the one it had.
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_1' WHERE id = $1",
+                      live["id"])
+        await refused(check, "UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_7' WHERE id = $1",
+                      failed["id"])
+        # A checkout no complete was sent for is cleared from an ended row without the setting.
+        await raw.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = 'gid_5' WHERE id = $1", other["id"])
+        await raw.execute("UPDATE public.shop_pay_purchases SET state = 'expired', terminal_at = now(), "
+                          "buyer_token_ciphertext = NULL WHERE id = $1", other["id"])
+        await raw.execute("UPDATE public.shop_pay_purchases SET store_checkout_id = NULL WHERE id = $1", other["id"])
+        assert await raw.fetchval("SELECT store_checkout_id FROM public.shop_pay_purchases WHERE id = $1",
+                                  other["id"]) is None
     finally:
         await raw.close()
 
@@ -351,17 +383,18 @@ async def test_316_down_refuses_while_a_shop_pay_purchase_exists_and_restores_26
     await ledger.create_purchase(agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain="brand.example",
                                  checkout_url="https://brand.example/cart/1:1", market="US", currency="USD",
                                  our_price_minor=4650)
-    with pytest.raises(Exception, match="316 down refused: public.shop_pay_purchases"):
-        await db.execute(_DOWN.read_text("utf-8"))
+    code, printed = _run_down()
+    assert code == 1 and "316 down refused: public.shop_pay_purchases" in printed, printed
     await db.execute("DELETE FROM public.shop_pay_purchases")
     await db.execute("INSERT INTO public.agent_purchases (id, rail, executor, rail_purchase_id) "
                      "VALUES ('pp_sp', 'shop_pay', 'ucp_complete', 'sp_000000000000000000000000')")
-    with pytest.raises(Exception, match="316 down refused: public.agent_purchases"):
-        await db.execute(_DOWN.read_text("utf-8"))
+    code, printed = _run_down()
+    assert code == 1 and "316 down refused: public.agent_purchases" in printed, printed
     assert await _shape(db) == narrow
 
     await db.execute("DELETE FROM public.agent_purchases")
-    await db.execute(_DOWN.read_text("utf-8"))
+    code, printed = _run_down()
+    assert code == 0, printed
     after = await _shape(db)
     assert not [k for k in after["columns"] if k.startswith("shop_pay_")]
     await db.execute(_DROP)

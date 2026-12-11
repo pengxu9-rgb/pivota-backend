@@ -184,15 +184,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_shop_pay_purchases_store_checkout
 #:   * an ended row (completed, failed, refused, expired) never changes state again.
 #: Each refusal is SQLSTATE 23514 (check_violation), as a CHECK's is. Installed once (the boot heal's guard looks for
 #: the trigger by name): a change to it ships as a new migration, as 246's did.
+#: The one session setting under which a recorded store checkout may be cleared from an ended purchase that a complete
+#: was sent for: set (SET LOCAL, in its one transaction) only by the staging scrub, scripts/ops/reap_staging_preflight.py.
+#: Without it such a checkout stays on its row for good, so the partial UNIQUE keeps any other purchase from taking it.
+SCRUB_CLEARS_CHECKOUTS_SETTING = "pivota.shop_pay_scrub"
+#: The guard runs with its own search_path (pg_catalog, pg_temp): it names no table, and no caller's path reaches it.
 _GUARD_FUNCTION_PG = """
-CREATE OR REPLACE FUNCTION shop_pay_purchases_guard() RETURNS trigger LANGUAGE plpgsql AS $fn$
+CREATE OR REPLACE FUNCTION shop_pay_purchases_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp AS $fn$
 BEGIN
     IF OLD.complete_started_at IS NOT NULL AND NEW.complete_started_at IS DISTINCT FROM OLD.complete_started_at THEN
         RAISE EXCEPTION 'shop_pay_purchases: the journal stamp is never changed' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.store_checkout_id IS NOT NULL AND NEW.store_checkout_id IS DISTINCT FROM OLD.store_checkout_id
-       AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state) THEN
+       AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state
+                AND (OLD.complete_started_at IS NULL
+                     OR coalesce(current_setting('pivota.shop_pay_scrub', true), '') = 'on')) THEN
         RAISE EXCEPTION 'shop_pay_purchases: the store checkout is never replaced' USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.store_checkout_id IS NULL AND NEW.store_checkout_id IS NOT NULL AND OLD.terminal_at IS NOT NULL THEN
+        RAISE EXCEPTION 'shop_pay_purchases: an ended purchase takes no store checkout' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.state = 'completing' AND NEW.state NOT IN ('completing', 'completed', 'failed') THEN
         RAISE EXCEPTION 'shop_pay_purchases: completing ends only as completed or failed'
@@ -213,13 +224,16 @@ _GUARD_TRIGGER_MISSING = (
     "NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass('shop_pay_purchases') "
     "AND tgname = 'trg_shop_pay_purchases_guard' AND NOT tgisinternal)"
 )
-#: The same four rules on SQLite (local and test databases).
+#: The same rules on SQLite (local and test databases), where no session setting can be read: a checkout a complete
+#: was sent for is never cleared there.
 _CREATE_GUARD_TRIGGER_SQLITE = """
 CREATE TRIGGER IF NOT EXISTS trg_shop_pay_purchases_guard BEFORE UPDATE ON shop_pay_purchases
 FOR EACH ROW WHEN
     (OLD.complete_started_at IS NOT NULL AND NEW.complete_started_at IS NOT OLD.complete_started_at)
     OR (OLD.store_checkout_id IS NOT NULL AND NEW.store_checkout_id IS NOT OLD.store_checkout_id
-        AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state))
+        AND NOT (NEW.store_checkout_id IS NULL AND OLD.terminal_at IS NOT NULL AND NEW.state = OLD.state
+                 AND OLD.complete_started_at IS NULL))
+    OR (OLD.store_checkout_id IS NULL AND NEW.store_checkout_id IS NOT NULL AND OLD.terminal_at IS NOT NULL)
     OR (OLD.state = 'completing' AND NEW.state NOT IN ('completing', 'completed', 'failed'))
     OR (OLD.state IN ('completed', 'failed', 'refused', 'expired') AND NEW.state <> OLD.state)
 BEGIN

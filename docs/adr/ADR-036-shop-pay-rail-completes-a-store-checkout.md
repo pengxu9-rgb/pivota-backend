@@ -47,7 +47,7 @@ The router takes `shop_pay` on an EXPLICIT choice only. The no-choice rule (A2A 
 
 ### D3. Money safety
 
-- One checkout per purchase: `store_checkout_id` is written once (compare-and-set) and never replaced (a trigger; it is cleared only on an ended row), and no two purchases hold the same store checkout (a partial UNIQUE on `merchant_domain, store_checkout_id`); `create_checkout` carries `pvt-<sp id>-create`; a create timeout is `outcome_unknown`, never resent.
+- One checkout per purchase: `store_checkout_id` is written once (compare-and-set) and never replaced (a trigger; it is cleared only from an ended row no complete was sent for, or by the staging scrub, and an ended row takes none), and no two purchases hold the same store checkout (a partial UNIQUE on `merchant_domain, store_checkout_id`); `create_checkout` carries `pvt-<sp id>-create`; a create timeout is `outcome_unknown`, never resent.
 - One complete per purchase: the journal stamp (`complete_started_at`) and the key `pvt-<sp id>-complete` are written BEFORE the send and never regenerated. The schema holds it too: the stamp is never changed, `completing` needs the stamp and the buyer's whole Pay tap and ends only as `completed` or `failed`, and an ended row (exactly the rows with `terminal_at`) never changes state. A timeout or unreadable answer is the HELD code `complete_outcome_unknown`, then reads only (`get_checkout` with backoff). No automatic resend.
 - No "you weren't charged" unless the store's answer proves it.
 

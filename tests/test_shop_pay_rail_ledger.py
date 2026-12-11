@@ -286,9 +286,33 @@ async def test_the_guard_and_the_tightened_checks_refuse_the_moves_the_review_fo
     await _refused_by_a_check("UPDATE shop_pay_purchases SET state = 'failed' WHERE id = :id", id=done["id"])
     await _refused_by_a_check("UPDATE shop_pay_purchases SET state = 'completing', terminal_at = NULL WHERE id = :id",
                               id=done["id"])
-    # Cleared on an ended row that stays ended: the staging scrub's one change to a recorded checkout.
-    await _raw("UPDATE shop_pay_purchases SET store_checkout_id = NULL WHERE id = :id", id=done["id"])
-    assert (await ledger.get_purchase_internal(done["id"]))["store_checkout_id"] is None
+    # A checkout a complete was sent for stays on its row (SQLite has no session setting: the scrub's exception is
+    # Postgres-only), and an ended row takes no checkout.
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET store_checkout_id = NULL WHERE id = :id", id=done["id"])
+    await _raw("UPDATE shop_pay_purchases SET store_checkout_id = 'gid_5' WHERE id = :id", id=other["id"])
+    await _raw("UPDATE shop_pay_purchases SET state = 'expired', terminal_at = CURRENT_TIMESTAMP, "
+               "buyer_token_ciphertext = NULL WHERE id = :id", id=other["id"])
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET store_checkout_id = 'gid_6' WHERE id = :id",
+                              id=other["id"])
+    # Cleared from an ended row no complete was sent for: the staging scrub's change.
+    await _raw("UPDATE shop_pay_purchases SET store_checkout_id = NULL WHERE id = :id", id=other["id"])
+    assert (await ledger.get_purchase_internal(other["id"]))["store_checkout_id"] is None
+    await _refused_by_a_check("UPDATE shop_pay_purchases SET store_checkout_id = 'gid_5' WHERE id = :id",
+                              id=other["id"])
+
+
+def test_the_scrub_sets_the_one_setting_the_guard_reads():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts/ops/reap_staging_preflight.py"
+    spec = importlib.util.spec_from_file_location("reap_staging_preflight_setting_check", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._SHOP_PAY_SCRUB_SETTING == f"SET LOCAL {ledger.SCRUB_CLEARS_CHECKOUTS_SETTING} = 'on'"
+    # Read through coalesce: an unset setting is NULL, and NULL in the exception would let every clear through.
+    assert f"coalesce(current_setting('{ledger.SCRUB_CLEARS_CHECKOUTS_SETTING}', true), '') = 'on'" in \
+        ledger._GUARD_FUNCTION_PG
 
 
 async def test_the_checks_refuse_what_the_writers_never_write():

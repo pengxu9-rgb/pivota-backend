@@ -747,6 +747,8 @@ _SCRUB_SHOP_PAY_LIVE = (
     "WHERE state IN ('opened', 'awaiting_shop_login', 'building_checkout', 'awaiting_pay') "
     "AND complete_started_at IS NULL"
 )
+#: Transaction-local: gone at COMMIT or ROLLBACK.
+_SHOP_PAY_SCRUB_SETTING = "SET LOCAL pivota.shop_pay_scrub = 'on'"
 _SCRUB_A2A_CONTACT = (
     "UPDATE public.a2a_rail_purchases "
     "SET buyer_email = NULL, shipping_address = NULL, contact_purged_at = clock_timestamp(), "
@@ -1469,6 +1471,11 @@ async def scrub(conn: Any, out: Callable[[str], None], progress: Progress) -> Li
         schema, held = before["schema"], before["held_rows"]
         plans = make_plans(schema, held)
         counts: Dict[str, int] = {}
+        # The Shop Pay guard lets this transaction, and only one that says so, clear the store checkout of an ended
+        # purchase a complete was sent for (db.shop_pay_rail_ledger.SCRUB_CLEARS_CHECKOUTS_SETTING). Only where the
+        # table is: a database without it is not told about it.
+        if "shop_pay_purchases" in schema:
+            await conn.execute(_SHOP_PAY_SCRUB_SETTING)
 
         async def run(what: str, table: str, sql: str) -> None:
             if table in schema:

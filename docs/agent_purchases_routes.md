@@ -771,8 +771,10 @@ lock_timeout): don't. Turning it off again changes nothing: the boot then runs n
 
 **Rollback once 316 is applied**: the oldest image that may run is the one that ships 316 (this PR). An older image's
 boot heal compares `agent_purchases`' CHECKs with 268's exact text and would narrow them back to `('reap', 'a2a')`,
-refusing every Shop Pay parent row. Taking 316 out is its down file
-(`db/migrations/down/316_shop_pay_rail_ledger_down.sql`, a gated one-off; it refuses while any Shop Pay row exists).
+refusing every Shop Pay parent row. Taking 316 out is its down file,
+`db/migrations/down/316_shop_pay_rail_ledger_down.sql`, applied as a gated one-off under its own go by the same runner
+as 316 (`scripts/ops/run_oneoff_job.sh scripts/ops/apply_parted_migration.py <the down file>`, dry run, then
+`--apply`). It is one part in one transaction, and it refuses while any Shop Pay row exists.
 
 ### Held A2A checkouts (operator path)
 
