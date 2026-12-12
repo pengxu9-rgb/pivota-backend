@@ -22,8 +22,12 @@ async def action_guard(rail: str, rail_id: str, agent_id: str, *, lock: bool) ->
     if lock and not IS_POSTGRES:
         # SQLite starts deferred transactions. Reserve the writer before the
         # read so simultaneous form submissions cannot deadlock on upgrade.
-        # No row is changed. Both rails use the same SQLite database.
-        await database.execute("UPDATE agent_purchase_consents SET step = step WHERE 0")
+        # Reserve against the mutable rail table only. The empty predicate
+        # changes no rows and fires no SQLite row triggers. Consents are insert-only.
+        if rail == "a2a":
+            await database.execute("UPDATE a2a_rail_purchases SET updated_at = updated_at WHERE 1 = 0")
+        else:
+            await database.execute("UPDATE reap_agentic_purchases SET updated_at = updated_at WHERE 1 = 0")
     sql = _ACTION_GUARDS[rail] + (" FOR UPDATE" if lock and IS_POSTGRES else "")
     row = await database.fetch_one(sql, {"id": rail_id, "agent_id": agent_id})
     return dict(row) if row is not None else None
