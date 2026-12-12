@@ -604,7 +604,7 @@ async def test_identity_is_asked_only_for_a_read_that_could_count(client, monkey
     token is never looked at."""
     asked = []
 
-    async def spy(headers):
+    async def spy(headers, **_):  # `state=`: the gateway-only dependency's verified identity (none here)
         asked.append(1)
         return True
     monkeypatch.setattr(door_live, "from_gateway", spy)

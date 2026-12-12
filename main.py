@@ -2308,6 +2308,15 @@ async def app_lifespan(_app: FastAPI):
         key_last_used_drainer = start_key_last_used_drainer()
     except Exception as exc:  # noqa: BLE001 - a usage stamp must never stop the boot
         logger.warning("agent key last-used drainer not started: %s", exc)
+    # Google's certs for the gateway identity checks, fetched once on a daemon thread when either check is configured,
+    # so the first purchase after a deploy verifies from a warm cache with no network wait
+    # (utils/purchase_gateway_channel.py). Never blocks or fails the boot.
+    try:
+        from utils.purchase_gateway_channel import prewarm_at_start
+
+        prewarm_at_start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gateway identity certs pre-warm not started: %s", type(exc).__name__)
     try:
         yield
     finally:

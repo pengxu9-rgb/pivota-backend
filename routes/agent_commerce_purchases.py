@@ -59,6 +59,7 @@ from services.payment_orchestration import a2a_purchase_view, agent_run_conditio
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration.rails import A2A_STATE_MAP, RAIL_ID_PREFIX
+from utils import purchase_gateway_channel as gateway_channel
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +373,13 @@ async def _a2a_agent_may_run(route_facts: Mapping[str, Any], *, merchant_host: s
     return await agent_run_condition.agent_may_run("a2a", merchant_host, agent_id=str(route_facts["agent_id"]))
 
 
-@router.post("")
+#: Purchases are opened through the gateway (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY).
+#: Deferred on this create: its refusal waits for the replay lookup, so a direct caller's retry still replays.
+_GATEWAY_ROUTE = "purchases.create"
+
+
+@router.post("", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    _GATEWAY_ROUTE, agent_context=Depends(get_agent_context), defer_for_replay=True))])
 async def create_purchase(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
@@ -451,6 +458,10 @@ async def create_purchase(
         # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
         replayed = await reap_routes._replayed_purchase_id(
             agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key, request_hash=request_hash)
+        # GATEWAY-ONLY, settled HERE, after the key lookup and before every dial: a request without the gateway's
+        # identity (enforce) gets the purchase its own key opened, answered as any replay is (a Reap replay records
+        # the consent again), and opens nothing (utils/purchase_gateway_channel.py).
+        gateway_channel.settle_deferred(request, route=_GATEWAY_ROUTE, callers_purchase=bool(replayed))
         if door_dark:
             return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
         if replayed and replayed.startswith("rp_"):
@@ -505,14 +516,14 @@ async def create_purchase(
         # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
         door_read_from_gateway = (
             req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
-            and await door_live_proof.from_gateway(request.headers))
+            and await door_live_proof.from_gateway(request.headers, state=request.state))
         try:
             return await _open_a2a_purchase(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
             product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
             consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
                 idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
-                door_read_from_gateway=door_read_from_gateway,
+                door_read_from_gateway=door_read_from_gateway, request=request,
             )
         except _LostKeyRace:
             # A concurrent request with this key opened a Reap purchase first: Reap replays it.
@@ -520,6 +531,10 @@ async def create_purchase(
     except reap_routes._PurchasePersistenceUnavailable:
         return JSONResponse(status_code=503, content={"error": "checkout_outcome_unknown"})
     except reap_svc.PurchaseRefused as exc:
+        # A refusal before (or at) the key lookup, for a request the gateway-only gate deferred: the 403, unless it is
+        # the conflict naming the caller's own purchase.
+        gateway_channel.settle_deferred(
+            request, route=_GATEWAY_ROUTE, callers_purchase=_names_the_callers_purchase(exc))
         if door_dark and not _names_the_callers_purchase(exc):
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
@@ -531,6 +546,7 @@ async def _open_a2a_purchase(
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False, door_read_from_gateway: bool = False,
+    request: Optional[Request] = None,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
@@ -602,6 +618,9 @@ async def _open_a2a_purchase(
     )
     if cart_url is None:
         raise reap_svc.PurchaseRefused("row_variant_unverified")
+    # THE OPEN POINT, gateway-only: an unverified request (enforce) opens nothing, whatever path reached here.
+    if request is not None:
+        gateway_channel.refuse_at_open_point(request, route=_GATEWAY_ROUTE)
     # Fail closed: no click row, no purchase (`issue_click` raises on a database error).
     await issue_click(IssuedClick(
         click_id=click_id, surface=_A2A_CLICK_SURFACE, commerce_surface=_A2A_CLICK_SURFACE,
