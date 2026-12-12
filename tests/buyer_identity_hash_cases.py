@@ -41,6 +41,7 @@ OWNER_TABLES = (
     "reap_unopened_attempt_retirements",
     "a2a_rail_buyer_refs",
     "a2a_rail_purchases",
+    "shop_pay_purchases",
 )
 
 
@@ -165,6 +166,30 @@ async def test_an_identity_with_legacy_rows_in_any_owner_table_keeps_its_legacy_
     await _seed(owner_db, table, AGENT, legacy_hash())
 
     assert await buyer_vault.resolve_agent_user_ref_hash(AGENT, USER_REF) == legacy_hash()
+
+
+async def test_an_optional_owner_table_not_built_yet_is_skipped_never_a_503(owner_db):
+    """316 is applied by its own go after the code that lists shop_pay_purchases is deployed (ADR-036): until then the
+    lookup reads every other table, and an identity's legacy rows there still keep its hash."""
+    assert buyer_vault._OPTIONAL_OWNER_KEYED_TABLES == {"shop_pay_purchases"}
+    await owner_db.execute("DROP TABLE shop_pay_purchases")
+    assert await buyer_vault.resolve_agent_user_ref_hash(AGENT, USER_REF) == dedicated_hash()
+    await _seed(owner_db, "a2a_rail_purchases", AGENT, legacy_hash())
+    assert await buyer_vault.resolve_agent_user_ref_hash(AGENT, USER_REF) == legacy_hash()
+
+
+async def test_a_failed_read_of_whether_an_optional_table_exists_is_a_503(owner_db, monkeypatch):
+    await _seed(owner_db, "a2a_rail_purchases", AGENT, legacy_hash())
+    real = owner_db.fetch_one
+
+    async def _catalog_down(query, *a, **k):
+        if "present" in str(query):
+            raise RuntimeError("catalog read failed")
+        return await real(query, *a, **k)
+
+    monkeypatch.setattr(owner_db, "fetch_one", _catalog_down)
+    with pytest.raises(buyer_vault.BuyerIdentityHashUnavailable):
+        await buyer_vault.resolve_agent_user_ref_hash(AGENT, USER_REF)
 
 
 async def test_another_agents_legacy_row_does_not_pull_this_identity_back(owner_db):
