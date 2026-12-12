@@ -499,13 +499,17 @@ def test_a_page_only_step_never_carries_a_url_whatever_the_detail_holds():
                                                                          "page_step": {"kind": wrong}})
 
 
-def test_the_rail_asks_for_no_consent_step_until_its_migration():
+def test_the_rail_asks_for_its_sign_in_consent_only_while_it_waits_for_the_login():
     for rail_state in sp_ledger.PURCHASE_STATES:
-        assert purchase_consent.step_for("shop_pay", rail_state) is None
-    for unified in ("needs_payment_method", "locking", "awaiting_buyer_authorization", "placing"):
+        expected = "wallet_sign_in" if rail_state == "awaiting_shop_login" else None
+        assert purchase_consent.step_for("shop_pay", rail_state) == expected
+    for unified in ("locking", "awaiting_buyer_authorization", "placing"):
         assert purchase_consent.view_step("shop_pay", unified, {}) is None
         assert purchase_consent.consent_block(agent_id=AGENT, rail="shop_pay", rail_purchase_id="sp_" + "1" * 24,
                                               unified=unified, consents=frozenset()) is None
+    block = purchase_consent.consent_block(agent_id=AGENT, rail="shop_pay", rail_purchase_id="sp_" + "1" * 24,
+                                           unified="needs_payment_method", consents=frozenset())
+    assert block["step"] == "wallet_sign_in" and block["satisfied"] is False
     # The other rails are unchanged.
     assert purchase_consent.view_step("a2a", "needs_payment_method", {}) == "card_binding"
     assert purchase_consent.step_for("reap", "awaiting_approval") == "approval"

@@ -183,6 +183,23 @@ def guarded_ddl(table: str, needed: str, ddl: str) -> str:
         """
 
 
+async def heal_still_needed(needed: str) -> bool:
+    """A heal's guard read on its own, with no DDL: what `guarded_ddl` would act on. For production, where a boot
+    only reads whether a hand-applied migration is in place and never builds it (its kit applies it, under its own
+    go: a deploy or a flag flip never takes a table lock for it).
+
+    Read under the heal lock_timeout in its own transaction (`needed` may call pg_get_constraintdef, which takes
+    ACCESS SHARE, so it could otherwise wait behind the kit's own ALTER). A lock timeout or any other failure
+    answers True: not known to be in place, so the caller treats it as missing (fail closed)."""
+    try:
+        async with database.transaction():
+            await database.execute(text(f"SET LOCAL lock_timeout = '{HEAL_LOCK_TIMEOUT}'"))
+            return bool(await database.fetch_val(text(f"SELECT ({needed}) AS needed")))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("schema guard: could not read a heal's guard, treated as needed: %s", exc)
+        return True
+
+
 def column_is_not_null(table: str, column: str) -> str:
     """True while `table`.`column` exists and is NOT NULL (its DROP NOT NULL is needed)."""
     return f"""EXISTS (

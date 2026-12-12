@@ -151,3 +151,72 @@ async def test_a_boot_with_the_flag_off_issues_no_ddl_on_316s_tables_and_with_it
     monkeypatch.delenv(_ENV)
     await ensure_required_schema_light()
     assert await ours() == []
+
+
+async def test_production_never_applies_316_at_boot_even_with_the_flag_on(db, monkeypatch, caplog):
+    """The flag turned on before 316's kit has run: production's real boot issues no DDL on 316's tables or the
+    parent (a deploy or a flag flip never takes a table lock for a hand-applied migration) and logs an ERROR for the
+    parent's CHECKs and for the rail's tables. Off production the same boot builds them (the positive control), and
+    production's boot after that is quiet."""
+    import logging
+
+    from db.schema_guard import ensure_required_schema_light
+
+    database, ours = db
+    before = await _defs(database)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    monkeypatch.setenv(_ENV, "true")
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == []
+    assert await _defs(database) == before
+    assert await _shop_pay_tables(database) == 0
+    errors = sorted(r.name for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage())
+    assert errors == ["db.agent_purchase_ledger", "db.shop_pay_rail_ledger"], [r.getMessage() for r in caplog.records]
+
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await ensure_required_schema_light()
+    built = await ours()
+    assert ("ALTER TABLE", "public.agent_purchases") in built and ("CREATE TABLE", "public.shop_pay_purchases") in built
+
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == []
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage()]
+
+    # Each part of 316 is read, not only the first: the guard trigger dropped, then the parent's executor CHECK put
+    # back to 268's (its rail CHECK still 316's). Each is an ERROR from its own module, and still no DDL.
+    def logged():
+        return sorted(r.name for r in caplog.records if r.levelno == logging.ERROR and "316" in r.getMessage())
+
+    await database.execute("DROP TRIGGER trg_shop_pay_purchases_guard ON public.shop_pay_purchases")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.shop_pay_rail_ledger"]
+
+    executor_268 = {name: d for name, d, _ in before}["ck_agent_purchases_executor"]
+    await database.execute("ALTER TABLE public.agent_purchases DROP CONSTRAINT ck_agent_purchases_executor")
+    await database.execute(f"ALTER TABLE public.agent_purchases ADD CONSTRAINT ck_agent_purchases_executor {executor_268}")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.agent_purchase_ledger", "db.shop_pay_rail_ledger"]
+
+    # And the other way round: the executor CHECK 316's again (a staging boot heals both), the rail CHECK 268's.
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    await ensure_required_schema_light()
+    await ours()
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    rail_268 = {name: d for name, d, _ in before}["ck_agent_purchases_rail"]
+    await database.execute("ALTER TABLE public.agent_purchases DROP CONSTRAINT ck_agent_purchases_rail")
+    await database.execute(f"ALTER TABLE public.agent_purchases ADD CONSTRAINT ck_agent_purchases_rail {rail_268}")
+    await ours()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await ensure_required_schema_light()
+    assert await ours() == [] and logged() == ["db.agent_purchase_ledger"]
