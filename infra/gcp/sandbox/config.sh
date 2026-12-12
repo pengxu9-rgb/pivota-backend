@@ -97,10 +97,13 @@ fi
 # function). Accepted: blank lines, lines starting with #, and exactly one line each of
 #   SUBNET_RANGE=<a.b.c.d/nn>
 #   PSA_RANGE_START=<a.b.c.d>
-# with nothing else on the line (no quotes, spaces, `;` or `$`). Any other line refuses the run.
-SUBNET_RANGE="" PSA_RANGE_START=""
+# with nothing else on the line (no quotes, spaces, `;` or `$`), and at most one line of
+#   PROVISION_ALLOWED_SOURCE_RANGES=<a.b.c.d/nn>[,<a.b.c.d/nn>...]   (may be empty; see below)
+# Any other line refuses the run.
+SUBNET_RANGE="" PSA_RANGE_START="" PROVISION_ALLOWED_SOURCE_RANGES=""
 _sbx_local_refuse(){ printf 'refusing: %s line %s: %s\n' "$SANDBOX_LOCAL_CONFIG" "$1" "$2" >&2; exit 2; }
-_sbx_n=0 _sbx_seen_s=0 _sbx_seen_p=0
+_sbx_n=0 _sbx_seen_s=0 _sbx_seen_p=0 _sbx_seen_a=0
+_sbx_cidr='[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}'
 while IFS= read -r _sbx_line || [ -n "$_sbx_line" ]; do
   _sbx_n=$((_sbx_n + 1))
   case "$_sbx_line" in ''|'#'*) continue ;; esac
@@ -110,11 +113,14 @@ while IFS= read -r _sbx_line || [ -n "$_sbx_line" ]; do
   elif [[ "$_sbx_line" =~ ^PSA_RANGE_START=([0-9]{1,3}(\.[0-9]{1,3}){3})$ ]]; then
     [ "$_sbx_seen_p" = 0 ] || _sbx_local_refuse "$_sbx_n" "PSA_RANGE_START is set twice"
     PSA_RANGE_START="${BASH_REMATCH[1]}"; _sbx_seen_p=1
+  elif [[ "$_sbx_line" =~ ^PROVISION_ALLOWED_SOURCE_RANGES=((${_sbx_cidr})(,${_sbx_cidr})*)?$ ]]; then
+    [ "$_sbx_seen_a" = 0 ] || _sbx_local_refuse "$_sbx_n" "PROVISION_ALLOWED_SOURCE_RANGES is set twice"
+    PROVISION_ALLOWED_SOURCE_RANGES="${BASH_REMATCH[1]}"; _sbx_seen_a=1
   else
-    _sbx_local_refuse "$_sbx_n" "only SUBNET_RANGE=<a.b.c.d/nn> and PSA_RANGE_START=<a.b.c.d> lines are allowed (the file is parsed, never run)"
+    _sbx_local_refuse "$_sbx_n" "only SUBNET_RANGE=<a.b.c.d/nn>, PSA_RANGE_START=<a.b.c.d> and PROVISION_ALLOWED_SOURCE_RANGES=<a.b.c.d/nn>[,...] lines are allowed (the file is parsed, never run)"
   fi
 done < "$SANDBOX_LOCAL_CONFIG"
-unset _sbx_n _sbx_seen_s _sbx_seen_p _sbx_line
+unset _sbx_n _sbx_seen_s _sbx_seen_p _sbx_seen_a _sbx_line _sbx_cidr
 # Both private (RFC 1918 only, not merely "not public"), the subnet a /24-/28, the PSA a /20 on its
 # own boundary, and no overlap.
 if ! python3 -I -c '
@@ -128,6 +134,41 @@ sys.exit(0 if ok else 1)' "$SUBNET_RANGE" "$PSA_RANGE_START" 2>/dev/null; then
   printf 'refusing: %s must set SUBNET_RANGE (an RFC 1918 /24-/28) and PSA_RANGE_START (the start of an RFC 1918 /20 that does not overlap it)\n' "$SANDBOX_LOCAL_CONFIG" >&2
   exit 2
 fi
+# PROVISION_ALLOWED_SOURCE_RANGES (optional here; setup_sandbox_lb.sh requires it): the source addresses the
+# Cloud Armor policy on the `provision` backend allows (everything else gets 403). It is production's egress NAT
+# address (read by the step-3 probe), as /32. Each item: a public IPv4 CIDR written on its own boundary, a /24
+# to /32, every address in it globally routable (no private, CGNAT, documentation, loopback, link-local,
+# multicast or reserved address); at most 5 items (Cloud Armor's sub-expression limit), no overlap.
+provision_ranges_problem(){ # ranges -> prints the problem and returns 1, or returns 0
+  python3 -I -c '
+import ipaddress, sys
+def bad(why):
+    print(why)
+    sys.exit(1)
+items = sys.argv[1].split(",") if sys.argv[1] else []
+if not items:
+    bad("empty")
+if len(items) > 5:
+    bad("more than 5 ranges")
+nets = []
+for it in items:
+    try:
+        n = ipaddress.IPv4Network(it, strict=True)
+    except ValueError:
+        bad(it + " is not a CIDR on its own boundary")
+    if not 24 <= n.prefixlen <= 32:
+        bad(it + " is wider than /24")
+    if not all(a.is_global for a in n):
+        bad(it + " holds a private, shared, documentation or reserved address")
+    if any(n.overlaps(m) for m in nets):
+        bad(it + " overlaps another range")
+    nets.append(n)' "$1"
+}
+if [ -n "$PROVISION_ALLOWED_SOURCE_RANGES" ] && ! _sbx_why=$(provision_ranges_problem "$PROVISION_ALLOWED_SOURCE_RANGES"); then
+  printf 'refusing: %s: PROVISION_ALLOWED_SOURCE_RANGES: %s\n' "$SANDBOX_LOCAL_CONFIG" "$_sbx_why" >&2
+  exit 2
+fi
+unset _sbx_why
 ROUTER=sandbox-router
 NAT=sandbox-nat
 EGRESS_IP_NAME=sandbox-egress-ip
@@ -164,6 +205,18 @@ SA_IMPORT="sa-catalog-import@${SANDBOX_PROJECT}.iam.gserviceaccount.com"
 # One-off jobs only (RUNBOOK steps 10b and 14): the gateway schema migration and the gateway
 # service-agent registration. No Cloud Run service runs as it.
 SA_OPS="sa-sandbox-ops@${SANDBOX_PROJECT}.iam.gserviceaccount.com"
+# The `provision` service (portal -> sandbox provisioning, rollout step 4). Its own identity: it reads exactly the
+# two secrets in secrets/provision.list and holds no project-level role.
+SA_PROVISION="sa-sandbox-provision@${SANDBOX_PROJECT}.iam.gserviceaccount.com"
+# The provision service's two secrets (== the right-hand sides of secrets/provision.list; a test keeps them equal).
+# bootstrap creates them EMPTY; the ops kit's one-off job (as sa-sandbox-ops) makes both values inside the job and
+# adds them as versions, so sa-sandbox-ops holds secretVersionAdder on exactly these two, and nothing reads a value
+# but sa-sandbox-provision.
+PROVISION_SECRETS="SANDBOX_PROVISION_DATABASE_URL SANDBOX_PROVISION_OWNER_SECRET"
+# The provision service's dark switch, rendered into env/provision.yaml. NOT overridable from the environment: the
+# release tag's own config.sh decides it, so turning it on (rollout step 5) is a reviewed commit and a new tag.
+# check_profile.py refuses "true" while a placeholder in env/provision.yaml is unfilled.
+SANDBOX_PROVISION_ENABLED=false
 
 # The sandbox gateway's service agent id (not a secret). env/web.yaml and env/worker.yaml carry it in
 # ISSUING_AGENT_EXCLUDED_AGENT_IDS / ISSUING_ASSERTION_VOUCHER_AGENT_IDS; RUNBOOK step 14 registers

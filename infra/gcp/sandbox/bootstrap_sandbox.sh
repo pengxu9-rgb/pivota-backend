@@ -8,8 +8,10 @@
 #   project   create the project in the org, link billing, enable APIs
 #   network   custom VPC + subnet (Private Google Access), PSA peering, Cloud NAT on a reserved IP
 #   sql       Cloud SQL Postgres 17 (private IP only) + database + user
-#   secrets   DB secrets, minted internal keys, the EMPTY REAP_API_KEY container
-#   iam       service accounts, per-secret access, logging/metrics roles, registry read
+#   secrets   DB secrets, minted internal keys, the EMPTY REAP_API_KEY container, the two EMPTY provision
+#             secret containers (their values are made by the provision ops kit's job, never here)
+#   iam       service accounts, per-secret access, logging/metrics roles, registry read; the provision
+#             service's account (no project-level role) and the ops job's version-add on its two secrets
 #
 # Idempotent: every create is preceded by a describe. Nothing here touches pivota-prod or
 # pivota-staging; the only other project it writes to is pivota-shared, and only to grant the
@@ -156,9 +158,21 @@ print(f"SCRAM-SHA-256${it}:{b64(salt)}${b64(hashlib.sha256(ck).digest())}:{b64(s
 # boot check refuses a live-format key, and the MCP door's loopback call presents this key.
 ak_test_key(){ printf 'ak_test_%s' "$(openssl rand -hex 32)"; }
 
-minted_secret_names(){ # every secret named in secrets/*.list that is not DB or Reap
+# shellcheck disable=SC2086  # PROVISION_SECRETS is a space-separated list of plain names, split on purpose
+minted_secret_names(){ # every secret named in secrets/*.list that is not DB, Reap or provision's
   cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//' | sort -u \
-    | grep -vxE 'DATABASE_URL|DATABASE_URL_NOVERIFY|SCHEMA_APPLY_DATABASE_URL|SCHEMA_APPLY_ROLE_VERIFIER|REAP_API_KEY'
+    | grep -vxE 'DATABASE_URL|DATABASE_URL_NOVERIFY|SCHEMA_APPLY_DATABASE_URL|SCHEMA_APPLY_ROLE_VERIFIER|REAP_API_KEY' \
+    | grep -vxF -f <(printf '%s\n' $PROVISION_SECRETS)
+}
+# The provision service's secrets and their origin label: its DB role's DSN (the sandbox's Cloud SQL) and the
+# owner_ref HMAC key (minted in the sandbox). Both are CONTAINERS only here: the ops kit's one-off job, as
+# sa-sandbox-ops, makes each value inside the job and adds it as a version, so no value ever leaves the job.
+provision_secret_origin(){
+  case "$1" in
+    SANDBOX_PROVISION_DATABASE_URL) echo sandbox-cloudsql ;;
+    SANDBOX_PROVISION_OWNER_SECRET) echo minted-in-sandbox ;;
+    *) echo "no origin for provision secret $1" >&2; exit 1 ;;
+  esac
 }
 
 # `gcloud sql users create --password=...` would put the password on gcloud's argv (visible in
@@ -235,6 +249,13 @@ phase_secrets(){
   ensure_container REAP_API_KEY reap-sandbox
   has_version REAP_API_KEY && echo "  REAP_API_KEY has a version" || echo "  REAP_API_KEY has NO version yet (expected until step 4)"
 
+  say "provision secrets: containers only (the provision ops kit adds the values; nothing is written here)"
+  local ps
+  for ps in $PROVISION_SECRETS; do
+    ensure_container "$ps" "$(provision_secret_origin "$ps")"
+    has_version "$ps" && echo "  $ps has a version" || echo "  $ps has NO version yet (expected until the provision ops kit runs)"
+  done
+
   say "internal keys, minted here (never copied from staging or prod)"
   local n
   for n in $(minted_secret_names); do
@@ -248,6 +269,7 @@ sa_for_list(){ # secrets/<name>.list -> service account email
   case "$1" in
     web) echo "$SA_BACKEND" ;; worker) echo "$SA_WORKER" ;; gateway) echo "$SA_GATEWAY" ;;
     agenpaz) echo "$SA_AGENPAZ" ;; catalog-import|schema-apply) echo "$SA_IMPORT" ;; ops) echo "$SA_OPS" ;;
+    provision) echo "$SA_PROVISION" ;;
     *) echo "unknown secrets list $1" >&2; exit 1 ;;
   esac
 }
@@ -264,6 +286,16 @@ phase_iam(){
         --role="$role" --condition=None --quiet >/dev/null
     done
   done
+
+  say "the provision service's account: NO project-level role"
+  # Not in the loop above: it gets none of the observability roles either. Cloud Run collects a service's
+  # stdout/stderr whatever its account may do, and provision writes no metric or trace through an API. It
+  # reaches Cloud SQL on its private IP with a password (as web does: no cloudsql.client), egresses through the
+  # VPC (direct VPC egress needs nothing of the runtime account) and needs no registry read (the Cloud Run
+  # service agent pulls the image). Its only grants are secretAccessor on its two secrets, below.
+  email="$SA_PROVISION"
+  have g iam service-accounts describe "$email" \
+    || run g iam service-accounts create "${email%%@*}" --display-name="sandbox ${email%%@*}"
 
   say "the default Compute service account loses its automatic roles/editor"
   # A new project grants <N>-compute@developer.gserviceaccount.com roles/editor (unless org policy
@@ -290,6 +322,15 @@ print("yes" if any(b.get("role")=="roles/editor" and os.environ["M"] in b.get("m
       retry g secrets add-iam-policy-binding "$secret" --member="serviceAccount:$email" \
         --role=roles/secretmanager.secretAccessor --quiet >/dev/null
     done
+  done
+
+  say "the provision ops kit's job may ADD a version to the two provision secrets (it never reads one)"
+  # The kit's one-off job runs as sa-sandbox-ops with the admin DATABASE_URL (ops.list): it generates the
+  # provision role's password and the owner secret inside the job, sets the role, and adds both versions itself.
+  # secretVersionAdder can add a version and nothing else: no read, no disable, no IAM change.
+  for secret in $PROVISION_SECRETS; do
+    retry g secrets add-iam-policy-binding "$secret" --member="serviceAccount:$SA_OPS" \
+      --role=roles/secretmanager.secretVersionAdder --quiet >/dev/null
   done
 
   say "image registry read in $SHARED_PROJECT (the ONLY write this script makes outside the sandbox)"

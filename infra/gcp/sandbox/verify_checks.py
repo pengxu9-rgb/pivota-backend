@@ -19,16 +19,29 @@ Checks:
                    default Compute SA), and every service account / service agent belongs to the
                    sandbox or is a Google-managed agent of the sandbox's own project number
   secret-policy    one secret's policy: only roles/secretmanager.secretAccessor, held exactly by the
-                   --expect-member set (derived from secrets/*.list)
+                   --expect-member set (derived from secrets/*.list), and roles/secretmanager.secretVersionAdder
+                   held exactly by the --expect-adder set (sa-sandbox-ops on the two provision secrets; none
+                   elsewhere)
   partner-secret-policy  a SANDBOX_PARTNER_KEY_<agent> secret: only secretVersionAdder and viewer, each
                    held exactly by the --expect-member set (the 14b job's account); no accessor
   registry-policy  a pivota-shared repo policy: sandbox principals hold artifactregistry.reader only
   run-service      a Cloud Run service spec: runs as --service-account, image digest-pinned from
                    pivota-shared, env contract, every secret reference resolves to THIS project
                    (secretKeyRef names AND the run.googleapis.com/secrets alias annotation), and
-                   every mounted secret is one secrets/<svc>.list names (--expect-member = names)
+                   every mounted secret is one secrets/<svc>.list names (--expect-member = names);
+                   for `provision` also: ingress internal-and-cloud-load-balancing, min instances >= 1, the
+                   uvicorn provision_app command, and EXACTLY its listed secrets mounted
   run-invoker      a Cloud Run service's IAM: roles/run.invoker only; allUsers only on the public
                    services; any other member must be a sandbox principal
+  provision-armor  the Cloud Armor policy sandbox-provision-allow: exactly two rules, none in preview:
+                   priority 1000 allow with inIpRange(origin.ip, ...) of exactly the --allowed-range set,
+                   and the default rule deny(403)
+  provision-backend  backend service sandbox-bes-provision: that policy attached, one backend (the
+                   serverless NEG sandbox-neg-provision), logging on at sample rate 1.0
+  provision-neg    the NEG sandbox-neg-provision: serverless, Cloud Run service `provision`
+  url-map          the HTTPS url map: exactly the two hosts; the gateway host's matcher defaults to
+                   bes-gateway and routes ONLY /_provision/* to bes-provision (--require-provision), the
+                   AgenPaz host's defaults to bes-agenpaz with no other route; nothing else names bes-provision
 """
 from __future__ import annotations
 
@@ -42,7 +55,13 @@ GOOGLE_AGENT_DOMAINS = re.compile(
     r"compute-system\.iam\.gserviceaccount\.com|container-engine-robot\.iam\.gserviceaccount\.com|"
     r"cloudbuild\.gserviceaccount\.com|cloudservices\.gserviceaccount\.com|"
     r"gs-project-accounts\.iam\.gserviceaccount\.com|cloud-sql\.iam\.gserviceaccount\.com)$")
-PUBLIC_SERVICES = {"web", "gateway", "agenpaz"}
+PUBLIC_SERVICES = {"web", "gateway", "agenpaz", "provision"}
+PROVISION_INGRESS = "internal-and-cloud-load-balancing"
+PROVISION_PATH = "/_provision/*"
+PROVISION_ARMOR = "sandbox-provision-allow"
+ARMOR_ALLOW_PRIORITY, ARMOR_DEFAULT_PRIORITY = 1000, 2147483647
+#: the container's command and args deploy_sandbox.sh gives `provision` (the image's CMD serves main:app)
+PROVISION_COMMAND = (["sh"], ["-c", 'exec uvicorn provision_app:app --host 0.0.0.0 --port "${PORT:-8080}"'])
 
 
 def _members(policy: dict):
@@ -163,7 +182,7 @@ def sandbox_resources(results, project: str, number: str, drop_bucket: str = "",
             if role in IMPERSONATION_ROLES or role in ("roles/owner", "roles/editor"):
                 out.append(f"{resource}: {role} for {m}")
             if m in ("allUsers", "allAuthenticatedUsers"):
-                public_run = role == "roles/run.invoker" and re.search(r"/services/(web|gateway|agenpaz)$", resource)
+                public_run = role == "roles/run.invoker" and re.search(r"/services/(web|gateway|agenpaz|provision)$", resource)
                 if m == "allAuthenticatedUsers" or not public_run:
                     out.append(f"{resource}: {role} for {m}")
                 continue
@@ -176,18 +195,25 @@ def sandbox_resources(results, project: str, number: str, drop_bucket: str = "",
     return out
 
 
-def secret_policy(policy: dict, expect: list[str], **_) -> list[str]:
-    out, seen = [], set()
+def secret_policy(policy: dict, expect: list[str], expect_adder=(), **_) -> list[str]:
+    out, seen, adders = [], set(), set()
     for role, m in _members(policy):
-        if role != "roles/secretmanager.secretAccessor":
-            out.append(f"unexpected role {role} for {m}")
-        else:
+        if role == "roles/secretmanager.secretAccessor":
             seen.add(m)
+        elif role == "roles/secretmanager.secretVersionAdder":
+            adders.add(m)
+        else:
+            out.append(f"unexpected role {role} for {m}")
     want = set(expect)
     for m in sorted(seen - want):
         out.append(f"unexpected accessor {m}")
     for m in sorted(want - seen):
         out.append(f"missing accessor {m}")
+    want_adders = set(expect_adder)
+    for m in sorted(adders - want_adders):
+        out.append(f"unexpected secretVersionAdder {m}")
+    for m in sorted(want_adders - adders):
+        out.append(f"missing secretVersionAdder {m}")
     return out
 
 
@@ -269,6 +295,144 @@ def run_service(spec: dict, project: str, number: str, svc: str, service_account
             out.append(f"{n} mounts {target}, a secret of another project")
         elif real not in expect:
             out.append(f"{n} mounts secret {real!r}, which secrets/{svc}.list does not name")
+    if svc == "provision":
+        out += _provision_service(spec, c, refs, aliases, expect)
+    return out
+
+
+def _provision_service(spec: dict, c: dict, refs, aliases, expect) -> list[str]:
+    out = []
+    ingress = (spec.get("metadata", {}).get("annotations") or {}).get("run.googleapis.com/ingress")
+    if ingress != PROVISION_INGRESS:
+        out.append(f"ingress is {ingress!r}, not {PROVISION_INGRESS} (only the LB, behind Cloud Armor, may reach it)")
+    tann = spec.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations") or {}
+    raw = str(tann.get("autoscaling.knative.dev/minScale", ""))
+    if not (raw.isdigit() and int(raw) >= 1):
+        out.append(f"min instances is {raw or 'unset'!r}, not at least 1")
+    if (c.get("command"), c.get("args")) != PROVISION_COMMAND:
+        out.append(f"command {c.get('command')!r} args {c.get('args')!r} are not the provision_app uvicorn command")
+    mounted = set()
+    for _, name in refs:
+        target = aliases.get(name, name)
+        m = re.match(r"projects/([^/]+)/secrets/([^/]+)$", target)
+        mounted.add(m.group(2) if m else target)
+    for name in sorted(set(expect) - mounted):
+        out.append(f"secret {name!r} from secrets/provision.list is not mounted")
+    return out
+
+
+def _name(url) -> str:
+    return str(url or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+def armor_expression(ranges) -> str:
+    """The exact rule-1000 expression setup_sandbox_lb.sh writes for these ranges."""
+    return " || ".join(f"inIpRange(origin.ip, '{r}')" for r in ranges)
+
+
+def provision_armor(policy: dict, allowed_range=(), **_) -> list[str]:
+    out = []
+    if not allowed_range:
+        return ["no --allowed-range given (PROVISION_ALLOWED_SOURCE_RANGES is empty): the allowlist is NOT verified"]
+    if policy.get("name") != PROVISION_ARMOR:
+        out.append(f"policy is {policy.get('name')!r}, not {PROVISION_ARMOR}")
+    if policy.get("type", "CLOUD_ARMOR") != "CLOUD_ARMOR":
+        out.append(f"policy type {policy.get('type')!r}")
+    rules = {}
+    for r in policy.get("rules") or []:
+        try:
+            pr = int(r.get("priority"))
+        except (TypeError, ValueError):
+            out.append(f"a rule without a readable priority: {r!r}")
+            continue
+        rules[pr] = r
+        if r.get("preview"):
+            out.append(f"rule {pr} is in preview (logged, not enforced)")
+    extra = sorted(set(rules) - {ARMOR_ALLOW_PRIORITY, ARMOR_DEFAULT_PRIORITY})
+    if extra:
+        out.append(f"rules at priorities {extra} (only {ARMOR_ALLOW_PRIORITY} and the default may exist)")
+    allow = rules.get(ARMOR_ALLOW_PRIORITY)
+    if not allow:
+        out.append(f"no rule {ARMOR_ALLOW_PRIORITY} (the allowlist)")
+    else:
+        if allow.get("action") != "allow":
+            out.append(f"rule {ARMOR_ALLOW_PRIORITY} action is {allow.get('action')!r}, not allow")
+        expr = ((allow.get("match") or {}).get("expr") or {}).get("expression")
+        if expr != armor_expression(allowed_range):
+            out.append(f"rule {ARMOR_ALLOW_PRIORITY} expression is {expr!r}, not {armor_expression(allowed_range)!r}")
+        if (allow.get("match") or {}).get("config"):
+            out.append(f"rule {ARMOR_ALLOW_PRIORITY} also matches by srcIpRanges config")
+    default = rules.get(ARMOR_DEFAULT_PRIORITY)
+    if not default:
+        out.append("no default rule")
+    elif default.get("action") != "deny(403)":
+        out.append(f"default rule action is {default.get('action')!r}, not deny(403)")
+    return out
+
+
+def provision_backend(bes: dict, prefix: str = "sandbox", **_) -> list[str]:
+    out = []
+    if _name(bes.get("securityPolicy")) != PROVISION_ARMOR:
+        out.append(f"security policy is {_name(bes.get('securityPolicy')) or 'none'!r}, not {PROVISION_ARMOR}")
+    groups = [b.get("group", "") for b in bes.get("backends") or []]
+    if [_name(g) for g in groups] != [f"{prefix}-neg-provision"] or "/networkEndpointGroups/" not in (groups or [""])[0]:
+        out.append(f"backends are {groups!r}, not the one serverless NEG {prefix}-neg-provision")
+    log = bes.get("logConfig") or {}
+    if not log.get("enable") or float(log.get("sampleRate", 0) or 0) != 1.0:
+        out.append(f"logging is {log!r}, not enabled at sample rate 1.0")
+    if bes.get("edgeSecurityPolicy"):
+        out.append(f"an edge security policy is attached too: {bes.get('edgeSecurityPolicy')}")
+    return out
+
+
+def provision_neg(neg: dict, **_) -> list[str]:
+    out = []
+    if neg.get("networkEndpointType") != "SERVERLESS":
+        out.append(f"endpoint type {neg.get('networkEndpointType')!r}, not SERVERLESS")
+    run = neg.get("cloudRun") or {}
+    if run.get("service") != "provision" or run.get("tag") or run.get("urlMask"):
+        out.append(f"routes to {run!r}, not Cloud Run service provision")
+    if neg.get("appEngine") or neg.get("cloudFunction"):
+        out.append("routes to App Engine / Cloud Functions too")
+    return out
+
+
+def url_map(m: dict, gateway_host: str = "", agenpaz_host: str = "", prefix: str = "sandbox",
+            require_provision: bool = False, **_) -> list[str]:
+    out = []
+    if not (gateway_host and agenpaz_host):
+        return ["no --gateway-host/--agenpaz-host given: the url map is NOT verified"]
+    bes = {k: f"{prefix}-bes-{k}" for k in ("gateway", "agenpaz", "provision")}
+    if m.get("defaultService") or m.get("defaultRouteAction"):
+        out.append("the url map has a default service (unknown hosts must be redirected)")
+    hosts = {}
+    for hr in m.get("hostRules") or []:
+        for h in hr.get("hosts") or []:
+            if h in hosts:
+                out.append(f"host {h} is in two host rules")
+            hosts[h] = hr.get("pathMatcher")
+    if set(hosts) != {gateway_host, agenpaz_host}:
+        out.append(f"hosts are {sorted(hosts)}, not exactly {gateway_host} and {agenpaz_host}")
+    pms = {pm.get("name"): pm for pm in m.get("pathMatchers") or []}
+    gw, ap = pms.get(hosts.get(gateway_host)) or {}, pms.get(hosts.get(agenpaz_host)) or {}
+    if _name(gw.get("defaultService")) != bes["gateway"]:
+        out.append(f"{gateway_host} does not default to {bes['gateway']}")
+    if _name(ap.get("defaultService")) != bes["agenpaz"]:
+        out.append(f"{agenpaz_host} does not default to {bes['agenpaz']}")
+    for pm in (gw, ap):
+        if pm.get("routeRules") or pm.get("defaultRouteAction") or pm.get("defaultUrlRedirect"):
+            out.append(f"path matcher {pm.get('name')} has route rules / a route action / a redirect")
+    if ap.get("pathRules"):
+        out.append(f"{agenpaz_host} has path rules {ap.get('pathRules')!r}")
+    want = [{"paths": [PROVISION_PATH], "bes": bes["provision"]}] if require_provision else []
+    got = [{"paths": list(r.get("paths") or []), "bes": _name(r.get("service"))} for r in gw.get("pathRules") or []]
+    if got != want:
+        out.append(f"{gateway_host} path rules are {got!r}, not {want!r}")
+    for name, pm in pms.items():
+        if pm is gw:
+            continue
+        if bes["provision"] in json.dumps(pm):
+            out.append(f"path matcher {name} names {bes['provision']}")
     return out
 
 
@@ -289,17 +453,22 @@ CHECKS = {"foreign-policy": foreign_policy, "asset-search": asset_search, "sandb
           "sandbox-resources": sandbox_resources,
           "secret-policy": secret_policy, "partner-secret-policy": partner_secret_policy,
           "registry-policy": registry_policy, "run-service": run_service,
-          "run-invoker": run_invoker}
+          "run-invoker": run_invoker, "provision-armor": provision_armor, "provision-backend": provision_backend,
+          "provision-neg": provision_neg, "url-map": url_map}
 CLAIMS = {
     "foreign-policy": "project-level policy names no sandbox principal (SAs, service agents, default Compute SA, Cloud Build)",
     "asset-search": "no resource-level policy in this scope names a sandbox principal, outside the sandbox (Cloud Asset search)",
     "sandbox-resources": "sandbox resource policies: no impersonation/owner grant, allUsers only on public run services, no foreign principal but the export SA",
     "sandbox-policy": "sandbox project policy: no public grant, no project-wide secret access/admin or impersonation, no editor/owner SA, owners allowlisted, no foreign SA or WIF pool",
-    "secret-policy": "only secretAccessor, held by exactly the service accounts its secrets list names",
+    "secret-policy": "only secretAccessor (exactly the service accounts its secrets list names) and secretVersionAdder (exactly the expected job accounts)",
     "partner-secret-policy": "a partner key secret: only secretVersionAdder and viewer, each held by exactly the minting job's account",
     "registry-policy": "sandbox principals hold artifactregistry.reader only",
     "run-service": "service account, digest-pinned image, env contract, every secret from this project and named in its list",
     "run-invoker": "only run.invoker; allUsers only on a public service; every other invoker a sandbox principal",
+    "provision-armor": "Cloud Armor sandbox-provision-allow: rule 1000 allows exactly PROVISION_ALLOWED_SOURCE_RANGES, the default denies (403), no other rule, none in preview",
+    "provision-backend": "sandbox-bes-provision: the allowlist policy attached, one backend (the provision NEG), logging at sample rate 1.0",
+    "provision-neg": "the provision NEG is serverless and points at Cloud Run service provision only",
+    "url-map": "exactly the two hosts; nothing but the gateway host's /_provision/* reaches bes-provision (when deployed); defaults unchanged",
 }
 
 
@@ -316,6 +485,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--allowed-owner", action="append", default=[])
     ap.add_argument("--drop-bucket", default="")
     ap.add_argument("--export-sa", default="")
+    ap.add_argument("--expect-adder", action="append", default=[])
+    ap.add_argument("--allowed-range", action="append", default=[])
+    ap.add_argument("--gateway-host", default="")
+    ap.add_argument("--agenpaz-host", default="")
+    ap.add_argument("--prefix", default="sandbox")
+    ap.add_argument("--require-provision", action="store_true")
     a = ap.parse_args(argv)
     raw = sys.stdin.read()
     try:
@@ -328,7 +503,9 @@ def main(argv: list[str]) -> int:
     problems = CHECKS[a.check](data, project=a.project, number=a.number, svc=a.svc,
                                service_account=a.service_account, expect=a.expect_member,
                                allow_registry_read=a.allow_registry_read, allowed_owner=a.allowed_owner,
-                               drop_bucket=a.drop_bucket, export_sa=a.export_sa)
+                               drop_bucket=a.drop_bucket, export_sa=a.export_sa, expect_adder=a.expect_adder,
+                               allowed_range=a.allowed_range, gateway_host=a.gateway_host,
+                               agenpaz_host=a.agenpaz_host, prefix=a.prefix, require_provision=a.require_provision)
     for p in problems:
         print(f"FAIL {a.label}: {p}")
     if not problems:

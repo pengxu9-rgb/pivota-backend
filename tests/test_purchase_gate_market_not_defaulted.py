@@ -667,6 +667,10 @@ _SITES: Dict[Tuple[str, str], Tuple[Set[str], Set[str]]] = {
     ("routes/agent_shop_gateway.py", "_handle_offers_resolve"): (
         {"payload.market", "payload.market_assumed", "call:assumed_flag_honoured",
          "call:_normalized_offers_resolve_market"}, set()),
+    # Magento store-view referral: served market is the grant's, observed only when the request named it.
+    ("routes/agent_shop_gateway.py", "_handle_offers_resolve/_mint_magento_catalog_referral"): (
+        {"payload.market", "payload.market_assumed", "call:assumed_flag_honoured",
+         "call:_normalized_offers_resolve_market"}, {"listing_market=scope.market", "require_same=True"}),
     ("routes/agent_shop_gateway.py", "_attach_connected_product_redirects"): ({"param:market"}, set()),
     ("routes/agent_shop_gateway.py", "mint_external_seed_links"): ({"body.market"}, set()),
     ("routes/agent_shop_gateway.py", "_build_prefetched_external_seed_wrappers"): (
@@ -695,7 +699,7 @@ _MINT_FILES = (
     "routes/employee_products.py",
     "services/outbound_links_service.py",
 )
-_EXPECTED_SITE_COUNT = 11  # ten deciding sites + the passthrough
+_EXPECTED_SITE_COUNT = 12  # eleven deciding sites + the passthrough
 _ALLOWED_CONSTANTS = {"market", ""}
 _BUILTINS = set(dir(builtins))
 
