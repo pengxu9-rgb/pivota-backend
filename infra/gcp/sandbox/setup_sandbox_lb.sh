@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# The sandbox's own global HTTPS load balancer: two hostnames, two Cloud Run services.
+# The sandbox's own global HTTPS load balancer: two hostnames, three Cloud Run services.
 #
 #   infra/gcp/sandbox/setup_sandbox_lb.sh            # dry run
 #   APPLY=1 infra/gcp/sandbox/setup_sandbox_lb.sh    # controller + owner go (RUNBOOK.md step 7)
 #   infra/gcp/sandbox/setup_sandbox_lb.sh dns        # print the DNS rounds (read-only)
 #
 #   $GATEWAY_HOST (sandbox.mcp.pivota.cc)  -> Cloud Run `gateway`
+#     /_provision/*                        -> Cloud Run `provision`, behind Cloud Armor policy
+#                                             sandbox-provision-allow: only PROVISION_ALLOWED_SOURCE_RANGES
+#                                             (production's egress NAT address, config.local.sh) is allowed,
+#                                             every other source gets 403. Nothing else routes to provision.
 #   $AGENPAZ_HOST (sandbox.agenpaz.com)    -> Cloud Run `agenpaz` (the AgenPaz page; exclusive host)
+#
+# ORDER for provision: its backend service gets the policy (default rule deny 403 first, then the allow rule)
+# BEFORE the URL map routes /_provision/* to it, so the path is never public without the allowlist. This script
+# never deletes a rule or a policy: a rule it did not make stops the run and is named.
 #
 # Its own IP and its own URL map, in pivota-sandbox. It shares nothing with prod's pivota-urlmap,
 # so a mistake here cannot route a prod hostname, and a prod mistake cannot route a sandbox one.
@@ -44,6 +52,22 @@ print_dns(){
 if [ "$MODE" = dns ]; then print_dns; exit 0; fi
 [ "$MODE" = build ] || { echo "usage: $0 [dns]" >&2; exit 2; }
 
+# The provision allowlist, refused before anything is made (config.sh has checked each range already: public,
+# /24 to /32, on its own boundary, at most 5, no overlap).
+[ -n "$PROVISION_ALLOWED_SOURCE_RANGES" ] || {
+  printf 'refusing: PROVISION_ALLOWED_SOURCE_RANGES is empty in %s; it must be production'"'"'s egress address (rollout step 3), as a /32\n' "$SANDBOX_LOCAL_CONFIG" >&2
+  exit 2; }
+ARMOR="$PREFIX-provision-allow"
+ARMOR_ALLOW_PRIORITY=1000
+ARMOR_DEFAULT_PRIORITY=2147483647
+# One inIpRange per range, joined by ||: the exact expression verify_checks.py's provision-armor check reads back.
+ARMOR_EXPR=""
+IFS=, read -r -a _ranges <<<"$PROVISION_ALLOWED_SOURCE_RANGES"
+for _r in "${_ranges[@]}"; do
+  ARMOR_EXPR="${ARMOR_EXPR:+$ARMOR_EXPR || }inIpRange(origin.ip, '$_r')"
+done
+unset _ranges _r
+
 say "sandbox LB in $SANDBOX_PROJECT"; mode_banner
 
 say "static anycast IP"
@@ -52,7 +76,7 @@ have g compute addresses describe "$PREFIX-lb-ip" --global \
        --description="partner sandbox HTTPS LB"
 
 say "serverless NEGs + backend services"
-for svc in gateway agenpaz; do
+for svc in gateway agenpaz provision; do
   have g compute network-endpoint-groups describe "$PREFIX-neg-$svc" --region "$REGION" \
     || run g compute network-endpoint-groups create "$PREFIX-neg-$svc" \
          --region "$REGION" --network-endpoint-type=serverless --cloud-run-service="$svc"
@@ -92,7 +116,47 @@ for h in "$GATEWAY_HOST" "$AGENPAZ_HOST"; do
          --hostname="$h" --certificates="cert-$s"
 done
 
-say "url map (declarative: exactly two hosts, default = redirect)"
+say "Cloud Armor $ARMOR on $PREFIX-bes-provision: allow $PROVISION_ALLOWED_SOURCE_RANGES, deny everything else (403)"
+have g compute security-policies describe "$ARMOR" \
+  || run g compute security-policies create "$ARMOR" --type=CLOUD_ARMOR \
+       --description="sandbox provision: only production's egress may call /_provision/*"
+# Only the two rules this script makes may exist. Another one (made by hand, or left from an older run) stops the
+# run; it is named and never deleted here.
+armor_json=$(g compute security-policies describe "$ARMOR" --format=json 2>/dev/null) || armor_json=""
+rules=$(printf '%s' "$armor_json" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    ps = [r["priority"] for r in d.get("rules") or []]
+    assert all(isinstance(p, (int, str)) and str(p).isdigit() for p in ps)
+except Exception:
+    print("unreadable"); sys.exit(0)
+print(" ".join(str(int(p)) for p in ps))')
+if [ "$rules" = unreadable ]; then
+  if [ "$APPLY" = 1 ]; then echo "refusing: could not read $ARMOR's rules" >&2; exit 1; fi
+  echo "  [dry-run] $ARMOR does not exist yet; it would hold exactly rules $ARMOR_ALLOW_PRIORITY and the default"
+else
+  for pr in $rules; do
+    case "$pr" in "$ARMOR_ALLOW_PRIORITY"|"$ARMOR_DEFAULT_PRIORITY") ;; *)
+      echo "refusing: $ARMOR has a rule at priority $pr that this script did not make. Read it, then remove it (its own go):" >&2
+      echo "  $GCLOUD --project $SANDBOX_PROJECT compute security-policies rules delete $pr --security-policy=$ARMOR --quiet" >&2
+      exit 1 ;;
+    esac
+  done
+fi
+# The default rule first: a new policy's default ALLOWS everything.
+run g compute security-policies rules update "$ARMOR_DEFAULT_PRIORITY" --security-policy="$ARMOR" \
+  --action=deny-403 --description="default: deny"
+if have g compute security-policies rules describe "$ARMOR_ALLOW_PRIORITY" --security-policy="$ARMOR"; then
+  verb=update
+else
+  verb=create
+fi
+run g compute security-policies rules "$verb" "$ARMOR_ALLOW_PRIORITY" --security-policy="$ARMOR" \
+  --expression="$ARMOR_EXPR" --action=allow --description="production egress (PROVISION_ALLOWED_SOURCE_RANGES)"
+run g compute backend-services update "$PREFIX-bes-provision" --global --security-policy="$ARMOR"
+
+say "url map (declarative: exactly two hosts, default = redirect; /_provision/* on the gateway host -> provision)"
 URLMAP_YAML=$(mktemp); trap 'rm -f "$URLMAP_YAML"' EXIT
 BES="https://www.googleapis.com/compute/v1/projects/$SANDBOX_PROJECT/global/backendServices"
 cat > "$URLMAP_YAML" <<YAML
@@ -109,6 +173,9 @@ hostRules:
 pathMatchers:
 - name: pm-gateway
   defaultService: $BES/$PREFIX-bes-gateway
+  pathRules:
+  - paths: ['/_provision/*']
+    service: $BES/$PREFIX-bes-provision
 - name: pm-agenpaz
   defaultService: $BES/$PREFIX-bes-agenpaz
 YAML

@@ -154,7 +154,7 @@ async def test_a_real_proof_opens_a_real_woocommerce_purchase(client, stubs, woo
     ({"checked": datetime.now(timezone.utc) - timedelta(hours=49)}, "row_variant_unverified"),
     ({"verdict": "PRICE_DRIFT"}, "row_variant_unverified"),
     ({"type": "variation"}, "row_variant_unverified"),
-    ({"price": 2199}, "row_price_ambiguous"),
+    ({"price": 2076}, "row_price_ambiguous"),
 ], ids=["stale", "not-eligible", "variation-on-placeholder", "store-price-differs"])
 async def test_a_real_proof_that_does_not_hold_refuses_and_writes_nothing(client, stubs, woo_world, over, reason):
     await _write_proof(woo_world, **over)
@@ -168,3 +168,49 @@ async def test_a_real_proof_that_does_not_hold_refuses_and_writes_nothing(client
 async def test_no_proof_table_row_refuses(client, stubs, woo_world):
     resp = await client.post(BASE, _contract_body())
     assert "row_variant_unverified" in resp.text and stubs.clicks == []
+
+
+VARIATION = f"{PK}::v:4799"
+
+
+async def _variation_sku(world):
+    db = world["database"]
+    await db.execute(
+        "INSERT INTO catalog_skus (sku_key, product_key, merchant_id, platform, source_product_id, "
+        "source_variant_id, title, currency) VALUES (:sk, :pk, :m, 'external_seed', :ext, '4799', 'Blue', 'USD')",
+        {"sk": VARIATION, "pk": PK, "m": world["seller"], "ext": EXT})
+    await db.execute(
+        "INSERT INTO catalog_offers (offer_id, sku_key, product_key, merchant_id, currency, "
+        "merchant_effective_price, availability) VALUES ('off_woo_contract_v', :sk, :pk, :m, 'USD', 20.75, 'in_stock')",
+        {"sk": VARIATION, "pk": PK, "m": world["seller"]})
+    await _write_proof(world, sk=VARIATION, id="4799", type="variation")
+
+
+async def test_a_real_variation_proof_buys_the_variation_the_buyer_selected(client, stubs, woo_world):
+    """L2 (review of 3d7a6014): a variation proof on a real sku, the buyer's variant_id its store id -> 202."""
+    import db.a2a_rail_ledger as a2a_ledger
+
+    await _variation_sku(woo_world)
+    resp = await client.post(BASE, _contract_body(variant_id="4799"))
+    assert resp.status_code == 202, resp.text
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    assert parse_qs(urlsplit(row["checkout_url"]).query)["products"] == ["4799:1"]
+    [click] = stubs.clicks
+    assert click.context["variant_key"] == VARIATION
+
+
+async def test_a_real_variation_proof_nobody_selected_buys_nothing(client, stubs, woo_world):
+    await _variation_sku(woo_world)
+    resp = await client.post(BASE, _contract_body())
+    assert "row_variant_unverified" in resp.text and stubs.clicks == []
+    assert await woo_world["database"].fetch_val("SELECT count(*) FROM a2a_rail_purchases") == 0
+
+
+async def test_a_real_simple_and_variation_proof_of_one_product_buy_nothing(client, stubs, woo_world):
+    """L1 on the real chain: the simple proof on the placeholder and a variation proof disagree."""
+    await _variation_sku(woo_world)
+    await _write_proof(woo_world)
+    for extra in ({}, {"variant_id": "4799"}, {"variant_id": WOO_ID}):
+        resp = await client.post(BASE, _contract_body(**extra))
+        assert "row_variant_ambiguous" in resp.text, (extra, resp.text)
+    assert stubs.clicks == []
