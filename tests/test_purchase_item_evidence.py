@@ -6,7 +6,7 @@ import pytest
 
 from jobs.purchase_item_evidence import report, summarize
 from services import commerce_attribution_service as svc, external_conversion_poller as poller
-from services.purchase_item_evidence import project
+from services.purchase_item_evidence import enabled_for, project
 from tests.test_t2_2b_read_orders_poller import (
     CREDS, FakeDB, _click_row, _install_fetch, _order,
 )
@@ -175,3 +175,32 @@ def test_live_selection_product_identity(product, matched):
     key = "shopify_live:v1:s_1:" + product
     row = dict(data(), product_key=key, context=dict(CONTEXT, product_key=key))
     assert bool(summarize([row])["items"]) == matched
+
+
+def _projected(order, **kwargs):
+    return project(**dict(dict(source="webhook", merchant_id=SELLER, shop=SHOP, click=click(), order=order,
+                               external_id="7001", gross=4999, currency="USD"), **kwargs))
+
+
+#: A second shop for the same seller. Fake, but it must still be a *.myshopify.com admin host: the allowlist
+#: accepts only those.
+OTHER_SHOP = "example-b.myshopify.com"
+
+
+@pytest.mark.parametrize("stores", [f"{SELLER}={SHOP},{SELLER}={OTHER_SHOP}", f"{SELLER}={OTHER_SHOP},{SELLER}={SHOP}"])
+def test_a_merchant_with_two_allowlisted_shops_collects_from_neither(monkeypatch, stores):
+    # docs/PURCHASE_ITEM_EVIDENCE.md: multiple shops for one merchant disable collection for that merchant.
+    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", stores)
+    assert not enabled_for(SELLER, SHOP) and not enabled_for(SELLER, OTHER_SHOP)
+    assert _projected(receipt()) is None
+    # The control: another merchant's pair for the second shop leaves this seller's one shop enrolled.
+    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", f"{SELLER}={SHOP},m_item_other={OTHER_SHOP}")
+    assert enabled_for(SELLER, SHOP) and _projected(receipt()) == dict(ITEM, source="webhook")
+
+
+def test_an_order_with_more_than_one_line_is_not_accepted():
+    line = receipt()["line_items"][0]
+    assert _projected(receipt()) == dict(ITEM, source="webhook")  # the single-line control
+    # Each line here is valid on its own, so only the line count can refuse the order.
+    for lines in ([line, line], [line, dict(line, product_id=23, variant_id=40000000000002)]):
+        assert _projected(dict(receipt(), line_items=lines)) is None
