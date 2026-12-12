@@ -177,6 +177,7 @@ class Verdict(str, enum.Enum):
 
 
 _RETRYABLE = frozenset({Verdict.BLOCKED_UNKNOWN, Verdict.TRANSPORT_ERROR})
+_FIXED_STORE_REASONS = frozenset({"product_price_not_whole_minor_units"})
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
 def to_iso_minor(store_price: int, store_unit: int, currency: str) -> Optional[int]:
     """A Store API price, given in the STORE's minor unit (its decimals setting), in our minor units
     (utils.money.AGREED_MINOR_EXPONENTS, which match ISO 4217). A USD store set to 0 decimals answers
-    "22" for $22.00 = 2200; one set to 3 answers "21980" for $21.98 = 2198. A price that does not
+    "22" for $22.00 = 2200; one set to 3 answers "20750" for $20.75 = 2075. A price that does not
     land on a whole minor unit, or a currency outside the table, is None, never rounded or guessed."""
     exponent = agreed_minor_exponent(currency)
     if exponent is None:
@@ -382,7 +383,7 @@ def _default_resolver(host: str) -> bool:
 
 
 def _own_client_transport() -> dict:
-    """Signed (Web Bot Auth, declared PivotaBot UA) when this process signs; else `{}`. The process
+    """Signed (Web Bot Auth, declared PivotaAgent UA) when this process signs; else `{}`. The process
     HTTPS proxy is honoured explicitly, because passing a transport switches off httpx's own
     environment-proxy lookup (the Shopify preflight's rule)."""
     if crawl_identity.status() != "signed":
@@ -521,7 +522,8 @@ async def preflight(
         else:
             http.cookies.clear()  # a caller's client leaves with no cookie a store set
     verdict = facts.pop("verdict")
-    retryable = verdict in _RETRYABLE
+    # A store setting, not a passing state: a price below a whole minor unit stays so until the store changes.
+    retryable = verdict in _RETRYABLE and facts.get("reason") not in _FIXED_STORE_REASONS
     if fetch.cart_step:
         facts["guest_cart_maybe_created"] = True
         # Once the checkout-link request was sent a cart may exist; a retry would make another. Only

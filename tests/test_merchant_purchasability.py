@@ -3386,7 +3386,7 @@ async def test_the_window_is_measured_on_the_request_clock(_db, _population, _ar
 
 async def test_web_bot_auth_signs_the_direct_vantage_and_leaves_the_proxy_vantage_a_buyer(_db, monkeypatch, _population):
     """CRAWL_WEB_BOT_AUTH_ENABLED + key: a real sweep run. Requests from the crawl egress (direct
-    vantage) are signed and declare PivotaBot; the proxy vantage, which stands in for a buyer's network
+    vantage) are signed and declare PivotaAgent; the proxy vantage, which stands in for a buyer's network
     and leaves from an unregistered address, stays unsigned with the lane's own User-Agent."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

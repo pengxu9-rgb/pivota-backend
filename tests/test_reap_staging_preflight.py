@@ -284,10 +284,13 @@ async def test_scrub_apply_runs_both_updates_in_one_transaction_and_prints_count
     assert all(s.startswith("UPDATE ") for s in updates)
     analyzed = [s for s in conn.statements if s.startswith("ANALYZE ")]
     assert analyzed and conn.statements.index(analyzed[0]) > conn.statements.index(updates[-1])
-    # Every rail table is analyzed and locked against writers, whatever the plans write.
-    assert {f'ANALYZE public."{t}"' for t in P.RAIL_TABLES} <= set(analyzed), analyzed
+    # Every rail table this database has is analyzed and locked against writers, whatever the plans write. (A rail
+    # table it does not have yet, the Shop Pay rail's before its first boot, is not there to touch.)
+    present = [t for t in P.RAIL_TABLES if t in _SCHEMA]
+    assert {"reap_agentic_purchases", "reap_agentic_enrollments", "a2a_rail_purchases"} <= set(present)
+    assert {f'ANALYZE public."{t}"' for t in present} <= set(analyzed), analyzed
     exclusive = next(s for s in locks if s.endswith("SHARE ROW EXCLUSIVE MODE"))
-    assert all(f'ONLY public."{t}"' in exclusive for t in P.RAIL_TABLES), exclusive
+    assert all(f'ONLY public."{t}"' in exclusive for t in present), exclusive
     assert conn.committed
     assert "scrubbed purchases 2 enrollments 1" in lines
     assert "READ ONLY" not in " ".join(conn.statements)
