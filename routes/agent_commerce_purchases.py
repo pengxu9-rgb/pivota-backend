@@ -315,9 +315,10 @@ async def _replay_while_dark(replayed: Optional[str], *, item_source: str, agent
 
 
 def _names_the_callers_purchase(exc: reap_svc.PurchaseRefused) -> bool:
-    """A conflict naming the purchase the caller's own key opened (`_replayed_purchase_id` sets the id only
-    from the owner-scoped key row, and only for a well-formed rail purchase id)."""
-    return (getattr(exc, "reason", None) == "idempotency_conflict"
+    """A conflict (or a spent key, `idempotency_key_spent`) naming the purchase the caller's own key opened
+    (`_replayed_purchase_id` sets the id only from the owner-scoped key row, and only for a well-formed rail
+    purchase id)."""
+    return (getattr(exc, "reason", None) in reap_routes._NAMES_ITS_PURCHASE
             and isinstance(getattr(exc, "existing_purchase_id", None), str))
 
 
@@ -584,6 +585,9 @@ async def create_purchase(
             # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
+        # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
+        # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
+        reap_routes._require_keyed_fingerprint(request_hash)
         preferred = req.payment_preference.rail if req.payment_preference else None
         # Read this optional adapter marker only after the key lookup. The existing
         # preference model ignores extra fields on historical requests and retries.
