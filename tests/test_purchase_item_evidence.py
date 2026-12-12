@@ -115,6 +115,8 @@ def test_no_false_sale(change):
 def test_duplicate_or_test_attempts(monkeypatch):
     assert not summarize([data(), data()])["items"]
     assert not summarize([data(), dict(data(), id="other")])["items"]
+    mixed = [data(), dict(data(), evidence=dict(data()["evidence"], test_traffic=True))]
+    assert summarize(mixed) == summarize(mixed[::-1]) == {"counts": {"test_excluded": 1}, "items": []}
     monkeypatch.setenv("AGENT_ACTIVITY_TEST_PURCHASE_IDS", "parent")
     assert not summarize([data()])["items"]
     with pytest.raises(ValueError):
@@ -166,3 +168,10 @@ async def test_read_only_query_on_temporary_tables():
     finally:
         if not connected:
             await database.disconnect()
+
+
+@pytest.mark.parametrize("product,matched", [("22", True), ("23", False)])
+def test_live_selection_product_identity(product, matched):
+    key = "shopify_live:v1:s_1:" + product
+    row = dict(data(), product_key=key, context=dict(CONTEXT, product_key=key))
+    assert bool(summarize([row])["items"]) == matched

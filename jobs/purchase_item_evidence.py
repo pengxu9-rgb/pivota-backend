@@ -73,6 +73,10 @@ def _match(row, context, meta):
             or row["merchant_order_id"] not in (number, "#" + number)
             or not _digits(item.get("product_id")) or not _digits(item.get("variant_id"))):
         return None
+    # A cold Shopify selection carries a native product ID as well as the variant in the cart.
+    key = row["product_key"]
+    if isinstance(key, str) and key.startswith("shopify_live:v1:") and key.split(":")[-1] != item["product_id"]:
+        return None
     url = row["checkout_url"]
     if (not row["click_id"] or row["dest_domain"] != row["merchant_domain"]
             or cart_link_click_id(url) != row["click_id"]
@@ -101,13 +105,14 @@ def summarize(rows):
         raise ValueError("too many attempts, shorten the interval")
     counts, items = Counter(), defaultdict(Counter)
     excluded = test_purchase_ids()
-    clicks = Counter(group[0]["click_id"] for group in attempts.values())
+    clicks = Counter(r["click_id"] for r in rows)
     for group in attempts.values():
         row = group[0]
         context, meta = _mapping(row["context"]), _mapping(row["evidence"])
         if (row["id"] in excluded or row["parent_id"] in excluded
-                or row["is_test"] or test_traffic.is_test_traffic(merchant_ids=[row["merchant_id"]])
-                or test_traffic.is_stamped_test(context) or test_traffic.is_stamped_test(meta)):
+                or test_traffic.is_test_traffic(merchant_ids=[r["merchant_id"] for r in group])
+                or any(r["is_test"] or test_traffic.is_stamped_test(r["context"])
+                       or test_traffic.is_stamped_test(r["evidence"]) for r in group)):
             counts["test_excluded"] += 1
             continue
         counts["attempts"] += 1
