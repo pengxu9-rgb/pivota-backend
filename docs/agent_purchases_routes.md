@@ -746,6 +746,36 @@ checkout dials and the run condition stop it, and those dials act on every marke
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
 
+### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
+
+Migration 316 builds the Shop Pay rail's two tables (with their guard trigger) and widens two CHECKs of the LIVE
+`agent_purchases` (rail `shop_pay`, executor `ucp_complete`). It is HAND-APPLIED ONLY:
+`db/migrations/316_shop_pay_rail_ledger.sql.disabled`, which the boot migration runner never reads, on any host (a
+plain `.sql` would be applied wherever the full startup runs, staging included). And on Postgres the boot heal builds
+none of it while `SHOP_PAY_RAIL_SCHEMA_ENABLED` is off (the default, read at startup). So a deploy never applies 316.
+Nothing reads the two tables until then: the door refuses `shop_pay` before any read, and the legacy buyer-hash lookup
+and the staging scrub skip a table that is not there. (SQLite, local and test databases only, always builds them.)
+
+**In this order**:
+1. Apply 316 by its kit, under its own go (copy pattern; the kit first reads that `ck_agent_purchases_rail` already
+   lists `'a2a'`, migration 268), with `scripts/ops/apply_parted_migration.py` (dry run first, then `--apply`). Its
+   parts: `1-tables` (new objects only), `2-parent-checks` (the parent's two CHECKs re-added NOT VALID under a 500 ms
+   lock_timeout, skipped where they already read the new lists), `3-parent-validate` (VALIDATE, which lets reads and
+   writes go on). A lock timeout rolls back that part only: rerun from it.
+2. Set `SHOP_PAY_RAIL_SCHEMA_ENABLED=true` (a restart). Every boot after finds 316 built and its heal issues no DDL
+   (`tests/test_shop_pay_rail_schema_flag_postgres.py`).
+3. Only then the rail's own dials (`SHOP_PAY_RAIL_ENABLED`, `SHOP_PAY_RAIL_CREATE_ENABLED`), each its own go.
+
+Turning the flag on BEFORE step 1 makes the next boot build 316's objects itself (guarded, under the heal
+lock_timeout): don't. Turning it off again changes nothing: the boot then runs no heal, and the tables stay.
+
+**Rollback once 316 is applied**: the oldest image that may run is the one that ships 316 (this PR). An older image's
+boot heal compares `agent_purchases`' CHECKs with 268's exact text and would narrow them back to `('reap', 'a2a')`,
+refusing every Shop Pay parent row. Taking 316 out is its down file,
+`db/migrations/down/316_shop_pay_rail_ledger_down.sql`, applied as a gated one-off under its own go by the same runner
+as 316 (`scripts/ops/run_oneoff_job.sh scripts/ops/apply_parted_migration.py <the down file>`, dry run, then
+`--apply`). It is one part in one transaction, and it refuses while any Shop Pay row exists.
+
 ### Held A2A checkouts (operator path)
 
 The A2A rail's checkout step HOLDS a purchase whenever it cannot prove what happened at the rail provider:

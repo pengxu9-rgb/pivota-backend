@@ -70,7 +70,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from db.database import database
 from services.commerce_attribution_service import IssuedClick, issue_click
@@ -95,6 +95,14 @@ SELLER_HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](
 MARKET_RE = re.compile(r"[A-Z]{2}")
 CURRENCY_RE = re.compile(r"[A-Z]{3}")
 QUOTE_SOURCES = frozenset({"seller_cart", "catalogue_fallback"})
+# The store's UCP payment handler namespaces (`dev.shopify.shop_pay`, `com.google.pay`), as the store ADVERTISED
+# them when the gateway built the cart: the map keys of `ucp.payment_handlers`, never their `config` (merchant ids,
+# auth tokens). Advertised is not offered: Shopify stores all repeat `dev.shopify.card`, whatever their checkout
+# shows. Where the gateway read them: the store's cart answer, else its published UCP profile.
+PAYMENT_HANDLER_RE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9_-]+)+")
+PAYMENT_HANDLER_MAX_LEN = 64
+PAYMENT_HANDLERS_MAX = 10
+PAYMENT_HANDLER_SOURCES = frozenset({"cart", "profile"})
 
 STATUS_HANDED_OFF = "handed_off"
 STATUS_LINK_FOLLOWED = "buyer_followed_link"
@@ -122,6 +130,8 @@ class HandoffRecord:
     price_as_of: Optional[str] = None
     merchant_id: Optional[str] = None
     catalog_attributed: bool = False
+    payment_handlers: Tuple[str, ...] = ()
+    payment_handlers_source: Optional[str] = None
 
 
 def _context(record: HandoffRecord) -> Dict[str, Any]:
@@ -140,6 +150,10 @@ def _context(record: HandoffRecord) -> Dict[str, Any]:
     # Only ever written as true: an absent member is an ordinary hand-off, so every existing row reads as before.
     if record.catalog_attributed is True:
         out["catalog_attributed"] = True
+    # Absent on every row the gateway sent without them (its flag off, or the store advertised none).
+    if record.payment_handlers and record.payment_handlers_source in PAYMENT_HANDLER_SOURCES:
+        out["payment_handlers"] = list(record.payment_handlers)
+        out["payment_handlers_source"] = record.payment_handlers_source
     return out
 
 

@@ -34,7 +34,7 @@ from utils.crawled_price import (
 
 MAX_BODY_BYTES = int(os.getenv("EXTERNAL_OFFER_MAX_BODY_BYTES") or "1200000")  # ~1.2MB
 MAX_AGE_DAYS = int(os.getenv("EXTERNAL_OFFER_MAX_AGE_DAYS") or "7")
-DEFAULT_UA = os.getenv("EXTERNAL_OFFER_USER_AGENT") or "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+DEFAULT_UA = os.getenv("EXTERNAL_OFFER_USER_AGENT") or crawl_identity.DECLARED_USER_AGENT
 
 
 class _MetaParser(HTMLParser):

@@ -658,3 +658,61 @@ async def test_a_catalog_attributed_handoff_naming_a_click_of_ours_is_refused(wo
     res = await record(world, PARTNER_A, body)
     assert res.status_code == 400, res.text
     assert await _row(RECORD_A) is None
+
+
+# --- the store's advertised UCP payment handlers ----------------------------------------------------
+
+#: What record_body's hand-off stores in its context, before any payment handlers (via_agent_id is the
+#: authenticated caller, set by the route).
+_CONTEXT_KEYS = frozenset({"kind", "v", "binding", "quoted_total_minor", "currency", "quote_source",
+                           "buyer_market", "price_as_of", "via_agent_id"})
+
+
+async def test_advertised_payment_handlers_are_stored_with_their_source(world):
+    handlers = ["dev.shopify.shop_pay", "com.google.pay", "dev.shopify.card"]
+    res = await record(world, PARTNER_A, record_body(RECORD_A, ESC_A, payment_handlers=handlers, payment_handlers_source="cart"))
+    assert res.status_code == 200, res.text
+    ctx = _ctx(await _row(RECORD_A))
+    assert ctx["payment_handlers"] == handlers and ctx["payment_handlers_source"] == "cart"
+    # The context holds these members and no other: the handlers' names and where they came from, never
+    # their config (merchant ids, keys) under any other member.
+    assert set(ctx) == _CONTEXT_KEYS | {"payment_handlers", "payment_handlers_source"}, sorted(ctx)
+    # get_order reads the hand-off back as before: the handlers are for the employee report only.
+    assert "payment_handlers" not in (await read(world, PARTNER_A, RECORD_A, ESC_A)).json()
+
+
+async def test_a_handoff_without_handlers_stores_none(world):
+    res = await record(world, PARTNER_A, record_body(RECORD_A, ESC_A))
+    assert res.status_code == 200, res.text
+    ctx = _ctx(await _row(RECORD_A))
+    assert "payment_handlers" not in ctx and "payment_handlers_source" not in ctx
+    assert set(ctx) == _CONTEXT_KEYS, sorted(ctx)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"payment_handlers": ["dev.shopify.shop_pay"]},  # no source
+        {"payment_handlers_source": "cart"},  # source, no handlers
+        {"payment_handlers": [], "payment_handlers_source": "cart"},
+        {"payment_handlers": ["gpay"], "payment_handlers_source": "cart"},  # an entry id, not a namespace
+        {"payment_handlers": ["Dev.Shopify.Shop_Pay"], "payment_handlers_source": "cart"},
+        {"payment_handlers": ["dev.shopify.shop_pay", "dev.shopify.shop_pay"], "payment_handlers_source": "cart"},
+        {"payment_handlers": ["a." + "b" * 70], "payment_handlers_source": "cart"},
+        {"payment_handlers": [f"dev.test.h{i}" for i in range(11)], "payment_handlers_source": "cart"},
+        {"payment_handlers": [{"dev.shopify.shop_pay": {"config": {"shop_id": "1"}}}], "payment_handlers_source": "cart"},
+        {"payment_handlers": ["dev.shopify.shop_pay"], "payment_handlers_source": "checkout_page"},
+        {"payment_handlers": ["dev.shopify.shop_pay\n"], "payment_handlers_source": "cart"},
+    ],
+)
+async def test_malformed_payment_handlers_are_refused_and_nothing_is_written(world, over):
+    res = await record(world, PARTNER_A, {**record_body(RECORD_A, ESC_A), **over})
+    assert res.status_code == 400, res.text
+    assert await _row(RECORD_A) is None
+
+
+async def test_ten_handlers_from_a_profile_are_accepted(world):
+    handlers = [f"dev.test.h{i}" for i in range(10)]
+    res = await record(world, PARTNER_A, record_body(RECORD_A, ESC_A, payment_handlers=handlers, payment_handlers_source="profile"))
+    assert res.status_code == 200, res.text
+    assert _ctx(await _row(RECORD_A))["payment_handlers_source"] == "profile"

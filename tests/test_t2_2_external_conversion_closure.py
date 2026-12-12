@@ -521,3 +521,32 @@ async def test_a_64_character_partner_agent_fits_exactly(monkeypatch):
     monkeypatch.setattr(svc, "database", fake)
     stored = await _partner_close(fake, {"partner_reported": True, "agent_id": " " + "a" * 64 + " "})
     assert stored["agent_id"] == "a" * 64
+
+
+# --- what the shopper paid with (services/payment_method_names) ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_payment_methods_are_written_checked_and_bounded(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(svc, "database", fake)
+    await svc.close_external_order_conversion(
+        merchant_id="merch_test", click_id="clk_known", external_order_id="6200", gross_amount_cents=4999, currency="USD",
+        payment_methods=["gift_card", "Visa ending 4242", "shopify_payments"],
+        payment_gateways=["gift_card", "kim@example.test", "shopify_payments"],
+    )
+    md = _stored_metadata(fake)
+    assert md["payment_methods"] == ["gift_card", "shopify_payments"]
+    assert md["payment_gateways"] == ["gift_card", "shopify_payments"]
+
+
+@pytest.mark.asyncio
+async def test_no_payment_methods_writes_no_key(monkeypatch):
+    fake = FakeDB(click_row=_click_row())
+    monkeypatch.setattr(svc, "database", fake)
+    await svc.close_external_order_conversion(
+        merchant_id="merch_test", click_id="clk_known", external_order_id="6201", gross_amount_cents=4999, currency="USD",
+        payment_methods=["not_a_method"], payment_gateways=["Not An Id"],
+    )
+    md = _stored_metadata(fake)
+    assert "payment_methods" not in md and "payment_gateways" not in md

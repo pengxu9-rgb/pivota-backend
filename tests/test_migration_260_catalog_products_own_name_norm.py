@@ -58,7 +58,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 276 is the deal lane's click-row columns, tests/test_deal_lane_storage*;
     # 286 is the employee Shopify Orders snapshot, tests/test_employee_shopify_orders_postgres.py;
     # 307 is the exclusion mark, tests/test_seller_admission_m2_postgres.py;
-    # 310 is the exclusion's trust guard, tests/test_seller_exclusion_trust_guard_postgres.py.)
+    # 310 is the exclusion's trust guard, tests/test_seller_exclusion_trust_guard_postgres.py;
+    # 316 is the Shop Pay rail's ledger, tests/test_shop_pay_rail_ledger_postgres.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
         "271_external_seed_active_seed_title_trgm_index.sql.disabled",
@@ -67,6 +68,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "286_employee_shopify_orders.sql.disabled",
         "307_seller_exclusion_mark.sql.disabled",
         "310_seller_exclusion_trust_guard.sql.disabled",
+        "316_shop_pay_rail_ledger.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

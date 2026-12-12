@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+from services import crawl_identity
 from services import woo_checkout_link_preflight as wp
 from services.outbound_links_service import build_woo_checkout_link
 from services.woo_checkout_link_preflight import Verdict
@@ -146,7 +147,8 @@ def test_nothing_the_store_sent_is_kept_and_no_cookie_is_sent():
     store, got = check(happy_routes())
     assert MARKER not in repr(got)  # not the product name, not the session token, not a cookie
     assert all("cookie" not in r.headers for r in store.requests)
-    assert all(r.headers["user-agent"].startswith("Mozilla/5.0 (compatible; PivotaBot") for r in store.requests)
+    assert all(r.headers["user-agent"] == crawl_identity.DECLARED_USER_AGENT for r in store.requests)
+    assert "PivotaAgent/" in crawl_identity.DECLARED_USER_AGENT
 
 
 def test_a_variation_is_eligible_too():

@@ -410,6 +410,11 @@ ROW_HOLDS: Dict[str, RowHold] = {
         "(" + _not_over("status", "('won', 'lost', 'closed')") + ")", "status", "a dispute that is not decided"),
     # No word of a booking says what became of its deposit.
     "service_bookings": RowHold("(deposit_payment_intent IS NOT NULL)", "status", "a deposit was taken"),
+    # The journal stamp is written before Pivota's one complete_checkout is sent (db/shop_pay_rail_ledger): from
+    # then until the store's answer is recorded, money may be moving.
+    "shop_pay_purchases": RowHold(
+        "(complete_started_at IS NOT NULL AND state NOT IN ('completed', 'failed'))", "state",
+        "a completion was sent and its result is not known"),
     "shop_checkouts": RowHold(
         "(completion_attempted_at IS NOT NULL AND COALESCE(outcome, '') NOT IN ('completed', 'canceled', 'declined'))",
         "outcome", "a completion was attempted and its result is not known"),
@@ -438,9 +443,12 @@ _LINKS = (
     Link("reap_agentic_purchases", ("buyer_ref",), "reap_agentic_enrollments", ("buyer_ref",), down=False),
     Link("agent_purchases", ("rail_purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("agent_purchases", ("rail_purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    Link("agent_purchases", ("rail_purchase_id",), "shop_pay_purchases", ("id",), up=False),
+    Link("shop_pay_purchases", _REF, "buyer_identity_links", _REF, down=False),
     Link("agent_purchase_events", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("agent_purchase_events", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("agent_purchase_events", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    Link("agent_purchase_events", ("purchase_id",), "shop_pay_purchases", ("id",), up=False),
     Link("agent_webhook_deliveries", ("event_id",), "agent_purchase_events", ("event_id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
@@ -726,6 +734,22 @@ _SCRUB_A2A_LIVE = (
     "AND pending_write IS NULL "
     "AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')"
 )
+# The Shop Pay rail (db/shop_pay_rail_ledger): only a row BEFORE its complete's journal stamp is ended (the ledger's
+# CHECK refuses `expired` after it), with the encrypted buyer token, the buyer page and the claim cleared. A row with
+# the stamp is held (ROW_HOLDS) and never written. The rows are picked by the two columns the ledger's CHECKs tie to
+# the state (no terminal_at: not ended; no journal stamp: not completing), not by naming the states: one state's name
+# reads, to the login-code channel pin test, as a piece of the login-code table's name.
+_SCRUB_SHOP_PAY_LIVE = (
+    "UPDATE public.shop_pay_purchases "
+    "SET state = 'expired', last_error_code = 'staging_preflight_scrub', "
+    "buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL, "
+    "buyer_token_ciphertext = NULL, buyer_token_expires_at = NULL, "
+    "claimed_by = NULL, claimed_at = NULL, "
+    "terminal_at = clock_timestamp(), state_entered_at = clock_timestamp(), updated_at = clock_timestamp() "
+    "WHERE terminal_at IS NULL AND complete_started_at IS NULL"
+)
+#: Transaction-local: gone at COMMIT or ROLLBACK.
+_SHOP_PAY_SCRUB_SETTING = "SET LOCAL pivota.shop_pay_scrub = 'on'"
 _SCRUB_A2A_CONTACT = (
     "UPDATE public.a2a_rail_purchases "
     "SET buyer_email = NULL, shipping_address = NULL, contact_purged_at = clock_timestamp(), "
@@ -746,10 +770,11 @@ RAIL_STATEMENTS = (
     ("purchases", "reap_agentic_purchases", _SCRUB_PURCHASES, True),
     ("enrollments", "reap_agentic_enrollments", _SCRUB_ENROLLMENTS, True),
     ("ended a2a_rail_purchases", "a2a_rail_purchases", _SCRUB_A2A_LIVE, True),
+    ("ended shop_pay_purchases", "shop_pay_purchases", _SCRUB_SHOP_PAY_LIVE, True),
     ("a2a contact cleared", "a2a_rail_purchases", _SCRUB_A2A_CONTACT, False),
     ("reap contact cleared", "reap_agentic_purchases", _SCRUB_REAP_CONTACT, False),
 )
-RAIL_TABLES = ("reap_agentic_purchases", "reap_agentic_enrollments", "a2a_rail_purchases")
+RAIL_TABLES = ("reap_agentic_purchases", "reap_agentic_enrollments", "a2a_rail_purchases", "shop_pay_purchases")
 
 
 class Work(NamedTuple):
@@ -768,6 +793,8 @@ WORK: Tuple[Work, ...] = (
          "state NOT IN ('completed', 'failed', 'refused', 'expired')", ()),
     Work("live enrollment", "reap_agentic_enrollments", "status", "status IN ('pending', 'active')", ()),
     Work("live a2a purchase", "a2a_rail_purchases", "state",
+         "state NOT IN ('completed', 'failed', 'refused', 'expired')", ()),
+    Work("live shop pay purchase", "shop_pay_purchases", "state",
          "state NOT IN ('completed', 'failed', 'refused', 'expired')", ()),
     Work("pending purchase event", "agent_purchase_events", "status", "status = 'pending'",
          (("status", "'abandoned'"), ("skip_reason", _SCRUBBED_BY), ("claimed_by", "NULL"), ("claimed_at", "NULL"))),
@@ -1445,6 +1472,11 @@ async def scrub(conn: Any, out: Callable[[str], None], progress: Progress) -> Li
         schema, held = before["schema"], before["held_rows"]
         plans = make_plans(schema, held)
         counts: Dict[str, int] = {}
+        # The Shop Pay guard lets this transaction, and only one that says so, clear the store checkout of an ended
+        # purchase a complete was sent for (db.shop_pay_rail_ledger.SCRUB_CLEARS_CHECKOUTS_SETTING). Only where the
+        # table is: a database without it is not told about it.
+        if "shop_pay_purchases" in schema:
+            await conn.execute(_SHOP_PAY_SCRUB_SETTING)
 
         async def run(what: str, table: str, sql: str) -> None:
             if table in schema:
@@ -2086,6 +2118,8 @@ shop_browse_history_events: id user_id product_id merchant_id title price curren
 shop_checkouts: checkout_id_hash pivota_account_id agent_client_id link_id shop_domain market click_id shown_totals=x contact_consent_at mandate_hash=fh completion_attempted_at outcome order_ref_hash=fh created_at updated_at
 shop_link_attempts: attempt_id ticket_hash state_hash=t pivota_account_id agent_client_id code_verifier_ct=t nonce_hash=t created_at expires_at connect_clicked_at consumed_at outcome
 shop_login_otps: id channel email_normalized=c phone=c otp_code=f ip_address=c created_at expires_at consumed_at attempt_count max_attempts
+shop_pay_purchases: id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity market currency our_price_minor consent_version store_checkout_id=l store_total_minor store_shipping_minor store_tax_minor pay_confirmed_at pay_total_minor pay_currency pay_instrument_label=k pay_checkout_fingerprint pay_terms_version complete_started_at buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code buyer_token_ciphertext=t buyer_token_expires_at attempts next_poll_at claimed_by claimed_at created_at updated_at state_entered_at terminal_at
+shop_pay_rail_worker_heartbeat: id ticked_at
 shop_user_memberships: id user_id merchant_id role permissions created_at updated_at
 shop_user_passwords: user_id password_hash=t created_at updated_at
 shop_users: id email=c email_normalized=c phone=c primary_role is_guest created_at updated_at email_verified_at
