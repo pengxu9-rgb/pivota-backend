@@ -360,6 +360,9 @@ def _harness_env(
         "no_proxy": NO_PROXY_HOSTS,
         "MVP_EVENTS_FILE": str(state_dir / "mvp_events.jsonl"),
         "PYTHONUNBUFFERED": "1",
+        # Create refuses every new key without a request-fingerprint key (503). A fixed, local-only value:
+        # every harness process must fingerprint a retry the same way; it protects nothing real.
+        "PURCHASE_REQUEST_HASH_KEY": "reap-local-e2e-harness-only-not-a-secret",
     })
     if reap_api_key:
         env["REAP_API_KEY"] = reap_api_key
