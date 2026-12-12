@@ -1,0 +1,90 @@
+"""Read-only guards for a purchase whose outcome cannot safely be acted on.
+
+The rail row stays authoritative. Read it before redacting it, return only flags and
+keep the original purchase id, states and poll interval. No second attempt is implied
+by the absence of a flag.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping
+
+
+def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
+    """Use the worker's full hold predicate, including a crash with a pending write.
+
+    On Reap match the three cohorts in count_checkout_needs_human. A dispatch
+    fence can also be visible briefly while a create is in flight. The buyer
+    should still only poll. A transient checkout read failure alone is not a hold.
+    """
+    state = row.get("state")
+    if rail == "a2a":
+        from db.a2a_rail_ledger import TERMINAL_STATES
+        from services.payment_orchestration.a2a_rail_worker import held_for_a_person
+
+        return state not in TERMINAL_STATES and held_for_a_person(row)
+    if rail != "reap":
+        return False
+    legacy = row.get("dispatch_tracking_version") != 1
+    if state == "quoting":
+        return legacy or row.get("checkout_dispatch_key") is not None
+    if state in ("awaiting_approval", "processing"):
+        if str(row.get("last_error_code") or "").startswith("checkout_unresolvable:"):
+            return True
+        return state == "awaiting_approval" and legacy and row.get("reap_checkout_id") is None
+    return False
+
+
+_ACTION_FIELDS = frozenset({
+    "next_action", "hosted_url", "hosted_url_expires_at", "approval_deadline",
+    "buyer_step", "shipping_address_required", "card_choice_required", "card_consent_required",
+})
+
+
+def poll_only(view: Mapping[str, Any], *, held: bool = True) -> Dict[str, Any]:
+    """Remove actions on both the envelope and its already-redacted detail. Never mutate a stored event."""
+    result = {k: v for k, v in view.items() if k not in _ACTION_FIELDS}
+    if "contact_reentry_required" in result:
+        result["contact_reentry_required"] = False
+    result["retry_allowed"] = False
+    if held:
+        result["reconciliation_required"] = True
+    if isinstance(view.get("detail"), Mapping):
+        result["detail"] = poll_only(view["detail"], held=held)
+    return result
+
+
+async def recheck_stored_action(payload: Any, *, agent_id: Any) -> Any:
+    """An action can predate a hold. Before delivery, retry or display, recheck its
+    purchase under the same agent and buyer. Preserve the historical event and its id.
+    If its owner, state or availability cannot be confirmed, withhold the action and
+    let the recipient poll. Never turn an outage into a payment verdict.
+    """
+    if not isinstance(payload, dict) or not payload.get("purchase_id") or not payload.get("next_action"):
+        return payload
+    rail = payload.get("rail")
+    if rail not in ("a2a", "reap"):
+        return payload
+    from db import agent_purchase_ledger as purchases
+
+    try:
+        parent = await purchases.get_for_agent(payload["purchase_id"], agent_id)
+        if (not parent or not parent.get("agent_user_ref_hash") or parent["rail"] != rail
+                or parent["rail_purchase_id"] != payload.get("rail_purchase_id")):
+            return poll_only(payload, held=False)
+        args = (parent["rail_purchase_id"], agent_id, parent["agent_user_ref_hash"])
+        if rail == "a2a":
+            from db import a2a_rail_ledger
+
+            row = await a2a_rail_ledger.get_purchase_for_owner(*args)
+        else:
+            from db import reap_agentic_ledger
+
+            row = await reap_agentic_ledger.get_purchase_for_owner(*args, include_private=True)
+        if row and needs_reconciliation(rail, row):
+            return poll_only(payload)
+        if row and row.get("state") == payload.get("rail_state"):
+            return payload
+    except Exception:  # A delivery must never offer an old action on a failed owner read.
+        pass
+    return poll_only(payload, held=False)

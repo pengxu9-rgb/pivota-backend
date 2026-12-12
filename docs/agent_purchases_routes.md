@@ -61,6 +61,18 @@ decided before any database read.
   `{"kind": "card_choice", "expires_at"}` with no `url`: a step on Pivota's own AgenPas page (the gateway puts the
   buyer's AgenPas link in it). `detail.card_choice_required = {"expires_at"}` says the same.
 - `order_reference`: present on `completed`; the merchant order reference from the rail.
+- On an unresolved A2A or Reap hold, the response and its `detail` both carry
+  `"reconciliation_required": true` and `"retry_allowed": false`. The purchase keeps its
+  current state and id. There is no buyer action. Poll this purchase using
+  `poll_after_seconds`. Do not start another purchase, switch payment method, or send
+  the buyer to another checkout. A hold neither proves nor rules out a charge.
+  Absence of these flags never authorizes a new attempt.
+- A hold does not emit a new event type. An earlier `purchase.action_required` event
+  can arrive after a hold or a state change. Its action is removed before delivery,
+  retry or display when the purchase is held, has moved, or cannot be verified.
+  In these cases `retry_allowed` is false. Only a confirmed hold sets
+  `reconciliation_required`. Treat the event as history and fetch current status
+  by purchase id before acting.
 - `detail`: exactly what `GET /agent/v2/commerce/reap/purchases/{rp_id}` returns.
 - 503 `state_unmapped`: the rail reported a state this service has no unified word for. Do not
   infer anything; retry later.

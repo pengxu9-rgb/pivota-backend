@@ -433,11 +433,15 @@ def without_live_fields(payload: Any) -> Any:
 
 
 async def gate_stored_payload(payload: Any, *, agent_id: Any) -> Any:
-    """A purchase.* payload written BEFORE the gate went on (or before its consent lapsed) carries the hosted
+    """First withhold stored actions that are no longer safe, even with the consent gate off.
+    A purchase.* payload written BEFORE the gate went on (or before its consent lapsed) carries the hosted
     URL; the hand-over re-applies the gate so it is not sent. `payload` itself (the same object) unless the
     gate withholds its page or the payload carries a live-only field; then a copy: no url, `detail.buyer_step`
     (never with `available`), `next_action.consent_required`. The stored event is not rewritten."""
-    return without_live_fields(await _gate_stored_payload(payload, agent_id=agent_id))
+    from services.payment_orchestration.purchase_reconciliation import recheck_stored_action
+
+    checked = await recheck_stored_action(payload, agent_id=agent_id)
+    return without_live_fields(await _gate_stored_payload(checked, agent_id=agent_id))
 
 
 def _stored_shipping_form(payload: Mapping[str, Any]) -> bool:
@@ -526,6 +530,8 @@ def consent_block(
     secret are set, the write is ready (`write_ready`: registered, dial on, key valid), the consent read worked,
     and nothing `blocked` the step (Reap's contact re-entry): `offer_available`, the rule `buyer_step` uses too.
     Otherwise there is no offer: the page says "not available right now", and the hosted page stays withheld."""
+    if isinstance(detail, Mapping) and detail.get("reconciliation_required") is True:
+        return None
     step = view_step(rail, unified, detail)
     if step is None:
         return None
