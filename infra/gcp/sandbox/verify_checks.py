@@ -330,10 +330,17 @@ def armor_expression(ranges) -> str:
     return " || ".join(f"inIpRange(origin.ip, '{r}')" for r in ranges)
 
 
-def provision_armor(policy: dict, allowed_range=(), **_) -> list[str]:
+def provision_armor(policy, allowed_range=(), **_) -> list[str]:
     out = []
     if not allowed_range:
         return ["no --allowed-range given (PROVISION_ALLOWED_SOURCE_RANGES is empty): the allowlist is NOT verified"]
+    # Some gcloud releases print `security-policies describe --format=json` as a ONE-element list.
+    if isinstance(policy, list):
+        if len(policy) != 1:
+            return [f"the policy read back as a list of {len(policy)} items, not one policy (nothing verified)"]
+        policy = policy[0]
+    if not isinstance(policy, dict):
+        return [f"the policy read back as {type(policy).__name__}, not an object (nothing verified)"]
     if policy.get("name") != PROVISION_ARMOR:
         out.append(f"policy is {policy.get('name')!r}, not {PROVISION_ARMOR}")
     if policy.get("type", "CLOUD_ARMOR") != "CLOUD_ARMOR":
