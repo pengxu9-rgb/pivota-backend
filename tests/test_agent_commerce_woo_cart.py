@@ -181,6 +181,32 @@ def test_a_named_sku_and_a_selection_must_agree(world):
     assert world.refused(variant_key=REAL, selected_product_id="4800").reason == "row_variant_unverified"
 
 
+@pytest.mark.parametrize("pick", [{}, {"selected_product_id": "4711"}, {"variant_key": SKU},
+                                  {"selected_product_id": "4799"}, {"variant_key": REAL}],
+                         ids=["none", "simple-id", "simple-sku", "variation-id", "variation-sku"])
+def test_a_simple_and_a_variation_proof_of_one_product_buy_nothing(world, pick):
+    """L1 (review of 3d7a6014): the store changed the product's type under us; no selection resolves that."""
+    _variation_world(world)
+    world.proofs.append(proof())
+    assert world.refused(**pick).reason == "row_variant_ambiguous"
+
+
+@pytest.mark.parametrize("stale", [
+    {"verdict": "PRICE_DRIFT"}, {"checked_at": NOW - timedelta(hours=49)}, {"shop_host": "other.example"},
+], ids=["not-eligible", "stale", "another-store"])
+def test_a_type_that_is_not_fresh_and_eligible_does_not_count(world, stale):
+    _variation_world(world)
+    world.proofs.append(proof(**stale))
+    assert world.load(selected_product_id="4799")[2] == "4799"
+
+
+def test_two_variation_proofs_are_one_type(world):
+    _variation_world(world)
+    other = PK + "::v:4800"
+    world.proofs.append(proof(product_type="variation", woo_product_id="4800", sku_key=other))
+    assert world.load(selected_product_id="4799")[2] == "4799"
+
+
 def test_a_www_proof_host_is_the_same_storefront(world):
     world.proofs = [proof(shop_host=f"www.{HOST}")]
     assert world.load()[2] == "4711"
@@ -305,7 +331,8 @@ def test_an_unusable_second_proof_does_not_make_it_ambiguous(world):
 
 def test_a_named_sku_picks_its_proof(world):
     other = PK + "::v:2"
-    world.proofs = [proof(), proof(sku_key=other, woo_product_id="4712", price_minor=2500, product_type="variation")]
+    _variation_world(world)  # two variations of one product (a simple proof beside them is L1's refusal)
+    world.proofs.append(proof(sku_key=other, woo_product_id="4712", price_minor=2500, product_type="variation"))
     world.db.skus[other] = {"sku_key": other, "source_variant_id": "x", "variant_title": "Blue", "currency": "USD"}
     world.db.offers = [offer(price="25.00")]
     assert world.load(variant_key=other)[2] == "4712"
