@@ -475,7 +475,7 @@ def _op_docs(agent_id, key_id=1):
 async def test_every_op_on_an_operator_made_agent_is_refused_not_owner(env, monkeypatch):
     from services import pinned_fetch
 
-    async def never(url):
+    async def never(url, *, refuse_prod_targets):
         raise AssertionError("no fetch for an agent the caller does not own")
 
     monkeypatch.setattr(pinned_fetch, "fetch", never)
@@ -491,7 +491,7 @@ async def test_every_op_on_an_operator_made_agent_is_refused_not_owner(env, monk
 async def test_one_owner_cannot_act_on_another_owners_agent(env, monkeypatch):
     from services import pinned_fetch
 
-    async def never(url):
+    async def never(url, *, refuse_prod_targets):
         raise AssertionError("no fetch for an agent the caller does not own")
 
     monkeypatch.setattr(pinned_fetch, "fetch", never)
@@ -583,7 +583,7 @@ async def test_issuer_put_and_delete(env, monkeypatch):
 
     fetched = []
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         fetched.append(url)
         return JWKS
 
@@ -613,7 +613,7 @@ async def test_issuer_put_refusals(env, monkeypatch):
     answers = {}
     fetched = []
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         fetched.append(url)
         result = answers.get(url, JWKS)
         if isinstance(result, Exception):
@@ -653,7 +653,7 @@ async def test_issuer_taken_by_the_unique_index_when_the_precheck_raced(env, mon
     from db import agent_identity_issuers as issuers
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -675,7 +675,7 @@ async def test_the_store_rechecks_the_holder_under_the_lock_before_writing(env, 
     from db import agent_identity_issuers as issuers
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -819,7 +819,7 @@ async def test_a_bad_body_after_a_good_token_is_bad_request_and_spends_the_jti(e
 async def test_no_ddl_in_any_op(env, monkeypatch):
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)

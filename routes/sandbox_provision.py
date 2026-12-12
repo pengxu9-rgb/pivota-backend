@@ -243,7 +243,7 @@ async def _op_issuer_put(owner_ref: str, doc: Dict[str, Any]) -> Dict[str, Any]:
     if holder is not None and holder != doc["agent_id"]:
         raise Refused("issuer_taken")
     try:
-        raw = await pinned_fetch.fetch(reg.jwks_uri)
+        raw = await pinned_fetch.fetch(reg.jwks_uri, refuse_prod_targets=True)
         jwks = json.loads(raw.decode("utf-8"))
     except (pinned_fetch.PinnedFetchRefused, UnicodeDecodeError, ValueError):
         raise Refused("jwks_unreachable") from None
