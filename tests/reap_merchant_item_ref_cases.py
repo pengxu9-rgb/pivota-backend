@@ -993,7 +993,7 @@ async def test_link_prepare_without_reap_or_prior_search_is_read_only(client, mo
     # changed money before it can issue the click, let alone open a purchase.
     await database.execute("UPDATE catalog_offers SET merchant_effective_price = 17")
     request = url_create_body(selected, "price-moved")
-    request["payment_preference"] = {"rail": "a2a"}
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
     response = await client.post(DOOR, json=request)
     assert response.status_code == 409 and error(response) == "price_changed", response.text
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
@@ -1091,6 +1091,34 @@ async def test_link_prepare_no_resolution_before_admission(client, monkeypatch, 
         monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
     response = await client.post(LINK_PREPARE, json=url_body())
     assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+@pytest.mark.parametrize("failure, status, reason", [
+    ("price", 409, "row_price_ambiguous"), ("sku", 409, "row_currency_mismatch"),
+    ("http", 400, "invalid_request"),
+])
+async def test_link_policy_new_start_rechecks_preview_evidence(
+    client, monkeypatch, link_pilot, failure, status, reason,
+):
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "link-policy-changed")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    if failure == "price":
+        # The cheapest offer is unchanged, but the same seller now quotes two prices.
+        await database.execute(
+            "INSERT INTO catalog_offers (offer_id,sku_key,product_key,merchant_id,currency,"
+            "merchant_effective_price,availability) SELECT 'other',sku_key,product_key,merchant_id,"
+            "currency,14.99,availability FROM catalog_offers WHERE offer_id='prepare-offer'"
+        )
+    elif failure == "sku":
+        await database.execute("UPDATE catalog_skus SET currency='EUR'")
+    else:
+        request["product_url"] = URL.replace("https:", "http:")
+    before = await unchanged_state()
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == status and error(response) == reason, response.text
+    assert await unchanged_state() == before
 
 
 @pytest.mark.parametrize("rail", ["a2a", "reap"])

@@ -577,6 +577,17 @@ async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(
     async def sku(**kwargs):
         return None
 
+    load = reap_routes._load_cart_link_item
+
+    async def priced_load(*, priced_sku, **kwargs):
+        priced_sku["sku_key"] = "selected"
+        return await load(**kwargs)
+
+    async def check_price(**kwargs):
+        assert kwargs["priced"] == {"sku_key": "selected"}
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", priced_load)
+    monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
     monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
     monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
     request = _policy_body()

@@ -384,6 +384,17 @@ def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
     return market == "US" and currency == "USD" and a2a_markets.market_enabled(market)
 
 
+def _require_link_selector(req: Any) -> None:
+    """Pilot restrictions in addition to the common URL, host and embedded variant checks."""
+    if ("product_key" in req.model_fields_set or not req.product_url
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", req.variant_id or "")
+            or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", req.merchant_domain)):
+        raise reap_svc.PurchaseRefused("invalid_request")
+    parts = urlsplit(req.product_url)
+    if parts.scheme != "https" or parts.port not in (None, 443) or "\\" in req.product_url:
+        raise reap_svc.PurchaseRefused("invalid_request")
+
+
 @router.post("/prepare")
 async def prepare_purchase_link(
     request: Request,
@@ -404,18 +415,12 @@ async def prepare_purchase_link(
             req = reap_routes.PreparePurchaseSelectionRequest.model_validate(await request.json())
         except (ValueError, TypeError):
             raise reap_svc.PurchaseRefused("invalid_request") from None
-        if ("product_key" in req.model_fields_set or not req.product_url
-                or not re.fullmatch(r"[1-9][0-9]{0,19}", req.variant_id)
-                or not re.fullmatch(r"[A-Za-z]{2}", req.market_country)
-                or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", req.merchant_domain)):
+        if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
         merchant_host = req.merchant_domain.lower()
         merchant_domain = reap_routes._merchant_domain_key(merchant_host)
         _, _, normalized = reap_routes._product_selector(req, merchant_host)
-        # The shared selector already checked the host, URL syntax and every embedded variant.
-        parts = urlsplit(req.product_url)
-        if parts.scheme != "https" or parts.port not in (None, 443) or "\\" in req.product_url:
-            raise reap_svc.PurchaseRefused("invalid_request")
+        _require_link_selector(req)
         market = req.market_country.upper()
         currency = a2a_markets.currency_for(market)
         if not _link_market_enabled(market, currency):
@@ -588,6 +593,8 @@ async def create_purchase(
             or not _link_market_enabled(market_country, req.expected_currency)
         ):
             return _dark()
+        if link_policy:
+            _require_link_selector(req)
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
             item_source=req.item_source, currency=str(req.expected_currency or ""),
@@ -641,6 +648,7 @@ async def create_purchase(
             raise refused
         try:
             return await _open_a2a_purchase(
+                link_policy=link_policy,
                 req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
                 product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
                 consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
@@ -660,6 +668,7 @@ async def create_purchase(
 
 async def _open_a2a_purchase(
     *, req: CreatePurchaseRequest, context: AgentContext, owner: str, merchant_host: str, merchant_domain: str,
+    link_policy: bool,
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False,
@@ -709,14 +718,21 @@ async def _open_a2a_purchase(
         variant_key = await reap_routes._resolve_selected_variant_key(
             merchant_domain=merchant_host, product_key=product_key,
             variant_id=req.variant_id, market_country=market_country)
+    priced: Dict[str, Any] = {}
     reap_routes._refuse_named_placeholder(variant_key, product_key)
     facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
+        **({"priced_sku": priced} if link_policy else {}),
         merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key, market_country=market_country,
         market_currency=a2a_markets.currency_for(market_country))
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     if product_url is not None:
         reap_routes._require_link_seller(context, seller_ref)
+    if link_policy:
+        await reap_routes._check_priced_sku(
+            product_key=product_key, market=market_country, market_currency=a2a_markets.currency_for(market_country),
+            facts=facts, seller=seller_ref, priced=priced,
+        )
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
     if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
         raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")
