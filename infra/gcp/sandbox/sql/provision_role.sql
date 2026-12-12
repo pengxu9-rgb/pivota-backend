@@ -105,9 +105,13 @@ REVOKE ALL ON TABLE public.agents, public.api_keys, public.agent_identity_issuer
     public.provision_requests, public.provision_idempotency, public.reap_agentic_purchases FROM sandbox_provision;
 REVOKE ALL ON SEQUENCE public.agents_id_seq, public.api_keys_id_seq, public.agent_identity_issuers_id_seq FROM sandbox_provision;
 REVOKE ALL ON SCHEMA public FROM sandbox_provision;
-REVOKE ALL ON DATABASE pivota FROM sandbox_provision;
+-- the database by current_database() (checked above to be the sandbox's), never by a typed name
+DO $db$
+BEGIN
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM sandbox_provision', current_database());
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO sandbox_provision', current_database());
+END $db$;
 
-GRANT CONNECT ON DATABASE pivota TO sandbox_provision;
 GRANT USAGE ON SCHEMA public TO sandbox_provision;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.agents, public.api_keys, public.agent_identity_issuers TO sandbox_provision;
 GRANT USAGE ON SEQUENCE public.agents_id_seq, public.api_keys_id_seq, public.agent_identity_issuers_id_seq TO sandbox_provision;
