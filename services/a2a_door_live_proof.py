@@ -32,8 +32,9 @@ WHO MAY SEND ONE. Only the gateway. The create route authenticates the AGENT (it
 token), and the gateway forwards the partner agent's own key, so any agent holding a key could otherwise post its own
 `door_read` and a forged fresh `found` would stand in for a stale proof. A `door_read` is therefore read only when the
 request also carries the gateway's Google-signed Cloud Run identity token in `GATEWAY_IDENTITY_HEADER`, verified by
-utils/gateway_oidc_auth.py `verify_gateway_identity` (the same audience and service-account allow-list as the ops
-route; both envs unset = nothing verifies). A `door_read` without a verified identity is IGNORED -- never parsed,
+utils/gateway_oidc_auth.py `verify_purchase_gateway_identity`: the PURCHASE channel's own audience and allow-list
+(`AGENT_PURCHASE_GATEWAY_OIDC_AUDIENCE`, `AGENT_PURCHASE_GATEWAY_SERVICE_ACCOUNTS`), never the ops gate's; either
+unset, or the audience equal to the ops one, = nothing verifies. A `door_read` without a verified identity is IGNORED -- never parsed,
 never an error, the stored proof decides exactly as if none had been sent -- so a forged read buys nothing and a
 gateway whose token failed loses only the live read.
 """
@@ -108,11 +109,11 @@ async def from_gateway(headers: Any, *, state: Any = None) -> bool:
     if not token:
         logger.warning("a2a door_read ignored: no_gateway_identity")
         return False
-    if not gateway_oidc_auth.gateway_identity_enabled():
+    if not gateway_oidc_auth.purchase_gateway_identity_enabled():
         logger.warning("a2a door_read ignored: gateway_identity_unconfigured")
         return False
     try:
-        await asyncio.wait_for(run_in_threadpool(gateway_oidc_auth.verify_gateway_identity, token),
+        await asyncio.wait_for(run_in_threadpool(gateway_oidc_auth.verify_purchase_gateway_identity, token),
                                timeout=gateway_oidc_auth.VERIFY_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         logger.warning("a2a door_read ignored: gateway_identity_timeout")

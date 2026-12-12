@@ -51,7 +51,8 @@ FLAG = door_live.A2A_DOOR_LIVE_PROOF_ENABLED_ENV
 STALE = 8  # days: the stored proof has aged out (its limit is 7), the world the door read exists for
 
 # ── the gateway's identity, minted here and checked by the REAL verifier ─────────────────────────────────
-AUDIENCE = "https://backend.example"
+AUDIENCE = "https://backend.example"  # the PURCHASE channel's audience
+OPS_AUDIENCE = "https://ops.backend.example"  # the ops gate's: a different audience, on purpose
 GATEWAY_SA = "sa-gateway@project.example.iam.gserviceaccount.com"
 OTHER_SA = "sa-worker@project.example.iam.gserviceaccount.com"
 KID = "door-live-test-kid"
@@ -94,7 +95,9 @@ def gateway_identity(monkeypatch):
 
     def no_network(*a, **k):  # pragma: no cover - must never run
         raise AssertionError("the outbound certs transport was used")
-    monkeypatch.setenv(oidc.AUDIENCE_ENV, AUDIENCE)
+    monkeypatch.setenv(oidc.PURCHASE_AUDIENCE_ENV, AUDIENCE)
+    monkeypatch.setenv(oidc.PURCHASE_SERVICE_ACCOUNTS_ENV, GATEWAY_SA)
+    monkeypatch.setenv(oidc.AUDIENCE_ENV, OPS_AUDIENCE)  # the ops gate armed too, as in production
     monkeypatch.setenv(oidc.SERVICE_ACCOUNTS_ENV, GATEWAY_SA)
     monkeypatch.setattr(oidc, "_http_fetch_certs", certs)
     monkeypatch.setattr(oidc, "_certs_request", no_network, raising=False)
@@ -502,16 +505,88 @@ async def test_identity_the_gateway_token_anywhere_but_its_own_header_is_no_iden
         assert error(r) == "row_variant_unverified", r.text
 
 
-@pytest.mark.parametrize("unset", [oidc.AUDIENCE_ENV, oidc.SERVICE_ACCOUNTS_ENV, "both"])
+@pytest.mark.parametrize("unset", [oidc.PURCHASE_AUDIENCE_ENV, oidc.PURCHASE_SERVICE_ACCOUNTS_ENV, "both"])
 async def test_identity_with_the_verifier_unconfigured_no_token_counts(client, monkeypatch, door_mounted, unset,
                                                                        gateway_identity):
     monkeypatch.setenv(FLAG, "1")
-    for env in ([oidc.AUDIENCE_ENV, oidc.SERVICE_ACCOUNTS_ENV] if unset == "both" else [unset]):
+    for env in ([oidc.PURCHASE_AUDIENCE_ENV, oidc.PURCHASE_SERVICE_ACCOUNTS_ENV] if unset == "both" else [unset]):
         monkeypatch.delenv(env, raising=False)
     await seed(monkeypatch, proof_age_days=STALE)
     r = await create(client, monkeypatch, door_read=found())
     assert error(r) == "row_variant_unverified", r.text
     assert gateway_identity == []
+
+
+# ── the purchase channel is not the ops gate ─────────────────────────────────────────────────────────────
+
+async def test_identity_an_ops_token_never_vouches_for_a_purchase(client, monkeypatch, door_mounted, gateway_identity):
+    """A token minted for the ops read (its audience) is refused here, though the ops gate itself would take it."""
+    monkeypatch.setenv(FLAG, "1")
+    await seed(monkeypatch, proof_age_days=STALE)
+    ops_token = mint(aud=OPS_AUDIENCE)
+    assert oidc.verify_gateway_identity(ops_token)["role"] == oidc.GATEWAY_IDENTITY_ROLE  # the ops gate: unchanged
+    r = await create(client, monkeypatch, door_read=found(), identity=ops_token, key="ops-token")
+    assert error(r) == "row_variant_unverified", r.text
+
+
+async def test_identity_with_only_the_ops_gate_configured_no_token_counts(client, monkeypatch, door_mounted,
+                                                                           gateway_identity):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.delenv(oidc.PURCHASE_AUDIENCE_ENV, raising=False)
+    monkeypatch.delenv(oidc.PURCHASE_SERVICE_ACCOUNTS_ENV, raising=False)
+    monkeypatch.setenv(oidc.AUDIENCE_ENV, AUDIENCE)  # the ops gate on the very audience the token names
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, door_read=found())
+    assert error(r) == "row_variant_unverified", r.text
+    assert gateway_identity == []
+
+
+@pytest.mark.parametrize("ops", [AUDIENCE, AUDIENCE + "/", AUDIENCE.upper().replace("HTTPS", "https"),
+                                 AUDIENCE + ":443"], ids=["same", "trailing-slash", "upper-host", "default-port"])
+async def test_identity_a_purchase_audience_shared_with_the_ops_gate_disables_the_channel(
+        client, monkeypatch, door_mounted, gateway_identity, ops):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(oidc.AUDIENCE_ENV, ops)
+    await seed(monkeypatch, proof_age_days=STALE)
+    assert oidc.purchase_gateway_identity_enabled() is False
+    r = await create(client, monkeypatch, door_read=found())
+    assert error(r) == "row_variant_unverified", r.text
+    assert gateway_identity == []
+
+
+@pytest.mark.parametrize("purchase,accounts,ops,want", [
+    ("https://backend.example", "sa@p.iam.gserviceaccount.com", "https://ops.example", True),
+    ("https://backend.example", "sa@p.iam.gserviceaccount.com", "", True),
+    ("https://backend.example", "sa@p.iam.gserviceaccount.com", "not a url", True),
+    ("https://backend.example", "sa@p.iam.gserviceaccount.com", "https://backend.example/", False),
+    ("https://backend.example", " , ", "https://ops.example", False),
+    ("", "sa@p.iam.gserviceaccount.com", "https://ops.example", False),
+    ("http://backend.example", "sa@p.iam.gserviceaccount.com", "https://ops.example", False),
+    ("https://backend.example/path", "sa@p.iam.gserviceaccount.com", "https://ops.example", False),
+    ("https://backend.example:8443", "sa@p.iam.gserviceaccount.com", "https://ops.example", False),
+])
+def test_the_purchase_channel_is_on_only_with_its_own_audience_and_accounts(monkeypatch, purchase, accounts, ops,
+                                                                             want):
+    monkeypatch.setenv(oidc.PURCHASE_AUDIENCE_ENV, purchase)
+    monkeypatch.setenv(oidc.PURCHASE_SERVICE_ACCOUNTS_ENV, accounts)
+    monkeypatch.setenv(oidc.AUDIENCE_ENV, ops)
+    assert oidc.purchase_gateway_identity_enabled() is want
+
+
+def test_the_purchase_verifier_names_its_own_role_and_reads_only_its_own_envs(monkeypatch):
+    principal = oidc.verify_purchase_gateway_identity(mint())
+    assert principal == {"role": oidc.PURCHASE_GATEWAY_IDENTITY_ROLE, "email": GATEWAY_SA,
+                         "auth_method": "gateway_oidc", "audience": AUDIENCE}
+    # The ops allow-list does not widen the purchase one, nor the reverse.
+    monkeypatch.setenv(oidc.SERVICE_ACCOUNTS_ENV, f"{GATEWAY_SA},{OTHER_SA}")
+    with pytest.raises(oidc._Refused):
+        oidc.verify_purchase_gateway_identity(mint(email=OTHER_SA))
+    with pytest.raises(oidc._Refused):
+        oidc.verify_gateway_identity(mint())  # a purchase token is not an ops token
+    monkeypatch.delenv(oidc.PURCHASE_AUDIENCE_ENV)
+    with pytest.raises(oidc._Refused) as refused:
+        oidc.verify_purchase_gateway_identity(mint())
+    assert refused.value.code == "purchase_identity_unconfigured"
 
 
 async def test_identity_the_gateway_token_is_what_lets_the_read_count(client, monkeypatch, door_mounted,
@@ -552,13 +627,13 @@ async def test_identity_a_verifier_that_hangs_or_breaks_ignores_the_read(client,
     def slow(token):
         time.sleep(0.5)
         return {"role": oidc.GATEWAY_IDENTITY_ROLE}
-    monkeypatch.setattr(oidc, "verify_gateway_identity", slow)
+    monkeypatch.setattr(oidc, "verify_purchase_gateway_identity", slow)
     r = await create(client, monkeypatch, door_read=found(), key="hang")
     assert error(r) == "row_variant_unverified", r.text
 
     def broken(token):
         raise RuntimeError("bug")
-    monkeypatch.setattr(oidc, "verify_gateway_identity", broken)
+    monkeypatch.setattr(oidc, "verify_purchase_gateway_identity", broken)
     r = await create(client, monkeypatch, door_read=found(), key="broken")
     assert error(r) == "row_variant_unverified", r.text
 
