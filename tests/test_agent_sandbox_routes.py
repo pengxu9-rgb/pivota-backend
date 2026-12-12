@@ -134,6 +134,10 @@ def env(monkeypatch):
             kid="1", transport=httpx.MockTransport(sandbox), clock=lambda: NOW)
 
     monkeypatch.setattr(routes, "_client", make_client)
+    # A fresh per-user limiter for each test (the module's own is process-wide).
+    monkeypatch.setattr(routes, "_rate", routes.PerUserSlidingWindow(
+        limit=routes.RATE_LIMIT_PER_MINUTE, window_seconds=routes.RATE_WINDOW_SECONDS,
+        max_users=routes.RATE_MAX_TRACKED_USERS))
     monkeypatch.setattr(routes, "links", links)
     monkeypatch.setattr(routes, "database", db)
     user = {"value": owner()}
@@ -534,3 +538,144 @@ def test_the_router_is_mounted_and_no_earlier_route_shadows_it():
                  "headers": []}
         first = next(r for r in main.app.router.routes if r.matches(scope)[0] == Match.FULL)
         assert first.endpoint.__module__ == "routes.agent_sandbox", (method, path, first.path)
+
+
+
+# --- the per-user rate limit (per instance) -------------------------------------------------------------------
+
+#: The routes that call the sandbox, each with a body that passes production's checks.
+SANDBOX_CALLING = [r for r in ROUTES if r[1] != BASE]
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _limit(monkeypatch, limit=3, clock=None):
+    limiter = routes.PerUserSlidingWindow(limit=limit, window_seconds=routes.RATE_WINDOW_SECONDS, max_users=100,
+                                          clock=clock or Clock())
+    monkeypatch.setattr(routes, "_rate", limiter)
+    return limiter
+
+
+def test_the_limit_is_the_sandboxs_thirty_a_minute_per_user():
+    assert routes.RATE_LIMIT_PER_MINUTE == c.MAX_REQUESTS_PER_MINUTE == 30
+    assert routes.RATE_WINDOW_SECONDS == 60.0
+    assert (routes._rate.limit, routes._rate.window) == (30, 60.0)
+
+
+@pytest.mark.parametrize("method,path,body", SANDBOX_CALLING)
+async def test_over_the_limit_neither_kms_nor_the_sandbox_is_called(env, monkeypatch, method, path, body):
+    """The limit is charged before the client is built: no signer is made, nothing is signed, nothing is sent."""
+    if not path.endswith("/setup"):
+        env.links.link()
+    _limit(monkeypatch, limit=1)
+    signed = []
+    real_make = routes._client
+
+    def counting_client():
+        cl = real_make()
+        real_signer = cl._signer
+        cl._signer = lambda data: signed.append(1) or real_signer(data)
+        return cl
+
+    monkeypatch.setattr(routes, "_client", counting_client)
+    first = await send(env, method, path, body)
+    assert first.status_code == 200, first.text
+    calls, built, n_signed = len(env.sandbox.calls), len(env.built), len(signed)
+    assert calls == 1 and n_signed == 1
+    if path.endswith("/setup"):
+        env.links.rows.clear()  # set up again: it must reach the limit, not the "already set up" answer
+    second = await send(env, method, path, body)
+    assert second.status_code == 429
+    assert second.json() == {"detail": {"error": "slow_down"}}
+    assert second.headers["retry-after"] == "60"
+    assert len(env.sandbox.calls) == calls and len(env.built) == built and len(signed) == n_signed
+
+
+async def test_the_limit_is_per_user(env, monkeypatch):
+    env.links.link()
+    env.links.link(prod_agent_id=OTHER_APP, user_id=43, sandbox_agent_id="agent_00000000000000b2")
+    _limit(monkeypatch, limit=2)
+    for _ in range(2):
+        assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 429
+    env.user["value"] = owner(user_id=43, agent_id=OTHER_APP)
+    assert (await send(env, "GET", "/agents/me/sandbox/%s/keys" % OTHER_APP)).status_code == 200
+
+
+async def test_a_refusal_before_the_limit_is_not_charged(env, monkeypatch):
+    """Dark, logged-out, another user's app, not set up: refused before the limit, so they spend nothing."""
+    limiter = _limit(monkeypatch, limit=1)
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 404  # not set up
+    env.links.link()
+    env.user["value"] = owner(agent_id=OTHER_APP)
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 403
+    env.user["value"] = owner()
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+    assert limiter.hit(42) is not None  # that one request was the user's only counted one
+
+
+async def test_the_status_route_reads_production_only_and_is_not_limited(env, monkeypatch):
+    env.links.link()
+    _limit(monkeypatch, limit=1)
+    for _ in range(3):
+        assert (await send(env, "GET", BASE)).status_code == 200
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+
+
+async def test_the_window_slides(env, monkeypatch):
+    env.links.link()
+    clock = Clock()
+    _limit(monkeypatch, limit=2, clock=clock)
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+    clock.now += 30
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+    refused = await send(env, "GET", BASE + "/keys")
+    assert refused.status_code == 429 and refused.headers["retry-after"] == "30"
+    clock.now += 29.5
+    again = await send(env, "GET", BASE + "/keys")
+    assert again.status_code == 429 and again.headers["retry-after"] == "1"  # 0.5 s, rounded up
+    clock.now += 0.5  # the first request is now exactly a window old
+    assert (await send(env, "GET", BASE + "/keys")).status_code == 200
+
+
+def test_the_limiter_counts_only_allowed_requests_and_says_how_long_to_wait():
+    clock = Clock()
+    lim = routes.PerUserSlidingWindow(limit=2, window_seconds=60.0, max_users=10, clock=clock)
+    assert lim.hit(1) is None
+    clock.now += 10
+    assert lim.hit(1) is None
+    clock.now += 5
+    assert lim.hit(1) == pytest.approx(45.0)
+    clock.now += 44
+    assert lim.hit(1) == pytest.approx(1.0)  # refused tries were not counted: the wait is the oldest's
+    clock.now += 1
+    assert lim.hit(1) is None
+    assert lim.hit(1) == pytest.approx(10.0)
+
+
+def test_the_limiter_tracks_a_bounded_number_of_users():
+    clock = Clock()
+    lim = routes.PerUserSlidingWindow(limit=1, window_seconds=60.0, max_users=3, clock=clock)
+    for user in (1, 2, 3):
+        assert lim.hit(user) is None
+    clock.now += 61  # users 1-3 have nothing left in the window
+    assert lim.hit(2) is None  # 2 is active again
+    assert lim.hit(4) is None and lim.tracked() == 2  # idle 1 and 3 made room
+    assert lim.hit(2) is not None  # an active user keeps their count
+    assert lim.hit(5) is None and lim.tracked() == 3
+    assert lim.hit(6) is None and lim.tracked() == 3  # full of active users: the least recently seen goes
+    assert lim.hit(2) is not None and lim.hit(5) is not None and lim.hit(6) is not None
+
+
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"window_seconds": 0}, {"max_users": 0}])
+def test_the_limiter_refuses_a_non_positive_setting(kwargs):
+    args = dict(limit=1, window_seconds=1.0, max_users=1)
+    args.update(kwargs)
+    with pytest.raises(ValueError):
+        routes.PerUserSlidingWindow(**args)
