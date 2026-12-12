@@ -20,9 +20,16 @@ def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
     state = row.get("state")
     if rail == "a2a":
         from db.a2a_rail_ledger import TERMINAL_STATES
-        from services.payment_orchestration.a2a_rail_worker import held_for_a_person
+        from services.payment_orchestration import a2a_rail_worker as worker
 
-        return state not in TERMINAL_STATES and held_for_a_person(row)
+        if state in TERMINAL_STATES:
+            return False
+        # As in ledger.unread_hold, a VIC authorization marker can persist while
+        # the buyer acts. Only that step's specific holds interrupt it.
+        if (str(row.get("pending_write") or "").startswith("vic.")
+                or str(row.get("order_id") or "").startswith(worker.VIC_ORDER_PREFIX)):
+            return worker._vic_held(row) or "vic_order_mismatch" in str(row.get("last_error_code") or "").split(":")
+        return worker.held_for_a_person(row)
     if rail != "reap":
         return False
     legacy = row.get("dispatch_tracking_version") != 1
@@ -38,6 +45,7 @@ def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
 _ACTION_FIELDS = frozenset({
     "next_action", "hosted_url", "hosted_url_expires_at", "approval_deadline",
     "buyer_step", "shipping_address_required", "card_choice_required", "card_consent_required",
+    "card_choice", "consent",
 })
 
 
@@ -72,18 +80,19 @@ async def recheck_stored_action(payload: Any, *, agent_id: Any) -> Any:
         if (not parent or not parent.get("agent_user_ref_hash") or parent["rail"] != rail
                 or parent["rail_purchase_id"] != payload.get("rail_purchase_id")):
             return poll_only(payload, held=False)
-        args = (parent["rail_purchase_id"], agent_id, parent["agent_user_ref_hash"])
-        if rail == "a2a":
-            from db import a2a_rail_ledger
+        from fastapi.encoders import jsonable_encoder
+        from services.payment_orchestration.purchase_view import unified_purchase
 
-            row = await a2a_rail_ledger.get_purchase_for_owner(*args)
-        else:
-            from db import reap_agentic_ledger
-
-            row = await reap_agentic_ledger.get_purchase_for_owner(*args, include_private=True)
-        if row and needs_reconciliation(rail, row):
+        # The owner read vets page, deadline, consent and current step. A rail can
+        # revoke or replace a URL without changing state. Never send the old one.
+        live, _ = await unified_purchase(
+            parent, agent_id=agent_id, agent_user_ref_hash=parent["agent_user_ref_hash"])
+        if live and live.get("reconciliation_required"):
             return poll_only(payload)
-        if row and row.get("state") == payload.get("rail_state"):
+        if (live and live.get("rail_state") == payload.get("rail_state")
+                and live.get("state") == payload.get("state")
+                and jsonable_encoder(live.get("next_action")) == jsonable_encoder(payload["next_action"])
+                and live["detail"].get("hosted_url") == payload["detail"].get("hosted_url")):
             return payload
     except Exception:  # A delivery must never offer an old action on a failed owner read.
         pass

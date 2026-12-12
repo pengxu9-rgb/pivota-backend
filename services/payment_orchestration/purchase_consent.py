@@ -433,15 +433,15 @@ def without_live_fields(payload: Any) -> Any:
 
 
 async def gate_stored_payload(payload: Any, *, agent_id: Any) -> Any:
-    """First withhold stored actions that are no longer safe, even with the consent gate off.
+    """Withhold stored actions that are no longer safe, even with the consent gate off.
     A purchase.* payload written BEFORE the gate went on (or before its consent lapsed) carries the hosted
     URL; the hand-over re-applies the gate so it is not sent. `payload` itself (the same object) unless the
     gate withholds its page or the payload carries a live-only field; then a copy: no url, `detail.buyer_step`
     (never with `available`), `next_action.consent_required`. The stored event is not rewritten."""
     from services.payment_orchestration.purchase_reconciliation import recheck_stored_action
 
-    checked = await recheck_stored_action(payload, agent_id=agent_id)
-    return without_live_fields(await _gate_stored_payload(checked, agent_id=agent_id))
+    gated = await _gate_stored_payload(payload, agent_id=agent_id)
+    return without_live_fields(await recheck_stored_action(gated, agent_id=agent_id))
 
 
 def _stored_shipping_form(payload: Mapping[str, Any]) -> bool:

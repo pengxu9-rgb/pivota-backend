@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from test_agenpas_consent_gate import (  # noqa: E402,F401
     AGENT, DOOR, EMAIL, FUTURE, STREET, URLS, _a2a, _db, _env, _internal,
     _mounted, _no_network, _reap, _request, _pre_gate_deliveries, _CapturingHttp, gate,
+    INTERNAL, READ_KEY, _post, _rows, _consent, _waiting, capture, _submit_address, _contact,
 )
 from db import agent_purchase_ledger as parents  # noqa: E402
 from db.database import IS_POSTGRES, database  # noqa: E402
@@ -25,7 +26,7 @@ def _poll_only(body):
         assert view["reconciliation_required"] is True and view["retry_allowed"] is False
         assert not view.get("contact_reentry_required")
         assert not ({"next_action", "hosted_url", "hosted_url_expires_at", "approval_deadline",
-                     "consent", "buyer_step", "card_choice_required", "shipping_address_required",
+                     "consent", "buyer_step", "card_choice", "card_choice_required", "shipping_address_required",
                      "card_consent_required"} & view.keys())
     text = json.dumps(body)
     assert not any(value in text for value in (*URLS.values(), EMAIL, STREET, '"pending_write":', "agent_user_ref_hash"))
@@ -146,3 +147,86 @@ def test_hold_classification_follows_the_worker_and_does_not_turn_ordinary_reads
 async def test_reap_dispatch_uncertainty_is_poll_only(state, fields):
     rid = await _reap("dispatch", state, **fields)
     _poll_only((await _request("GET", f"{DOOR}/{rid}")).json())
+
+
+@pytest.mark.parametrize("rail", ["reap", "a2a"])
+async def test_a_previously_offered_consent_cannot_be_recorded_during_a_hold(gate, rail):
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rid = await _approval(rail)
+    assert (await _request("GET", f"{DOOR}/{rid}")).status_code == 200
+    consent = (await _internal(rid)).json()["consent"]
+    offer = consent["offer"]
+    submission = {k: consent[k] for k in ("step", "terms_version", "privacy_version")}
+    submission.update(offer_id=offer["id"], issued_at=offer["issued_at"])
+    await _hold(rail, rid)
+    response = await _post(rid, submission)
+    assert response.status_code == 409 and "consent_stale" in response.text
+    assert not await _rows()
+
+
+@pytest.mark.parametrize("new_action", [
+    {"buyer_action_url": None},
+    {"buyer_action_url": URLS["A_approve"] + "x"},
+    {"buyer_action_expires_at": "2000-01-01 00:00:00"},
+])
+async def test_queued_action_must_still_be_offered_in_the_same_state(new_action):
+    rid = await _approval("a2a")
+    original = (await _request("GET", f"{DOOR}/{rid}")).json()
+    assert original["next_action"]["url"]
+    field, value = next(iter(new_action.items()))
+    await database.execute(f"UPDATE a2a_rail_purchases SET {field}=:value WHERE id=:id",
+                           {"value": value, "id": rid})
+    delivered = await purchase_consent.gate_stored_payload(original, agent_id=AGENT)
+    assert "next_action" not in delivered and "hosted_url" not in delivered["detail"]
+    assert delivered["retry_allowed"] is False and "reconciliation_required" not in delivered
+
+
+async def test_previously_consenting_buyer_cannot_change_card_on_hold(gate):
+    gate.setenv("AGENPAS_CARD_PICKER_ENABLED", "1")
+    rid = await _a2a("quoting", payment_method_id="card_1", card_options=json.dumps([{"id": "card_1"}]),
+                     buyer_action_expires_at=FUTURE, last_error_code="card_choice_required")
+    await _consent({"card": rid}, "card", step="approval")
+    await _request("GET", f"{DOOR}/{rid}")
+    choice = (await _internal(rid)).json()["card_choice"]
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code='pending_write_unreconcilable' "
+                           "WHERE id=:id", {"id": rid})
+    _poll_only((await _internal(rid)).json())
+    for body in ({"handle": choice["cards"][0]["handle"]}, {"new_card": True}):
+        reply = await _request("POST", f"{INTERNAL}/{rid}/card-choice", agent=False, json=body,
+                               headers={"X-Internal-Key": READ_KEY, "X-Agenpas-Agent-Id": AGENT})
+        assert reply.status_code == 409 and "card_choice_closed" in reply.text
+    row = await database.fetch_one("SELECT card_confirmed_at, card_new_requested_at FROM a2a_rail_purchases "
+                                   "WHERE id=:id", {"id": rid})
+    assert row["card_confirmed_at"] is None and row["card_new_requested_at"] is None
+
+
+async def test_held_purchase_does_not_accept_an_outstanding_shipping_form(capture):
+    rid = await _waiting()
+    await _consent({"shipping": rid}, "shipping", step="shipping_address")
+    assert (await _internal(rid)).json()["next_action"]["kind"] == "shipping_address"
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code='pending_write_unreconcilable' "
+                           "WHERE id=:id", {"id": rid})
+    _poll_only((await _internal(rid)).json())
+    before = await _contact(rid)
+    assert (await _submit_address(rid)).status_code == 409
+    assert await _contact(rid) == before
+
+
+def test_vic_specific_holds_still_block_the_authorization_step():
+    row = {"state": "awaiting_authorization", "order_id": "vic:order", "pending_write": worker.VIC_AUTHORIZATION}
+    for code in (*worker._VIC_HOLD_CODES, "vic_order_mismatch"):
+        assert recovery.needs_reconciliation("a2a", {**row, "last_error_code": code})
+
+
+async def test_guard_fails_closed_for_missing_covered_rows_and_leaves_other_rails_alone(monkeypatch):
+    from routes import agent_internal_commerce_purchases as internal
+
+    for rail in ("a2a", "reap"):
+        assert await internal._blocked_action(rail, "missing", AGENT, lock=False)
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unrelated rail was sent through the A2A/Reap guard")
+
+    monkeypatch.setattr(internal.action_guard, "action_guard", unexpected)
+    monkeypatch.setattr(internal.a2a_ledger, "bound_lock_waits", unexpected)
+    assert not await internal._blocked_action("shop_pay", "unrelated", AGENT)

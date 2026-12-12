@@ -69,10 +69,12 @@ decided before any database read.
   Absence of these flags never authorizes a new attempt.
 - A hold does not emit a new event type. An earlier `purchase.action_required` event
   can arrive after a hold or a state change. Its action is removed before delivery,
-  retry or display when the purchase is held, has moved, or cannot be verified.
+  retry or display when the purchase is held, has moved, or cannot be verified,
+  including when the page expired, was withdrawn or was replaced in the same state.
   In these cases `retry_allowed` is false. Only a confirmed hold sets
   `reconciliation_required`. Treat the event as history and fetch current status
-  by purchase id before acting.
+  by purchase id before acting. A buyer page opened before a hold can no longer
+  record a consent, submit a shipping address or select a card while held.
 - `detail`: exactly what `GET /agent/v2/commerce/reap/purchases/{rp_id}` returns.
 - 503 `state_unmapped`: the rail reported a state this service has no unified word for. Do not
   infer anything; retry later.
