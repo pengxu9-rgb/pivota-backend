@@ -34,13 +34,21 @@ def _private_test_ranges():
     return next(block.subnets(new_prefix=24)), list(block.subnets(new_prefix=20))[1]
 
 
+def _provision_test_range():
+    """A public /32 for PROVISION_ALLOWED_SOURCE_RANGES, computed (an RFC 5737 range is refused there: it is not
+    a routable source, so production's egress can never be one)."""
+    import ipaddress
+    return ipaddress.ip_network(((11 << 24) + (7 << 16) + (7 << 8) + 7, 32))
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _sandbox_local_config(tmp_path_factory):
     """config.sh reads the sandbox's private ranges from an untracked file; tests get a throwaway one
     with generic ranges computed here (the repo carries no private IP literal)."""
     subnet, psa = _private_test_ranges()
     path = tmp_path_factory.mktemp("sbxcfg") / "config.local.sh"
-    path.write_text(f"SUBNET_RANGE={subnet}\nPSA_RANGE_START={psa.network_address}\n")
+    path.write_text(f"SUBNET_RANGE={subnet}\nPSA_RANGE_START={psa.network_address}\n"
+                    f"PROVISION_ALLOWED_SOURCE_RANGES={_provision_test_range()}\n")
     old = os.environ.get("SANDBOX_LOCAL_CONFIG")
     os.environ["SANDBOX_LOCAL_CONFIG"] = str(path)
     yield path
@@ -797,7 +805,8 @@ def test_lb_rerun_with_the_default_timeout_attaches_the_neg(tmp_path, timeout):
     res, calls = _lb_apply(tmp_path, timeout)
     assert "refusing: sandbox-bes" not in res.stderr
     attached = [c for c in calls if "add-backend" in c]
-    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz"}, calls
+    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz",
+                                                                 "sandbox-bes-provision"}, calls
     assert not [c for c in calls if "delete" in c], calls
 
 

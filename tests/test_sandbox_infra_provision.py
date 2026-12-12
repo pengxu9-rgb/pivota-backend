@@ -646,3 +646,185 @@ def test_the_role_file_holds_no_password_and_nothing_but_the_role():
 def test_the_role_file_reaches_a_job_through_the_alternate_argument_delimiter():
     # like sql/schema_apply_role.sh: a kit may pass it through gcloud's ^@^ delimiter
     assert "@@" not in ROLE_SQL.read_text()
+
+
+# ------------------------------------------------------------------- config.local.sh: the allowlist
+def _config_with(tmp_path, ranges):
+    cfg = tmp_path / "config.local.sh"
+    cfg.write_text(_local_config_text(ranges))
+    return subprocess.run(["bash", "-c", f'. "{SANDBOX / "config.sh"}" && printf "%s" "$PROVISION_ALLOWED_SOURCE_RANGES"'],
+                          env={**os.environ, "SANDBOX_LOCAL_CONFIG": str(cfg)}, capture_output=True, text=True)
+
+
+def _ip(*o):
+    return ".".join(str(x) for x in o)
+
+
+@pytest.mark.parametrize("ranges", [
+    ALLOWED_RANGE, f"{_ip(11, 7, 7, 0)}/24", f"{ALLOWED_RANGE},{_ip(12, 1, 2, 3)}/32", ""])
+def test_good_allowlists_load(tmp_path, ranges):
+    res = _config_with(tmp_path, ranges)
+    assert res.returncode == 0 and res.stdout == ranges, res.stderr
+
+
+@pytest.mark.parametrize("ranges,why", [
+    (f"{_ip(203, 0, 113, 7)}/32", "reserved"),               # RFC 5737: never a real source
+    (f"{_ip(10, 1, 2, 3)}/32", "reserved"),                  # private
+    (f"{_ip(100, 64, 0, 1)}/32", "reserved"),                # CGNAT
+    (f"{_ip(127, 0, 0, 1)}/32", "reserved"),
+    (f"{_ip(0, 0, 0, 0)}/0", "/24"),                          # everyone
+    (f"{_ip(11, 0, 0, 0)}/8", "/24"),                         # too wide
+    (f"{_ip(11, 7, 7, 7)}/24", "boundary"),                   # host bits set
+    (f"{ALLOWED_IP}", "a.b.c.d/nn"),                          # no prefix
+    (f"{ALLOWED_RANGE}, {_ip(12, 1, 2, 3)}/32", "a.b.c.d/nn"),  # a space
+    (f"{ALLOWED_RANGE},{ALLOWED_RANGE}", "overlap"),
+    (",".join(f"{_ip(12, 1, 2, i)}/32" for i in range(6)), "more than 5"),
+    (f"{ALLOWED_RANGE};touch x", "a.b.c.d/nn"),
+])
+def test_bad_allowlists_refuse(tmp_path, ranges, why):
+    res = _config_with(tmp_path, ranges)
+    assert res.returncode == 2 and "PROVISION_ALLOWED_SOURCE_RANGES" in res.stderr, res.stdout + res.stderr
+    assert why in res.stderr, res.stderr
+    assert not (tmp_path / "x").exists()
+
+
+def test_the_allowlist_may_be_set_only_once(tmp_path):
+    cfg = tmp_path / "config.local.sh"
+    cfg.write_text(_local_config_text() + f"PROVISION_ALLOWED_SOURCE_RANGES={ALLOWED_RANGE}\n")
+    res = subprocess.run(["bash", "-c", f'. "{SANDBOX / "config.sh"}"'],
+                         env={**os.environ, "SANDBOX_LOCAL_CONFIG": str(cfg)}, capture_output=True, text=True)
+    assert res.returncode == 2 and "set twice" in res.stderr
+
+
+# ------------------------------------------------------------------- setup_sandbox_lb.sh: armor + path
+def _armor_fake(tmp_path, *, exists: bool, rules=(1000, 2147483647), allow_rule_exists=True, policy=None):
+    log = tmp_path / "calls.jsonl"
+    fake = tmp_path / "gcloud"
+    if policy is None:
+        policy = json.dumps({"name": "sandbox-provision-allow", "rules": [{"priority": p} for p in rules]})
+    made = tmp_path / "policy-made"                        # a create makes the policy (default rule only)
+    fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+a = sys.argv[1:]
+open({str(log)!r}, "a").write(json.dumps(a) + "\\n")
+exists = {exists!r} or os.path.exists({str(made)!r})
+if "security-policies" in a and "rules" in a and "describe" in a:
+    sys.exit(0 if {allow_rule_exists!r} and {exists!r} else 1)
+if "security-policies" in a and "create" in a and "rules" not in a:
+    open({str(made)!r}, "w").close(); sys.exit(0)
+if "security-policies" in a and "describe" in a:
+    if not exists: sys.exit(1)
+    if "--format=json" in a:
+        print({policy!r} if {exists!r} else json.dumps({{"rules": [{{"priority": 2147483647}}]}}))
+    sys.exit(0)
+if "url-maps" in a and "import" in a:
+    src = [x for x in a if x.startswith("--source=")][0].split("=", 1)[1]
+    open({str(tmp_path / "urlmap.yaml")!r}, "w").write(open(src).read())
+sys.exit(0)                         # everything else exists / succeeds
+""")
+    fake.chmod(0o755)
+    return fake
+
+
+def _lb(tmp_path, fake, apply=True, cfg_text=None):
+    env = {**os.environ, "GCLOUD": str(fake)}
+    env.pop("APPLY", None)
+    if apply:
+        env["APPLY"] = "1"
+    if cfg_text is not None:
+        cfg = tmp_path / "config.local.sh"
+        cfg.write_text(cfg_text)
+        env["SANDBOX_LOCAL_CONFIG"] = str(cfg)
+    res = subprocess.run(["bash", str(SANDBOX / "setup_sandbox_lb.sh")], env=env, capture_output=True, text=True,
+                         timeout=60)
+    log = tmp_path / "calls.jsonl"
+    calls = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+    return res, calls
+
+
+def _idx(calls, pred):
+    hits = [i for i, c in enumerate(calls) if pred(c)]
+    assert hits, calls
+    return hits
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_the_provision_path_is_routed_only_after_the_allowlist_is_attached(tmp_path, exists):
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=exists, allow_rule_exists=exists))
+    assert res.returncode == 0, res.stdout + res.stderr
+    created = [c for c in calls if c[2:5] == ["compute", "security-policies", "create"]]
+    assert len(created) == (0 if exists else 1)
+    default = _idx(calls, lambda c: c[2:6] == ["compute", "security-policies", "rules", "update"] and c[6] == "2147483647")
+    assert calls[default[0]][7:] == ["--security-policy=sandbox-provision-allow", "--action=deny-403",
+                                     "--description=default: deny"]
+    verb = "update" if exists else "create"
+    allow = _idx(calls, lambda c: c[2:6] == ["compute", "security-policies", "rules", verb] and c[6] == "1000")
+    assert f"--expression=inIpRange(origin.ip, '{ALLOWED_RANGE}')" in calls[allow[0]]
+    assert "--action=allow" in calls[allow[0]]
+    attach = _idx(calls, lambda c: c[2:5] == ["compute", "backend-services", "update"])
+    assert len(attach) == 1 and calls[attach[0]][5:] == ["sandbox-bes-provision", "--global",
+                                                         "--security-policy=sandbox-provision-allow"]
+    imp = _idx(calls, lambda c: c[2:5] == ["compute", "url-maps", "import"] and "sandbox-urlmap" in c)
+    assert default[0] < allow[0] < attach[0] < imp[0]
+    assert not [c for c in calls if "delete" in c]
+    m = yaml.safe_load((tmp_path / "urlmap.yaml").read_text())
+    pms = {pm["name"]: pm for pm in m["pathMatchers"]}
+    assert pms["pm-gateway"]["pathRules"] == [{"paths": ["/_provision/*"],
+                                               "service": pms["pm-gateway"]["defaultService"].replace("bes-gateway", "bes-provision")}]
+    assert pms["pm-gateway"]["defaultService"].endswith("/sandbox-bes-gateway")
+    assert "pathRules" not in pms["pm-agenpaz"] and pms["pm-agenpaz"]["defaultService"].endswith("/sandbox-bes-agenpaz")
+
+
+def test_several_ranges_make_one_or_expression(tmp_path):
+    two = f"{ALLOWED_RANGE},{_ip(12, 1, 2, 0)}/24"
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True), cfg_text=_local_config_text(two))
+    assert res.returncode == 0, res.stderr
+    allow = [c for c in calls if c[2:6] == ["compute", "security-policies", "rules", "update"] and c[6] == "1000"]
+    assert f"--expression=inIpRange(origin.ip, '{ALLOWED_RANGE}') || inIpRange(origin.ip, '{_ip(12, 1, 2, 0)}/24')" in allow[0]
+
+
+@pytest.mark.parametrize("ranges", [None, ""])
+def test_no_allowlist_refuses_before_anything_is_made(tmp_path, ranges):
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=False), cfg_text=_local_config_text(ranges))
+    assert res.returncode == 2 and "PROVISION_ALLOWED_SOURCE_RANGES is empty" in res.stderr, res.stdout + res.stderr
+    assert calls == []
+
+
+def test_dns_mode_needs_no_allowlist(tmp_path):
+    env = {**os.environ, "GCLOUD": str(_armor_fake(tmp_path, exists=False))}
+    cfg = tmp_path / "config.local.sh"
+    cfg.write_text(_local_config_text(None))
+    env["SANDBOX_LOCAL_CONFIG"] = str(cfg)
+    res = subprocess.run(["bash", str(SANDBOX / "setup_sandbox_lb.sh"), "dns"], env=env, capture_output=True,
+                         text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("rules", [(1000, 900, 2147483647), (1000, 2147483647, 5), (2147483647, 1001)])
+def test_a_rule_this_script_did_not_make_stops_the_run_and_is_never_deleted(tmp_path, rules):
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True, rules=rules))
+    assert res.returncode == 1 and "that this script did not make" in res.stderr, res.stdout + res.stderr
+    assert "rules delete" in res.stderr                      # named for a human, never run
+    assert not [c for c in calls if "delete" in c]
+    assert not [c for c in calls if c[2:6] == ["compute", "security-policies", "rules", "update"]]
+    assert not [c for c in calls if "url-maps" in c and "import" in c]
+    assert not [c for c in calls if c[2:5] == ["compute", "backend-services", "update"]]
+
+
+@pytest.mark.parametrize("policy", ["{", "", '{"rules": [{"priority": "1000; rm"}]}', '{"rules": [{}]}'])
+def test_an_unreadable_policy_stops_an_apply(tmp_path, policy):
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True, policy=policy))
+    assert res.returncode == 1 and "could not read sandbox-provision-allow" in res.stderr, res.stderr
+    assert not [c for c in calls if "url-maps" in c and "import" in c]
+
+
+def test_the_lb_dry_run_plans_the_armor_and_the_path(tmp_path):
+    res, calls = _lb(tmp_path, _fake_gcloud(tmp_path), apply=False)
+    assert res.returncode == 0, res.stderr
+    out = res.stdout + res.stderr
+    for want in ("security-policies create sandbox-provision-allow", "rules update 2147483647",
+                 "rules create 1000", "backend-services update sandbox-bes-provision --global --security-policy=sandbox-provision-allow",
+                 "paths: ['/_provision/*']", "service: https://www.googleapis.com/compute/v1/projects/pivota-sandbox/global/backendServices/sandbox-bes-provision",
+                 "network-endpoint-groups create sandbox-neg-provision", "--cloud-run-service=provision",
+                 "backend-services create sandbox-bes-provision --global --load-balancing-scheme=EXTERNAL_MANAGED --enable-logging --logging-sample-rate=1.0"):
+        assert want in out, want
