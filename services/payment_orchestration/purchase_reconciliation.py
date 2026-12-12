@@ -24,11 +24,13 @@ def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
 
         if state in TERMINAL_STATES:
             return False
-        # As in ledger.unread_hold, a VIC authorization marker can persist while
-        # the buyer acts. Only that step's specific holds interrupt it.
-        if (str(row.get("pending_write") or "").startswith("vic.")
-                or str(row.get("order_id") or "").startswith(worker.VIC_ORDER_PREFIX)):
-            return worker._vic_held(row) or "vic_order_mismatch" in str(row.get("last_error_code") or "").split(":")
+        # A VIC authorization marker persists while the buyer acts. The worker
+        # can poll it after a crash, but only for an actual VIC order. Ignore
+        # the marker alone, never a money result, a submit crash or a hold code.
+        if row.get("pending_write") == worker.VIC_AUTHORIZATION:
+            if not worker._is_vic_order(row):
+                return True
+            row = {**row, "pending_write": None}
         return worker.held_for_a_person(row)
     if rail != "reap":
         return False

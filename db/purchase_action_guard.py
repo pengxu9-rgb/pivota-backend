@@ -6,7 +6,8 @@ from db.database import IS_POSTGRES, database
 
 
 _ACTION_GUARDS = {
-    "a2a": """SELECT state, last_error_code, pending_write, order_id FROM a2a_rail_purchases
+    "a2a": """SELECT state, last_error_code, pending_write, order_id,
+                     (payment_token_id IS NOT NULL) AS payment_token_id FROM a2a_rail_purchases
               WHERE id = :id AND agent_id = :agent_id""",
     "reap": """SELECT state, last_error_code, dispatch_tracking_version, checkout_dispatch_key,
                       reap_checkout_id FROM reap_agentic_purchases

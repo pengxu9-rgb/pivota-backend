@@ -213,8 +213,11 @@ async def test_held_purchase_does_not_accept_an_outstanding_shipping_form(captur
 
 
 def test_vic_specific_holds_still_block_the_authorization_step():
+    assert recovery.needs_reconciliation("a2a", {
+        "state": "quoting", "pending_write": worker.VIC_SUBMIT, "last_error_code": "worker_error"})
     row = {"state": "awaiting_authorization", "order_id": "vic:order", "pending_write": worker.VIC_AUTHORIZATION}
-    for code in (*worker._VIC_HOLD_CODES, "vic_order_mismatch"):
+    assert not recovery.needs_reconciliation("a2a", {**row, "last_error_code": "worker_error"})
+    for code in (*worker._VIC_HOLD_CODES, "vic_order_mismatch", "pending_write_unreconcilable", "money_result_seen"):
         assert recovery.needs_reconciliation("a2a", {**row, "last_error_code": code})
 
 

@@ -346,12 +346,17 @@ _GUARDED_RAILS = frozenset({"a2a", "reap"})
 
 
 async def _blocked_action(rail: str, rail_id: str, agent_id: str, *, lock: bool = True,
-                          expected_state: Optional[str] = None) -> bool:
+                          expected_state: Optional[str] = None, card_wait: bool = False) -> bool:
     """A signed offer can predate a hold. Check again under the write's row lock."""
     if rail not in _GUARDED_RAILS:
         return False  # Other rails have their own action and consent policy.
     if lock:
         await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+    if card_wait:
+        # Keep the existing savepoint and timeout semantics. A true result
+        # already holds the row. A recoverable statement fault (None) still
+        # permits a fresh, read-only check. Only a non-waiting row needs a lock.
+        lock = await _hold_waiting_row(rail_id, agent_id) is False
     guard = await action_guard.action_guard(rail, rail_id, agent_id, lock=lock)
     return (not guard or (expected_state is not None and guard["state"] != expected_state)
             or needs_reconciliation(rail, guard))
@@ -783,16 +788,17 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
         return None
 
 
-async def _hold_waiting_row(rail_id: str, agent_id: str) -> None:
+async def _hold_waiting_row(rail_id: str, agent_id: str) -> Optional[bool]:
     """In a savepoint: a fault here never loses the consent. But a lock not had in time is the caller's: nothing is recorded
     and the buyer's retry is (the sweep or a worker may be on the row, and what it does must not cross the acceptance)."""
     try:
         async with database.transaction():
-            await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
+            return await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
     except Exception as exc:  # noqa: BLE001 - the consent is still recorded
         if is_lock_timeout(exc):
             raise
         logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
+        return None
 
 
 async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
@@ -875,11 +881,9 @@ async def record_purchase_consent(
             # the expiry sweep waits, and the consent and the wait's deadline land together. No lock is waited for longer
             # than CONSENT_LOCK_WAIT_MS: the buyer is told to try again, and nothing is recorded.
             async with database.transaction():
-                if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"]):
-                    return _refusal(409, "consent_stale")
                 card_wait = rail == "a2a" and step == "card_binding"
-                if card_wait:
-                    await _hold_waiting_row(rail_id, agent_id)
+                if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
+                    return _refusal(409, "consent_stale")
                 record, created = await _record()
                 if card_wait:
                     await _accept_card_consent(rail_id, agent_id, record)
