@@ -238,3 +238,41 @@ async def test_guard_fails_closed_for_missing_covered_rows_and_leaves_other_rail
     monkeypatch.setattr(internal.action_guard, "action_guard", unexpected)
     monkeypatch.setattr(internal.a2a_ledger, "bound_lock_waits", unexpected)
     assert not await internal._blocked_action("shop_pay", "unrelated", AGENT)
+
+
+#: A state the purchase can move to between the write's first read and its locked re-read. Neither is a hold,
+#: so only the write's `expected_state` check can refuse it.
+_MOVED_ON = {"a2a": "paying", "reap": "processing"}
+
+
+@pytest.mark.parametrize("gated", [True, False], ids=["gate_on_locked", "gate_off_unlocked"])
+@pytest.mark.parametrize("rail", ["a2a", "reap"])
+async def test_a_state_change_between_the_first_read_and_the_locked_reread_refuses_the_consent(
+        gate, monkeypatch, rail, gated):
+    from routes import agent_internal_commerce_purchases as internal
+
+    gate.setenv(purchase_consent.MIN_DWELL_ENV, "0")
+    rid = await _approval(rail)
+    assert (await _request("GET", f"{DOOR}/{rid}")).status_code == 200
+    consent = (await _internal(rid)).json()["consent"]
+    submission = {k: consent[k] for k in ("step", "terms_version", "privacy_version")}
+    submission.update(offer_id=consent["offer"]["id"], issued_at=consent["offer"]["issued_at"])
+    if not gated:
+        gate.setenv(purchase_consent.GATE_ENV, "0")
+    table = "a2a_rail_purchases" if rail == "a2a" else "reap_agentic_purchases"
+    real_guard = internal.action_guard.action_guard
+    rereads = []
+
+    async def moved_before_the_reread(guard_rail, rail_id, agent_id, *, lock):
+        # The rail moves on after the route's first read and before its guard re-reads (under the lock, gated).
+        await database.execute(f"UPDATE {table} SET state = :s WHERE id = :id", {"s": _MOVED_ON[rail], "id": rail_id})
+        guard = await real_guard(guard_rail, rail_id, agent_id, lock=lock)
+        rereads.append((lock, guard["state"]))
+        assert not recovery.needs_reconciliation(rail, guard)  # not a hold: the state check alone must refuse
+        return guard
+
+    monkeypatch.setattr(internal.action_guard, "action_guard", moved_before_the_reread)
+    response = await _post(rid, submission)
+    assert rereads == [(gated, _MOVED_ON[rail])]
+    assert response.status_code == 409 and "consent_stale" in response.text
+    assert not await _rows()
