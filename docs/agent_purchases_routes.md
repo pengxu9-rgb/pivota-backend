@@ -565,7 +565,7 @@ rather than leaving that purchase out (a missing row would read as a purchase th
 
 ## `POST /agent/v2/commerce/purchases/prepare`
 
-Preview one known product link without making a catalog search first. Both authentication
+Preview one product link without making a catalog search first. Both authentication
 headers above are required. The first supported execution path is the A2A cart-link pilot.
 The endpoint defaults to off. In addition to `AGENT_PURCHASE_LINK_PREPARE_ENABLED=1`, it
 requires the ledger, orchestrator, existing A2A pilot admission, healthy worker and contact
@@ -586,7 +586,8 @@ All six fields are required. Use an HTTPS product page on the named store and th
 native variant as a decimal string. Any variant in the URL must agree. The server never
 fetches a submitted URL. It looks up the active listing for that page and market and checks
 the exact variant, seller, currency and stored offers in one snapshot. Unknown links stop
-here. No buyer details, payment preference, idempotency key or client price belong in this request.
+here unless a connected store is explicitly enabled for live verification below.
+No buyer details, payment preference, idempotency key or client price belong in this request.
 
 A 200 returns `selection` with `item_source`, `merchant_domain`, `product_key`, `variant_key`,
 `variant_id`, `quantity`, `market`, `currency`, `unit_price_minor`, and nullable `product_name`
@@ -607,6 +608,52 @@ unavailable. A preview is never proof that a previous attempt failed.
 New URL purchases on both existing paths recheck the agent's access to the resolved
 seller even when the agent skips preview. This protection applies with preview off.
 Existing same-owner attempts replay before the new seller checks.
+
+### Opt-in live verification for previously unseen Shopify products
+
+This separate capability is disabled by default. It accepts only a canonical
+`https://store.example/products/handle` and an explicit Shopify variant ID in the existing
+US/USD pilot. The gateway can remove matching variant and tracking parameters before
+submission. The backend never follows the link. The original indexed path remains
+available. A missing live proof, a catalog conflict, a suppressed product, a known but
+unpriced variant or an inconclusive store identity cannot authorize a live purchase.
+
+An operator must first verify the merchant installation, seller permissions and US
+checkout eligibility. The new table in `318_a2a_shopify_link_evidence.sql.disabled`
+is a separate, manual prerequisite. All workers processing this queue must support
+live evidence before the API switch is enabled. An old worker cannot resolve a live
+product's exclusion brand from the catalog. Keep the table and compatible workers
+while any live attempt can still be processed, even after disabling new attempts.
+
+Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` to a JSON list of exact bindings, for example
+
+```json
+[{"merchant_domain":"store.example","shop_domain":"fixture.myshopify.com","store_id":"store_example","merchant_id":"merch_example"}]
+```
+
+Use the verified primary storefront domain. For this pilot only apex-style hosts without
+a leading `www.` are eligible. Each configured Shopify host, store ID and storefront must
+be unique. The matching active `merchant_stores` installation must have its own
+`storefront_access_token` in the credential blob. There is no fallback to a global
+or Admin credential. Verify the token's
+[product listing and inventory scopes](https://shopify.dev/docs/api/usage/access-scopes)
+and the pinned [Storefront API version](https://shopify.dev/docs/api/usage/versioning).
+Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1` admit new live selections.
+
+Prepare and each fresh tagged start independently issue one bounded, read-only
+[Storefront variant query](https://shopify.dev/docs/api/storefront/2026-04/objects/ProductVariant)
+on the configured Shopify host. Both require fresh US context, the primary domain,
+exact online product URL, product and variant IDs, sellable stock for the requested
+quantity, compatible quantity rules and a positive USD price. Backorders, bundles,
+required subscriptions and volume pricing are outside this pilot. Inventory can include
+pickup-only stock. The downstream quote must still prove shipping and the final amount.
+
+The same attributed cart builder, money checks, consent and key transaction apply.
+Purchase evidence records seller, store, vendor, product, variant, availability, amount,
+quantity and observation time in the purchase transaction. No catalog rows are written.
+The worker checks that evidence and applies seller and brand exclusions before money
+operations. A same-owner key replay recovers its existing purchase without another
+Shopify call. A timeout or uncertain response must never be recovered with a new key.
 
 Malformed selectors return 400. Disabled or out-of-scope requests return 404.
 Unknown or ambiguous products, insufficient evidence, unavailable merchants and excess

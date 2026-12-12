@@ -1,0 +1,17 @@
+-- Operator-applied only. This is purchase evidence for US/USD Storefront selections.
+-- No credential, buyer identity, raw page, address, or payment details are stored here.
+CREATE TABLE IF NOT EXISTS a2a_shopify_link_evidence (
+    purchase_id VARCHAR(40) PRIMARY KEY REFERENCES a2a_rail_purchases(id) ON DELETE CASCADE,
+    product_key VARCHAR(255) NOT NULL,
+    store_id VARCHAR(96) NOT NULL,
+    merchant_id VARCHAR(50) NOT NULL,
+    merchant_domain VARCHAR(253) NOT NULL,
+    product_id VARCHAR(20) NOT NULL,
+    handle VARCHAR(200) NOT NULL,
+    variant_id VARCHAR(20) NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 10),
+    unit_minor BIGINT NOT NULL CHECK (unit_minor > 0),
+    available INTEGER NOT NULL CHECK (available >= quantity),
+    vendor VARCHAR(255) NOT NULL,
+    observed_at BIGINT NOT NULL CHECK (observed_at > 0)
+);

@@ -999,6 +999,10 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     Called right before a send, beside the run condition, never on a read or a reconcile."""
     from services.seller_admission import exclusion_check as sx
 
+    from services.payment_orchestration import shopify_link_evidence as live_link
+
+    if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
+        return await live_link.worker_seller_cause(s.row)
     if not sx.seller_exclusion_enabled():
         return None
     try:
