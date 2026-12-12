@@ -578,3 +578,71 @@ def test_a_rerun_creates_nothing_that_exists(tmp_path):
     assert not [l for l in plan if "service-accounts create" in l]
     _, plan = _dry(tmp_path, "secrets", fake=fake)
     assert not [l for l in plan if " secrets create " in l]
+
+
+# ------------------------------------------------------------------- sql/provision_role.sql, read as text
+ROLE_SQL = SANDBOX / "sql" / "provision_role.sql"
+#: The design's grant set (4.1 "Service, role and reachability"), object by object.
+WANT_GRANTS = {
+    ("TABLE", "public.agents"): {"SELECT", "INSERT", "UPDATE"},
+    ("TABLE", "public.api_keys"): {"SELECT", "INSERT", "UPDATE"},
+    ("TABLE", "public.agent_identity_issuers"): {"SELECT", "INSERT", "UPDATE"},
+    ("SEQUENCE", "public.agents_id_seq"): {"USAGE"},
+    ("SEQUENCE", "public.api_keys_id_seq"): {"USAGE"},
+    ("SEQUENCE", "public.agent_identity_issuers_id_seq"): {"USAGE"},
+    ("TABLE", "public.sandbox_agent_owners"): {"SELECT", "INSERT"},
+    ("TABLE", "public.provision_requests"): {"SELECT", "INSERT", "DELETE"},
+    ("TABLE", "public.provision_idempotency"): {"SELECT", "INSERT", "DELETE"},
+    ("TABLE", "public.reap_agentic_purchases"): {"SELECT"},
+    ("DATABASE", "pivota"): {"CONNECT"},
+    ("SCHEMA", "public"): {"USAGE"},
+}
+
+
+def _sql_statements(text: str) -> list[str]:
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))
+    return [" ".join(s.split()) for s in code.split(";") if s.strip()]
+
+
+def test_the_role_file_grants_exactly_the_designed_set():
+    got: dict = {}
+    for st in _sql_statements(ROLE_SQL.read_text()):
+        st = st[st.index("GRANT "):] if "GRANT " in st and not st.startswith("REVOKE") else st
+        m = re.fullmatch(r"GRANT ([A-Z, ]+) ON (TABLE|SEQUENCE|DATABASE|SCHEMA) (.+) TO sandbox_provision", st)
+        if st.startswith("GRANT"):
+            assert m, st
+            privs = {p.strip() for p in m.group(1).split(",")}
+            for obj in (o.strip() for o in m.group(3).split(",")):
+                key = (m.group(2), obj)
+                assert key not in got, f"{key} granted twice"
+                got[key] = privs
+    assert got == WANT_GRANTS
+    # the closing check's own list is the same set (it is what refuses anything more)
+    post = re.search(r"v_want CONSTANT text\[\] := ARRAY\[(.*?)\];", ROLE_SQL.read_text(), re.S).group(1)
+    listed = {tuple(x.split(":")) for x in re.findall(r"'([^']+)'", post)}
+    want_rel = {(obj, p) for (kind, obj), ps in WANT_GRANTS.items() if kind in ("TABLE", "SEQUENCE") for p in ps}
+    assert listed == want_rel
+
+
+def test_the_role_file_holds_no_password_and_nothing_but_the_role():
+    text = ROLE_SQL.read_text()
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("--"))
+    assert re.findall(r"PASSWORD\s+\S+", code) == ["PASSWORD :'role_verifier';"]
+    assert "\\getenv role_verifier SBX_PROVISION_ROLE_VERIFIER" in code
+    for bad in ("DEFAULT PRIVILEGES", "GRANT ALL", "WITH GRANT OPTION", "SUPERUSER ", "CREATEDB ", "CREATEROLE "):
+        assert not [l for l in code.splitlines() if bad in l and "NO" + bad.strip() not in l], bad
+    assert "SET LOCAL search_path = pg_catalog, pg_temp;" in code
+    # CREATE only for the role; every object named is schema-qualified
+    assert re.findall(r"\bCREATE ([A-Z]+)\b", code) == ["ROLE"]
+    for st in _sql_statements(code):
+        if st.startswith(("GRANT", "REVOKE")) and (" ON TABLE " in st or " ON SEQUENCE " in st):
+            objs = st.split(" ON ", 1)[1].split(" ", 1)[1].rsplit(" TO ", 1)[0].rsplit(" FROM ", 1)[0]
+            assert all(o.strip().startswith("public.") for o in objs.split(",")), st
+    # the database name the file insists on is the sandbox's (config.sh DB_NAME)
+    res = subprocess.run(["bash", "-c", f". {SANDBOX / 'config.sh'} && echo $DB_NAME"], capture_output=True, text=True)
+    assert res.stdout.strip() == "pivota" and "current_database() <> 'pivota'" in code
+
+
+def test_the_role_file_reaches_a_job_through_the_alternate_argument_delimiter():
+    # like sql/schema_apply_role.sh: a kit may pass it through gcloud's ^@^ delimiter
+    assert "@@" not in ROLE_SQL.read_text()
