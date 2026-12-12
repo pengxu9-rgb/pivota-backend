@@ -290,3 +290,118 @@ async def test_evidence_fails_atomically_with_the_purchase(client, connected, mo
     assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == connected.previous_purchases
     for table in ("a2a_shopify_link_evidence", "reap_agentic_purchase_keys"):
         assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 0
+
+
+
+async def _open_step(client):
+    opened = await client.post(DOOR, json=start())
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
+    releases = []
+
+    async def release(*args):
+        releases.append(args)
+        return True
+
+    return SimpleNamespace(row=row, id=pid, worker="test-live", release=release, releases=releases)
+
+
+async def test_worker_rechecks_live_item_at_token_relay_and_confirmation(client, connected, monkeypatch):
+    step = await _open_step(client)
+    # Disable new live starts without interrupting existing purchases. The allowlist still pins this shop.
+    monkeypatch.delenv(live._SWITCH)
+    step.row["state"] = "quoting"
+    assert await worker._run_condition_refusal(step) is None
+    step.row["state"] = "awaiting_authorization"
+    assert await worker._run_condition_at_relay(step) is None
+    assert len(connected.calls) == 3 and not step.releases
+    step.row.update(state="paying", last_error_code=worker.CHECKOUT_CONFIRM_PENDING_CHECK, quoted_total_minor=4000)
+    cards = SimpleNamespace(cards=[SimpleNamespace(data={"merchant": DOMAIN})])
+    pending = []
+
+    async def mark(pid, actor, operation):
+        pending.append(operation)
+        return None  # simulate a lost claim before the send
+
+    monkeypatch.setattr(worker.ledger, "mark_pending_write", mark)
+    assert await worker._checkout_confirm(step, cards) == "lost"
+    assert pending == [worker.CHECKOUT_CONFIRM_ACTION] and len(connected.calls) == 4
+    # The setup took long enough for the seller to change its price. No amount appears
+    # on the confirm card, so the independent pre-confirm check must catch it.
+    connected.response["data"]["node"]["price"]["amount"] = "14.51"
+    assert await worker._checkout_confirm(step, cards) == "lost"
+    assert pending == [worker.CHECKOUT_CONFIRM_ACTION, worker.CHECKOUT_CANCEL_ACTION]
+    assert len(connected.calls) == 5
+    for change in [{"pending_write": worker.CHECKOUT_CONFIRM_ACTION}, {"checkout_task_id": "task"},
+                   {"last_error_code": worker.CHECKOUT_CONFIRM_NOT_SENT}]:
+        earlier = step.row.copy()
+        step.row.update(change)
+        assert await worker._checkout_confirm(step, cards) == "lost"
+        step.row = earlier
+    assert len(connected.calls) == 5 and len(pending) == 2
+
+
+@pytest.mark.parametrize("case", [
+    "price", "stock", "shipping", "shop", "vendor", "product_id", "variant_id", "country",
+    "no_click", "different_click", "address", "quantity", "expired", "aged", "revoked",
+    "rotated", "not_allowed", "error", "redirect",
+])
+async def test_worker_blocks_drift_before_token_and_relay(client, connected, case, monkeypatch):
+    step = await _open_step(client)
+    row = step.row
+    data = connected.response["data"]
+    node = data["node"]
+    if case == "price":
+        node["price"]["amount"] = "14.51"
+    elif case == "stock":
+        node["quantityAvailable"] = 1
+    elif case == "shipping":
+        node["requiresShipping"] = False
+    elif case == "shop":
+        data["shop"]["primaryDomain"]["host"] = "other.example"
+    elif case == "vendor":
+        node["product"]["vendor"] = "Different Vendor"
+    elif case == "product_id":
+        node["product"]["id"] = "gid://shopify/Product/9002"
+    elif case == "variant_id":
+        node["id"] = "gid://shopify/ProductVariant/123"
+    elif case == "country":
+        row["checkout_url"] = row["checkout_url"].replace("country=US", "country=GB")
+    elif case == "no_click":
+        row["checkout_url"] = row["checkout_url"].split("?")[0] + "?country=US"
+    elif case == "different_click":
+        click = live.reap_cart_link.cart_link_click_id(row["checkout_url"])
+        row["checkout_url"] = row["checkout_url"].replace(click, "clk_" + "1" * 24)
+    elif case == "address":
+        row["shipping_address"] = {"country": "CA"}
+    elif case == "quantity":
+        row["checkout_url"] = row["checkout_url"].replace(":2?", ":1?")
+    elif case == "expired":
+        connected.headers["Date"] = email.utils.formatdate(100, usegmt=True)
+    elif case == "aged":
+        await database.execute("UPDATE a2a_shopify_link_evidence SET observed_at=1")
+    elif case == "revoked":
+        await database.execute("UPDATE merchant_stores SET status='disabled'")
+    elif case == "rotated":
+        await database.execute("UPDATE merchant_stores SET domain='reassigned.myshopify.com'")
+        monkeypatch.setenv(live._STORES, json.dumps([{**STORE, "shop_domain": "reassigned.myshopify.com"}]))
+    elif case == "not_allowed":
+        monkeypatch.delenv(live._STORES)
+    elif case == "error":
+        connected.status = 503
+    elif case == "redirect":
+        connected.status = 307
+        connected.headers["Location"] = "https://untrusted.example"
+    row["state"] = "quoting"
+    assert await worker._run_condition_refusal(step) == worker.SELLER_CHECK_UNAVAILABLE
+    row["state"] = "awaiting_authorization"
+    assert await worker._run_condition_at_relay(step) == worker.SELLER_CHECK_UNAVAILABLE
+    assert step.releases == [(worker.POLL_RETRY, worker.SELLER_CHECK_UNAVAILABLE)] * 2
+    if case in {"country", "no_click", "different_click", "address", "quantity", "aged", "revoked",
+                "rotated", "not_allowed"}:
+        assert len(connected.calls) == 1  # invalid local evidence blocks the remote request as well
+    else:
+        assert len(connected.calls) == 3
+    assert all(call.url.host == STORE["shop_domain"] for call in connected.calls)
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1

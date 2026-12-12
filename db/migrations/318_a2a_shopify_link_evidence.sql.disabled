@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS a2a_shopify_link_evidence (
     store_id VARCHAR(96) NOT NULL,
     merchant_id VARCHAR(50) NOT NULL,
     merchant_domain VARCHAR(253) NOT NULL,
+    shop_domain VARCHAR(253) NOT NULL,
+    click_id VARCHAR(64) NOT NULL UNIQUE,
     product_id VARCHAR(20) NOT NULL,
     handle VARCHAR(200) NOT NULL,
     variant_id VARCHAR(20) NOT NULL,

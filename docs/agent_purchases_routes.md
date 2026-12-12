@@ -625,7 +625,8 @@ live evidence before the API switch is enabled. An old worker cannot resolve a l
 product's exclusion brand from the catalog. Keep the table and compatible workers
 while any live attempt can still be processed, even after disabling new attempts.
 
-Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` to a JSON list of exact bindings, for example
+Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` on the web service and every A2A worker
+to the same JSON list of exact bindings, for example
 
 ```json
 [{"merchant_domain":"store.example","shop_domain":"fixture.myshopify.com","store_id":"store_example","merchant_id":"merch_example"}]
@@ -638,7 +639,10 @@ be unique. The matching active `merchant_stores` installation must have its own
 or Admin credential. Verify the token's
 [product listing and inventory scopes](https://shopify.dev/docs/api/usage/access-scopes)
 and the pinned [Storefront API version](https://shopify.dev/docs/api/usage/versioning).
-Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1` admit new live selections.
+The web service and workers need read access to the installation and egress to its pinned
+Shopify API. Use the full migration including `shop_domain` and `click_id`. A partial schema
+cannot enable new live selections. Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1`
+on the web service admit new live selections.
 
 Prepare and each fresh tagged start independently issue one bounded, read-only
 [Storefront variant query](https://shopify.dev/docs/api/storefront/2026-04/objects/ProductVariant)
@@ -649,11 +653,23 @@ required subscriptions and volume pricing are outside this pilot. Inventory can 
 pickup-only stock. The downstream quote must still prove shipping and the final amount.
 
 The same attributed cart builder, money checks, consent and key transaction apply.
-Purchase evidence records seller, store, vendor, product, variant, availability, amount,
-quantity and observation time in the purchase transaction. No catalog rows are written.
-The worker checks that evidence and applies seller and brand exclusions before money
-operations. A same-owner key replay recovers its existing purchase without another
-Shopify call. A timeout or uncertain response must never be recovered with a new key.
+Purchase evidence records seller, store, canonical Shopify host, click ID, vendor, product,
+variant, availability, amount, quantity and observation time in the purchase transaction.
+No catalog rows are written. The worker verifies the original observation against the
+purchase time and checks the exact cart, click, US address and seller exclusions. Before
+the quote or token, before a relay that can start checkout, and immediately before a
+checkout confirmation, the worker also obtains a fresh Storefront proof. Each query has
+a 2.25 second deadline. A new observation must be at most 15 seconds old and match the
+original item, quantity, vendor and price. The store installation must still be active.
+
+An unavailable proof before the quote, token or relay defers the send. A lost proof
+after setup invokes the existing journaled cancel in the same step, before confirmation.
+Only a confirmed cancellation ends that attempt. An uncertain cancellation remains held.
+Pending writes, existing order polls and reconciliation never trigger a fresh selection
+or resubmission. A same-owner key replay recovers its existing purchase without another
+Shopify call. Never recover an uncertain response with a new key. Disabling new starts
+leaves existing attempts eligible for verification. Removing an installation from the
+worker allowlist blocks further sends for it, so retain that binding while draining.
 
 Malformed selectors return 400. Disabled or out-of-scope requests return 404.
 Unknown or ambiguous products, insufficient evidence, unavailable merchants and excess

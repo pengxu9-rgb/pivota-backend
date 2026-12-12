@@ -834,7 +834,7 @@ async def _commit_a2a_selection(
                 consent_version=consent_version, buyer_email=stored_email, shipping_address=stored_address,
             )
             if live is not None:
-                await live_link.save(row["id"], live)
+                await live_link.save(row["id"], live, click_id)
             winner = await reap_routes._claim_idempotency_key(
                 agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key,
                 purchase_id=row["id"], request_hash=request_hash)

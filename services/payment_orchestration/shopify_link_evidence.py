@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import email.utils
 import json
 import os
@@ -18,7 +19,9 @@ import httpx
 
 from db.database import database
 from db.reap_agentic_ledger import amount_minor_or_none
+from services import reap_cart_link
 from services.merchant_store_service import parse_api_credentials
+from services.payment_orchestration import a2a_markets, a2a_shipping_address
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import exclusion_check as sx
 from services.shopify_domain import normalize_myshopify_domain
@@ -98,9 +101,9 @@ def _fresh(timestamp: int) -> bool:
     return -2 <= time.time() - timestamp <= _FRESH_SECONDS
 
 
-def configured_store(host: str) -> Optional[Store]:
+def configured_store(host: str, *, existing: bool = False) -> Optional[Store]:
     """Never infer a store from a URL or an alias. A missing/invalid allowlist enables no new route."""
-    if os.getenv(_SWITCH) != "1":
+    if not existing and os.getenv(_SWITCH) != "1":
         return None
     try:
         raw = json.loads(os.getenv(_STORES, "[]"))
@@ -251,6 +254,26 @@ async def _admit_seller(store: Store, brand: Optional[str] = None) -> None:
         raise PurchaseRefused(exc.code) from None
 
 
+async def _fresh_proof(store: Store, handle: str, variant: str, quantity: int, *, existing: bool) -> Selection:
+    """One bounded read using the exact installed credential. Check binding on both sides of the read."""
+    if not _HANDLE.fullmatch(handle) or not _VARIANT.fullmatch(variant) or not 1 <= quantity <= 10:
+        raise PurchaseRefused("row_variant_unverified")
+    if configured_store(store.merchant_domain, existing=existing) != store:
+        raise PurchaseRefused("not_available_on_this_rail")
+    token = await _store_token(store)
+    started = time.monotonic()
+    data, observed = await asyncio.wait_for(
+        _fetch(store, token, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
+    )
+    selection = _parse(data, observed, started, store, handle, variant, quantity)
+    if (await _known(store, handle, variant, selection.product_id)
+            or configured_store(store.merchant_domain, existing=existing) != store
+            or await _store_token(store) != token):
+        raise PurchaseRefused("row_variant_unverified")
+    selection.require_fresh()
+    return selection
+
+
 async def select_unseen(*, store: Store, url: str, variant: str, quantity: int,
                         require_seller: Callable[[str], None]) -> Optional[Selection]:
     """Call only after store eligibility. Known items retain their existing seller binding."""
@@ -264,17 +287,9 @@ async def select_unseen(*, store: Store, url: str, variant: str, quantity: int,
             return None
         require_seller(store.merchant_id)
         # The migration is operator-applied. A partial deployment must not open a purchase.
-        await database.fetch_one("SELECT purchase_id FROM a2a_shopify_link_evidence WHERE 1 = 0")
-        token = await _store_token(store)
+        await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1 = 0")
         await _admit_seller(store)
-        started = time.monotonic()
-        data, observed = await asyncio.wait_for(
-            _fetch(store, token, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
-        )
-        selection = _parse(data, observed, started, store, handle, variant, quantity)
-        if (await _known(store, handle, variant, selection.product_id)
-                or configured_store(store.merchant_domain) != store or await _store_token(store) != token):
-            raise PurchaseRefused("row_variant_unverified")
+        selection = await _fresh_proof(store, handle, variant, quantity, existing=False)
         await _admit_seller(store, selection.brand)
         selection.require_fresh()
         return selection
@@ -285,17 +300,18 @@ async def select_unseen(*, store: Store, url: str, variant: str, quantity: int,
         raise PurchaseRefused("row_variant_unverified") from None
 
 
-async def save(purchase_id: str, selection: Selection) -> None:
+async def save(purchase_id: str, selection: Selection, click_id: str) -> None:
     """Bound to the same durable transaction as purchase and idempotency claim. Never a catalog write."""
     selection.require_fresh()
     await database.execute(
         """INSERT INTO a2a_shopify_link_evidence
-              (purchase_id, product_key, store_id, merchant_id, merchant_domain, product_id, handle,
+              (purchase_id, product_key, store_id, merchant_id, merchant_domain, shop_domain, click_id, product_id, handle,
                variant_id, quantity, unit_minor, available, vendor, observed_at)
-           VALUES (:purchase, :key, :store, :seller, :host, :product, :handle,
+           VALUES (:purchase, :key, :store, :seller, :host, :shop, :click, :product, :handle,
                    :variant, :quantity, :unit, :available, :vendor, :observed)""",
         {"purchase": purchase_id, "key": selection.product_key, "store": selection.store.store_id,
          "seller": selection.store.merchant_id, "host": selection.store.merchant_domain,
+         "shop": selection.store.shop_domain, "click": click_id,
          "product": selection.product_id, "handle": selection.handle, "variant": selection.variant_id,
          "quantity": selection.quantity, "unit": selection.unit_minor, "available": selection.available,
          "vendor": selection.brand, "observed": selection.observed_at},
@@ -303,26 +319,45 @@ async def save(purchase_id: str, selection: Selection) -> None:
 
 
 async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
-    """A live purchase has no catalog brand. Its immutable purchase evidence supplies seller and brand.
-
-    Restoring a disabled pilot is never required to reconcile an existing purchase.
-    """
+    """Fresh pre-send proof. Never called by polling, recovery, or a pending-write reconciliation."""
     try:
         evidence = await database.fetch_one(
-            """SELECT merchant_id, vendor, variant_id FROM a2a_shopify_link_evidence
+            """SELECT merchant_id, store_id, shop_domain, vendor, variant_id, product_id, handle, click_id, observed_at
+                 FROM a2a_shopify_link_evidence
                 WHERE purchase_id = :purchase AND product_key = :key AND merchant_domain = :host
                   AND quantity = :quantity AND unit_minor = :unit""",
             {"purchase": row["id"], "key": row["product_key"], "host": row["merchant_domain"],
              "quantity": row["quantity"], "unit": row["our_price_minor"]},
         )
-        if (not evidence or not evidence["merchant_id"] or not evidence["vendor"] or row["currency"] != "USD"
-                or not row["checkout_url"].startswith(
-                    f"https://{row['merchant_domain']}/cart/{evidence['variant_id']}:{row['quantity']}?")):
+        if not evidence or not evidence["merchant_id"] or not evidence["vendor"] or row["currency"] != "USD":
             return "seller_check_unavailable"
         await sx.require_seller_not_excluded(
             domain=row["merchant_domain"], merchant_id=evidence["merchant_id"], brand=evidence["vendor"],
             market="US", surface="a2a_rail", worker=True,
         )
+        # Validate the original observation against its purchase time. Buyer approval can take
+        # minutes, so only the new proof below must be fresh relative to the current clock.
+        created = row["created_at"]
+        if isinstance(created, str):
+            created = datetime.fromisoformat(created)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if not -3 <= created.timestamp() - evidence["observed_at"] <= _FRESH_SECONDS + 1:
+            return "seller_check_unavailable"
+        host = row["merchant_domain"]
+        cart = row["checkout_url"]
+        if (not cart or reap_cart_link.validate_cart_link(
+                cart, click_id=evidence["click_id"], shop_domain=host, market="US") != cart
+                or reap_cart_link.cart_link_host(cart) != host
+                or reap_cart_link.cart_link_line(cart) != (evidence["variant_id"], row["quantity"])
+                or not a2a_markets.address_matches_currency(
+                    a2a_shipping_address._address(row["shipping_address"]), "USD")):
+            return "seller_check_unavailable"
+        store = Store(host, evidence["shop_domain"], evidence["store_id"], evidence["merchant_id"])
+        fresh = await _fresh_proof(store, evidence["handle"], evidence["variant_id"], row["quantity"], existing=True)
+        if (fresh.product_id != evidence["product_id"] or fresh.product_key != row["product_key"]
+                or fresh.brand != evidence["vendor"] or fresh.unit_minor != row["our_price_minor"]):
+            return "seller_check_unavailable"
     except sx.SellerRefused as exc:
         return exc.code
     except Exception:
