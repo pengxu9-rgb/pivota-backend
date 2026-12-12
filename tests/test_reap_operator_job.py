@@ -334,7 +334,7 @@ async def test_retire_unopened_previews_by_default():
     provenance.update(evidence_sha256="e" * 64, checked_at=_now())
     argv = ["retire-unopened", "--agent-id", "agent_1", "--owner-hash", "a" * 64,
             "--native-key", "ucp-reap-v1-" + "1" * 48, "--cart-key", "ucp-reap-v1-" + "2" * 48,
-            "--native-request-hash", "b" * 64, "--cart-request-hash", "c" * 64,
+            "--native-request-hash", "h2:" + "b" * 61, "--cart-request-hash", "h2:" + "c" * 61,
             "--expected-database-json", json.dumps(await database_identity()),
             "--provenance-json", json.dumps(provenance)]
     code, [preview] = await _run(argv)
@@ -393,7 +393,7 @@ def _retire_argv(identity, provenance_checked_at=None):
     provenance.update(evidence_sha256="e" * 64, checked_at=provenance_checked_at or _now())
     return ["retire-unopened", "--agent-id", "agent_1", "--owner-hash", "a" * 64,
             "--native-key", "ucp-reap-v1-" + "3" * 48, "--cart-key", "ucp-reap-v1-" + "4" * 48,
-            "--native-request-hash", "b" * 64, "--cart-request-hash", "c" * 64,
+            "--native-request-hash", "h2:" + "b" * 61, "--cart-request-hash", "h2:" + "c" * 61,
             "--expected-database-json", json.dumps(identity), "--provenance-json", json.dumps(provenance)]
 
 
