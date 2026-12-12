@@ -232,7 +232,8 @@ class PaymentPreference(BaseModel):
 class CreatePurchaseBuyer(reap_routes.ReapBuyer):
     """The Reap route's buyer with the email and the address OPTIONAL in the model. Required unless
     shipping-address capture is on (services/payment_orchestration/a2a_shipping_address.capture_enabled):
-    with it off, a body without them is refused here exactly as the Reap model refuses it; with it on, a
+    with it off, a body without them cannot open a purchase. A tagged A2A product link may still
+    recover an existing purchase under the original buyer's key. With capture on, a
     purchase on the A2A rail may open without them and AgenPas asks the buyer. A request handed to Reap is
     parsed by the Reap route's own model, which still requires both."""
 
@@ -518,10 +519,18 @@ async def create_purchase(
         except ValidationError:
             # The pydantic error can quote the buyer's address: never forwarded, never logged.
             raise reap_svc.PurchaseRefused("invalid_request", "the request body did not validate")
+        # The preference model intentionally ignores extra fields on historical requests.
+        preference = payload.get("payment_preference")
+        link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
+        preferred = req.payment_preference.rail if req.payment_preference else None
         capture = shipping_capture.capture_enabled()
-        if not capture and (req.buyer.email is None or req.buyer.shipping_address is None):
-            # Capture off: the Reap model's requirement, with the Reap model's answer.
-            raise reap_svc.PurchaseRefused("invalid_request", "the request body did not validate")
+        capture_replay_only = not capture and (req.buyer.email is None or req.buyer.shipping_address is None)
+        if capture_replay_only:
+            # A hosted shipping request can lose its create response just before capture
+            # closes. Allow the normal owner + fingerprint lookup, never a fresh start.
+            if not (link_policy and preferred == "a2a" and req.item_source == "cart_link" and req.product_url):
+                raise reap_svc.PurchaseRefused("invalid_request", "the request body did not validate")
+            door_dark = True
 
         # THE REAP ROUTE'S NORMALISATION, IN ITS ORDER, so the fingerprint below is byte-for-byte the
         # one the Reap route computes for the same body: one key is one attempt on either rail.
@@ -530,6 +539,8 @@ async def create_purchase(
         merchant_host = reap_routes._identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
         merchant_domain = reap_routes._merchant_domain_key(merchant_host)
         product_key, hashed_product, product_url = reap_routes._product_selector(req, merchant_host)
+        if capture_replay_only:
+            _require_link_selector(req)
         variant_key, hashed_variant = reap_routes._variant_selector(req)
         # The market is the address's country. NEVER A DEFAULT: with no address (capture on) it is the one
         # market of the purchase's own currency, and with no such market the purchase is refused by name. A
@@ -563,6 +574,8 @@ async def create_purchase(
         replayed = await reap_routes._replayed_purchase_id(
             agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key, request_hash=request_hash)
         if door_dark:
+            if capture_replay_only and not (replayed and replayed.startswith("ap_")):
+                return _dark()
             return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
         if replayed and replayed.startswith("rp_"):
             # The original is a Reap purchase: the Reap route replays it (and records the consent).
@@ -580,11 +593,6 @@ async def create_purchase(
             # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
-        preferred = req.payment_preference.rail if req.payment_preference else None
-        # Read this optional adapter marker only after the key lookup. The existing
-        # preference model ignores extra fields on historical requests and retries.
-        preference = payload.get("payment_preference")
-        link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
         # Only new attempts reach here. Never require a fresh preview or a live pilot to
         # recover an existing purchase. This policy adds restrictions to normal admission.
         if link_policy and (
