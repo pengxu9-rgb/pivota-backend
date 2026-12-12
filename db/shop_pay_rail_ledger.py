@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import uuid
+from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence
 
 from db.database import IS_POSTGRES, database
@@ -617,6 +618,9 @@ async def record_pay_confirm(
 
 # ── the complete's journal: written BEFORE the send ─────────────────────────────────────────
 
+#: How old the buyer's Pay tap may be when the one complete is begun (database time). Older, nothing is sent.
+PAY_TAP_MAX_AGE_SECONDS = 600
+
 _BEGIN_COMPLETE_SQL = """
     UPDATE shop_pay_purchases
        SET state = 'completing',
@@ -633,19 +637,27 @@ _BEGIN_COMPLETE_SQL = """
        AND store_checkout_id IS NOT NULL
        AND pay_confirmed_at IS NOT NULL
        AND pay_checkout_fingerprint = :checkout_fingerprint
+       AND pay_confirmed_at > clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')
        AND complete_started_at IS NULL
     RETURNING *
 """
-_BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+_BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace(
+    "clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')",
+    "datetime('now', '-' || :tap_max_age_seconds || ' seconds')",
+).replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
 
 async def begin_complete_as_holder(
-    purchase_id: str, worker_id: str, *, checkout_fingerprint: str,
+    purchase_id: str, worker_id: str, *, checkout_fingerprint: str, tap_max_age_seconds: int = PAY_TAP_MAX_AGE_SECONDS,
 ) -> Optional[Dict[str, Any]]:
     """Enter `completing` and stamp the journal, in one statement, BEFORE the one complete_checkout is sent. Only
     for the checkout version the buyer tapped Pay on (`checkout_fingerprint`, the sender's fresh read). None means
-    DO NOT SEND: the state moved, the claim was lost, the tap is missing, or the buyer confirmed another version."""
+    DO NOT SEND: the state moved, the claim was lost, the tap is missing or older than `tap_max_age_seconds` (database
+    time), or the buyer confirmed another version."""
+    if type(tap_max_age_seconds) is not int or not 1 <= tap_max_age_seconds <= 3600:
+        raise ValueError("tap_max_age_seconds is out of range")
     values = {
+        "tap_max_age_seconds": tap_max_age_seconds,
         "id": purchase_id,
         "holder": _require(_WORKER_RE, worker_id, "worker_id"),
         "checkout_fingerprint": _require(_FINGERPRINT_RE, checkout_fingerprint, "checkout_fingerprint"),
@@ -653,6 +665,131 @@ async def begin_complete_as_holder(
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_BEGIN_COMPLETE_SQL, values))
     return _purchase(await database.fetch_one(_BEGIN_COMPLETE_SQL_SQLITE, values))
+
+
+# ── the buyer-linked token, from the Shop login ─────────────────────────────────────────────
+
+#: A sealed token as utils/token_cipher writes it: `tc1.<kid>.<base64url>`. Nothing else is ever stored.
+_SEALED_TOKEN_RE = re.compile(r"^tc1\.[A-Za-z0-9_-]{1,32}\.[A-Za-z0-9_-]{16,16384}\Z")
+
+# Written by the login callback (services/payment_orchestration/shop_pay_login), owner-scoped, ONCE: only while the
+# row waits for the sign-in with no token on it, and only with an expiry still ahead. The state is NOT moved here:
+# the worker sees the token (the row is due at once) and is the one that moves the row on.
+_RECORD_BUYER_TOKEN_SQL = """
+    UPDATE shop_pay_purchases
+       SET buyer_token_ciphertext = :ciphertext,
+           buyer_token_expires_at = CAST(:expires_at AS TIMESTAMPTZ),
+           next_poll_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND agent_id = :agent_id
+       AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'awaiting_shop_login'
+       AND terminal_at IS NULL
+       AND buyer_token_ciphertext IS NULL
+       AND buyer_token_expires_at IS NULL
+       AND CAST(:expires_at AS TIMESTAMPTZ) > clock_timestamp()
+    RETURNING id
+"""
+_RECORD_BUYER_TOKEN_SQL_SQLITE = _RECORD_BUYER_TOKEN_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP").replace(
+    "CAST(:expires_at AS TIMESTAMPTZ)", ":expires_at")
+
+
+async def record_buyer_token(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str, *, ciphertext: str, expires_at: datetime,
+) -> bool:
+    """Store the SEALED buyer-linked token on a purchase waiting for its Shop sign-in. True when written; False when
+    the purchase is not this buyer's, no longer waits for the sign-in, already holds a token, or `expires_at` has
+    passed. Never overwrites a token: a second sign-in for the same purchase is refused, not merged."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return False
+    if not isinstance(expires_at, datetime):
+        raise ValueError("expires_at must be a datetime")
+    values = {
+        "id": purchase_id,
+        "agent_id": str(agent_id or ""),
+        "agent_user_ref_hash": str(agent_user_ref_hash or ""),
+        "ciphertext": _require(_SEALED_TOKEN_RE, ciphertext, "ciphertext"),
+        "expires_at": _bind_dt(expires_at),
+    }
+    # Statement form, not an IfExp, so the PREPARE gate plans the Postgres UPDATE.
+    if IS_POSTGRES:
+        return await database.fetch_one(_RECORD_BUYER_TOKEN_SQL, values) is not None
+    return await database.fetch_one(_RECORD_BUYER_TOKEN_SQL_SQLITE, values) is not None
+
+
+# ── the worker's own writes on a held row ────────────────────────────────────────────────────
+
+#: The create's marker, written BEFORE `create_checkout` is sent: a row found in `building_checkout` with the marker and
+#: no checkout had a create that may have reached the store, and it is never sent again (ADR-036 D3). The state is not
+#: moved; `last_error_code` carries it (a release keeps it, the next transition replaces it).
+CREATE_SENT_MARKER = "create_sent"
+_MARK_CREATE_SENT_SQL = """
+    UPDATE shop_pay_purchases
+       SET last_error_code = 'create_sent',
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND state = 'building_checkout'
+       AND claimed_by = :holder
+       AND store_checkout_id IS NULL
+       AND (last_error_code IS NULL OR last_error_code <> 'create_sent')
+    RETURNING *
+"""
+_MARK_CREATE_SENT_SQL_SQLITE = _MARK_CREATE_SENT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def mark_create_sent_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:
+    """Mark the purchase's one create as about to be sent. None means DO NOT SEND: the marker was already there (a
+    create may have gone out before), a checkout is recorded, the state moved or the claim was lost."""
+    values = {"id": purchase_id, "holder": _require(_WORKER_RE, worker_id, "worker_id")}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_MARK_CREATE_SENT_SQL, values))
+    return _purchase(await database.fetch_one(_MARK_CREATE_SENT_SQL_SQLITE, values))
+
+
+# The store handed the buyer a step (an escalation page) after the complete: the row stays `completing` (held) and only
+# its buyer action is set. The URL is vetted by the caller (shop_pay_complete._buyer_step_url) and checked again here.
+_SET_BUYER_STEP_SQL = """
+    UPDATE shop_pay_purchases
+       SET buyer_action_kind = 'authenticate',
+           buyer_action_url = :url,
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND state = 'completing'
+       AND claimed_by = :holder
+    RETURNING *
+"""
+_SET_BUYER_STEP_SQL_SQLITE = _SET_BUYER_STEP_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def set_buyer_step_as_holder(purchase_id: str, worker_id: str, *, url: str) -> Optional[Dict[str, Any]]:
+    values = {"id": purchase_id, "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+              "url": _require_https_url(url, "url", required=True)}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_SET_BUYER_STEP_SQL, values))
+    return _purchase(await database.fetch_one(_SET_BUYER_STEP_SQL_SQLITE, values))
+
+
+# The token's 60 minutes are over on a row that is still `completing` (held): the token goes, the row stays. Every other
+# state ends at that moment instead, and its terminal write NULLs the token.
+_ERASE_TOKEN_SQL = """
+    UPDATE shop_pay_purchases
+       SET buyer_token_ciphertext = NULL,
+           buyer_token_expires_at = NULL,
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND claimed_by = :holder
+       AND buyer_token_ciphertext IS NOT NULL
+    RETURNING id
+"""
+_ERASE_TOKEN_SQL_SQLITE = _ERASE_TOKEN_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def erase_token_as_holder(purchase_id: str, worker_id: str) -> bool:
+    values = {"id": purchase_id, "holder": _require(_WORKER_RE, worker_id, "worker_id")}
+    if IS_POSTGRES:
+        return await database.fetch_one(_ERASE_TOKEN_SQL, values) is not None
+    return await database.fetch_one(_ERASE_TOKEN_SQL_SQLITE, values) is not None
 
 
 # ── the worker's claim ───────────────────────────────────────────────────────────────────────
@@ -695,6 +832,41 @@ _RELEASE_SQL = """
 _RELEASE_SQL_SQLITE = _RELEASE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
 POLLABLE_STATES = _states_in(_CLAIM_SQL, "AND state IN (")
+
+#: A lease older than this was left by a worker that died mid-step. Taking it back is safe in every state: a
+#: `building_checkout` row whose create was marked ends `failed` and is never sent again, and a `completing` row is only
+#: ever read (shop_pay_complete.read_completing).
+_RELEASE_STALE_SQL = """
+    UPDATE shop_pay_purchases
+       SET claimed_by = NULL,
+           claimed_at = NULL,
+           updated_at = clock_timestamp()
+     WHERE claimed_by IS NOT NULL
+       AND claimed_at < clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
+       AND terminal_at IS NULL
+    RETURNING id
+"""
+_RELEASE_STALE_SQL_SQLITE = """
+    UPDATE shop_pay_purchases
+       SET claimed_by = NULL,
+           claimed_at = NULL,
+           updated_at = CURRENT_TIMESTAMP
+     WHERE claimed_by IS NOT NULL
+       AND claimed_at < datetime('now', '-' || :max_age_seconds || ' seconds')
+       AND terminal_at IS NULL
+    RETURNING id
+"""
+
+
+async def release_stale_claims(*, max_age_seconds: int) -> int:
+    """Take back every lease older than `max_age_seconds` (at least 60). Returns how many."""
+    values = {"max_age_seconds": max(60, _limit(max_age_seconds, 86400))}
+    if IS_POSTGRES:
+        rows = await database.fetch_all(_RELEASE_STALE_SQL, values)
+    else:
+        rows = await database.fetch_all(_RELEASE_STALE_SQL_SQLITE, values)
+    return len(rows)
+
 
 
 def _limit(value: Any, maximum: int) -> int:
