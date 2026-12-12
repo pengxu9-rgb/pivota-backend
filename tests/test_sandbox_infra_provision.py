@@ -594,9 +594,9 @@ WANT_GRANTS = {
     ("TABLE", "public.provision_requests"): {"SELECT", "INSERT", "DELETE"},
     ("TABLE", "public.provision_idempotency"): {"SELECT", "INSERT", "DELETE"},
     ("TABLE", "public.reap_agentic_purchases"): {"SELECT"},
-    ("DATABASE", "pivota"): {"CONNECT"},
     ("SCHEMA", "public"): {"USAGE"},
 }
+#: and CONNECT on the database it runs in (by current_database(): see the test below)
 
 
 def _sql_statements(text: str) -> list[str]:
@@ -607,7 +607,6 @@ def _sql_statements(text: str) -> list[str]:
 def test_the_role_file_grants_exactly_the_designed_set():
     got: dict = {}
     for st in _sql_statements(ROLE_SQL.read_text()):
-        st = st[st.index("GRANT "):] if "GRANT " in st and not st.startswith("REVOKE") else st
         m = re.fullmatch(r"GRANT ([A-Z, ]+) ON (TABLE|SEQUENCE|DATABASE|SCHEMA) (.+) TO sandbox_provision", st)
         if st.startswith("GRANT"):
             assert m, st
@@ -617,6 +616,15 @@ def test_the_role_file_grants_exactly_the_designed_set():
                 assert key not in got, f"{key} granted twice"
                 got[key] = privs
     assert got == WANT_GRANTS
+    # no GRANT anywhere else (inside a DO block, say) than the statements parsed above and the database one below
+    code_only = "\n".join(l for l in ROLE_SQL.read_text().splitlines() if not l.lstrip().startswith("--"))
+    parsed = [st for st in _sql_statements(ROLE_SQL.read_text()) if st.startswith("GRANT")]
+    assert len(re.findall(r"\bGRANT\b", code_only)) == len(parsed) + 1
+    # CONNECT is granted on the database the run is in (checked to be the sandbox's), never on a typed name
+    code = ROLE_SQL.read_text()
+    assert not re.search(r"(GRANT|REVOKE)[^;']* ON DATABASE (?!%I)", code)
+    assert re.findall(r"EXECUTE format\('((?:GRANT|REVOKE)[^']*DATABASE[^']*)', current_database\(\)\)", code) == [
+        "REVOKE ALL ON DATABASE %I FROM sandbox_provision", "GRANT CONNECT ON DATABASE %I TO sandbox_provision"]
     # the closing check's own list is the same set (it is what refuses anything more)
     post = re.search(r"v_want CONSTANT text\[\] := ARRAY\[(.*?)\];", ROLE_SQL.read_text(), re.S).group(1)
     listed = {tuple(x.split(":")) for x in re.findall(r"'([^']+)'", post)}
@@ -828,3 +836,316 @@ def test_the_lb_dry_run_plans_the_armor_and_the_path(tmp_path):
                  "network-endpoint-groups create sandbox-neg-provision", "--cloud-run-service=provision",
                  "backend-services create sandbox-bes-provision --global --load-balancing-scheme=EXTERNAL_MANAGED --enable-logging --logging-sample-rate=1.0"):
         assert want in out, want
+
+
+# ------------------------------------------------------------------- verify_checks.py: provision
+SAP = f"sa-sandbox-provision@{PROJECT}.iam.gserviceaccount.com"
+OPS_M = f"serviceAccount:sa-sandbox-ops@{PROJECT}.iam.gserviceaccount.com"
+PROV_SECRETS = ["SANDBOX_PROVISION_DATABASE_URL", "SANDBOX_PROVISION_OWNER_SECRET"]
+API = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}"
+
+
+def _pol(*pairs):
+    return {"bindings": [{"role": r, "members": [m]} for r, m in pairs]}
+
+
+def _prov_spec(**over):
+    c = {"image": "us-west1-docker.pkg.dev/pivota-shared/pivota/backend@sha256:" + "a" * 64,
+         "command": ["sh"], "args": ["-c", 'exec uvicorn provision_app:app --host 0.0.0.0 --port "${PORT:-8080}"'],
+         "env": [{"name": "PIVOTA_ENV", "value": "sandbox"}, {"name": "GOOGLE_CLOUD_PROJECT", "value": PROJECT},
+                 {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": PROV_SECRETS[0], "key": "latest"}}},
+                 {"name": "SANDBOX_PROVISION_OWNER_SECRET",
+                  "valueFrom": {"secretKeyRef": {"name": PROV_SECRETS[1], "key": "latest"}}}]}
+    c.update(over.pop("container", {}))
+    spec = {"metadata": {"annotations": {"run.googleapis.com/ingress": over.pop("ingress", "internal-and-cloud-load-balancing")}},
+            "spec": {"template": {"metadata": {"annotations": {"autoscaling.knative.dev/minScale": over.pop("min", "1")}},
+                                  "spec": {"serviceAccountName": over.pop("sa", SAP), "containers": [c]}}}}
+    assert not over
+    return spec
+
+
+def _prov_run(spec):
+    return vc.run_service(spec, PROJECT, PN, "provision", SAP, PROV_SECRETS)
+
+
+def test_verify_run_service_provision_holds_and_each_break_fails():
+    assert _prov_run(_prov_spec()) == []
+    assert _prov_run(_prov_spec(min="2")) == []
+    for bad in [dict(ingress="all"), dict(ingress="internal"), dict(min="0"), dict(min=""),
+                dict(sa=f"sa-backend@{PROJECT}.iam.gserviceaccount.com"),
+                dict(container={"command": None, "args": None}),
+                dict(container={"args": ["-c", "exec uvicorn main:app --host 0.0.0.0 --port 8080"]})]:
+        assert _prov_run(_prov_spec(**bad)), bad
+    one = _prov_spec()
+    one["spec"]["template"]["spec"]["containers"][0]["env"].pop()             # only one of its two secrets
+    assert any("is not mounted" in p for p in _prov_run(one))
+    extra = _prov_spec()
+    extra["spec"]["template"]["spec"]["containers"][0]["env"].append(
+        {"name": "REAP_API_KEY", "valueFrom": {"secretKeyRef": {"name": "REAP_API_KEY", "key": "latest"}}})
+    assert any("does not name" in p for p in _prov_run(extra))
+    a2a = _prov_spec()
+    a2a["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "A2A_RAIL_PILOT_AGENT_IDS", "value": "x"})
+    assert _prov_run(a2a)
+    # the provision-only checks do not apply to other services (web has no ingress annotation in these fixtures)
+    assert not [p for p in vc.run_service(_prov_spec(ingress="all"), PROJECT, PN, "gateway", SAP, PROV_SECRETS)
+                if "ingress" in p]
+
+
+def test_verify_the_deploy_command_is_the_one_verify_expects():
+    text = (SANDBOX / "deploy_sandbox.sh").read_text()
+    args = vc.PROVISION_COMMAND[1]
+    assert f"'--args=^|^{args[0]}|{args[1]}'" in text and "--command=sh" in text and vc.PROVISION_COMMAND[0] == ["sh"]
+
+
+def test_verify_allusers_may_invoke_provision_but_not_worker():
+    assert vc.run_invoker(_pol(("roles/run.invoker", "allUsers")), PROJECT, PN, "provision") == []
+    assert vc.run_invoker(_pol(("roles/run.invoker", "allUsers")), PROJECT, PN, "worker")
+    item = {"resource": f"//run.googleapis.com/projects/{PROJECT}/locations/us-west1/services/provision",
+            "policy": _pol(("roles/run.invoker", "allUsers"))}
+    assert vc.sandbox_resources([item], PROJECT, PN) == []
+
+
+def test_verify_secret_policy_wants_exactly_the_ops_adder_on_provision_secrets():
+    sap, adder = f"serviceAccount:{SAP}", "roles/secretmanager.secretVersionAdder"
+    ok = _pol(("roles/secretmanager.secretAccessor", sap), (adder, OPS_M))
+    assert vc.secret_policy(ok, expect=[sap], expect_adder=[OPS_M]) == []
+    assert vc.secret_policy(ok, expect=[sap])                                                  # adder where none expected
+    assert vc.secret_policy(_pol(("roles/secretmanager.secretAccessor", sap)), expect=[sap], expect_adder=[OPS_M])
+    assert vc.secret_policy({"bindings": ok["bindings"] + _pol((adder, f"serviceAccount:{SAP}"))["bindings"]},
+                            expect=[sap], expect_adder=[OPS_M])
+    assert vc.secret_policy({"bindings": ok["bindings"] + _pol(("roles/secretmanager.secretAccessor", OPS_M))["bindings"]},
+                            expect=[sap], expect_adder=[OPS_M])
+
+
+def _good_armor(ranges=(ALLOWED_RANGE,)):
+    return {"name": "sandbox-provision-allow", "type": "CLOUD_ARMOR", "rules": [
+        {"priority": 1000, "action": "allow", "preview": False, "match": {"expr": {"expression": vc.armor_expression(ranges)}}},
+        {"priority": 2147483647, "action": "deny(403)", "match": {"versionedExpr": "SRC_IPS_V1", "config": {"srcIpRanges": ["*"]}}}]}
+
+
+def test_verify_armor_is_exact():
+    assert vc.provision_armor(_good_armor(), allowed_range=[ALLOWED_RANGE]) == []
+    assert vc.provision_armor(_good_armor(), allowed_range=[])                                 # config empty: not verified
+    assert vc.provision_armor(_good_armor(), allowed_range=[f"{_ip(12, 1, 2, 3)}/32"])         # another range
+    for mutate in [lambda p: p["rules"][1].update(action="allow"), lambda p: p["rules"][0].update(action="deny(403)"),
+                   lambda p: p["rules"][0].update(preview=True), lambda p: p["rules"].pop(0), lambda p: p["rules"].pop(),
+                   lambda p: p["rules"].append({"priority": 900, "action": "allow", "match": {"expr": {"expression": "true"}}}),
+                   lambda p: p["rules"][0]["match"]["expr"].update(expression=f"inIpRange(origin.ip, '{_ip(0, 0, 0, 0)}/0')"),
+                   lambda p: p["rules"][0]["match"].update(config={"srcIpRanges": ["*"]}),
+                   lambda p: p.update(name="other")]:
+        pol = _good_armor()
+        mutate(pol)
+        assert vc.provision_armor(pol, allowed_range=[ALLOWED_RANGE]), pol
+
+
+def _good_bes():
+    return {"name": "sandbox-bes-provision", "securityPolicy": f"{API}/global/securityPolicies/sandbox-provision-allow",
+            "backends": [{"group": f"{API}/regions/us-west1/networkEndpointGroups/sandbox-neg-provision"}],
+            "logConfig": {"enable": True, "sampleRate": 1.0}}
+
+
+def test_verify_backend_and_neg_are_exact():
+    assert vc.provision_backend(_good_bes()) == []
+    for mutate in [lambda b: b.pop("securityPolicy"), lambda b: b.update(securityPolicy=f"{API}/global/securityPolicies/x"),
+                   lambda b: b["backends"].append({"group": f"{API}/regions/us-west1/networkEndpointGroups/sandbox-neg-gateway"}),
+                   lambda b: b.update(backends=[]), lambda b: b.update(logConfig={"enable": True, "sampleRate": 0.5}),
+                   lambda b: b.update(edgeSecurityPolicy="x")]:
+        b = _good_bes()
+        mutate(b)
+        assert vc.provision_backend(b), b
+    neg = {"networkEndpointType": "SERVERLESS", "cloudRun": {"service": "provision"}}
+    assert vc.provision_neg(neg) == []
+    assert vc.provision_neg({**neg, "cloudRun": {"service": "gateway"}})
+    assert vc.provision_neg({**neg, "cloudRun": {"service": "provision", "tag": "x"}})
+
+
+def test_verify_reads_back_what_setup_sandbox_lb_writes(tmp_path):
+    """Real producer -> real consumer: the url map and the armor expression setup_sandbox_lb.sh applies pass the
+    checks verify_sandbox.sh runs on them, and the map before provision exists has no provision route."""
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=False, allow_rule_exists=False))
+    assert res.returncode == 0, res.stderr
+    m = yaml.safe_load((tmp_path / "urlmap.yaml").read_text())
+    assert vc.url_map(m, gateway_host=GW_HOST, agenpaz_host=AP_HOST, require_provision=True) == []
+    assert vc.url_map(m, gateway_host=GW_HOST, agenpaz_host=AP_HOST)            # routed while verify thinks not deployed
+    expr = next(c for c in calls if c[2:6] == ["compute", "security-policies", "rules", "create"])
+    expr = next(a for a in expr if a.startswith("--expression=")).split("=", 1)[1]
+    pol = _good_armor()
+    pol["rules"][0]["match"]["expr"]["expression"] = expr
+    assert vc.provision_armor(pol, allowed_range=[ALLOWED_RANGE]) == []
+
+
+def test_verify_url_map_refuses_other_routes_to_provision(tmp_path):
+    base = {"defaultUrlRedirect": {"hostRedirect": GW_HOST},
+            "hostRules": [{"hosts": [GW_HOST], "pathMatcher": "pm-gateway"}, {"hosts": [AP_HOST], "pathMatcher": "pm-agenpaz"}],
+            "pathMatchers": [{"name": "pm-gateway", "defaultService": f"{API}/global/backendServices/sandbox-bes-gateway",
+                              "pathRules": [{"paths": ["/_provision/*"], "service": f"{API}/global/backendServices/sandbox-bes-provision"}]},
+                             {"name": "pm-agenpaz", "defaultService": f"{API}/global/backendServices/sandbox-bes-agenpaz"}]}
+    kw = dict(gateway_host=GW_HOST, agenpaz_host=AP_HOST, require_provision=True)
+    assert vc.url_map(base, **kw) == []
+    for mutate in [
+        lambda m: m["pathMatchers"][0]["pathRules"][0].update(paths=["/_provision/*", "/*"]),
+        lambda m: m["pathMatchers"][0]["pathRules"][0].update(paths=["/*"]),
+        lambda m: m["pathMatchers"][0].update(defaultService=f"{API}/global/backendServices/sandbox-bes-provision"),
+        lambda m: m["pathMatchers"][1].update(pathRules=[{"paths": ["/_provision/*"], "service": f"{API}/global/backendServices/sandbox-bes-provision"}]),
+        lambda m: m["pathMatchers"].append({"name": "pm-x", "defaultService": f"{API}/global/backendServices/sandbox-bes-provision"}),
+        lambda m: m["hostRules"].append({"hosts": ["evil.example.com"], "pathMatcher": "pm-x"}),
+        lambda m: m.update(defaultService=f"{API}/global/backendServices/sandbox-bes-provision"),
+        lambda m: m["pathMatchers"][0].update(routeRules=[{"priority": 1}]),
+    ]:
+        m = json.loads(json.dumps(base))
+        mutate(m)
+        assert vc.url_map(m, **kw), m
+    m = json.loads(json.dumps(base))
+    m["pathMatchers"][0].pop("pathRules")
+    assert vc.url_map(m, gateway_host=GW_HOST, agenpaz_host=AP_HOST) == []                  # before provision
+    assert vc.url_map(m, **kw)                                                              # deployed but not routed
+
+
+def test_the_lb_prefix_and_armor_name_agree_everywhere():
+    lb = (SANDBOX / "setup_sandbox_lb.sh").read_text()
+    assert re.search(r"^PREFIX=sandbox$", lb, re.M) and re.search(r"^LB_PREFIX=sandbox ", (SANDBOX / "verify_sandbox.sh").read_text(), re.M)
+    assert 'ARMOR="$PREFIX-provision-allow"' in lb and vc.PROVISION_ARMOR == "sandbox-provision-allow"
+    assert f"ARMOR_ALLOW_PRIORITY={vc.ARMOR_ALLOW_PRIORITY}" in lb and f"ARMOR_DEFAULT_PRIORITY={vc.ARMOR_DEFAULT_PRIORITY}" in lb
+    assert "inIpRange(origin.ip, '$_r')" in lb and '"${ARMOR_EXPR:+$ARMOR_EXPR || }' in lb
+
+
+# ------------------------------------------------------------------- verify_sandbox.sh end to end
+def _verify_fake(tmp_path, *, deployed: bool, fx: dict | None = None):
+    names = sorted({l.split("=", 1)[1].strip() for p in (SANDBOX / "secrets").glob("*.list") for l in p.read_text().split()}
+                   | {"pivota-db-password"})
+    services = ["agenpaz", "gateway"] + (["provision"] if deployed else []) + ["web", "worker"]
+    fx = {"armor": _good_armor(), "bes": _good_bes(), "neg": {"networkEndpointType": "SERVERLESS", "cloudRun": {"service": "provision"}},
+          "spec": _prov_spec(), "versions": {}, "policies": {}, **(fx or {})}
+    um = {"defaultUrlRedirect": {"hostRedirect": GW_HOST},
+          "hostRules": [{"hosts": [GW_HOST], "pathMatcher": "pm-gateway"}, {"hosts": [AP_HOST], "pathMatcher": "pm-agenpaz"}],
+          "pathMatchers": [{"name": "pm-gateway", "defaultService": f"{API}/global/backendServices/sandbox-bes-gateway"},
+                           {"name": "pm-agenpaz", "defaultService": f"{API}/global/backendServices/sandbox-bes-agenpaz"}]}
+    if deployed:
+        um["pathMatchers"][0]["pathRules"] = [{"paths": ["/_provision/*"], "service": f"{API}/global/backendServices/sandbox-bes-provision"}]
+    fx.setdefault("urlmap", um)
+    log = tmp_path / "calls.jsonl"
+    fake = tmp_path / "gcloud"
+    fake.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv[1:]; fx = json.loads({json.dumps(fx)!r}); services = {services!r}; names = {names!r}
+open({str(log)!r}, "a").write(json.dumps(a) + "\\n")
+def has(*w): return all(x in a for x in w)
+if has("projects", "describe"): print({PN!r}); sys.exit(0)
+if has("run", "services", "list"): print("\\n".join(services)); sys.exit(0)
+if has("run", "services", "describe"):
+    svc = a[a.index("describe") + 1]
+    if svc not in services: sys.exit(1)
+    if "--format=value(metadata.name)" in a: print(svc); sys.exit(0)
+    print(json.dumps(fx["spec"]) if svc == "provision" else "{{}}"); sys.exit(0)
+if has("run", "services", "get-iam-policy"):
+    print(json.dumps({{"bindings": [{{"role": "roles/run.invoker", "members": ["allUsers"]}}]}})); sys.exit(0)
+if has("secrets", "versions", "list"):
+    n = fx["versions"].get(a[a.index("list") + 1], 1)
+    sys.stdout.write("".join("projects/x/secrets/s/versions/%d\\n" % (i + 1) for i in range(n))); sys.exit(0)
+if has("secrets", "list"): print("\\n".join(names)); sys.exit(0)
+if has("secrets", "describe"): print("sandbox\\tminted-in-sandbox"); sys.exit(0)
+if has("secrets", "get-iam-policy"):
+    print(json.dumps(fx["policies"].get(a[a.index("get-iam-policy") + 1], {{}}))); sys.exit(0)
+if has("certificate-manager", "certificates", "describe"): print("ACTIVE"); sys.exit(0)
+if has("url-maps", "describe"): print(json.dumps(fx["urlmap"])); sys.exit(0)
+if has("security-policies", "describe"): print(json.dumps(fx["armor"])); sys.exit(0)
+if has("backend-services", "describe"): print(json.dumps(fx["bes"])); sys.exit(0)
+if has("network-endpoint-groups", "describe"): print(json.dumps(fx["neg"])); sys.exit(0)
+sys.exit(1)
+""")
+    fake.chmod(0o755)
+    return fake
+
+
+def _verify(tmp_path, group, **kw):
+    fake = _verify_fake(tmp_path, **kw)
+    res = subprocess.run(["bash", str(SANDBOX / "verify_sandbox.sh"), group], env={**os.environ, "GCLOUD": str(fake)},
+                         capture_output=True, text=True, timeout=120)
+    out = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout + res.stderr)
+    return res, out, [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_verify_edge_judges_the_provision_lb_once_deployed(tmp_path, deployed):
+    res, out, calls = _verify(tmp_path, "edge", deployed=deployed)
+    assert res.returncode == 0, out
+    assert "ok   url map sandbox-urlmap" in out
+    armor = [c for c in calls if "security-policies" in c]
+    assert bool(armor) is deployed
+    if deployed:
+        for want in ("ok   cloud armor sandbox-provision-allow", "ok   backend service sandbox-bes-provision",
+                     "ok   NEG sandbox-neg-provision"):
+            assert want in out, out
+
+
+@pytest.mark.parametrize("fx,needle", [
+    ({"armor": {**_good_armor(), "rules": _good_armor()["rules"][:1]}}, "no default rule"),
+    ({"bes": {**_good_bes(), "securityPolicy": None}}, "security policy is"),
+    ({"neg": {"networkEndpointType": "SERVERLESS", "cloudRun": {"service": "gateway"}}}, "not Cloud Run service provision"),
+])
+def test_verify_edge_fails_on_a_provision_lb_break(tmp_path, fx, needle):
+    res, out, _ = _verify(tmp_path, "edge", deployed=True, fx=fx)
+    assert res.returncode == 1 and needle in out, out
+
+
+def test_verify_edge_fails_when_provision_is_routed_before_it_is_deployed(tmp_path):
+    res, out, _ = _verify(tmp_path, "edge", deployed=False, fx={"urlmap": {
+        "defaultUrlRedirect": {"hostRedirect": GW_HOST},
+        "hostRules": [{"hosts": [GW_HOST], "pathMatcher": "pm-gateway"}, {"hosts": [AP_HOST], "pathMatcher": "pm-agenpaz"}],
+        "pathMatchers": [{"name": "pm-gateway", "defaultService": f"{API}/global/backendServices/sandbox-bes-gateway",
+                          "pathRules": [{"paths": ["/_provision/*"], "service": f"{API}/global/backendServices/sandbox-bes-provision"}]},
+                         {"name": "pm-agenpaz", "defaultService": f"{API}/global/backendServices/sandbox-bes-agenpaz"}]}})
+    assert res.returncode == 1 and "path rules are" in out, out
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_verify_run_accepts_provision_and_judges_it(tmp_path, deployed):
+    res, out, calls = _verify(tmp_path, "run", deployed=deployed)
+    assert ("services: agenpaz gateway provision web worker" in out) is deployed, out
+    assert ("provision not deployed yet" in out) is (not deployed), out
+    judged = [l for l in out.splitlines() if "run provision" in l]
+    if deployed:
+        assert any(" ok " in f" {l}" and "run provision:" in l for l in judged), out
+        assert any("run provision invokers" in l and "ok" in l for l in judged), out
+    else:
+        assert judged == []
+
+
+def test_verify_run_fails_a_provision_with_public_ingress(tmp_path):
+    res, out, _ = _verify(tmp_path, "run", deployed=True, fx={"spec": _prov_spec(ingress="all")})
+    assert "FAIL run provision: ingress is 'all'" in out, out
+
+
+def _good_secret_policies():
+    pol = {}
+    for p in (SANDBOX / "secrets").glob("*.list"):
+        sa = {"provision": SAP}.get(p.stem)
+        for l in p.read_text().split():
+            name = l.split("=", 1)[1]
+            if sa:
+                pol.setdefault(name, {"bindings": []})["bindings"].append(
+                    {"role": "roles/secretmanager.secretAccessor", "members": [f"serviceAccount:{sa}"]})
+    for name in PROV_SECRETS:
+        pol[name]["bindings"].append({"role": "roles/secretmanager.secretVersionAdder", "members": [OPS_M]})
+    return pol
+
+
+def test_verify_secrets_wants_the_ops_adder_on_exactly_the_provision_secrets(tmp_path):
+    res, out, _ = _verify(tmp_path, "secrets", deployed=False, fx={"policies": _good_secret_policies()})
+    for name in PROV_SECRETS:
+        assert [l for l in out.splitlines() if f"secret {name}:" in l and l.lstrip().startswith("ok")], out
+    pol = _good_secret_policies()
+    pol[PROV_SECRETS[1]]["bindings"].pop()                                       # adder missing
+    pol["REAP_API_KEY"] = {"bindings": [{"role": "roles/secretmanager.secretVersionAdder", "members": [OPS_M]}]}
+    (tmp_path / "calls.jsonl").unlink()
+    res, out, _ = _verify(tmp_path, "secrets", deployed=False, fx={"policies": pol})
+    assert f"FAIL secret {PROV_SECRETS[1]}: missing secretVersionAdder {OPS_M}" in out, out
+    assert f"FAIL secret REAP_API_KEY: unexpected secretVersionAdder {OPS_M}" in out, out
+
+
+@pytest.mark.parametrize("deployed", [False, True])
+def test_verify_secrets_wants_provision_versions_only_once_it_is_deployed(tmp_path, deployed):
+    res, out, _ = _verify(tmp_path, "secrets", deployed=deployed, fx={"versions": {n: 0 for n in PROV_SECRETS}})
+    lines = [l for l in out.splitlines() if "has no enabled version" in l and "SANDBOX_PROVISION_" in l]
+    assert len(lines) == 2
+    assert all(("FAIL" in l) is deployed for l in lines), lines
