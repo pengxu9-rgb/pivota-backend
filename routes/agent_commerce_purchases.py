@@ -749,6 +749,7 @@ async def _open_a2a_purchase(
                 idempotency_key=idempotency_key, request_hash=request_hash,
                 product_key=live.product_key, variant_key=live.variant_key, seller_ref=live.store.merchant_id,
                 variant_id=live.variant_id, seed_kind="shopify_live", facts=live.facts, live=live,
+                woo=False,  # a live read is a connected Shopify store's, never a WooCommerce proof
             )
     # The same purchasability gate as the Reap route (dark unless enforced; fails closed).
     if purchasability.is_enforcement_enabled():
@@ -810,7 +811,7 @@ async def _open_a2a_purchase(
         consent_version=consent_version, stored_email=stored_email, stored_address=stored_address,
         idempotency_key=idempotency_key, request_hash=request_hash,
         product_key=product_key, variant_key=variant_key, seller_ref=seller_ref, variant_id=variant_id,
-        seed_kind=seed_kind, facts=facts,
+        seed_kind=seed_kind, facts=facts, woo=woo,
     )
 
 
@@ -819,9 +820,12 @@ async def _commit_a2a_selection(
     market_country: str, choice: rail_router.RailChoice, consent_version: str, stored_email: Optional[str],
     stored_address: Optional[Dict[str, Any]], idempotency_key: str, request_hash: str, product_key: str,
     variant_key: Optional[str], seller_ref: str, variant_id: str, seed_kind: Optional[str], facts: Dict[str, Any],
-    live: Optional[live_link.Selection] = None,
+    woo: bool, live: Optional[live_link.Selection] = None,
 ) -> JSONResponse:
-    """One money check, attributed cart, purchase and owner-key transaction for both sources."""
+    """One money check, attributed cart, purchase and owner-key transaction for both sources.
+
+    `woo` is REQUIRED and explicit: the platform branch the caller verified (the indexed loader's), or
+    False for a live connected-Shopify read. It picks the cart builder and the click's platform."""
     if live is not None:
         live.require_fresh()
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
