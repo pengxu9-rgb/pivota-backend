@@ -1011,6 +1011,17 @@ async def test_link_prepare_dark_before_parsing_or_sql(client, monkeypatch, link
     assert response.status_code == 404 and error(response) == "not_available"
 
 
+async def test_link_prepare_never_looks_up_a_woo_seller_as_a_shopify_listing(client, monkeypatch, link_pilot):
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    with monkeypatch.context() as patches:
+        forbid_sql(patches)
+        response = await client.post(LINK_PREPARE, json=url_body())
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
 @pytest.mark.parametrize("change", [
     {"quantity": True}, {"quantity": 0}, {"quantity": 11}, {"variant_id": 1}, {"variant_id": "0"},
     {"variant_id": None}, {"variant_id": VARIANT + " "}, {"product_url": URL + "?variant=42"},
