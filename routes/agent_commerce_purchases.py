@@ -49,13 +49,14 @@ import db.merchant_purchasability as purchasability
 import db.reap_agentic_ledger as reap_ledger
 import db.tierb_cart_link_eligibility as tierb_eligibility
 import routes.agent_commerce_reap as reap_routes
+import routes.agent_commerce_woo_cart as woo_cart
 import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
-from services.outbound_links_service import build_shopify_cart_permalink
+from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -323,9 +324,10 @@ async def _replay_while_dark(replayed: Optional[str], *, item_source: str, agent
 
 
 def _names_the_callers_purchase(exc: reap_svc.PurchaseRefused) -> bool:
-    """A conflict naming the purchase the caller's own key opened (`_replayed_purchase_id` sets the id only
-    from the owner-scoped key row, and only for a well-formed rail purchase id)."""
-    return (getattr(exc, "reason", None) == "idempotency_conflict"
+    """A conflict (or a spent key, `idempotency_key_spent`) naming the purchase the caller's own key opened
+    (`_replayed_purchase_id` sets the id only from the owner-scoped key row, and only for a well-formed rail
+    purchase id)."""
+    return (getattr(exc, "reason", None) in reap_routes._NAMES_ITS_PURCHASE
             and isinstance(getattr(exc, "existing_purchase_id", None), str))
 
 
@@ -478,6 +480,9 @@ async def create_purchase(
             # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
+        # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
+        # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
+        reap_routes._require_keyed_fingerprint(request_hash)
         preferred = req.payment_preference.rail if req.payment_preference else None
         magento_refusals = None
         if req.magento_checkout:
@@ -589,8 +594,16 @@ async def _open_a2a_purchase(
                 "merchant_not_purchasable", "no fresh positive purchasability fact for this domain and market")
     # An operator's "off" for this merchant holds on every rail.
     await reap_routes._refuse_if_merchant_disabled(merchant_domain=merchant_domain, market_country=market_country)
-    # The cart link must be one the storefront honours for this market (the daily Tier B verdict).
-    if not await tierb_eligibility.is_cart_link_eligible(merchant_host, market_country):
+    # A WOOCOMMERCE STORE (routes/agent_commerce_woo_cart.py): only while A2A_WOO_CHECKOUT_LINK_ENABLED is on and the
+    # host is listed in A2A_WOO_MERCHANTS; otherwise False with nothing read, and everything below is the Shopify path.
+    woo = woo_cart.is_woo_merchant(merchant_domain)
+    if woo:
+        # Its checkout link is proven per product (the stored WooCommerce proof, read by the loader below), for
+        # quantity 1, and it is a store product id the buyer cannot name in a storefront variant here.
+        if int(req.quantity) != woo_cart.PROVEN_QUANTITY:
+            raise reap_svc.PurchaseRefused("invalid_request", "a WooCommerce checkout link is proven for quantity 1")
+    elif not await tierb_eligibility.is_cart_link_eligible(merchant_host, market_country):
+        # The cart link must be one the storefront honours for this market (the daily Tier B verdict).
         raise reap_svc.PurchaseRefused("merchant_not_eligible")
     if product_key is None:
         # A `product_url` (A2A opens here; Reap resolves its own from the raw body): OUR record's key, after
@@ -599,15 +612,24 @@ async def _open_a2a_purchase(
     # ADR-033 P4: the seller, again, now that the product (and so its brand) is known.
     await reap_routes._refuse_if_seller_excluded(
         merchant_domain=merchant_domain, market_country=market_country, product_key=product_key)
-    if req.variant_id is not None:
+    if req.variant_id is not None and not woo:
         # The buyer's storefront variant, resolved to the catalog's own sku (never a door's spelling).
         variant_key = await reap_routes._resolve_selected_variant_key(
             merchant_domain=merchant_host, product_key=product_key,
             variant_id=req.variant_id, market_country=market_country)
     reap_routes._refuse_named_placeholder(variant_key, product_key)
-    facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
-        merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key, market_country=market_country,
-        market_currency=a2a_markets.currency_for(market_country))
+    if woo:
+        # A `variant_id` on a WooCommerce store is the store's product or variation id: the loader buys only a proof
+        # of it (and only a chosen variation at all), and it is held to the proven one again below.
+        facts, seller_ref, variant_id, seed_kind = await woo_cart.load_woo_cart_link_item(
+            merchant_host=merchant_host, product_key=product_key, variant_key=variant_key,
+            market_country=market_country, market_currency=a2a_markets.currency_for(market_country),
+            selected_product_id=req.variant_id)
+        variant_key = facts["sku_key"]  # the catalog sku the proof covers, for the click record
+    else:
+        facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
+            merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key,
+            market_country=market_country, market_currency=a2a_markets.currency_for(market_country))
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
@@ -618,10 +640,14 @@ async def _open_a2a_purchase(
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()
-    cart_url = build_shopify_cart_permalink(
-        shop_domain=merchant_host, variant_id=variant_id, click_id=click_id,
-        quantity=int(req.quantity), country=market_country,
-    )
+    if woo:
+        cart_url = build_woo_checkout_link(
+            shop_domain=merchant_host, product_id=variant_id, click_id=click_id, quantity=int(req.quantity))
+    else:
+        cart_url = build_shopify_cart_permalink(
+            shop_domain=merchant_host, variant_id=variant_id, click_id=click_id,
+            quantity=int(req.quantity), country=market_country,
+        )
     if cart_url is None:
         raise reap_svc.PurchaseRefused("row_variant_unverified")
     # Fail closed: no click row, no purchase (`issue_click` raises on a database error).
@@ -630,7 +656,8 @@ async def _open_a2a_purchase(
         source_channel="agent", agent_id=agent_id, merchant_id=seller_ref,
         destination_url=cart_url, dest_domain=merchant_host,
         context={"seller_ref": seller_ref, "seed_kind": seed_kind, "item_source": "cart_link",
-                 "product_key": product_key, "variant_key": variant_key, "rail": "a2a"},
+                 "product_key": product_key, "variant_key": variant_key, "rail": "a2a",
+                 **({"platform": "woocommerce"} if woo else {})},
     ))
 
     try:
