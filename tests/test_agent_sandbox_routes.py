@@ -637,10 +637,13 @@ async def test_the_window_slides(env, monkeypatch):
     assert (await send(env, "GET", BASE + "/keys")).status_code == 200
     refused = await send(env, "GET", BASE + "/keys")
     assert refused.status_code == 429 and refused.headers["retry-after"] == "30"
-    clock.now += 29.5
+    clock.now += 28.5
     again = await send(env, "GET", BASE + "/keys")
-    assert again.status_code == 429 and again.headers["retry-after"] == "1"  # 0.5 s, rounded up
-    clock.now += 0.5  # the first request is now exactly a window old
+    assert again.status_code == 429 and again.headers["retry-after"] == "2"  # 1.5 s, rounded up
+    clock.now = 1059.75
+    again = await send(env, "GET", BASE + "/keys")
+    assert again.status_code == 429 and again.headers["retry-after"] == "1"  # 0.25 s: never "0"
+    clock.now = 1060.0  # the first request (at 1000.0) is now exactly a window old
     assert (await send(env, "GET", BASE + "/keys")).status_code == 200
 
 

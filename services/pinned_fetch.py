@@ -78,7 +78,6 @@ import functools
 import hashlib
 import ipaddress
 import logging
-import math
 import os
 import re
 import socket
@@ -358,8 +357,8 @@ async def _fetch(url: str, *, refuse_prod_targets: bool, deadline: float, max_by
 
 def _check_limits(deadline: Optional[float], max_bytes: Optional[int]) -> Tuple[float, int]:
     seconds = DEADLINE_SECONDS if deadline is None else deadline
-    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds)
-            or not 0 < seconds <= MAX_DEADLINE_SECONDS):
+    # NaN and infinity fail the range comparison too.
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= MAX_DEADLINE_SECONDS:
         raise ValueError("deadline must be a number of seconds in (0, %s]" % MAX_DEADLINE_SECONDS)
     cap = MAX_BODY_BYTES if max_bytes is None else max_bytes
     if isinstance(cap, bool) or not isinstance(cap, int) or not 0 < cap <= MAX_BODY_BYTES_LIMIT:
