@@ -23,6 +23,28 @@ URL = f"https://{DOMAIN}/products/new-shade"
 VID = "89001234567890"
 TOKEN = "example_storefront_credential"
 MIGRATION = Path(__file__).parents[1] / "db/migrations/318_a2a_shopify_link_evidence.sql.disabled"
+DOWN = Path(__file__).parents[1] / "db/migrations/down/318_a2a_shopify_link_evidence_down.sql"
+
+
+def _one_part(path):
+    from db.sql_migrations import split_parts
+
+    [(_name, mode, statements)] = split_parts(path.read_text())
+    assert mode == "transaction"
+    return statements
+
+
+async def apply_318(path=MIGRATION):
+    """As the one-off runner applies it on Postgres: the one part's statements in one transaction. SQLite (the
+    route suite's engine) takes only the CREATE TABLE, unqualified: it has no schemas, SET or DO."""
+    statements = _one_part(path)
+    if IS_POSTGRES:
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+    else:
+        [create] = [s for s in statements if "CREATE TABLE" in s]
+        await database.execute(create.replace("public.", ""))
 
 
 def preview():
@@ -56,7 +78,7 @@ async def connected(monkeypatch, link_pilot):
         await database.execute(f"ALTER TABLE merchant_stores RENAME TO {previous}")
     await database.execute("CREATE TABLE merchant_stores (store_id TEXT, merchant_id TEXT, platform TEXT, "
                            "domain TEXT, status TEXT, api_key TEXT)")
-    await database.execute(MIGRATION.read_text())
+    await apply_318()
     try:
         await database.execute(
             "INSERT INTO merchant_stores VALUES "
@@ -417,3 +439,49 @@ async def test_double_listed_store_never_invokes_the_live_shopify_adapter(client
         assert response.status_code == 404, response.text
     assert not connected.calls
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+def test_318_is_hand_applied_in_one_transaction_part_and_never_read_by_the_boot_runner():
+    from db.sql_migrations import is_hand_applied_migration, list_migration_files
+
+    assert is_hand_applied_migration(str(MIGRATION))
+    assert MIGRATION.name not in {Path(p).name for p in list_migration_files(str(MIGRATION.parents[2]))}
+    statements = _one_part(MIGRATION)
+    assert [s.split()[0] for s in statements] == ["SET", "SET", "CREATE", "DO"]
+    assert "public.a2a_rail_purchases" in statements[2] and "search_path = pg_catalog, pg_temp" in statements[1]
+    [down] = _one_part(DOWN)
+    assert down.startswith("DO $down$") and "RAISE EXCEPTION" in down
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="the shape check and the down refusal are PostgreSQL")
+async def test_318_refuses_a_table_of_another_shape_and_reruns_cleanly_on_its_own():
+    from db.a2a_rail_ledger import ensure_a2a_rail_schema
+
+    await ensure_a2a_rail_schema()
+    await database.execute("DROP TABLE IF EXISTS public.a2a_shopify_link_evidence")
+    try:
+        await database.execute("CREATE TABLE public.a2a_shopify_link_evidence (purchase_id VARCHAR(40) PRIMARY KEY, "
+                               "click_id VARCHAR(64) NOT NULL UNIQUE)")
+        with pytest.raises(Exception, match="318 refused"):
+            await apply_318()
+        columns = await database.fetch_val(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' "
+            "AND table_name = 'a2a_shopify_link_evidence'")
+        assert columns == 2  # rolled back whole: nothing was added to the partial table
+        await database.execute("DROP TABLE public.a2a_shopify_link_evidence")
+        await apply_318()
+        await apply_318()  # a rerun on the right shape changes nothing and passes its own check
+    finally:
+        await database.execute("DROP TABLE IF EXISTS public.a2a_shopify_link_evidence")
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="the down file is PostgreSQL")
+async def test_318_down_is_refused_while_evidence_exists_and_drops_the_empty_table(client, connected):
+    step = await _open_step(client)
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_shopify_link_evidence") == 1
+    with pytest.raises(Exception, match="318 down refused"):
+        await apply_318(DOWN)
+    assert await database.fetch_val("SELECT COUNT(*) FROM a2a_shopify_link_evidence") == 1
+    await database.execute("DELETE FROM a2a_shopify_link_evidence WHERE purchase_id = :id", {"id": step.id})
+    await apply_318(DOWN)
+    assert await database.fetch_val("SELECT to_regclass('public.a2a_shopify_link_evidence') IS NULL")
