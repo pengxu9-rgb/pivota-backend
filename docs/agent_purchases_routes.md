@@ -604,6 +604,12 @@ Create rechecks eligibility and price. Reuse the same
 idempotency key and original create body for retries, even if preview has since become
 unavailable. A preview is never proof that a previous attempt failed.
 
+If the buyer will give contact details on the hosted page, keep any omitted fields
+omitted on retry. Even if shipping capture or consent collection has since closed,
+the original tagged A2A link request can still recover that buyer's purchase with
+the same key and fingerprint. This recovery is read-only. It cannot open a purchase
+or switch rails. A changed fingerprint under the same owner's key returns 409.
+
 New URL purchases on both existing paths recheck the agent's access to the resolved
 seller even when the agent skips preview. This protection applies with preview off.
 Existing same-owner attempts replay before the new seller checks.
