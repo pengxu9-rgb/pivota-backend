@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from db.database import database, IS_POSTGRES
+import services.purchase_request_fingerprint as request_fingerprint
 
 MARKER = re.compile(r"^refused:attempt_retired:([a-f0-9]{32})$")
 KEY = re.compile(r"^ucp-reap-v1-[a-f0-9]{48}$")
@@ -30,6 +31,12 @@ class RetirementRefused(ValueError):
     pass
 
 
+def _stored_fingerprint(value) -> bool:
+    """A receipt's copy of a fence's fingerprint: keyed (`h2:`), or a bare digest written before the keyed one."""
+    value = str(value)
+    return bool(request_fingerprint.KEYED_RE.fullmatch(value) or request_fingerprint.LEGACY_RE.fullmatch(value))
+
+
 async def database_identity():
     if IS_POSTGRES:
         row = await database.fetch_one("SELECT current_database() AS database, "
@@ -43,7 +50,8 @@ async def retired_receipt(*, agent_id, owner_hash, key, request_hash):
     row = await database.fetch_one("SELECT purchase_id, request_hash FROM reap_agentic_purchase_keys "
         "WHERE agent_id=:agent AND agent_user_ref_hash=:owner AND idempotency_key=:key",
         {"agent": agent_id, "owner": owner_hash, "key": key})
-    if not row or row["request_hash"] != request_hash:
+    # A keyed or a pre-change stored value, each against its own form (services/purchase_request_fingerprint).
+    if not row or not request_fingerprint.matches(row["request_hash"], request_hash):
         return None
     match = MARKER.fullmatch(str(row["purchase_id"]))
     if not match:
@@ -55,7 +63,8 @@ async def retired_receipt(*, agent_id, owner_hash, key, request_hash):
         return None
     if (not KEY.fullmatch(str(audit["native_key"])) or not KEY.fullmatch(str(audit["cart_key"]))
         or audit["native_key"] == audit["cart_key"]
-        or any(not HEX.fullmatch(str(audit[field])) for field in ("native_request_hash","cart_request_hash","authority_sha256","evidence_sha256"))
+        or any(not HEX.fullmatch(str(audit[field])) for field in ("authority_sha256","evidence_sha256"))
+        or any(not _stored_fingerprint(audit[field]) for field in ("native_request_hash","cart_request_hash"))
         or not TOKEN.fullmatch(str(audit["operator_ref"]))):
         return None
     authority = hashlib.sha256(json.dumps(await database_identity(), sort_keys=True).encode()).hexdigest()
@@ -70,7 +79,7 @@ async def retired_receipt(*, agent_id, owner_hash, key, request_hash):
         if not fence or fence["purchase_id"] != row["purchase_id"] or fence["request_hash"] != audit[source + "_request_hash"]:
             return None
     source = "native" if key == audit["native_key"] else "cart"
-    if request_hash != audit[source + "_request_hash"]:
+    if not request_fingerprint.matches(audit[source + "_request_hash"], request_hash):
         return None
     return {"recovery_status": "retired", "reconciliation_id": match[1]}
 
@@ -93,7 +102,9 @@ async def retire_unopened_attempt(*, agent_id: str, owner_hash: str, native_key:
         raise RetirementRefused("invalid_owner_or_operator")
     if native_key == cart_key or any(not KEY.fullmatch(k) for k in (native_key, cart_key)):
         raise RetirementRefused("two_original_namespace_keys_required")
-    if any(not HEX.fullmatch(h) for h in (native_request_hash, cart_request_hash)):
+    # New fences store only the KEYED form (`h2:`, computed where PURCHASE_REQUEST_HASH_KEY is mounted, by
+    # routes.agent_commerce_reap._request_hash over the original body): never a bare unsalted digest again.
+    if any(not request_fingerprint.is_writable(h) for h in (native_request_hash, cart_request_hash)):
         raise RetirementRefused("original_request_hashes_required")
     if not isinstance(provenance, dict) or any(provenance.get(k) is not True for k in CHECKS):
         raise RetirementRefused("reviewed_historical_provenance_required")

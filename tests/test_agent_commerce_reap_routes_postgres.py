@@ -2739,7 +2739,7 @@ async def test_an_aged_key_cannot_be_overwritten_at_the_sql_write_seam(client):
     before = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys"))
     landed = await routes_reap._write_idempotency_key(
         agent_id=AGENT, agent_user_ref_hash=hash_agent_user_ref(USER_REF),
-        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="x"*64)
+        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="h2:"+"f"*61)
     assert landed is False
     assert dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys")) == before
 
@@ -3156,7 +3156,7 @@ async def test_retirement_refuses_ambiguous_or_unreviewed_state(client,monkeypat
     else:
         await routes_reap._write_idempotency_key(agent_id=OTHER_AGENT if conflict=="foreign" else AGENT,
             agent_user_ref_hash=args["owner_hash"],idempotency_key=args["native_key"],
-            request_hash="d"*64 if conflict=="hash" else args["native_request_hash"],purchase_id="refused:attempt_retired:"+"e"*32)
+            request_hash="h2:"+"d"*61 if conflict=="hash" else args["native_request_hash"],purchase_id="refused:attempt_retired:"+"e"*32)
     before=await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchase_keys")
     with pytest.raises(r.RetirementRefused):await r.retire_unopened_attempt(**args,dry_run=False)
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchase_keys")==before
