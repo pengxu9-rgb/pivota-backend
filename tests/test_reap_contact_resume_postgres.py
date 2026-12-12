@@ -401,6 +401,7 @@ async def test_a_concurrent_writer_holding_the_row_wins_over_the_lapse(client, w
             values = {'id': pid, 'agent': row['agent_id'], 'owner': row['agent_user_ref_hash'],
                       'state': row['state'], 'revision': row['contact_revision'],
                       'request_key': key['idempotency_key'], 'request_hash': key['request_hash'],
+                      'request_hash_legacy': key['request_hash'],
                       'email': 'buyer@example.test', 'address': '{"line1": "1 Test Way"}', 'offer': None}
             assert await holder.fetchrow(sql, *[values[n] for n in names]) is not None
         else:

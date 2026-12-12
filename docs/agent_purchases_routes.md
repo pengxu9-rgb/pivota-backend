@@ -699,7 +699,11 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
    Reap original is answered by the Reap route, which replays it even while Reap's create is off (so
    does the loser of a same-key race to a Reap purchase); a different body is 409 `idempotency_conflict`, which
    names the key's purchase (`purchase_id`, `rail`) when it opened one, so the caller can read it.
-2. A new attempt without the shown-money pair is 400 `invalid_request`, before the router.
+   The stored fingerprint is keyed (`h2:` HMAC under `PURCHASE_REQUEST_HASH_KEY`), and it is spent
+   once the key is past 71 h and its purchase is terminal: see docs/reap_agentic_routes.md.
+2. A new attempt without the shown-money pair is 400 `invalid_request`, before the router. With no
+   `PURCHASE_REQUEST_HASH_KEY` configured, a new attempt is 503 `request_fingerprint_unavailable`
+   here, before the router and any write.
 3. The router:
    - **An explicit `payment_preference.rail` is never silently changed.** An `a2a` choice the A2A
      rail cannot take is 404 `not_available_on_this_rail` (the Reap route's wording for an
