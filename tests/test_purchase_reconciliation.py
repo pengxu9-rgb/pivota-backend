@@ -82,7 +82,7 @@ async def test_already_queued_action_is_withheld_on_hold_even_with_consent_gate_
     assert "reconciliation_required" not in saved
 
 
-async def test_unreadable_or_moved_action_never_replays_or_claims_a_hold(monkeypatch):
+async def test_unreadable_or_moved_action_never_replays_or_claims_a_hold(monkeypatch, caplog):
     rid = await _approval("a2a")
     payload = (await _request("GET", f"{DOOR}/{rid}")).json()
     await database.execute("UPDATE a2a_rail_purchases SET state='completed' WHERE id=:id", {"id": rid})
@@ -93,10 +93,15 @@ async def test_unreadable_or_moved_action_never_replays_or_claims_a_hold(monkeyp
         raise RuntimeError("unavailable")
 
     monkeypatch.setattr(parents, "get_for_agent", unavailable)
+    caplog.set_level("WARNING", logger=recovery.__name__)
     unread = await recovery.recheck_stored_action(payload, agent_id=AGENT)
     for view in (moved, other, unread):
         assert "next_action" not in view and "hosted_url" not in view["detail"]
         assert view["retry_allowed"] is False and "reconciliation_required" not in view
+    # The failed owner read is logged, by exception type only: no purchase id, URL or exception text.
+    [line] = [r.getMessage() for r in caplog.records if r.name == recovery.__name__]
+    assert line.endswith("error_type=RuntimeError")
+    assert not any(value in line for value in (rid, payload["purchase_id"], URLS["A_approve"], "unavailable"))
 
 
 async def test_webhook_retry_drops_pre_hold_action_without_changing_the_event_id(monkeypatch):

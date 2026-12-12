@@ -7,7 +7,10 @@ by the absence of a flag.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
@@ -96,6 +99,8 @@ async def recheck_stored_action(payload: Any, *, agent_id: Any) -> Any:
                 and jsonable_encoder(live.get("next_action")) == jsonable_encoder(payload["next_action"])
                 and live["detail"].get("hosted_url") == payload["detail"].get("hosted_url")):
             return payload
-    except Exception:  # A delivery must never offer an old action on a failed owner read.
-        pass
+    except Exception as exc:  # noqa: BLE001 - a delivery must never offer an old action on a failed owner read.
+        # The exception type only: never the purchase, buyer, URL or token.
+        logger.warning("purchase_reconciliation: stored action recheck failed, action withheld error_type=%s",
+                       type(exc).__name__)
     return poll_only(payload, held=False)
