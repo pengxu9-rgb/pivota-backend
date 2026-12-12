@@ -19,6 +19,17 @@ SETTINGS (all read per request, so a revision's env is the whole story)
   AGENT_USER_JWT_ISSUERS, AGENT_USER_JWT_ISSUER, AGENT_IDENTITY_RESERVED_ISSUERS, MCP_OAUTH_AS_ISSUER
                                      the reserved issuers issuer.put refuses (db.agent_identity_issuers); the
                                      service's env must carry the same values as the sandbox web's.
+  SANDBOX_REFUSED_LB_IP_DIGESTS      the lb_ip_digest values of production's and staging's public load-balancer
+                                     addresses (services/pinned_fetch.py says how they are made); issuer.put's
+                                     JWKS fetch refuses a name that resolves to one of them.
+
+START (check_start_settings, called by provision_app's lifespan; the reason names the setting, never a value)
+  * always: the reserved-issuer set is not empty. Without it issuer.put would let a developer register (squat)
+    a partner's or Pivota's own issuer.
+  * when SANDBOX_PROVISION_ENABLED is exactly "true": the pinned keys load (every set slot parses, at least one
+    key), the owner secret is set and long enough, and the refused load-balancer digest list parses and is not
+    empty. Dark, the service starts without them (every op answers 404).
+  The per-request checks below stay: a setting that went bad after start still answers 503.
 
 REQUEST ORDER (design 4.1 [C6]; nothing touches the database before step 4)
   0. dark switch (404), then the service's own settings (503);
@@ -132,6 +143,45 @@ def _owner_secret() -> bytes:
     if len(secret.strip()) < MIN_OWNER_SECRET_LENGTH:
         raise Refused("unavailable")
     return secret.strip().encode("utf-8")
+
+
+class StartRefused(RuntimeError):
+    """The provision service's settings cannot serve safely; the lifespan raises it and the service does not
+    start. The message names the setting and the rule, never a value."""
+
+
+RESERVED_ISSUER_SETTINGS = ("AGENT_USER_JWT_ISSUERS", "AGENT_USER_JWT_ISSUER", "AGENT_IDENTITY_RESERVED_ISSUERS",
+                            "MCP_OAUTH_AS_ISSUER")
+
+
+def check_start_settings() -> None:
+    """Refuse to start (:class:`StartRefused`) on settings that would let the service run unsafe. See START in
+    the module docstring."""
+    if not issuers.reserved_issuers():
+        raise StartRefused(
+            "provision_app refuses to start: the reserved-issuer set is empty; set %s as the sandbox web service "
+            "has them (without it issuer.put would accept a platform or partner issuer)"
+            % " / ".join(RESERVED_ISSUER_SETTINGS))
+    if not enabled():
+        return
+    try:
+        keys = _load_keys(tuple(os.environ.get(name, "") for name in PUBLIC_KEY_SETTINGS))
+    except Exception:  # noqa: BLE001 - the reason is the setting, not the parser's text
+        raise StartRefused("provision_app refuses to start: %s holds something that is not an EC P-256 public key "
+                           "PEM" % " or ".join(PUBLIC_KEY_SETTINGS)) from None
+    if not keys:
+        raise StartRefused("provision_app refuses to start: %s is enabled and neither %s holds a key"
+                           % (ENABLED_SETTING, " nor ".join(PUBLIC_KEY_SETTINGS)))
+    if len(os.environ.get(OWNER_SECRET_SETTING, "").strip()) < MIN_OWNER_SECRET_LENGTH:
+        raise StartRefused("provision_app refuses to start: %s is unset or shorter than %d characters"
+                           % (OWNER_SECRET_SETTING, MIN_OWNER_SECRET_LENGTH))
+    try:
+        digests = pinned_fetch.refused_lb_ip_digests()
+    except ValueError as exc:  # its text names the setting and the entry's position only
+        raise StartRefused("provision_app refuses to start: %s" % exc) from None
+    if not digests:
+        raise StartRefused("provision_app refuses to start: %s is enabled and %s is empty (issuer.put could reach "
+                           "production's load balancers)" % (ENABLED_SETTING, pinned_fetch.REFUSED_LB_IP_DIGESTS_ENV))
 
 
 def owner_ref_for(secret: bytes, sub: str) -> str:

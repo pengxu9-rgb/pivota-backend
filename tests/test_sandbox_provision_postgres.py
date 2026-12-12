@@ -584,7 +584,7 @@ async def test_issuer_put_and_delete(env, monkeypatch):
     fetched = []
 
     async def fake_fetch(url, *, refuse_prod_targets):
-        fetched.append(url)
+        fetched.append((url, refuse_prod_targets))
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -593,7 +593,8 @@ async def test_issuer_put_and_delete(env, monkeypatch):
     doc = {"agent_id": aid, "issuer": "https://idp.example", "jwks_uri": "https://idp.example/jwks.json",
            "audience": "my-app", "algs": ["ES256"]}
     out = await env.ok("issuer.put", doc)
-    assert out["result"] == "registered" and fetched == ["https://idp.example/jwks.json"]
+    # The sandbox's fetch is the prod-refusing mode (the prod-reference host rule and the LB digest list).
+    assert out["result"] == "registered" and fetched == [("https://idp.example/jwks.json", True)]
     row = await env.admin.fetchrow("SELECT * FROM agent_identity_issuers WHERE id = $1", out["issuer_id"])
     assert (row["agent_id"], row["status"], row["algs"]) == (aid, "active", ["ES256"])
     assert row["last_jwks_ok_at"] is not None
@@ -867,6 +868,9 @@ async def test_the_lifespan_starts_with_every_main_starter_raising_and_runs_no_d
     guard_calls = []
     monkeypatch.setattr(provision_app, "enforce_sandbox_guard", lambda: guard_calls.append(1) or True)
     monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    # The start check (routes/sandbox_provision.check_start_settings) for an enabled service.
+    monkeypatch.setenv("AGENT_IDENTITY_RESERVED_ISSUERS", "https://sandbox.mcp.pivota.cc")
+    monkeypatch.setenv("SANDBOX_REFUSED_LB_IP_DIGESTS", "ab" * 32)
     P.reset_platform_state()
     await env.svc.disconnect()
     env.svc.statements.clear()
