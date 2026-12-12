@@ -34,13 +34,21 @@ def _private_test_ranges():
     return next(block.subnets(new_prefix=24)), list(block.subnets(new_prefix=20))[1]
 
 
+def _provision_test_range():
+    """A public /32 for PROVISION_ALLOWED_SOURCE_RANGES, computed (an RFC 5737 range is refused there: it is not
+    a routable source, so production's egress can never be one)."""
+    import ipaddress
+    return ipaddress.ip_network(((11 << 24) + (7 << 16) + (7 << 8) + 7, 32))
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _sandbox_local_config(tmp_path_factory):
     """config.sh reads the sandbox's private ranges from an untracked file; tests get a throwaway one
     with generic ranges computed here (the repo carries no private IP literal)."""
     subnet, psa = _private_test_ranges()
     path = tmp_path_factory.mktemp("sbxcfg") / "config.local.sh"
-    path.write_text(f"SUBNET_RANGE={subnet}\nPSA_RANGE_START={psa.network_address}\n")
+    path.write_text(f"SUBNET_RANGE={subnet}\nPSA_RANGE_START={psa.network_address}\n"
+                    f"PROVISION_ALLOWED_SOURCE_RANGES={_provision_test_range()}\n")
     old = os.environ.get("SANDBOX_LOCAL_CONFIG")
     os.environ["SANDBOX_LOCAL_CONFIG"] = str(path)
     yield path
@@ -251,7 +259,7 @@ def test_render_refuses_a_sandbox_project_that_is_not_one(tmp_path, project):
 
 def test_every_listed_secret_is_in_the_inventory_and_the_lists_cover_every_service():
     names = {p.stem for p in (SANDBOX / "secrets").glob("*.list")}
-    assert names == {"web", "worker", "gateway", "agenpaz", "catalog-import", "schema-apply", "ops"}
+    assert names == {"web", "worker", "gateway", "agenpaz", "provision", "catalog-import", "schema-apply", "ops"}
     for p in (SANDBOX / "secrets").glob("*.list"):
         for line in p.read_text().split():
             assert line.split("=", 1)[1] in check_profile.ALLOWED_SECRETS
@@ -797,7 +805,8 @@ def test_lb_rerun_with_the_default_timeout_attaches_the_neg(tmp_path, timeout):
     res, calls = _lb_apply(tmp_path, timeout)
     assert "refusing: sandbox-bes" not in res.stderr
     attached = [c for c in calls if "add-backend" in c]
-    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz"}, calls
+    assert {c[c.index("add-backend") + 1] for c in attached} == {"sandbox-bes-gateway", "sandbox-bes-agenpaz",
+                                                                 "sandbox-bes-provision"}, calls
     assert not [c for c in calls if "delete" in c], calls
 
 
@@ -2205,6 +2214,55 @@ def test_s9_the_bootstrap_mints_it_and_grants_only_the_two_service_accounts(tmp_
     grants = [l for l in (res.stdout + res.stderr).splitlines() if "add-iam-policy-binding" in l and f" {ASSERTION} " in l + " "]
     who = sorted(re.search(r"serviceAccount:(sa-[a-z-]+)@", l).group(1) for l in grants)
     assert who == ["sa-backend", "sa-gateway"], grants
+
+
+# ------------------------------------------------------------------- the purchase request-fingerprint key
+FINGERPRINT_KEY = "PURCHASE_REQUEST_HASH_KEY"
+
+
+def test_the_fingerprint_key_is_mounted_by_the_backend_image_under_the_name_the_code_reads():
+    """CONFIG=apply deploys refuse a secret outside ALLOWED_SECRETS (R8) and the name as plain env (R7): without
+    this mount every partner sandbox purchase is a 503 request_fingerprint_unavailable."""
+    from services.purchase_request_fingerprint import KEY_ENV
+
+    assert KEY_ENV == FINGERPRINT_KEY and FINGERPRINT_KEY in check_profile.ALLOWED_SECRETS
+    holders = {p.stem for p in (SANDBOX / "secrets").glob("*.list")
+               if re.search(rf"^{FINGERPRINT_KEY}={FINGERPRINT_KEY}$", p.read_text(), re.M)}
+    assert holders == {"web", "worker"}
+
+
+@pytest.mark.parametrize("drop_from", ["web", "worker"])
+def test_the_fingerprint_key_dropped_from_the_backend_is_refused(tmp_path, drop_from):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    p = sec_dir / f"{drop_from}.list"
+    p.write_text("\n".join(l for l in p.read_text().splitlines() if not l.startswith(FINGERPRINT_KEY + "=")) + "\n")
+    got = [x for x in _problems(env_dir, sec_dir) if x.startswith("R8")]
+    assert got == [f"R8 {drop_from}.list: must hold exactly {FINGERPRINT_KEY}={FINGERPRINT_KEY} "
+                   "(without it every new purchase key is a 503 request_fingerprint_unavailable)"], got
+
+
+@pytest.mark.parametrize("lst", ["gateway", "agenpaz", "ops", "catalog-import", "schema-apply"])
+def test_no_other_service_holds_the_fingerprint_key(tmp_path, lst):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    with (sec_dir / f"{lst}.list").open("a") as f:
+        f.write(f"{FINGERPRINT_KEY}={FINGERPRINT_KEY}\n")
+    assert any(x.startswith("R8") and "may only be mounted by ['web', 'worker']" in x for x in _problems(env_dir, sec_dir))
+
+
+def test_the_fingerprint_key_as_plain_env_is_refused(tmp_path):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    with (env_dir / "web.yaml").open("a") as f:
+        f.write(f'{FINGERPRINT_KEY}: "not-a-real-key-not-a-real-key-not-a-real-key"\n')
+    assert any(x.startswith("R7") and FINGERPRINT_KEY in x for x in _problems(env_dir, sec_dir))
+
+
+def test_the_bootstrap_mints_the_fingerprint_key(tmp_path):
+    fake = _fake_gcloud(tmp_path)
+    env = {**os.environ, "GCLOUD": str(fake), "HOME": str(tmp_path)}
+    env.pop("APPLY", None)
+    minted = subprocess.run(["bash", "-c", f'. {SANDBOX / "config.sh"}; eval "$(sed -n \'/^minted_secret_names(){{/,/^}}$/p\' {SANDBOX / "bootstrap_sandbox.sh"})"; minted_secret_names'],
+                            env=env, capture_output=True, text=True)
+    assert FINGERPRINT_KEY in minted.stdout.split(), minted.stderr
 
 
 # ------------------------------------------------------------------- R16 = the gateway's boot-check names

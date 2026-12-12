@@ -154,6 +154,27 @@ make the guard refuse to boot:
 - `PUBLIC_API_BASE_URL`: the sandbox gateway host (unset resolves to prod's API host). The URLs
   the backend hands out therefore name the gateway host; see RUNBOOK Q16.
 
+## provision (portal → sandbox provisioning)
+
+[`env/provision.yaml`](env/provision.yaml) is not a staging service; it is written for the backend's
+`provision_app` and the sandbox guard, and `check_profile.py` R18 holds it to this:
+
+| setting | value | why |
+|---|---|---|
+| `PIVOTA_ENV`, `GOOGLE_CLOUD_PROJECT`, `PIVOTA_PLATFORM`, `DEV_MODE` | as web | the guard runs in this app too |
+| guard settings (`REAP_*`, the default-on switches off, `PIVOTA_AGENT_INTERNAL_URL` / `OUTBOUND_WARM_HANDOFF_RESOLVE_URL` empty, `PUBLIC_API_BASE_URL`, `AUDIT_WORKER_ENABLED=false`, `SCHEDULER_JOB_ALLOWLIST=","`) | as web | the guard refuses a process without them, whatever it serves |
+| `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` | `1` / `2` | max 2 instances × 2 = the role's connection limit of 4 |
+| `SANDBOX_PROVISION_ENABLED` | rendered from `config.sh` (`false`) | the dark switch; exactly `true` turns it on |
+| `SANDBOX_PROVISION_PUBLIC_KEY_1` | placeholder `@@UNFILLED_PROVISION_PUBLIC_KEY_1@@` | the portal's EC P-256 public key, a PEM block scalar; renders empty while off, refused while on |
+| `SANDBOX_PROVISION_PUBLIC_KEY_2` | empty | the rotation slot; may stay empty |
+| `SANDBOX_REFUSED_LB_IP_DIGESTS` | placeholder `@@UNFILLED_REFUSED_LB_IP_DIGESTS@@` | 64-hex digests (`services/pinned_fetch.py`); renders empty while off, refused while on |
+| `ISSUING_AGENT_EXCLUDED_AGENT_IDS`, `ISSUING_ASSERTION_VOUCHER_AGENT_IDS` | equal to web's | agents the service must never hand to a developer |
+| `AGENT_IDENTITY_RESERVED_ISSUERS` | the sandbox's two https origins (must include any issuer web reserves) | issuers a developer may not register |
+
+No `A2A_*` setting, as everywhere (R2), so `A2A_RAIL_PILOT_AGENT_IDS` is absent. Secrets come only from
+`secrets/provision.list`: `DATABASE_URL` (its own role's DSN) and `SANDBOX_PROVISION_OWNER_SECRET`; no
+other list may mount them, and no other profile may set a `SANDBOX_PROVISION_*` setting.
+
 ## Dropped: every staging setting not carried over, grouped by reason
 
 Counts are per service. A name in this table is neither set nor mounted in the sandbox; the code

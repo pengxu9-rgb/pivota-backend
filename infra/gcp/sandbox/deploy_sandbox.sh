@@ -4,6 +4,8 @@
 #   GATEWAY_REPO_DIR=<PIVOTA-Agent checkout> infra/gcp/sandbox/deploy_sandbox.sh sandbox-r3            # dry run
 #   GATEWAY_REPO_DIR=<PIVOTA-Agent checkout> APPLY=1 infra/gcp/sandbox/deploy_sandbox.sh sandbox-r3    # controller + owner go
 #   SERVICES="gateway" ...   deploy a subset (default: web worker gateway agenpaz, in that order)
+#   SERVICES="provision" ... the portal provisioning service (backend image, its own command, account and
+#                            secrets). Never in the default: it is deployed explicitly (RUNBOOK "Provision").
 #
 # WHAT A RELEASE IS. An ANNOTATED tag `sandbox-rN`, with the SAME name, in BOTH repositories:
 #   pivota-backend  -> the backend commit (image pivota-shared/pivota/backend:<sha>; web + worker)
@@ -206,7 +208,8 @@ done
 WEB_URL="https://web-$PN.$REGION.run.app"
 RENDER=$(mktemp -d); trap 'rm -rf "$RENDER"' EXIT
 python3 "$HERE_SANDBOX/check_profile.py" --render "$RENDER" --web-url "$WEB_URL" \
-  --gateway-host "$GATEWAY_HOST" --agenpaz-host "$AGENPAZ_HOST" --sandbox-project "$SANDBOX_PROJECT"
+  --gateway-host "$GATEWAY_HOST" --agenpaz-host "$AGENPAZ_HOST" --sandbox-project "$SANDBOX_PROJECT" \
+  --provision-enabled "$SANDBOX_PROVISION_ENABLED"
 
 # ------------------------------------------------------------------- 5. per-service shape
 # svc        image          sa           ingress                              public min max cpu mem  conc throttle
@@ -216,6 +219,7 @@ shape(){
     worker)  echo "$BACKEND_PIN $SA_WORKER  internal                          0 1 1 1 1Gi 10 no" ;;
     gateway) echo "$GATEWAY_PIN $SA_GATEWAY internal-and-cloud-load-balancing 1 0 2 1 2Gi 40 no" ;;
     agenpaz) echo "$GATEWAY_PIN $SA_AGENPAZ internal-and-cloud-load-balancing 1 0 2 1 1Gi 40 yes" ;;
+    provision) echo "$BACKEND_PIN $SA_PROVISION internal-and-cloud-load-balancing 1 1 2 1 512Mi 40 yes" ;;
     *) echo "unknown service $1" >&2; exit 2 ;;
   esac
 }
@@ -225,25 +229,49 @@ shape(){
 # completes checkouts only by being polled. gateway and agenpaz scale to zero (cold starts accepted).
 # web is invokable by allUsers but ingress=internal, as on staging: the gateway calls the
 # introspect route without an ID token (infra/gcp/deploy_backend.sh). Only the VPC can reach it.
+# provision: allUsers invoker, ingress internal + the LB, where only /_provision/* reaches it and Cloud Armor
+# lets only production's egress address through (setup_sandbox_lb.sh). One instance always (min 1), so the
+# portal's first call never waits on a cold start; max 2 caps what junk traffic can cost. Its requests are
+# answered within the request (no work after the response), so its CPU is throttled outside requests.
+
+# The command each service runs, when it is not the image's own CMD (`uvicorn main:app`). provision runs
+# provision_app (its own small app, none of main's start-up) on Cloud Run's PORT, as the image's CMD does.
+# gcloud splits --args on commas; `^|^` makes `|` the delimiter, so the shell line reaches `sh -c` whole.
+# shellcheck disable=SC2016  # ${PORT} is expanded by the container's sh, never here
+command_args(){
+  case "$1" in
+    provision) printf '%s\n' --command=sh '--args=^|^-c|exec uvicorn provision_app:app --host 0.0.0.0 --port "${PORT:-8080}"' ;;
+  esac
+}
+# The in-VPC health probe's path, and whether its body must be JSON {"ok": true}.
+health_path(){ case "$1" in provision) echo /_provision/v1/healthz ;; *) echo /health ;; esac; }
+health_body(){ case "$1" in provision) echo json-ok ;; *) echo status-only ;; esac; }
 
 ROLLBACK_DIR="${SANDBOX_ROLLBACK_DIR:-$HOME/.pivota-sandbox-deploys/$SANDBOX_PROJECT}"; ROLLBACK_FILE="$ROLLBACK_DIR/$(date -u +%Y%m%dT%H%M%SZ)-$REL.rollback"
 [ "$APPLY" = 1 ] && { mkdir -p "$ROLLBACK_DIR"; : > "$ROLLBACK_FILE"; }
 
-probe_in_vpc(){ # url audience -> 0 when the app answers 200, from inside the sandbox VPC
+probe_in_vpc(){ # url audience [json-ok] -> 0 when the app answers 200 (and, with json-ok, a JSON body whose
+  # "ok" is true), from inside the sandbox VPC
   # The token's audience must be the SERVICE url even when the tag url is called (a tag-url
   # audience is refused 401; measured on staging, infra/gcp/deploy_backend.sh). Public services
   # ignore the header; the private worker needs it (sa-worker holds run.invoker on it).
-  local url="$1" aud="$2"
-  local py='import sys,urllib.request
+  local url="$1" aud="$2" body="${3:-status-only}"
+  local py='import json,sys,urllib.request
 t=urllib.request.urlopen(urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience="+sys.argv[2],headers={"Metadata-Flavor":"Google"}),timeout=10).read().decode()
 r=urllib.request.urlopen(urllib.request.Request(sys.argv[1],headers={"Authorization":"Bearer "+t}),timeout=30)
-sys.exit(0 if r.status==200 else 1)'
+ok=r.status==200
+if sys.argv[3]=="json-ok":
+    try:
+        ok=ok and json.loads(r.read(65536)).get("ok") is True
+    except Exception:
+        ok=False
+sys.exit(0 if ok else 1)'
   # This function is called as `probe_in_vpc ... || {...}`, which turns set -e OFF inside it. Every
   # step therefore returns on its own failure: a failed `jobs deploy` must never fall through to
   # `jobs execute` of the PREVIOUS job definition (another URL) and report that one's success.
   run g run jobs deploy sandbox-probe --region "$REGION" --image "$BACKEND_PIN" \
     --service-account "$SA_WORKER" --network "$VPC" --subnet "$SUBNET" --vpc-egress all-traffic \
-    --max-retries 0 --task-timeout 120s --command python --args="^|^-c|$py|$url|$aud" --quiet >/dev/null \
+    --max-retries 0 --task-timeout 120s --command python --args="^|^-c|$py|$url|$aud|$body" --quiet >/dev/null \
     || { echo "probe job deploy failed" >&2; return 1; }
   run g run jobs execute sandbox-probe --region "$REGION" --wait --quiet >/dev/null \
     || { echo "probe job execution failed" >&2; return 1; }
@@ -265,6 +293,9 @@ deploy_one(){
   # sa-sandbox-ops exists for two one-off jobs (RUNBOOK 10b, 14a) and holds the gateway's key; no
   # long-lived service may ever run as it.
   [ "$sa" != "$SA_OPS" ] || { echo "refusing: $svc would run as $SA_OPS (one-off jobs only)" >&2; exit 2; }
+  # The provision account reads the provision role's DSN and the owner secret; it runs provision and nothing else.
+  { [ "$svc" = provision ] && [ "$sa" = "$SA_PROVISION" ]; } || { [ "$svc" != provision ] && [ "$sa" != "$SA_PROVISION" ]; } \
+    || { echo "refusing: $svc would run as $sa (provision runs as $SA_PROVISION, and only provision does)" >&2; exit 2; }
   local envf="$RENDER/$svc.yaml" secrets tag="c-${BACKEND_SHA:0:12}" prev=""
   [ "$svc" = gateway ] || [ "$svc" = agenpaz ] && tag="c-${GATEWAY_SHA:0:12}"
   local sha="$BACKEND_SHA"; { [ "$svc" = gateway ] || [ "$svc" = agenpaz ]; } && sha="$GATEWAY_SHA"
@@ -282,7 +313,10 @@ deploy_one(){
   fi
   local auth=--no-allow-unauthenticated; [ "$public" = 1 ] && auth=--allow-unauthenticated
   local cpu_flag=--no-cpu-throttling; [ "$throttle" = yes ] && cpu_flag=--cpu-throttling
+  local cmd=() line
+  while IFS= read -r line; do [ -n "$line" ] && cmd+=("$line"); done < <(command_args "$svc")
   run g run deploy "$svc" --region "$REGION" --image "$image" --service-account "$sa" \
+    ${cmd[@]+"${cmd[@]}"} \
     --env-vars-file "$envf" --set-secrets "$secrets" \
     --network "$VPC" --subnet "$SUBNET" --vpc-egress all-traffic --ingress "$ingress" "$auth" \
     --min-instances "$min" --max-instances "$max" --cpu "$cpu" --memory "$mem" --concurrency "$conc" \
@@ -312,9 +346,10 @@ print("ok" if ok else "PIVOTA_ENV=%r GOOGLE_CLOUD_PROJECT=%r" % (env.get("PIVOTA
   if [ "$svc" != agenpaz ]; then
     # agenpaz answers only on its exclusive host, so its run.app URL cannot prove anything; it is
     # checked through the LB with --resolve in RUNBOOK.md step 8.
-    local url="https://$svc-$PN.$REGION.run.app/health"
-    [ -n "$prev" ] && url="https://$tag---$svc-$PN.$REGION.run.app/health"
-    probe_in_vpc "$url" "https://$svc-$PN.$REGION.run.app" || { echo "$svc candidate $rev failed /health from inside the VPC; $prev keeps serving" >&2; exit 1; }
+    local hp; hp=$(health_path "$svc")
+    local url="https://$svc-$PN.$REGION.run.app$hp"
+    [ -n "$prev" ] && url="https://$tag---$svc-$PN.$REGION.run.app$hp"
+    probe_in_vpc "$url" "https://$svc-$PN.$REGION.run.app" "$(health_body "$svc")" || { echo "$svc candidate $rev failed $hp from inside the VPC; $prev keeps serving" >&2; exit 1; }
     echo "  $rev healthy (in-VPC probe)"
   fi
   if [ -n "$prev" ]; then

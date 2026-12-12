@@ -63,7 +63,7 @@ async def _rows():
 
 async def test_on_by_default_with_nothing_set():
     old = await _opened(100)
-    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 1, "batches": 1}
+    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 1, "batches": 1, "request_hashes": "off"}
     assert (await _rows())[old]["buyer_email"] is None
 
 
@@ -84,7 +84,7 @@ async def test_purges_with_the_rail_dials_and_client_off(monkeypatch, value):
     waiting = await _opened(80, state="needs_payment_method")
     young = await _opened(70)
     result = await job.run_a2a_rail_contact_purge()
-    assert result == {"contact_purged": 2, "batches": 1}
+    assert result == {"contact_purged": 2, "batches": 1, "request_hashes": "off"}
     rows = await _rows()
     for pid, state in ((paying, "paying"), (waiting, "needs_payment_method")):
         assert rows[pid]["state"] == state, "the purge never moves the state"
@@ -104,10 +104,10 @@ async def test_a_backlog_is_bounded_per_run_and_finishes_over_runs(monkeypatch):
     monkeypatch.setattr(job, "MAX_BATCHES", 2)
     for _ in range(5):
         await _opened(90)
-    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 4, "batches": 2, "more": True}
-    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 1, "batches": 1}
+    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 4, "batches": 2, "more": True, "request_hashes": "off"}
+    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 1, "batches": 1, "request_hashes": "off"}
     assert all(r["buyer_email"] is None for r in (await _rows()).values())
-    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 0, "batches": 1}
+    assert await job.run_a2a_rail_contact_purge() == {"contact_purged": 0, "batches": 1, "request_hashes": "off"}
 
 
 async def test_every_finished_run_stamps_the_heartbeat_and_prints_counts_only():
@@ -121,8 +121,8 @@ async def test_every_finished_run_stamps_the_heartbeat_and_prints_counts_only():
         await job.run_a2a_rail_contact_purge()  # an idle run is a heartbeat too
     lines = [line for line in pivota_lines(out) if job.SUMMARY_PREFIX in line]
     assert len(lines) == 2, pivota_lines(out)
-    assert lines[0].endswith('a2a_rail_contact_purge: {"batches":1,"contact_purged":1}')
-    assert lines[1].endswith('a2a_rail_contact_purge: {"batches":1,"contact_purged":0}')
+    assert lines[0].endswith('a2a_rail_contact_purge: {"batches":1,"contact_purged":1,"request_hashes":"off"}')
+    assert lines[1].endswith('a2a_rail_contact_purge: {"batches":1,"contact_purged":0,"request_hashes":"off"}')
     for secret in (EMAIL, STREET, pid):
         assert all(secret not in line for line in pivota_lines(out))
     assert await ledger.contact_purge_is_alive() is True
@@ -166,7 +166,7 @@ async def test_a_failed_heartbeat_write_prints_no_summary(monkeypatch):
     monkeypatch.setattr(ledger, "record_contact_purge_heartbeat", broken)
     with root_as_in_prod(), capture_pivota_stdout() as out:
         result = await job.run_a2a_rail_contact_purge()
-    assert result == {"contact_purged": 0, "batches": 1, "heartbeat": "failed"}
+    assert result == {"contact_purged": 0, "batches": 1, "request_hashes": "off", "heartbeat": "failed"}
     assert not [l for l in pivota_lines(out) if job.SUMMARY_PREFIX in l], "no stamp, no alert heartbeat"
 
 
