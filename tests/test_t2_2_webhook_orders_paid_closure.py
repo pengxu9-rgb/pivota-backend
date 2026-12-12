@@ -302,8 +302,8 @@ async def test_receipt_projection_only_for_verified_shopify_payload(monkeypatch,
         pass
 
     monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_ENABLED", "1")
-    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", "merch_test=teststore.myshopify.com")
-    stores = [{"platform": "shopify", "domain": "teststore.myshopify.com",
+    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", "merch_test=example-a.myshopify.com")
+    stores = [{"platform": "shopify", "domain": "example-a.myshopify.com",
                "api_credentials": {"webhook_secret": "receipt-fixture"}}]
     _install_common_stubs(monkeypatch, stores=stores, close_spy=close_spy, log_spy=log_spy)
     payload = _paid_payload([{"name": "pivota_click_id", "value": "clk_live1"}])
@@ -311,7 +311,7 @@ async def test_receipt_projection_only_for_verified_shopify_payload(monkeypatch,
     await wr.handle_shopify_webhook(
         merchant_id="merch_test", request=_FakeRequest(payload), background_tasks=BackgroundTasks(),
         x_shopify_hmac_sha256=signature if signed else "unverified",
-        x_shopify_topic="orders/paid", x_shopify_shop_domain="teststore.myshopify.com",
+        x_shopify_topic="orders/paid", x_shopify_shop_domain="example-a.myshopify.com",
     )
     assert len(calls) == 1
     assert calls[0].get("shopify_receipt_source") == ("webhook" if signed else None)

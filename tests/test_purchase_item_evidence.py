@@ -12,6 +12,8 @@ from tests.test_t2_2b_read_orders_poller import (
 )
 
 SHOP = CREDS["shop_domain"]
+#: Another shop. Fake, but it must still be a *.myshopify.com admin host: the allowlist accepts only those.
+OTHER_SHOP = "example-b.myshopify.com"
 SELLER = "m_item_123"
 URL = "https://store.example/cart/40000000000001:2?attributes[pivota_click_id]=clk_known&country=US"
 CONTEXT = {"seller_ref": SELLER, "rail": "a2a", "product_key": "opaque-key", "item_source": "cart_link"}
@@ -63,7 +65,7 @@ async def test_actual_close_and_replay(monkeypatch, source):
     if source == "disabled":
         monkeypatch.delenv("PURCHASE_ITEM_EVIDENCE_ENABLED")
     if source == "wrong_store":
-        monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", SELLER + "=other.myshopify.com")
+        monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", SELLER + "=" + OTHER_SHOP)
     if source in ("webhook", "self", "partner"):
         await svc.close_external_order_conversion(
             merchant_id=SELLER, click_id="clk_known", gross_amount_cents=4999, currency="USD",
@@ -180,11 +182,6 @@ def test_live_selection_product_identity(product, matched):
 def _projected(order, **kwargs):
     return project(**dict(dict(source="webhook", merchant_id=SELLER, shop=SHOP, click=click(), order=order,
                                external_id="7001", gross=4999, currency="USD"), **kwargs))
-
-
-#: A second shop for the same seller. Fake, but it must still be a *.myshopify.com admin host: the allowlist
-#: accepts only those.
-OTHER_SHOP = "example-b.myshopify.com"
 
 
 @pytest.mark.parametrize("stores", [f"{SELLER}={SHOP},{SELLER}={OTHER_SHOP}", f"{SELLER}={OTHER_SHOP},{SELLER}={SHOP}"])
