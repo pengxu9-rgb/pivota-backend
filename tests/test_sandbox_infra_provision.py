@@ -93,10 +93,35 @@ def _digests(n: int = 2) -> str:
     return ",".join(secrets.token_hex(32) for _ in range(n))
 
 
+def _unfilled(text: str) -> str:
+    """The committed provision.yaml as it shipped before rollout step 5: slot 1's PEM block and the digest list put
+    back as their placeholders. The placeholder rules (R11/R18) are tested on this, so they stay covered after the
+    committed profile filled them."""
+    out, lines, i = [], text.split("\n"), 0
+    while i < len(lines):
+        line = lines[i]
+        if line == "SANDBOX_PROVISION_PUBLIC_KEY_1: |":
+            out.append('SANDBOX_PROVISION_PUBLIC_KEY_1: "@@UNFILLED_PROVISION_PUBLIC_KEY_1@@"')
+            i += 1
+            while i < len(lines) and lines[i].startswith("  "):
+                i += 1
+            continue
+        if line.startswith("SANDBOX_REFUSED_LB_IP_DIGESTS:"):
+            line = 'SANDBOX_REFUSED_LB_IP_DIGESTS: "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@"'
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
 def _copy_tree(tmp_path: Path) -> tuple[Path, Path]:
+    """A copy of env/ and secrets/ with provision.yaml unfilled (see :func:`_unfilled`)."""
     env_dir, sec_dir = tmp_path / "env", tmp_path / "secrets"
     shutil.copytree(SANDBOX / "env", env_dir)
     shutil.copytree(SANDBOX / "secrets", sec_dir)
+    prov = env_dir / "provision.yaml"
+    unfilled = _unfilled(prov.read_text())
+    assert "@@UNFILLED_PROVISION_PUBLIC_KEY_1@@" in unfilled and "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@" in unfilled
+    prov.write_text(unfilled)
     return env_dir, sec_dir
 
 
@@ -132,9 +157,28 @@ def _r18(env_dir: Path, sec_dir: Path) -> list[str]:
 
 # ------------------------------------------------------------------- the profile and its render
 
-def test_the_committed_provision_profile_passes_and_renders_dark(tmp_path, capsys):
+def test_the_committed_provision_profile_is_on_with_one_pinned_key_and_the_digests(tmp_path, capsys):
+    """Rollout step 5: config.sh turns the switch on, and the committed profile carries production's one KMS public
+    key (slot 1, slot 2 empty) and the refused load-balancer digests. It renders the way deploy_sandbox.sh renders
+    it (the switch from config.sh) and passes."""
     assert check_profile.check_all(SANDBOX / "env", SANDBOX / "secrets") == []
-    rc, out = _render(tmp_path)
+    text = (SANDBOX / "env" / "provision.yaml").read_text()
+    assert "@@UNFILLED_" not in "\n".join(l for l in text.splitlines() if not l.startswith("#"))
+    rc, out = _render(tmp_path, enabled="true")
+    assert rc == 0, capsys.readouterr().out
+    env = yaml.safe_load((out / "provision.yaml").read_text())
+    assert env["SANDBOX_PROVISION_ENABLED"] == "true"
+    assert len(contract.load_public_keys([env["SANDBOX_PROVISION_PUBLIC_KEY_1"], env["SANDBOX_PROVISION_PUBLIC_KEY_2"]])) == 1
+    assert env["SANDBOX_PROVISION_PUBLIC_KEY_2"] == ""
+    digests = env["SANDBOX_REFUSED_LB_IP_DIGESTS"].split(",")
+    assert len(digests) == len(set(digests)) >= 1 and all(re.fullmatch(r"[0-9a-f]{64}", d) for d in digests)
+    assert G.sandbox_violations(_guard_env(env)) == []
+
+
+def test_the_profile_before_step_5_renders_dark(tmp_path, capsys):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    assert check_profile.check_all(env_dir, sec_dir) == []
+    rc, out = _render(tmp_path, env_dir, sec_dir)
     assert rc == 0, capsys.readouterr()
     env = yaml.safe_load((out / "provision.yaml").read_text())
     assert env["SANDBOX_PROVISION_ENABLED"] == "false"
@@ -147,10 +191,12 @@ def test_the_committed_provision_profile_passes_and_renders_dark(tmp_path, capsy
     assert env["AGENT_IDENTITY_RESERVED_ISSUERS"] == f"https://{GW_HOST},https://{AP_HOST}"
 
 
-def test_the_switch_is_rendered_from_config_and_cannot_be_overridden_by_the_environment():
+@pytest.mark.parametrize("override", ["false", "true", ""])
+def test_the_switch_is_rendered_from_config_and_cannot_be_overridden_by_the_environment(override):
+    # on since rollout step 5; the environment cannot change what the release tag's config.sh says
     res = subprocess.run(["bash", "-c", f". {SANDBOX / 'config.sh'} && echo \"$SANDBOX_PROVISION_ENABLED\""],
-                         env={**os.environ, "SANDBOX_PROVISION_ENABLED": "true"}, capture_output=True, text=True)
-    assert res.returncode == 0 and res.stdout.strip() == "false", res.stderr
+                         env={**os.environ, "SANDBOX_PROVISION_ENABLED": override}, capture_output=True, text=True)
+    assert res.returncode == 0 and res.stdout.strip() == "true", res.stderr
     deploy = (SANDBOX / "deploy_sandbox.sh").read_text()
     assert '--provision-enabled "$SANDBOX_PROVISION_ENABLED"' in deploy
     tmpl = check_profile.parse_profile(SANDBOX / "env" / "provision.yaml", [])
@@ -158,7 +204,8 @@ def test_the_switch_is_rendered_from_config_and_cannot_be_overridden_by_the_envi
 
 
 def test_switch_on_with_the_placeholders_unfilled_refuses_the_deploy(tmp_path, capsys):
-    rc, _ = _render(tmp_path, enabled="true")
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    rc, _ = _render(tmp_path, env_dir, sec_dir, enabled="true")
     out = capsys.readouterr().out
     assert rc == 1
     for key, token in (("SANDBOX_PROVISION_PUBLIC_KEY_1", "UNFILLED_PROVISION_PUBLIC_KEY_1"),
@@ -418,7 +465,7 @@ def test_provision_deploys_with_its_own_shape_command_account_and_secrets(tmp_pa
     assert pargs[-2] == f"https://provision-{PN}.us-west1.run.app" and pargs[-1] == "json-ok"
     envs = [json.loads(l) for l in (tmp_path / "envfiles.jsonl").read_text().splitlines()]
     (svc, text), = envs
-    assert svc == "provision" and 'SANDBOX_PROVISION_ENABLED: "false"' in text
+    assert svc == "provision" and 'SANDBOX_PROVISION_ENABLED: "true"' in text      # config.sh, since step 5
     assert 'PIVOTA_SERVICE_NAME: "provision"' in text
 
 
@@ -1160,7 +1207,8 @@ def test_the_runbook_orders_the_provision_rollout():
              "infra/gcp/sandbox/verify_sandbox.sh run"]
     at = [sec.index(o) for o in order]
     assert at == sorted(at), order
+    prov = (SANDBOX / "env" / "provision.yaml").read_text()
     for name in ("@@UNFILLED_PROVISION_PUBLIC_KEY_1@@", "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@"):
-        assert name in (SANDBOX / "ENV_PROFILE.md").read_text()
-        assert name in (SANDBOX / "env" / "provision.yaml").read_text()
+        assert name in (SANDBOX / "ENV_PROFILE.md").read_text()            # the doc still names the old placeholders
+        assert name not in prov                                            # filled at rollout step 5
     assert "-v part=grants" in sec and "SBX_PROVISION_ROLE_VERIFIER" in sec

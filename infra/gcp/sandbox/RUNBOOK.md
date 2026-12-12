@@ -994,8 +994,10 @@ The production portal signs short-lived requests to `provision`, which makes san
 keys and buyer-token issuers for portal developers. It runs the backend image (`uvicorn provision_app:app`),
 as `sa-sandbox-provision`, with its own database role `sandbox_provision` and two secrets, and is reachable
 only through the sandbox LB at `https://$GATEWAY_HOST/_provision/*`, where Cloud Armor allows production's
-egress address alone (403 for every other source). It ships **dark**: `SANDBOX_PROVISION_ENABLED` is
-`false` in `config.sh` (not overridable from the environment), and every op then answers disabled.
+egress address alone (403 for every other source). It shipped **dark** (rollout step 4), and is **on** since
+rollout step 5: `SANDBOX_PROVISION_ENABLED` is `true` in `config.sh` (not overridable from the environment), with
+production's public key and the refused digests filled in `env/provision.yaml`. To go dark again, set it to
+`false` in a reviewed commit and cut a new tag; every op then answers disabled.
 
 | piece | where |
 |---|---|
@@ -1036,7 +1038,7 @@ switch stays `false`: `SANDBOX_PROVISION_PUBLIC_KEY_1` (the portal's signing key
 PEM, as a block scalar indented two spaces) and `SANDBOX_REFUSED_LB_IP_DIGESTS` (comma-separated 64-hex
 digests, `services/pinned_fetch.py`). While a placeholder is left, the dark profile renders it empty, and
 `check_profile.py` refuses any deploy with the switch `true`. Turning it on is a later `config.sh`
-commit and its own go. Cut `sandbox-rN` (step 9).
+commit and its own go (done at rollout step 5, in one commit with the key and the digests). Cut `sandbox-rN` (step 9).
 
 **P4. Deploy it alone.** `SERVICES=provision infra/gcp/sandbox/deploy_sandbox.sh sandbox-rN` (dry run,
 then `APPLY=1`). The default `SERVICES` never includes it. The deploy refuses unless both secrets hold a
