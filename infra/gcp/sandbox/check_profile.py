@@ -225,6 +225,9 @@ ALLOWED_SECRETS = {
     # the provision service (R18): its own DB role's DSN (sql/provision_role.sql), and the owner_ref HMAC key.
     # Both are created EMPTY by the bootstrap; the ops kit's job makes the values and adds them.
     "SANDBOX_PROVISION_DATABASE_URL", "SANDBOX_PROVISION_OWNER_SECRET",
+    # the purchase door's request-fingerprint HMAC key (services/purchase_request_fingerprint.py): without it
+    # every new purchase key is refused 503 request_fingerprint_unavailable. Minted in the sandbox.
+    "PURCHASE_REQUEST_HASH_KEY",
 }
 # Not a mount (no service reads it), but it lives in the project: the Cloud SQL user's password.
 PROJECT_ONLY_SECRETS = {"pivota-db-password"}
@@ -387,14 +390,20 @@ SECRET_ONLY_IN = {"PIVOTA_API_KEY": {"gateway", "ops"}, "DATABASE_URL_NOVERIFY":
                   # sign nor verify it, so they do not hold it
                   "ISSUING_AGENT_ASSERTION_SECRET": {"web", "gateway"},
                   # R18: only the provision service reads them
-                  "SANDBOX_PROVISION_DATABASE_URL": {"provision"}, "SANDBOX_PROVISION_OWNER_SECRET": {"provision"}}
+                  "SANDBOX_PROVISION_DATABASE_URL": {"provision"}, "SANDBOX_PROVISION_OWNER_SECRET": {"provision"},
+                  # the request-fingerprint key: the backend image only (web serves the purchase door; the
+                  # worker boots the same app and reports the key at startup). Gateway and agenpaz never hash.
+                  "PURCHASE_REQUEST_HASH_KEY": {"web", "worker"}}
 # R8, the other direction: a secret that only works as a PAIR must be mounted by every member, AND
 # under the one env name the code reads, or the feature silently degrades (S9: with the key on one
 # side only, or under another name, or with that name fed by another secret, every assertion fails
 # to verify and partners are never credited, with no error anywhere; review).
 #   secret -> (the env name it must land in, the services that must mount it)
 # Everywhere: the secret is mounted ONLY under that env name, and that env name is fed ONLY by it.
-SECRET_REQUIRED_IN = {"ISSUING_AGENT_ASSERTION_SECRET": ("ISSUING_AGENT_ASSERTION_SECRET", {"web", "gateway"})}
+SECRET_REQUIRED_IN = {"ISSUING_AGENT_ASSERTION_SECRET": ("ISSUING_AGENT_ASSERTION_SECRET", {"web", "gateway"}),
+                      "PURCHASE_REQUEST_HASH_KEY": ("PURCHASE_REQUEST_HASH_KEY", {"web", "worker"})}
+#: Why a SECRET_REQUIRED_IN secret is required, when it is not a pair ("works only together").
+SECRET_REQUIRED_WHY = {"PURCHASE_REQUEST_HASH_KEY": "without it every new purchase key is a 503 request_fingerprint_unavailable"}
 
 
 def parse_secrets(path: Path, problems: list[str]) -> dict[str, str]:
@@ -644,7 +653,8 @@ def check_all(env_dir: Path, secrets_dir: Path, *, rendered: bool = False,
     for sec, (env_pin, need) in SECRET_REQUIRED_IN.items():
         for svc in sorted(need):
             if all_mounts.get(svc, {}).get(env_pin) != sec:
-                problems.append(f"R8 {svc}.list: must hold exactly {env_pin}={sec} (it works only on {sorted(need)} together)")
+                why = SECRET_REQUIRED_WHY.get(sec) or f"it works only on {sorted(need)} together"
+                problems.append(f"R8 {svc}.list: must hold exactly {env_pin}={sec} ({why})")
         for svc, mounts in all_mounts.items():
             for env_name, mounted in mounts.items():
                 if mounted == sec and env_name != env_pin:

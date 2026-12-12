@@ -2216,6 +2216,55 @@ def test_s9_the_bootstrap_mints_it_and_grants_only_the_two_service_accounts(tmp_
     assert who == ["sa-backend", "sa-gateway"], grants
 
 
+# ------------------------------------------------------------------- the purchase request-fingerprint key
+FINGERPRINT_KEY = "PURCHASE_REQUEST_HASH_KEY"
+
+
+def test_the_fingerprint_key_is_mounted_by_the_backend_image_under_the_name_the_code_reads():
+    """CONFIG=apply deploys refuse a secret outside ALLOWED_SECRETS (R8) and the name as plain env (R7): without
+    this mount every partner sandbox purchase is a 503 request_fingerprint_unavailable."""
+    from services.purchase_request_fingerprint import KEY_ENV
+
+    assert KEY_ENV == FINGERPRINT_KEY and FINGERPRINT_KEY in check_profile.ALLOWED_SECRETS
+    holders = {p.stem for p in (SANDBOX / "secrets").glob("*.list")
+               if re.search(rf"^{FINGERPRINT_KEY}={FINGERPRINT_KEY}$", p.read_text(), re.M)}
+    assert holders == {"web", "worker"}
+
+
+@pytest.mark.parametrize("drop_from", ["web", "worker"])
+def test_the_fingerprint_key_dropped_from_the_backend_is_refused(tmp_path, drop_from):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    p = sec_dir / f"{drop_from}.list"
+    p.write_text("\n".join(l for l in p.read_text().splitlines() if not l.startswith(FINGERPRINT_KEY + "=")) + "\n")
+    got = [x for x in _problems(env_dir, sec_dir) if x.startswith("R8")]
+    assert got == [f"R8 {drop_from}.list: must hold exactly {FINGERPRINT_KEY}={FINGERPRINT_KEY} "
+                   "(without it every new purchase key is a 503 request_fingerprint_unavailable)"], got
+
+
+@pytest.mark.parametrize("lst", ["gateway", "agenpaz", "ops", "catalog-import", "schema-apply"])
+def test_no_other_service_holds_the_fingerprint_key(tmp_path, lst):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    with (sec_dir / f"{lst}.list").open("a") as f:
+        f.write(f"{FINGERPRINT_KEY}={FINGERPRINT_KEY}\n")
+    assert any(x.startswith("R8") and "may only be mounted by ['web', 'worker']" in x for x in _problems(env_dir, sec_dir))
+
+
+def test_the_fingerprint_key_as_plain_env_is_refused(tmp_path):
+    env_dir, sec_dir = _copy_tree(tmp_path)
+    with (env_dir / "web.yaml").open("a") as f:
+        f.write(f'{FINGERPRINT_KEY}: "not-a-real-key-not-a-real-key-not-a-real-key"\n')
+    assert any(x.startswith("R7") and FINGERPRINT_KEY in x for x in _problems(env_dir, sec_dir))
+
+
+def test_the_bootstrap_mints_the_fingerprint_key(tmp_path):
+    fake = _fake_gcloud(tmp_path)
+    env = {**os.environ, "GCLOUD": str(fake), "HOME": str(tmp_path)}
+    env.pop("APPLY", None)
+    minted = subprocess.run(["bash", "-c", f'. {SANDBOX / "config.sh"}; eval "$(sed -n \'/^minted_secret_names(){{/,/^}}$/p\' {SANDBOX / "bootstrap_sandbox.sh"})"; minted_secret_names'],
+                            env=env, capture_output=True, text=True)
+    assert FINGERPRINT_KEY in minted.stdout.split(), minted.stderr
+
+
 # ------------------------------------------------------------------- R16 = the gateway's boot-check names
 def _gateway_regex_literal(src: str, const: str) -> str:
     m = re.search(rf"^const {const} = /(.*)/;$", src, re.M)

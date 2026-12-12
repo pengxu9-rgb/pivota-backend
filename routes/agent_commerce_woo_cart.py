@@ -26,6 +26,9 @@ WHAT THE LOAD PROVES, IN ORDER (every refusal is a `PurchaseRefused` with an exi
      store id the buyer selected (`selected_product_id`, the request's `variant_id`), and never on the
      product's `::canonical` placeholder, whose offer is a product-level price nobody vouched for on one
      variation. A SIMPLE product is the only thing its page sells, so it needs no selection.
+     ONE PRODUCT, ONE TYPE (review of 3d7a6014, L1): when the product's fresh ELIGIBLE proofs (any sku,
+     before any selection) disagree on `product_type` -- a simple proof and a variation proof -- the store
+     changed the product under us and nothing is bought (`row_variant_ambiguous`), whatever was selected.
   4. The proof's sku is a live catalog sku, and OUR offers on it (this seller, the market's currency, the
      seed-currency rule) all carry ONE price, equal to the price the store's Store API showed. A store
      price we have not seen is not a price we vouch for.
@@ -110,6 +113,15 @@ def _checked_at(value: Any) -> Optional[datetime]:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def fresh_eligible(proof: Mapping[str, Any], *, merchant_host: str, now: datetime) -> bool:
+    """An ELIGIBLE proof of this storefront inside the freshness window: what counts for rule 3's one-type check,
+    before any selection or evidence check."""
+    checked = _checked_at(proof.get("checked_at"))
+    return (proof.get("verdict") == woo_proofs.VERDICT_ELIGIBLE
+            and _same_storefront_host(merchant_host, proof.get("shop_host"))
+            and checked is not None and now - PROOF_MAX_AGE <= checked <= now + PROOF_CLOCK_SKEW)
+
+
 def proof_usable(proof: Mapping[str, Any], *, merchant_host: str, currency: str, now: datetime,
                  product_key: str, variant_key: Optional[str] = None,
                  selected_product_id: Optional[str] = None) -> bool:
@@ -191,6 +203,8 @@ async def load_woo_cart_link_item(
     proofs = await woo_proofs.fetch_proofs(product_key)
     if len(proofs) > woo_proofs.MAX_PROOFS_PER_PRODUCT:
         raise svc.PurchaseRefused("row_variant_ambiguous", "too many proofs for one product")
+    if len({p.get("product_type") for p in proofs if fresh_eligible(p, merchant_host=merchant_host, now=now)}) > 1:
+        raise svc.PurchaseRefused("row_variant_ambiguous", "the store's fresh proofs disagree on the product's type")
     usable = [p for p in proofs if proof_usable(
         p, merchant_host=merchant_host, currency=currency, now=now, product_key=product_key,
         variant_key=variant_key, selected_product_id=selected_product_id)]
