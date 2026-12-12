@@ -43,6 +43,7 @@ rollback, then report. Steps marked **PROD** change something in `pivota-prod`.
 | Cloud SQL | `sandbox-pg`, POSTGRES_17, `db-g1-small`, zonal, 20 GB SSD | private IP only, 7 backups, no PITR, deletion protection |
 | Redis | none in v0 | the replay guard falls back in-process (ENV_PROFILE.md) |
 | Cloud Run | `web`, `worker`, `gateway`, `agenpaz` | images pinned by digest from `pivota-shared` |
+| Cloud Run (provisioning) | `provision`, behind `/_provision/*` and Cloud Armor `sandbox-provision-allow` | deployed on its own; see "Provision service" below |
 | service accounts | `sa-backend`, `sa-worker`, `sa-gateway`, `sa-agenpaz`, `sa-catalog-import`, `sa-sandbox-ops` (one-off jobs only) | logging/metrics only at project level; secrets granted one by one |
 | secrets | see `secrets/README.md` | DB (3), Reap sandbox key (1), minted internal keys (19, one of them the gateway's `ak_test_` service key, one the assertion key of S9, one the purchase request-fingerprint key) |
 | LB | `sandbox-lb-ip`, `sandbox-urlmap`, `sandbox-certmap` | two hosts; unknown host → 301 to the gateway host |
@@ -986,6 +987,79 @@ AgenPaz page → get_order) against `https://sandbox.mcp.pivota.cc`, pinned to t
 sandbox. Then the guides get the endpoint.
 
 ---
+
+## Provision service (portal → sandbox provisioning, rollout step 4)
+
+The production portal signs short-lived requests to `provision`, which makes sandbox agents, `ak_test_`
+keys and buyer-token issuers for portal developers. It runs the backend image (`uvicorn provision_app:app`),
+as `sa-sandbox-provision`, with its own database role `sandbox_provision` and two secrets, and is reachable
+only through the sandbox LB at `https://$GATEWAY_HOST/_provision/*`, where Cloud Armor allows production's
+egress address alone (403 for every other source). It ships **dark**: `SANDBOX_PROVISION_ENABLED` is
+`false` in `config.sh` (not overridable from the environment), and every op then answers disabled.
+
+| piece | where |
+|---|---|
+| profile | `env/provision.yaml` (`check_profile.py` R18), mounts `secrets/provision.list` |
+| service account | `sa-sandbox-provision`: no project-level role; `secretAccessor` on its two secrets only |
+| secrets | `SANDBOX_PROVISION_DATABASE_URL` (its role's DSN), `SANDBOX_PROVISION_OWNER_SECRET` (the owner_ref HMAC key, ≥32 chars); both created EMPTY by the bootstrap |
+| role | `sql/provision_role.sql`: exactly the grants the file lists, checked by the file itself before it commits |
+| shape | min 1, max 2, concurrency 40, 1 vCPU, 512 MiB, CPU throttled, ingress internal-and-cloud-load-balancing, allUsers invoker (the allowlist is at the LB) |
+| LB | `sandbox-neg-provision`, `sandbox-bes-provision` (+ policy `sandbox-provision-allow`), `/_provision/*` on the gateway host |
+
+Before P1: migration 312 is applied in the sandbox database (its gated apply kit), and rollout step 3's
+egress probe has read production's egress NAT address. That address goes in the untracked
+`config.local.sh` as `PROVISION_ALLOWED_SOURCE_RANGES=<address>/32` (see `config.local.example.sh`;
+config.sh refuses a private, documentation or reserved range, anything wider than /24, and more than 5).
+
+**P1. Account and empty secrets.** `infra/gcp/sandbox/bootstrap_sandbox.sh secrets`, then `... iam`
+(dry run first, then `APPLY=1`). This creates `sa-sandbox-provision` with no project role, the two
+secrets with no version, `secretAccessor` for `sa-sandbox-provision` on exactly those two, and
+`secretVersionAdder` for `sa-sandbox-ops` on exactly those two (the ops kit's job adds their versions
+itself). Then `infra/gcp/sandbox/verify_sandbox.sh secrets`: both secrets are listed with no enabled
+version (fine until `provision` is deployed) and the exact grants above.
+
+**P2. The ops kit: values and the DB role (own go).** A one-off job runs as `sa-sandbox-ops` with the
+sandbox's admin `DATABASE_URL` mounted. Inside the job, and nowhere else: it generates the role's
+password and its SCRAM-SHA-256 verifier, runs
+`SBX_PROVISION_ROLE_VERIFIER=<verifier> psql "$DATABASE_URL" -X -v part=all -f provision_role.sql`,
+adds the role's DSN (`postgresql://sandbox_provision:<pw>@<the private IP DATABASE_URL uses>:5432/pivota?sslmode=require`)
+as a version of `SANDBOX_PROVISION_DATABASE_URL`, and generates the owner secret (64 hex) as a version of
+`SANDBOX_PROVISION_OWNER_SECRET`. No value is printed or leaves the job. The file sends only a verifier
+to Postgres (a failing statement is logged by the server, so a plaintext password is never in one) and
+refuses anything else; it refuses a database other than `pivota`, a missing 312 table, or an id
+sequence other than `agents_id_seq` / `api_keys_id_seq` / `agent_identity_issuers_id_seq`, and rolls
+everything back if the role's privileges differ from the list in any way. `-v part=grants` re-runs the
+grants alone (the password untouched), any time.
+
+**P3. Release tag.** In a reviewed commit, fill the two placeholders of `env/provision.yaml` while the
+switch stays `false`: `SANDBOX_PROVISION_PUBLIC_KEY_1` (the portal's signing key, one EC P-256 public key
+PEM, as a block scalar indented two spaces) and `SANDBOX_REFUSED_LB_IP_DIGESTS` (comma-separated 64-hex
+digests, `services/pinned_fetch.py`). While a placeholder is left, the dark profile renders it empty, and
+`check_profile.py` refuses any deploy with the switch `true`. Turning it on is a later `config.sh`
+commit and its own go. Cut `sandbox-rN` (step 9).
+
+**P4. Deploy it alone.** `SERVICES=provision infra/gcp/sandbox/deploy_sandbox.sh sandbox-rN` (dry run,
+then `APPLY=1`). The default `SERVICES` never includes it. The deploy refuses unless both secrets hold a
+version, starts the container as `sh -c 'exec uvicorn provision_app:app --host 0.0.0.0 --port "${PORT:-8080}"'`,
+and its in-VPC probe calls the candidate revision's `/_provision/v1/healthz`, wanting HTTP 200 and
+`{"ok": true}`, before it takes traffic.
+
+**P5. The LB path.** `infra/gcp/sandbox/setup_sandbox_lb.sh` (dry run, then `APPLY=1`): the NEG and
+backend service, then the policy (default rule deny 403 first, then rule 1000 allowing the configured
+ranges), attached to `sandbox-bes-provision`, and only then the url map with `/_provision/*` → provision.
+A rule at any other priority stops the run and is named for a human; the script deletes nothing.
+
+**P6. Verify.** `infra/gcp/sandbox/verify_sandbox.sh run`, `... secrets`, `... edge`: the service's
+identity, ingress, min instances, command and exactly its two secrets; the secrets' versions and grants;
+the policy's exact rules, its attachment, the NEG and the url map. Then by hand: from any machine,
+`curl -s -o /dev/null -w '%{http_code}\n' https://sandbox.mcp.pivota.cc/_provision/v1/healthz` prints
+`403`; from production's egress (the step 3 probe job) it prints `200`.
+
+**Rollback.** The path: re-run `setup_sandbox_lb.sh` from a commit before this section (the url map is
+imported whole, so `/_provision/*` goes away; the policy and backend service stay, unrouted). The
+service: redeploy the previous tag with `SERVICES=provision`, or the printed `update-traffic` line.
+The role: `ALTER ROLE sandbox_provision NOLOGIN PASSWORD NULL;` and disable both secrets' versions by
+number. Cost: one idle min instance, about 7/month at list idle prices (not in the table below).
 
 ## Steady state: shipping a new sandbox release
 

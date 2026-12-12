@@ -4,12 +4,14 @@ Design: the sandbox portal provisioning design, rev 2.3, section 4.1 "Entry poin
 
 It shares the backend image with ``web`` but none of ``main``'s start-up: ``main.app_lifespan`` runs DDL under
 an advisory lock and starts workers, schedulers and loops, none of which belong in a public service with a
-narrow database role. This app's lifespan does exactly four things:
+narrow database role. This app's lifespan does exactly these things:
 
   1. ``require_platform_env()``, then refuse to start unless the environment is ``sandbox``;
   2. ``enforce_sandbox_guard()`` (config/sandbox_guard.py: no real money, no store fetch, no prod reference);
-  3. connect the database pool with ``connect_database_with_timeout``;
-  4. on shutdown, disconnect it.
+  3. ``sandbox_provision.check_start_settings()``: refuse to start with an empty reserved-issuer set, and, when
+     the service is enabled, without its pinned keys, its owner secret or its refused load-balancer digests;
+  4. connect the database pool with ``connect_database_with_timeout``;
+  5. on shutdown, disconnect it.
 
 It does not import ``main``, mounts one router (routes/sandbox_provision.py), and never calls an ``ensure_*``
 DDL helper: its tables come from migrations (312 and the sandbox's schema). tests/test_sandbox_provision_app.py
@@ -42,6 +44,7 @@ async def lifespan(_app: FastAPI):
     if resolved != SANDBOX:
         raise RuntimeError("provision_app serves only the sandbox (PIVOTA_ENV=sandbox); refusing to start")
     enforce_sandbox_guard()
+    sandbox_provision.check_start_settings()
     db = sandbox_provision.database
     await connect_database_with_timeout(DB_CONNECT_TIMEOUT_SECONDS, db=db)
     logger.info("provision_app started enabled=%s", sandbox_provision.enabled())

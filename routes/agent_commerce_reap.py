@@ -121,13 +121,16 @@ from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.payment_orchestration import agent_run_condition, purchase_consent
+from services.payment_orchestration.purchase_reconciliation import needs_reconciliation, poll_only
 from services.text_normalization.display_text import clean_product_name
 from services.outbound_links_service import (
     build_shopify_cart_permalink,
     extract_shopify_numeric_variant_id,
 )
+from services import a2a_door_live_proof as door_live_proof
 from services.shopify_variant_identity import (
     CART_PROOF_SCOPE_NAMED,
+    ProvenCartVariant,
     clean_variant_title,
     verified_cart_variant_id,
     verified_selected_cart_variant_id,
@@ -2037,6 +2040,7 @@ async def _load_enrichment_cart_link_item(
 async def _load_cart_link_item(
     *, merchant_domain: str, product_key: str, variant_key: Optional[str],
     market_country: str, priced_sku: Optional[Dict[str, Any]] = None, market_currency: Optional[str] = None,
+    door_read: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, str, Optional[str]]:
     """Return server-priced cart item, seller identity, and Shopify variant, or refuse.
 
@@ -2053,6 +2057,13 @@ async def _load_cart_link_item(
 
     `market_currency`, when given, is the currency the market is priced in (`_cart_market_currency`); this
     lane's own callers give none.
+
+    `door_read`, when given (the A2A create only, while A2A_DOOR_LIVE_PROOF_ENABLED is on and the buyer named a
+    variant), is the gateway's live read of that variant at the store's own UCP door. On a MIRROR row whose chosen
+    sku names a variant it decides that variant (services/a2a_door_live_proof.py, scope `door_live`) INSTEAD of the
+    seed's stored proof; on one whose skus name none, the stored proof still decides and the read must be about the
+    variant it proved and agree. Either way the stored offer price must equal the store's (`row_price_stale`).
+    None: exactly as before.
     """
     from services.exact_retailer_cohorts import PROTECTED_RETAILER_LISTING_KEYS
 
@@ -2078,6 +2089,7 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_not_shopify", "cart-link product has no Shopify source")
 
     proof_scope: Optional[str] = None  # the mirror's storefront-proof scope; None on shopify rows
+    door_proof: Optional[door_live_proof.DoorLiveProof] = None  # the store's live answer (`door_read`), if it decided
     proof_variant_title: Optional[str] = None  # the proof's live title, display only
     named: Optional[Dict[str, Any]] = None
     if variant_key:
@@ -2145,20 +2157,38 @@ async def _load_cart_link_item(
                 seed_data = json.loads(seed_data)
             except (TypeError, ValueError):
                 seed_data = None
-        # Sole-variant proof, or a named-variant proof (a multi-variant product whose seed names
-        # ONE variant) -- which also requires the catalog's chosen variant to be that one.
-        proven = verified_cart_variant_id(
-            seed_data,
-            product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
-            shop_domain=seed_host or merchant_domain,
-            catalog_variant_id=sku_variant,
-        )
-        if named is not None and not _is_placeholder_sku(named, product_key):
-            selected_proof = verified_selected_cart_variant_id(
-                seed_data, product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
-                shop_domain=seed_host or merchant_domain, catalog_variant_id=sku_variant,
+        if door_read is not None and sku_variant is not None:
+            # THE STORE'S OWN DOOR, read moments ago (services/a2a_door_live_proof.py): it proves the chosen
+            # sku's variant or refuses; the stored proof below is not read. Its price is checked after pricing.
+            door_proof = door_live_proof.prove(
+                door_read, merchant_host=merchant_domain, seed=seed, seed_host=seed_host, variant_id=sku_variant,
+                market_country=market_country, market_currency=_cart_market_currency(market_country, market_currency),
             )
-            proven = selected_proof or proven
+            proven = ProvenCartVariant(door_proof.variant_id, door_live_proof.CART_PROOF_SCOPE_DOOR_LIVE,
+                                       door_live_proof.stored_variant_title(seed_data, door_proof.variant_id))
+        else:
+            # Sole-variant proof, or a named-variant proof (a multi-variant product whose seed names
+            # ONE variant) -- which also requires the catalog's chosen variant to be that one.
+            proven = verified_cart_variant_id(
+                seed_data,
+                product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
+                shop_domain=seed_host or merchant_domain,
+                catalog_variant_id=sku_variant,
+            )
+            if named is not None and not _is_placeholder_sku(named, product_key):
+                selected_proof = verified_selected_cart_variant_id(
+                    seed_data, product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
+                    shop_domain=seed_host or merchant_domain, catalog_variant_id=sku_variant,
+                )
+                proven = selected_proof or proven
+            if door_read is not None and proven:
+                # No variant sku names the variant: only the stored proof can. The door read must then be about
+                # THAT variant and agree with it (a live negative refuses), and the price check below applies.
+                door_proof = door_live_proof.prove(
+                    door_read, merchant_host=merchant_domain, seed=seed, seed_host=seed_host,
+                    variant_id=proven.variant_id, market_country=market_country,
+                    market_currency=_cart_market_currency(market_country, market_currency),
+                )
         variant_id = proven.variant_id if proven else None
         proof_scope = proven.scope if proven else None
         proof_variant_title = proven.variant_title if proven else None
@@ -2243,6 +2273,9 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_currency_mismatch", "offer currency differs from market")
     if not price_minor or price_minor <= 0:
         raise svc.PurchaseRefused("row_unpriced", "offer price is not an exact minor amount")
+    if door_proof is not None and (door_proof.currency != currency or door_proof.price_minor != int(price_minor)):
+        # The store's live price is not our stored offer's: never repriced, refused before anything opens.
+        raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
     if priced_sku is not None:
         priced_sku["sku_key"] = str(sku["sku_key"])
 
@@ -3015,6 +3048,8 @@ async def _owner_public_body(row, *, consents: Any = purchase_consent.LOOKUP):
         row.get("state") in {"resolving", "needs_enrollment", "quoting"}
         and continuation.contact_required(row)
     )
+    if needs_reconciliation("reap", row):
+        return poll_only(body)
     return await purchase_consent.gate(
         body, rail="reap", rail_purchase_id=str(row.get("id") or ""), rail_state=row.get("state"),
         agent_id=row.get("agent_id"), consents=consents,
