@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import uuid
+from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence
 
 from db.database import IS_POSTGRES, database
@@ -653,6 +654,57 @@ async def begin_complete_as_holder(
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_BEGIN_COMPLETE_SQL, values))
     return _purchase(await database.fetch_one(_BEGIN_COMPLETE_SQL_SQLITE, values))
+
+
+# ── the buyer-linked token, from the Shop login ─────────────────────────────────────────────
+
+#: A sealed token as utils/token_cipher writes it: `tc1.<kid>.<base64url>`. Nothing else is ever stored.
+_SEALED_TOKEN_RE = re.compile(r"^tc1\.[A-Za-z0-9_-]{1,32}\.[A-Za-z0-9_-]{16,16384}\Z")
+
+# Written by the login callback (services/payment_orchestration/shop_pay_login), owner-scoped, ONCE: only while the
+# row waits for the sign-in with no token on it, and only with an expiry still ahead. The state is NOT moved here:
+# the worker sees the token (the row is due at once) and is the one that moves the row on.
+_RECORD_BUYER_TOKEN_SQL = """
+    UPDATE shop_pay_purchases
+       SET buyer_token_ciphertext = :ciphertext,
+           buyer_token_expires_at = CAST(:expires_at AS TIMESTAMPTZ),
+           next_poll_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND agent_id = :agent_id
+       AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'awaiting_shop_login'
+       AND terminal_at IS NULL
+       AND buyer_token_ciphertext IS NULL
+       AND buyer_token_expires_at IS NULL
+       AND CAST(:expires_at AS TIMESTAMPTZ) > clock_timestamp()
+    RETURNING id
+"""
+_RECORD_BUYER_TOKEN_SQL_SQLITE = _RECORD_BUYER_TOKEN_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP").replace(
+    "CAST(:expires_at AS TIMESTAMPTZ)", ":expires_at")
+
+
+async def record_buyer_token(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str, *, ciphertext: str, expires_at: datetime,
+) -> bool:
+    """Store the SEALED buyer-linked token on a purchase waiting for its Shop sign-in. True when written; False when
+    the purchase is not this buyer's, no longer waits for the sign-in, already holds a token, or `expires_at` has
+    passed. Never overwrites a token: a second sign-in for the same purchase is refused, not merged."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return False
+    if not isinstance(expires_at, datetime):
+        raise ValueError("expires_at must be a datetime")
+    values = {
+        "id": purchase_id,
+        "agent_id": str(agent_id or ""),
+        "agent_user_ref_hash": str(agent_user_ref_hash or ""),
+        "ciphertext": _require(_SEALED_TOKEN_RE, ciphertext, "ciphertext"),
+        "expires_at": _bind_dt(expires_at),
+    }
+    # Statement form, not an IfExp, so the PREPARE gate plans the Postgres UPDATE.
+    if IS_POSTGRES:
+        return await database.fetch_one(_RECORD_BUYER_TOKEN_SQL, values) is not None
+    return await database.fetch_one(_RECORD_BUYER_TOKEN_SQL_SQLITE, values) is not None
 
 
 # ── the worker's claim ───────────────────────────────────────────────────────────────────────
