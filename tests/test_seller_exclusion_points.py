@@ -1277,7 +1277,8 @@ async def test_choke7_storefront_handoff_record(sx_db, monkeypatch):
     def _body(host):
         return SimpleNamespace(record_id="r1", binding="b1", seller_host=host, currency="USD", quoted_total_minor=1,
                                quote_source="q", buyer_market="US", referral_click_id=None, price_as_of=None,
-                               merchant_id=None, catalog_attributed=False)
+                               merchant_id=None, catalog_attributed=False, payment_handlers=None,
+                               payment_handlers_source=None)
 
     refused = await sh.record_storefront_handoff(request=None, caller=None, body=_body(DOMAIN))
     assert refused.status_code == 409 and json.loads(refused.body)["error"] == "seller_excluded"

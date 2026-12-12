@@ -4686,7 +4686,7 @@ async def test_an_aged_key_cannot_be_overwritten_at_the_sql_write_seam(client):
     before = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys"))
     landed = await routes_reap._write_idempotency_key(
         agent_id=AGENT, agent_user_ref_hash=hash_agent_user_ref(USER_REF),
-        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="x"*64)
+        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="h2:"+"f"*61)
     assert landed is False
     assert dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys")) == before
 

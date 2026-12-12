@@ -109,6 +109,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db.database import database  # noqa: E402
+from services.crawl_identity import DECLARED_USER_AGENT  # noqa: E402
 from services.catalog_offer_writer_guard import (  # noqa: E402
     ORPHAN_NO_SKU,
     WriterAuditAccumulator,
@@ -494,7 +495,7 @@ async def capture_domain(domain: str, candidates: List[Dict[str, Any]],
 
     async with httpx.AsyncClient(
         follow_redirects=True, timeout=20.0,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; PivotaBot/1.0)"},
+        headers={"User-Agent": DECLARED_USER_AGENT},
     ) as client:
         if not await establish_us_session(client, domain):
             return {"domain": domain, "us_market": False,

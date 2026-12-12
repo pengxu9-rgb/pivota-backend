@@ -1503,6 +1503,7 @@ async def test_no_log_record_result_or_exception_carries_the_buyers_details(
 
 import services.commerce_attribution_service as _cas  # noqa: E402
 import services.conversion_click_claims as ccc  # noqa: E402
+import services.payment_method_names as pm  # noqa: E402
 
 #: Captured at import, BEFORE the autouse `attribution` fixture replaces it on the module, so the
 #: real-close cases can put the genuine primitive back.
@@ -1708,10 +1709,14 @@ async def test_a_non_reap_click_closes_exactly_as_before_and_never_touches_the_c
         "converting_shop_domain": "judydoll.myshopify.com",
     }
     assert {k: call[k] for k in expected} == expected
+    # Plus what the shopper paid with (services/payment_method_names), which every close since has carried: names from
+    # a fixed list and short gateway ids, never card or buyer data.
     assert set(call) == {
         "merchant_id", "click_id", "external_order_id", "gross_amount_cents", "currency",
-        "converted_at", "note_attrs_or_payload", "converting_shop_domain",
+        "converted_at", "note_attrs_or_payload", "converting_shop_domain", "payment_methods", "payment_gateways",
     }
+    assert all(m in pm.METHODS for m in call["payment_methods"]) and all(
+        pm.is_gateway_id(g) for g in call["payment_gateways"])
 
 
 async def test_a_reap_variant_purchases_click_is_not_claim_scoped(
