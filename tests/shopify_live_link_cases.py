@@ -405,3 +405,15 @@ async def test_worker_blocks_drift_before_token_and_relay(client, connected, cas
         assert len(connected.calls) == 3
     assert all(call.url.host == STORE["shop_domain"] for call in connected.calls)
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1
+
+
+async def test_double_listed_store_never_invokes_the_live_shopify_adapter(client, connected, monkeypatch):
+    from routes import agent_commerce_woo_cart as woo_cart
+
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    for route, body in ((LINK_PREPARE, preview()), (DOOR, start())):
+        response = await client.post(route, json=body)
+        assert response.status_code == 404, response.text
+    assert not connected.calls
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
