@@ -1149,3 +1149,18 @@ def test_verify_secrets_wants_provision_versions_only_once_it_is_deployed(tmp_pa
     lines = [l for l in out.splitlines() if "has no enabled version" in l and "SANDBOX_PROVISION_" in l]
     assert len(lines) == 2
     assert all(("FAIL" in l) is deployed for l in lines), lines
+
+
+# ------------------------------------------------------------------- RUNBOOK: the provision order
+def test_the_runbook_orders_the_provision_rollout():
+    rb = (SANDBOX / "RUNBOOK.md").read_text()
+    sec = rb[rb.index("## Provision service"):rb.index("## Steady state")]
+    order = ["bootstrap_sandbox.sh secrets", "-v part=all -f provision_role.sql", "Cut `sandbox-rN`",
+             "SERVICES=provision infra/gcp/sandbox/deploy_sandbox.sh sandbox-rN", "infra/gcp/sandbox/setup_sandbox_lb.sh",
+             "infra/gcp/sandbox/verify_sandbox.sh run"]
+    at = [sec.index(o) for o in order]
+    assert at == sorted(at), order
+    for name in ("@@UNFILLED_PROVISION_PUBLIC_KEY_1@@", "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@"):
+        assert name in (SANDBOX / "ENV_PROFILE.md").read_text()
+        assert name in (SANDBOX / "env" / "provision.yaml").read_text()
+    assert "-v part=grants" in sec and "SBX_PROVISION_ROLE_VERIFIER" in sec
