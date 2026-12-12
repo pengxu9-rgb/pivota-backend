@@ -57,10 +57,20 @@ Rules, each one a test in tests/test_sandbox_infra.py:
       GOOGLE_CLOUD_PROJECT; gateway/agenpaz AURORA_ROUTES_FAIL_CLOSED / AURORA_BFF_FAIL_CLOSED are
       unset or off (the Aurora BFF is not loaded in the sandbox)
   R7 also refuses plain PGHOST / PGHOSTADDR / REDIS_HOST: the DB and Redis come only from secrets.
+  R18 provision (portal -> sandbox provisioning): its profile carries the dark switch as the token
+      @@SANDBOX_PROVISION_ENABLED@@ (rendered "true" or "false" from config.sh); slot 1 of the pinned keys and
+      the refused-LB digest list are either filled (one EC P-256 public key as a PEM block scalar; 64-hex scrypt
+      digests) or their placeholder token, which renders EMPTY while the switch is off and refuses the deploy
+      while it is on (as does an empty key set or digest list); the agent ids it refuses equal web's, and its
+      reserved-issuer list is not empty; no other profile sets a SANDBOX_PROVISION_* / SANDBOX_REFUSED_* name;
+      secrets/provision.list is exactly its own DB URL (as DATABASE_URL) and the owner secret, which no other
+      list mounts. A PEM block scalar is accepted under the two key names in provision.yaml and nowhere else.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import ipaddress
 import re
 import sys
@@ -68,10 +78,32 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
-SERVICES = ("web", "worker", "gateway", "agenpaz")
+SERVICES = ("web", "worker", "gateway", "agenpaz", "provision")
 LINE_RE = re.compile(r'^([A-Za-z][A-Za-z0-9_]*): "([^"\\]*)"$')
-TOKEN_RE = re.compile(r"@@([A-Z_]+)@@")
-TOKENS = {"WEB_URL", "GATEWAY_HOST", "AGENPAZ_HOST", "AGENPAZ_PUBLIC_URL", "SANDBOX_PROJECT"}
+TOKEN_RE = re.compile(r"@@([A-Z_0-9]+)@@")
+TOKENS = {"WEB_URL", "GATEWAY_HOST", "AGENPAZ_HOST", "AGENPAZ_PUBLIC_URL", "SANDBOX_PROJECT", "SANDBOX_PROVISION_ENABLED"}
+# R18: values filled by a later reviewed commit. Each token may only be the WHOLE value of its own key in
+# provision.yaml. Rendered EMPTY while the provision switch is off; left in place (R11 refuses) while it is on.
+PLACEHOLDERS = {"UNFILLED_PROVISION_PUBLIC_KEY_1": "SANDBOX_PROVISION_PUBLIC_KEY_1",
+                "UNFILLED_REFUSED_LB_IP_DIGESTS": "SANDBOX_REFUSED_LB_IP_DIGESTS"}
+PROVISION_SWITCH = "SANDBOX_PROVISION_ENABLED"
+PEM_KEY_SETTINGS = ("SANDBOX_PROVISION_PUBLIC_KEY_1", "SANDBOX_PROVISION_PUBLIC_KEY_2")
+DIGESTS_SETTING = "SANDBOX_REFUSED_LB_IP_DIGESTS"
+DIGESTS_RE = re.compile(r"[0-9a-f]{64}(,[0-9a-f]{64})*")
+# The header of a DER SubjectPublicKeyInfo of an uncompressed EC P-256 point (id-ecPublicKey, prime256v1),
+# 27 bytes; the whole SPKI is 91. Cloud KMS's EC_SIGN_P256_SHA256 public key is exactly this.
+P256_SPKI_HEADER = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+PEM_BLOCK_HEADER_RE = re.compile(r"^(SANDBOX_PROVISION_PUBLIC_KEY_[12]): \|$")
+PEM_BLOCK_LINE_RE = re.compile(r"^  (-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|[A-Za-z0-9+/]{1,64}={0,2})$")
+# R18: the settings whose values name the agent ids agent.create refuses and the issuers issuer.put refuses
+# (routes/sandbox_provision.py REFUSED_AGENT_ID_SETTINGS; db/agent_identity_issuers.reserved_issuers). They must
+# equal web's: the same ids and issuers are refused by both doors.
+PROVISION_SAME_AS_WEB = ("ISSUING_AGENT_EXCLUDED_AGENT_IDS", "ISSUING_ASSERTION_VOUCHER_AGENT_IDS",
+                         "AGENT_USER_JWT_ISSUERS", "AGENT_USER_JWT_ISSUER", "MCP_OAUTH_AS_ISSUER")
+RESERVED_ISSUERS_SETTING = "AGENT_IDENTITY_RESERVED_ISSUERS"
+# R18: provision.list, exactly (its own role's DSN under the name the code reads, and the owner_ref HMAC key).
+PROVISION_MOUNTS = {"DATABASE_URL": "SANDBOX_PROVISION_DATABASE_URL",
+                    "SANDBOX_PROVISION_OWNER_SECRET": "SANDBOX_PROVISION_OWNER_SECRET"}
 # The same rule config.sh applies to SANDBOX_PROJECT (format first, then no environment word).
 PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 ENV_WORDS = {"prod", "production", "staging", "stage", "stg", "shared"}
@@ -119,6 +151,12 @@ MUST_BE_OFF = {
         "REAP_AGENTIC_CART_LINK_ENRICHMENT_ENABLED", "DB_AUTO_MIGRATE",
     ],
     "agenpaz": ["AGENPAS_COLLECT_SHIPPING"],
+    # The backend guard's settings that default ON when unset (provision_app runs that guard at start-up),
+    # its real-money dials, and the worker switch.
+    "provision": ["ORDER_CREATE_LIVE_QUOTE_REVALIDATION_ENABLED", "STORE_LIFECYCLE_RECONCILE_ENABLED",
+                  "FF_ENABLE_INTERNAL_REFUND", "FF_ENABLE_MERCHANT_ORDER_FAILURE_REFUND",
+                  "AGENT_SHOP_BUDGET_FX_LATEST_FALLBACK_ENABLED", "AUDIT_RESOLVE_GROUNDING_REDIRECTS",
+                  "AUDIT_WORKER_ENABLED"],
 }
 # The gateway boot check's live-read list (sandbox-gateway's src/config/sandbox.js).
 _GATEWAY_LIVE_OFF = ["UCP_LIVE_OFFER_READ", "UCP_LIVE_SEARCH_READ", "UCP_LIVE_PRODUCT_READ", "UCP_LIVE_PDP_READ",
@@ -147,6 +185,11 @@ MUST_EQUAL = {
                 # Off, the same image would serve every gateway route on that host, unsigned.
                 # (AGENPAS_PUBLIC_BASE_URL, the other one, is checked in check_service: it is rendered.)
                 "AGENPAS_ENABLED": "1"},
+    "provision": {"REAP_API_BASE_URL": REAP_SANDBOX_BASE_URL, "REAP_AGENTIC_SIMULATE_CHECKOUT": "COMPLETED",
+                  "SCHEDULER_JOB_ALLOWLIST": ",", "PIVOTA_AGENT_INTERNAL_URL": "",
+                  "OUTBOUND_WARM_HANDOFF_RESOLVE_URL": "",
+                  # max-instances 2 x this = 4 connections at most
+                  "DB_POOL_MIN_SIZE": "1", "DB_POOL_MAX_SIZE": "2"},
 }
 WORKER_ONLY_DIFFERENCES = {"AUDIT_WORKER_ENABLED", "SCHEDULER_JOB_ALLOWLIST",
                            "DB_STATEMENT_TIMEOUT_SECONDS", "REAP_AGENTIC_CONTACT_MAX_AGE_SECONDS"}
@@ -179,6 +222,9 @@ ALLOWED_SECRETS = {
     # signs the partner it verified, web verifies it (services/issuing_agent_assertion.py), and only
     # then is a link/order credited to the partner instead of to nobody. Minted in the sandbox.
     "ISSUING_AGENT_ASSERTION_SECRET",
+    # the provision service (R18): its own DB role's DSN (sql/provision_role.sql), and the owner_ref HMAC key.
+    # Both are created EMPTY by the bootstrap; the ops kit's job makes the values and adds them.
+    "SANDBOX_PROVISION_DATABASE_URL", "SANDBOX_PROVISION_OWNER_SECRET",
 }
 # Not a mount (no service reads it), but it lives in the project: the Cloud SQL user's password.
 PROJECT_ONLY_SECRETS = {"pivota-db-password"}
@@ -274,17 +320,56 @@ def sandbox_gateway_agent_id() -> str:
     return m.group(1) if m else ""
 
 
+def p256_pem_problem(value: str) -> str | None:
+    """None when ``value`` is exactly one PEM "PUBLIC KEY" block (header, 1-32 base64 lines of at most 64
+    characters, footer; the guard's strict shape) holding a DER SubjectPublicKeyInfo of an EC P-256 key."""
+    lines = value.strip("\n").split("\n")
+    if len(lines) < 3 or lines[0] != "-----BEGIN PUBLIC KEY-----" or lines[-1] != "-----END PUBLIC KEY-----":
+        return "not one PEM PUBLIC KEY block"
+    body = lines[1:-1]
+    if len(body) > 32 or not all(re.fullmatch(r"[A-Za-z0-9+/]{1,64}={0,2}", b) for b in body):
+        return "not one PEM PUBLIC KEY block"
+    try:
+        der = base64.b64decode("".join(body), validate=True)
+    except (binascii.Error, ValueError):
+        return "its base64 does not decode"
+    if len(der) != 91 or not der.startswith(P256_SPKI_HEADER):
+        return "not an EC P-256 public key (SubjectPublicKeyInfo)"
+    return None
+
+
 def parse_profile(path: Path, problems: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for n, raw in enumerate(path.read_text().splitlines(), 1):
+    lines = path.read_text().splitlines()
+    n = 0
+    while n < len(lines):
+        raw = lines[n]
+        n += 1
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = LINE_RE.match(line)
-        if not m:
-            problems.append(f"R10 {path.name}:{n}: not a KEY: \"value\" line")
-            continue
-        k, v = m.group(1), m.group(2)
+        k = v = None
+        block = PEM_BLOCK_HEADER_RE.match(raw)
+        if block and path.name == "provision.yaml":
+            # R18: a YAML literal block scalar, under the two key names only, in provision.yaml only: every
+            # following line indented by exactly two spaces and one PEM line each; the block ends at the first
+            # line that is not indented (a blank line included). The value is the lines joined, plus the one
+            # newline YAML's default (clip) chomping keeps.
+            start, body = n, []
+            while n < len(lines) and lines[n].startswith("  "):
+                if not PEM_BLOCK_LINE_RE.match(lines[n]):
+                    problems.append(f"R10 {path.name}:{n + 1}: not a PEM line indented by exactly two spaces")
+                body.append(lines[n][2:])
+                n += 1
+            if not body:
+                problems.append(f"R10 {path.name}:{start}: an empty block scalar")
+            k, v = block.group(1), "\n".join(body) + "\n"
+        else:
+            m = LINE_RE.match(line)
+            if not m:
+                problems.append(f"R10 {path.name}:{n}: not a KEY: \"value\" line")
+                continue
+            k, v = m.group(1), m.group(2)
         if k in out:
             problems.append(f"R10 {path.name}:{n}: duplicate key {k} (gcloud would keep the FIRST one)")
         out[k] = v
@@ -300,7 +385,9 @@ SECRET_ONLY_IN = {"PIVOTA_API_KEY": {"gateway", "ops"}, "DATABASE_URL_NOVERIFY":
                   "SCHEMA_APPLY_ROLE_VERIFIER": {"ops"},
                   # S9: the signer (gateway) and the verifier (web) only; worker and agenpaz neither
                   # sign nor verify it, so they do not hold it
-                  "ISSUING_AGENT_ASSERTION_SECRET": {"web", "gateway"}}
+                  "ISSUING_AGENT_ASSERTION_SECRET": {"web", "gateway"},
+                  # R18: only the provision service reads them
+                  "SANDBOX_PROVISION_DATABASE_URL": {"provision"}, "SANDBOX_PROVISION_OWNER_SECRET": {"provision"}}
 # R8, the other direction: a secret that only works as a PAIR must be mounted by every member, AND
 # under the one env name the code reads, or the feature silently degrades (S9: with the key on one
 # side only, or under another name, or with that name fed by another secret, every assertion fails
@@ -354,7 +441,11 @@ def check_service(svc: str, env: dict[str, str], problems: list[str], *, rendere
         problems.append(f"R1 {p}: GOOGLE_CLOUD_PROJECT must be the token @@SANDBOX_PROJECT@@ (got {gcp!r})")
     if rendered and (gcp != sandbox_project or not valid_sandbox_project(gcp or "")):
         problems.append(f"R1 {p}: GOOGLE_CLOUD_PROJECT must be the sandbox project {sandbox_project!r} (got {gcp!r})")
-    if svc in ("web", "worker"):
+    if svc == "provision":
+        check_provision(env, problems, rendered=rendered)
+    elif any(k.startswith(("SANDBOX_PROVISION_", "SANDBOX_REFUSED_")) for k in env):
+        problems.append(f"R18 {p}: SANDBOX_PROVISION_* / SANDBOX_REFUSED_* settings belong to provision.yaml only")
+    if svc in ("web", "worker", "provision"):
         want_id = sandbox_gateway_agent_id()
         for k in GATEWAY_AGENT_KEYS:
             if not want_id or env.get(k) != want_id:
@@ -401,6 +492,12 @@ def check_service(svc: str, env: dict[str, str], problems: list[str], *, rendere
         elif env[k].strip().lower() not in OFF:
             problems.append(f"R5 {p}: {k} must be off (got {env[k]!r})")
     for k, v in env.items():
+        if svc == "provision" and k in PEM_KEY_SETTINGS and (
+                v == "" or (not rendered and v == f"@@{_placeholder_for(k)}@@") or p256_pem_problem(v) is None):
+            # A public key (or nothing yet): the R7 name rule does not apply, and a strict P-256 SPKI's base64 is
+            # skipped by the value-text rules below (as the backend guard skips it): its text is fixed by the key
+            # bytes, and by chance it can read as a host or a credential shape.
+            continue
         if SECRET_SHAPE.search(k) and k not in NOT_SECRET:
             problems.append(f"R7 {p}: {k} looks like a secret; mount it from secrets/{svc}.list instead")
         if k in DB_HOST_KEYS:
@@ -425,7 +522,11 @@ def check_service(svc: str, env: dict[str, str], problems: list[str], *, rendere
             problems.append(f"R11 {p}: {k} still holds {TOKEN_RE.search(v).group(0)}")
         if not rendered:
             for t in TOKEN_RE.findall(v):
-                if t not in TOKENS:
+                if t in PLACEHOLDERS:
+                    if not (svc == "provision" and PLACEHOLDERS[t] == k and v == f"@@{t}@@"):
+                        problems.append(f"R18 {p}: {k} uses @@{t}@@, which may only be the whole value of "
+                                        f"provision.yaml's {PLACEHOLDERS[t]}")
+                elif t not in TOKENS:
                     problems.append(f"R11 {p}: {k} uses unknown token @@{t}@@")
             v = TOKEN_RE.sub("token.invalid", v)
         for h in _hosts_in(k, v):
@@ -442,6 +543,62 @@ def check_service(svc: str, env: dict[str, str], problems: list[str], *, rendere
                   and not (svc in ("web", "worker") and (k, v) in BRAND_PAIR_EXCEPTIONS)
                   and not (k == LEGAL_HOSTS_KEY and h in LEGAL_HOSTS_ALLOWED)):
                 problems.append(f"R6 {p}: {k} names {h!r}; both boot checks refuse a brand host without a sandbox label")
+
+
+def _placeholder_for(key: str) -> str:
+    return next((t for t, k in PLACEHOLDERS.items() if k == key), "")
+
+
+def check_provision(env: dict[str, str], problems: list[str], *, rendered: bool) -> None:
+    """R18, the provision profile's own rules (the placeholders' state against the switch is
+    placeholder_problems', which knows the switch before rendering)."""
+    p = "provision.yaml"
+    switch = env.get(PROVISION_SWITCH)
+    if not rendered and switch != f"@@{PROVISION_SWITCH}@@":
+        problems.append(f"R18 {p}: {PROVISION_SWITCH} must be the token @@{PROVISION_SWITCH}@@ (config.sh decides it)")
+    if rendered and switch not in ("true", "false"):
+        problems.append(f"R18 {p}: {PROVISION_SWITCH} must render to 'true' or 'false' (got {switch!r})")
+    for k in PEM_KEY_SETTINGS:
+        if k not in env:
+            problems.append(f"R18 {p}: {k} must be set (empty, the placeholder, or one public key)")
+            continue
+        v, token = env[k], _placeholder_for(k)
+        if v == "" or (token and not rendered and v == f"@@{token}@@"):
+            continue
+        why = p256_pem_problem(v)
+        if why:
+            problems.append(f"R18 {p}: {k} must be one EC P-256 public key as a PEM block ({why})")
+    if DIGESTS_SETTING not in env:
+        problems.append(f"R18 {p}: {DIGESTS_SETTING} must be set (empty, the placeholder, or the digest list)")
+    else:
+        v = env[DIGESTS_SETTING]
+        if v and not (not rendered and v == f"@@{_placeholder_for(DIGESTS_SETTING)}@@") and not DIGESTS_RE.fullmatch(v):
+            problems.append(f"R18 {p}: {DIGESTS_SETTING} must be comma-separated 64-hex scrypt digests")
+    if rendered and switch == "true":
+        if not any(p256_pem_problem(env.get(k, "")) is None for k in PEM_KEY_SETTINGS):
+            problems.append(f"R18 {p}: {PROVISION_SWITCH} is true but no pinned public key is set")
+        if not DIGESTS_RE.fullmatch(env.get(DIGESTS_SETTING, "")):
+            problems.append(f"R18 {p}: {PROVISION_SWITCH} is true but {DIGESTS_SETTING} is empty")
+    reserved = [i.strip() for i in env.get(RESERVED_ISSUERS_SETTING, "").split(",") if i.strip()]
+    if not reserved:
+        problems.append(f"R18 {p}: {RESERVED_ISSUERS_SETTING} must name at least one issuer (the service refuses "
+                        f"to start with an empty reserved set)")
+    for item in reserved:
+        if not item.startswith("https://"):
+            problems.append(f"R18 {p}: {RESERVED_ISSUERS_SETTING} item {item!r} is not an https issuer")
+
+
+def placeholder_problems(env_dir: Path, provision_enabled: str) -> list[str]:
+    """R18 before rendering: with the switch on, no placeholder may be left in the TEMPLATE."""
+    if provision_enabled != "true":
+        return []
+    path = env_dir / "provision.yaml"
+    if not path.exists():
+        return []
+    env = parse_profile(path, [])
+    return [f"R18 provision.yaml: {k} is still the placeholder @@{t}@@ while {PROVISION_SWITCH} is true; "
+            f"fill it in a reviewed commit first"
+            for t, k in PLACEHOLDERS.items() if env.get(k) == f"@@{t}@@"]
 
 
 def check_all(env_dir: Path, secrets_dir: Path, *, rendered: bool = False,
@@ -464,6 +621,21 @@ def check_all(env_dir: Path, secrets_dir: Path, *, rendered: bool = False,
                 continue
             if web.get(k) != wk.get(k):
                 problems.append(f"R9 worker.yaml: {k} differs from web.yaml ({wk.get(k)!r} vs {web.get(k)!r})")
+    if "web" in profiles and "provision" in profiles:
+        web, pv = profiles["web"], profiles["provision"]
+        for k in PROVISION_SAME_AS_WEB:
+            if web.get(k) != pv.get(k):
+                problems.append(f"R18 provision.yaml: {k} must equal web.yaml's ({pv.get(k)!r} vs {web.get(k)!r}): "
+                                f"both doors refuse the same ids and issuers")
+        web_reserved = {i.strip() for i in web.get(RESERVED_ISSUERS_SETTING, "").split(",") if i.strip()}
+        pv_reserved = {i.strip() for i in pv.get(RESERVED_ISSUERS_SETTING, "").split(",") if i.strip()}
+        if not web_reserved <= pv_reserved:
+            problems.append(f"R18 provision.yaml: {RESERVED_ISSUERS_SETTING} must hold every issuer web.yaml reserves")
+    provision_list = secrets_dir / "provision.list"
+    if provision_list.exists() and parse_secrets(provision_list, []) != PROVISION_MOUNTS:
+        problems.append(f"R18 provision.list: must be exactly {sorted(f'{k}={v}' for k, v in PROVISION_MOUNTS.items())}")
+    elif not provision_list.exists():
+        problems.append("R18 missing secrets/provision.list")
     pinned = {"PIVOTA_ENV", "GOOGLE_CLOUD_PROJECT", *NODE_ENV_KEYS, *GATEWAY_AGENT_KEYS}
     for svc_rules in (MUST_EQUAL, MUST_BE_OFF):
         for keys in svc_rules.values():
@@ -501,6 +673,11 @@ def check_all(env_dir: Path, secrets_dir: Path, *, rendered: bool = False,
 
 def render(env_dir: Path, out_dir: Path, values: dict[str, str]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    values = dict(values)
+    if values.get(PROVISION_SWITCH) != "true":
+        # R18: an unfilled placeholder renders EMPTY while the switch is off (the service then serves no op);
+        # with the switch on it is left in place, so R11 and placeholder_problems refuse the deploy.
+        values.update({t: "" for t in PLACEHOLDERS})
     for svc in SERVICES:
         text = (env_dir / f"{svc}.yaml").read_text()
         text = TOKEN_RE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
@@ -516,9 +693,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gateway-host")
     ap.add_argument("--agenpaz-host")
     ap.add_argument("--sandbox-project")
+    # config.sh SANDBOX_PROVISION_ENABLED (deploy_sandbox.sh passes it). Off unless given.
+    ap.add_argument("--provision-enabled", choices=("true", "false"), default="false")
     a = ap.parse_args(argv)
 
-    problems = check_all(a.env_dir, a.secrets_dir)
+    problems = check_all(a.env_dir, a.secrets_dir) + placeholder_problems(a.env_dir, a.provision_enabled)
     if a.render:
         if not (a.web_url and a.gateway_host and a.agenpaz_host and a.sandbox_project):
             print("--render needs --web-url, --gateway-host, --agenpaz-host and --sandbox-project", file=sys.stderr)
@@ -532,7 +711,7 @@ def main(argv: list[str]) -> int:
             return 2
         values = {"WEB_URL": a.web_url.rstrip("/"), "GATEWAY_HOST": a.gateway_host,
                   "AGENPAZ_HOST": a.agenpaz_host, "AGENPAZ_PUBLIC_URL": f"https://{a.agenpaz_host}",
-                  "SANDBOX_PROJECT": a.sandbox_project}
+                  "SANDBOX_PROJECT": a.sandbox_project, PROVISION_SWITCH: a.provision_enabled}
         render(a.env_dir, a.render, values)
         problems += check_all(a.render, a.secrets_dir, rendered=True,
                               extra_hosts={web_host, a.gateway_host.lower(), a.agenpaz_host.lower()},
@@ -544,7 +723,7 @@ def main(argv: list[str]) -> int:
     if problems:
         print(f"FAIL: {len(problems)} problem(s)", file=sys.stderr)
         return 1
-    print("OK: sandbox profiles and secret lists pass R1-R17" + (" (rendered)" if a.render else ""))
+    print("OK: sandbox profiles and secret lists pass R1-R18" + (" (rendered)" if a.render else ""))
     return 0
 
 
