@@ -48,7 +48,7 @@ import unicodedata
 import httpx
 
 from db.database import database
-from services import crawl_global_pacer, crawl_ip_throttle, crawl_politeness
+from services import crawl_global_pacer, crawl_identity, crawl_ip_throttle, crawl_politeness
 from services import shopify_edge_pacer
 from services.catalog_offer_suppression import cascade_offer_suppression
 from services import destination_dead_suppression
@@ -57,10 +57,7 @@ from services.outbound_warm_handoff import extract_product_handle
 
 logger = logging.getLogger("external_seed_destination_liveness")
 
-USER_AGENT = (
-    "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; "
-    "checks that published product links still resolve)"
-)
+USER_AGENT = crawl_identity.audit_user_agent("checks that published product links still resolve")
 
 # --- verdict vocabulary (mirrored by ck_external_product_seeds_destination_verdict) ---------
 VERDICT_LIVE = "live"

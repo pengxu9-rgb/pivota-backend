@@ -298,6 +298,7 @@ from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_route
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_orders import router as employee_orders_router
+from routes.employee_rails import router as employee_rails_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
 from routes.employee_cps_deals import CpsDarkMiddleware, router as employee_cps_deals_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
@@ -393,6 +394,7 @@ from routes.agent_recommendations import router as agent_recommendations_router
 from routes.fix_orders_table import router as fix_orders_table_router
 from routes.agent_metrics import router as agent_metrics_router
 from routes.agent_keys import router as agent_keys_router
+from routes.agent_sandbox import router as agent_sandbox_router
 from routes.agent_identity_issuers import router as agent_identity_issuers_router, internal_router as agent_identity_issuers_internal_router
 from routes.payment_grant_issuers import router as payment_grant_issuers_router, internal_router as payment_grant_issuers_internal_router
 from routes.agent_webhooks import router as agent_webhooks_router
@@ -1312,6 +1314,8 @@ app.include_router(employee_agent_mgmt_router)
 # Per-agent purchase activity for staff. Dark: EMPLOYEE_AGENT_ACTIVITY_ENABLED (404 while off).
 app.include_router(employee_agent_activity_router)
 app.include_router(employee_orders_router)
+# The last 24 h on each rail (UCP, VIC, Agent Pay, the MCP door), for staff. Dark: EMPLOYEE_RAILS_ENABLED.
+app.include_router(employee_rails_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)
@@ -1541,6 +1545,7 @@ app.include_router(agent_docs_router)  # Agent developer docs
 app.include_router(fix_orders_table_router)  # Fix orders table structure
 app.include_router(agent_metrics_router)  # Agent API metrics and monitoring
 app.include_router(agent_keys_router)  # Agent API key management
+app.include_router(agent_sandbox_router)  # Developer portal's sandbox (/agents/me/sandbox/*): dark unless PORTAL_SANDBOX_PROVISION_ENABLED is exactly "true"
 app.include_router(agent_identity_issuers_router)  # Federated buyer identity: per-agent user-token issuers (portal self-serve)
 app.include_router(agent_identity_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/identity-issuers)
 app.include_router(payment_grant_issuers_router)  # Which PSPs may authorize money — ADMIN-only registration (Antom lane)

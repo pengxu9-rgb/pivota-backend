@@ -34,7 +34,7 @@ Three lanes, prefer brand-official (ADR-001 precedence):
 
   2. Ratings + reseller INCI (StyleKorean) — for a cohort row carrying a
      stylekorean_global catalog_offers row, re-crawl that offer's SK PDP
-     (catalog_offers.source_ref) POLITELY (PivotaBot UA, retry, inter-request
+     (catalog_offers.source_ref) POLITELY (PivotaAgent UA, retry, inter-request
      delay, per-URL cache) with sitemap_crawler.extract_product, which returns
      _parse_aggregate_rating's (rating_value, rating_count) + the RSC INCI. Write
      the rating to catalog_products (clamped [0,5]) and the INCI via
@@ -335,7 +335,7 @@ async def _process_l1_row(
 
 async def _crawl_pdp_inci(url: str, cache: Dict[str, Optional[str]], delay: float) -> Optional[str]:
     """Polite, cached brand-PDP fetch → inci_from_pdp_html. Returns the INCI string
-    or None. fetch_text carries the PivotaBot UA + Retry-After-aware retry; we add
+    or None. fetch_text carries the PivotaAgent UA + Retry-After-aware retry; we add
     an inter-request delay and run the blocking urllib call off the event loop
     (exactly like lane 2's SK crawl)."""
     if url in cache:
@@ -396,7 +396,7 @@ async def _process_l3_row(
 
 async def _crawl_sk(url: str, cache: Dict[str, Optional[Dict[str, Any]]], delay: float) -> Optional[Dict[str, Any]]:
     """Polite, cached SK PDP fetch+extract. Returns extract_product's dict (rating
-    + RSC INCI) or None. fetch_text carries the PivotaBot UA, timeout, and
+    + RSC INCI) or None. fetch_text carries the PivotaAgent UA, timeout, and
     Retry-After-aware retry; we add an inter-request delay and run the blocking
     urllib call off the event loop."""
     if url in cache:

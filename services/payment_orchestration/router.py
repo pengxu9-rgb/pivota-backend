@@ -20,8 +20,14 @@ the answer.
                               heartbeat for it and passes False)
      item_source_unsupported  the rail takes a merchant cart link only (`item_source=cart_link`)
      offer_code_unsupported   the rail has no field for the buyer's offer code
-     merchant_not_proven      (merchant, market) is not on A2A_RAIL_MERCHANTS: a merchant is routable
-                              to this rail only after a live order there has been proven
+     merchant_not_proven      ONLY WHILE THE RUN CONDITION BELOW IS OFF FOR `a2a`: (merchant, market) is not
+                              on A2A_RAIL_MERCHANTS, the hand-kept list of merchants where a live order was
+                              proven. While PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`, the list is not
+                              read: the rail takes any merchant that publishes an agentic checkout (a fresh
+                              stored UCP or ACP fact, no open challenge or block), the provider's own
+                              requirement (owner decision 2026-12-11: the provider confirmed the rail
+                              works on any store that supports UCP). Every other filter still applies,
+                              and so does the create's own Tier B verdict
      currency_unsupported     the shown currency is not the currency of a market switched on for the
                               rail (a2a_markets.enabled_currencies, `A2A_RAIL_MARKETS`: USD only by
                               default; the rail's amount has no currency field)
@@ -274,7 +280,10 @@ def a2a_unavailable_reason(
         return "item_source_unsupported"
     if has_offer_code:
         return "offer_code_unsupported"
-    if (str(merchant_domain or "").lower(), str(market_country or "").upper()) not in proven_merchants():
+    # The hand-kept merchant list holds only while the merchant's own published checkout is not the gate: with
+    # the run condition on for this rail, that stored fact decides (`agent_run_condition_unmet`, below).
+    if not run_condition_enforced("a2a") and (
+            (str(merchant_domain or "").lower(), str(market_country or "").upper()) not in proven_merchants()):
         return "merchant_not_proven"
     if str(currency or "").upper() not in a2a_markets.enabled_currencies():
         return "currency_unsupported"
