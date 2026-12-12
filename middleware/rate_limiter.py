@@ -5,9 +5,10 @@ Uses in-memory storage (production should use Redis)
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Union
 from datetime import datetime, timedelta
 import time
+import hashlib
 import asyncio
 import ipaddress
 import os
@@ -83,7 +84,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.requests_per_minute = settings.rate_limit_rpm if requests_per_minute == 100 else requests_per_minute
         self.window_seconds = settings.rate_limit_window_seconds
         # Store: api_key -> list of request timestamps
-        self.request_store: Dict[str, List[float]] = defaultdict(list)
+        self.request_store: Dict[Union[str, Tuple[str, str]], List[float]] = defaultdict(list)
         # Lock for thread safety
         self.lock = asyncio.Lock()
         # Optional Redis client for shared rate limiting
@@ -584,10 +585,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._stamp_authenticated_limits(request, response, reset_at)
             return response
 
+        # A pre-resolution observation must not consume the buyer's last
+        # checkout slot. Only this exact method/path has a separate, equally
+        # limited bucket. Global, anonymous and auth guards are unchanged.
+        trace = request.method == "POST" and request.url.path == "/agent/v2/commerce/offer-intents"
+        namespace = "offer_intent_rate_limit" if trace else "rate_limit"
+        counter_key = hashlib.sha256(api_key.encode()).hexdigest() if trace else api_key
+        # A tuple cannot collide with any caller-supplied key string.
+        bucket_key = (namespace, counter_key) if trace else api_key
+
         # Prefer Redis if available for shared limits across instances
         if self.redis is not None:
             minute_bucket = int(now // 60)
-            key = f"rate_limit:{api_key}:{minute_bucket}"
+            key = f"{namespace}:{counter_key}:{minute_bucket}"
             try:
                 current = await self.redis.incr(key)
                 # Ensure TTL is set; subsequent calls keep it
@@ -623,13 +633,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # In-memory fallback
             async with self.lock:
                 # Clean old requests
-                self.request_store[api_key] = [
-                    ts for ts in self.request_store[api_key]
+                self.request_store[bucket_key] = [
+                    ts for ts in self.request_store[bucket_key]
                     if now - ts < self.window_seconds
                 ]
-                request_count = len(self.request_store[api_key])
+                request_count = len(self.request_store[bucket_key])
                 if request_count >= self.requests_per_minute:
-                    oldest_request = min(self.request_store[api_key]) if self.request_store[api_key] else now
+                    oldest_request = min(self.request_store[bucket_key]) if self.request_store[bucket_key] else now
                     reset_in = int(self.window_seconds - (now - oldest_request))
                     # Pre-auth 429, in-memory path — same reasoning as the
                     # Redis branch above: back-off signal, no threshold.
@@ -646,7 +656,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                             "Retry-After": str(max(0, reset_in))
                         }
                     )
-                self.request_store[api_key].append(now)
+                self.request_store[bucket_key].append(now)
                 remaining = self.requests_per_minute - request_count - 1
 
         # Process request
