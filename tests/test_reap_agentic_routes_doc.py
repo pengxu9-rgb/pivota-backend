@@ -41,7 +41,8 @@ RESUME = _section("### Resume a contact-paused purchase")
 
 
 def test_the_resume_route_is_documented_with_its_path():
-    assert "@router.post(\"/purchases/{purchase_id}/resume\")" in ROUTE_SRC
+    # The decorator may carry dependencies (the gateway-only gate, utils/purchase_gateway_channel.py).
+    assert "@router.post(\"/purchases/{purchase_id}/resume\"" in ROUTE_SRC
     assert "`POST /agent/v2/commerce/reap/purchases/{purchase_id}/resume`" in RESUME
 
 

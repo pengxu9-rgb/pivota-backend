@@ -127,6 +127,7 @@ from services.outbound_links_service import (
     extract_shopify_numeric_variant_id,
 )
 from services import a2a_door_live_proof as door_live_proof
+from utils import purchase_gateway_channel as gateway_channel
 from services.shopify_variant_identity import (
     CART_PROOF_SCOPE_NAMED,
     ProvenCartVariant,
@@ -3129,7 +3130,14 @@ def _not_found() -> JSONResponse:
 #: the contract page rather than papered over.
 
 
-@router.post("/purchases/prepare")
+#: PURCHASES ARE OPENED THROUGH THE GATEWAY (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY):
+#: create, prepare and resume require the gateway's signed identity. `/recover` and every GET stay open. The create
+#: defers its refusal past its replay lookup, so a direct caller's same-key retry still replays its purchase.
+_GATEWAY_CREATE_ROUTE = "reap.create"
+
+
+@router.post("/purchases/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    "reap.prepare", agent_context=Depends(get_agent_context)))])
 async def prepare_reap_purchase_selection(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
@@ -3267,7 +3275,8 @@ async def prepare_reap_purchase_selection(
         return _refused(exc)
 
 
-@router.post("/purchases")
+@router.post("/purchases", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    _GATEWAY_CREATE_ROUTE, agent_context=Depends(get_agent_context), defer_for_replay=True))])
 async def start_reap_purchase(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
@@ -3416,6 +3425,10 @@ async def start_reap_purchase(
             idempotency_key=idempotency_key,
             request_hash=request_hash,
         )
+        # GATEWAY-ONLY, settled HERE, after the key lookup and before the dials and every write: a request without the
+        # gateway's identity (enforce) gets the purchase its own key opened and nothing else
+        # (utils/purchase_gateway_channel.py). A no-op when the gate passed, is off or in shadow.
+        gateway_channel.settle_deferred(request, route=_GATEWAY_CREATE_ROUTE, callers_purchase=bool(replayed))
         if replayed and not _is_reap_purchase_id(replayed):
             return _opened_on_another_rail(replayed)
         if replayed:
@@ -3727,6 +3740,12 @@ async def start_reap_purchase(
     except _PurchasePersistenceUnavailable:
         return JSONResponse(status_code=503, content={"error": "checkout_outcome_unknown"})
     except svc.PurchaseRefused as exc:
+        # A refusal before (or at) the key lookup, for a request the gateway-only gate deferred: the 403, unless it is
+        # the conflict naming the caller's own purchase.
+        gateway_channel.settle_deferred(
+            request, route=_GATEWAY_CREATE_ROUTE,
+            callers_purchase=(exc.reason == "idempotency_conflict"
+                              and isinstance(getattr(exc, "existing_purchase_id", None), str)))
         return _refused(_while_create_off(exc, create_off))
 
 
@@ -3778,7 +3797,8 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
         variant_key=selected_key, currency=currency, total_minor=price * req.quantity)
 
 
-@router.post("/purchases/{purchase_id}/resume")
+@router.post("/purchases/{purchase_id}/resume", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    "reap.resume", agent_context=Depends(get_agent_context)))])
 async def resume_reap_purchase(purchase_id: str, request: Request,
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context)):

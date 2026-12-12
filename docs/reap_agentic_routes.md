@@ -36,6 +36,36 @@ Missing or empty `X-Agent-User-JWT` → **401 `agent_user_required`**. (401 and 
 assert that we know who the buyer is and are refusing them. We do not know — there is no token.
 A token that is *present and invalid* already answers 401 from `routes/agent_user_auth`.)
 
+### Purchases are opened through the gateway (`AGENT_PURCHASE_GATEWAY_ONLY`)
+
+Partners buy only through the MCP endpoint, via the gateway. The routes that open or continue a
+purchase, `POST /purchases`, `POST /purchases/prepare` and `POST /purchases/{purchase_id}/resume`,
+also require the **gateway's own identity**: its Google-signed Cloud Run identity token in
+`X-Pivota-Gateway-Identity`, verified against the purchase channel's own audience and
+service-account allow-list (`AGENT_PURCHASE_GATEWAY_OIDC_AUDIENCE`,
+`AGENT_PURCHASE_GATEWAY_SERVICE_ACCOUNTS`; `utils/purchase_gateway_channel.py`). The check runs after
+the agent is authenticated, so a request with no agent credential is still the 401 above.
+
+The dial, read per request: `off` (the default, and any value other than the three) checks
+nothing; `shadow` verifies and logs one WARNING line per call (route, agent, credential class,
+verdict, dial; never a token, key, body or purchase id) and never refuses; `enforce` refuses a
+request without a verified identity:
+
+```json
+{"detail": {"error": "gateway_required", "message": "purchases are made through the MCP endpoint"}}
+```
+
+with **403**, inside the usual envelope. An unconfigured purchase verifier refuses the same way
+(fail closed). `gateway_required` is not a refusal of the purchase: nothing was opened, nothing
+is remembered against the key, and it is not a reason to try another lane.
+
+**A same-key retry still replays.** On create the refusal waits for the idempotency-key lookup:
+a same-key same-body retry of a purchase the caller's key already opened is answered as before
+(its `202`, or the `409 idempotency_conflict` / `opened_on_another_rail` naming it), so a
+purchase opened directly before the dial moved is never stranded. Every other request is the 403.
+
+**Always open:** `POST /purchases/recover` and every `GET`. They open nothing.
+
 ---
 
 ## The error envelope — read this before you write a client
@@ -122,7 +152,8 @@ selection description, **not a reservation or permission to skip create's checks
 checks the selected witness before its first create dispatch, then saves the original body,
 key and buyer session. A missing, refused or uncertain preparation never authorizes another
 checkout route. Original-attempt recovery does not prepare again and remains independent of
-current catalog/proof/scope while create is paused.
+current catalog/proof/scope while create is paused. While `AGENT_PURCHASE_GATEWAY_ONLY=enforce`,
+preparation needs the gateway's identity (`403 gateway_required`; see Authentication).
 
 ---
 
@@ -318,6 +349,7 @@ or that supplies the recipient through `buyer.name` rather than in the address, 
 
 | status | `detail.error` | meaning | what the door should do |
 |---|---|---|---|
+| 403 | `gateway_required` | `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and the request does not carry the gateway's verified identity (see Authentication). Decided after the key lookup: a retry of a purchase your key opened still replays | purchases are made through the MCP endpoint; nothing was opened |
 | 404 | `not_available_on_this_rail` | the dial is off, or the Reap client is unconfigured, and this key names no purchase of yours (a retry of one still replays, above). While create is off a retry the route cannot read is this 404 too, before the key is looked up: one with no `buyer.consent_version`, or any other malformed body | show unavailable; preserve the selected route and original attempt; a retry resends the original body exactly as first sent |
 | 401 | `agent_user_required` | no `X-Agent-User-JWT` | obtain the original buyer session; do not switch routes |
 | 409 | `merchant_not_eligible` | no variant-lane row, or no fresh ELIGIBLE cart-link verdict, for this domain **in the buyer's market**; or, while `PARTNER_AGENT_RUN_CONDITION_RAILS` names `reap`, the merchant does not meet ADR-030 D11's run condition (see below) | show blocked; do not retry through cart-link |
@@ -958,7 +990,7 @@ The canonical hash is identical to create: merchant domain, product/variant, qua
 * `503 checkout_outcome_unknown`: the retirement receipt could not be read, or the key's stored mapping is a refusal marker this server cannot interpret. Retry recovery with the same body and key; never re-POST.
 * `500`: any other database error (for example while reading the key mapping or the purchase). It says nothing about the outcome; retry recovery the same way, never re-POST.
 
-A failed recovery preserves uncertainty; it never authorizes a new payment attempt. Retry read-only recovery or escalate with the original key. On the enabled create route, a same-body replay still returns `202` for the existing purchase and follows the established consent update contract. With create disabled (any of the dials above), a same-body replay of an existing purchase still returns its `202`, read-only (no consent update); a changed body under a key that opened a purchase is still `409 idempotency_conflict` naming it; a key that opened a purchase on another rail is still `409 opened_on_another_rail`. Every other create request, a new attempt or a malformed one alike, is the one `404 not_available_on_this_rail`. Recover remains the read-only lookup. No schema migration is needed. Do not delete or overwrite the key mapping merely because 24 hours elapsed. Older application versions can still perform rollover, so replace all create handlers before relying on the lifetime guarantee.
+Recovery is never behind `AGENT_PURCHASE_GATEWAY_ONLY`: it opens nothing, so a direct caller can always read its own attempt. A failed recovery preserves uncertainty; it never authorizes a new payment attempt. Retry read-only recovery or escalate with the original key. On the enabled create route, a same-body replay still returns `202` for the existing purchase and follows the established consent update contract. With create disabled (any of the dials above), a same-body replay of an existing purchase still returns its `202`, read-only (no consent update); a changed body under a key that opened a purchase is still `409 idempotency_conflict` naming it; a key that opened a purchase on another rail is still `409 opened_on_another_rail`. Every other create request, a new attempt or a malformed one alike, is the one `404 not_available_on_this_rail`. Recover remains the read-only lookup. No schema migration is needed. Do not delete or overwrite the key mapping merely because 24 hours elapsed. Older application versions can still perform rollover, so replace all create handlers before relying on the lifetime guarantee.
 
 
 
@@ -981,7 +1013,8 @@ purchase; otherwise `404 not_available_on_this_rail`, exactly like create. The r
 gate are checked first; the cart-link gate and the pilot scope are checked late, as part of the
 fresh admission, so a purchase can get a `409` (for example `terminal_purchase_not_resumable`)
 before their `404`. **While create is paused, resume is unavailable** and the re-entry window
-keeps running.
+keeps running. While `AGENT_PURCHASE_GATEWAY_ONLY=enforce`, resume also needs the gateway's
+identity (`403 gateway_required`, before any of the above).
 
 **Request.** The **original create body, unchanged**: the same JSON that opened the purchase,
 including the same `idempotency_key`, the same buyer email and shipping address (the server
@@ -1016,6 +1049,7 @@ lists the refusals **in the order the handler checks them**; the first that appl
 
 | status | `detail.error` | meaning | what the door should do |
 |---|---|---|---|
+| 403 | `gateway_required` | `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and the request does not carry the gateway's verified identity (see Authentication); checked before the handler runs | resume through the MCP endpoint; keep polling `GET` |
 | 404 | `not_available_on_this_rail` | rail dark or unconfigured, or the create gate off | show unavailable; keep polling `GET`. The re-entry window is still running |
 | 401 | `agent_user_required` | no `X-Agent-User-JWT` | obtain the original buyer session |
 | 400 | `invalid_request` | the body is not JSON or does not validate as a create body, or an identifier is malformed | send the exact original body |

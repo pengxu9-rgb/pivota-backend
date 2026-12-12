@@ -86,11 +86,20 @@ def enabled() -> bool:
 GATEWAY_IDENTITY_HEADER = "X-Pivota-Gateway-Identity"
 
 
-async def from_gateway(headers: Any) -> bool:
+async def from_gateway(headers: Any, *, state: Any = None) -> bool:
     """True only when `headers` carry a gateway identity token that verifies. Never raises; any failure is False.
+
+    `state` is the request's `request.state`: when the purchase route's gateway-only dependency already VERIFIED this
+    request's identity (utils/purchase_gateway_channel.py, dial shadow or enforce), that identity is reused and the
+    token is not verified a second time. Anything else (no state, the dial off, a refused identity) takes the path
+    below, unchanged.
 
     The verification is synchronous and may fetch Google's certificates, so it runs in a threadpool under the ops
     route's own ceiling. The token is never logged; a refusal logs a short code only."""
+    from utils import purchase_gateway_channel
+
+    if purchase_gateway_channel.verified_identity(state) is not None:
+        return True
     token = ""
     try:
         token = str(headers.get(GATEWAY_IDENTITY_HEADER) or "").strip()

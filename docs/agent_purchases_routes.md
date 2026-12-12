@@ -22,6 +22,27 @@ buyer, in SQL; another owner's purchase and a purchase that does not exist are t
 
 Errors arrive in the app-wide envelope; read the reason at `detail.error`.
 
+### Purchases are opened through the gateway (`AGENT_PURCHASE_GATEWAY_ONLY`)
+
+Partners buy only through the MCP endpoint, via the gateway. `POST /agent/v2/commerce/purchases`
+(and the Reap routes that open or continue a purchase, docs/reap_agentic_routes.md) also require
+the gateway's own Google-signed identity token in `X-Pivota-Gateway-Identity`, verified with the
+purchase channel's own audience and service-account allow-list
+(`AGENT_PURCHASE_GATEWAY_OIDC_AUDIENCE`, `AGENT_PURCHASE_GATEWAY_SERVICE_ACCOUNTS`;
+`utils/purchase_gateway_channel.py`), after the agent is authenticated. The dial, read per request:
+
+| `AGENT_PURCHASE_GATEWAY_ONLY` | effect |
+|---|---|
+| `off` (default; also any unknown value, with a WARNING) | nothing is checked |
+| `shadow` | verified, one WARNING line per call (route, agent, credential class, verdict, dial; never a token, API key, body, idempotency key, purchase id, email or address); never refuses |
+| `enforce` | no verified identity, or an unconfigured verifier: **403** `detail.error` `gateway_required` (`"purchases are made through the MCP endpoint"`) |
+
+The refusal waits for the idempotency-key lookup: a same-key same-body retry of the caller's own
+purchase still replays (and a changed body is still the `409 idempotency_conflict` naming it), so a
+purchase opened directly before the dial moved is never stranded; everything else is the 403.
+Nothing is opened and nothing is remembered against the key. The reads (`GET`) and
+`POST /agent/v2/commerce/reap/purchases/recover` are never behind this dial.
+
 ## `GET /agent/v2/commerce/purchases/{purchase_id}`
 
 `purchase_id` is a `pp_<24 hex>` id, or a rail's own id: Reap `rp_<24 hex>` or A2A `ap_<24 hex>` (a
@@ -633,6 +654,9 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
    merchant row, the Tier B verdict, our catalog price and the shown-money check), the buyer's
    details by the Reap rail's own rules, the amount check (`amount_ok`: no spending cap, see Money), then our click and cart link,
    then the purchase and its key in one transaction (rolled back if another request wins the key).
+
+**403 `gateway_required`**: `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and no verified gateway identity
+(see Authentication); decided right after step 1's key lookup, so a retry still replays.
 
 **Response** (A2A): `202 {"purchase_id": "ap_…", "rail": "a2a", "state": "<unified>", "rail_state": "opened",
 "poll_after_seconds": 5, "variant_title": …}`. Read it with the GET above.

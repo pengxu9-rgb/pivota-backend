@@ -342,6 +342,42 @@ def certs_ttl_seconds() -> float:
     return max(MIN_CERTS_TTL_SECONDS, min(MAX_CERTS_TTL_SECONDS, value))
 
 
+#: STALE-IF-ERROR. Past the TTL, a refresh that FAILS (googleapis down, a timeout, the fetch budget
+#: spent) no longer turns every verification into a refusal: the last GOOD document keeps
+#: verifying for at most this long past its TTL. Bounded, because a document is only a list of
+#: Google's public keys: an old one can only fail to know a NEW key (a refusal), never admit a
+#: token Google did not sign -- and a day is well inside how long Google keeps a retired key
+#: published. Past the grace, the old document is not used at all.
+CERTS_STALE_GRACE_SECONDS = 86400.0
+
+#: After a refresh failed, a copy inside the grace is served WITHOUT trying again for this long, so
+#: an outage costs one blocked fetch per interval rather than one per request.
+CERTS_REFRESH_FAILURE_BACKOFF_SECONDS = 30.0
+
+from contextlib import contextmanager as _contextmanager  # noqa: E402 - kept beside its only user
+
+#: CACHE-ONLY MODE, per thread (the verification runs synchronously on whichever thread calls it).
+#: Inside `certs_cache_only()` a verification NEVER touches the network: a warm document is used
+#: as it is, anything a fetch would be needed for is refused at once, and the fetch it would have
+#: made is handed to one background thread. The purchase channel (utils/purchase_gateway_channel.py)
+#: verifies this way whenever `certs_warm()`; the ops route never does, and is unchanged.
+_cache_only_state = threading.local()
+
+
+@_contextmanager
+def certs_cache_only():
+    previous = getattr(_cache_only_state, "on", False)
+    _cache_only_state.on = True
+    try:
+        yield
+    finally:
+        _cache_only_state.on = previous
+
+
+def _cache_only_active() -> bool:
+    return bool(getattr(_cache_only_state, "on", False))
+
+
 def _http_fetch_certs(url: str) -> Dict[str, Any]:
     """THE ONE PLACE THIS MODULE TOUCHES THE NETWORK. Patched wholesale by the tests, which is
     how "N requests made exactly M fetches" is measured rather than asserted."""
@@ -375,20 +411,67 @@ class _FetchBudget:
             self._stamps = []
 
 
+_certs_warn_lock = threading.Lock()
+_certs_warn_last: Dict[str, float] = {}
+
+
+def _warn_certs_rate_limited(code: str, age_seconds: Optional[float] = None) -> None:
+    """One warning per code per `WARN_INTERVAL_SECONDS`. Codes and an age only: nothing a caller sent."""
+    now = time.monotonic()
+    with _certs_warn_lock:
+        last = _certs_warn_last.get(code)
+        if last is not None and (now - last) < WARN_INTERVAL_SECONDS:
+            return
+        _certs_warn_last[code] = now
+    if age_seconds is None:
+        logger.warning("gateway identity certs: %s", code)
+    else:
+        logger.warning("gateway identity certs: %s (document age=%ds)", code, int(age_seconds))
+
+
 class _CertsCache:
-    """One certs document per URL, with a TTL and a rate-limited `kid`-miss refresh."""
+    """One certs document per URL, with a TTL and a rate-limited `kid`-miss refresh.
+
+    Hardened (all three apply to every caller, the ops route included):
+      * SINGLE-FLIGHT: one fetch per URL at a time. A caller that waited on a fetch in flight takes
+        that fetch's outcome instead of making its own, so a cold burst of N verifications makes ONE
+        fetch, not N (each of which the budget would also have had to absorb).
+      * STALE-IF-ERROR: past the TTL, a failed refresh falls back to the last good document for up
+        to `CERTS_STALE_GRACE_SECONDS` (rate-limited warning), and is not retried for
+        `CERTS_REFRESH_FAILURE_BACKOFF_SECONDS`.
+      * CACHE-ONLY (`certs_cache_only()`): never a fetch on the caller's thread; see above.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._certs: Dict[str, Tuple[Dict[str, Any], float]] = {}
         self._last_kid_refresh: Dict[str, float] = {}
         self._budget = _FetchBudget(CERTS_FETCH_MAX_PER_WINDOW, CERTS_FETCH_WINDOW_SECONDS)
+        # Single-flight state, per URL: the lock a fetch holds, a generation bumped by every
+        # finished fetch, and that fetch's refusal code (None = it succeeded).
+        self._flight_locks: Dict[str, threading.Lock] = {}
+        self._generation: Dict[str, int] = {}
+        self._last_outcome: Dict[str, Optional[str]] = {}
+        self._last_failure_at: Dict[str, float] = {}
+        self._background: Dict[str, threading.Thread] = {}
 
     def reset(self) -> None:
         with self._lock:
             self._certs.clear()
             self._last_kid_refresh.clear()
             self._budget.reset()
+            self._flight_locks.clear()
+            self._generation.clear()
+            self._last_outcome.clear()
+            self._last_failure_at.clear()
+            self._background.clear()
+
+    def _flight_lock(self, url: str) -> threading.Lock:
+        with self._lock:
+            lock = self._flight_locks.get(url)
+            if lock is None:
+                lock = self._flight_locks[url] = threading.Lock()
+            return lock
 
     def _fetch(self, url: str, now: float) -> Dict[str, Any]:
         if not self._budget.take(now):
@@ -403,9 +486,105 @@ class _CertsCache:
             self._certs[url] = (certs, now)
         return certs
 
+    def _single_flight(self, url: str, now: float, satisfied: Any) -> Dict[str, Any]:
+        """Fetch `url` once for everyone waiting. `satisfied(certs)` says whether a document that is
+        in hand by the time this caller holds the flight already answers it (no fetch then)."""
+        with self._lock:
+            generation = self._generation.get(url, 0)
+        with self._flight_lock(url):
+            with self._lock:
+                finished = self._generation.get(url, 0) != generation
+                outcome = self._last_outcome.get(url)
+                entry = self._certs.get(url)
+            if finished:
+                # A fetch finished while this caller waited: its outcome is this caller's too.
+                if outcome is not None:
+                    raise _Refused(outcome)
+                if entry is not None:
+                    return entry[0]
+            if entry is not None and satisfied(entry):
+                return entry[0]
+            try:
+                certs = self._fetch(url, now)
+            except _Refused as refused:
+                with self._lock:
+                    self._generation[url] = self._generation.get(url, 0) + 1
+                    self._last_outcome[url] = refused.code
+                    self._last_failure_at[url] = now
+                raise
+            with self._lock:
+                self._generation[url] = self._generation.get(url, 0) + 1
+                self._last_outcome[url] = None
+                self._last_failure_at.pop(url, None)
+            return certs
+
+    def _in_failure_backoff(self, url: str, now: float) -> bool:
+        with self._lock:
+            failed = self._last_failure_at.get(url)
+        return failed is not None and (now - failed) < CERTS_REFRESH_FAILURE_BACKOFF_SECONDS
+
+    def _refresh_in_background(self, url: str, want_kid: Optional[str] = None) -> None:
+        """At most one background refresh per URL at a time; never raises, never blocks the caller.
+        Skipped (no fetch) when, by the time it runs, a fresh document already answers it."""
+        with self._lock:
+            running = self._background.get(url)
+            if running is not None and running.is_alive():
+                return
+
+            def _run() -> None:
+                started = time.monotonic()
+                try:
+                    self._single_flight(url, started, lambda e: (
+                        (started - e[1]) < certs_ttl_seconds() and (want_kid is None or want_kid in e[0])))
+                except _Refused as refused:
+                    _warn_certs_rate_limited(f"background_refresh_failed:{refused.code}")
+                except Exception:  # noqa: BLE001 - a background refresh must never take anything down
+                    _warn_certs_rate_limited("background_refresh_failed:unexpected_error")
+
+            thread = threading.Thread(target=_run, name="gateway-oidc-certs-refresh", daemon=True)
+            self._background[url] = thread
+        thread.start()
+
+    def warm(self, url: str = GOOGLE_OAUTH2_CERTS_URL) -> bool:
+        """A good document is in hand: inside its TTL, or past it but inside the stale grace."""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._certs.get(url)
+        return entry is not None and (now - entry[1]) < certs_ttl_seconds() + CERTS_STALE_GRACE_SECONDS
+
+    def refresh_now(self, url: str = GOOGLE_OAUTH2_CERTS_URL) -> Dict[str, Any]:
+        """One (single-flight) fetch unless a fresh document is already in hand. The pre-warm."""
+        now = time.monotonic()
+        return self._single_flight(url, now, lambda e: (now - e[1]) < certs_ttl_seconds())
+
+    def _cached_only(self, kid: str, url: str, now: float, ttl: float) -> Dict[str, Any]:
+        with self._lock:
+            entry = self._certs.get(url)
+        if entry is None or (now - entry[1]) >= ttl + CERTS_STALE_GRACE_SECONDS:
+            self._refresh_in_background(url)
+            raise _Refused("certs_not_warm")
+        cached, fetched_at = entry
+        age = now - fetched_at
+        if age >= ttl and not self._in_failure_backoff(url, now):
+            self._refresh_in_background(url)
+        if kid in cached:
+            if age >= ttl and self._in_failure_backoff(url, now):
+                _warn_certs_rate_limited("serving_stale_after_failed_refresh", age)
+            return cached
+        # A kid the warm document does not know: refused now, and a refresh in the background --
+        # under the SAME once-per-interval limit as the blocking path's kid-miss refresh.
+        with self._lock:
+            last = self._last_kid_refresh.get(url)
+            allowed = last is None or (now - last) >= CERTS_KID_REFRESH_MIN_INTERVAL_SECONDS
+            if allowed:
+                self._last_kid_refresh[url] = now
+        if allowed:
+            self._refresh_in_background(url, want_kid=kid)
+        raise _Refused("unknown_kid")
+
     def certs_for_kid(self, kid: str, url: str = GOOGLE_OAUTH2_CERTS_URL) -> Dict[str, Any]:
         """The certs document that contains `kid`, or `_Refused`. At most one fetch, and only
-        when there is a reason for one."""
+        when there is a reason for one -- and none at all in cache-only mode."""
         now = time.monotonic()
         ttl = certs_ttl_seconds()
         with self._lock:
@@ -416,9 +595,25 @@ class _CertsCache:
         if fresh and kid in cached:
             return cached
 
+        if _cache_only_active():
+            return self._cached_only(kid, url, now, ttl)
+
         if not fresh:
-            # Nothing usable in hand: one fetch, and whatever comes back must contain the kid.
-            certs = self._fetch(url, now)
+            # Past the TTL with a usable copy, inside a failure backoff: the copy, no new attempt.
+            stale_ok = (entry is not None and kid in cached
+                        and (now - entry[1]) < ttl + CERTS_STALE_GRACE_SECONDS)
+            if stale_ok and self._in_failure_backoff(url, now):
+                _warn_certs_rate_limited("serving_stale_after_failed_refresh", now - entry[1])
+                return cached
+            # One fetch (shared with whoever else is waiting on it); whatever comes back must
+            # contain the kid.
+            try:
+                certs = self._single_flight(url, now, lambda e: (now - e[1]) < ttl and kid in e[0])
+            except _Refused:
+                if stale_ok:
+                    _warn_certs_rate_limited("serving_stale_after_failed_refresh", now - entry[1])
+                    return cached
+                raise
             if kid not in certs:
                 raise _Refused("unknown_kid")
             return certs
@@ -433,7 +628,7 @@ class _CertsCache:
                 raise _Refused("unknown_kid")
             self._last_kid_refresh[url] = now
 
-        certs = self._fetch(url, now)
+        certs = self._single_flight(url, now, lambda e: kid in e[0])
         if kid not in certs:
             raise _Refused("unknown_kid")
         return certs
@@ -442,8 +637,35 @@ class _CertsCache:
 _certs_cache = _CertsCache()
 
 
+def certs_warm() -> bool:
+    """A good Google certs document is in hand (see `_CertsCache.warm`): a verification inside
+    `certs_cache_only()` can then answer without any network."""
+    return _certs_cache.warm()
+
+
+def prewarm_certs() -> bool:
+    """Fetch the certs document once, now, so the first verification after boot has it in hand.
+    Never raises; True when a document is in hand afterwards. Synchronous: call it off the loop."""
+    try:
+        _certs_cache.refresh_now()
+    except _Refused as refused:
+        _warn_certs_rate_limited(f"prewarm_failed:{refused.code}")
+    except Exception:  # noqa: BLE001 - a pre-warm must never fail a boot
+        _warn_certs_rate_limited("prewarm_failed:unexpected_error")
+    return certs_warm()
+
+
+def start_certs_prewarm() -> threading.Thread:
+    """`prewarm_certs` on a daemon thread: the boot never waits for googleapis."""
+    thread = threading.Thread(target=prewarm_certs, name="gateway-oidc-certs-prewarm", daemon=True)
+    thread.start()
+    return thread
+
+
 def _reset_certs_cache_for_test() -> None:
     _certs_cache.reset()
+    with _certs_warn_lock:
+        _certs_warn_last.clear()
 
 
 def _b64url_json(segment: str) -> Dict[str, Any]:
