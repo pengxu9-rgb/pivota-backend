@@ -32,7 +32,6 @@ owner-scoped `_owner_view`. "Not yours" and "does not exist" are the same 404.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import re
 from typing import Any, Dict, Literal, Mapping, Optional
@@ -454,10 +453,8 @@ async def create_purchase(
             quantity=int(req.quantity), email=buyer_email, shipping_address=shipping_address,
             return_url=return_url, item_source=req.item_source, offer_code=offer_code,
             expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
+            magento_checkout=req.magento_checkout.model_dump(mode="json") if req.magento_checkout else None,
         )
-
-        if req.magento_checkout:
-            request_hash = hashlib.sha256((request_hash + req.magento_checkout.model_dump_json()).encode()).hexdigest()
 
         # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
         replayed = await reap_routes._replayed_purchase_id(

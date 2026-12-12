@@ -2120,3 +2120,79 @@ async def test_magento_prepared_cart_is_never_dispatched_as_a_shopify_link_or_re
     assert seen == [(program, "store-test", "US", "USD")]
     assert not stubs.reap and not stubs.clicks and not stubs.catalog
     await _nothing_written()
+
+
+_MAGENTO_SCOPE = {"store_id": "store-test", "store_view_code": "default", "method": "card", "program": "vic"}
+
+
+async def test_a_magento_cart_key_row_is_keyed_replays_its_body_and_conflicts_on_another_scope(
+    client, stubs, monkeypatch
+):
+    """The Magento checkout scope is folded INTO the keyed fingerprint (routes/agent_commerce_reap._request_hash),
+    so the key row holds an `h2:` value, the same body replays, and another scope under the key is a 409. No rail
+    opens a Magento cart today, so the router is forced to the A2A rail here to land a key row at all."""
+    from services.payment_orchestration import magento_acceptance
+    from services.purchase_request_fingerprint import KEYED_RE
+
+    async def eligibility(scope, **facts):
+        return {}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **_: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail", dropped={"reap": "a2a_preferred"}))
+
+    def magento(**scope):
+        return body(item_source="magento_guest_cart", magento_checkout={**_MAGENTO_SCOPE, **scope})
+
+    first = await client.post(BASE, magento())
+    assert first.status_code == 202, first.text
+    pid = first.json()["purchase_id"]
+    stored = await _stored_request_hash()
+    assert KEYED_RE.fullmatch(stored), stored
+    req = unified_routes.CreatePurchaseRequest.model_validate(magento())
+    expected = reap_routes._request_hash(
+        merchant_domain=SHOP, product_key="pk_1", variant_key=None, quantity=1, email=EMAIL,
+        shipping_address=reap_routes._buyer_address_for_client(req.buyer), return_url=reap_routes._default_return_url(),
+        item_source="magento_guest_cart", expected_unit_price_minor=2820, expected_currency="USD",
+        magento_checkout=_MAGENTO_SCOPE)
+    assert stored == expected.keyed
+
+    again = await client.post(BASE, magento())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid, again.text
+    for changed in (magento(method="other_card"), magento(store_view_code="second"),
+                    magento(program="mastercard_agent_pay"), magento(store_id="store-other")):
+        resp = await client.post(BASE, changed)
+        assert resp.status_code == 409 and "idempotency_conflict" in resp.text, resp.text
+        detail = resp.json().get("detail") or resp.json()
+        assert detail["purchase_id"] == pid
+    # The same key for the same item as a plain cart link is another body too.
+    assert (await client.post(BASE, body())).status_code == 409
+    assert await _stored_request_hash() == stored and await _count("a2a_rail_purchases") == 1
+
+
+def test_a_non_magento_fingerprint_is_byte_for_byte_the_one_before_the_magento_scope(monkeypatch):
+    """Pinned from main's `_request_hash` (before the Magento scope was a fact) under this test key: no
+    stored key row of an existing request changes meaning. The scope is a fact only when present."""
+    from services.purchase_request_fingerprint import KEY_ENV
+
+    monkeypatch.setenv(KEY_ENV, "test-only-purchase-request-hash-key-not-a-secret")
+    address = {"addressLine1": "1 Test St", "country": "US"}
+    cart = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD")
+    assert (cart.keyed, cart.legacy_sha256) == (
+        "h2:2c87a174bcc1119152c1ca54c1889fd17ac8d95e27877066dd39cab50b32a",
+        "f06734dc1eb78f6a63d3f46ab457e747cd6569e16f94fb0d5d305fd354d6d2d0")
+    variant = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key="pk_1::sku_1", quantity=2,
+        email="ada@example.test", shipping_address=address, return_url="https://return.example/done",
+        offer_code="SAVE10")
+    assert (variant.keyed, variant.legacy_sha256) == (
+        "h2:38cce629b4c429522cd7ac3af3fec3889091136d7889ccb04e0065a7f0243",
+        "bc1f70faa64d151a9bd946a07adb2a3a7051c2a04544b3cf872690b6a834e700")
+    assert reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD", magento_checkout=None) == cart
