@@ -251,7 +251,7 @@ def test_render_refuses_a_sandbox_project_that_is_not_one(tmp_path, project):
 
 def test_every_listed_secret_is_in_the_inventory_and_the_lists_cover_every_service():
     names = {p.stem for p in (SANDBOX / "secrets").glob("*.list")}
-    assert names == {"web", "worker", "gateway", "agenpaz", "catalog-import", "schema-apply", "ops"}
+    assert names == {"web", "worker", "gateway", "agenpaz", "provision", "catalog-import", "schema-apply", "ops"}
     for p in (SANDBOX / "secrets").glob("*.list"):
         for line in p.read_text().split():
             assert line.split("=", 1)[1] in check_profile.ALLOWED_SECRETS
