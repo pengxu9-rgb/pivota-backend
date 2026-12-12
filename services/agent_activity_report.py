@@ -498,7 +498,7 @@ def handoff_status(row: Mapping[str, Any]) -> Tuple[str, bool, bool]:
         observed = _aware(row.get("edge_converted_at")) or _aware(row.get("edge_created_at"))
         if observed and (since is None or observed >= since):
             rail_sourced = bool(row.get("edge_rail_sourced")) or str(row.get("referral_surface") or "") in (
-                "reap_cart_link", "a2a_cart_link")
+                "reap_cart_link", "a2a_cart_link", "shop_pay_cart_link")
             return handoff.STATUS_ORDER_OBSERVED, followed, rail_sourced
     return status, followed, False
 
