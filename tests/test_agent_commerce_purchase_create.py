@@ -611,7 +611,7 @@ def _policy_body():
     return request
 
 
-async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(client, stubs, monkeypatch):
+def _link_policy_stubs(monkeypatch):
     # The product URL cases own the real catalog checks. Here exercise the real routing plan and key.
     monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
 
@@ -634,6 +634,10 @@ async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(
     monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
     monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
     monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+
+
+async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(client, stubs, monkeypatch):
+    _link_policy_stubs(monkeypatch)
     request = _policy_body()
     opened = await client.post(BASE, request)
     assert opened.status_code == 202, opened.text
@@ -646,6 +650,80 @@ async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(
     retry = await client.post(BASE, request)
     assert retry.status_code == 202 and retry.json()["purchase_id"] == pid
     assert len(stubs.clicks) == 1 and len(stubs.catalog) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("disabled,missing", [
+    ("A2A_SHIPPING_CAPTURE_ENABLED", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_GATE", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_WRITE_ENABLED", ("shipping_address",)),
+    ("AGENPAS_INTERNAL_READ_ENABLED", ("email",)),
+    ("AGENT_PURCHASE_LINK_PREPARE_ENABLED", ("email", "shipping_address")),
+])
+async def test_hosted_link_replay_survives_capture_shutdown(client, stubs, monkeypatch, disabled, missing):
+    from tests.test_agenpas_shipping_address import CAPTURE_ENV
+
+    _link_policy_stubs(monkeypatch)
+    for name, value in {
+        **CAPTURE_ENV, "AGENPAS_INTERNAL_READ_ENABLED": "1", "A2A_RAIL_CHECKOUT_STEP_ENABLED": "1",
+        "A2A_RAIL_TOKEN_STEP_ENABLED": "1", "PIVOTA_ENV": "staging",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert unified_routes.shipping_capture.capture_enabled()
+    request = _policy_body()
+    for field in missing:
+        request["buyer"].pop(field)
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    assert pid.startswith("ap_")
+    before = await _every_row()
+    monkeypatch.setenv(disabled, "0")
+
+    async def never(*args, **kwargs):
+        pytest.fail("replay or blocked create reached a fresh admission check")
+
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", never)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", never)
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json() == opened.json()
+    _assert_dark(await client.post(BASE, {**request, "idempotency_key": "fresh"}))
+    changed = await client.post(BASE, {**request, "quantity": 2})
+    assert changed.status_code == 409 and "idempotency_conflict" in changed.text and pid in changed.text
+    for attr, other in (("agent_id", "agent_other"), ("agent_user_ref", "other-buyer")):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(CALLER, attr, other)
+            response = await client.post(BASE, request)
+            _assert_dark(response)
+            assert pid not in response.text
+    assert await _every_row() == before
+    assert len(stubs.clicks) == len(stubs.catalog) == 1 and not stubs.reap
+
+
+async def test_capture_off_replay_is_only_for_tagged_a2a_product_links(client, stubs, monkeypatch):
+    monkeypatch.setenv("A2A_SHIPPING_CAPTURE_ENABLED", "0")
+    request = _policy_body()
+    request["buyer"].pop("shipping_address")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unexpected lookup or rail handoff")
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", unexpected)
+    for preference in (None, {"rail": "a2a"}, {"rail": "a2a", "source": "other"},
+                       {"rail": "reap", "source": "link_policy"}, {"rail": "shop_pay", "source": "link_policy"}):
+        response = await client.post(BASE, {**request, "payment_preference": preference})
+        assert response.status_code == 400 and "invalid_request" in response.text
+    catalog = {**request, "product_key": "pk_1"}
+    catalog.pop("product_url")
+    assert (await client.post(BASE, catalog)).status_code == 400
+
+    async def other_rail(**kwargs):
+        return "rp_" + "a" * 24
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", other_rail)
+    monkeypatch.setattr(reap_routes, "_owner_view", unexpected)
+    _assert_dark(await client.post(BASE, request))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
 
 
 async def test_link_policy_refuses_a_woo_seller_before_any_lookup_and_still_replays_the_owner(
