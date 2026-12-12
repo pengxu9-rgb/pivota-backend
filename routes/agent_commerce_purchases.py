@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from typing import Any, Dict, Literal, Mapping, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -49,7 +51,7 @@ import routes.agent_commerce_reap as reap_routes
 import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
-from routes.agent_auth import AgentContext, get_agent_context
+from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink
@@ -367,6 +369,115 @@ async def _a2a_agent_may_run(route_facts: Mapping[str, Any], *, merchant_host: s
     return await agent_run_condition.agent_may_run("a2a", merchant_host, agent_id=str(route_facts["agent_id"]))
 
 
+_PREPARE_ENABLED = "AGENT_PURCHASE_LINK_PREPARE_ENABLED"
+
+
+def _link_prepare_enabled(agent_id: str) -> bool:
+    return (
+        (os.getenv(_PREPARE_ENABLED) or "").strip().lower() in {"1", "true", "yes", "on"}
+        and rail_router.is_enabled() and purchases.is_enabled()
+        and rail_router.a2a_create_dials_on() and agent_id in rail_router.pilot_agents()
+    )
+
+
+def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
+    return market == "US" and currency == "USD" and a2a_markets.market_enabled(market)
+
+
+@router.post("/prepare")
+async def prepare_purchase_link(
+    request: Request,
+    context: AgentContext = Depends(get_agent_context),
+    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+):
+    """Preview a stored selection for the caller's product link.
+
+    No new buyer, attempt, consent, click, merchant request or provider action. The URL is
+    only a lookup key. Create still checks the original selectors and expected money afresh.
+    """
+    agent_id = str(context.agent_id)
+    if not _link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
+        return _dark()
+    try:
+        reap_routes._require_agent_user(agent_user)
+        try:
+            req = reap_routes.PreparePurchaseSelectionRequest.model_validate(await request.json())
+        except (ValueError, TypeError):
+            raise reap_svc.PurchaseRefused("invalid_request") from None
+        if ("product_key" in req.model_fields_set or not req.product_url
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", req.variant_id)
+                or not re.fullmatch(r"[A-Za-z]{2}", req.market_country)
+                or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", req.merchant_domain)):
+            raise reap_svc.PurchaseRefused("invalid_request")
+        merchant_host = req.merchant_domain.lower()
+        merchant_domain = reap_routes._merchant_domain_key(merchant_host)
+        _, _, normalized = reap_routes._product_selector(req, merchant_host)
+        # The shared selector already checked the host, URL syntax and every embedded variant.
+        parts = urlsplit(req.product_url)
+        if parts.scheme != "https" or parts.port not in (None, 443) or "\\" in req.product_url:
+            raise reap_svc.PurchaseRefused("invalid_request")
+        market = req.market_country.upper()
+        currency = a2a_markets.currency_for(market)
+        if not _link_market_enabled(market, currency):
+            return _dark()
+
+        # Ask the same policy as an explicit A2A create. Do this outside the snapshot
+        # (the run-condition reader requires it), before resolving any catalog identity.
+        route_facts = dict(
+            agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
+            item_source=req.item_source, currency=currency, has_offer_code=False,
+            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred="a2a"),
+        )
+        choice = rail_router.choose_rail(
+            **route_facts, preferred="a2a",
+            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred="a2a"),
+        )
+        if choice.rail != "a2a":
+            return _dark()
+
+        async with database.transaction():
+            if IS_POSTGRES:
+                await database.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            if purchasability.is_enforcement_enabled() and not await purchasability.is_purchasable(
+                merchant_domain, market
+            ):
+                raise reap_svc.PurchaseRefused("merchant_not_purchasable")
+            await reap_routes._refuse_if_merchant_disabled(merchant_domain=merchant_domain, market_country=market)
+            if not await tierb_eligibility.is_cart_link_eligible(merchant_host, market):
+                raise reap_svc.PurchaseRefused("merchant_not_eligible")
+            product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, normalized, market)
+            await reap_routes._refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market, product_key=product_key,
+            )
+            facts, resolved_id, variant_key = await reap_routes._checked_cart_selection(
+                context=context, merchant_host=merchant_host, market=market, product_key=product_key,
+                variant_id=req.variant_id, market_currency=currency,
+            )
+            if not rail_router.amount_ok(facts["our_price_minor"] * req.quantity, currency):
+                raise reap_svc.PurchaseRefused("amount_over_limit")
+            if not _link_prepare_enabled(agent_id):
+                return _dark()
+            selection = {
+                "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
+                "product_key": product_key, "variant_id": resolved_id, "variant_key": variant_key,
+                "quantity": req.quantity, "unit_price_minor": facts["our_price_minor"], "currency": currency,
+                "product_name": facts.get("product_name"), "variant_title": facts.get("variant_title"),
+            }
+        # Server-side routing hint for the adapter. Carry that explicit preference on
+        # create so a disabled pilot cannot silently fall back to a different provider.
+        return JSONResponse(
+            content={"selection": selection, "execution_rail": choice.rail},
+            headers={"Cache-Control": "no-store"},
+        )
+    except reap_svc.PurchaseRefused as exc:
+        if exc.reason == "not_available_on_this_rail":
+            return _dark()
+        return reap_routes._refused(exc)
+    except Exception as exc:  # Driver errors may contain bind values. Never log the raw error.
+        logger.warning("agent_purchases: link preparation failed error_type=%s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"error": "selection_unavailable"})
+
+
 @router.post("")
 async def create_purchase(
     request: Request,
@@ -465,6 +576,18 @@ async def create_purchase(
             raise reap_svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required")
         preferred = req.payment_preference.rail if req.payment_preference else None
+        # Read this optional adapter marker only after the key lookup. The existing
+        # preference model ignores extra fields on historical requests and retries.
+        preference = payload.get("payment_preference")
+        link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
+        # Only new attempts reach here. Never require a fresh preview or a live pilot to
+        # recover an existing purchase. This policy adds restrictions to normal admission.
+        if link_policy and (
+            preferred != "a2a" or req.item_source != "cart_link" or not product_url
+            or not _link_prepare_enabled(agent_id)
+            or not _link_market_enabled(market_country, req.expected_currency)
+        ):
+            return _dark()
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
             item_source=req.item_source, currency=str(req.expected_currency or ""),
@@ -477,6 +600,13 @@ async def create_purchase(
             **route_facts, preferred=preferred,
             agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
         )
+        if link_policy:
+            if choice.rail != "a2a":
+                return _dark()
+            # Policy pinned this rail, not the buyer. Preserve that distinction in the ledger.
+            choice = rail_router.RailChoice(
+                rail=choice.rail, basis="orchestrator_selected_rail", dropped={"reap": "link_policy"},
+            )
         if choice.rail == "reap":
             # The Reap route writes this purchase's parent row. The decision travels to it on the
             # request's server-side state (nothing a caller sends reaches `request.state`), so the
@@ -511,9 +641,9 @@ async def create_purchase(
             raise refused
         try:
             return await _open_a2a_purchase(
-                req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
-            product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
-            consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
+                req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
+                product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
+                consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
                 idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
             )
         except _LostKeyRace:
@@ -529,13 +659,14 @@ async def create_purchase(
 
 
 async def _open_a2a_purchase(
-    *, req: CreatePurchaseRequest, agent_id: str, owner: str, merchant_host: str, merchant_domain: str,
+    *, req: CreatePurchaseRequest, context: AgentContext, owner: str, merchant_host: str, merchant_domain: str,
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
+    agent_id = str(context.agent_id)
     # The Reap rail's own buyer admission (pure): a real email, printable text, the client's required
     # address fields. Its cleaned values are what is stored and later sent to the rail.
     stored_email: Optional[str]
@@ -569,7 +700,7 @@ async def _open_a2a_purchase(
     if product_key is None:
         # A `product_url` (A2A opens here; Reap resolves its own from the raw body): OUR record's key, after
         # the replay lookup and the merchant gates, as on the Reap route.
-        product_key = await reap_routes._resolved_product_key(None, product_url, market_country)
+        product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, product_url, market_country)
     # ADR-033 P4: the seller, again, now that the product (and so its brand) is known.
     await reap_routes._refuse_if_seller_excluded(
         merchant_domain=merchant_domain, market_country=market_country, product_key=product_key)
@@ -584,6 +715,8 @@ async def _open_a2a_purchase(
         market_currency=a2a_markets.currency_for(market_country))
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
+    if product_url is not None:
+        reap_routes._require_link_seller(context, seller_ref)
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
     if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
         raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")

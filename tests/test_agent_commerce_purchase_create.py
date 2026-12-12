@@ -560,6 +560,62 @@ async def test_an_explicit_a2a_choice_it_cannot_take_is_a_404_never_reap(client,
     await _nothing_written()
 
 
+def _policy_body():
+    request = body(product_url=f"https://{SHOP}/products/gloss", variant_id=VARIANT,
+                   payment_preference={"rail": "a2a", "source": "link_policy"})
+    request.pop("product_key")
+    return request
+
+
+async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(client, stubs, monkeypatch):
+    # The product URL cases own the real catalog checks. Here exercise the real routing plan and key.
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+
+    async def resolve(*args, **kwargs):
+        return FACTS["product_key"]
+
+    async def sku(**kwargs):
+        return None
+
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+    request = _policy_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
+    plan = json.loads(parent["routing_plan"]) if isinstance(parent["routing_plan"], str) else parent["routing_plan"]
+    assert plan["basis"] == "orchestrator_selected_rail" and plan["dropped"] == {"reap": "link_policy"}
+    monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    monkeypatch.setattr(CALLER, "allowed_merchants", [])
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == pid
+    assert len(stubs.clicks) == 1 and len(stubs.catalog) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("case", ["dark", "unhealthy", "catalog", "reap", "shop_pay", "country", "currency"])
+async def test_link_policy_can_only_narrow_and_never_falls_back(client, stubs, monkeypatch, case):
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    request = _policy_body()
+    if case == "dark":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    elif case == "unhealthy":
+        await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
+    elif case == "catalog":
+        request.pop("product_url")
+        request["product_key"] = FACTS["product_key"]
+    elif case in ("reap", "shop_pay"):
+        request["payment_preference"]["rail"] = case
+    elif case == "country":
+        request["buyer"]["shipping_address"]["country"] = "CA"
+    else:
+        request["expected_currency"] = "CAD"
+    response = await client.post(BASE, request)
+    assert response.status_code == 404, response.text
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
 async def test_an_explicit_a2a_choice_records_the_buyer_as_the_decider(client):
     pid = (await client.post(BASE, body(payment_preference={"rail": "a2a"}))).json()["purchase_id"]
     parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
