@@ -265,3 +265,17 @@ async def test_cohort_window_and_pending_retry(client):
     result = (await metric())["by_entry"]["external_link"]
     assert result["submission_success"]["rate"] == 0.5
     assert result["request_conversion"]["rate"] == 0 and result["reconciliation_required"] == 1
+
+
+async def test_orphan_completion_needs_review_without_manufacturing_a_submission(client):
+    pid = (await client.post(BASE, body(offer_trace=trace()))).json()["purchase_id"]
+    await record(pid, "rail_completed")
+    result = (await metric())["by_entry"]["external_link"]
+    assert result["evidence_without_dispatch"] == result["reconciliation_required"] == 1
+    assert result["submission_success"]["denominator"] == 0
+    assert result["request_conversion"]["numerator"] == 0
+    await record(pid, "dispatched")
+    next_result = (await metric())["by_entry"]["external_link"]
+    assert next_result["evidence_without_dispatch"] == 0
+    assert next_result["unresolved_submissions"]["numerator"] == 1
+    assert next_result["reconciliation_required"] == 1

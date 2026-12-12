@@ -31,8 +31,17 @@ META = dict(converting_shop_domain=SHOP, shopify_paid_item_v1=ITEM,
 async def store(monkeypatch):
     monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
     # When the companion paid-item projection is absent from this branch, isolate its store gate.
-    monkeypatch.setitem(sys.modules, "services.purchase_item_evidence", SimpleNamespace(
-        enabled_for=lambda seller, domain: seller == "merchant" and domain == SHOP))
+    try:
+        from services.purchase_item_evidence import enabled_for
+    except ModuleNotFoundError as exc:
+        if exc.name != "services.purchase_item_evidence":
+            raise
+        monkeypatch.setitem(sys.modules, "services.purchase_item_evidence", SimpleNamespace(
+            enabled_for=lambda seller, domain: seller == "merchant" and domain == SHOP))
+    else:
+        monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_ENABLED", "1")
+        monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", "merchant=" + SHOP)
+        assert enabled_for("merchant", SHOP)
     connected = database.is_connected
     if not connected:
         await database.connect()

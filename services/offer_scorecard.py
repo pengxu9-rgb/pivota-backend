@@ -100,8 +100,9 @@ def _summarize(rows, *, channel, now, hours):
         actions = list(submissions[checkout].values())
         attempts = sorted((a for a in actions if "dispatched" in a),
                           key=lambda a: (_aware(a["dispatched"]["occurred_at"]), a["dispatched"]["submission_key"]))
-        orphan = any(("paid" in a or "receipt_matched" in a or "conflict" in a)
+        orphan = any(("rail_completed" in a or "paid" in a or "receipt_matched" in a or "conflict" in a)
                      and "dispatched" not in a for a in actions)
+        totals["orphan_evidence"] += orphan
         results = [_submission(a) for a in attempts]
         pays = [a for a, status in zip(attempts, results) if status == "paid"]
         held = orphan or any(s in {"conflict", "unresolved"} for s in results)
@@ -149,6 +150,7 @@ def _summarize(rows, *, channel, now, hours):
         "unresolved_submissions": _ratio(totals["unresolved"], totals["submitted"]),
         "paid_without_confirmation": _ratio(totals["unconfirmed"], totals["paid_checkouts"]),
         "reconciliation_required": totals["reconciliation_required"],
+        "evidence_without_dispatch": totals["orphan_evidence"],
         "rail_summary": {name: {"checkouts": c["checkouts"], "submission_success": _ratio(c["paid"], c["submitted"])}
                          for name, c in sorted(by_rail.items())},
         "merchant_summary": [
