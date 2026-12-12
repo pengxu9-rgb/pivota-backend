@@ -110,3 +110,16 @@ def test_the_owner_secret_is_never_named_by_value():
     out = str(G.sandbox_violations(_provision_env(SANDBOX_PROVISION_OWNER_SECRET=secret,
                                                    SOME_NEW_FEATURE_ENABLED="1")))
     assert secret not in out
+
+
+def test_the_refused_lb_digest_setting_and_a_sandbox_reserved_issuer_pass_the_guard():
+    """The two settings the provision service's start check needs (routes/sandbox_provision.check_start_settings)
+    are ones the guard lets through: digests are 64-hex text, and the sandbox's own issuer is an allowed host."""
+    from services import pinned_fetch
+
+    digests = ",".join(pinned_fetch.lb_ip_digest(a) for a in ("192.0.2.1", "198.51.100.7", "203.0.113.9",
+                                                               "2001:db8::1"))
+    env = _provision_env(SANDBOX_REFUSED_LB_IP_DIGESTS=digests,
+                         AGENT_IDENTITY_RESERVED_ISSUERS="https://sandbox.mcp.pivota.cc")
+    assert G.sandbox_violations(env) == []
+    assert pinned_fetch.refused_lb_ip_digests(env) and len(pinned_fetch.refused_lb_ip_digests(env)) == 4
