@@ -54,7 +54,7 @@ The router takes `shop_pay` on an EXPLICIT choice only. The no-choice rule (A2A 
 ### D4. Tokens and buyer data
 
 - Login: Shop OAuth (authorization code with PKCE) at `accounts.shop.app`, started from our page per purchase; `state` is a single-use HMAC bound to the purchase and the link token, 10 minutes. The client secret never leaves the backend.
-- The buyer-linked token (60 minutes, not refreshed) is encrypted on the rail row, used only by the worker, and erased at the terminal state or at 60 minutes, whichever is first. The Shop access token and the exchange grant are used once in memory and dropped. No refresh token is asked for or kept. No token appears in a log, a webhook, the public read or the page.
+- The buyer-linked token (60 minutes, not refreshed) is encrypted on the rail row, never leaves the backend (its only users are the worker, the sender and the buyer page's review read, which shows the wallet address without storing it), and is erased at the terminal state or at 60 minutes, whichever is first. The Shop access token and the exchange grant are used once in memory and dropped. No refresh token is asked for or kept. No token appears in a log, a webhook, the public read or the page.
 - The address is read through for display and never stored, and the rail keeps no email or phone. That is within the owner's 2026-12-10 rule (buyer contact per purchase only, no saved contacts).
 - Nothing outlives the purchase: no Pivota account for the buyer.
 
