@@ -286,6 +286,8 @@ VALUES: Dict[Any, Any] = {
     # Named, since 316's terminal CHECK also lists states and the first word of a list would be 'completed'.
     ("shop_pay_purchases", "state"): "'opened'",
     ("reap_agentic_enrollments", "status"): "'dead'",
+    # 320's CHECK wants a grant's interval to end after it starts.
+    ("offer_graph_grants", "valid_until"): "now() + interval '1 day'",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
     ("agent_webhook_deliveries", "status"): "'delivered'", ("authorization_tokens", "used_at"): "now()",

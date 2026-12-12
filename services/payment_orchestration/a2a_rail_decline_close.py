@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Mapping, Optional
 
 import db.a2a_rail_ledger as ledger
+from services import offer_payments
 from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker
 
 logger = logging.getLogger(__name__)
@@ -296,6 +297,7 @@ async def close(purchase_id: str, *, expected: Expected, evidence: Evidence, ope
         if current is not None and current.get("state") == "failed" and current.get("last_error_code") == RESOLUTION_CODE:
             audit = await ledger.get_manual_resolution(purchase_id)
             if audit and audit.get("evidence_sha256") == digest and audit.get("operator_ref") == operator:
+                await offer_payments.observe("a2a", purchase_id, "declined")
                 return {"outcome": "already_resolved", "reason": RESOLUTION_CODE}
             raise CloseRefused("already_closed_with_other_evidence")
 
@@ -313,6 +315,7 @@ async def close(purchase_id: str, *, expected: Expected, evidence: Evidence, ope
         # The ledger's own refusals (a lost fence, a malformed id): named, never a value.
         reason = str(exc) if re.match(r"^[a-z_]{3,64}\Z", str(exc)) else "write_refused"
         return {"outcome": "refused", "reason": reason}
+    await offer_payments.observe("a2a", purchase_id, "declined")
     logger.warning("a2a_rail_decline_close: closed a confirmed decline purchase=%s from=%s operator=%s evidence=%s",
                    purchase_id, expected.code, operator, digest[:12])
     return {"outcome": "resolved", "reason": RESOLUTION_CODE, "state": "failed"}

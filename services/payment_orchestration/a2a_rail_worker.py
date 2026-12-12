@@ -250,6 +250,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 import db.a2a_rail_ledger as ledger
 import db.partner_agent_merchant_blocks as agent_blocks
+from services import offer_payments
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
@@ -2644,7 +2645,9 @@ async def _checkout_hold(s: _Step, code: str) -> str:
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    if released is not None:
+        await offer_payments.observe("a2a", s.id, "held")
     return code
 
 
@@ -2653,6 +2656,8 @@ async def _checkout_failed(s: _Step, code: str, *, resolves: Optional[str] = Non
         await ledger.clear_pending_write(s.id, s.worker, resolves)
     moved = await ledger.transition_as_holder(
         s.id, s.worker, from_states=["paying"], to_state="failed", last_error_code=code)
+    if moved is not None:
+        await offer_payments.observe("a2a", s.id, "failed")
     return await _settled(s, moved, "failed")
 
 
@@ -2769,16 +2774,23 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
     if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_CONFIRM_ACTION) is None:
         return "lost"
     # The documented body: {} (no field of ours rides on the money write).
+    started = _now()
     result = await s.send(CHECKOUT_CONFIRM, context=s.checkout_context)
     if getattr(result, "kind", None) == "auth_failed":
         # Our own token exchange failed: NOTHING was sent (the transport returns before the request). Once
         # more, in this step, with the same card check; the write-ahead still stands.
+        started = _now()
         result = await s.send(CHECKOUT_CONFIRM, context=s.checkout_context)
     if getattr(result, "kind", None) == "auth_failed":
         # Still nothing sent: the write is resolved (nothing went out), the purchase held for a human.
         await ledger.clear_pending_write(s.id, s.worker, CHECKOUT_CONFIRM_ACTION)
         return await _checkout_hold(s, CHECKOUT_CONFIRM_NOT_SENT)
-    return await _confirm_answer(s, result)
+    # Auth retries before dispatch, token setup and polls are not submissions. Persist the
+    # rail answer first and measure from the start of the actual confirm call.
+    try:
+        return await _confirm_answer(s, result)
+    finally:
+        await offer_payments.observe("a2a", s.id, "dispatched", occurred_at=started)
 
 
 def _card_code_echoed(result: Any) -> bool:
@@ -3182,6 +3194,9 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
+        if moved is not None:
+            await offer_payments.observe("a2a", s.id, "rail_completed",
+                                         amount_minor=total, currency=s.row.get("currency"))
         return await _settled(s, moved, "completed")
     if status in _CHECKOUT_NOT_SUBMITTED:
         if data.get("success") is not False:

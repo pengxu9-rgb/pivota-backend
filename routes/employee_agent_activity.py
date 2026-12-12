@@ -96,3 +96,30 @@ async def get_agent_activity(
         _cache.clear()
     _cache[key] = (now, body)
     return {**body, "cached": False}
+
+
+@router.get("/offer-scorecard")
+async def get_offer_scorecard(
+    agent_id: str = Query(..., min_length=1, max_length=128),
+    channel: str = Query("agent"),
+    hours: int = Query(168),
+    test: bool = Query(False),
+    from_: Optional[str] = Query(None, alias="from"),
+    to: Optional[str] = Query(None, alias="to"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Acquisition cohorts. Require the existing staff guard as well as the trace flag."""
+    from services import agent_activity_report, offer_scorecard, offer_trace
+
+    if not offer_trace.enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    subject = str(current_user.get("sub") or current_user.get("email") or "").strip()
+    if current_user.get("role") not in EMPLOYEE_STAFF_ROLES or not subject:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    if not _allow(subject, time.monotonic()):
+        raise HTTPException(status_code=429, detail="Too many requests")
+    try:
+        window = agent_activity_report.resolve_window(from_, to)
+        return await offer_scorecard.report(channel=channel, agent_id=agent_id, window=window, hours=hours, test=test)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
