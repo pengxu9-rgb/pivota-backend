@@ -3218,6 +3218,9 @@ async def _process_shopify_webhook_event(
                     )
                     if click_id:
                         amount_cents, order_currency = shopify_order_total_to_cents(data)
+                        from services.purchase_item_evidence import enabled_for
+
+                        receipt = signature_verified and enabled_for(merchant_id, got_canon)
                         _paid_with = payment_method_names.from_shopify_order(data)
                         # mig 230: a cart-link Reap purchase's click is ALSO closed by
                         # Reap, under a different key. The helper claims the click
@@ -3248,6 +3251,7 @@ async def _process_shopify_webhook_event(
                             # off-production (missing header) → the closure stamps
                             # `seller_domain_unverified` rather than crashing.
                             converting_shop_domain=got_canon,
+                            **({"shopify_receipt_source": "webhook"} if receipt else {}),
                         )
                 except Exception as e:
                     logger.warning(

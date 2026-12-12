@@ -244,6 +244,52 @@ def gateway_identity_enabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# The PURCHASE channel: the gateway vouching for a purchase request (today: start_purchase's live door read on the
+# A2A create, services/a2a_door_live_proof.py). Its OWN audience and allow-list, never the ops gate's: one header
+# carries one audience, and a token minted for the ops read must not open a purchase. Same normalisation, same
+# certs cache, same RS256 and claim checks (`verify_google_service_identity`). The ops functions above are unchanged.
+# ---------------------------------------------------------------------------
+
+#: The purchase channel's `aud`: a bare https origin, normalised exactly as the ops audience is. It MUST differ from
+#: `OPS_GATEWAY_OIDC_AUDIENCE`; while the two are equal the channel is DISABLED (`purchase_gateway_identity_enabled`).
+PURCHASE_AUDIENCE_ENV = "AGENT_PURCHASE_GATEWAY_OIDC_AUDIENCE"
+
+#: Comma-separated service-account emails that may vouch for a purchase request: the gateway's own account only.
+PURCHASE_SERVICE_ACCOUNTS_ENV = "AGENT_PURCHASE_GATEWAY_SERVICE_ACCOUNTS"
+
+PURCHASE_GATEWAY_IDENTITY_ROLE = "purchase_gateway_identity"
+
+
+def configured_purchase_audience() -> str:
+    """The normalised purchase audience, or `""` when unset OR unusable (logged, as the ops audience is)."""
+    raw = (os.getenv(PURCHASE_AUDIENCE_ENV) or "").strip()
+    if not raw:
+        return ""
+    normalized = normalize_audience(raw)
+    if normalized is None:
+        _warn_rate_limited(f"purchase_audience_env_invalid:{raw[:120]}")
+        return ""
+    return normalized
+
+
+def configured_purchase_service_accounts() -> Set[str]:
+    raw = os.getenv(PURCHASE_SERVICE_ACCOUNTS_ENV) or ""
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def purchase_gateway_identity_enabled() -> bool:
+    """Both purchase envs, AND an audience that is not the ops gate's (the routes/employee_products.py rule for a
+    machine channel): a shared audience would let an ops token vouch for a purchase, so it reads as DISABLED."""
+    audience = configured_purchase_audience()
+    if not audience or not configured_purchase_service_accounts():
+        return False
+    if audience == configured_audience():
+        _warn_rate_limited("purchase_audience_equals_ops")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Certs: a bounded transport, a cache with a TTL, and a fetch rate limit
 #
 # ⚠️ GOOGLE-AUTH DOES NOT CACHE. `google.oauth2.id_token._fetch_certs` issues an unconditional
@@ -578,6 +624,23 @@ def verify_gateway_identity(token: str) -> Dict[str, Any]:
     # action to a person must fail to find one rather than find a plausible-looking one.
     return {
         "role": GATEWAY_IDENTITY_ROLE,
+        "email": identity["email"],
+        "auth_method": "gateway_oidc",
+        "audience": identity["audience"],
+    }
+
+
+def verify_purchase_gateway_identity(token: str) -> Dict[str, Any]:
+    """The purchase channel's principal, or raise `_Refused` with a reason code. Disabled (refused) unless
+    `purchase_gateway_identity_enabled`; otherwise the very checks `verify_gateway_identity` makes, on the purchase
+    channel's own audience and allow-list."""
+    if not purchase_gateway_identity_enabled():
+        raise _Refused("purchase_identity_unconfigured")
+    identity = verify_google_service_identity(
+        token, audience=configured_purchase_audience(), allowed=configured_purchase_service_accounts(),
+    )
+    return {
+        "role": PURCHASE_GATEWAY_IDENTITY_ROLE,
         "email": identity["email"],
         "auth_method": "gateway_oidc",
         "audience": identity["audience"],

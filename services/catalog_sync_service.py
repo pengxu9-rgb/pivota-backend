@@ -1442,6 +1442,34 @@ async def ingest_standard_products(
             )
             stats["commerce_index_v2_withheld"] = True
             return stats
+    # Cache replays use this writer too. Recheck store-view rights before
+    # materializing any Magento listing with scoped identity.
+    authorized_markets = {}
+    if platform == "magento":
+        from services.magento_catalog import MagentoGrantError, resolve_magento_scope
+        for raw in product_payloads or []:
+            metadata = raw.get("platform_metadata") or {}
+            store_id = metadata.get("magento_store_id")
+            if not store_id:
+                continue  # Existing unscoped merchant connections keep their identity.
+            view = metadata.get("store_view_code") or ""
+            key = (store_id, view, metadata.get("store_url"))
+            if key not in authorized_markets:
+                try:
+                    scope = await resolve_magento_scope(
+                        {"merchant_id": merchant_id, "store_id": store_id, "domain": key[2]}, view,
+                    )
+                except MagentoGrantError:
+                    stats["commerce_index_v2_withheld"] = True
+                    return stats
+                authorized_markets[key] = scope
+            scope = authorized_markets[key]
+            if (scope.storage != "durable" or not scope.matching or not scope.discovery or raw.get("currency") != scope.currency
+                    or scope.market != metadata.get("market")
+                    or raw.get("id") != f"{scope.identity_prefix}-{metadata.get('magento_entity_id')}"):
+                stats["commerce_index_v2_withheld"] = True
+                return stats
+
     # ADR-008 prevent-at-intake (convergence P1.4): guard once per distinct
     # brand per ingest run — a merchant's catalog is usually one brand, so
     # this is ~1 extra lookup per sync, not per product.
@@ -1964,6 +1992,13 @@ async def ingest_standard_products(
                 )
                 offer_mode = "merchant_checkout" if product.orderable is not False else "merchant_view_only"
 
+                source_scope = authorized_markets.get((
+                    metadata.get("magento_store_id"), metadata.get("store_view_code"), metadata.get("store_url"),
+                )) if platform == "magento" else None
+                if source_scope:
+                    # A catalog grant conveys no transaction authority.
+                    offer_mode = "merchant_view_only"
+
                 offer_values = {
                     "offer_id": offer_id,
                     "sku_key": sku_key,
@@ -1979,22 +2014,8 @@ async def ingest_standard_products(
                     # only assigned to verified brand merchants (see mig 149
                     # backfill / offer_classification).
                     "is_first_party": True,
-                    # `market` here is NOT a claim about geography. The column is
-                    # NOT NULL DEFAULT 'US' (mig 149, "refine to real per-offer geo
-                    # when modeled") and we hold no country for these stores:
-                    # merchant_stores carries store_id/platform/domain/api_key and
-                    # no locale, and nothing in this sync path fetches one from the
-                    # platform. So this writes the column's own default and RECORDS
-                    # that it did, in offer_payload below.
-                    #
-                    # Why that matters (ADR-024): a defaulted 'US' is
-                    # indistinguishable from a known 'US', which is exactly why
-                    # index_pipeline_state derives US-buyability from CURRENCY and
-                    # says market "carries no signal". Measured 2026-07-29 on the
-                    # Wix pilot merch_e68c20b0189746d0 ("Tsingtao Bear"): 433
-                    # EUR-priced offers stamped market='US' by this line -- honest
-                    # currency, fabricated market. The currency below istruly from the
-                    # platform payload; the market is not, and now says so.
+                    # Scoped merchant views carry an explicit market grant. The legacy
+                    # column default is recorded as such for other sources (ADR-024).
                     "market": MARKET_UNKNOWN_DEFAULT,
                     "availability": availability,
                     "inventory_quantity": inventory_quantity,
@@ -2013,14 +2034,11 @@ async def ingest_standard_products(
                         "product_id": str(product.product_id or product.id),
                         "variant_id": source_variant_id,
                         "sku": variant.sku or product.sku,
-                        # Provenance for `market` above. Deriving a real market
-                        # needs a per-platform store-locale fetch we do not do
-                        # yet; until then this key is what lets a reader tell a
-                        # DEFAULTED market from a known one. ADR-024 Phase 2a/2b
-                        # consumers should treat its presence as "market unknown".
-                        "market_provenance": MARKET_PROVENANCE_PLATFORM_DEFAULT,
+                        "market_provenance": "merchant_store_view" if source_scope else MARKET_PROVENANCE_PLATFORM_DEFAULT,
                     },
                 }
+                if source_scope:
+                    offer_values["market"] = source_scope.market
                 if audit is not None:
                     accepted_offers, skip_reasons, _rejected = validate_catalog_offer_rows(
                         [offer_values],
@@ -2483,6 +2501,7 @@ async def prune_missing_catalog_products_for_source(
     source_system: str,
     source_domain: Optional[str] = None,
     sync_run_id: Optional[str] = None,
+    magento_page: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
     """Tombstone catalog rows that are no longer present in a completed source sync.
 
@@ -2516,6 +2535,40 @@ async def prune_missing_catalog_products_for_source(
     }
     all_stale_product_keys: List[str] = []
 
+    page_filter = ""
+    page_values = {}
+    variant_filter = ""
+    variant_values = {}
+    if magento_page is not None:
+        if platform != "magento":
+            raise ValueError("Scoped page evidence requires Magento")
+        # Only IDs proven absent inside the observed entity-ID range may retire.
+        # Deltas see no deletions, except explicit private/withdrawn IDs.
+        page_filter = """
+          AND suppressed_at IS NULL
+          AND CASE WHEN source_product_id ~ :scoped_id_pattern
+                   THEN CAST(split_part(source_product_id, '-', 2) AS numeric)
+                        BETWEEN :lower_id AND :upper_id ELSE false END
+          AND (:is_full OR source_product_id = ANY(CAST(:withdrawn AS text[])))
+        """
+        page_values = {
+            "scoped_id_pattern": "^" + magento_page["prefix"] + "-[0-9]+$",
+            "lower_id": magento_page["after_id"] + 1,
+            "upper_id": magento_page["upper_id"],
+            "is_full": magento_page["is_full"],
+            "withdrawn": magento_page["withdrawn"],
+        }
+        # Parent expansion is complete even in a delta. Trim any old child
+        # absent from THIS parent; the same native child may have other parents.
+        variant_filter = """
+          OR (suppressed_at IS NULL AND product_key = ANY(CAST(:seen_parents AS text[]))
+              AND product_key || '/' || source_variant_id <> ALL(CAST(:seen_children AS text[])))
+        """
+        variant_values = {
+            "seen_parents": magento_page["seen_parents"],
+            "seen_children": magento_page["seen_children"],
+        }
+
     async with database.transaction():
         await database.execute(
             """
@@ -2526,6 +2579,7 @@ async def prune_missing_catalog_products_for_source(
               AND platform = :platform
               AND source_system = :source_system
               AND source_domain = :source_domain
+              """ + page_filter + """
               AND (
                 :prune_all
                 OR source_product_id <> ALL(CAST(:valid_source_product_ids AS text[]))
@@ -2536,6 +2590,7 @@ async def prune_missing_catalog_products_for_source(
                 "platform": platform,
                 "source_system": source_system,
                 "source_domain": source_domain_value,
+                **page_values,
                 "prune_all": prune_all,
                 "valid_source_product_ids": normalized_ids,
             },
@@ -2548,12 +2603,14 @@ async def prune_missing_catalog_products_for_source(
             WHERE merchant_id = :merchant_id
               AND platform = :platform
               AND source_domain = :source_domain
-              AND product_key IN (SELECT product_key FROM stale_catalog_products)
-            """,
+              AND (product_key IN (SELECT product_key FROM stale_catalog_products)
+              """ + variant_filter + ")",
+
             {
                 "merchant_id": merchant_id,
                 "platform": platform,
                 "source_domain": source_domain_value,
+                **variant_values,
             },
         )
         await database.execute(
@@ -2670,6 +2727,8 @@ async def prune_missing_catalog_products_for_source(
         # len(all_stale_product_keys), not stale_product_count: the key list is
         # what the writes and the trust recompute actually act on.
         stale_rows = len(all_stale_product_keys)
+        if magento_page is not None:
+            stale_rows = max(stale_rows, int(await database.fetch_val("SELECT count(*) FROM stale_catalog_skus") or 0))
         suppressed = None
         if not _prune_tombstone_enabled():
             suppressed = "flag_disabled"
@@ -2690,6 +2749,12 @@ async def prune_missing_catalog_products_for_source(
             # Nothing downstream should recompute trust for rows we did not touch.
             all_stale_product_keys = []
         else:
+            if magento_page is not None:
+                await database.execute(
+                    """DELETE FROM products_cache WHERE merchant_id = :merchant_id AND platform = 'magento'
+                       AND platform_product_id IN (SELECT source_product_id FROM stale_catalog_products)""",
+                    {"merchant_id": merchant_id},
+                )
             for table_name, sql in update_statements:
                 tombstoned = await database.fetch_val(sql, tombstone_params)
                 stats[table_name] = int(tombstoned or 0)
@@ -3060,6 +3125,11 @@ async def sync_products_cache_to_catalog(
     seen: set[str] = set()
     for payload in payloads:
         obj = _json_dict(payload) if not isinstance(payload, dict) else payload
+        if obj.get("platform") == "magento" and (obj.get("platform_metadata") or {}).get("magento_store_id"):
+            # Scoped pages already wrote the graph. A generic replay lacks the
+            # originating view and can revive a removed child or change source_ref,
+            # which would detach the row from its reconciliation scope.
+            continue
         product_id = str(obj.get("product_id") or obj.get("id") or "").strip()
         platform_value = str(obj.get("platform") or platform or "").strip()
         dedupe_key = f"{platform_value}:{product_id}"

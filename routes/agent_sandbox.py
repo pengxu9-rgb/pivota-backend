@@ -27,16 +27,27 @@ Rules every route keeps:
 * **Failures.** The sandbox not answering (timeout, connection error, 5xx, its service dark) and production
   failing to sign are one 503 ``sandbox_unavailable`` ("The sandbox isn't answering"). Production writes
   nothing half-made: the link is written only after the sandbox has made the agent.
+* **Rate.** Every route that calls the sandbox first counts the request against the portal user's limit
+  (RATE_LIMIT_PER_MINUTE in a sliding RATE_WINDOW_SECONDS window), after the login and owner checks and BEFORE
+  anything is signed or sent; over it, 429 ``slow_down`` with ``Retry-After``, and neither KMS nor the sandbox
+  is called. The count is PER WEB INSTANCE (process memory; the repository has no shared per-user limiter for
+  this): with N instances a user may reach N times the limit here. The sandbox's own per-owner limit
+  (contract.MAX_REQUESTS_PER_MINUTE, counted in its database) is the one that holds across instances; this one
+  keeps one user from spending production's KMS signer and the sandbox's answers from a single instance.
 """
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
-from typing import Annotated, Any, Dict, List, Optional
+import threading
+import time
+from typing import Annotated, Any, Callable, Deque, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
@@ -71,6 +82,68 @@ _PASSED_ON = {
 #: "The sandbox isn't answering".
 _UNAVAILABLE = frozenset({sandbox.SANDBOX_UNAVAILABLE, sandbox.SANDBOX_OFF, sandbox.SIGNER_UNAVAILABLE,
                           sandbox.NOT_CONFIGURED})
+
+
+#: The per-user limit on routes that call the sandbox (see "Rate" above): the sandbox's own per-owner figure.
+RATE_LIMIT_PER_MINUTE = contract.MAX_REQUESTS_PER_MINUTE
+RATE_WINDOW_SECONDS = 60.0
+#: Users tracked at once; past it, users with nothing in the window go first, then the least recently seen.
+RATE_MAX_TRACKED_USERS = 10_000
+
+
+class PerUserSlidingWindow:
+    """At most ``limit`` counted requests per user in any ``window_seconds``. In-process only. A refused request
+    is not counted, so a user who keeps retrying is let back in as their oldest counted request ages out."""
+
+    def __init__(self, *, limit: int, window_seconds: float, max_users: int,
+                 clock: Callable[[], float] = time.monotonic):
+        if limit < 1 or window_seconds <= 0 or max_users < 1:
+            raise ValueError("limit, window_seconds and max_users must be positive")
+        self.limit = limit
+        self.window = window_seconds
+        self.max_users = max_users
+        self._clock = clock
+        self._hits: "collections.OrderedDict[int, Deque[float]]" = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def hit(self, user_id: int) -> Optional[float]:
+        """Count one request for ``user_id``: None when allowed, else the seconds until it would be."""
+        now = self._clock()
+        with self._lock:
+            bucket = self._hits.get(user_id)
+            if bucket is None:
+                if len(self._hits) >= self.max_users:
+                    self._make_room(now)
+                bucket = self._hits[user_id] = collections.deque()
+            else:
+                self._hits.move_to_end(user_id)
+            while bucket and now - bucket[0] >= self.window:
+                bucket.popleft()
+            if len(bucket) >= self.limit:
+                return self.window - (now - bucket[0])
+            bucket.append(now)
+            return None
+
+    def tracked(self) -> int:
+        return len(self._hits)
+
+    def _make_room(self, now: float) -> None:
+        for user_id in [u for u, b in self._hits.items() if not b or now - b[-1] >= self.window]:
+            del self._hits[user_id]
+        while len(self._hits) >= self.max_users:
+            self._hits.popitem(last=False)
+
+
+_rate = PerUserSlidingWindow(limit=RATE_LIMIT_PER_MINUTE, window_seconds=RATE_WINDOW_SECONDS,
+                             max_users=RATE_MAX_TRACKED_USERS)
+
+
+def _charge_rate(user_id: int) -> None:
+    """Count this request against the user's limit; over it, 429 ``slow_down`` before any signing or sending."""
+    wait = _rate.hit(user_id)
+    if wait is not None:
+        raise HTTPException(status_code=429, detail={"error": "slow_down"},
+                            headers={"Retry-After": str(max(1, math.ceil(wait)))})
 
 
 def require_portal_sandbox_enabled() -> None:
@@ -227,6 +300,7 @@ async def set_up_sandbox(prod_agent_id: str, response: Response, current_user: d
     if await links.count_active_links(user_id) >= contract.MAX_AGENTS_PER_OWNER:
         raise _refuse(409, "too_many_agents")
     name = await _app_name(prod_agent_id)
+    _charge_rate(user_id)
     try:
         created = await _client().agent_create(sub=contract.sub_for_user(user_id), name=name,
                                                idempotency_key=setup_idempotency_key(prod_agent_id))
@@ -259,6 +333,7 @@ async def set_up_sandbox(prod_agent_id: str, response: Response, current_user: d
 async def list_sandbox_keys(prod_agent_id: str, response: Response, current_user: dict = Depends(get_current_user)):
     user_id = await _authorize(current_user, prod_agent_id)
     agent_id = await _linked_agent(prod_agent_id, user_id)
+    _charge_rate(user_id)
     try:
         keys = await _client().key_list(sub=contract.sub_for_user(user_id), agent_id=agent_id)
     except sandbox.SandboxProvisionError as exc:
@@ -276,6 +351,7 @@ async def create_sandbox_key(prod_agent_id: str, request: Request, response: Res
     body = await _json_body(request, KeyCreateBody)
     agent_id = await _linked_agent(prod_agent_id, user_id)
     idempotency_key = body.idempotency_key or ("key:" + secrets.token_hex(16))
+    _charge_rate(user_id)
     try:
         created = await _client().key_create(sub=contract.sub_for_user(user_id), agent_id=agent_id,
                                              idempotency_key=idempotency_key)
@@ -291,6 +367,7 @@ async def revoke_sandbox_key(prod_agent_id: str, response: Response,
                              current_user: dict = Depends(get_current_user)):
     user_id = await _authorize(current_user, prod_agent_id)
     agent_id = await _linked_agent(prod_agent_id, user_id)
+    _charge_rate(user_id)
     try:
         await _client().key_revoke(sub=contract.sub_for_user(user_id), agent_id=agent_id, key_id=key_id)
     except sandbox.SandboxProvisionError as exc:
@@ -305,6 +382,7 @@ async def put_sandbox_issuer(prod_agent_id: str, request: Request, response: Res
     user_id = await _authorize(current_user, prod_agent_id)
     body = await _json_body(request, IssuerBody)
     agent_id = await _linked_agent(prod_agent_id, user_id)
+    _charge_rate(user_id)
     try:
         answer = await _client().issuer_put(sub=contract.sub_for_user(user_id), agent_id=agent_id,
                                             registration=body.model_dump())
@@ -320,6 +398,7 @@ async def delete_sandbox_issuer(prod_agent_id: str, response: Response,
                                 current_user: dict = Depends(get_current_user)):
     user_id = await _authorize(current_user, prod_agent_id)
     agent_id = await _linked_agent(prod_agent_id, user_id)
+    _charge_rate(user_id)
     try:
         answer = await _client().issuer_delete(sub=contract.sub_for_user(user_id), agent_id=agent_id,
                                                issuer_id=issuer_id)
@@ -334,6 +413,7 @@ async def get_sandbox_readiness(prod_agent_id: str, response: Response,
                                 current_user: dict = Depends(get_current_user)):
     user_id = await _authorize(current_user, prod_agent_id)
     agent_id = await _linked_agent(prod_agent_id, user_id)
+    _charge_rate(user_id)
     try:
         ready = await _client().readiness_get(sub=contract.sub_for_user(user_id), agent_id=agent_id)
     except sandbox.SandboxProvisionError as exc:

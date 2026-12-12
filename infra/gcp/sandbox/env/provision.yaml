@@ -1,0 +1,70 @@
+# Partner sandbox: Cloud Run `provision` (portal -> sandbox provisioning; provision_app.py, run as
+# `uvicorn provision_app:app`). PIVOTA_ENV=sandbox. The backend image, its own app: none of main's
+# start-up, one router (routes/sandbox_provision.py), a narrow database role (sql/provision_role.sql).
+# Rendered by deploy_sandbox.sh (@@TOKENS@@ substituted), checked by check_profile.py (R1-R18).
+# Secrets are mounted from ../secrets/provision.list, never written here.
+#
+# Every setting below is either one the service reads, or one the backend's sandbox guard
+# (config/sandbox_guard.py, which provision_app's lifespan runs) requires to be SET: a test runs that
+# guard over this rendered file. Nothing else is carried over from web.yaml on purpose.
+
+# -- identity ------------------------------------------------------------------------------------
+PIVOTA_ENV: "sandbox"
+GOOGLE_CLOUD_PROJECT: "@@SANDBOX_PROJECT@@"
+PIVOTA_PLATFORM: "cloud_run"
+DEV_MODE: "false"
+# max-instances 2 x pool 2 = 4 connections at most (db-g1-small allows 50; web/worker/gateway use the rest).
+DB_POOL_MIN_SIZE: "1"
+DB_POOL_MAX_SIZE: "2"
+DB_COMMAND_TIMEOUT_SECONDS: "30"
+
+# -- the dark switch: exactly "true" serves the ops (every op route answers 404 otherwise). Rendered from
+#    config.sh SANDBOX_PROVISION_ENABLED (false until rollout step 5). check_profile.py refuses "true"
+#    while either placeholder below is unfilled.
+SANDBOX_PROVISION_ENABLED: "@@SANDBOX_PROVISION_ENABLED@@"
+
+# -- the pinned verification keys: production's Cloud KMS EC_SIGN_P256_SHA256 public key(s), PEM. PUBLIC.
+#    Slot 1 is filled by a later commit, after the KMS key exists (rollout step 4), as a YAML block scalar:
+#      SANDBOX_PROVISION_PUBLIC_KEY_1: |
+#        -----BEGIN PUBLIC KEY-----
+#        <base64 lines, at most 64 characters each>
+#        -----END PUBLIC KEY-----
+#    (exactly two spaces of indent, nothing else in the block; check_profile.py checks it is one EC P-256
+#    public key). Until then the placeholder renders EMPTY while the switch is off, and refuses the deploy
+#    while it is on. Slot 2 is for rotation and stays empty until a rotation.
+SANDBOX_PROVISION_PUBLIC_KEY_1: "@@UNFILLED_PROVISION_PUBLIC_KEY_1@@"
+SANDBOX_PROVISION_PUBLIC_KEY_2: ""
+
+# -- production's and staging's public load-balancer addresses, as salted scrypt digests (64 hex each,
+#    comma-separated; services/pinned_fetch.py lb_ip_digest). Public: the addresses themselves are never
+#    written here. The JWKS fetch refuses an address whose digest is listed. Filled by a later commit;
+#    same placeholder rule as slot 1.
+SANDBOX_REFUSED_LB_IP_DIGESTS: "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@"
+
+# -- ids agent.create never hands out: the same values as web.yaml (R18 keeps them equal). A2A_RAIL_PILOT_AGENT_IDS
+#    is NOT set, as on web: no A2A_* setting exists in the sandbox (R2), so no pilot id exists here to refuse.
+ISSUING_AGENT_EXCLUDED_AGENT_IDS: "agent_388a63cd97b4fb54"
+ISSUING_ASSERTION_VOUCHER_AGENT_IDS: "agent_388a63cd97b4fb54"
+# -- issuers issuer.put refuses (db.agent_identity_issuers.reserved_issuers). web sets none of the four
+#    reserved-issuer settings in the sandbox (no MCP OAuth AS, no global agent-user issuer), so this list names
+#    the sandbox's own two public origins: no partner may register an issuer that claims to be the sandbox.
+#    The service refuses to start with an empty reserved set; R18 refuses it empty here.
+AGENT_IDENTITY_RESERVED_ISSUERS: "https://@@GATEWAY_HOST@@,https://@@AGENPAZ_HOST@@"
+
+# -- required by the backend's sandbox guard (it runs at start-up; each is a positive check or a setting
+#    whose code default is ON or a prod URL). Same values as web.yaml.
+REAP_API_BASE_URL: "https://sandbox.api.reap.global"
+REAP_AGENTIC_SIMULATE_CHECKOUT: "COMPLETED"
+ORDER_CREATE_LIVE_QUOTE_REVALIDATION_ENABLED: "0"
+STORE_LIFECYCLE_RECONCILE_ENABLED: "false"
+FF_ENABLE_INTERNAL_REFUND: "false"
+FF_ENABLE_MERCHANT_ORDER_FAILURE_REFUND: "false"
+AGENT_SHOP_BUDGET_FX_LATEST_FALLBACK_ENABLED: "false"
+AUDIT_RESOLVE_GROUNDING_REDIRECTS: "false"
+PIVOTA_AGENT_INTERNAL_URL: ""
+OUTBOUND_WARM_HANDOFF_RESOLVE_URL: ""
+PUBLIC_API_BASE_URL: "https://@@GATEWAY_HOST@@"
+
+# -- no background work: provision_app starts none, and these say so to anything that reads them
+AUDIT_WORKER_ENABLED: "false"
+SCHEDULER_JOB_ALLOWLIST: ","
