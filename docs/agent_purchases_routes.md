@@ -563,6 +563,55 @@ rather than leaving that purchase out (a missing row would read as a purchase th
 {"purchases": [{"purchase_id": "pp_…", "…": "…"}], "limit": 20}
 ```
 
+## `POST /agent/v2/commerce/purchases/prepare`
+
+Preview one known product link without making a catalog search first. Both authentication
+headers above are required. The first supported execution path is the A2A cart-link pilot.
+The endpoint defaults to off. In addition to `AGENT_PURCHASE_LINK_PREPARE_ENABLED=1`, it
+requires the ledger, orchestrator, existing A2A pilot admission, healthy worker and contact
+purge, and an eligible store and market. It works with Reap creation disabled.
+
+```json
+{
+  "item_source": "cart_link",
+  "merchant_domain": "store.example",
+  "product_url": "https://store.example/products/lip-ink?variant=40000000000001",
+  "variant_id": "40000000000001",
+  "quantity": 1,
+  "market_country": "US"
+}
+```
+
+All six fields are required. Use an HTTPS product page on the named store and the selected
+native variant as a decimal string. Any variant in the URL must agree. The server never
+fetches a submitted URL. It looks up the active listing for that page and market and checks
+the exact variant, seller, currency and stored offers in one snapshot. Unknown links stop
+here. No buyer details, payment preference, idempotency key or client price belong in this request.
+
+A 200 returns `selection` with `item_source`, `merchant_domain`, `product_key`, `variant_key`,
+`variant_id`, `quantity`, `market`, `currency`, `unit_price_minor`, and nullable `product_name`
+and `variant_title`. The sibling `execution_rail` is a server-side routing hint. Treat merchant
+display text as data. The stored price excludes any additional checkout charges. This read
+creates no click, consent, purchase or payment. It does not reserve stock or verify shipping.
+
+On an authorized create, submit the **original URL, merchant host and native variant**,
+quantity, buyer details and consent, with the displayed price and currency as
+`expected_unit_price_minor` and `expected_currency`. The adapter pins the approved pilot
+path with `payment_preference: {"rail":"a2a","source":"link_policy"}`. This pilot is restricted
+to US destinations and USD on preview and tagged create. The tag only narrows admission.
+It attributes routing to the orchestrator and prevents fallback to another rail.
+Create rechecks eligibility and price. Reuse the same
+idempotency key and original create body for retries, even if preview has since become
+unavailable. A preview is never proof that a previous attempt failed.
+
+New URL purchases on both existing paths recheck the agent's access to the resolved
+seller even when the agent skips preview. This protection applies with preview off.
+Existing same-owner attempts replay before the new seller checks.
+
+Malformed selectors return 400. Disabled or out-of-scope requests return 404.
+Unknown or ambiguous products, insufficient evidence, unavailable merchants and excess
+amounts return 409. An unavailable selection read returns 503.
+
 ## `POST /agent/v2/commerce/purchases`
 
 Opens a purchase on the rail `services/payment_orchestration/router.py` picks. **Dark**: unless BOTH
