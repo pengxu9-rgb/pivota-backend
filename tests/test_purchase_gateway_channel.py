@@ -10,17 +10,22 @@ Pinned: the dial (off / shadow / enforce, unknown = off); enforce refuses 403 `g
 check runs after the agent is authenticated; the creates still REPLAY a same-key retry (and name the caller's own
 purchase on a conflict) without the identity; recover and every GET stay open; shadow never refuses and logs one
 WARNING line per call with no secret or buyer data in it; warm certs verify with no threadpool hop and no network; the
-door_live proof reuses the identity; and EVERY POST on the two routers is gated or explicitly allowlisted.
+door_live proof reuses the identity; and EVERY POST on the two routers is gated or explicitly allowlisted. The link
+preview (POST /purchases/prepare) is refused at the door, before any catalog or store read; a URL create (the tagged
+link lane), indexed or live connected-Shopify, is refused before any key row, click or Storefront read, and both of
+its selections meet the one A2A open point (`_commit_a2a_selection`) before the click.
 """
 
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import re
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 import httpx
@@ -39,11 +44,12 @@ import routes.agent_commerce_reap as reap_routes  # noqa: E402
 import services.a2a_door_live_proof as door_live  # noqa: E402
 import utils.gateway_oidc_auth as gw  # noqa: E402
 import utils.purchase_gateway_channel as channel  # noqa: E402
+from services.payment_orchestration import shopify_link_evidence as live_link  # noqa: E402
 from routes.agent_auth import get_agent_context  # noqa: E402
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context  # noqa: E402
 from test_agent_commerce_purchase_create import (  # noqa: E402,F401  (_db, _env, _no_network, stubs are autouse)
-    ADDRESS, AGENT, BASE, CALLER, EMAIL, USER_REF, _REAL_ASYNC_CLIENT, _count, _db, _env, _no_network,
-    _nothing_written, _written_counts, app, body, reap_door_open, stubs,
+    ADDRESS, AGENT, BASE, CALLER, EMAIL, SHOP, USER_REF, VARIANT, _REAL_ASYNC_CLIENT, _count, _db, _env,
+    _link_policy_stubs, _no_network, _nothing_written, _policy_body, _written_counts, app, body, reap_door_open, stubs,
 )
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm (the create suite's fixtures)")
@@ -300,7 +306,7 @@ async def test_an_unauthenticated_caller_is_still_the_401_never_the_403(stubs, m
     app.dependency_overrides.pop(get_agent_context, None)
     transport = httpx.ASGITransport(app=app)
     async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
-        for url in (BASE, f"{REAP}/purchases", f"{REAP}/purchases/prepare",
+        for url in (BASE, f"{BASE}/prepare", f"{REAP}/purchases", f"{REAP}/purchases/prepare",
                     f"{REAP}/purchases/rp_0123456789abcdef01234567/resume"):
             resp = await http.post(url, json=body())
             assert resp.status_code == 401, (url, resp.text)
@@ -581,6 +587,7 @@ UNGATED_POSTS = {
 }
 EXPECTED_GATED = {
     "/agent/v2/commerce/purchases": "purchases.create",
+    "/agent/v2/commerce/purchases/prepare": "purchases.prepare",
     "/agent/v2/commerce/reap/purchases": "reap.create",
     "/agent/v2/commerce/reap/purchases/prepare": "reap.prepare",
     "/agent/v2/commerce/reap/purchases/{purchase_id}/resume": "reap.resume",
@@ -631,7 +638,7 @@ def test_only_the_two_creates_defer_their_refusal():
     src = {"purchases": inspect.getsource(unified_routes), "reap": inspect.getsource(reap_routes)}
     deferring = re.findall(r"require_gateway_channel\(\s*(\S+), agent_context=Depends\(get_agent_context\), defer_for_replay=True\)",
                            src["purchases"] + src["reap"])
-    assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 4
+    assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 5
     assert sorted(deferring) == ["_GATEWAY_CREATE_ROUTE", "_GATEWAY_ROUTE"]
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}  # the mounted handlers (the suite's stubs swap module names)
     for name, handler in (("purchases", endpoints["/agent/v2/commerce/purchases"]),
@@ -819,9 +826,21 @@ async def test_a_verified_or_shadow_request_is_never_refused_at_an_open_point(cl
 def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
     """The open points are where these routes first write for a NEW purchase. Pinned by source, so a new write path
     added above them, or an open point removed, fails here."""
-    a2a = inspect.getsource(unified_routes._open_a2a_purchase)
+    a2a = inspect.getsource(unified_routes._commit_a2a_selection)
     assert a2a.index("gateway_channel.refuse_at_open_point(") < a2a.index("await issue_click(") \
-        < a2a.index("a2a_ledger.create_purchase(")
+        < a2a.index("a2a_ledger.create_purchase(") < a2a.index("live_link.save(")
+    # The open point is unconditional and its request is required: a caller cannot leave it out.
+    assert re.search(r"\n    gateway_channel\.refuse_at_open_point\(request, ", a2a)
+    assert inspect.signature(unified_routes._commit_a2a_selection).parameters["request"].default \
+        is inspect.Parameter.empty
+    assert inspect.signature(unified_routes._open_a2a_purchase).parameters["request"].default \
+        is inspect.Parameter.empty
+    # Both selections (the live connected-Shopify one and the indexed loader's) open only through it, with the request.
+    opener = inspect.getsource(unified_routes._open_a2a_purchase)
+    for write in ("issue_click(", "a2a_ledger.create_purchase(", "_claim_idempotency_key(", "live_link.save("):
+        assert write not in opener, write
+    calls = opener.split("_commit_a2a_selection(")[1:]
+    assert len(calls) == 2 and all("request=request" in call.split("\n    )")[0] for call in calls)
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}
     reap = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
     point = reap.index("gateway_channel.refuse_at_open_point(")
@@ -830,3 +849,174 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
         assert point < reap.index(write), write
     create = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
     assert "request=request" in create[create.index("_open_a2a_purchase("):]
+
+
+# ── the link preview and the URL create (the tagged link lane: indexed, and live connected-Shopify) ─────────────
+
+PREPARE = f"{BASE}/prepare"
+LINK_URL = f"https://{SHOP}/products/gloss"
+LIVE_STORE = {"merchant_domain": SHOP, "shop_domain": SHOP, "store_id": "store_live", "merchant_id": "merch_live"}
+#: A missing identity and every kind of one that does not verify (the verdicts are pinned above, per kind).
+REFUSED_IDENTITIES = [
+    pytest.param(lambda: None, id="missing"),
+    pytest.param(lambda: "not-a-token", id="not-a-token"),
+    pytest.param(lambda: mint(key="stranger"), id="unpublished-key"),
+    pytest.param(lambda: mint(email=OTHER_SA), id="other-account"),
+    pytest.param(lambda: mint(aud=OPS_AUDIENCE), id="ops-audience"),
+]
+
+
+def _preview_body() -> Dict[str, Any]:
+    return {"item_source": "cart_link", "merchant_domain": SHOP, "product_url": LINK_URL, "variant_id": VARIANT,
+            "quantity": 1, "market_country": "US"}
+
+
+@pytest.fixture
+def link_lane(monkeypatch, stubs):
+    """The tagged link lane on (the preview's and the tagged create's dials: the create suite's own stubs). `arm_live()`
+    connects the store for the live Shopify read, whose Storefront call (`select_unseen`) is a COUNTING stand-in
+    returning a fresh selection at the expected price; `save` (the evidence row: migration 318 is not in this suite's
+    schema) is counted too. Unarmed, the store is not connected and the indexed loader serves the URL."""
+    _link_policy_stubs(monkeypatch)
+    lane = SimpleNamespace(reads=[], saved=[], live=False)
+
+    def arm_live():
+        monkeypatch.setenv(live_link._SWITCH, "1")
+        monkeypatch.setenv(live_link._STORES, json.dumps([LIVE_STORE]))
+        lane.live = True
+
+    async def select_unseen(*, store, url, variant, quantity, require_seller):
+        lane.reads.append(url)
+        require_seller(store.merchant_id)
+        return live_link.Selection(
+            store=store, product_id="9001", handle="gloss", variant_id=variant, quantity=quantity, unit_minor=2820,
+            available=4, brand="Brand A", product_name="Lip Gloss", variant_title="01 Rose",
+            observed_at=int(time.time()), started=time.monotonic())
+
+    async def save(purchase_id, selection, click_id):
+        selection.require_fresh()
+        lane.saved.append(purchase_id)
+
+    monkeypatch.setattr(live_link, "select_unseen", select_unseen)
+    monkeypatch.setattr(live_link, "save", save)
+    lane.arm_live = arm_live
+    return lane
+
+
+def _forbid_the_preview_handler(monkeypatch):
+    """Every read the preview's handler makes first, refused: a 403 must come before any of them."""
+    def _never(*a, **k):  # pragma: no cover
+        raise AssertionError("the preview handler ran without the gateway")
+
+    async def _never_async(*a, **k):  # pragma: no cover
+        raise AssertionError("the preview handler ran without the gateway")
+
+    monkeypatch.setattr(unified_routes, "_link_prepare_enabled", _never)
+    monkeypatch.setattr(live_link, "configured_store", _never)
+    monkeypatch.setattr(reap_routes, "_resolve_link_for_agent", _never_async)
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", _never_async)
+
+
+@pytest.mark.parametrize("token", REFUSED_IDENTITIES)
+async def test_enforce_refuses_the_link_preview_before_any_read(client, stubs, monkeypatch, link_lane, caplog, token):
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    link_lane.arm_live()
+    monkeypatch.setenv(FLAG, "enforce")
+    with monkeypatch.context() as patches:
+        _forbid_the_preview_handler(patches)
+        resp = await client.post(PREPARE, _preview_body(), identity=token())
+    assert _gateway_required(resp), resp.text
+    assert link_lane.reads == [] and stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+    # Refused at the door, never deferred: the preview has no key and nothing to replay.
+    assert [(_field(r, "route"), _field(r, "outcome")) for r in _lines(caplog)] == [("purchases.prepare", "refused")]
+    # Control: the same preview through the gateway reaches its handler and answers (the live read, read-only).
+    passed = await client.post(PREPARE, _preview_body(), identity=mint())
+    assert passed.status_code == 200 and passed.json()["selection"]["variant_id"] == VARIANT, passed.text
+    assert link_lane.reads == [LINK_URL] and link_lane.saved == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("branch", ["indexed", "live"])
+@pytest.mark.parametrize("token", REFUSED_IDENTITIES)
+async def test_enforce_refuses_a_url_create_before_any_key_row_click_or_storefront_read(
+        client, stubs, monkeypatch, link_lane, caplog, branch, token):
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    if branch == "live":
+        link_lane.arm_live()
+    monkeypatch.setenv(FLAG, "enforce")
+    resp = await client.post(BASE, _policy_body(), identity=token())
+    assert _gateway_required(resp), resp.text
+    assert link_lane.reads == [] and link_lane.saved == [], "a Storefront read or an evidence row without the gateway"
+    assert stubs.catalog == [] and stubs.clicks == [] and stubs.reap == []
+    await _nothing_written()
+    assert [_field(r, "outcome") for r in _lines(caplog)] == ["deferred", "refused_after_replay_lookup"]
+    # Control: the same request through the gateway opens on its branch.
+    opened = await client.post(BASE, _policy_body(), identity=mint())
+    assert opened.status_code == 202 and opened.json()["purchase_id"].startswith("ap_"), opened.text
+    assert len(stubs.clicks) == 1
+    if branch == "live":
+        assert link_lane.reads == [LINK_URL] and link_lane.saved == [opened.json()["purchase_id"]]
+        assert stubs.catalog == [], "the live branch never reads the indexed loader"
+    else:
+        assert link_lane.reads == [] and link_lane.saved == [] and len(stubs.catalog) == 1
+
+
+@pytest.mark.parametrize("branch", ["indexed", "live"])
+async def test_shadow_logs_the_link_preview_and_the_url_create_and_refuses_neither(
+        client, stubs, monkeypatch, link_lane, caplog, branch):
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    if branch == "live":
+        link_lane.arm_live()
+        preview = await client.post(PREPARE, _preview_body())
+        assert preview.status_code == 200, preview.text
+    monkeypatch.setenv(FLAG, "shadow")
+    if branch == "live":
+        assert (await client.post(PREPARE, _preview_body())).json() == preview.json()
+    opened = await client.post(BASE, _policy_body())
+    assert opened.status_code == 202, opened.text
+    expected = ([("purchases.prepare", "missing", "would_refuse")] if branch == "live" else []) \
+        + [("purchases.create", "missing", "would_refuse")]
+    assert [(_field(r, "route"), _field(r, "verdict"), _field(r, "outcome")) for r in _lines(caplog)] == expected
+    assert len(stubs.clicks) == 1
+
+
+@pytest.mark.parametrize("branch", ["indexed", "live"])
+async def test_off_leaves_the_link_preview_and_the_url_create_untouched(
+        client, stubs, monkeypatch, link_lane, caplog, branch):
+    caplog.set_level(logging.DEBUG, logger="utils.purchase_gateway_channel")
+
+    def _never(*a, **k):  # pragma: no cover
+        raise AssertionError("verified while the dial is off")
+
+    monkeypatch.setattr(gw, "verify_purchase_gateway_identity", _never)
+    monkeypatch.setattr(gw, "purchase_gateway_identity_enabled", _never)
+    if branch == "live":
+        link_lane.arm_live()
+        preview = await client.post(PREPARE, _preview_body(), identity="not-a-token")
+        assert preview.status_code == 200, preview.text
+    opened = await client.post(BASE, _policy_body(), identity="not-a-token")
+    assert opened.status_code == 202, opened.text
+    assert _lines(caplog) == [] and channel.verdict_counts() == {}
+
+
+@pytest.mark.parametrize("branch", ["indexed", "live"])
+async def test_the_a2a_open_point_refuses_both_url_selections_that_skipped_the_settle(
+        client, stubs, monkeypatch, link_lane, settle_skipped, caplog, branch):
+    """A FUTURE BUG simulated (`settle_skipped`): the request reaches the selection anyway. Both the live
+    connected-Shopify selection and the indexed loader's meet `_commit_a2a_selection`'s open point before the click,
+    the purchase, the key and the evidence row."""
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    if branch == "live":
+        link_lane.arm_live()
+    monkeypatch.setenv(FLAG, "enforce")
+    resp = await client.post(BASE, _policy_body())
+    assert _gateway_required(resp), resp.text
+    # It did reach its selection (the bug), and stopped at the open point.
+    if branch == "live":
+        assert link_lane.reads == [LINK_URL] and stubs.catalog == []
+    else:
+        assert link_lane.reads == [] and len(stubs.catalog) == 1
+    assert stubs.clicks == [] and link_lane.saved == []
+    await _nothing_written()
+    assert [_field(r, "outcome") for r in _lines(caplog)][-1] == "refused_at_open_point"

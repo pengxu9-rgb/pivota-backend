@@ -444,7 +444,14 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     return selection
 
 
-@router.post("/prepare")
+#: Purchases are opened through the gateway: the link preview too (AGENT_PURCHASE_GATEWAY_ONLY). Refused at the door,
+#: never deferred: it takes no idempotency key and writes nothing (its snapshot is READ ONLY; the live branch only
+#: reads the store), so there is no purchase of the caller's to replay and nothing a refusal could strand.
+_GATEWAY_PREPARE_ROUTE = "purchases.prepare"
+
+
+@router.post("/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    _GATEWAY_PREPARE_ROUTE, agent_context=Depends(get_agent_context)))])
 async def prepare_purchase_link(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
@@ -777,7 +784,7 @@ async def _open_a2a_purchase(
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
     product_url: Optional[str] = None, capture: bool = False, door_read_from_gateway: bool = False,
-    request: Optional[Request] = None,
+    request: Request,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
@@ -893,12 +900,15 @@ async def _commit_a2a_selection(
     market_country: str, choice: rail_router.RailChoice, consent_version: str, stored_email: Optional[str],
     stored_address: Optional[Dict[str, Any]], idempotency_key: str, request_hash: str, product_key: str,
     variant_key: Optional[str], seller_ref: str, variant_id: str, seed_kind: Optional[str], facts: Dict[str, Any],
-    woo: bool, live: Optional[live_link.Selection] = None, request: Optional[Request] = None,
+    woo: bool, request: Request, live: Optional[live_link.Selection] = None,
 ) -> JSONResponse:
     """One money check, attributed cart, purchase and owner-key transaction for both sources.
 
     `woo` is REQUIRED and explicit: the platform branch the caller verified (the indexed loader's), or
-    False for a live connected-Shopify read. It picks the cart builder and the click's platform."""
+    False for a live connected-Shopify read. It picks the cart builder and the click's platform.
+    `request` is REQUIRED too: this is THE A2A open point (gateway-only), the one place both the indexed and the live
+    selection reach `issue_click`, so neither can open a purchase for a request whose gateway identity did not
+    verify."""
     if live is not None:
         live.require_fresh()
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
@@ -919,9 +929,9 @@ async def _commit_a2a_selection(
         )
     if cart_url is None:
         raise reap_svc.PurchaseRefused("row_variant_unverified")
-    # THE OPEN POINT, gateway-only: an unverified request (enforce) opens nothing, whatever path reached here.
-    if request is not None:
-        gateway_channel.refuse_at_open_point(request, route=_GATEWAY_ROUTE)
+    # THE OPEN POINT, gateway-only: an unverified request (enforce) opens nothing, whatever path reached here (the
+    # indexed loader's selection or the live connected-Shopify one): before the click, the purchase and the key.
+    gateway_channel.refuse_at_open_point(request, route=_GATEWAY_ROUTE)
     # Fail closed: no click row, no purchase (`issue_click` raises on a database error).
     await issue_click(IssuedClick(
         click_id=click_id, surface=_A2A_CLICK_SURFACE, commerce_surface=_A2A_CLICK_SURFACE,

@@ -9,9 +9,10 @@ service-account allow-list, never the ops route's).
 
 WHERE. `require_gateway_channel` is a FastAPI dependency, put on a route with `dependencies=[Depends(...)]`. It
 depends on the route's agent-context dependency itself, so it runs AFTER the agent is authenticated (a caller with no
-key still gets that dependency's 401, never this 403). On: POST /agent/v2/commerce/purchases, POST
-/agent/v2/commerce/reap/purchases, .../purchases/prepare and .../purchases/{id}/resume. NOT on .../purchases/recover
-(a read-only lookup of the caller's own attempt) and not on any GET. tests/test_purchase_gateway_channel.py fails
+key still gets that dependency's 401, never this 403). On: POST /agent/v2/commerce/purchases and its link preview
+.../purchases/prepare, POST /agent/v2/commerce/reap/purchases, .../purchases/prepare and .../purchases/{id}/resume.
+NOT on .../reap/purchases/recover (a read-only
+lookup of the caller's own attempt) and not on any GET. tests/test_purchase_gateway_channel.py fails
 when a POST on either router carries neither the dependency nor an allowlist entry.
 
 THE DIAL. `AGENT_PURCHASE_GATEWAY_ONLY` = off | shadow | enforce, read per call; unset = off; any other value = off,
@@ -32,7 +33,8 @@ is answered exactly as before, INCLUDING its writes: a Reap replay with create o
 before the lookup, is the 403. Nothing a deferred request does before the lookup writes anything: it is the same
 read `/recover` makes. AND FAIL CLOSED AT THE OPEN POINTS: a request that was deferred stays marked unverified for
 its whole life, and every place these routes open a purchase (`refuse_at_open_point`: the A2A create before its
-click, the Reap create before it mints a buyer) refuses it again, so a future early return or a new path that skips
+click, in `_commit_a2a_selection`, which both the indexed and the live connected-Shopify selection reach; the Reap
+create before it mints a buyer) refuses it again, so a future early return or a new path that skips
 the settle still cannot open a purchase without the gateway.
 
 COST. With Google's certs warm the verification runs on the event loop in the cache-only mode

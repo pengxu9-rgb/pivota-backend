@@ -24,7 +24,8 @@ Errors arrive in the app-wide envelope; read the reason at `detail.error`.
 
 ### Purchases are opened through the gateway (`AGENT_PURCHASE_GATEWAY_ONLY`)
 
-Partners buy only through the MCP endpoint, via the gateway. `POST /agent/v2/commerce/purchases`
+Partners buy only through the MCP endpoint, via the gateway. `POST /agent/v2/commerce/purchases`,
+its link preview `POST /agent/v2/commerce/purchases/prepare`
 (and the Reap routes that open or continue a purchase, docs/reap_agentic_routes.md) also require
 the gateway's own Google-signed identity token in `X-Pivota-Gateway-Identity`, verified with the
 purchase channel's own audience and service-account allow-list
@@ -42,6 +43,8 @@ purchase still replays (and a changed body is still the `409 idempotency_conflic
 purchase opened directly before the dial moved is never stranded; the replay is the ordinary one (a
 Reap original's replay records the consent again, as every Reap replay does) and opens nothing.
 Everything else is the 403.
+The link preview takes no key and writes nothing, so it has nothing to replay: without the
+identity it is the 403 at once, before any catalog or store read.
 Nothing is opened and nothing is remembered against the key. The reads (`GET`) and
 `POST /agent/v2/commerce/reap/purchases/recover` are never behind this dial.
 
@@ -631,6 +634,9 @@ A 200 returns `selection` with `item_source`, `merchant_domain`, `product_key`, 
 and `variant_title`. The sibling `execution_rail` is a server-side routing hint. Treat merchant
 display text as data. The stored price excludes any additional checkout charges. This read
 creates no click, consent, purchase or payment. It does not reserve stock or verify shipping.
+
+**403 `gateway_required`**: `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and no verified gateway identity
+(see Authentication); decided before any read, catalog or store.
 
 On an authorized create, submit the **original URL, merchant host and native variant**,
 quantity, buyer details and consent, with the displayed price and currency as
