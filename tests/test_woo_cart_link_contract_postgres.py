@@ -349,7 +349,7 @@ async def test_the_proof_job_asks_never_proven_products_first_then_the_oldest_pr
                 "INSERT INTO catalog_products (product_key, merchant_id, platform, source_product_id, title, brand, "
                 "category, product_type, source_domain, source_system, source_ref, seller_ref, seed_kind) VALUES "
                 "(:pk, :m, 'external_seed', :ext, 'Tote', :brand, 'bags', 'Tote', :d, "
-                "'external_product_seeds_mirror_v1', :seed, NULL, 'brand_official')",
+                "'external_product_seeds_mirror_v1', :seed, NULL, NULL)",
                 {"pk": key, "m": woo_world["seller"], "ext": f"{EXT}_{n}", "brand": BRAND, "d": HOST,
                  "seed": f"{SEED}_{n}"})
             await database.execute(
