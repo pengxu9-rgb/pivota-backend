@@ -5,20 +5,41 @@ Threat model:
 - Requests are authenticated at the *agent* level via Agent API key.
 - The *end-user* identity is supplied by the Agent tools surface (frontend/backend) as a JWT.
 - Pivota must verify this JWT via JWKS before using it for authorization, attribution, or audit.
+
+JWKS URLs (a registered issuer's ``jwks_uri``, and the global AGENT_USER_JWKS_URL) are fetched at use time
+through services/pinned_fetch.py in its production mode (``refuse_prod_targets=False``): https on 443, the name
+resolved once, every address public (no private, CGNAT, loopback, link-local/metadata, ULA, or IPv4 hidden in
+IPv6), the connection pinned to a checked address, no redirect, no proxy from the env, one deadline
+(AGENT_USER_JWKS_HTTP_TIMEOUT_SECONDS, default 5 s, at most pinned_fetch.MAX_DEADLINE_SECONDS) and a body cap
+(JWKS_MAX_BYTES). A name whose DNS was changed after registration to point at an internal address (rebinding)
+is refused. The sandbox-only rules (prod-reference host names, refused load-balancer digests) do not apply: a
+legitimately registered issuer may serve its JWKS from a Pivota or AgenPaz host. A failed fetch is one message,
+"Failed to fetch JWKS"; pinned_fetch logs the reason.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import math
 import os
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-import httpx
 import jwt
 from jwt import algorithms
+
+from services import pinned_fetch
+
+logger = logging.getLogger(__name__)
+
+#: A JWKS bigger than this is not a key set (large public IdPs publish a few KiB to a few tens of KiB).
+JWKS_MAX_BYTES = 256 * 1024
+JWKS_DEFAULT_TIMEOUT_SECONDS = 5.0
+FETCH_FAILED = "Failed to fetch JWKS"
 
 
 @dataclass(frozen=True)
@@ -97,17 +118,7 @@ def _load_jwks(*, refresh: bool = False, sources: Optional[list[Tuple[str, str]]
         with open(value, "r", encoding="utf-8") as f:
             jwks = json.load(f)
     elif kind == "url":
-        timeout_s = float(os.getenv("AGENT_USER_JWKS_HTTP_TIMEOUT_SECONDS") or "5")
-        try:
-            resp = httpx.get(value, timeout=timeout_s, headers={"Accept": "application/json"})
-        except Exception as e:
-            raise AgentUserJwtError(f"Failed to fetch JWKS: {type(e).__name__}") from e
-        if resp.status_code < 200 or resp.status_code >= 300:
-            raise AgentUserJwtError(f"Failed to fetch JWKS: HTTP {resp.status_code}")
-        try:
-            jwks = resp.json()
-        except Exception as e:
-            raise AgentUserJwtError("Invalid JWKS JSON") from e
+        jwks = _fetch_jwks_url_blocking(value)
     else:
         raise AgentUserJwtError("Unsupported JWKS source")
 
@@ -238,7 +249,7 @@ async def verify_agent_user_jwt_for_agent(token: str, agent_id: Optional[str]) -
                     require_claims=FEDERATED_REQUIRED_CLAIMS,
                     max_age_seconds=_federated_max_age_seconds(),
                 )
-    return verify_agent_user_jwt(token)
+    return await _verify_global_async(token)
 
 
 # ── federated JWKS loading (async, bounded) ───────────────────────────────────
@@ -271,25 +282,88 @@ async def _load_remote_jwks_async(url: str, *, refresh: bool = False) -> Dict[st
             if cached:
                 return cached[1]
         _JWKS_LAST_REFRESH[url] = now
-    timeout_s = float(os.getenv("AGENT_USER_JWKS_HTTP_TIMEOUT_SECONDS") or "5")
-    try:
-        async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=False) as client:
-            resp = await client.get(url, headers={"Accept": "application/json"})
-    except Exception as e:
-        raise AgentUserJwtError(f"Failed to fetch JWKS: {type(e).__name__}") from e
-    if resp.status_code < 200 or resp.status_code >= 300:
-        raise AgentUserJwtError(f"Failed to fetch JWKS: HTTP {resp.status_code}")
-    try:
-        jwks = resp.json()
-    except Exception as e:
-        raise AgentUserJwtError("Invalid JWKS JSON") from e
-    if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
-        raise AgentUserJwtError("Invalid JWKS format: expected {keys: []}")
+    jwks = await _fetch_jwks_url(url)
     _JWKS_CACHE[cache_key] = (now + ttl_s, jwks)
     return jwks
 
 
+def _jwks_timeout_seconds() -> float:
+    """AGENT_USER_JWKS_HTTP_TIMEOUT_SECONDS as one deadline for the whole fetch: unset, unparseable, not finite
+    or not positive is the default; more than pinned_fetch.MAX_DEADLINE_SECONDS is that maximum."""
+    try:
+        value = float(os.getenv("AGENT_USER_JWKS_HTTP_TIMEOUT_SECONDS") or JWKS_DEFAULT_TIMEOUT_SECONDS)
+    except ValueError:
+        return JWKS_DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(value) or value <= 0:
+        return JWKS_DEFAULT_TIMEOUT_SECONDS
+    return min(value, pinned_fetch.MAX_DEADLINE_SECONDS)
 
+
+async def _fetch_jwks_url(url: str) -> Dict[str, Any]:
+    """One pinned GET of a JWKS URL (production mode; see the module docstring), parsed and shape-checked."""
+    try:
+        raw = await pinned_fetch.fetch(url, refuse_prod_targets=False, deadline=_jwks_timeout_seconds(),
+                                       max_bytes=JWKS_MAX_BYTES)
+    except pinned_fetch.PinnedFetchRefused:
+        raise AgentUserJwtError(FETCH_FAILED) from None
+    try:
+        jwks = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise AgentUserJwtError("Invalid JWKS JSON") from e
+    if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+        raise AgentUserJwtError("Invalid JWKS format: expected {keys: []}")
+    return jwks
+
+
+def _fetch_jwks_url_blocking(url: str) -> Dict[str, Any]:
+    """The synchronous verifier's URL fetch: the same pinned fetch, run to completion when no event loop is
+    running in this thread. Inside a running loop it refuses rather than block the loop: request handlers use
+    ``verify_agent_user_jwt_for_agent``, which fetches asynchronously."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_fetch_jwks_url(url))
+    logger.warning("agent_user_jwt: the synchronous verifier was called inside an event loop with a JWKS URL; "
+                   "use verify_agent_user_jwt_for_agent")
+    raise AgentUserJwtError(FETCH_FAILED)
+
+
+async def _verify_global_async(token: str) -> AgentUserIdentity:
+    """The global (env) issuer from inside the event loop. A JWKS URL is fetched asynchronously, with the same
+    TTL cache as the synchronous loader and the federated path's rate-capped refresh for an unknown kid; a JSON
+    or file JWKS goes through :func:`verify_agent_user_jwt` (no network)."""
+    sources = _jwks_sources()
+    if not sources or sources[0][0] != "url":
+        return verify_agent_user_jwt(token)
+    allowed_algs = _get_allowed_algs()
+    _, kid = _checked_header(token, allowed_algs)  # a malformed token or refused alg causes no fetch
+    url = sources[0][1]
+    jwks = await _load_remote_jwks_async(url)
+    if not list(_iter_jwk_candidates(jwks, kid=kid)):
+        jwks = await _load_remote_jwks_async(url, refresh=True)
+    return _verify_against(
+        token,
+        jwks_sources=sources,
+        preloaded_jwks=jwks,
+        refresh_jwks=lambda jwks=jwks: jwks,
+        expected_issuers=_get_expected_issuers(),
+        expected_audience=_get_expected_audience(),
+        allowed_algs=allowed_algs,
+    )
+
+
+def _checked_header(token: str, allowed_algs: list[str]) -> Tuple[str, Optional[str]]:
+    """``(alg, kid)`` from the unverified header, refusing a malformed header or an alg outside the allowlist."""
+    try:
+        unverified_header = jwt.get_unverified_header(token)
+    except Exception as e:
+        raise AgentUserJwtError("Invalid JWT header") from e
+
+    alg = (unverified_header.get("alg") or "").strip()
+    kid = (unverified_header.get("kid") or "").strip() or None
+    if not alg or alg not in allowed_algs or not _ALLOWED_ALG_RE.match(alg):
+        raise AgentUserJwtError("Unsupported JWT alg")
+    return alg, kid
 
 
 def _verify_against(
@@ -310,15 +384,7 @@ def _verify_against(
     if not token:
         raise AgentUserJwtError("Missing token")
 
-    try:
-        unverified_header = jwt.get_unverified_header(token)
-    except Exception as e:
-        raise AgentUserJwtError("Invalid JWT header") from e
-
-    alg = (unverified_header.get("alg") or "").strip()
-    kid = (unverified_header.get("kid") or "").strip() or None
-    if not alg or alg not in allowed_algs or not _ALLOWED_ALG_RE.match(alg):
-        raise AgentUserJwtError("Unsupported JWT alg")
+    alg, kid = _checked_header(token, allowed_algs)
 
     jwks = preloaded_jwks if preloaded_jwks is not None else _load_jwks(refresh=False, sources=jwks_sources)
     candidates = list(_iter_jwk_candidates(jwks, kid=kid))
