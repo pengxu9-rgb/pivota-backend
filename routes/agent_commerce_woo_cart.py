@@ -158,6 +158,55 @@ def _seed_data(seed: Mapping[str, Any]) -> Any:
     return data
 
 
+async def our_row(
+    *, merchant_host: str, product_key: str, market_country: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """`(product, seed, seller_ref)`: our mirrored row on this storefront, its active seed in this market, and the
+    seller re-derived by the Shopify mirror rule; or a `PurchaseRefused`. Shared by the loader and the proof job
+    (jobs/woo_checkout_link_proof.py), so a proof is made for exactly the row a purchase will read."""
+    raw = await database.fetch_one(
+        reap_routes._CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host})
+    if raw is None:
+        raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
+    product = dict(raw)
+    if (str(product.get("platform") or "").strip().lower() != "external_seed"
+            or str(product.get("source_system") or "") != MIRROR_SOURCE_SYSTEM):
+        raise svc.PurchaseRefused("row_variant_unverified", "not a mirrored storefront row")
+    seed_row = await database.fetch_one(
+        reap_routes._CART_SEED_VARIANT_SQL,
+        {"seed_id": product.get("source_ref"), "product_key": product_key, "market_country": market_country})
+    seed = dict(seed_row) if seed_row else {}
+    if not seed or reap_routes._seed_storefront_host(seed, merchant_host) is None:
+        raise svc.PurchaseRefused("row_variant_unverified", "no active seed on this storefront")
+    merchant_id = str(product.get("merchant_id") or "").strip()
+    seller_ref = reap_routes._mirror_seller_ref(product, seed, _seed_data(seed), merchant_host) or ""
+    if not seller_ref or seller_ref != merchant_id:
+        raise svc.PurchaseRefused("seller_identity_unverified", "catalog seller identity is ambiguous")
+    return product, seed, seller_ref
+
+
+async def our_price_minor(*, product_key: str, sku_key: str, seller_ref: str, currency: str) -> int:
+    """OUR one unit price on this sku in the market's currency (minor units): the sku must be live and every offer
+    of this seller on it must carry the same price; or a `PurchaseRefused`. Shared by the loader and the proof
+    job (which asks the store to confirm exactly this price)."""
+    sku = await database.fetch_one(
+        reap_routes._CART_SKU_BY_KEY_SQL, {"product_key": product_key, "variant_key": sku_key})
+    if sku is None:
+        raise svc.PurchaseRefused("row_not_found", "the proven sku is not in the catalog")
+    offers: List[Dict[str, Any]] = await reap_routes._offers_priced_in_seed_currency(
+        product_key, await database.fetch_all(
+            reap_routes._CART_OFFER_SQL,
+            {"product_key": product_key, "sku_key": sku_key, "merchant_id": seller_ref,
+             "market_currency": currency}))
+    if not offers:
+        raise svc.PurchaseRefused("row_unpriced", "no offer of ours on the proven sku")
+    prices = {ledger.amount_minor_or_none(offer.get("price"), currency) for offer in offers}
+    if None in prices or len(prices) != 1:
+        raise svc.PurchaseRefused("row_price_ambiguous", "our offers on the proven sku disagree")
+    (our_price,) = prices
+    return int(our_price)
+
+
 async def load_woo_cart_link_item(
     *, merchant_host: str, product_key: str, variant_key: Optional[str], market_country: str,
     market_currency: Optional[str], selected_product_id: Optional[str] = None, now: Optional[datetime] = None,
@@ -180,24 +229,8 @@ async def load_woo_cart_link_item(
         raise svc.PurchaseRefused("row_currency_mismatch", "no agreed minor unit for this market's currency")
 
     # 2. OUR ROW, ITS SEED, ITS SELLER.
-    raw = await database.fetch_one(
-        reap_routes._CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host})
-    if raw is None:
-        raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
-    product = dict(raw)
-    if (str(product.get("platform") or "").strip().lower() != "external_seed"
-            or str(product.get("source_system") or "") != MIRROR_SOURCE_SYSTEM):
-        raise svc.PurchaseRefused("row_variant_unverified", "not a mirrored storefront row")
-    seed_row = await database.fetch_one(
-        reap_routes._CART_SEED_VARIANT_SQL,
-        {"seed_id": product.get("source_ref"), "product_key": product_key, "market_country": market_country})
-    seed = dict(seed_row) if seed_row else {}
-    if not seed or reap_routes._seed_storefront_host(seed, merchant_host) is None:
-        raise svc.PurchaseRefused("row_variant_unverified", "no active seed on this storefront")
-    merchant_id = str(product.get("merchant_id") or "").strip()
-    seller_ref = reap_routes._mirror_seller_ref(product, seed, _seed_data(seed), merchant_host) or ""
-    if not seller_ref or seller_ref != merchant_id:
-        raise svc.PurchaseRefused("seller_identity_unverified", "catalog seller identity is ambiguous")
+    product, _seed, seller_ref = await our_row(
+        merchant_host=merchant_host, product_key=product_key, market_country=market_country)
 
     # 3. ONE USABLE PROOF.
     proofs = await woo_proofs.fetch_proofs(product_key)
@@ -219,21 +252,8 @@ async def load_woo_cart_link_item(
     proof = usable[0]
 
     # 4. THE SKU AND OUR PRICE, EQUAL TO THE STORE'S.
-    sku = await database.fetch_one(
-        reap_routes._CART_SKU_BY_KEY_SQL, {"product_key": product_key, "variant_key": proof["sku_key"]})
-    if sku is None:
-        raise svc.PurchaseRefused("row_not_found", "the proven sku is not in the catalog")
-    offers: List[Dict[str, Any]] = await reap_routes._offers_priced_in_seed_currency(
-        product_key, await database.fetch_all(
-            reap_routes._CART_OFFER_SQL,
-            {"product_key": product_key, "sku_key": proof["sku_key"], "merchant_id": seller_ref,
-             "market_currency": currency}))
-    if not offers:
-        raise svc.PurchaseRefused("row_unpriced", "no offer of ours on the proven sku")
-    prices = {ledger.amount_minor_or_none(offer.get("price"), currency) for offer in offers}
-    if None in prices or len(prices) != 1:
-        raise svc.PurchaseRefused("row_price_ambiguous", "our offers on the proven sku disagree")
-    (our_price,) = prices
+    our_price = await our_price_minor(
+        product_key=product_key, sku_key=proof["sku_key"], seller_ref=seller_ref, currency=currency)
     if our_price != proof["price_minor"]:
         raise svc.PurchaseRefused("row_price_ambiguous", "the store's price is not our offer's")
 
@@ -249,5 +269,5 @@ async def load_woo_cart_link_item(
 
 __all__ = [
     "ENABLED_ENV", "MERCHANTS_ENV", "PROOF_MAX_AGE", "PROVEN_QUANTITY", "is_enabled", "is_woo_merchant",
-    "load_woo_cart_link_item", "proof_usable", "woo_merchants",
+    "load_woo_cart_link_item", "our_price_minor", "our_row", "proof_usable", "woo_merchants",
 ]

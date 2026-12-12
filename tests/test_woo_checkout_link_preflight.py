@@ -203,14 +203,24 @@ def test_a_product_the_store_api_calls_invalid_is_gone():
     assert store.paths() == [PRODUCT_PATH]  # no cart was made
 
 
-@pytest.mark.parametrize("route,reason", [
-    (_json({"code": "rest_no_route", "message": "No route", "data": {"status": 404}}, 404), "product_route_404"),
-    (_raw(404, b"<html>not found</html>"), "product_route_404"),
-    (_raw(410), "product_status_410"),
-], ids=["wordpress-without-woo", "html-404", "410"])
-def test_no_store_api_at_the_root(route, reason):
+def test_no_store_api_only_when_wordpress_itself_says_no_route():
+    route = _json({"code": "rest_no_route", "message": "No route", "data": {"status": 404}}, 404)
     store, got = check(happy_routes({(HOST, PRODUCT_PATH): route}))
-    assert (got.verdict, got.reason, got.retryable) == (Verdict.STORE_API_ABSENT, reason, False)
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.STORE_API_ABSENT, "product_route_404", False)
+    assert len(store.requests) == 1
+
+
+@pytest.mark.parametrize("route,reason", [
+    (_raw(404, b"<html>not found</html>"), "product_404_unrecognised"),
+    (_raw(404, b"<html>maintenance</html>", content_type="text/html"), "product_404_unrecognised"),
+    (_json({"code": "some_plugin_error"}, 404), "product_404_unrecognised"),
+    (_raw(410), "product_status_410"),
+], ids=["html-404", "maintenance-404", "other-json-404", "410"])
+def test_any_other_404_or_a_410_is_the_store_not_answering(route, reason):
+    """Review of the proof job, item 4: a CDN or maintenance 404 must not read as "this store has no Store API",
+    which would replace a good proof; it is unknown and retryable, and no cart is made."""
+    store, got = check(happy_routes({(HOST, PRODUCT_PATH): route}))
+    assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, reason, True)
     assert len(store.requests) == 1
 
 
@@ -826,9 +836,9 @@ def test_an_encoded_404_is_unknown_never_absent(route):
     assert (got.verdict, got.reason, got.retryable) == (Verdict.BLOCKED_UNKNOWN, "product_404_not_json", True)
 
 
-def test_a_plain_html_404_is_still_no_store_api():
+def test_a_plain_html_404_is_not_no_store_api():
     _, got = check(happy_routes({(HOST, PRODUCT_PATH): _raw(404, b"<html>nope</html>", content_type="text/html")}))
-    assert got.verdict is Verdict.STORE_API_ABSENT
+    assert (got.verdict, got.reason) == (Verdict.BLOCKED_UNKNOWN, "product_404_unrecognised")
 
 
 def test_the_agreed_table_is_read_only():
