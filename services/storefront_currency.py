@@ -33,6 +33,8 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from services import crawl_identity
+
 logger = logging.getLogger(__name__)
 
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
@@ -143,7 +145,7 @@ async def fetch_storefront_meta(
             async with httpx.AsyncClient(
                 timeout=timeout,
                 follow_redirects=True,
-                headers={"User-Agent": "PivotaBot/1.0 (+https://pivota.cc; currency-check)"},
+                headers={"User-Agent": f"{crawl_identity.ROBOTS_PRODUCT_TOKEN}/1.0 (+https://pivota.cc; currency-check)"},
             ) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()

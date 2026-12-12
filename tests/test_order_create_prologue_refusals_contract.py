@@ -1187,6 +1187,9 @@ _APP_MIDDLEWARE = {
     # SELLER_HOLD_CLEAR_WRITE is off and for /internal/sellers/v1* while SELLER_ADMISSION_AGENT is off, and passes every
     # other request through untouched; it reads no body and writes nothing.
     "SellerHoldClearDarkMiddleware", "SellerLiveAdmissionDarkMiddleware",
+    # Reviewed (CPS deals 4a, 2026-12-10): routes/dark_prefix.py answers 404 for /employee/cps* while
+    # CPS_DEALS_ENABLED is off and passes every other request through untouched; it reads no body and writes nothing.
+    "CpsDarkMiddleware",
     # Reviewed (Shopify install session, 2026-12-07): middleware/install_session_guard.py is a path deny-list
     # for install-session tokens; it refuses no order-create route (asserted in the test below), reads no
     # body and writes nothing.

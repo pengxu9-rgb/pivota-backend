@@ -877,7 +877,9 @@ BOTH = {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", A): _json(ACP
 
 
 def test_the_robots_token_is_the_product_name_inside_the_declared_user_agent():
-    assert census.ROBOTS_TOKEN == "PivotaBot"
+    assert census.ROBOTS_TOKEN == "PivotaAgent" == crawl_identity.ROBOTS_PRODUCT_TOKEN
+    # the old name still binds: a group written for it was written for this crawler
+    assert census.ROBOTS_TOKENS == ("PivotaAgent", "PivotaBot")
     assert f"{census.ROBOTS_TOKEN}/" in census.USER_AGENT and census.USER_AGENT == crawl_identity.DECLARED_USER_AGENT
 
 
@@ -892,8 +894,12 @@ def test_the_robots_token_is_the_product_name_inside_the_declared_user_agent():
     ("User-agent: *\nDisallow: /*.json$\n", 200, "robots_disallowed", [R, U]),
     ("User-agent: *\nDisallow: /.well-known/*\n", "robots_disallowed", "robots_disallowed", [R]),
     ("User-agent: otherbot\nUser-agent: PivotaBot/1.0\nDisallow: /.well-known/ucp$\n", "robots_disallowed", 200, [R, A]),
+    ("User-agent: PivotaAgent\nDisallow: /.well-known/ucp\n", "robots_disallowed", 200, [R, A]),
+    ("User-agent: PivotaAgent/1.0\nDisallow: /.well-known/\n\nUser-agent: *\nAllow: /\n", "robots_disallowed", "robots_disallowed", [R]),
+    ("User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /.well-known/acp.json\n", 200, "robots_disallowed", [R, U]),
 ], ids=["our-token-ucp", "our-token-lowercase-acp", "our-token-directory", "our-token-beats-star-allow", "star-everything",
-        "star-ucp", "bom-and-crlf", "wildcard-suffix", "wildcard-directory", "shared-group-anchored"])
+        "star-ucp", "bom-and-crlf", "wildcard-suffix", "wildcard-directory", "shared-group-anchored",
+        "new-token-ucp", "new-token-versioned-beats-star-allow", "new-token-allow-does-not-lift-old-token-disallow"])
 def test_a_path_robots_disallows_is_never_requested(monkeypatch, text, ucp, acp, asked):
     net, got = _census(monkeypatch, {**BOTH, ("shop-a.example", R): _robots(text)})
     row = got.row("shop-a.example")
@@ -908,13 +914,14 @@ def test_a_path_robots_disallows_is_never_requested(monkeypatch, text, ucp, acp,
     "User-agent: *\nDisallow: /cart\nDisallow: /checkout\nAllow: /\n",
     "User-agent: otherbot\nDisallow: /\n",
     "User-agent: *\nDisallow: /\n\nUser-agent: PivotaBot\nAllow: /\n",
+    "User-agent: *\nDisallow: /\n\nUser-agent: PivotaAgent/1.0\nAllow: /\n",
     "User-agent: *\nDisallow:\n",
     "User-agent: *\nDisallow: /*?preview=\nSitemap: https://shop-a.example/sitemap.xml\n",
     "<html><body>not a robots file</body></html>",
     "User-agent: otherbot\nDisallow: /.well-known/*\n",
     "Disallow: /\n",
     "User-agent: *\nDisallow: /.well-known/ucp/\nDisallow: /.well-known/acp.jsonl$\nDisallow: /.WELL-KNOWN/\n",
-], ids=["other-paths", "other-bot-only", "our-token-allowed-by-name", "empty-disallow", "unrelated-wildcard", "html",
+], ids=["other-paths", "other-bot-only", "our-token-allowed-by-name", "new-token-versioned-allowed-by-name", "empty-disallow", "unrelated-wildcard", "html",
         "other-bot-wildcard", "rule-before-any-group", "near-misses"])
 def test_a_robots_file_that_allows_both_paths(monkeypatch, text):
     net, got = _census(monkeypatch, {**BOTH, ("shop-a.example", R): _robots(text)})
@@ -1198,7 +1205,7 @@ def test_more_rules_than_the_reader_takes_fails_closed(monkeypatch):
     assert got.row("shop-a.example")["err"] == "robots_too_many_rules" and net.paths("shop-a.example") == [R]
 
 
-@pytest.mark.parametrize("group", ["*", "PivotaBot"], ids=["star-group", "our-group"])
+@pytest.mark.parametrize("group", ["*", "PivotaAgent", "PivotaBot"], ids=["star-group", "our-group", "our-old-name-group"])
 @pytest.mark.parametrize("rules, ucp, acp", [
     ("Allow: /\nDisallow: /.well-known/ucp", False, True),
     ("Disallow: /.well-known/ucp\nAllow: /", False, True),
@@ -1230,6 +1237,11 @@ def test_our_group_is_used_alone_when_it_exists_and_groups_of_one_name_add_up():
     assert read("User-agent: *\nAllow: /\n\nUser-agent: *\nDisallow: /.well-known/acp.json\n") == {U: True, A: False}
     assert read("User-agent: PivotaBot\n\nUser-agent: *\nDisallow: /\n") == {U: False, A: False}  # one group, two names
     assert read("User-agent: PivotaBotX\nDisallow: /\n") == {U: True, A: True}  # another crawler's name
+    assert read("User-agent: PivotaAgentX\nDisallow: /\n") == {U: True, A: True}
+    # both of our names: each named group must allow; `*` is not consulted once either is named
+    assert read("User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /.well-known/ucp\n") == {U: False, A: True}
+    assert read("User-agent: PivotaBot\nAllow: /\n\nUser-agent: PivotaAgent\nDisallow: /.well-known/ucp\n") == {U: False, A: True}
+    assert read("User-agent: PivotaAgent\nDisallow: /cart\n\nUser-agent: *\nDisallow: /\n") == {U: True, A: True}
     # a group that names us and disallows nothing is still OUR group: the `*` group is not consulted
     assert read("User-agent: PivotaBot\nDisallow:\n\nUser-agent: *\nDisallow: /\n") == {U: True, A: True}
     assert read("User-agent: *\nCrawl-delay: 5\nSitemap: https://shop-a.example/s.xml\nDisallow: /.well-known/ucp # no\n") == {
@@ -1526,3 +1538,204 @@ def test_a_deadline_overrides_an_earlier_error_in_the_same_row_and_spares_refuse
     assert got.rows[0]["ucp"] == 200 and got.rows[0]["err"] == "deadline"
     assert [r["err"] for r in got.rows] == ["deadline", "invalid_domain", "deadline"]
     assert (got.summary["deadline"], got.summary["errors"]) == (2, 3)
+
+
+# ── --woo: the WordPress REST namespace check (2026-12-10) ───────────────────────────────────
+
+W = "/wp-json/"  # the path part of census.WP_JSON_PATH, which is how the fake network keys routes
+WP_WOO = {"namespaces": ["oembed/1.0", "wc/v3", "wc/store/v1", "wp/v2"]}
+
+
+def _woo_census(monkeypatch, routes: Dict[Any, Any], domains: str = "shop-a.example", woo: bool = True):
+    net = Net(routes)
+    argv = ["--domains", domains] + (["--woo"] if woo else [])
+    return net, _run(monkeypatch, net, argv)
+
+
+def test_without_woo_nothing_changes(monkeypatch):
+    net, got = _woo_census(monkeypatch, {("shop-a.example", W): _json(WP_WOO)}, woo=False)
+    assert all("wp-json" not in u for u in net.urls())
+    assert list(got.row("shop-a.example")) == [
+        "d", "robots", "ucp", "ver", "supported", "svc", "cap", "ph", "keys", "acp", "acp_ver", "acp_cap", "err"]
+    assert list(got.summary) == list(SUMMARY_ZERO)
+    (plan,) = [x for x in got.lines if x.startswith(census.PLAN_PREFIX)]
+    assert json.loads(plan[len(census.PLAN_PREFIX):])["max_requests"] == 6
+
+
+def test_a_woocommerce_store_is_found_after_the_two_well_known_paths(monkeypatch):
+    net, got = _woo_census(monkeypatch, {("shop-a.example", W): _json(WP_WOO)})
+    assert net.urls() == ["https://shop-a.example/robots.txt", "https://shop-a.example/.well-known/ucp",
+                          "https://shop-a.example/.well-known/acp.json",
+                          "https://shop-a.example/wp-json/?_fields=namespaces"]
+    row = got.row("shop-a.example")
+    assert list(row)[-3:] == ["wp", "woo", "wc_ucp"]
+    assert (row["wp"], row["woo"], row["wc_ucp"], row["err"]) == (200, True, False, None)
+    assert {k: got.summary[k] for k in ("woo_yes", "woo_no", "woo_unread", "wc_ucp")} == {
+        "woo_yes": 1, "woo_no": 0, "woo_unread": 0, "wc_ucp": 0}
+    (plan,) = [x for x in got.lines if x.startswith(census.PLAN_PREFIX)]
+    assert json.loads(plan[len(census.PLAN_PREFIX):])["max_requests"] == 8
+
+
+def test_woocommerce_ucp_namespace_is_reported(monkeypatch):
+    doc = {"namespaces": ["wc/store/v1", "wc/ucp/v1"]}
+    _, got = _woo_census(monkeypatch, {("shop-a.example", W): _json(doc)})
+    row = got.row("shop-a.example")
+    assert (row["woo"], row["wc_ucp"]) == (True, True)
+    assert got.summary["wc_ucp"] == 1
+
+
+@pytest.mark.parametrize("names", [
+    ["wp/v2", "oembed/1.0"],
+    ["wc/store/v10", " wc/store/v1", "WC/STORE/V1", "wc/store"],
+    [["wc/store/v1"], {"wc/store/v1": 1}, 1],
+], ids=["wordpress-without-woo", "near-miss-strings", "wrong-types"])
+def test_only_the_exact_store_api_namespace_counts(monkeypatch, names):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", W): _json({"namespaces": names})})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (200, False, False)
+
+
+@pytest.mark.parametrize("route,wp,woo", [
+    (_raw(404), 404, False),
+    (_raw(410), 410, False),
+    (_raw(403), 403, None),
+    (_raw(500), 500, None),
+    (_raw(200, b"<html>blocked</html>", content_type="text/html"), "not_json", None),
+    (_json({"routes": {}}), "wp_no_namespaces", None),
+    (_json(["wc/store/v1"]), "wp_no_namespaces", None),
+], ids=["404", "410", "403", "500", "html", "no-namespaces-key", "a-list"])
+def test_answers_that_do_not_list_namespaces(monkeypatch, route, wp, woo):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", W): route})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (wp, woo, woo)
+    assert row["err"] is None  # the woo keys never feed err
+
+
+def test_robots_that_disallow_wp_json_keep_it_unasked_and_leave_robots_state_alone(monkeypatch):
+    net, got = _woo_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\nDisallow: /wp-json/\n"),
+        ("shop-a.example", W): _json(WP_WOO),
+    })
+    assert all("wp-json" not in u for u in net.urls())
+    row = got.row("shop-a.example")
+    assert (row["robots"], row["err"]) == ("ok", None)
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == ("robots_disallowed", None, None)
+    assert got.summary["woo_unread"] == 1
+
+
+def test_unreadable_robots_asks_nothing_and_settles_nothing(monkeypatch):
+    net, got = _woo_census(monkeypatch, {("shop-a.example", R): _raw(503), ("shop-a.example", W): _json(WP_WOO)})
+    assert net.urls() == ["https://shop-a.example/robots.txt"]
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"]) == ("robots_unavailable", None)
+
+
+def test_the_one_www_hop_is_followed_and_the_query_is_rebuilt_from_the_constant(monkeypatch):
+    net, got = _woo_census(monkeypatch, {
+        ("shop-a.example", W): _redirect("https://www.shop-a.example/wp-json/?_fields=everything&x=1"),
+        ("www.shop-a.example", W): _json(WP_WOO),
+    })
+    assert net.urls()[-2:] == ["https://shop-a.example/wp-json/?_fields=namespaces",
+                               "https://www.shop-a.example/wp-json/?_fields=namespaces"]
+    assert got.row("shop-a.example")["woo"] is True
+
+
+def test_a_redirect_elsewhere_is_refused(monkeypatch):
+    net, got = _woo_census(monkeypatch, {
+        ("shop-a.example", W): _redirect("https://shop-a.example/wp-json/wc/store/v1"),
+    })
+    assert got.row("shop-a.example")["wp"] == "redirect_refused"
+    assert sum(1 for u in net.urls() if "wp-json" in u) == 1
+
+
+def test_every_row_has_the_woo_keys_even_an_invalid_domain(monkeypatch):
+    _, got = _woo_census(monkeypatch, {}, domains="shop-a.example,not a host")
+    assert all({"wp", "woo", "wc_ucp"} <= set(r) for r in got.rows)
+    assert got.summary["woo_no"] + got.summary["woo_unread"] == len(got.rows)
+
+
+@pytest.mark.parametrize("doc", [None, b"", b"{", b"[]", "{}", 7, {"namespaces": None},
+                                 b'{"namespaces": "wc/store/v1"}', b"\xff\xfe"])
+def test_the_namespace_parser_never_raises(doc):
+    facts = census.parse_wp_namespaces(doc)
+    assert facts["ok"] is False and isinstance(facts["reason"], str)
+
+
+def test_the_url_builder_takes_the_wp_constant_and_nothing_near_it():
+    assert census.well_known_url("shop-a.example", census.WP_JSON_PATH) == (
+        "https://shop-a.example/wp-json/?_fields=namespaces")
+    for path in ("/wp-json/", "/wp-json/?_fields=namespaces&x=1", "/wp-json/wc/store/v1"):
+        with pytest.raises(ValueError):
+            census.well_known_url("shop-a.example", path)
+
+
+# ── --woo: a 400 beside a readable UCP profile is "not found here" (2026-12-11) ───────────────
+
+
+@pytest.mark.parametrize("ucp_route,woo", [
+    (_json(UCP_0825), False),
+    (_raw(404), None),
+    (_raw(401), None),
+    (_raw(200, b"<html>shop</html>", content_type="text/html"), None),
+    (_json({"ucp": "not a profile"}), None),
+], ids=["profile-read", "no-profile", "profile-401", "profile-html", "profile-unparseable"])
+def test_a_400_settles_only_beside_a_readable_ucp_profile(monkeypatch, ucp_route, woo):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): ucp_route, ("shop-a.example", W): _raw(400)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (400, woo, woo)
+    assert got.summary["woo_no" if woo is False else "woo_unread"] == 1
+    assert got.summary["woo_yes"] == 0
+
+
+@pytest.mark.parametrize("code", [401, 403, 429, 500, 503])
+def test_other_refusals_beside_a_readable_profile_still_settle_nothing(monkeypatch, code):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", W): _raw(code)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"], row["wc_ucp"]) == (code, None, None)
+
+
+def test_a_readable_profile_never_hides_a_listed_store_api(monkeypatch):
+    _, got = _woo_census(monkeypatch, {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", W): _json(WP_WOO)})
+    row = got.row("shop-a.example")
+    assert (row["wp"], row["woo"]) == (200, True)
+
+
+def test_a_profile_on_a_different_host_does_not_count(monkeypatch):
+    # The profile and the 400 must be the same host's: here the UCP path redirects off-host
+    # (refused), so no profile was read and the 400 settles nothing.
+    _, got = _woo_census(monkeypatch, {
+        ("shop-a.example", U): _redirect("https://elsewhere.example/.well-known/ucp"),
+        ("elsewhere.example", U): _json(UCP_0825),
+        ("shop-a.example", W): _raw(400),
+    })
+    row = got.row("shop-a.example")
+    assert (row["ucp"], row["wp"], row["woo"]) == ("redirect_refused", 400, None)
+
+
+def test_robots_disallowing_wp_json_beside_a_profile_still_settles_nothing(monkeypatch):
+    net, got = _woo_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\nDisallow: /wp-json/\n"),
+        ("shop-a.example", U): _json(UCP_0825),
+        ("shop-a.example", W): _raw(400),
+    })
+    assert all("wp-json" not in u for u in net.urls())
+    assert (got.row("shop-a.example")["wp"], got.row("shop-a.example")["woo"]) == ("robots_disallowed", None)
+
+
+@pytest.mark.parametrize("fetched,read,woo", [
+    ((400, b"{}"), True, False),
+    ((400, b"{}"), False, None),
+    ((400, None), True, False),
+    (("timeout", None), True, None),
+    ((403, None), True, None),
+    ((404, None), False, False),
+])
+def test_woo_fields_400_rule(fetched, read, woo):
+    got = census.woo_fields(fetched, ucp_profile_read=read)
+    assert (got["woo"], got["wc_ucp"]) == (woo, woo)
+
+
+def test_woo_fields_needs_a_real_true_for_the_400_rule():
+    # Only `True` counts: a truthy stand-in (a dict, 1) is not a read profile.
+    for stand_in in ({"ok": True}, 1, "yes"):
+        assert census.woo_fields((400, None), ucp_profile_read=stand_in)["woo"] is None

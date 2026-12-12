@@ -38,7 +38,7 @@ def test_the_setting_names_rails_and_nothing_else(monkeypatch, raw, rails):
     else:
         monkeypatch.setenv(RAILS_ENV, raw)
     assert rail_router.run_condition_rails() == rails
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert rail_router.run_condition_enforced(rail) == (rail in rails)
 
 
@@ -133,6 +133,29 @@ def test_the_router_drops_the_token_rail_only_while_its_filter_is_on(a2a_open, m
     assert (pinned.rail, pinned.refusal) == (None, "agent_run_condition_unmet")
 
 
+@pytest.mark.parametrize("merchants", ["", "other.example:US", f"{SHOP}:SG", "not-an-entry"])
+def test_while_the_token_rails_filter_is_on_the_merchant_list_is_not_read(a2a_open, monkeypatch, merchants):
+    """Owner decision 2026-12-11: the rail takes any store that supports UCP. On: the stored fact decides, the list does not."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, merchants)
+    for rails in (None, "reap", "a2a_rail"):
+        if rails is None:
+            monkeypatch.delenv(RAILS_ENV, raising=False)
+        else:
+            monkeypatch.setenv(RAILS_ENV, rails)
+        assert _reason() == "merchant_not_proven", rails
+        assert _reason(agent_may_run=False) == "merchant_not_proven", rails
+    for rails in ("a2a", "reap,a2a", " A2A "):
+        monkeypatch.setenv(RAILS_ENV, rails)
+        assert _reason() is None, rails
+        assert _reason(agent_may_run=False) == "agent_run_condition_unmet", rails
+    # Every other filter still answers first.
+    monkeypatch.setenv(RAILS_ENV, "a2a")
+    assert _reason(agent_id="agent_y") == "agent_not_in_pilot"
+    assert _reason(worker_alive=False) == "a2a_worker_unavailable"
+    assert _reason(currency="SGD") == "currency_unsupported"
+    assert _reason(market_country="CA") == "currency_market_mismatch"
+
+
 def test_the_router_still_reads_no_database():
     """The route reads both records and passes the answer in (the router's rule since P2c)."""
     import ast
@@ -173,13 +196,13 @@ async def _block(rail: str, domain: str = SHOP, purchase: str = "ap_test_0001") 
 
 
 async def test_no_stored_fact_is_not_met(records):
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert await run_condition.unmet_cause(rail, SHOP) == run_condition.NO_CHECKOUT_FACT
 
 
 async def test_a_fresh_positive_with_no_open_event_is_met_on_both_rails(records):
     assert await facts.record_check(SHOP, POSITIVE_UCP)
-    for rail in rail_router.RAILS:
+    for rail in rail_router.PARTNER_AGENT_RAILS:
         assert await run_condition.unmet_cause(rail, SHOP) is None
 
 

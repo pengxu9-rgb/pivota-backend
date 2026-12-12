@@ -406,7 +406,8 @@ def _sql_endings(sql_set: str, sql: str) -> List[Tuple[str, str]]:
 
 #: SQL that ends rows on a database that is never production, with the guard that makes it so (pinned below).
 #: Its Reap statement is NOT here: it carries the proof itself, and is judged below like any other.
-STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_A2A_LIVE")}
+STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_A2A_LIVE"),
+                ("scripts/ops/reap_staging_preflight.py", "_SCRUB_SHOP_PAY_LIVE")}
 
 
 def test_the_staging_scrub_is_staging_only():
@@ -422,6 +423,10 @@ def test_the_staging_scrub_is_staging_only():
     for predicate in NO_EVIDENCE["a2a"]["awaiting_authorization"]:
         assert predicate in a2a, predicate
     assert "'paying'" not in a2a
+    # The Shop Pay one (ADR-036) carries that rail's proof: no complete was ever sent (its journal stamp is written
+    # before the send), and `completing` is never ended. The ledger's own CHECK refuses `expired` after the stamp too.
+    shop_pay = source[source.index("_SCRUB_SHOP_PAY_LIVE = ("):source.index("_SCRUB_A2A_CONTACT = (")]
+    assert "AND complete_started_at IS NULL" in shop_pay and "'completing'" not in shop_pay
     # Its Reap statement is judged below with 'quoting' taken as pre-dispatch, which the rail itself does not grant a
     # 'quoting' row without version-1 tracking, nor one parked because its checkout may exist. Read from the rail:
     # the codes it parks under, and its own quoting clause (tests/test_reap_staging_preflight_postgres.py runs the

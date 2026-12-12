@@ -23,7 +23,7 @@ from observability.reliability_metrics import (
 from services.commerce_interaction_service import record_commerce_event_best_effort
 from services.commerce_ledger_provenance import ledger_provenance
 from services.commerce_order_ref import pivota_order_ref
-from services import test_traffic
+from services import payment_method_names, test_traffic
 from services.gmv_aggregation_service import recompute_days_for_edges
 from services.canonical_commerce_service import (
     make_canonical_product_id,
@@ -1442,8 +1442,16 @@ async def close_external_order_conversion(
     converting_shop_domain: Optional[str] = None,
     is_self_report: bool = False,
     trusted_partner_provenance: Optional[Mapping[str, Any]] = None,
+    payment_methods: Optional[Sequence[str]] = None,
+    payment_gateways: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Materialize a `converted` external attribution edge from an orders/paid webhook.
+
+    ``payment_methods`` / ``payment_gateways``: what the shopper paid with, as the store's order
+    says, from `services.payment_method_names` (the caller reads it off the order it holds).
+    Re-checked here (`payment_method_names.clean`) and written to ``metadata.payment_methods`` /
+    ``metadata.payment_gateways`` only when non-empty: names from a fixed list and short machine
+    gateway ids, never card or payer data. First close wins, like the rest of the edge.
 
     - Binds the edge to the original click by looking up ``surface_click_events``
       (merchant-scoped) so the conversion carries the product/surface it came from.
@@ -1596,6 +1604,11 @@ async def close_external_order_conversion(
             for k in ("id", "name", "order_number", "financial_status")
             if note_attrs_or_payload.get(k) is not None
         }
+    paid_with, paid_gateways = payment_method_names.clean(payment_methods, payment_gateways)
+    if paid_with:
+        metadata["payment_methods"] = paid_with
+    if paid_gateways:
+        metadata["payment_gateways"] = paid_gateways
     # This is a separate INTERNAL argument: Shopify note attributes are merchant/buyer supplied
     # and must never be able to assert partner provenance by choosing JSON keys.
     if trusted_partner_provenance:

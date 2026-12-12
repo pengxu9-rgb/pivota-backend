@@ -63,7 +63,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from services import crawl_politeness, magento_catalog
+from services import crawl_identity, crawl_politeness, magento_catalog
 from services.magento_serving_offer import MagentoOfferTarget
 from services.public_https_transport import PublicHTTPSTransport
 from services.synthetic_call import is_synthetic_call
@@ -92,7 +92,7 @@ _DEFAULT_DEADLINE_S = 1.5
 _DEFAULT_CACHE_TTL_S = 90.0          # audit F2 says 60-120s
 _DEFAULT_FETCH_TIMEOUT_S = 1.2       # inside the batch deadline, so one fetch cannot eat it all
 _MAX_REDIRECTS = 3
-_USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+_USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or crawl_identity.DECLARED_USER_AGENT
 
 # A price is "the same" if it rounds to the same cent. Anything looser would let a real markdown
 # read as noise, which is the exact error this module exists to catch.

@@ -113,13 +113,14 @@ async def acceptance_matrix(*, merchant_id: str, domain: str, store_id: str, vie
             key = (payload.get("rail"), payload.get("program"), payload.get("environment"))
             if all(isinstance(v, str) for v in key):
                 states[key] = _receipt_state(dict(row), payload)
-    from services.payment_orchestration.router import RAILS
+    # Partner rails only: the Shop Pay rail has no partner agent, so no partner receipt can name it.
+    from services.payment_orchestration.router import PARTNER_AGENT_RAILS
     return [
         {"rail": rail, "program": program,
          "sandbox": states.get((rail, program, "sandbox"), "unverified"),
          "production": states.get((rail, program, "production"), "unverified"),
          "dispatch_enabled": False, "transport_blocker": transport_blocker(rail, program)}
-        for rail in RAILS for program in PROGRAMS
+        for rail in PARTNER_AGENT_RAILS for program in PROGRAMS
     ]
 
 async def checkout_refusals(scope: MagentoCheckoutScope, *, host: str, market: str,

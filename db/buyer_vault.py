@@ -16,7 +16,7 @@ import hmac
 import os
 import secrets
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import (
@@ -225,7 +225,14 @@ _OWNER_KEYED_TABLES = (
     "reap_unopened_attempt_retirements",
     "a2a_rail_buyer_refs",
     "a2a_rail_purchases",
+    "shop_pay_purchases",
 )
+#: Owner-keyed tables a database may not have yet: built by a migration applied under its own go AFTER the code that
+#: lists it is deployed (316, ADR-036: SHOP_PAY_RAIL_SCHEMA_ENABLED). The lookup names one only once it exists: a
+#: missing table has no rows, and naming it would fail the one statement, a 503 for every buyer it resolves.
+_OPTIONAL_OWNER_KEYED_TABLES = frozenset({"shop_pay_purchases"})
+_TABLE_PRESENT_PG = "SELECT to_regclass(:t) IS NOT NULL AS present"
+_TABLE_PRESENT_SQLITE = "SELECT COUNT(*) > 0 AS present FROM sqlite_master WHERE type = 'table' AND name = :t"
 
 _MISSING_SECRET_REPORT_INTERVAL_SECONDS = 3600.0
 _missing_secret_reported_at: Optional[float] = None
@@ -486,15 +493,33 @@ def legacy_agent_user_ref_hash(agent_user_ref: str) -> Optional[str]:
     return None if legacy == _keyed_hash(dedicated, raw) else legacy
 
 
+async def _present_owner_tables() -> List[str]:
+    """Every owner-keyed table, less an optional one this database does not have (the same search_path as the
+    lookup). A failed read raises: the caller then refuses, as for a failed lookup."""
+    tables = []
+    for table in _OWNER_KEYED_TABLES:
+        if table in _OPTIONAL_OWNER_KEYED_TABLES:
+            if IS_SQLITE:
+                row = await database.fetch_one(_TABLE_PRESENT_SQLITE, {"t": table})
+            else:
+                row = await database.fetch_one(_TABLE_PRESENT_PG, {"t": table})
+            if row is None or not dict(row).get("present"):
+                continue
+        tables.append(table)
+    return tables
+
+
 async def _owner_rows_exist(agent_id: str, agent_user_ref_hash: str) -> Optional[bool]:
-    """True if any owner-keyed table holds a row for (agent_id, hash). One index-backed statement.
+    """True if any owner-keyed table holds a row for (agent_id, hash). One index-backed statement, after a
+    catalog read for each optional table.
 
     None when the statement returned no answer (no row, or a NULL): the caller must not read that
     as "no rows", which would pick the dedicated hash for an identity that may have legacy rows.
     """
+    tables = await _present_owner_tables()
     clauses = " OR ".join(
         f"EXISTS (SELECT 1 FROM {table} WHERE agent_id = :agent_id AND agent_user_ref_hash = :h)"
-        for table in _OWNER_KEYED_TABLES
+        for table in tables
     )
     row = await database.fetch_one(
         f"SELECT ({clauses}) AS found", {"agent_id": agent_id, "h": agent_user_ref_hash}
