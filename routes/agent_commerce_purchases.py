@@ -531,8 +531,6 @@ async def create_purchase(
             worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
             has_offer_code=offer_code is not None,
         )
-        # `shop_pay_worker_alive` is not passed (False): this door opens no Shop Pay purchase until the rail's worker
-        # exists, so an explicit `shop_pay` is refused by the router and no create pays for the heartbeat read.
         choice = rail_router.choose_rail(
             **route_facts, preferred=preferred,
             agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
