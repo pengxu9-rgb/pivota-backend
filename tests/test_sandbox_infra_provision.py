@@ -1164,3 +1164,50 @@ def test_the_runbook_orders_the_provision_rollout():
         assert name in (SANDBOX / "ENV_PROFILE.md").read_text()
         assert name in (SANDBOX / "env" / "provision.yaml").read_text()
     assert "-v part=grants" in sec and "SBX_PROVISION_ROLE_VERIFIER" in sec
+
+
+# --- gcloud releases that print `security-policies describe --format=json` as a ONE-element list ---------------
+
+def test_the_lb_reads_a_policy_described_as_a_one_element_list(tmp_path):
+    policy = json.dumps([{"name": "sandbox-provision-allow", "rules": [{"priority": 1000}, {"priority": 2147483647}]}])
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True, policy=policy))
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [c for c in calls if c[2:5] == ["compute", "backend-services", "update"]]
+    assert [c for c in calls if "url-maps" in c and "import" in c]
+
+
+def test_a_one_element_list_with_a_foreign_rule_still_stops_the_run(tmp_path):
+    policy = json.dumps([{"rules": [{"priority": 1000}, {"priority": 900}, {"priority": 2147483647}]}])
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True, policy=policy))
+    assert res.returncode == 1 and "priority 900 that this script did not make" in res.stderr, res.stdout + res.stderr
+    assert not [c for c in calls if "url-maps" in c and "import" in c]
+
+
+@pytest.mark.parametrize("policy", ["[]", json.dumps([{"rules": []}, {"rules": []}]), '["x"]', "7"])
+def test_an_empty_or_longer_list_or_a_non_object_is_unreadable(tmp_path, policy):
+    res, calls = _lb(tmp_path, _armor_fake(tmp_path, exists=True, policy=policy))
+    assert res.returncode == 1 and "could not read sandbox-provision-allow" in res.stderr, res.stdout + res.stderr
+    assert not [c for c in calls if "url-maps" in c and "import" in c]
+
+
+def test_verify_armor_reads_a_one_element_list():
+    assert vc.provision_armor([_good_armor()], allowed_range=[ALLOWED_RANGE]) == []
+    extra = _good_armor()
+    extra["rules"].append({"priority": 900, "action": "allow"})
+    assert vc.provision_armor([extra], allowed_range=[ALLOWED_RANGE])          # still exact inside the list
+
+
+@pytest.mark.parametrize("policy", [[], [{}, {}], ["x"], "x", 7])
+def test_verify_armor_refuses_other_shapes_without_crashing(policy):
+    problems = vc.provision_armor(policy, allowed_range=[ALLOWED_RANGE])
+    assert problems and "nothing verified" in problems[0]
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_verify_checks_cli_judges_the_armor_in_either_shape(wrap):
+    """The crash seen in the sandbox verify: the CLI fed gcloud's list form."""
+    pol = [_good_armor()] if wrap else _good_armor()
+    res = subprocess.run([sys.executable, "-I", str(SANDBOX / "verify_checks.py"), "provision-armor", "--project",
+                          PROJECT, "--allowed-range", ALLOWED_RANGE, "--label", "armor"],
+                         input=json.dumps(pol), capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0 and res.stdout.startswith("ok armor:"), res.stdout + res.stderr
