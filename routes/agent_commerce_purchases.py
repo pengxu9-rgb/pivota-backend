@@ -53,6 +53,7 @@ from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
+from services import offer_trace
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets
@@ -670,6 +671,13 @@ async def _open_a2a_purchase(
                 purchase_id=row["id"], request_hash=request_hash)
             if winner != row["id"]:
                 raise _LostKeyRace(winner)
+            if offer_trace.enabled():
+                await offer_trace.bind_winner(
+                    trace=req.offer_trace, agent_id=agent_id, owner=owner, rail="a2a", purchase_id=row["id"],
+                    merchant_domain=merchant_host, product_key=product_key, variant_id=variant_id,
+                    platform="woocommerce" if woo else "shopify", market=market_country,
+                    unit_minor=unit_minor, currency=currency, quantity=int(req.quantity),
+                    routing=rail_router.decision_record(choice, market_country=market_country))
         purchase_id = row["id"]
     except _LostKeyRace as lost:
         # Ours is rolled back with its key write; the winner (on whichever rail) is the answer.

@@ -67,6 +67,7 @@ import db.shop_pay_rail_ledger as ledger
 from services import merchant_ucp_checkout as ucp_transport
 from services import ucp_request_signing
 from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
+from services import offer_payments
 from services.payment_orchestration import router, shop_pay_login
 
 logger = logging.getLogger(__name__)
@@ -191,8 +192,16 @@ async def _post(
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
             url = f"https://{domain}{ucp_transport._MCP_PATH}"
-            resp = await ucp_transport._read_bounded(client, "POST", url, content=body_bytes,
-                                                     headers=headers_for(url))
+            headers = headers_for(url)
+            started = datetime.now(timezone.utc)
+            try:
+                resp = await ucp_transport._read_bounded(client, "POST", url, content=body_bytes,
+                                                         headers=headers)
+            finally:
+                # Only this POST is the money action. Signing, journal preparation and
+                # preflight can all fail before it. Uncertain transport stays unresolved.
+                if tool == "complete_checkout":
+                    await offer_payments.shop_dispatch(idempotency_key, started)
             if resp.status_code in ucp_transport._HOP_STATUSES and tool != "complete_checkout":
                 sibling = ucp_transport._sibling_host(domain, resp.headers.get("location", ""))
                 if not (sibling and validate_merchant_domain(sibling) == sibling and await _public(sibling)):
@@ -621,6 +630,11 @@ async def _settle(row: Dict[str, Any], worker_id: str, outcome: Outcome, *, fail
         written = None
     if written is None:
         return await _hold(row, worker_id, "held_settle_not_written", 60)
+    if failed or flag:
+        await offer_payments.observe("shop_pay", row["id"], "declined" if failed else "conflict")
+    else:
+        await offer_payments.observe("shop_pay", row["id"], "rail_completed",
+                                     amount_minor=row.get("pay_total_minor"), currency=row.get("pay_currency"))
     return outcome
 
 
@@ -630,4 +644,5 @@ async def _hold(row: Dict[str, Any], worker_id: str, code: str, retry_seconds: i
                                    next_poll_at=datetime.now(timezone.utc) + timedelta(seconds=retry_seconds))
     except Exception as err:  # noqa: BLE001 - the stale lease is taken back; the row stays held
         logger.error("shop_pay_complete: hold write failed purchase=%s error_type=%s", row["id"], type(err).__name__)
+    await offer_payments.observe("shop_pay", row["id"], "held")
     return Outcome(code, sent=True, retry_seconds=retry_seconds)

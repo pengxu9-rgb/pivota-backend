@@ -147,6 +147,7 @@ from routes.agent_account import router as agent_account_router  # Agent account
 from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
+from routes.offer_trace import router as offer_trace_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
 from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
@@ -1238,6 +1239,7 @@ app.include_router(agent_commerce_reap_router)
 # GET /agent/v2/commerce/purchases[/{id}]: the rail-neutral purchase read (payment orchestration
 # P0). Read-only; dark (404) unless AGENT_PURCHASE_LEDGER_ENABLED, read per request.
 app.include_router(agent_commerce_purchases_router)
+app.include_router(offer_trace_router)
 # POST /agent/v2/storefront-handoffs[/read]: the UCP storefront hand-off record (FIX_PLAN O-02), written
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.

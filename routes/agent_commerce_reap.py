@@ -106,6 +106,7 @@ import db.reap_continuation as continuation
 # so tests can assert BY IDENTITY that this module, services/reap_agentic_purchase and the
 # ledger call the same function object — see that function's docstring for the production
 # divergence three copies of the rule produced.
+from services import offer_trace
 from db.reap_agentic_ledger import require_consent_version as consent_shape
 import db.tierb_cart_link_eligibility as tierb_eligibility
 import db.merchant_purchasability as purchasability
@@ -566,6 +567,9 @@ class ReapBuyer(BaseModel):
 
 
 class StartPurchaseRequest(BaseModel):
+    # Optional correlation only. Ignore malformed extensions, as before. Never
+    # used for idempotency, consent, owner resolution, pricing or rail selection.
+    offer_trace: Any = None
     item_source: Literal["reap_variant", "cart_link"] = "reap_variant"
     merchant_domain: str = Field(..., min_length=1, max_length=255)
     #: Exactly one of `product_key` (OUR catalog key) and `product_url` (CART-LINK ONLY: the merchant's
@@ -3723,6 +3727,14 @@ async def start_reap_purchase(
                     )
                     if winning_view is None:
                         raise _PurchasePersistenceUnavailable()
+                elif offer_trace.enabled():
+                    await offer_trace.bind_winner(
+                        trace=req.offer_trace, agent_id=agent_id, owner=agent_user_ref_hash,
+                        rail="reap", purchase_id=purchase_id, merchant_domain=merchant_host,
+                        product_key=product_key, variant_id=cart_variant if cart_facts is not None else row.variant_key,
+                        platform="shopify" if cart_facts is not None else "reap_variant",
+                        market=market_country, unit_minor=actual_minor, currency=actual_currency,
+                        quantity=int(req.quantity), routing=_handed_routing(request))
         except svc.PurchaseRefused:
             raise
         except Exception as exc:
