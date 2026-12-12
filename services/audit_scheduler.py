@@ -62,7 +62,9 @@ Job registration happens at start-up time. Currently registers:
   and the rail client is configured.
 - `a2a_rail_contact_purge` — cron at :03/:18/:33/:48: delete the buyer's email and address from A2A
   purchases opened more than 71 h ago (jobs/a2a_rail_contact_purge), whatever the rail's own dials.
-  On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch.
+  On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch. Each run also spends the request
+  fingerprint of purchase keys (both rails) past 71 h whose purchase is terminal or never opened
+  (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
 - `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
@@ -287,7 +289,8 @@ _JOB_RUN_DEADLINES = {
     # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
     # step, and a write cut mid-call stays pending for the next holder to reconcile.
     "a2a_rail_purchase_poll": 300,
-    # At most 25 bounded UPDATEs of <= 200 rows each on one table; no outside call.
+    # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
+    # key table (db/purchase_key_retention); no outside call.
     "a2a_rail_contact_purge": 120,
     # At most 20 bounded DELETEs of <= 500 rows each on one table; no outside call.
     "login_otp_purge": 120,

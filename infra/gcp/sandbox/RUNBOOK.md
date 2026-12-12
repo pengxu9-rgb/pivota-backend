@@ -44,7 +44,7 @@ rollback, then report. Steps marked **PROD** change something in `pivota-prod`.
 | Redis | none in v0 | the replay guard falls back in-process (ENV_PROFILE.md) |
 | Cloud Run | `web`, `worker`, `gateway`, `agenpaz` | images pinned by digest from `pivota-shared` |
 | service accounts | `sa-backend`, `sa-worker`, `sa-gateway`, `sa-agenpaz`, `sa-catalog-import`, `sa-sandbox-ops` (one-off jobs only) | logging/metrics only at project level; secrets granted one by one |
-| secrets | see `secrets/README.md` | DB (3), Reap sandbox key (1), minted internal keys (18, one of them the gateway's `ak_test_` service key, one the assertion key of S9) |
+| secrets | see `secrets/README.md` | DB (3), Reap sandbox key (1), minted internal keys (19, one of them the gateway's `ak_test_` service key, one the assertion key of S9, one the purchase request-fingerprint key) |
 | LB | `sandbox-lb-ip`, `sandbox-urlmap`, `sandbox-certmap` | two hosts; unknown host → 301 to the gateway host |
 | bucket | `gs://pivota-sandbox-catalog-drop` | prod writes (create only), sandbox reads; 7-day lifecycle |
 | prod SA | `sa-sandbox-export@pivota-prod` | **PROD**; gets nothing in prod from this runbook |
@@ -142,7 +142,7 @@ gcloud --project "$SANDBOX_PROJECT" sql instances delete sandbox-pg --quiet
 APPLY=1 infra/gcp/sandbox/bootstrap_sandbox.sh secrets
 ```
 Creates the DB user and `pivota-db-password`, `DATABASE_URL`, `DATABASE_URL_NOVERIFY` for
-`sandbox-pg`; mints the 18 internal keys inside the project (`PIVOTA_API_KEY` as `ak_test_<64 hex>`,
+`sandbox-pg`; mints the 19 internal keys inside the project (`PIVOTA_API_KEY` as `ak_test_<64 hex>`,
 the format the gateway's boot check and its MCP loopback require); creates `REAP_API_KEY` **empty**.
 
 The key is the Reap **sandbox** key (Q1, decided; order changed 2026-12-02 by the owner). No second
@@ -1067,7 +1067,7 @@ schema-dump role** (step 10a-role), not prod's full `DATABASE_URL`; the catalog 
 own catalog-only role.
 
 **Q4. Internal keys.** The brief says the sandbox's Secret Manager holds only the Reap sandbox key
-and its own DB credentials. The services also need 18 internal shared keys between
+and its own DB credentials. The services also need 19 internal shared keys between
 gateway, web and the AgenPaz page (introspect, link signing, consent, checkout tokens...).
 Proposal: these are **minted inside the sandbox** at step 4 (labelled `origin=minted-in-sandbox`),
 so no prod or staging secret is ever copied, which is the rule's purpose. Owner to confirm.
