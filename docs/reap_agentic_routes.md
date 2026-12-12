@@ -62,7 +62,9 @@ is remembered against the key, and it is not a reason to try another lane.
 **A same-key retry still replays.** On create the refusal waits for the idempotency-key lookup:
 a same-key same-body retry of a purchase the caller's key already opened is answered as before
 (its `202`, or the `409 idempotency_conflict` / `opened_on_another_rail` naming it), so a
-purchase opened directly before the dial moved is never stranded. Every other request is the 403.
+purchase opened directly before the dial moved is never stranded. The replay is the ordinary one:
+with create on it records the buyer's consent again, as every replay does; it opens nothing.
+Every other request is the 403.
 
 **Always open:** `POST /purchases/recover` and every `GET`. They open nothing.
 

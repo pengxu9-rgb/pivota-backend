@@ -27,11 +27,19 @@ caller's key already opened BEFORE any dial. A direct caller whose purchase is i
 must still be able to read it back by retrying, or it is stranded and may buy again under a new key. So on the two
 creates the dependency DEFERS its refusal (`defer_for_replay=True`): it marks the request, and the handler calls
 `settle_deferred` right after its replay lookup -- a replay (and the conflict naming the caller's own purchase)
-is answered as before, and everything else, including any refusal raised before the lookup, is the 403. Nothing a
-deferred request does before that point writes anything: it is the same read `/recover` makes.
+is answered exactly as before, INCLUDING its writes: a Reap replay with create on records the buyer's consent again
+(`_record_consent`), as every Reap replay does; it opens nothing. Everything else, including any refusal raised
+before the lookup, is the 403. Nothing a deferred request does before the lookup writes anything: it is the same
+read `/recover` makes. AND FAIL CLOSED AT THE OPEN POINTS: a request that was deferred stays marked unverified for
+its whole life, and every place these routes open a purchase (`refuse_at_open_point`: the A2A create before its
+click, the Reap create before it mints a buyer) refuses it again, so a future early return or a new path that skips
+the settle still cannot open a purchase without the gateway.
 
 COST. With Google's certs warm the verification runs on the event loop in the cache-only mode
-(`gateway_oidc_auth.certs_cache_only`), which cannot reach the network: a few milliseconds of CPU, no wait. Cold, it
+(`gateway_oidc_auth.certs_cache_only`), which cannot reach the network: a few milliseconds of CPU, no wait. A token
+whose key the warm document does not know yet (Google published a new key) falls through to the cold path, whose
+rate-limited key-miss refresh can fetch it, so a real gateway token is never refused for arriving first (log
+`path=kid_refresh`). Cold, it
 runs in the threadpool under `VERIFY_TIMEOUT_SECONDS`, well inside the gateway Reap client's 2000 ms budget; the fetch
 it starts is single-flighted and warms the cache for the next call. The certs are pre-warmed at boot
 (`prewarm_at_start`, main.app_lifespan).
@@ -92,6 +100,8 @@ VERDICTS = ("ok", "missing", "invalid", "expired", "wrong_audience", "unconfigur
 _STATE_IDENTITY = "purchase_gateway_identity"
 _STATE_VERDICT = "purchase_gateway_verdict"
 _STATE_DEFERRED = "purchase_gateway_refusal_deferred"
+#: Set with `_STATE_DEFERRED` and NEVER cleared: the request did not verify. Read at every open point.
+_STATE_UNVERIFIED = "purchase_gateway_unverified"
 
 
 # The verifier's refusal codes (gateway_oidc_auth `_Refused.code`) and the verdict each one is.
@@ -193,35 +203,57 @@ def _verify_cache_only(token: str) -> Dict[str, Any]:
         return gateway_oidc_auth.verify_purchase_gateway_identity(token)
 
 
-async def verify(token: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """(verdict, identity). The identity only for `ok`. Never raises.
+#: Cache-only refusals that a fetch could answer: the warm document lacks the token's key (Google published a new
+#: one), or the document went cold between `certs_warm()` and the verification.
+_FETCH_COULD_ANSWER = frozenset({"unknown_kid", "certs_not_warm"})
+
+PATH_WARM, PATH_COLD, PATH_KID_REFRESH = "warm", "cold", "kid_refresh"
+
+
+async def _verify_cold(token: str) -> Dict[str, Any]:
+    return await asyncio.wait_for(
+        run_in_threadpool(gateway_oidc_auth.verify_purchase_gateway_identity, token), timeout=VERIFY_TIMEOUT_SECONDS)
+
+
+async def verify(token: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+    """(verdict, identity, path). The identity only for `ok`; the path (`warm`, `cold`, `kid_refresh`) once a token
+    reached the verifier. Never raises.
 
     Warm certs: verified ON THE LOOP in cache-only mode, which cannot reach the network (no threadpool hop, no wait).
-    Cold: in the threadpool, under `VERIFY_TIMEOUT_SECONDS`."""
+    A cache-only refusal a fetch could answer (`_FETCH_COULD_ANSWER`) then takes the cold path (`kid_refresh`): the
+    blocking verifier's own rate-limited key-miss refresh, in the threadpool. Cold: in the threadpool, under
+    `VERIFY_TIMEOUT_SECONDS`."""
+    path: Optional[str] = None
     try:
         # Unconfigured first: it refuses every call whatever was sent, and the log line says whether a token was.
         if not gateway_oidc_auth.purchase_gateway_identity_enabled():
-            return "unconfigured", None
+            return "unconfigured", None, None
         if not token:
-            return "missing", None
+            return "missing", None, None
         if gateway_oidc_auth.certs_warm():
-            identity = _verify_cache_only(token)
+            path = PATH_WARM
+            try:
+                identity = _verify_cache_only(token)
+            except Exception as exc:  # noqa: BLE001 - re-raised below unless a fetch could answer it
+                if getattr(exc, "code", None) not in _FETCH_COULD_ANSWER:
+                    raise
+                path = PATH_KID_REFRESH
+                identity = await _verify_cold(token)
         else:
-            identity = await asyncio.wait_for(
-                run_in_threadpool(gateway_oidc_auth.verify_purchase_gateway_identity, token),
-                timeout=VERIFY_TIMEOUT_SECONDS)
+            path = PATH_COLD
+            identity = await _verify_cold(token)
     except asyncio.TimeoutError:
-        return "timeout", None
+        return "timeout", None, path
     except Exception as exc:  # noqa: BLE001 - FAIL CLOSED: anything but a verified identity is no identity
         code = getattr(exc, "code", None)
         if not isinstance(code, str):
-            return "error", None
+            return "error", None, path
         if code == "verify_failed":
-            return _label_verify_failure(token), None
-        return _CODE_VERDICTS.get(code, "invalid"), None
+            return _label_verify_failure(token), None, path
+        return _CODE_VERDICTS.get(code, "invalid"), None, path
     if not isinstance(identity, dict):
-        return "error", None
-    return VERDICT_OK, identity
+        return "error", None, path
+    return VERDICT_OK, identity, path
 
 
 # ── counting ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -288,6 +320,24 @@ def refusal_pending(request: Request) -> bool:
     return getattr(request.state, _STATE_DEFERRED, None) is True
 
 
+def unverified(request: Request) -> bool:
+    """The request's gateway identity did not verify under enforce (deferred), whether or not it was settled since."""
+    return getattr(request.state, _STATE_UNVERIFIED, None) is True
+
+
+def refuse_at_open_point(request: Request, *, route: str) -> None:
+    """FAIL CLOSED where a purchase is opened: a request whose identity did not verify (enforce) never gets past here,
+    whatever path led to it. In today's code the settle after the key lookup has already refused it, so this firing
+    means a path skipped the settle: logged as its own outcome."""
+    if not unverified(request):
+        return
+    verdict = str(getattr(request.state, _STATE_VERDICT, "") or "")
+    _count(route, MODE_ENFORCE, verdict, "refused_at_open_point")
+    logger.warning("purchase_gateway_channel route=%s verdict=%s mode=%s outcome=refused_at_open_point",
+                   route, verdict, MODE_ENFORCE)
+    raise gateway_required()
+
+
 def settle_deferred(request: Request, *, route: str, callers_purchase: bool) -> None:
     """A create's deferred refusal, settled once its replay lookup has answered. `callers_purchase`: the lookup found
     the purchase the caller's own key opened (a replay, or the conflict naming it), which is answered as before;
@@ -320,7 +370,7 @@ def require_gateway_channel(route: str, *, agent_context: Any,
             return
         started = time.perf_counter()
         token = _identity_token(request)
-        verdict, identity = await verify(token)
+        verdict, identity, path = await verify(token)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         setattr(request.state, _STATE_VERDICT, verdict)
         if identity is not None:
@@ -332,14 +382,16 @@ def require_gateway_channel(route: str, *, agent_context: Any,
         elif defer_for_replay:
             outcome = "deferred"
             setattr(request.state, _STATE_DEFERRED, True)
+            setattr(request.state, _STATE_UNVERIFIED, True)
         else:
             outcome = "refused"
         _count(route, current, verdict, outcome)
         # WARNING: production drops module INFO, and this line is the shadow's whole output.
         logger.warning(
-            "purchase_gateway_channel route=%s agent_id=%s credential=%s verdict=%s token=%s mode=%s outcome=%s ms=%d",
+            "purchase_gateway_channel route=%s agent_id=%s credential=%s verdict=%s token=%s mode=%s outcome=%s "
+            "path=%s ms=%d",
             route, str(getattr(context, "agent_id", "") or "")[:64], credential_class(request), verdict,
-            "present" if token else "absent", current, outcome, elapsed_ms,
+            "present" if token else "absent", current, outcome, path or "none", elapsed_ms,
         )
         if outcome == "refused":
             raise gateway_required()

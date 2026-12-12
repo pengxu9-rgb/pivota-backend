@@ -27,6 +27,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 from fastapi.routing import APIRoute
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -509,12 +510,12 @@ async def test_every_failure_of_the_verifier_fails_closed(monkeypatch, raised, v
         raise raised
 
     monkeypatch.setattr(gw, "verify_purchase_gateway_identity", _raise)
-    assert await channel.verify(mint()) == (verdict, None)
+    assert (await channel.verify(mint()))[:2] == (verdict, None)
 
 
 async def test_a_verifier_that_returns_no_mapping_is_an_error(monkeypatch):
     monkeypatch.setattr(gw, "verify_purchase_gateway_identity", lambda token: "yes")
-    assert await channel.verify(mint()) == ("error", None)
+    assert (await channel.verify(mint()))[:2] == ("error", None)
 
 
 async def test_a_cold_cache_with_no_certs_is_certs_unavailable(monkeypatch):
@@ -522,7 +523,7 @@ async def test_a_cold_cache_with_no_certs_is_certs_unavailable(monkeypatch):
         raise OSError("unreachable")
 
     monkeypatch.setattr(gw, "_http_fetch_certs", _down)
-    assert await channel.verify(mint()) == ("certs_unavailable", None)
+    assert (await channel.verify(mint()))[:2] == ("certs_unavailable", None)
 
 
 # ── the door_live proof reuses the identity ──────────────────────────────────────────────────────────────────
@@ -641,3 +642,191 @@ def test_only_the_two_creates_defer_their_refusal():
         assert lookup < settle, f"{name}: the deferred refusal must be settled after the key lookup"
         # ... and before anything else the create decides.
         assert body_src.count("gateway_channel.settle_deferred(") == 2, name
+
+
+# ── review round 1: a newly published key, the open points, warm = cache-only, off = untouched ──────────────
+
+class _Rotating:
+    """Google's certs document, served from here and COUNTED, with the thread each fetch ran on."""
+
+    def __init__(self):
+        self.certs = {KID: _pem("gateway")[1]}
+        self.calls = 0
+        self.threads = []
+
+    def __call__(self, url):
+        import threading
+        self.calls += 1
+        self.threads.append(threading.get_ident())
+        return dict(self.certs)
+
+
+@pytest.fixture
+def rotating(monkeypatch):
+    server = _Rotating()
+    monkeypatch.setattr(gw, "_http_fetch_certs", server)
+    return server
+
+
+async def test_a_newly_published_key_verifies_on_its_first_token(rotating, monkeypatch, caplog):
+    import threading
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    gw.prewarm_certs()                                   # warm with the first key only (on this thread: not counted)
+    assert rotating.calls == 1
+    rotating.threads.clear()
+    rotating.certs["kid-2"] = _pem("gateway-2")[1]       # Google publishes a second key
+    verdict, identity, path = await channel.verify(mint(key="gateway-2", kid="kid-2"))
+    assert (verdict, path) == ("ok", "kid_refresh") and identity["email"] == GATEWAY_SA
+    assert rotating.calls == 2, "the new key cost exactly one fetch"
+    assert threading.get_ident() not in rotating.threads, "the fetch ran on the event loop's thread"
+    # And from then on the warm path answers it, with no fetch.
+    assert (await channel.verify(mint(key="gateway-2", kid="kid-2")))[::2] == ("ok", "warm")
+    assert rotating.calls == 2
+
+
+async def test_a_newly_published_key_opens_the_purchase_on_the_first_call(client, stubs, monkeypatch, rotating,
+                                                                          caplog):
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    monkeypatch.setenv(FLAG, "enforce")
+    gw.prewarm_certs()
+    rotating.certs["kid-2"] = _pem("gateway-2")[1]
+    resp = await client.post(BASE, body(), identity=mint(key="gateway-2", kid="kid-2"))
+    assert resp.status_code == 202, resp.text
+    [line] = _lines(caplog)
+    assert (_field(line, "verdict"), _field(line, "path")) == ("ok", "kid_refresh")
+
+
+async def test_stranger_kids_cost_at_most_one_refresh_per_interval(rotating):
+    gw.prewarm_certs()
+    for n in range(6):
+        verdict, _, path = await channel.verify(mint(key="stranger", kid=f"stranger-{n}"))
+        assert (verdict, path) == ("invalid", "kid_refresh")
+    assert rotating.calls == 2, f"stranger kids made {rotating.calls - 1} refreshes"
+
+
+async def test_a_warm_verify_is_cache_only_and_never_fetches(rotating, monkeypatch):
+    gw.prewarm_certs()
+    seen = []
+    real = gw.verify_purchase_gateway_identity
+
+    def _spy(token):
+        seen.append(gw._cache_only_active())
+        return real(token)
+
+    monkeypatch.setattr(gw, "verify_purchase_gateway_identity", _spy)
+    monkeypatch.setattr(gw, "certs_ttl_seconds", lambda: 0.0)  # past the TTL: a non-cache-only verify WOULD fetch
+
+    def _no_fetch_here(url):  # pragma: no cover - the warm path must never fetch
+        raise AssertionError("the warm path fetched")
+
+    monkeypatch.setattr(gw, "_http_fetch_certs", _no_fetch_here)
+    monkeypatch.setattr(gw._certs_cache, "_refresh_in_background", lambda *a, **k: None)
+    assert (await channel.verify(mint()))[::2] == ("ok", "warm")
+    assert seen == [True], "the warm verify did not run in cache-only mode"
+
+
+async def test_off_reads_no_header_and_writes_no_request_state(monkeypatch):
+    from fastapi import Depends, FastAPI  # `Request` is module-level: the annotation is resolved from there
+
+    def _never(*a, **k):  # pragma: no cover
+        raise AssertionError("read while the dial is off")
+
+    monkeypatch.setattr(channel, "_identity_token", _never)
+    monkeypatch.setattr(channel, "credential_class", _never)
+    monkeypatch.setattr(channel, "verify", _never)
+
+    async def _agent():
+        return CALLER
+
+    mini = FastAPI()
+
+    @mini.post("/p", dependencies=[Depends(channel.require_gateway_channel(
+        "test.p", agent_context=Depends(_agent), defer_for_replay=True))])
+    async def _p(request: Request):
+        return {"state": sorted(k for k in vars(request.state).get("_state", {}) if k.startswith("purchase_gateway"))}
+
+    transport = httpx.ASGITransport(app=mini)
+    async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
+        resp = await http.post("/p", headers={IDH: mint()})
+    assert resp.status_code == 200 and resp.json() == {"state": []}
+
+
+@pytest.fixture
+def settle_skipped(monkeypatch):
+    """A FUTURE BUG simulated: a path that never settles the deferred refusal."""
+    monkeypatch.setattr(channel, "settle_deferred", lambda *a, **k: None)
+
+
+async def test_the_a2a_open_point_refuses_an_unverified_request_that_skipped_the_settle(
+        client, stubs, monkeypatch, settle_skipped, caplog):
+    caplog.set_level(logging.WARNING, logger="utils.purchase_gateway_channel")
+    monkeypatch.setenv(FLAG, "enforce")
+    resp = await client.post(BASE, body())
+    assert _gateway_required(resp), resp.text
+    assert stubs.clicks == [], "the open point must come before the first write"
+    await _nothing_written()
+    assert [_field(r, "outcome") for r in _lines(caplog)][-1] == "refused_at_open_point"
+    # Control: the same request through the gateway opens.
+    assert (await client.post(BASE, body(), identity=mint())).status_code == 202
+
+
+async def test_the_reap_open_point_refuses_an_unverified_request_that_skipped_the_settle(
+        client, stubs, monkeypatch, reap_door_open, settle_skipped):
+    minted = []
+
+    async def _buyer_id_for(**kw):
+        minted.append(kw)
+        raise reap_routes.svc.PurchaseRefused("buyer_unlinked")  # stop here: the control only needs to arrive
+
+    monkeypatch.setattr(reap_routes, "_buyer_id_for", _buyer_id_for)
+    monkeypatch.setenv(FLAG, "enforce")
+    # Control first: through the gateway, this request reaches the buyer mint (the open point is on its path).
+    control = await client.post(f"{REAP}/purchases", body(idempotency_key="reap-ctl"), identity=mint())
+    assert len(minted) == 1, control.text
+    resp = await client.post(f"{REAP}/purchases", body(idempotency_key="reap-new"))
+    assert _gateway_required(resp), resp.text
+    assert len(minted) == 1, "an unverified request reached the buyer mint"
+
+
+async def test_the_reap_hand_off_from_the_a2a_door_is_refused_at_the_reap_open_point(
+        client, stubs, monkeypatch, reap_door_open, settle_skipped):
+    import test_agent_commerce_purchase_create as create_suite
+
+    monkeypatch.setattr(reap_routes, "start_reap_purchase", create_suite._REAL_START_REAP)
+    minted = []
+
+    async def _buyer_id_for(**kw):
+        minted.append(kw)
+        raise reap_routes.svc.PurchaseRefused("buyer_unlinked")
+
+    monkeypatch.setattr(reap_routes, "_buyer_id_for", _buyer_id_for)
+    monkeypatch.setenv(FLAG, "enforce")
+    ctl = await client.post(BASE, body(idempotency_key="h-ctl", payment_preference={"rail": "reap"}), identity=mint())
+    assert len(minted) == 1, ctl.text
+    resp = await client.post(BASE, body(idempotency_key="h-new", payment_preference={"rail": "reap"}))
+    assert _gateway_required(resp), resp.text
+    assert len(minted) == 1
+
+
+async def test_a_verified_or_shadow_request_is_never_refused_at_an_open_point(client, stubs, monkeypatch,
+                                                                             settle_skipped):
+    monkeypatch.setenv(FLAG, "shadow")
+    assert (await client.post(BASE, body())).status_code == 202
+    monkeypatch.setenv(FLAG, "enforce")
+    assert (await client.post(BASE, body(idempotency_key="k-2"), identity=mint())).status_code == 202
+
+
+def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
+    """The open points are where these routes first write for a NEW purchase. Pinned by source, so a new write path
+    added above them, or an open point removed, fails here."""
+    a2a = inspect.getsource(unified_routes._open_a2a_purchase)
+    assert a2a.index("gateway_channel.refuse_at_open_point(") < a2a.index("await issue_click(") \
+        < a2a.index("a2a_ledger.create_purchase(")
+    endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}
+    reap = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
+    point = reap.index("gateway_channel.refuse_at_open_point(")
+    for write in ("await _buyer_id_for(", "await _record_cart_link_click(", "svc.start_purchase(",
+                  "_record_purchase_parent("):
+        assert point < reap.index(write), write
+    create = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    assert "request=request" in create[create.index("_open_a2a_purchase("):]

@@ -285,14 +285,17 @@ def test_cache_only_never_fetches_on_the_callers_thread(certs, mint, monkeypatch
     assert caller not in seen
 
 
-def test_cache_only_unknown_kid_refuses_and_refreshes_once_per_interval(certs, mint):
+def test_cache_only_unknown_kid_refuses_and_fetches_nothing(certs, mint):
+    # The kid-miss refresh belongs to the BLOCKING path (its once-per-interval limiter): a cache-only miss that
+    # spent that interval in the background would leave the caller's blocking retry refused.
     gw.prewarm_certs()
     stranger = mint(kid="rotated-kid")
     with gw.certs_cache_only():
         for _ in range(6):
             assert _refused_code(gw.verify_gateway_identity, stranger) == "unknown_kid"
             _join_background()
-    assert certs.calls == 2, f"a repeated unknown kid made {certs.calls - 1} refreshes"
+    assert certs.calls == 1, f"a cache-only unknown kid made {certs.calls - 1} fetches"
+    assert gw._certs_cache._last_kid_refresh == {}, "a cache-only miss spent the blocking path's refresh interval"
 
 
 def test_cache_only_is_scoped_to_the_block_and_the_thread(certs, mint):

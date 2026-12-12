@@ -3425,9 +3425,10 @@ async def start_reap_purchase(
             idempotency_key=idempotency_key,
             request_hash=request_hash,
         )
-        # GATEWAY-ONLY, settled HERE, after the key lookup and before the dials and every write: a request without the
-        # gateway's identity (enforce) gets the purchase its own key opened and nothing else
-        # (utils/purchase_gateway_channel.py). A no-op when the gate passed, is off or in shadow.
+        # GATEWAY-ONLY, settled HERE, after the key lookup and before the dials: a request without the gateway's
+        # identity (enforce) gets the purchase its own key opened, answered as any replay is (with create on that
+        # records the consent again, below), and opens nothing (utils/purchase_gateway_channel.py). A no-op when the
+        # gate passed, is off or in shadow.
         gateway_channel.settle_deferred(request, route=_GATEWAY_CREATE_ROUTE, callers_purchase=bool(replayed))
         if replayed and not _is_reap_purchase_id(replayed):
             return _opened_on_another_rail(replayed)
@@ -3607,6 +3608,9 @@ async def start_reap_purchase(
             total_minor=(facts["our_price_minor"] if isinstance(facts, dict) else facts.our_price_minor) * req.quantity,
         )
 
+        # THE OPEN POINT, gateway-only: an unverified request (enforce) mints no buyer and opens nothing, whatever
+        # path reached here (the A2A door's hand-offs included: they share this request).
+        gateway_channel.refuse_at_open_point(request, route=_GATEWAY_CREATE_ROUTE)
         buyer_id = await _buyer_id_for(
             agent_id=agent_id, agent_user_ref_hash=agent_user_ref_hash
         )

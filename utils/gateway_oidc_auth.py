@@ -617,15 +617,10 @@ class _CertsCache:
             if age >= ttl and self._in_failure_backoff(url, now):
                 _warn_certs_rate_limited("serving_stale_after_failed_refresh", age)
             return cached
-        # A kid the warm document does not know: refused now, and a refresh in the background --
-        # under the SAME once-per-interval limit as the blocking path's kid-miss refresh.
-        with self._lock:
-            last = self._last_kid_refresh.get(url)
-            allowed = last is None or (now - last) >= CERTS_KID_REFRESH_MIN_INTERVAL_SECONDS
-            if allowed:
-                self._last_kid_refresh[url] = now
-        if allowed:
-            self._refresh_in_background(url, want_kid=kid)
+        # A kid the warm document does not know: refused now, with NOTHING fetched or scheduled. The caller
+        # that can afford it (utils/purchase_gateway_channel.py) retries on the blocking path, whose kid-miss
+        # refresh is the one rate-limited lever: a refresh scheduled here would spend that interval and leave
+        # the retry refused (a newly published Google key would fail its first real token).
         raise _Refused("unknown_kid")
 
     def certs_for_kid(self, kid: str, url: str = GOOGLE_OAUTH2_CERTS_URL) -> Dict[str, Any]:

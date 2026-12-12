@@ -39,7 +39,9 @@ purchase channel's own audience and service-account allow-list
 
 The refusal waits for the idempotency-key lookup: a same-key same-body retry of the caller's own
 purchase still replays (and a changed body is still the `409 idempotency_conflict` naming it), so a
-purchase opened directly before the dial moved is never stranded; everything else is the 403.
+purchase opened directly before the dial moved is never stranded; the replay is the ordinary one (a
+Reap original's replay records the consent again, as every Reap replay does) and opens nothing.
+Everything else is the 403.
 Nothing is opened and nothing is remembered against the key. The reads (`GET`) and
 `POST /agent/v2/commerce/reap/purchases/recover` are never behind this dial.
 
