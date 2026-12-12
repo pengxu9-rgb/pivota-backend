@@ -538,6 +538,19 @@ def test_the_header_is_the_door_live_proofs_header():
     assert channel.GATEWAY_IDENTITY_HEADER == door_live.GATEWAY_IDENTITY_HEADER
 
 
+def test_the_identity_header_is_redacted_from_request_logs():
+    """The token is a bearer credential until it expires: the request-logging middleware never writes it."""
+    from middleware.structured_logging import REDACTED_HEADER_NAMES, redact_headers
+
+    assert channel.GATEWAY_IDENTITY_HEADER.lower() in REDACTED_HEADER_NAMES
+    token = mint()
+    for spelling in (channel.GATEWAY_IDENTITY_HEADER, channel.GATEWAY_IDENTITY_HEADER.lower(),
+                     channel.GATEWAY_IDENTITY_HEADER.upper()):
+        out = redact_headers({spelling: token, "Accept": "application/json"})
+        assert out == {spelling: "[REDACTED]", "Accept": "application/json"}
+        assert token not in repr(out)
+
+
 async def test_from_gateway_reuses_a_verified_identity_without_verifying_again(monkeypatch):
     class _State:
         pass

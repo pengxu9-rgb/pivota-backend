@@ -210,6 +210,8 @@ def filter_sensitive_data(event, hint):
             "x-pivota-synthetic-assertion",
             # services/buyer_access_token.py: the buyer's own pb-oauth-as access token.
             "x-pivota-buyer-token",
+            # utils/purchase_gateway_channel.py: the gateway's Google-signed identity token (a bearer credential).
+            "x-pivota-gateway-identity",
         }
 
         if isinstance(headers, dict):
