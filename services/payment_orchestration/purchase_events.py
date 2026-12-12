@@ -237,9 +237,8 @@ async def _release_untried(events: Any, *, worker: str, max_attempts: int) -> No
 async def _hand_one(event: Dict[str, Any], *, worker: str, max_attempts: int) -> str:
     from services import agent_webhook_service
 
-    # An event recorded before the AgenPas consent gate went on still holds the hosted URL: the gate is
-    # re-applied here (services/payment_orchestration/purchase_consent.gate_stored_payload). Gate off: the
-    # stored payload, untouched.
+    # Recheck the action against the purchase, then apply the current consent gate.
+    # A queued approval can predate a hold even when the rail state has not changed.
     payload = await purchase_consent.gate_stored_payload(event["payload"], agent_id=event["agent_id"])
     try:
         result = await asyncio.wait_for(

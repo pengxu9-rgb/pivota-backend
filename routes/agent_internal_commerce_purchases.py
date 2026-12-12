@@ -163,6 +163,7 @@ import db.a2a_rail_ledger as a2a_ledger
 import db.agent_purchase_consents as consents_db
 import db.agents as agents_db
 import db.agent_purchase_ledger as purchases
+import db.purchase_action_guard as action_guard
 import db.reap_agentic_ledger as reap_ledger
 import services.payment_orchestration.purchase_product_image as product_image
 import db.reap_continuation as continuation
@@ -172,6 +173,7 @@ from routes import agent_commerce_purchases as public
 from services.payment_orchestration import a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
+from services.payment_orchestration.purchase_reconciliation import needs_reconciliation
 from services.payment_orchestration.rails import RAIL_ID_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -340,6 +342,24 @@ def _unavailable() -> JSONResponse:
 
 #: How long the consent write waits for a lock, each time, on Postgres.
 CONSENT_LOCK_WAIT_MS = 2000
+_GUARDED_RAILS = frozenset({"a2a", "reap"})
+
+
+async def _blocked_action(rail: str, rail_id: str, agent_id: str, *, lock: bool = True,
+                          expected_state: Optional[str] = None, card_wait: bool = False) -> bool:
+    """A signed offer can predate a hold. Check again under the write's row lock."""
+    if rail not in _GUARDED_RAILS:
+        return False  # Other rails have their own action and consent policy.
+    if lock:
+        await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+    if card_wait:
+        # Keep the existing savepoint and timeout semantics. A true result
+        # already holds the row. A recoverable statement fault (None) still
+        # permits a fresh, read-only check. Only a non-waiting row needs a lock.
+        lock = await _hold_waiting_row(rail_id, agent_id) is False
+    guard = await action_guard.action_guard(rail, rail_id, agent_id, lock=lock)
+    return (not guard or (expected_state is not None and guard["state"] != expected_state)
+            or needs_reconciliation(rail, guard))
 
 
 def _busy() -> JSONResponse:
@@ -418,7 +438,7 @@ async def get_purchase_for_gateway(
         image_url = await _product_image(parent, agent_id, owner)
         if image_url is not None:
             body["product_image_url"] = image_url
-    if a2a_ledger.card_picker_active():
+    if not body.get("reconciliation_required") and a2a_ledger.card_picker_active():
         choice = await _card_choice(parent, agent_id, owner)
         if choice is not None:
             body["card_choice"] = choice
@@ -507,8 +527,11 @@ async def submit_shipping_address_for_gateway(
         return JSONResponse(status_code=422, content={
             "status": "error", "error": "invalid_shipping_address", "field_errors": field_errors})
     try:
-        written = await a2a_ledger.submit_shipping_address(
-            rail_id, agent_id, owner, buyer_email=email, shipping_address=address, replaces_address=replaces)
+        async with database.transaction():
+            if await _blocked_action("a2a", rail_id, agent_id):
+                return _conflict()
+            written = await a2a_ledger.submit_shipping_address(
+                rail_id, agent_id, owner, buyer_email=email, shipping_address=address, replaces_address=replaces)
         if written is None:
             current = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
             if current is None:
@@ -639,10 +662,13 @@ async def confirm_card_choice_for_gateway(
     if handle is None and not new_card:
         return JSONResponse(status_code=400, content={"error": "invalid_card_choice"})
     try:
-        if new_card:
-            refused = await _record_new_card(rail_id, agent_id, owner)
-        else:
-            refused = await _record_card_choice(rail_id, agent_id, owner, handle)
+        async with database.transaction():
+            if await _blocked_action("a2a", rail_id, agent_id):
+                return _card_choice_refusal("card_choice_closed")
+            if new_card:
+                refused = await _record_new_card(rail_id, agent_id, owner)
+            else:
+                refused = await _record_card_choice(rail_id, agent_id, owner, handle)
         if refused is not None:
             return _card_choice_refusal(refused)
     except Exception as exc:  # noqa: BLE001
@@ -656,7 +682,7 @@ async def confirm_card_choice_for_gateway(
         return _unavailable()
     if error is not None:
         return error
-    confirmed = await _card_choice(parent, agent_id, owner)
+    confirmed = None if view.get("reconciliation_required") else await _card_choice(parent, agent_id, owner)
     if confirmed is not None:
         view["card_choice"] = confirmed
     if a2a_ship_to.enabled():
@@ -762,16 +788,17 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
         return None
 
 
-async def _hold_waiting_row(rail_id: str, agent_id: str) -> None:
+async def _hold_waiting_row(rail_id: str, agent_id: str) -> Optional[bool]:
     """In a savepoint: a fault here never loses the consent. But a lock not had in time is the caller's: nothing is recorded
     and the buyer's retry is (the sweep or a worker may be on the row, and what it does must not cross the acceptance)."""
     try:
         async with database.transaction():
-            await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
+            return await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
     except Exception as exc:  # noqa: BLE001 - the consent is still recorded
         if is_lock_timeout(exc):
             raise
         logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
+        return None
 
 
 async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
@@ -849,16 +876,20 @@ async def record_purchase_consent(
 
     gated = purchase_consent.gate_on()
     try:
-        if rail == "a2a" and step == "card_binding" and gated:
+        if gated and rail in _GUARDED_RAILS:
             # The purchase may wait for exactly this consent before its card page is asked for: the row is held first, so
             # the expiry sweep waits, and the consent and the wait's deadline land together. No lock is waited for longer
             # than CONSENT_LOCK_WAIT_MS: the buyer is told to try again, and nothing is recorded.
             async with database.transaction():
-                await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
-                await _hold_waiting_row(rail_id, agent_id)
+                card_wait = rail == "a2a" and step == "card_binding"
+                if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
+                    return _refusal(409, "consent_stale")
                 record, created = await _record()
-                await _accept_card_consent(rail_id, agent_id, record)
+                if card_wait:
+                    await _accept_card_consent(rail_id, agent_id, record)
         else:
+            if await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
+                return _refusal(409, "consent_stale")
             record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)

@@ -856,11 +856,26 @@ async def test_a_crash_that_left_no_write_keeps_its_step(page_host):
     assert (await _body(pid))["next_action"]["url"] == PAGE
 
 
-@pytest.mark.parametrize("order,write,code", [("vic:ord_1", "vic.order#authorization", "worker_error"), ("vic:ord_1", None, "money_result_seen"),
-                                              (None, "vic.order#submit", "worker_error")])
-async def test_a_vic_order_keeps_its_step(page_host, order, write, code):
-    pid = await _page_row("awaiting_authorization", write, code, order_id=order)
+async def test_a_vic_order_keeps_its_step(page_host):
+    pid = await _page_row("awaiting_authorization", worker.VIC_AUTHORIZATION, "worker_error", order_id="vic:ord_1")
     assert (await _body(pid))["next_action"]["url"] == PAGE
+
+
+@pytest.mark.parametrize("order,write,code,parked", [
+    ("vic:ord_1", None, "money_result_seen", "money_result_parked"),
+    ("vic:ord_1", worker.VIC_AUTHORIZATION, "money_result_seen", "money_result_parked"),
+    (None, worker.VIC_SUBMIT, "worker_error", "pending_write_unreconcilable"),
+    (None, worker.VIC_AUTHORIZATION, "worker_error", "pending_write_unreconcilable"),
+])
+async def test_a_vic_purchase_parked_by_the_worker_has_no_buyer_step(page_host, order, write, code, parked):
+    # A stale approval page used to survive even when the worker refuses to act.
+    pid = await _page_row("awaiting_authorization", write, code, order_id=order)
+    rail = Rail()
+    before = await _body(pid)
+    assert await _step(rail, pid) == parked and not rail.sent
+    for body in (before, await _body(pid)):
+        assert body["reconciliation_required"] and body["retry_allowed"] is False
+        assert "next_action" not in body and PAGE not in str(body)
 
 
 async def test_the_address_the_consent_and_the_card_choice_are_not_offered_either(monkeypatch):
