@@ -611,6 +611,9 @@ def prepare_platform_credentials(platform: str, store_info: Dict) -> Optional[Di
             if isinstance(parsed_credentials, dict)
             else {"access_token": parsed_credentials}
         )
+        # Scoped stores are read only through the grant-checked per-view entrypoint.
+        if credentials.get("catalog_policy") == "source_contract":
+            return None
         access_token = str(credentials.get("access_token") or "").strip()
         if not access_token:
             return None

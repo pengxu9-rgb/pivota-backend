@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 import socket
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
 
+from services.catalog_identity import validated_source_gtin
 from models.standard_product import (
     ProductStatus,
     StandardProduct,
@@ -141,20 +143,33 @@ def _custom_attributes(raw: Dict[str, Any]) -> Dict[str, Any]:
     return attributes
 
 
+def _barcode(attributes: Dict[str, Any]) -> Optional[str]:
+    # Merchant SKU / Magento entity ID are local, never cross-seller identifiers.
+    values = {valid for name in ("gtin", "ean", "upc", "barcode")
+              if (valid := validated_source_gtin(attributes.get(name)))}
+    return values.pop() if len(values) == 1 else None
+
+
 def _extension_attributes(raw: Dict[str, Any]) -> Dict[str, Any]:
     value = raw.get("extension_attributes")
     return dict(value) if isinstance(value, dict) else {}
 
 
-def _stock_state(raw: Dict[str, Any]) -> Tuple[int, bool, bool]:
+def _stock_state(raw: Dict[str, Any], *, scoped: bool = False) -> Tuple[int, bool, bool]:
     stock = _extension_attributes(raw).get("stock_item")
     if not isinstance(stock, dict):
         return 0, False, False
     quantity = max(0, _as_int(stock.get("qty")))
-    in_stock = bool(stock.get("is_in_stock"))
-    manage_stock = bool(stock.get("manage_stock", True))
+    if not scoped:
+        # Connections made before scoped catalog grants keep their deployed behavior.
+        in_stock = bool(stock.get("is_in_stock"))
+        manage_stock = bool(stock.get("manage_stock", True))
+        orderable = in_stock and (quantity > 0 or not manage_stock)
+        return quantity if manage_stock else (1 if in_stock else 0), in_stock, orderable
+    in_stock = stock.get("is_in_stock") in (True, 1, "1", "true")
+    manage_stock = stock.get("manage_stock") not in (False, 0, "0", "false")
     orderable = in_stock and (quantity > 0 or not manage_stock)
-    return quantity if manage_stock else (1 if in_stock else 0), in_stock, orderable
+    return (quantity if manage_stock else 1) if orderable else 0, in_stock, orderable
 
 
 def _media_url(store_url: str, file_path: Any) -> Optional[str]:
@@ -216,7 +231,7 @@ class MagentoAdapter:
             return False, "Magento Integration Access Token is required"
         return True, None
 
-    async def test_connection(self) -> Dict[str, Any]:
+    async def test_connection(self, *, strict: bool = False) -> Dict[str, Any]:
         valid, error = self.validate_config()
         if not valid:
             return {"success": False, "error": error}
@@ -257,6 +272,8 @@ class MagentoAdapter:
                     "error": f"Magento API returned HTTP {response.status_code}",
                 }
             payload = response.json() or {}
+            if strict and (not isinstance(payload, dict) or not isinstance(payload.get("items"), list)):
+                return {"success": False, "error": "Magento did not return a REST products collection"}
             store_config: Dict[str, Any] = {}
             if config_response.status_code == 200:
                 config_payload = config_response.json() or []
@@ -268,7 +285,7 @@ class MagentoAdapter:
                             for item in candidates
                             if str(item.get("code") or "") == self.store_view_code
                         ),
-                        candidates[0] if candidates else {},
+                        {} if strict else (candidates[0] if candidates else {}),
                     )
             return {
                 "success": True,
@@ -291,6 +308,10 @@ class MagentoAdapter:
             return {"success": False, "error": "Magento connection request failed"}
 
 
+_MAGENTO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+_CHANGED_ID_PAGES = 10
+
+
 class MagentoProductAdapter:
     """Magento/Adobe Commerce REST catalog -> StandardProduct."""
 
@@ -300,20 +321,32 @@ class MagentoProductAdapter:
         *,
         store_url: str,
         label_map: Dict[Tuple[str, str], str],
+        scoped: bool = False,
+        salable: Optional[Dict[str, bool]] = None,
     ) -> StandardProductVariant:
         attributes = _custom_attributes(raw)
         options: Dict[str, str] = {}
-        for code in ("color", "size"):
+        codes = dict.fromkeys(["color", "size", *(key[0] for key in label_map)]) if scoped else ("color", "size")
+        for code in codes:
             value = str(attributes.get(code) or "").strip()
             if value:
                 options[code.title()] = label_map.get((code, value), value)
-        quantity, _, _ = _stock_state(raw)
+        quantity, _, available = _stock_state(raw, scoped=scoped)
+        scoped_fields: Dict[str, Any] = {}
+        if scoped:
+            if salable is not None:
+                # The storefront's salable verdict; quantity stays what REST reported (unknown = 0).
+                available = salable.get(str(raw.get("sku") or "")) is True
+            if _as_int(raw.get("status")) != 1:
+                quantity, available = 0, False
+            scoped_fields = {"available": available, "barcode": _barcode(attributes)}
         images = _product_images(raw, store_url)
         sku = str(raw.get("sku") or raw.get("id") or "").strip()
         return StandardProductVariant(
             id=str(raw.get("id") or sku),
             title=" / ".join(options.values()) or sku or "Default",
             sku=sku or None,
+            **scoped_fields,
             price=_as_float(raw.get("price")),
             inventory_quantity=quantity,
             weight=_as_float(raw.get("weight")) or None,
@@ -331,6 +364,8 @@ class MagentoProductAdapter:
         currency: str = "USD",
         children: Optional[List[Dict[str, Any]]] = None,
         product_url_suffix: Optional[str] = None,
+        scoped: bool = False,
+        salable: Optional[Dict[str, bool]] = None,
     ) -> StandardProduct:
         product_id = str(raw.get("id") or raw.get("sku") or "").strip()
         if not product_id:
@@ -342,6 +377,8 @@ class MagentoProductAdapter:
                 child,
                 store_url=store_url,
                 label_map=label_map,
+                scoped=scoped,
+                salable=salable,
             )
             for child in (children or [])
             if isinstance(child, dict)
@@ -352,9 +389,11 @@ class MagentoProductAdapter:
                     raw,
                     store_url=store_url,
                     label_map=label_map,
+                    scoped=scoped,
+                    salable=salable,
                 )
             ]
-        own_quantity, own_in_stock, own_orderable = _stock_state(raw)
+        own_quantity, own_in_stock, own_orderable = _stock_state(raw, scoped=scoped)
         inventory_quantity = (
             sum(max(0, variant.inventory_quantity) for variant in variants)
             if children
@@ -367,11 +406,17 @@ class MagentoProductAdapter:
         orderable = bool(
             enabled
             and price > 0
-            and visibility != 1
+            and (visibility in (2, 3, 4) if scoped else visibility != 1)
+            and (not scoped or raw.get("type_id") != "configurable" or bool(children))
             and (
-                any(variant.inventory_quantity > 0 for variant in variants)
-                if children
-                else own_orderable
+                (any(variant.available for variant in variants) if children
+                 else salable.get(str(raw.get("sku") or "")) is True)
+                if scoped and salable is not None
+                else (
+                    any(variant.inventory_quantity > 0 for variant in variants)
+                    if children
+                    else own_orderable
+                )
             )
         )
         images = _product_images(raw, store_url)
@@ -383,6 +428,7 @@ class MagentoProductAdapter:
         online_store_url = (
             f"{store_url}/{url_key}{url_suffix}"
             if url_key and raw_url_suffix is not None
+            and not (scoped and any(c in url_key + url_suffix for c in ("?", "#", "\\", "..", "://")))
             else None
         )
         product = StandardProduct(
@@ -397,6 +443,7 @@ class MagentoProductAdapter:
             currency=str(currency or "USD").upper(),
             inventory_quantity=inventory_quantity,
             sku=str(raw.get("sku") or "").strip() or None,
+            barcode=_barcode(attributes) if scoped and raw.get("type_id") != "configurable" else None,
             image_url=images[0] if images else None,
             images=images,
             variants=variants,
@@ -412,12 +459,15 @@ class MagentoProductAdapter:
                 "type_id": raw.get("type_id"),
                 "visibility": visibility,
                 "store_url": store_url,
+                **({"canonical_url": online_store_url} if scoped else {}),
             },
         )
         validated, validation = validate_orderable(product)
         product.orderable = bool(product.orderable and validated)
         product.orderable_validation = validation
         product.in_stock = bool(product.inventory_quantity and product.orderable)
+        if scoped and salable is not None:
+            product.in_stock = bool(product.orderable)
         return product
 
     @staticmethod
@@ -431,6 +481,11 @@ class MagentoProductAdapter:
         store_view_code: str = "default",
         currency: str = "USD",
         product_url_suffix: Optional[str] = None,
+        after_entity_id: Optional[int] = None,
+        updated_since: Optional[datetime] = None,
+        withdrawn_entity_ids: Optional[List[str]] = None,
+        website_id: Optional[int] = None,
+        salable_lookup: Optional[Callable[[List[str]], Awaitable[Dict[str, bool]]]] = None,
     ) -> Tuple[List[StandardProduct], Optional[str], Optional[str]]:
         normalized_url = normalize_magento_store_url(store_url)
         if not normalized_url or not str(access_token or "").strip():
@@ -438,6 +493,39 @@ class MagentoProductAdapter:
         page = max(1, _as_int(page_token, 1))
         page_size = max(1, min(_as_int(limit, 50), 100))
         base = build_magento_rest_base(normalized_url, store_view_code)
+        # Grant-scoped keyset reads are strict. Page-number reads keep the deployed legacy behavior.
+        scoped = after_entity_id is not None
+        params = {"searchCriteria[pageSize]": page_size, "searchCriteria[currentPage]": page}
+        if after_entity_id is not None:
+            params.update({
+                "searchCriteria[currentPage]": 1,
+                "searchCriteria[sortOrders][0][field]": "entity_id",
+                "searchCriteria[sortOrders][0][direction]": "ASC",
+                "searchCriteria[filter_groups][0][filters][0][field]": "entity_id",
+                "searchCriteria[filter_groups][0][filters][0][condition_type]": "gt",
+                "searchCriteria[filter_groups][0][filters][0][value]": int(after_entity_id),
+            })
+            if type(website_id) is not int or website_id <= 0:
+                return [], None, "Scoped read requires a confirmed website"
+            website_group = 2 if updated_since is not None else 1
+            website_filter = f"searchCriteria[filter_groups][{website_group}][filters][0]"
+            params.update({
+                f"{website_filter}[field]": "website_id",
+                f"{website_filter}[value]": website_id,
+                f"{website_filter}[condition_type]": "eq",
+            })
+            if updated_since is not None:
+                # A child's update need not change the configurable parent's updated_at.
+                # Re-expand configurable parents on every delta.
+                group = "searchCriteria[filter_groups][1][filters]"
+                params.update({
+                    f"{group}[0][field]": "updated_at",
+                    f"{group}[0][condition_type]": "gteq",
+                    f"{group}[0][value]": updated_since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    f"{group}[1][field]": "type_id",
+                    f"{group}[1][condition_type]": "eq",
+                    f"{group}[1][value]": "configurable",
+                })
         try:
             tls_hostname, pinned_address = await _validate_public_https_target(normalized_url)
             pinned_base = _pinned_https_url(base, pinned_address)
@@ -453,10 +541,7 @@ class MagentoProductAdapter:
                 response = await client.get(
                     f"{pinned_base}/products",
                     headers=headers,
-                    params={
-                        "searchCriteria[pageSize]": page_size,
-                        "searchCriteria[currentPage]": page,
-                    },
+                    params=params,
                     extensions={"sni_hostname": tls_hostname},
                 )
                 if response.status_code != 200:
@@ -466,28 +551,136 @@ class MagentoProductAdapter:
                 if not isinstance(raw_products, list):
                     return [], None, "Invalid Magento response: missing products list"
 
+                if after_entity_id is not None:
+                    ids = [_as_int(raw.get("id")) for raw in raw_products]
+                    if ids != sorted(set(ids)) or (ids and ids[0] <= after_entity_id):
+                        return [], None, "Magento did not honor ordered entity cursor"
+                # A child's edit bumps the child's updated_at, not its configurable parent's.
+                # The parent's own list row carries its child IDs, so one query for the IDs
+                # changed since the cursor tells which parents need their children re-read.
+                # Sales do not move updated_at at all (Magento keeps them as reservations);
+                # serving-time live checks own sale-driven stock.
+                since_text = (updated_since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                              if scoped and updated_since is not None else None)
+                changed_cache: Dict[str, Optional[set]] = {}
+
+                async def changed_since() -> Optional[set]:
+                    if "ids" in changed_cache:
+                        return changed_cache["ids"]
+                    found: Optional[set] = set()
+                    for current in range(1, _CHANGED_ID_PAGES + 1):
+                        read = await client.get(
+                            f"{pinned_base}/products",
+                            headers=headers,
+                            params={
+                                "searchCriteria[pageSize]": 100,
+                                "searchCriteria[currentPage]": current,
+                                "searchCriteria[sortOrders][0][field]": "entity_id",
+                                "searchCriteria[sortOrders][0][direction]": "ASC",
+                                "searchCriteria[filter_groups][0][filters][0][field]": "updated_at",
+                                "searchCriteria[filter_groups][0][filters][0][condition_type]": "gteq",
+                                "searchCriteria[filter_groups][0][filters][0][value]": since_text,
+                                "searchCriteria[filter_groups][1][filters][0][field]": "website_id",
+                                "searchCriteria[filter_groups][1][filters][0][condition_type]": "eq",
+                                "searchCriteria[filter_groups][1][filters][0][value]": website_id,
+                                "fields": "items[id],total_count",
+                            },
+                            extensions={"sni_hostname": tls_hostname},
+                        )
+                        body = read.json() if read.status_code == 200 else None
+                        rows = body.get("items") if isinstance(body, dict) else None
+                        total = body.get("total_count") if isinstance(body, dict) else None
+                        if rows is None and total == 0:
+                            rows = []  # Magento answers an empty filtered search with "items": null.
+                        if (not isinstance(rows, list) or not isinstance(total, int)
+                                or total > _CHANGED_ID_PAGES * 100):
+                            found = None  # Unknown or too many: re-read every parent on this page.
+                            break
+                        found.update(_as_int(row.get("id")) for row in rows if isinstance(row, dict))
+                        if current * 100 >= total:
+                            break
+                    changed_cache["ids"] = found
+                    return found
+
+                async def children_may_have_changed(parent: Dict[str, Any]) -> bool:
+                    updated = parent.get("updated_at")
+                    if not isinstance(updated, str) or not _MAGENTO_TIMESTAMP.fullmatch(updated) or updated >= since_text:
+                        return True
+                    links = _extension_attributes(parent).get("configurable_product_links")
+                    if not isinstance(links, list) or not links:
+                        return True
+                    changed = await changed_since()
+                    return changed is None or bool({_as_int(link) for link in links} & changed)
+
                 products: List[StandardProduct] = []
+                pending: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
                 for raw in raw_products:
                     if not isinstance(raw, dict):
                         continue
+                    assigned_sites = _extension_attributes(raw).get("website_ids")
+                    if website_id and isinstance(assigned_sites, list) and website_id not in assigned_sites:
+                        return [], None, "Product repository did not honor the website filter"
+                    if after_entity_id is not None and (
+                        raw.get("status") not in (1, 2) or raw.get("visibility") not in (1, 2, 3, 4)
+                        or not raw.get("sku") or not raw.get("type_id")
+                    ):
+                        return [], None, "Incomplete scoped product identity or visibility"
+                    if after_entity_id is not None and (
+                        _as_int(raw.get("status")) != 1 or _as_int(raw.get("visibility")) not in (2, 3, 4)
+                    ):
+                        if withdrawn_entity_ids is not None:
+                            withdrawn_entity_ids.append(str(raw["id"]))
+                        continue  # Admin catalog includes private standalone listings.
                     children: List[Dict[str, Any]] = []
                     if str(raw.get("type_id") or "").lower() == "configurable":
-                        sku = quote(str(raw.get("sku") or ""), safe="")
+                        if since_text and not await children_may_have_changed(raw):
+                            continue  # Unchanged parent and children: nothing to re-read.
+                        raw_sku = str(raw.get("sku") or "")
+                        if scoped and (not raw_sku or raw_sku in (".", "..")):
+                            return [], None, "Invalid configurable SKU"
+                        sku = quote(raw_sku, safe="")
                         child_response = await client.get(
                             f"{pinned_base}/configurable-products/{sku}/children",
                             headers=headers,
                             extensions={"sni_hostname": tls_hostname},
                         )
-                        if child_response.status_code == 200:
+                        if child_response.status_code == 200 and not scoped:
                             child_payload = child_response.json() or []
                             if isinstance(child_payload, list):
                                 children = [item for item in child_payload if isinstance(item, dict)]
-                        else:
+                        elif not scoped:
                             logger.warning(
                                 "Magento configurable children fetch failed sku=%s status=%s",
                                 raw.get("sku"),
                                 child_response.status_code,
                             )
+                        elif child_response.status_code == 200:
+                            child_payload = child_response.json()
+                            if isinstance(child_payload, list) and all(isinstance(item, dict) for item in child_payload):
+                                if after_entity_id is not None and any(
+                                    not child.get("id") or not child.get("sku") or child.get("status") not in (1, 2)
+                                    for child in child_payload
+                                ):
+                                    return [], None, "Invalid configurable child identity or status"
+                                children = [
+                                    item for item in child_payload if isinstance(item, dict) and (
+                                        after_entity_id is None or (
+                                            _as_int(item.get("status")) == 1
+                                            and website_id in _extension_attributes(item).get("website_ids", [website_id])
+                                        )
+                                    )
+                                ]
+                            else:
+                                return [], None, "Invalid configurable children response"
+                        else:
+                            return [], None, f"Magento child read returned HTTP {child_response.status_code}"
+                    if after_entity_id is not None and raw.get("type_id") == "configurable" and not children:
+                        if withdrawn_entity_ids is not None:
+                            withdrawn_entity_ids.append(str(raw["id"]))
+                        continue
+                    if scoped:
+                        pending.append((raw, children))
+                        continue
                     try:
                         products.append(
                             MagentoProductAdapter.convert_product(
@@ -497,11 +690,46 @@ class MagentoProductAdapter:
                                 currency=currency,
                                 children=children,
                                 product_url_suffix=product_url_suffix,
+                                scoped=scoped,
                             )
                         )
                     except Exception as exc:
+                        if scoped:
+                            return [], None, "Magento returned an invalid product"
                         logger.warning("Skipping invalid Magento product id=%s: %s", raw.get("id"), exc)
 
+            if scoped and pending:
+                # REST product reads carry no stock_item (Magento 2.4.8: neither /products nor
+                # /children). The store view's storefront says what is salable, one read per page.
+                salable: Optional[Dict[str, bool]] = None
+                if salable_lookup is not None:
+                    try:
+                        salable = await salable_lookup([str(raw.get("sku")) for raw, _ in pending])
+                    except Exception:
+                        return [], None, "Storefront stock unavailable"
+                for raw, children in pending:
+                    try:
+                        products.append(
+                            MagentoProductAdapter.convert_product(
+                                raw,
+                                merchant_id=merchant_id,
+                                store_url=normalized_url,
+                                currency=currency,
+                                children=children,
+                                product_url_suffix=product_url_suffix,
+                                scoped=True,
+                                salable=salable,
+                            )
+                        )
+                    except Exception:
+                        return [], None, "Magento returned an invalid product"
+
+            if after_entity_id is not None:
+                count = payload.get("total_count")
+                if not isinstance(count, int) or count < len(ids) or (count and not ids):
+                    return [], None, "Invalid scoped catalog page count"
+                next_id = str(ids[-1]) if len(ids) < count else None
+                return products, next_id, None
             total_count = _as_int(payload.get("total_count"))
             next_page = str(page + 1) if page * page_size < total_count else None
             return products, next_page, None

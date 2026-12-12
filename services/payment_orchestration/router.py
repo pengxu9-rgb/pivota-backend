@@ -86,7 +86,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Optional, Set, Tuple
 
-from services.payment_orchestration import a2a_markets, a2a_rail
+from services.payment_orchestration import a2a_markets, a2a_rail, magento_acceptance
 
 logger = logging.getLogger(__name__)
 
@@ -359,6 +359,7 @@ def choose_rail(
     *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
     worker_alive: bool, has_offer_code: bool = False, preferred: Optional[str] = None,
     agent_may_run: bool = True, shop_pay_worker_alive: bool = False,
+    magento_refusals: Optional[Dict[str, str]] = None,
 ) -> RailChoice:
     """See the module docstring. `merchant_domain` is the canonical merchant (lower case, no `www.`),
     `currency` the one the buyer was shown, `worker_alive` the A2A worker's heartbeat, `agent_may_run` the
@@ -372,6 +373,15 @@ def choose_rail(
             return RailChoice(rail=None, basis="buyer_selected_rail", refusal=reason)
         return RailChoice(rail="shop_pay", basis="buyer_selected_rail",
                           dropped={"reap": "not_selected", "a2a": "not_selected"})
+    if item_source == magento_acceptance.ITEM_SOURCE:
+        # Neither partner can resume this Magento API cart. In particular an
+        # explicit Reap preference must never hit its legacy variant fallback.
+        # Partner rails only: rule 6 keeps the Shop Pay rail out of `dropped`.
+        dropped = {rail: (magento_refusals or {}).get(rail) or "merchant_program_acceptance_unverified"
+                   for rail in PARTNER_AGENT_RAILS}
+        basis = "buyer_selected_rail" if preferred else "orchestrator_selected_rail"
+        return RailChoice(rail=None, basis=basis, dropped=dropped,
+                          refusal=dropped.get(preferred, "magento_partner_checkout_unavailable"))
     a2a_reason = a2a_unavailable_reason(
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country, item_source=item_source,
         currency=currency, worker_alive=worker_alive, has_offer_code=has_offer_code, agent_may_run=agent_may_run)

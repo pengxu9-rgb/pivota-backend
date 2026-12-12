@@ -2484,6 +2484,7 @@ def _request_hash(
     offer_code: Optional[str] = None,
     expected_unit_price_minor: Optional[int] = None,
     expected_currency: Optional[str] = None,
+    magento_checkout: Optional[Mapping[str, Any]] = None,
 ) -> request_fingerprint.RequestFingerprint:
     """A stable fingerprint of the fields that DECIDE this purchase.
 
@@ -2538,6 +2539,11 @@ def _request_hash(
             raise svc.PurchaseRefused("invalid_request", "expected money must be a strict pair")
         facts["expected_unit_price_minor"] = expected_unit_price_minor
         facts["expected_currency"] = expected_currency
+    # A Magento guest cart's checkout scope (store, view, method, program), only when present, like
+    # `offer_code`: every other request keeps the hash it always had, and the same key with another
+    # scope is another purchase (`idempotency_conflict`), never a replay of the first.
+    if magento_checkout is not None:
+        facts["magento_checkout"] = {str(k): str(v) for k, v in dict(magento_checkout).items()}
     canonical = json.dumps(
         facts,
         sort_keys=True,

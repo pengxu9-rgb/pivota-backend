@@ -38,7 +38,9 @@ from typing import Any, Dict, Literal, Mapping, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from services.payment_orchestration import magento_acceptance
 
 import db.a2a_rail_ledger as a2a_ledger
 import db.agent_purchase_ledger as purchases
@@ -243,8 +245,16 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
     """The Reap route's create body, plus the caller's rail choice (optional). The Reap route parses
     the same body when a request is handed to it; it ignores `payment_preference`."""
 
+    item_source: Literal["reap_variant", "cart_link", "magento_guest_cart"] = "reap_variant"
+    magento_checkout: Optional[magento_acceptance.MagentoCheckoutScope] = None
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
+
+    @model_validator(mode="after")
+    def match_magento_source(self):
+        if (self.item_source == magento_acceptance.ITEM_SOURCE) != (self.magento_checkout is not None):
+            raise ValueError("Magento checkout scope must accompany a Magento guest cart")
+        return self
 
 
 class _LostKeyRace(Exception):
@@ -443,6 +453,7 @@ async def create_purchase(
             quantity=int(req.quantity), email=buyer_email, shipping_address=shipping_address,
             return_url=return_url, item_source=req.item_source, offer_code=offer_code,
             expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
+            magento_checkout=req.magento_checkout.model_dump(mode="json") if req.magento_checkout else None,
         )
 
         # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
@@ -470,16 +481,28 @@ async def create_purchase(
         # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
         reap_routes._require_keyed_fingerprint(request_hash)
         preferred = req.payment_preference.rail if req.payment_preference else None
+        magento_refusals = None
+        if req.magento_checkout:
+            if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
+                raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+            try:
+                magento_refusals = await magento_acceptance.checkout_refusals(
+                    req.magento_checkout, host=merchant_host, market=market_country,
+                    currency=req.expected_currency, can_access=context.can_access_merchant,
+                )
+            except Exception as exc:
+                logger.warning("Magento partner evidence unavailable error_type=%s", type(exc).__name__)
+                raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
             item_source=req.item_source, currency=str(req.expected_currency or ""),
-            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
+            worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
             has_offer_code=offer_code is not None,
         )
         # `shop_pay_worker_alive` is not passed (False): this door opens no Shop Pay purchase until the rail's worker
         # exists, so an explicit `shop_pay` is refused by the router and no create pays for the heartbeat read.
         choice = rail_router.choose_rail(
-            **route_facts, preferred=preferred,
+            **route_facts, preferred=preferred, magento_refusals=magento_refusals,
             agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
         )
         if choice.rail == "reap":

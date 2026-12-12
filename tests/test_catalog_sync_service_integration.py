@@ -1218,8 +1218,9 @@ async def test_ingest_standard_products_wix_offer_guard_filters_invalid_batch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["shopify", "magento"])
 async def test_ingest_standard_products_propagates_source_domain(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
     writes = {
         "catalog_products": [],
@@ -1261,29 +1262,45 @@ async def test_ingest_standard_products_propagates_source_domain(
     monkeypatch.setattr(module, "_resolve_catalog_sku_key", _generated_sku_key)
     monkeypatch.setattr(module, "_schedule_fashion_enrichment", lambda **_kwargs: None)
 
+    pid = "prod_source_domain"
+    currency = "USD"
+    metadata = {}
+    if platform == "magento":
+        from unittest.mock import AsyncMock
+        from services import magento_catalog
+        scope = magento_catalog.MagentoScope("s", "https://source-domain.example", "ca_en",
+                                             "CA", "CAD", "durable", True, True, True)
+        monkeypatch.setattr(magento_catalog, "resolve_magento_scope", AsyncMock(return_value=scope))
+        currency = scope.currency
+        metadata = {"magento_store_id": "s", "store_view_code": scope.view, "magento_entity_id": "12",
+                    "market": scope.market, "store_url": scope.store_url}
+        pid = scope.identity_prefix + "-12"
+
     stats = await module.ingest_standard_products(
         merchant_id="merch_source_domain",
-        platform="shopify",
+        platform=platform,
         product_payloads=[
             {
-                "id": "prod_source_domain",
-                "product_id": "prod_source_domain",
+                "id": pid,
+                "product_id": pid,
                 "merchant_id": "merch_source_domain",
-                "platform": "shopify",
+                "platform": platform,
+                "platform_metadata": metadata,
                 "title": "Source Domain Serum",
                 "price": 29.0,
-                "currency": "USD",
+                "currency": currency,
                 "variants": [
                     {
                         "id": "v_source_domain",
                         "title": "Default",
                         "price": 29.0,
                         "inventory_quantity": 5,
+                        "barcode": "00036000291452",
                     },
                 ],
             }
         ],
-        source_system="shopify_products_sync",
+        source_system="universal_product_sync" if platform == "magento" else "shopify_products_sync",
         source_ref="batch_source_domain",
         source_domain="source-domain.example",
     )
@@ -1294,6 +1311,11 @@ async def test_ingest_standard_products_propagates_source_domain(
     assert writes["catalog_products"][0]["source_domain"] == "source-domain.example"
     assert writes["catalog_skus"][0]["source_domain"] == "source-domain.example"
     assert writes["catalog_offers"][0]["source_domain"] == "source-domain.example"
+    if platform == "magento":
+        offer = writes["catalog_offers"][0]
+        assert (offer["market"], offer["currency"], offer["offer_mode"]) == ("CA", "CAD", "merchant_view_only")
+        assert offer["offer_payload"]["market_provenance"] == "merchant_store_view"
+        assert writes["catalog_skus"][0]["barcode"] == "00036000291452"
 
 
 @pytest.mark.asyncio

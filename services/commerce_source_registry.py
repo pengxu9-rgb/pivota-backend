@@ -74,6 +74,11 @@ _SOURCES: Dict[str, CommerceSourceDefinition] = {
         "storefront",
         CommerceSourceCapabilities(catalog_pull=True),
     ),
+    # Reserved until an authorized platform feed and its usage contract exist.
+    "adobe_platform_feed": CommerceSourceDefinition(
+        "adobe_platform_feed", "catalog_feed", CommerceSourceCapabilities(), "catalog",
+        "Adobe platform feed requires a contracted source with its own credentials and usage rights.",
+    ),
     "shopline": CommerceSourceDefinition(
         "shopline", "storefront", CommerceSourceCapabilities(catalog_pull=True)
     ),

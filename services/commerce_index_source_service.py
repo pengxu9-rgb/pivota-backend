@@ -174,6 +174,8 @@ async def register_commerce_index_source(
         _validate_public_web_contract(metadata)
     if normalized_status == "active" and not normalized_consent_ref and definition.provider != "public_web":
         raise ValueError("An active Commerce Index source requires a merchant consent_ref")
+    if normalized_status == "active" and definition.provider == "adobe_platform_feed":
+        raise ValueError("Adobe platform feed cannot be activated before an authorized feed contract and adapter exist")
     if normalized_status == "active" and definition.provider == "antom_catalog":
         raise ValueError(
             "Antom Catalog cannot be activated until its merchant-authorized contracted feed adapter is configured"

@@ -63,7 +63,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from services import crawl_identity, crawl_politeness
+from services import crawl_identity, crawl_politeness, magento_catalog
+from services.magento_serving_offer import MagentoOfferTarget
+from services.public_https_transport import PublicHTTPSTransport
 from services.synthetic_call import is_synthetic_call
 from services.shopify_variant_identity import (
     parse_product_js,
@@ -366,6 +368,33 @@ def _target(offer: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     return product_js_url(str(page_url).split("?", 1)[0]), (str(variant_id) if variant_id else None)
 
 
+async def _check_magento(offer, target, max_wait, cache_only):
+    source = "magento_storefront_graphql"
+    if cache_only or is_synthetic_call() or not target:
+        return Verdict(UNVERIFIED, NO_CACHED_EVIDENCE, source=source)
+    identity = offer["source"]
+    if ((identity.get("merchant_id"), identity.get("product_id"), identity.get("variant_id"))
+            != (target.merchant_id, target.product_id, target.variant_id)
+            or offer.get("currency") != target.scope.currency):
+        return Verdict(UNVERIFIED, "scope_mismatch", source=source)
+    url = f"{target.scope.store_url}/graphql"
+    transport = crawl_politeness.ROBOTS_TRANSPORT_FACTORY.set(lambda: PublicHTTPSTransport(total_timeout=max_wait))
+    try:
+        await crawl_politeness.before_request(url, user_agent=_USER_AGENT, max_wait=max_wait)
+        fact = await magento_catalog.verify_live_offer(
+            target.scope, parent_sku=target.parent_sku, variant_sku=target.variant_sku,
+        )
+    except (magento_catalog.MagentoReadError, magento_catalog.MagentoGrantError, crawl_politeness.CrawlPaced, crawl_politeness.RobotsDisallowed):
+        return Verdict(UNVERIFIED, "merchant_unavailable", source=source)
+    finally:
+        crawl_politeness.ROBOTS_TRANSPORT_FACTORY.reset(transport)
+    if fact["available"] is False:
+        return Verdict(GONE, "variant_out_of_stock", source=source, in_stock=False)
+    price = Decimal(str(fact["amount"]))
+    return Verdict(VERIFIED, "ok", source=source, in_stock=True, live_price=price, live_currency=fact["currency"],
+                   price_verified=True, price_changed=_price_moved(price, offer))
+
+
 async def _check_one(
     offer: Dict[str, Any], *, max_wait: Optional[float] = None, cache_only: bool = False
 ) -> Verdict:
@@ -385,6 +414,11 @@ async def _check_one(
     """
     # Our own eval traffic never touches a merchant (services/synthetic_call.py): cache reads only.
     cache_only = cache_only or is_synthetic_call()
+    source = offer.get("source") or {}
+    if offer.get("platform") == "magento" or (isinstance(source, dict) and source.get("platform") == "magento"):
+        # Only offers.resolve can bind an authorized Magento target. Never read
+        # a Magento product through the Shopify URL-shape fallback.
+        return Verdict(UNVERIFIED, NO_CACHED_EVIDENCE, source="magento_storefront_graphql")
     js_url, variant_id = _target(offer)
     if not js_url:
         return Verdict(UNVERIFIED, NO_VERIFIABLE_URL)
@@ -534,6 +568,7 @@ async def verify_offers(
     top_k: Optional[int] = None,
     deadline_s: Optional[float] = None,
     cache_only: Optional[bool] = None,
+    magento_targets: Optional[Dict[str, MagentoOfferTarget]] = None,
 ) -> Dict[int, Verdict]:
     """Verify the first `top_k` offers in parallel within `deadline_s`. Keyed by list index.
 
@@ -559,10 +594,14 @@ async def verify_offers(
     # batch on `pivota-crawl`) still works, and the request path gets the closed default without
     # every caller having to remember it.
     fenced = (not request_path_egress_allowed()) if cache_only is None else bool(cache_only)
-    tasks = {
-        asyncio.ensure_future(_check_one(o, max_wait=budget, cache_only=fenced)): i
-        for i, o in targets
-    }
+    tasks = {}
+    for index, offer in targets:
+        target = (magento_targets or {}).get(offer.get("offer_id"))
+        if target and (offer.get("source") or {}).get("platform") == "magento":
+            check = _check_magento(offer, target, budget, fenced)
+        else:
+            check = _check_one(offer, max_wait=budget, cache_only=fenced)
+        tasks[asyncio.ensure_future(check)] = index
 
     # `asyncio.wait`, not `wait_for(gather(...))`. A gather that times out cancels EVERY task, so
     # one slow merchant would throw away the verdicts of the two fast ones. Partial results are
