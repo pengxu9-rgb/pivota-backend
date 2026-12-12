@@ -8,6 +8,12 @@ services/sandbox_provision_contract.py; this module is the I/O around it:
   sha256 digest of the JWS signing input (``:asymmetricSign`` over the KMS REST API, authorised with
   google-auth Application Default Credentials). KMS answers a DER signature; ``contract.sign`` turns it
   into JWS's raw ``r || s``. The signer is injected, so tests sign with a local EC key.
+* **The signer's threads.** Signing blocks (google-auth refreshes synchronously, the KMS call is a blocking
+  HTTP call), and this runs inside production web. It runs on this module's OWN small pool (SIGN_WORKERS named
+  threads, made on first use), never the event loop's default executor, so a slow KMS cannot fill the pool the
+  rest of web shares. At most SIGN_MAX_IN_FLIGHT signings are running or waiting; one more is refused at once
+  as ``signer_unavailable`` instead of queueing. A signing that outlives the deadline keeps its slot until its
+  thread returns, which the token-refresh budget (TOKEN_REFRESH_SECONDS) and the KMS call's timeout bound.
 * **Sending.** ``POST {PORTAL_SANDBOX_PROVISION_URL}/_provision/v1/<op>`` with exactly the bytes that were
   hashed into the token (``canonical_json(body)``), one 5 s deadline for the whole exchange, no redirects,
   and a capped answer.
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -52,8 +59,16 @@ DEFAULT_URL = "https://sandbox.mcp.pivota.cc"
 
 #: The whole POST (connect, send, read the answer) must finish inside this.
 REQUEST_DEADLINE_SECONDS = 5.0
-#: One KMS asymmetricSign call, token refresh included.
+#: One signing as the caller waits for it: KMS asymmetricSign, token refresh included.
 SIGN_DEADLINE_SECONDS = 5.0
+#: The KMS asymmetricSign HTTP call's own timeout (connect, read, write, pool), inside the thread.
+KMS_HTTP_TIMEOUT_SECONDS = 5.0
+#: The whole ADC token refresh (every HTTP call google-auth makes for it, retries included) inside the thread.
+TOKEN_REFRESH_SECONDS = 5.0
+#: The signer's own thread pool, and how many signings may be running or waiting on it at once.
+SIGN_WORKERS = 2
+SIGN_MAX_IN_FLIGHT = 4
+SIGN_THREAD_PREFIX = "sandbox-provision-sign"
 #: The sandbox's answers are small (a key list of at most a few rows); anything bigger is not an answer.
 MAX_ANSWER_BYTES = 64 * 1024
 
@@ -206,12 +221,14 @@ class KmsSigner:
     """
 
     def __init__(self, key_version: str, *, credentials: Any = None,
-                 transport: Optional[httpx.BaseTransport] = None, timeout: float = SIGN_DEADLINE_SECONDS):
+                 transport: Optional[httpx.BaseTransport] = None, timeout: float = KMS_HTTP_TIMEOUT_SECONDS,
+                 refresh_budget: float = TOKEN_REFRESH_SECONDS):
         self.kid = kid_for_key_version(key_version)
         self.key_version = key_version
         self._credentials = credentials
         self._transport = transport
         self._timeout = timeout
+        self._refresh_budget = refresh_budget
         self._lock = threading.Lock()
 
     def _access_token(self) -> str:
@@ -219,12 +236,18 @@ class KmsSigner:
             if self._credentials is None:
                 import google.auth
 
-                self._credentials, _ = google.auth.default(scopes=list(KMS_SCOPES))
+                request = bounded_auth_request(self._refresh_budget)
+                try:
+                    self._credentials, _ = google.auth.default(scopes=list(KMS_SCOPES), request=request)
+                finally:
+                    request.session.close()
             creds = self._credentials
             if not getattr(creds, "valid", False) or not getattr(creds, "token", None):
-                import google.auth.transport.requests
-
-                creds.refresh(google.auth.transport.requests.Request())
+                request = bounded_auth_request(self._refresh_budget)
+                try:
+                    creds.refresh(request)
+                finally:
+                    request.session.close()
             token = getattr(creds, "token", None)
         if not isinstance(token, str) or not token:
             raise SandboxProvisionError(SIGNER_UNAVAILABLE)
@@ -243,7 +266,7 @@ class KmsSigner:
         payload = {"digest": {"sha256": base64.b64encode(digest).decode("ascii")},
                    "digestCrc32c": str(crc32c(digest))}
         headers = {"Authorization": "Bearer " + self._access_token(), "Content-Type": "application/json"}
-        with httpx.Client(transport=self._transport, timeout=self._timeout, follow_redirects=False,
+        with httpx.Client(transport=self._transport, timeout=httpx.Timeout(self._timeout), follow_redirects=False,
                           trust_env=False) as http:
             resp = http.post(KMS_API + self.key_version + ":asymmetricSign", json=payload, headers=headers)
         if resp.status_code != 200:
@@ -261,6 +284,73 @@ class KmsSigner:
             raise SandboxProvisionError(SIGNER_UNAVAILABLE)
         contract.der_to_raw(der)  # a DER ECDSA P-256 signature, or this raises
         return der
+
+
+_BOUNDED_REQUEST_CLASS: Any = None
+
+
+def bounded_auth_request(budget: float) -> Any:
+    """A google-auth transport Request whose calls all finish inside ``budget`` seconds from its creation: each
+    call's timeout is the smaller of what google-auth asked for (its default is 120 s) and what is left, and a
+    call with nothing left raises google-auth's TransportError before it is sent. Its requests session reads no
+    proxy from the environment. Use one per refresh and close its session after."""
+    global _BOUNDED_REQUEST_CLASS
+    if _BOUNDED_REQUEST_CLASS is None:
+        import google.auth.exceptions
+        import google.auth.transport.requests
+
+        class _BoundedRequest(google.auth.transport.requests.Request):
+            def __init__(self, seconds: float):
+                super().__init__()
+                self.session.trust_env = False
+                self.ends_at = time.monotonic() + seconds
+
+            def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+                remaining = self.ends_at - time.monotonic()
+                if remaining <= 0:
+                    raise google.auth.exceptions.TransportError("the token refresh budget is spent")
+                bounded = remaining if timeout is None else min(float(timeout), remaining)
+                return super().__call__(url, method=method, body=body, headers=headers, timeout=bounded, **kwargs)
+
+        _BOUNDED_REQUEST_CLASS = _BoundedRequest
+    return _BOUNDED_REQUEST_CLASS(budget)
+
+
+# --- the signer's own threads -----------------------------------------------------------------------------
+
+_sign_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_sign_pool_lock = threading.Lock()
+_sign_slots = threading.BoundedSemaphore(SIGN_MAX_IN_FLIGHT)
+
+
+def _sign_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """The signer's pool: SIGN_WORKERS named threads, made on first use, one per process."""
+    global _sign_pool
+    with _sign_pool_lock:
+        if _sign_pool is None:
+            _sign_pool = concurrent.futures.ThreadPoolExecutor(max_workers=SIGN_WORKERS,
+                                                               thread_name_prefix=SIGN_THREAD_PREFIX)
+        return _sign_pool
+
+
+async def run_signing(fn: Callable[..., Any], *args: Any, deadline: float) -> Any:
+    """``fn(*args)`` on the signer's pool, waited for at most ``deadline`` seconds. With SIGN_MAX_IN_FLIGHT
+    signings already running or waiting, :data:`SIGNER_UNAVAILABLE` at once and ``fn`` never runs. The slot is
+    given back when the thread is done with ``fn`` (or when a waiting one is cancelled), not when the caller
+    stops waiting, so a stuck KMS cannot pile threads up behind the deadline."""
+    slots = _sign_slots  # the slot goes back to the semaphore it was taken from
+    if not slots.acquire(blocking=False):
+        raise SandboxProvisionError(SIGNER_UNAVAILABLE)
+    try:
+        future = _sign_executor().submit(fn, *args)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _done: slots.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), deadline)
+    finally:
+        future.cancel()  # a signing still waiting for a thread never starts; a running one is left to finish
 
 
 _signers: Dict[str, KmsSigner] = {}
@@ -369,8 +459,8 @@ Signer = Callable[[bytes], bytes]
 class SandboxProvisionClient:
     """Signs and sends one provision op; returns its typed answer or raises :class:`SandboxProvisionError`.
 
-    ``signer(signing_input) -> DER`` may block (KMS): it runs in a worker thread under
-    ``sign_deadline``. ``transport`` is for tests (an ``httpx.MockTransport``)."""
+    ``signer(signing_input) -> DER`` may block (KMS): it runs on the signer's own bounded pool
+    (:func:`run_signing`) under ``sign_deadline``. ``transport`` is for tests (an ``httpx.MockTransport``)."""
 
     def __init__(self, *, base_url: str, signer: Signer, kid: Optional[str],
                  transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -389,8 +479,7 @@ class SandboxProvisionClient:
     async def _token(self, op: str, sub: str, body: bytes) -> str:
         claims = contract.build_claims(op=op, sub=sub, body=body, now=int(self._clock()))
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(contract.sign, claims, self._signer, self._kid), self._sign_deadline)
+            return await run_signing(contract.sign, claims, self._signer, self._kid, deadline=self._sign_deadline)
         except SandboxProvisionError:
             raise
         except Exception:  # noqa: BLE001 - deadline, or a signer that is not a KmsSigner failing

@@ -60,6 +60,9 @@ Job registration happens at start-up time. Currently registers:
 - `a2a_rail_purchase_poll` — every A2A_RAIL_POLL_INTERVAL_SECONDS (default 20): advance A2A token
   rail purchases one step each (jobs/a2a_rail_purchase_poll). Dormant unless A2A_RAIL_WORKER_ENABLED
   and the rail client is configured.
+- `shop_pay_rail_purchase_poll` — every SHOP_PAY_RAIL_POLL_INTERVAL_SECONDS (default 20): advance Shop Pay
+  rail purchases one step each (jobs/shop_pay_rail_purchase_poll). Dormant unless SHOP_PAY_RAIL_WORKER_ENABLED
+  and the buyer-token key ring opens; its complete_checkout has its own flag (SHOP_PAY_COMPLETE_ENABLED).
 - `a2a_rail_contact_purge` — cron at :03/:18/:33/:48: delete the buyer's email and address from A2A
   purchases opened more than 71 h ago (jobs/a2a_rail_contact_purge), whatever the rail's own dials.
   On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch. Each run also spends the request
@@ -289,6 +292,7 @@ _JOB_RUN_DEADLINES = {
     # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
     # step, and a write cut mid-call stays pending for the next holder to reconcile.
     "a2a_rail_purchase_poll": 300,
+    "shop_pay_rail_purchase_poll": 300,
     # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
     # key table (db/purchase_key_retention); no outside call.
     "a2a_rail_contact_purge": 120,
@@ -700,6 +704,25 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=_a2a_interval,
+            coalesce=True,
+        )
+
+        # The Shop Pay rail's purchase worker (ADR-036): one step per claimed purchase. Dormant unless
+        # SHOP_PAY_RAIL_WORKER_ENABLED and the buyer-token key ring opens (both checked inside the job); its one
+        # complete_checkout has its own flag. max_instances=1 + coalesce; the ledger claim is the fence.
+        from jobs.shop_pay_rail_purchase_poll import (
+            job_interval_seconds as _shop_pay_interval_seconds,
+            run_shop_pay_rail_purchase_poll,
+        )
+        _shop_pay_interval = _shop_pay_interval_seconds()
+        _add_job(
+            run_shop_pay_rail_purchase_poll,
+            "interval",
+            seconds=_shop_pay_interval,
+            id="shop_pay_rail_purchase_poll",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=_shop_pay_interval,
             coalesce=True,
         )
 

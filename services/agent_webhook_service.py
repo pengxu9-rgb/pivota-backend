@@ -1322,8 +1322,9 @@ async def list_deliveries(
 async def _purchase_consent_gated(event_type: str, agent_id: str, envelope: Any) -> Any:
     """A `purchase.*` delivery stored before the AgenPas consent gate went on holds the rail's hosted URL in
     `data`. Re-sent (the retry loop, a manual retry) or listed, it goes through the gate first, decided by
-    THIS process at THIS moment (services/payment_orchestration/purchase_consent.gate_stored_payload). Gate
-    off, or any other event type: the envelope itself. The stored row is not rewritten here (a retry records
+    THIS process at THIS moment (services/payment_orchestration/purchase_consent.gate_stored_payload).
+    Stored purchase actions are checked for holds even with the consent gate off.
+    The stored row is not rewritten here (a retry records
     what it actually sent, as every attempt does)."""
     if not event_type.startswith("purchase.") or not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
         return envelope
