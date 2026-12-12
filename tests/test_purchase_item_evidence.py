@@ -204,3 +204,65 @@ def test_an_order_with_more_than_one_line_is_not_accepted():
     # Each line here is valid on its own, so only the line count can refuse the order.
     for lines in ([line, line], [line, dict(line, product_id=23, variant_id=40000000000002)]):
         assert _projected(dict(receipt(), line_items=lines)) is None
+
+
+class _ReadOnlySpy:
+    """Records the report's transaction options and whether its read ran inside that transaction."""
+
+    def __init__(self):
+        self.options, self.open, self.reads = [], False, []
+
+    def transaction(self, **options):
+        spy = self
+
+        class _Transaction:
+            async def __aenter__(self):
+                spy.options.append(options)
+                spy.open = True
+
+            async def __aexit__(self, *exc):
+                spy.open = False
+
+        return _Transaction()
+
+    async def fetch_all(self, query, values=None):
+        self.reads.append(self.open)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_the_report_reads_inside_one_read_only_transaction():
+    spy = _ReadOnlySpy()
+    now = datetime.now(timezone.utc)
+    await report(spy, "agent_x", now - timedelta(hours=1), now)
+    assert spy.options == [{"readonly": True}] and spy.reads == [True] and not spy.open
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_the_reports_transaction_is_read_only():
+    # The real driver at the root, as main() runs it: BEGIN READ ONLY, so any write would be refused.
+    from db.database import IS_POSTGRES, database
+
+    if not IS_POSTGRES:
+        pytest.skip("Postgres only: the SQLite backend takes no transaction options")
+    seen = []
+
+    class _Probe:
+        def transaction(self, **options):
+            return database.transaction(**options)
+
+        async def fetch_all(self, query, values=None):
+            seen.append(await database.fetch_val("SELECT current_setting('transaction_read_only')"))
+            return []
+
+    connected = database.is_connected
+    if not connected:
+        await database.connect()
+    try:
+        now = datetime.now(timezone.utc)
+        await report(_Probe(), "agent_x", now - timedelta(hours=1), now)
+        assert seen == ["on"]
+        assert await database.fetch_val("SELECT current_setting('transaction_read_only')") == "off"
+    finally:
+        if not connected:
+            await database.disconnect()

@@ -140,9 +140,12 @@ async def report(db, agent, since, until):
     if (not agent.strip() or since.tzinfo is None or until.tzinfo is None
             or not timedelta() < until - since <= timedelta(days=7)):
         raise ValueError("one agent and an interval of at most seven days required")
-    rows = await db.fetch_all(_REPORT_SQL, {
-        "agent": agent, "since": since.astimezone(timezone.utc), "until": until.astimezone(timezone.utc),
-    })
+    # One read-only transaction: BEGIN READ ONLY on Postgres, so the report cannot write even on a
+    # read-write connection. The SQLite backend takes no transaction options, so there it is a plain BEGIN.
+    async with db.transaction(readonly=True):
+        rows = await db.fetch_all(_REPORT_SQL, {
+            "agent": agent, "since": since.astimezone(timezone.utc), "until": until.astimezone(timezone.utc),
+        })
     result = summarize(rows)
     return dict(since=since.isoformat(), until=until.isoformat(), **result)
 
