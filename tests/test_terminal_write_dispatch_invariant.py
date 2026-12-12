@@ -52,6 +52,9 @@ POST_DISPATCH_CODES = frozenset({"checkout_expired", "manual_provider_expired", 
 PRE_DISPATCH = {
     "a2a": frozenset({"opened", "needs_payment_method", "quoting"}),
     "reap": frozenset({"resolving", "needs_enrollment", "quoting"}),
+    # Shop Pay (ADR-036): a store checkout may exist from `building_checkout` on, but it charges nothing; the one
+    # money call is the complete, journalled BEFORE it is sent, and a journalled row is `completing` (pinned below).
+    "shop_pay": frozenset({"opened", "awaiting_shop_login", "building_checkout", "awaiting_pay"}),
 }
 #: What a bulk SQL ending must require, for each dispatch-capable state it may end, to prove there is no
 #: dispatch evidence on the row it ends. Each must appear once per `state IN (` (the outer re-check and
@@ -89,6 +92,8 @@ def _rail(path: str) -> str:
         return "a2a"
     if "reap" in name:
         return "reap"
+    if "shop_pay" in name:
+        return "shop_pay"
     raise AssertionError(f"{path}: a refused/expired purchase write in a module of no known rail")
 
 
@@ -381,7 +386,7 @@ def test_every_refused_or_expired_write_is_pre_dispatch_or_names_a_listed_code()
     sites, dynamic_seen = _sites()
     # Positive controls: the enumeration really found the rails' writes (23 when this was written).
     assert len(sites) >= 20, len(sites)
-    assert {s["rail"] for s in sites} == {"a2a", "reap"}
+    assert {s["rail"] for s in sites} == {"a2a", "reap", "shop_pay"}
     assert dynamic_seen == set(DYNAMIC), f"a dynamic site moved or vanished: {set(DYNAMIC) - dynamic_seen}"
     bad = _violations(sites)
     assert bad == [], ("a refused/expired write where a checkout or order may exist, with a code the gateway "
@@ -406,7 +411,8 @@ def _sql_endings(sql_set: str, sql: str) -> List[Tuple[str, str]]:
 
 #: SQL that ends rows on a database that is never production, with the guard that makes it so (pinned below).
 #: Its Reap statement is NOT here: it carries the proof itself, and is judged below like any other.
-STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_A2A_LIVE")}
+STAGING_ONLY = {("scripts/ops/reap_staging_preflight.py", "_SCRUB_A2A_LIVE"),
+                ("scripts/ops/reap_staging_preflight.py", "_SCRUB_SHOP_PAY_LIVE")}
 
 
 def test_the_staging_scrub_is_staging_only():
@@ -422,6 +428,10 @@ def test_the_staging_scrub_is_staging_only():
     for predicate in NO_EVIDENCE["a2a"]["awaiting_authorization"]:
         assert predicate in a2a, predicate
     assert "'paying'" not in a2a
+    # The Shop Pay one (ADR-036) carries that rail's proof: no complete was ever sent (its journal stamp is written
+    # before the send), and `completing` is never ended. The ledger's own CHECK refuses `expired` after the stamp too.
+    shop_pay = source[source.index("_SCRUB_SHOP_PAY_LIVE = ("):source.index("_SCRUB_A2A_CONTACT = (")]
+    assert "AND complete_started_at IS NULL" in shop_pay and "'completing'" not in shop_pay
     # Its Reap statement is judged below with 'quoting' taken as pre-dispatch, which the rail itself does not grant a
     # 'quoting' row without version-1 tracking, nor one parked because its checkout may exist. Read from the rail:
     # the codes it parks under, and its own quoting clause (tests/test_reap_staging_preflight_postgres.py runs the
@@ -543,6 +553,20 @@ def test_a2a_has_no_order_or_checkout_before_awaiting_authorization():
             target = _target(call)
             if isinstance(target, ast.Constant) and target.value in ENDINGS:
                 assert _kw(call, "resolves_write") is None, f"{path}:{call.lineno}"
+
+
+def test_shop_pay_ends_nothing_refused_or_expired_once_its_complete_is_journalled():
+    import db.shop_pay_rail_ledger as sp_ledger
+
+    # The journal stamp and `completing` are written in one statement, before the send; `completing` is left only for
+    # completed or failed (the map, the guard trigger), and refused / expired need no stamp (the CHECK, the write).
+    assert "SET state = 'completing'" in sp_ledger._BEGIN_COMPLETE_SQL
+    assert "complete_started_at = clock_timestamp()" in sp_ledger._BEGIN_COMPLETE_SQL
+    assert sp_ledger.ALLOWED_TRANSITIONS["completing"] == frozenset({"completed", "failed"})
+    assert "(:to_state_probe NOT IN ('refused', 'expired') OR complete_started_at IS NULL)" in sp_ledger._TRANSITION_SQL
+    assert "complete_started_at IS NULL OR state::text IN ('completing', 'completed', 'failed')" in \
+        sp_ledger._CREATE_PURCHASES_PG
+    assert PRE_DISPATCH["shop_pay"] == sp_ledger.PURCHASE_STATES - sp_ledger.TERMINAL_STATES - {"completing"}
 
 
 def test_the_reap_sweep_proves_no_dispatch_on_every_dialect():

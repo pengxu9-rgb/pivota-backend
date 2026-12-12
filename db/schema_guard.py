@@ -1292,6 +1292,13 @@ async def ensure_required_schema_light() -> None:
                 await ensure_a2a_rail_schema()
             except Exception as exc:
                 logger.warning("schema_guard: a2a rail ledger (mig 268) unavailable (%s)", type(exc).__name__)
+            # mig 316: the Shop Pay rail's ledger (ADR-036). Own try: written only by that rail's dark worker and
+            # door; DDL in db/shop_pay_rail_ledger (dialect split there).
+            try:
+                from db.shop_pay_rail_ledger import ensure_shop_pay_rail_schema
+                await ensure_shop_pay_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: shop pay rail ledger (mig 316) unavailable (%s)", type(exc).__name__)
             # mig 289 + 293: the buyer's AgenPas terms/privacy consents (293 widens the step CHECK with
             # 'shipping_address', on a table an earlier boot built, under the heal lock_timeout). Own try:
             # written only behind AGENPAS_CONSENT_WRITE_ENABLED and read only behind AGENPAS_CONSENT_GATE (a
@@ -4107,6 +4114,13 @@ async def ensure_required_schema_light() -> None:
                 await ensure_a2a_rail_schema()
             except Exception as exc:
                 logger.warning("schema_guard: a2a rail ledger (mig 268) unavailable (%s)", type(exc).__name__)
+            # mig 316: the Shop Pay rail's ledger (ADR-036). Own try: written only by that rail's dark worker and
+            # door; DDL in db/shop_pay_rail_ledger (dialect split there).
+            try:
+                from db.shop_pay_rail_ledger import ensure_shop_pay_rail_schema
+                await ensure_shop_pay_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: shop pay rail ledger (mig 316) unavailable (%s)", type(exc).__name__)
             # mig 289 + 293: the buyer's AgenPas terms/privacy consents (293 widens the step CHECK with
             # 'shipping_address', on a table an earlier boot built, under the heal lock_timeout). Own try:
             # written only behind AGENPAS_CONSENT_WRITE_ENABLED and read only behind AGENPAS_CONSENT_GATE (a

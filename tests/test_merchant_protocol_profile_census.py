@@ -877,7 +877,9 @@ BOTH = {("shop-a.example", U): _json(UCP_0825), ("shop-a.example", A): _json(ACP
 
 
 def test_the_robots_token_is_the_product_name_inside_the_declared_user_agent():
-    assert census.ROBOTS_TOKEN == "PivotaBot"
+    assert census.ROBOTS_TOKEN == "PivotaAgent" == crawl_identity.ROBOTS_PRODUCT_TOKEN
+    # the old name still binds: a group written for it was written for this crawler
+    assert census.ROBOTS_TOKENS == ("PivotaAgent", "PivotaBot")
     assert f"{census.ROBOTS_TOKEN}/" in census.USER_AGENT and census.USER_AGENT == crawl_identity.DECLARED_USER_AGENT
 
 
@@ -892,8 +894,12 @@ def test_the_robots_token_is_the_product_name_inside_the_declared_user_agent():
     ("User-agent: *\nDisallow: /*.json$\n", 200, "robots_disallowed", [R, U]),
     ("User-agent: *\nDisallow: /.well-known/*\n", "robots_disallowed", "robots_disallowed", [R]),
     ("User-agent: otherbot\nUser-agent: PivotaBot/1.0\nDisallow: /.well-known/ucp$\n", "robots_disallowed", 200, [R, A]),
+    ("User-agent: PivotaAgent\nDisallow: /.well-known/ucp\n", "robots_disallowed", 200, [R, A]),
+    ("User-agent: PivotaAgent/1.0\nDisallow: /.well-known/\n\nUser-agent: *\nAllow: /\n", "robots_disallowed", "robots_disallowed", [R]),
+    ("User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /.well-known/acp.json\n", 200, "robots_disallowed", [R, U]),
 ], ids=["our-token-ucp", "our-token-lowercase-acp", "our-token-directory", "our-token-beats-star-allow", "star-everything",
-        "star-ucp", "bom-and-crlf", "wildcard-suffix", "wildcard-directory", "shared-group-anchored"])
+        "star-ucp", "bom-and-crlf", "wildcard-suffix", "wildcard-directory", "shared-group-anchored",
+        "new-token-ucp", "new-token-versioned-beats-star-allow", "new-token-allow-does-not-lift-old-token-disallow"])
 def test_a_path_robots_disallows_is_never_requested(monkeypatch, text, ucp, acp, asked):
     net, got = _census(monkeypatch, {**BOTH, ("shop-a.example", R): _robots(text)})
     row = got.row("shop-a.example")
@@ -908,13 +914,14 @@ def test_a_path_robots_disallows_is_never_requested(monkeypatch, text, ucp, acp,
     "User-agent: *\nDisallow: /cart\nDisallow: /checkout\nAllow: /\n",
     "User-agent: otherbot\nDisallow: /\n",
     "User-agent: *\nDisallow: /\n\nUser-agent: PivotaBot\nAllow: /\n",
+    "User-agent: *\nDisallow: /\n\nUser-agent: PivotaAgent/1.0\nAllow: /\n",
     "User-agent: *\nDisallow:\n",
     "User-agent: *\nDisallow: /*?preview=\nSitemap: https://shop-a.example/sitemap.xml\n",
     "<html><body>not a robots file</body></html>",
     "User-agent: otherbot\nDisallow: /.well-known/*\n",
     "Disallow: /\n",
     "User-agent: *\nDisallow: /.well-known/ucp/\nDisallow: /.well-known/acp.jsonl$\nDisallow: /.WELL-KNOWN/\n",
-], ids=["other-paths", "other-bot-only", "our-token-allowed-by-name", "empty-disallow", "unrelated-wildcard", "html",
+], ids=["other-paths", "other-bot-only", "our-token-allowed-by-name", "new-token-versioned-allowed-by-name", "empty-disallow", "unrelated-wildcard", "html",
         "other-bot-wildcard", "rule-before-any-group", "near-misses"])
 def test_a_robots_file_that_allows_both_paths(monkeypatch, text):
     net, got = _census(monkeypatch, {**BOTH, ("shop-a.example", R): _robots(text)})
@@ -1198,7 +1205,7 @@ def test_more_rules_than_the_reader_takes_fails_closed(monkeypatch):
     assert got.row("shop-a.example")["err"] == "robots_too_many_rules" and net.paths("shop-a.example") == [R]
 
 
-@pytest.mark.parametrize("group", ["*", "PivotaBot"], ids=["star-group", "our-group"])
+@pytest.mark.parametrize("group", ["*", "PivotaAgent", "PivotaBot"], ids=["star-group", "our-group", "our-old-name-group"])
 @pytest.mark.parametrize("rules, ucp, acp", [
     ("Allow: /\nDisallow: /.well-known/ucp", False, True),
     ("Disallow: /.well-known/ucp\nAllow: /", False, True),
@@ -1230,6 +1237,11 @@ def test_our_group_is_used_alone_when_it_exists_and_groups_of_one_name_add_up():
     assert read("User-agent: *\nAllow: /\n\nUser-agent: *\nDisallow: /.well-known/acp.json\n") == {U: True, A: False}
     assert read("User-agent: PivotaBot\n\nUser-agent: *\nDisallow: /\n") == {U: False, A: False}  # one group, two names
     assert read("User-agent: PivotaBotX\nDisallow: /\n") == {U: True, A: True}  # another crawler's name
+    assert read("User-agent: PivotaAgentX\nDisallow: /\n") == {U: True, A: True}
+    # both of our names: each named group must allow; `*` is not consulted once either is named
+    assert read("User-agent: PivotaAgent\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /.well-known/ucp\n") == {U: False, A: True}
+    assert read("User-agent: PivotaBot\nAllow: /\n\nUser-agent: PivotaAgent\nDisallow: /.well-known/ucp\n") == {U: False, A: True}
+    assert read("User-agent: PivotaAgent\nDisallow: /cart\n\nUser-agent: *\nDisallow: /\n") == {U: True, A: True}
     # a group that names us and disallows nothing is still OUR group: the `*` group is not consulted
     assert read("User-agent: PivotaBot\nDisallow:\n\nUser-agent: *\nDisallow: /\n") == {U: True, A: True}
     assert read("User-agent: *\nCrawl-delay: 5\nSitemap: https://shop-a.example/s.xml\nDisallow: /.well-known/ucp # no\n") == {

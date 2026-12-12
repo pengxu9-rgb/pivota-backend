@@ -27,6 +27,7 @@ from typing import Awaitable, Callable, List, Optional
 from urllib.parse import urlparse
 
 from services.beauty_enrichment import parse_inci
+from services.crawl_identity import ROBOTS_PRODUCT_TOKEN
 
 # An "Ingredients" / "INCI" section label, optionally "Full ingredients:".
 _INGREDIENTS_LABEL_RE = re.compile(
@@ -262,7 +263,7 @@ async def http_fetch(url: str, *, timeout: float = 10.0) -> Optional[str]:
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
-            headers={"User-Agent": "PivotaBot/1.0 (+https://pivota.cc; canonical-inci-resolver)"},
+            headers={"User-Agent": f"{ROBOTS_PRODUCT_TOKEN}/1.0 (+https://pivota.cc; canonical-inci-resolver)"},
         ) as client:
             resp = await client.get(url)
             resp.raise_for_status()

@@ -60,8 +60,8 @@ NO STARTUP HEAL. Migration 295 is applied in production once, by hand, as a gate
 in db/schema_guard creates the table, so this code can be deployed before the table exists.
 
 THE DOMAIN KEY is `db.merchant_purchasability.normalize_domain`'s form, on every read and write.
-The rail vocabulary is `services.payment_orchestration.router.RAILS`; a new rail changes the
-migration's CHECK as well.
+The rail vocabulary is `services.payment_orchestration.router.PARTNER_AGENT_RAILS`: the rails whose orders a
+partner's checkout agent places (the Shop Pay rail has none). A new such rail changes the migration's CHECK as well.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ from typing import Any, Dict, List, Optional
 from db.database import IS_POSTGRES, database
 from db.merchant_purchasability import normalize_domain
 from services.agent_card_issuance import validate_merchant_domain
-from services.payment_orchestration.router import RAILS
+from services.payment_orchestration.router import PARTNER_AGENT_RAILS as RAILS
 
 __all__ = [
     "TABLE",

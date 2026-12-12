@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from services.payment_orchestration.purchase_consent import LOOKUP
-from services.payment_orchestration.rails import BUYER_ACTION_KIND, unified_state
+from services.payment_orchestration.rails import buyer_action_kind, unified_state
 
 
 def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -37,7 +37,7 @@ def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Option
     }
     # The rail route has already vetted the hosted URL against its allowlist and its deadline and
     # dropped it when it fails; an absent `hosted_url` therefore means "nowhere to send the buyer".
-    kind = BUYER_ACTION_KIND.get(state)
+    kind = buyer_action_kind(str(parent.get("rail") or ""), state)
     marker = detail.get("buyer_step")
     if kind and detail.get("hosted_url"):
         body["next_action"] = {

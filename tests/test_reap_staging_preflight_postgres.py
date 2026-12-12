@@ -282,6 +282,9 @@ VALUES: Dict[Any, Any] = {
     ("reap_checkout_dispatch_resolution_audit", "checkout_id_source"): "'journal_observed'",
     ("reap_checkout_dispatch_resolution_audit", "resolved_state"): "'awaiting_approval'",
     ("a2a_rail_purchases", "state"): "'completed'", ("reap_agentic_purchases", "state"): "'completed'",
+    # A live row, so the token the filler writes is allowed (an ended row holds none) and the scrub ends it first.
+    # Named, since 316's terminal CHECK also lists states and the first word of a list would be 'completed'.
+    ("shop_pay_purchases", "state"): "'opened'",
     ("reap_agentic_enrollments", "status"): "'dead'",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
@@ -633,6 +636,21 @@ async def test_a_missing_rail_table_is_a_stop(db):
 
 
 @on_one_loop
+async def test_a_database_without_the_shop_pay_tables_is_not_a_stop(db):
+    """Migration 316 is applied by its own go after the code is deployed (ADR-036), and staging is a restored copy of
+    production: until then its census and scrub run as before, naming neither table."""
+    assert "shop_pay_purchases" not in P.REQUIRED_TABLES
+    await db.execute("DROP TABLE shop_pay_purchases, shop_pay_rail_worker_heartbeat")
+    code, lines = await _run(db, "census")
+    assert code == P.EXIT_OK, lines
+    assert not [ln for ln in lines if "shop_pay" in ln or ln.startswith("MISSING")], lines
+    await _fill(db, "a2a_rail_purchases", state="'opened'")
+    code, lines = await _run(db, "scrub", "--apply")
+    assert code == P.EXIT_OK, lines
+    assert not [ln for ln in lines if "shop_pay" in ln], lines
+
+
+@on_one_loop
 async def test_another_database_and_a_large_object_are_not_covered(db):
     await db.execute("SELECT lo_from_bytea(0, 'x'::bytea)")
     other = GATE_DB  # any database whose name is not `pivota` or the server's own
@@ -835,6 +853,10 @@ async def test_every_marked_column_a_check_names_is_one_somebody_looked_at(db):
         "shop_account_links.claimed_sub_hash", "shop_account_links.refresh_token_ct",
         "shop_account_links.shop_sub_hash", "shop_checkouts.mandate_hash", "shop_checkouts.order_ref_hash",
         "shop_link_attempts.code_verifier_ct", "shop_link_attempts.nonce_hash", "shop_link_attempts.state_hash",
+        # Its CHECK binds `completing` rows only, and those are held: a cleared row is never one.
+        "shop_pay_purchases.store_checkout_id",
+        # NULL is what its CHECK asks of an ended row.
+        "shop_pay_purchases.buyer_token_ciphertext",
     }, found
 
 
@@ -854,6 +876,30 @@ async def test_live_shop_links_and_attempts_end_within_their_own_checks(db):
     assert tuple(await db.fetchrow("SELECT status, refresh_token_ct, claimed_sub_hash, shop_sub_hash "
                                    "FROM shop_account_links")) == ("revoked", None, None, "0" * 64)
     assert await db.fetchval("SELECT code_verifier_ct FROM shop_link_attempts") is None
+
+
+@on_one_loop
+async def test_live_shop_pay_purchases_end_within_their_own_checks_and_a_sent_complete_is_held(db):
+    await _fill(db, "shop_pay_purchases", id="'sp_live'", state="'awaiting_pay'", terminal_at="NULL",
+                complete_started_at="NULL", buyer_token_ciphertext="'" + BUYER + "'")
+    await _fill(db, "shop_pay_purchases", id="'sp_over'", state="'completed'", complete_started_at="now()",
+                terminal_at="now()", buyer_token_ciphertext="NULL")
+    code, lines = await _run(db, "scrub", "--apply", only=["shop_pay_purchases"])
+    assert code == P.EXIT_OK, lines
+    live = await db.fetchrow("SELECT state, buyer_token_ciphertext, buyer_action_url, terminal_at FROM "
+                             "shop_pay_purchases WHERE id = 'sp_live'")
+    assert (live["state"], live["buyer_token_ciphertext"], live["buyer_action_url"]) == ("expired", None, None)
+    assert live["terminal_at"] is not None
+    assert await db.fetchval("SELECT store_checkout_id FROM shop_pay_purchases WHERE id = 'sp_over'") is None
+
+    await _fill(db, "shop_pay_purchases", id="'sp_sent'", state="'completing'", complete_started_at="now()",
+                terminal_at="NULL", pay_confirmed_at="now()", pay_checkout_fingerprint="'fp'", pay_total_minor="1",
+                pay_currency="'USD'")
+    before = await db.fetchrow("SELECT * FROM shop_pay_purchases WHERE id = 'sp_sent'")
+    code, lines = await _run(db, "scrub", "--apply", only=["shop_pay_purchases"])
+    assert code == P.EXIT_STOP
+    assert any(ln.startswith("HELD shop_pay_purchases") for ln in lines), lines
+    assert await db.fetchrow("SELECT * FROM shop_pay_purchases WHERE id = 'sp_sent'") == before
 
 
 @on_one_loop
@@ -983,6 +1029,43 @@ def _rail_rule(sql: str, pattern: str) -> str:
     found = re.search(pattern, sql)
     assert found, pattern
     return found.group(0)
+
+
+@on_one_loop
+async def test_the_shop_pay_scrub_ends_exactly_the_rows_before_the_journal_stamp(db):
+    """One row in every Shop Pay state (each as the ledger's CHECKs allow it). The statement ALONE, in a transaction
+    rolled back: it ends the four states before a complete and touches no completing or ended row (the ledger's
+    CHECK and guard would refuse those writes and fail the whole scrub)."""
+    import db.shop_pay_rail_ledger as ledger
+
+    stamp = {"complete_started_at": "now()", "store_checkout_id": None, "pay_confirmed_at": "now()",
+             "pay_checkout_fingerprint": "'" + "f" * 64 + "'", "pay_total_minor": "100", "pay_currency": "'USD'"}
+    ended = {"terminal_at": "now()", "buyer_token_ciphertext": "NULL", "buyer_token_expires_at": "NULL"}
+    grid = {
+        "opened": {}, "awaiting_shop_login": {}, "building_checkout": {}, "awaiting_pay": {},
+        "completing": dict(stamp, terminal_at="NULL"),
+        "completed": dict(stamp, **ended), "failed_after_stamp": dict(stamp, **ended),
+        "failed": ended, "refused": ended, "expired": ended,
+    }
+    for i, (name, extra) in enumerate(grid.items()):
+        row = {k: (f"'gid_{i}'" if v is None else v) for k, v in extra.items()}
+        if "complete_started_at" not in row:
+            row.update(complete_started_at="NULL", store_checkout_id="NULL")
+        if "terminal_at" not in row:
+            row["terminal_at"] = "NULL"
+        await _fill(db, "shop_pay_purchases", id=f"'sp_{i:024x}'", state=f"'{name.replace('_after_stamp', '')}'", **row)
+    tx = db.transaction()
+    await tx.start()
+    try:
+        touched = sorted(r["id"] for r in await db.fetch(P._SCRUB_SHOP_PAY_LIVE + " RETURNING id"))
+    finally:
+        await tx.rollback()
+    live = [f"sp_{i:024x}" for i, name in enumerate(grid) if name in (
+        "opened", "awaiting_shop_login", "building_checkout", "awaiting_pay")]
+    assert touched == live
+    # The four are exactly the ledger's states that are neither ended nor completing.
+    assert {n for n in grid if f"sp_{list(grid).index(n):024x}" in touched} == (
+        ledger.PURCHASE_STATES - ledger.TERMINAL_STATES - {"completing"})
 
 
 @on_one_loop

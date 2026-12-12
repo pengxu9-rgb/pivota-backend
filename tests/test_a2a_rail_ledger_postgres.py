@@ -37,13 +37,16 @@ PAGE = "https://pay.rail.test/approve/1"
 
 
 @pytest.fixture(autouse=True)
-async def _db():
+async def _db(monkeypatch):
     from db.database import database
     from db.schema_guard import ensure_required_schema_light
 
     dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
     if not any(m in dbname or m in DATABASE_URL for m in _SAFE_DB_MARKERS):
         pytest.skip(f"refusing to drop the a2a rail tables in {dbname!r}: throwaway only")
+    # The parent heal widens the rail CHECK only with migration 316 meant to be there (ADR-036); these tests are
+    # about that heal. tests/test_shop_pay_rail_schema_flag_postgres.py pins the boot with it off.
+    monkeypatch.setenv("SHOP_PAY_RAIL_SCHEMA_ENABLED", "true")
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
@@ -417,9 +420,9 @@ async def test_the_parent_heal_finishes_a_widening_interrupted_before_validation
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     assert (await _rail_check_state())[1] is False
     await purchases.ensure_agent_purchase_schema()
     assert await _rail_check_state() == (purchases._RAIL_CHECK_PG_DEF, True)
@@ -453,9 +456,9 @@ async def test_validation_does_not_block_writers_and_writers_do_not_block_it():
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     writer = await asyncpg.connect(DATABASE_URL)
     try:
         tx = writer.transaction()

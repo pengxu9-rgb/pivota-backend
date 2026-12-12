@@ -203,6 +203,11 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
     "store and return no price or currency": (
         "identity_lane_intake.py",
     ),
+    "the sandbox provision service's own door (provision_app.py, sandbox only): it answers only a request the "
+    "developer portal signed with a pinned key, makes sandbox agents and test keys, and stores and returns no "
+    "price or currency; no partner credential reaches it": (
+        "sandbox_provision.py",
+    ),
 }
 
 #: Trees the import walk never enters, each with the reason. Everything else in the repository is

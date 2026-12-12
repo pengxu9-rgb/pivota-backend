@@ -152,7 +152,7 @@ async def _clear(domain: Any = SHOP, rail: Any = "a2a", basis: Any = "written_pe
     """Clear the listed events; by default the ones open for that rail and domain right now."""
     if ids is _OPEN:
         ids = await _open_ids(SHOP if not isinstance(domain, str) or not domain.strip() else domain,
-                              "a2a" if rail not in router.RAILS else rail)
+                              "a2a" if rail not in router.PARTNER_AGENT_RAILS else rail)
     return await blocks.clear_blocks(rail, domain, ids=ids, basis=basis, cleared_by=by, evidence=evidence)
 
 
@@ -741,7 +741,7 @@ def _check_values(name: str, ddl: str) -> set:
 def test_the_table_speaks_the_codes_own_vocabulary():
     migration = "\n".join(_migration_statements())
     for ddl in (migration, _CREATE_SQL_SQLITE[0]):
-        assert _check_values("ck_partner_agent_merchant_blocks_rail", ddl) == set(router.RAILS)
+        assert _check_values("ck_partner_agent_merchant_blocks_rail", ddl) == set(router.PARTNER_AGENT_RAILS)
         assert _check_values("ck_partner_agent_merchant_blocks_kind", ddl) == set(blocks.KINDS)
         assert _check_values("ck_partner_agent_merchant_blocks_source", ddl) == set(blocks.SOURCES)
         assert _check_values("ck_partner_agent_merchant_blocks_basis", ddl) == set(blocks.BASES)
