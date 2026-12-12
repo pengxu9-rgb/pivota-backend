@@ -168,7 +168,7 @@ _HEADERS = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
 
 def _own_client_transport() -> dict:
     """`transport=` for the client `preflight` builds itself when none is passed: signed (Web Bot
-    Auth) when this process signs -- the transport then also sets the declared PivotaBot UA -- else
+    Auth) when this process signs -- the transport then also sets the declared PivotaAgent UA -- else
     `{}`, today's call exactly. The process HTTPS proxy is honoured explicitly, because passing a
     transport switches off httpx's environment-proxy lookup."""
     if crawl_identity.status() != "signed":
