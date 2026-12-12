@@ -339,7 +339,7 @@ WHERE id=:id AND agent_id=:agent AND agent_user_ref_hash=:owner
                AND r.reap_buyer_ref=reap_agentic_purchases.buyer_ref)
   AND EXISTS(SELECT 1 FROM reap_agentic_purchase_keys k
              WHERE k.purchase_id=:id AND k.agent_id=:agent AND k.agent_user_ref_hash=:owner
-               AND k.idempotency_key=:request_key AND k.request_hash=:request_hash)
+               AND k.idempotency_key=:request_key AND k.request_hash IN (:request_hash, :request_hash_legacy))
 RETURNING *
 """
 _RESTORE_SQLITE = _RESTORE.replace('CAST(:address AS JSONB)', ':address').replace('clock_timestamp()', 'CURRENT_TIMESTAMP')
@@ -347,8 +347,13 @@ _RESTORE_SQLITE = _RESTORE.replace('CAST(:address AS JSONB)', ':address').replac
 async def restore_contact(row, *, agent_id, owner_hash, request_key, request_hash, email, address, offer_code):
     """CAS only: caller must validate the original request and fresh merchant/variant/price."""
     from db import reap_agentic_ledger as ledger
+    # The key row is re-checked inside the CAS against BOTH forms of the request's fingerprint: its keyed
+    # value, or (a key written before the keyed fingerprint) its unsalted one. Compared only, never written.
+    keyed = getattr(request_hash, 'keyed', request_hash)
+    legacy = getattr(request_hash, 'legacy_sha256', keyed)
     values = {'id':row['id'],'agent':agent_id,'owner':owner_hash,'state':row['state'],
-              'revision':row['contact_revision'],'request_key':request_key,'request_hash':request_hash,
+              'revision':row['contact_revision'],'request_key':request_key,'request_hash':keyed,
+              'request_hash_legacy':legacy,
               'email':email,'address':ledger._bind_json(address),'offer':offer_code}
     if IS_POSTGRES:
         result = await database.fetch_one(_RESTORE, values)

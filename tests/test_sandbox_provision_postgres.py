@@ -475,7 +475,7 @@ def _op_docs(agent_id, key_id=1):
 async def test_every_op_on_an_operator_made_agent_is_refused_not_owner(env, monkeypatch):
     from services import pinned_fetch
 
-    async def never(url):
+    async def never(url, *, refuse_prod_targets):
         raise AssertionError("no fetch for an agent the caller does not own")
 
     monkeypatch.setattr(pinned_fetch, "fetch", never)
@@ -491,7 +491,7 @@ async def test_every_op_on_an_operator_made_agent_is_refused_not_owner(env, monk
 async def test_one_owner_cannot_act_on_another_owners_agent(env, monkeypatch):
     from services import pinned_fetch
 
-    async def never(url):
+    async def never(url, *, refuse_prod_targets):
         raise AssertionError("no fetch for an agent the caller does not own")
 
     monkeypatch.setattr(pinned_fetch, "fetch", never)
@@ -583,8 +583,8 @@ async def test_issuer_put_and_delete(env, monkeypatch):
 
     fetched = []
 
-    async def fake_fetch(url):
-        fetched.append(url)
+    async def fake_fetch(url, *, refuse_prod_targets):
+        fetched.append((url, refuse_prod_targets))
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -593,7 +593,8 @@ async def test_issuer_put_and_delete(env, monkeypatch):
     doc = {"agent_id": aid, "issuer": "https://idp.example", "jwks_uri": "https://idp.example/jwks.json",
            "audience": "my-app", "algs": ["ES256"]}
     out = await env.ok("issuer.put", doc)
-    assert out["result"] == "registered" and fetched == ["https://idp.example/jwks.json"]
+    # The sandbox's fetch is the prod-refusing mode (the prod-reference host rule and the LB digest list).
+    assert out["result"] == "registered" and fetched == [("https://idp.example/jwks.json", True)]
     row = await env.admin.fetchrow("SELECT * FROM agent_identity_issuers WHERE id = $1", out["issuer_id"])
     assert (row["agent_id"], row["status"], row["algs"]) == (aid, "active", ["ES256"])
     assert row["last_jwks_ok_at"] is not None
@@ -613,7 +614,7 @@ async def test_issuer_put_refusals(env, monkeypatch):
     answers = {}
     fetched = []
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         fetched.append(url)
         result = answers.get(url, JWKS)
         if isinstance(result, Exception):
@@ -653,7 +654,7 @@ async def test_issuer_taken_by_the_unique_index_when_the_precheck_raced(env, mon
     from db import agent_identity_issuers as issuers
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -675,7 +676,7 @@ async def test_the_store_rechecks_the_holder_under_the_lock_before_writing(env, 
     from db import agent_identity_issuers as issuers
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -819,7 +820,7 @@ async def test_a_bad_body_after_a_good_token_is_bad_request_and_spends_the_jti(e
 async def test_no_ddl_in_any_op(env, monkeypatch):
     from services import pinned_fetch
 
-    async def fake_fetch(url):
+    async def fake_fetch(url, *, refuse_prod_targets):
         return JWKS
 
     monkeypatch.setattr(pinned_fetch, "fetch", fake_fetch)
@@ -867,6 +868,9 @@ async def test_the_lifespan_starts_with_every_main_starter_raising_and_runs_no_d
     guard_calls = []
     monkeypatch.setattr(provision_app, "enforce_sandbox_guard", lambda: guard_calls.append(1) or True)
     monkeypatch.setenv("PIVOTA_ENV", "sandbox")
+    # The start check (routes/sandbox_provision.check_start_settings) for an enabled service.
+    monkeypatch.setenv("AGENT_IDENTITY_RESERVED_ISSUERS", "https://sandbox.mcp.pivota.cc")
+    monkeypatch.setenv("SANDBOX_REFUSED_LB_IP_DIGESTS", "ab" * 32)
     P.reset_platform_state()
     await env.svc.disconnect()
     env.svc.statements.clear()

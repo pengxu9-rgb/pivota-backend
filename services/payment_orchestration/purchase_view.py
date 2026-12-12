@@ -35,6 +35,10 @@ def unified_body(parent: Mapping[str, Any], detail: Mapping[str, Any]) -> Option
         "totals": detail.get("totals"),
         "poll_after_seconds": detail.get("poll_after_seconds"),
     }
+    if detail.get("reconciliation_required") is True:
+        from services.payment_orchestration.purchase_reconciliation import poll_only
+
+        return poll_only({**body, "detail": detail})
     # The rail route has already vetted the hosted URL against its allowlist and its deadline and
     # dropped it when it fails; an absent `hosted_url` therefore means "nowhere to send the buyer".
     kind = buyer_action_kind(str(parent.get("rail") or ""), state)
