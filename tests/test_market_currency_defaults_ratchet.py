@@ -133,6 +133,7 @@ ROUTE_SEED_FILES = (
     "routes/identity_request_judge.py",
     "routes/internal_seller_admission.py",
     "routes/offer_routes.py",
+    "routes/offer_trace.py",
     "routes/order_routes.py",
     "routes/outbound_links.py",
     "routes/payment_execution_routes.py",

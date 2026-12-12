@@ -1,5 +1,11 @@
 # Pilot runbook for offer measurement
 
+## Payment readiness on 12 December 2026
+
+Run US Shopping Agent observation and synthetic checkout checks independently of provider readiness. Reap production access is pending the production key. Shop Pay integration is in progress. Keep both production paths off until their respective credentials, integration and controlled payment and receipt checks are complete. Record an unavailable path separately from a decline. Neither dependency by itself establishes the status of an independently approved A2A path.
+
+On a staging restore the privacy preflight reports buyer-scoped measurement keys and immutable payment evidence as HELD. In-place clearing would break composite references or rewrite reconciliation history. Use an isolated schema-only or synthetic test environment for these tables, and keep the preflight stop in force whenever production records remain. Graph grant rows are merchant permissions and have no buyer fields. Do not copy production grants to test environments.
+
 ## Controller sequence
 
 1. Keep all switches off during code deployment. Check migration number 320 against the Controller queue and apply `db/migrations/320_offer_trace.sql` once to the intended database. New tables only. A production boot can skip migration files. Confirm the API, workers and job use this database. No checkout, payment route, or seller access is enabled by this migration.

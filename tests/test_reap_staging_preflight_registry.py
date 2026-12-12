@@ -318,6 +318,13 @@ missing_catalog_products.candidate_url=l
 mvp_events.geo_json!x mvp_events.payload_json!x mvp_events.payload_sha256!f
 mvp_idempotency_keys.idem_key!f mvp_idempotency_keys.value_json!x
 mvp_recommendation_packs.pack_json=x
+offer_checkout_bindings.action_id!f offer_checkout_bindings.owner_hash!f offer_checkout_bindings.rail_purchase_id!f
+offer_checkout_bindings.request_id!f offer_checkout_bindings.route_decision!x offer_checkout_bindings.snapshot_id!f
+offer_intents.decision_id!f offer_intents.owner_hash!f offer_intents.request_id!f
+offer_observations.action_id!f offer_observations.choice_action_id!f offer_observations.owner_hash!f
+offer_observations.prior_action_id!f offer_observations.request_id!f
+offer_payment_adjustments.rail_purchase_id!f offer_payment_adjustments.receipt_key!f
+offer_payment_facts.rail_purchase_id!f offer_payment_facts.receipt_key!f offer_payment_facts.submission_key!f
 order_events.error_message=x order_events.metadata=x
 orders.customer_name=c orders.customer_email=c orders.shipping_address=c orders.items=xa orders.payment_method_id=k
 orders.client_secret=k orders.tracking_number=l orders.agent_session_id=f orders.metadata=x orders.agent_user_ref=f
