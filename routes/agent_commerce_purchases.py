@@ -52,6 +52,7 @@ from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from services import a2a_door_live_proof as door_live_proof
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets
@@ -245,6 +246,12 @@ class CreatePurchaseRequest(reap_routes.StartPurchaseRequest):
 
     buyer: CreatePurchaseBuyer
     payment_preference: Optional[PaymentPreference] = None
+    #: The gateway's live read of the chosen variant at the store's own UCP door (services/a2a_door_live_proof.py).
+    #: Read ONLY while A2A_DOOR_LIVE_PROOF_ENABLED is on, on an A2A cart-link create that names `variant_id` and
+    #: carries the GATEWAY's verified identity (`door_live_proof.from_gateway`), and checked there field by field. `Any` on purpose: while the flag is off ANY body parses exactly as before (an
+    #: unparsed extra of any JSON type was already ignored). NOT in the idempotency fingerprint (`_request_hash`
+    #: names its fields): a retry carrying a newer read is the same purchase and replays it.
+    door_read: Any = None
 
 
 class _LostKeyRace(Exception):
@@ -514,12 +521,18 @@ async def create_purchase(
                 shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED, "the A2A rail does not ship to this market")
             refused.markets = tuple(sorted(a2a_markets.enabled_markets()))
             raise refused
+        # A store's live read counts only from the gateway itself (services/a2a_door_live_proof.py `from_gateway`):
+        # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
+        door_read_from_gateway = (
+            req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
+            and await door_live_proof.from_gateway(request.headers))
         try:
             return await _open_a2a_purchase(
                 req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
             product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
             consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
                 idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
+                door_read_from_gateway=door_read_from_gateway,
             )
         except _LostKeyRace:
             # A concurrent request with this key opened a Reap purchase first: Reap replays it.
@@ -537,7 +550,7 @@ async def _open_a2a_purchase(
     *, req: CreatePurchaseRequest, agent_id: str, owner: str, merchant_host: str, merchant_domain: str,
     product_key: Optional[str], variant_key: Optional[str], market_country: str, consent_version: str, buyer_email: str,
     shipping_address: Mapping[str, Any], idempotency_key: str, request_hash: str, choice: "rail_router.RailChoice",
-    product_url: Optional[str] = None, capture: bool = False,
+    product_url: Optional[str] = None, capture: bool = False, door_read_from_gateway: bool = False,
 ) -> JSONResponse:
     """The A2A rail's create: every check the Reap cart-link lane makes, in its order, then one durable
     unit (the purchase and its key). Refusals raise `PurchaseRefused`; nothing is written before them."""
@@ -595,15 +608,22 @@ async def _open_a2a_purchase(
     if woo:
         # A `variant_id` on a WooCommerce store is the store's product or variation id: the loader buys only a proof
         # of it (and only a chosen variation at all), and it is held to the proven one again below.
+        # A door_read is never used here: the door_live proof is a storefront variant's, read at a UCP door.
         facts, seller_ref, variant_id, seed_kind = await woo_cart.load_woo_cart_link_item(
             merchant_host=merchant_host, product_key=product_key, variant_key=variant_key,
             market_country=market_country, market_currency=a2a_markets.currency_for(market_country),
             selected_product_id=req.variant_id)
         variant_key = facts["sku_key"]  # the catalog sku the proof covers, for the click record
     else:
+        # The store's live read, only while its flag is on, the buyer named the variant AND the gateway itself sent
+        # it (`door_read_from_gateway`, verified by the caller). Otherwise the call is exactly the call it was before
+        # the read existed (no new argument at all).
+        door = ({"door_read": req.door_read}
+                if door_read_from_gateway and req.door_read is not None and req.variant_id is not None
+                and door_live_proof.enabled() else {})
         facts, seller_ref, variant_id, seed_kind = await reap_routes._load_cart_link_item(
             merchant_domain=merchant_host, product_key=product_key, variant_key=variant_key,
-            market_country=market_country, market_currency=a2a_markets.currency_for(market_country))
+            market_country=market_country, market_currency=a2a_markets.currency_for(market_country), **door)
     # A selected variant is bought as itself or not at all (`variant_id` above is the PROVEN one).
     reap_routes._require_selected_variant(variant_id, req.variant_id)
     unit_minor, currency = facts["our_price_minor"], facts["currency"]
