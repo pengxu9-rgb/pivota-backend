@@ -8,7 +8,7 @@ re-vetted at read time, because both came from the rail and both are meant to be
   hosted_url                 the rail's buyer page (card binding / approval): https, a host on the
                              rail's allowlist (by SHA-256, as the transport does), the kind matching
                              the state, and not past its deadline, on a row that is not held for a person
-                             (db/a2a_rail_ledger.unread_hold: no step of any kind). Otherwise absent: nowhere to send
+                             (a2a_rail_worker.held_for_a_person: no step of any kind). Otherwise absent: nowhere to send
                              the buyer, which is exactly what an absent key says.
   totals.ceiling_source      present when `quoted_total_minor` is an approval ceiling Pivota built (the
                              checkout path has no quote): how it was built, e.g. `allowance_v1`.
@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 import db.a2a_rail_ledger as ledger
 from services.payment_orchestration import a2a_markets, a2a_rail, a2a_shipping_address, purchase_consent
+from services.payment_orchestration.purchase_reconciliation import needs_reconciliation, poll_only
 
 #: Extra SHA-256 digests (comma-separated, lower-case hex) of hosts the rail serves buyer pages from,
 #: when they are not the API hosts themselves. Configured, not named, like the API host allowlist.
@@ -142,7 +143,7 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
             view["totals"]["ceiling_parts"] = parts
     expires = _aware(row.get("buyer_action_expires_at"))
     # A row only a person can move has no step for the buyer: whatever they did there, nobody would read it.
-    held = ledger.unread_hold(row)
+    held = needs_reconciliation("a2a", row)
     if (
         not held and _KIND_FOR_STATE.get(state) is not None
         and row.get("buyer_action_kind") == _KIND_FOR_STATE[state]
@@ -177,7 +178,7 @@ def build_view(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> Dic
         if merchant_order_url_is_allowed(row.get("merchant_order_status_url"), str(row.get("merchant_domain") or "")):
             view["merchant_order_status_url"] = row["merchant_order_status_url"]
     view["poll_after_seconds"] = None if state in ledger.TERMINAL_STATES else _POLL_AFTER.get(state, 10)
-    return view
+    return poll_only(view) if held else view
 
 
 async def owner_view(
