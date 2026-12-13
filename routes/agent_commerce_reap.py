@@ -2067,7 +2067,8 @@ async def _load_cart_link_item(
     variant), is the gateway's live read of that variant at the store's own UCP door. On a MIRROR row whose chosen
     sku names a variant it decides that variant (services/a2a_door_live_proof.py, scope `door_live`) INSTEAD of the
     seed's stored proof; on one whose skus name none, the stored proof still decides and the read must be about the
-    variant it proved and agree. Either way the stored offer price must equal the store's (`row_price_stale`).
+    variant it proved and agree. A differing price requires explicit live quote authority on a real variant
+    SKU. Keep the stored amount intact for the seller checks, returning the proven quote separately.
     None: exactly as before.
     """
     from services.exact_retailer_cohorts import PROTECTED_RETAILER_LISTING_KEYS
@@ -2278,9 +2279,15 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_currency_mismatch", "offer currency differs from market")
     if not price_minor or price_minor <= 0:
         raise svc.PurchaseRefused("row_unpriced", "offer price is not an exact minor amount")
-    if door_proof is not None and (door_proof.currency != currency or door_proof.price_minor != int(price_minor)):
-        # The store's live price is not our stored offer's: never repriced, refused before anything opens.
-        raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
+    quote = None
+    if door_proof is not None and door_proof.currency != currency:
+        raise svc.PurchaseRefused("row_currency_mismatch", "door read: offer and store currencies differ")
+    if door_proof is not None and door_proof.price_minor != price_minor:
+        # Only a real, already priced variant can take a different store price. A product-level
+        # placeholder still requires exact agreement, even for a sole variant.
+        if not door_live_proof.quote_enabled() or _is_placeholder_sku(sku, product_key):
+            raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
+        quote = door_proof
     if priced_sku is not None:
         priced_sku["sku_key"] = str(sku["sku_key"])
 
@@ -2289,6 +2296,7 @@ async def _load_cart_link_item(
     return (
         {"shop_domain": merchant_domain, "our_price_minor": int(price_minor),
          "currency": currency, "market_country": market_country,
+         **({"door_quote": quote} if quote is not None else {}),
          # Merchant-typed catalog text: the same display rule as the variant title after it.
          "product_name": clean_product_name(product.get("product_title")),
          "product_key": product_key,

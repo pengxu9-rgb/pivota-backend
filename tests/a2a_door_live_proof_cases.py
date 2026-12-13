@@ -148,12 +148,13 @@ async def test_the_witness_is_what_prepare_gives_while_the_stored_proof_is_fresh
 
 
 async def create(client, monkeypatch, *, door_read=None, key="door-live", by="variant_id", identity=_GATEWAY,
-                 headers=None, cap="USD:1"):
+                 headers=None, cap="USD:1", expected=1399, currency="USD", quantity=1):
     """The A2A create as the gateway sends it: a read goes WITH the gateway's identity token unless `identity` says
     otherwise (None: no token; a string: that header value)."""
     from services.payment_orchestration import router as rail_router
 
-    request = create_body(await witness(client), key, by=by)
+    selected = dict(await witness(client), unit_price_minor=expected, currency=currency, quantity=quantity)
+    request = create_body(selected, key, by=by)
     sent = dict(headers or {})
     if door_read is not None:
         request["door_read"] = door_read
@@ -693,7 +694,7 @@ def test_prove_reads_nothing_but_its_arguments():
     read = json.loads(open(os.path.join(FIXTURES, "found.json"), "rb").read())
     proof = door_live.prove(read, merchant_host=DOMAIN, seed={"destination_url": f"https://{DOMAIN}/products/lip-ink"},
                             seed_host=DOMAIN, variant_id=VARIANT, market_country="US", market_currency="USD", now=now)
-    assert proof == door_live.DoorLiveProof(VARIANT, 1399, "USD")
+    assert proof == door_live.DoorLiveProof(VARIANT, 1399, "USD", now - timedelta(minutes=1))
     with pytest.raises(svc.PurchaseRefused) as refused:
         door_live.prove(read, merchant_host=DOMAIN, seed={"destination_url": f"https://{DOMAIN}/products/lip-ink"},
                         seed_host=None, variant_id=VARIANT, market_country="US", market_currency="USD", now=now)
@@ -787,3 +788,82 @@ async def test_a_placeholder_never_prices_a_variant_of_a_product_the_stored_proo
                            {"a": '"live_variant_count": 1', "b": '"live_variant_count": 2', "id": SEED})
     r = await create(client, monkeypatch, door_read=found())
     assert error(r) == "row_unpriced", r.text
+
+
+@pytest.fixture
+def live_quote(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+
+
+@pytest.mark.parametrize("minor", [1299, 1499])
+async def test_live_quote_prices_the_purchase_only_and_replay_keeps_it(
+        client, monkeypatch, door_mounted, live_quote, minor):
+    await seed(monkeypatch, proof_age_days=STALE)
+    await _ledgers_ready()
+    args = dict(expected=minor, cap="USD:100000", key=f"quoted-{minor}")
+    opened = await create(client, monkeypatch, door_read=found(price_minor=minor), **args)
+    assert opened.status_code == 202, opened.text
+    purchase = opened.json()["purchase_id"]
+    # The same buyer request with a new observation replays the original price.
+    again = await create(client, monkeypatch, door_read=found(price_minor=minor + 10), **args)
+    assert again.status_code == 202 and again.json()["purchase_id"] == purchase, again.text
+    row = await database.fetch_one(
+        "SELECT our_price_minor, currency FROM a2a_rail_purchases WHERE id = :id", {"id": purchase})
+    assert row["our_price_minor"] == minor and row["currency"] == "USD"
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1
+    original = await database.fetch_val(
+        "SELECT merchant_effective_price FROM catalog_offers WHERE sku_key = :sku", {"sku": SKU})
+    assert float(original) == 13.99
+    changed = await create(client, monkeypatch, door_read=found(), **{**args, "expected": 1399})
+    assert error(changed) == "idempotency_conflict", changed.text
+
+
+@pytest.mark.parametrize("expected,change,options,reason", [
+    (1399, {"price_minor": 1499}, {}, "price_changed"),
+    (1399, {"price_minor": 1299}, {}, "price_changed"),
+    (1499, {"price_minor": 1499}, {"currency": "CAD"}, "price_changed"),
+    (1499, {"price_minor": 1499}, {"quantity": 2, "cap": "USD:2800"}, "amount_over_limit"),
+    (1499, {"price_minor": 1499}, {"identity": None}, "row_variant_unverified"),
+    (1499, {"price_minor": 1499, "currency": "CAD"}, {}, "row_currency_mismatch"),
+    (1499, {"price_minor": 1499, "available": False}, {}, "row_variant_unverified"),
+    (1499, {"price_minor": 1499, "product_handle": "other"}, {}, "row_variant_unverified"),
+    (1499, {"price_minor": 1499, "variant_id": "40000000000002"}, {}, "row_variant_unverified"),
+])
+async def test_live_quote_guards_before_click(
+        client, monkeypatch, door_mounted, live_quote, expected, change, options, reason):
+    await seed(monkeypatch, proof_age_days=STALE)
+    r = await create(client, monkeypatch, expected=expected, door_read=found(**change), **options)
+    assert error(r) == reason, r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("seconds", [-65, 10])
+async def test_live_quote_has_a_tighter_window_than_variant_proof(
+        client, monkeypatch, door_mounted, live_quote, seconds):
+    await seed(monkeypatch)
+    read = found(price_minor=1299, read_at=_at(timedelta(seconds=seconds)))
+    r = await create(client, monkeypatch, expected=1299, door_read=read)
+    assert error(r) == "row_price_stale", r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("placeholder", "row_price_stale"), ("no-offer", "row_unpriced"), ("silent", "price_changed"),
+    ("no-identity", "price_changed"), ("proof-off", "price_changed"), ("quote-off", "row_price_stale"),
+])
+async def test_live_quote_cannot_bypass_offer_or_trust_checks(
+        client, monkeypatch, door_mounted, live_quote, case, reason):
+    await seed(monkeypatch)
+    if case == "placeholder":
+        await offer_on_the_placeholder_only()
+    elif case == "no-offer":
+        await database.execute("DELETE FROM catalog_offers WHERE sku_key = :sku", {"sku": SKU})
+    elif case == "proof-off":
+        monkeypatch.setenv(FLAG, "0")
+    elif case == "quote-off":
+        monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "0")
+    r = await create(client, monkeypatch, expected=1299, identity=None if case == "no-identity" else _GATEWAY,
+                     door_read=None if case == "silent" else found(price_minor=1299))
+    assert error(r) == reason, r.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
