@@ -396,6 +396,10 @@ async def delete_missing_products_from_cache(
         products_cache.c.platform == platform
     )
 
+    if platform == "magento":
+        # The legacy traversal sees one connection; scoped views reconcile their own IDs.
+        base_filter &= products_cache.c.product_data["platform_metadata"]["magento_store_id"].as_string().is_(None)
+
     delete_query = products_cache.delete().where(base_filter)
 
     # 如果还有有效产品，则只清理「不在列表内」的那些

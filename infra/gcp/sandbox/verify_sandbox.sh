@@ -4,6 +4,11 @@
 #   infra/gcp/sandbox/verify_sandbox.sh            # every check that applies to what exists
 #   infra/gcp/sandbox/verify_sandbox.sh secrets    # one group: project|iam|secrets|network|sql|run|bucket|edge
 #
+# The `provision` service (portal -> sandbox provisioning) is checked once it is deployed: run (its spec, ingress,
+# min instances, command, exactly its two secrets), secrets (its two must then hold a version), edge (the Cloud
+# Armor allowlist on its backend service, its NEG, and the url map's /_provision/* route). Before it is deployed,
+# edge checks that nothing routes to it.
+#
 # Exit 1 if any check fails. Each RUNBOOK.md step names the group to run after it.
 # Reads: IAM policies of pivota-sandbox, pivota-prod, pivota-staging and pivota-shared (project
 # level), Cloud Asset IAM search results in those three (resource level), the shared registry
@@ -35,12 +40,23 @@ judge(){ # label check [extra args...] < json
   while read -r l; do case "$l" in FAIL*) bad "${l#FAIL }";; ok*) ok "${l#ok }";; esac; done < "$TMPF"
 }
 sa_for_list(){ case "$1" in web) echo "$SA_BACKEND";; worker) echo "$SA_WORKER";; gateway) echo "$SA_GATEWAY";;
-  agenpaz) echo "$SA_AGENPAZ";; catalog-import|schema-apply) echo "$SA_IMPORT";; ops) echo "$SA_OPS";; esac; }
+  agenpaz) echo "$SA_AGENPAZ";; provision) echo "$SA_PROVISION";; catalog-import|schema-apply) echo "$SA_IMPORT";;
+  ops) echo "$SA_OPS";; esac; }
+LB_PREFIX=sandbox   # setup_sandbox_lb.sh's PREFIX (a test holds the two equal)
+# Is the provision service deployed? Read once, only by the groups that need it.
+PROVISION_STATE=""
+provision_deployed(){
+  [ -n "$PROVISION_STATE" ] || PROVISION_STATE=$(g run services describe provision --region "$REGION" --format='value(metadata.name)' 2>/dev/null || true)
+  [ "$PROVISION_STATE" = provision ]
+}
 
 PARTNER_SECRET_RE='^SANDBOX_PARTNER_KEY_agent_[0-9a-f]{16}$'
 # The secrets a deployed service mounts. Only these must hold an enabled version: the one-off
 # jobs' lists (schema-apply, catalog-import, ops) include secrets 10a's retire disables by design.
-service_secrets(){ for l in web worker gateway agenpaz; do sed 's/^[^=]*=//' "$HERE_SANDBOX/secrets/$l.list"; done | sort -u; }
+service_secrets(){
+  local deployed="web worker gateway agenpaz"
+  if provision_deployed; then deployed="$deployed provision"; fi
+  for l in $deployed; do sed 's/^[^=]*=//' "$HERE_SANDBOX/secrets/$l.list"; done | sort -u; }
 expected_secrets(){ { cat "$HERE_SANDBOX"/secrets/*.list | sed 's/^[^=]*=//'; echo pivota-db-password; } | sort -u; }
 
 if want project; then
@@ -129,6 +145,11 @@ if want secrets; then
     for lst in "$HERE_SANDBOX"/secrets/*.list; do
       if grep -qx "$s" <<<"$(cut -d= -f2 "$lst")"; then exp+=(--expect-member "serviceAccount:$(sa_for_list "$(basename "$lst" .list)")"); fi
     done
+    # The ops kit's job adds the provision secrets' versions itself (bootstrap phase iam): secretVersionAdder for
+    # sa-sandbox-ops on exactly those two, on no other secret.
+    for ps in $PROVISION_SECRETS; do
+      if [ "$s" = "$ps" ]; then exp+=(--expect-adder "serviceAccount:$SA_OPS"); fi
+    done
     judge "secret $s" secret-policy ${exp[@]+"${exp[@]}"} < <(g secrets get-iam-policy "$s" --format=json 2>/dev/null)
   done
   ok "labels and versions checked on $(printf '%s\n' "$have_list" | sed '/^$/d' | wc -l | tr -d ' ') secrets"
@@ -155,10 +176,16 @@ fi
 if want run; then
   say "cloud run: services, identities, images, env contract, secret references, invokers"
   svcs=$(g run services list --region "$REGION" --format='value(metadata.name)' 2>/dev/null | sort | tr '\n' ' ' || true)
-  [ "$svcs" = "agenpaz gateway web worker " ] && ok "services: $svcs" || bad "services are '$svcs' (expected agenpaz gateway web worker)"
-  for svc in web worker gateway agenpaz; do
+  # provision is deployed on its own (SERVICES=provision), so both sets are expected states.
+  run_svcs="web worker gateway agenpaz"
+  case "$svcs" in
+    "agenpaz gateway web worker ") ok "services: $svcs(provision not deployed yet)";;
+    "agenpaz gateway provision web worker ") ok "services: $svcs"; run_svcs="$run_svcs provision";;
+    *) bad "services are '$svcs' (expected agenpaz gateway web worker, and provision once deployed)";;
+  esac
+  for svc in $run_svcs; do
     exp=(); for sec in $(cut -d= -f2 "$HERE_SANDBOX/secrets/$svc.list"); do exp+=(--expect-member "$sec"); done
-    case "$svc" in web) sa=$SA_BACKEND;; worker) sa=$SA_WORKER;; gateway) sa=$SA_GATEWAY;; agenpaz) sa=$SA_AGENPAZ;; esac
+    sa=$(sa_for_list "$svc")
     judge "run $svc" run-service --svc "$svc" --service-account "$sa" ${exp[@]+"${exp[@]}"} < <(g run services describe "$svc" --region "$REGION" --format=json 2>/dev/null)
     judge "run $svc invokers" run-invoker --svc "$svc" < <(g run services get-iam-policy "$svc" --region "$REGION" --format=json 2>/dev/null)
   done
@@ -187,6 +214,19 @@ if want edge; then
     st=$(g certificate-manager certificates describe "cert-$(printf '%s' "$h" | tr . -)" --format='value(managed.state)' 2>/dev/null || true)
     [ "$st" = ACTIVE ] && ok "cert for $h ACTIVE" || bad "cert for $h is '${st:-missing}'"
   done
+  routed=(); if provision_deployed; then routed=(--require-provision); fi
+  judge "url map $LB_PREFIX-urlmap" url-map --gateway-host "$GATEWAY_HOST" --agenpaz-host "$AGENPAZ_HOST" --prefix "$LB_PREFIX" \
+    ${routed[@]+"${routed[@]}"} < <(g compute url-maps describe "$LB_PREFIX-urlmap" --global --format=json 2>/dev/null)
+  if provision_deployed; then
+    ranges=(); IFS=, read -r -a _pr <<<"$PROVISION_ALLOWED_SOURCE_RANGES"
+    for r in ${_pr[@]+"${_pr[@]}"}; do ranges+=(--allowed-range "$r"); done
+    judge "cloud armor $LB_PREFIX-provision-allow" provision-armor ${ranges[@]+"${ranges[@]}"} \
+      < <(g compute security-policies describe "$LB_PREFIX-provision-allow" --format=json 2>/dev/null)
+    judge "backend service $LB_PREFIX-bes-provision" provision-backend --prefix "$LB_PREFIX" \
+      < <(g compute backend-services describe "$LB_PREFIX-bes-provision" --global --format=json 2>/dev/null)
+    judge "NEG $LB_PREFIX-neg-provision" provision-neg \
+      < <(g compute network-endpoint-groups describe "$LB_PREFIX-neg-provision" --region "$REGION" --format=json 2>/dev/null)
+  fi
 fi
 
 [ "$FAIL" = 0 ] && { say "all checks passed ($ONLY)"; exit 0; } || { say "CHECKS FAILED ($ONLY)"; exit 1; }

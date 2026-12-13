@@ -1,0 +1,106 @@
+"""Read-only guards for a purchase whose outcome cannot safely be acted on.
+
+The rail row stays authoritative. Read it before redacting it, return only flags and
+keep the original purchase id, states and poll interval. No second attempt is implied
+by the absence of a flag.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, Mapping
+
+logger = logging.getLogger(__name__)
+
+
+def needs_reconciliation(rail: str, row: Mapping[str, Any]) -> bool:
+    """Use the worker's full hold predicate, including a crash with a pending write.
+
+    On Reap match the three cohorts in count_checkout_needs_human. A dispatch
+    fence can also be visible briefly while a create is in flight. The buyer
+    should still only poll. A transient checkout read failure alone is not a hold.
+    """
+    state = row.get("state")
+    if rail == "a2a":
+        from db.a2a_rail_ledger import TERMINAL_STATES
+        from services.payment_orchestration import a2a_rail_worker as worker
+
+        if state in TERMINAL_STATES:
+            return False
+        # A VIC authorization marker persists while the buyer acts. The worker
+        # can poll it after a crash, but only for an actual VIC order. Ignore
+        # the marker alone, never a money result, a submit crash or a hold code.
+        if row.get("pending_write") == worker.VIC_AUTHORIZATION:
+            if not worker._is_vic_order(row):
+                return True
+            row = {**row, "pending_write": None}
+        return worker.held_for_a_person(row)
+    if rail != "reap":
+        return False
+    legacy = row.get("dispatch_tracking_version") != 1
+    if state == "quoting":
+        return legacy or row.get("checkout_dispatch_key") is not None
+    if state in ("awaiting_approval", "processing"):
+        if str(row.get("last_error_code") or "").startswith("checkout_unresolvable:"):
+            return True
+        return state == "awaiting_approval" and legacy and row.get("reap_checkout_id") is None
+    return False
+
+
+_ACTION_FIELDS = frozenset({
+    "next_action", "hosted_url", "hosted_url_expires_at", "approval_deadline",
+    "buyer_step", "shipping_address_required", "card_choice_required", "card_consent_required",
+    "card_choice", "consent",
+})
+
+
+def poll_only(view: Mapping[str, Any], *, held: bool = True) -> Dict[str, Any]:
+    """Remove actions on both the envelope and its already-redacted detail. Never mutate a stored event."""
+    result = {k: v for k, v in view.items() if k not in _ACTION_FIELDS}
+    if "contact_reentry_required" in result:
+        result["contact_reentry_required"] = False
+    result["retry_allowed"] = False
+    if held:
+        result["reconciliation_required"] = True
+    if isinstance(view.get("detail"), Mapping):
+        result["detail"] = poll_only(view["detail"], held=held)
+    return result
+
+
+async def recheck_stored_action(payload: Any, *, agent_id: Any) -> Any:
+    """An action can predate a hold. Before delivery, retry or display, recheck its
+    purchase under the same agent and buyer. Preserve the historical event and its id.
+    If its owner, state or availability cannot be confirmed, withhold the action and
+    let the recipient poll. Never turn an outage into a payment verdict.
+    """
+    if not isinstance(payload, dict) or not payload.get("purchase_id") or not payload.get("next_action"):
+        return payload
+    rail = payload.get("rail")
+    if rail not in ("a2a", "reap"):
+        return payload
+    from db import agent_purchase_ledger as purchases
+
+    try:
+        parent = await purchases.get_for_agent(payload["purchase_id"], agent_id)
+        if (not parent or not parent.get("agent_user_ref_hash") or parent["rail"] != rail
+                or parent["rail_purchase_id"] != payload.get("rail_purchase_id")):
+            return poll_only(payload, held=False)
+        from fastapi.encoders import jsonable_encoder
+        from services.payment_orchestration.purchase_view import unified_purchase
+
+        # The owner read vets page, deadline, consent and current step. A rail can
+        # revoke or replace a URL without changing state. Never send the old one.
+        live, _ = await unified_purchase(
+            parent, agent_id=agent_id, agent_user_ref_hash=parent["agent_user_ref_hash"])
+        if live and live.get("reconciliation_required"):
+            return poll_only(payload)
+        if (live and live.get("rail_state") == payload.get("rail_state")
+                and live.get("state") == payload.get("state")
+                and jsonable_encoder(live.get("next_action")) == jsonable_encoder(payload["next_action"])
+                and live["detail"].get("hosted_url") == payload["detail"].get("hosted_url")):
+            return payload
+    except Exception as exc:  # noqa: BLE001 - a delivery must never offer an old action on a failed owner read.
+        # The exception type only: never the purchase, buyer, URL or token.
+        logger.warning("purchase_reconciliation: stored action recheck failed, action withheld error_type=%s",
+                       type(exc).__name__)
+    return poll_only(payload, held=False)

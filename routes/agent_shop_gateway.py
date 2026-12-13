@@ -152,7 +152,7 @@ from services.outbound_links_service import (
     url_domain,
 )
 from services import checkout_preflight
-from services import live_offer_verification
+from services import live_offer_verification, magento_serving_offer
 from services import offer_live_verification
 from services.handover_variant_identity import (
     HandoverVariant,
@@ -6832,6 +6832,22 @@ async def _handle_offers_resolve(
 
     # 2) Internal checkout offers (primary)
     internal_offers: List[Dict[str, Any]] = []
+    magento_scopes = {}
+    magento_targets = {}
+
+    async def _mint_magento_catalog_referral(*, scope, merchant_id, destination, referral_id, product_id, variant_id):
+        # The link's market is the granted store view's. It counts as observed only when the
+        # buyer's request named that same market (never because the grant names one).
+        return await _make_external_redirect_url(
+            market=scope.market,
+            market_observed=request_market_observed(
+                observed_market_hint, listing_market=scope.market, require_same=True),
+            tool=tool_hint or "offers.resolve", destination_url=destination, utm_template=None,
+            ctx={"eventType": "outbound_opened", "source": "offers.resolve.catalog_offer", "offerId": referral_id},
+            merchant_id=merchant_id, product_id=product_id, variant_id=variant_id,
+            cart_variant_id=None, seller_ref=merchant_id, seed_kind="retailer_offer",
+            issued_clicks=_issued_clicks,
+        )
     canonical_group_id: Optional[str] = None
     canonical_member: Optional[Dict[str, Any]] = None
     internal_first_checkout = True
@@ -7082,6 +7098,18 @@ async def _handle_offers_resolve(
                     continue
 
                 product_payload = dict(product_data)
+                magento_scope = None
+                if platform == "magento":
+                    metadata = product_payload.get("platform_metadata") or {}
+                    if any(field in metadata for field in ("magento_store_id", "magento_entity_id", "store_view_code")):
+                        remaining = _next_internal_timeout(OFFERS_RESOLVE_INTERNAL_TOTAL_BUDGET_SECONDS)
+                        if remaining is None:
+                            break
+                        magento_scope = await asyncio.wait_for(magento_serving_offer.serving_scope(
+                            database, merchant_id, product_payload, observed_market_hint, magento_scopes,
+                        ), timeout=remaining)
+                        if magento_scope is None:
+                            continue
                 exact_pid_match = bool(product_id_aliases and pid in product_id_aliases)
                 variants = product_payload.get("variants") if isinstance(product_payload.get("variants"), list) else []
                 exact_variant: Optional[Dict[str, Any]] = None
@@ -7116,11 +7144,23 @@ async def _handle_offers_resolve(
                         identity_payload["_identity_key"] = product_identity_key
                         internal_identity_payloads.append(identity_payload)
 
+                selection_payload = product_payload
+                if magento_scope and sku_id:
+                    # An internal SKU or variant id must identify one child.
+                    # Never price a sibling if the requested child is unavailable.
+                    matches = [v for v in variants if isinstance(v, dict) and (
+                        _variant_ref_from_payload(v) in sku_id_aliases or v.get("sku") == sku_id
+                    )]
+                    if len(matches) != 1:
+                        continue
+                    selection_payload = {**product_payload, "variants": matches}
                 chosen_bundle = (
-                    pick_first_eligible_variant_from_standard_product(product_payload)
+                    pick_first_eligible_variant_from_standard_product(selection_payload)
                     if surface_product_eligible
                     else None
                 )
+                if magento_scope and not chosen_bundle:
+                    continue
                 chosen_variant = _coerce_variant_payload_dict(chosen_bundle.get("variant") or {}) if chosen_bundle else {}
                 chosen_projection = dict(chosen_bundle.get("projection") or {}) if chosen_bundle else {}
                 chosen_variant_id = _variant_ref_from_payload(chosen_variant)
@@ -7227,6 +7267,32 @@ async def _handle_offers_resolve(
                     canonical_ref=canonical_ref,
                     canonical_group_id=canonical_group_id,
                 )
+                if magento_scope:
+                    # Catalog consent permits a merchant PDP referral. It does
+                    # not make the generic connected-merchant cart executable.
+                    destination = magento_serving_offer.referral_destination(magento_scope, product_payload)
+                    if not destination or not chosen_variant_id:
+                        continue
+                    referral_id = f"magento:{merchant_id}:{pid}:{chosen_variant_id}"
+                    redirect_url = await _mint_magento_catalog_referral(
+                        scope=magento_scope, merchant_id=merchant_id, destination=destination,
+                        referral_id=referral_id, product_id=pid, variant_id=chosen_variant_id,
+                    )
+                    referral = _catalog_offer_entry({
+                        "offer_id": referral_id, "merchant_id": merchant_id,
+                        "merchant_name": internal_summary["merchant_name"], "is_first_party": True,
+                        "destination_url": destination, "price_amount": internal_summary["price"],
+                        "currency": magento_scope.currency,
+                        "availability": "in_stock" if internal_summary["in_stock"] else "out_of_stock",
+                    }, group_mode=False, redirect_url=redirect_url)
+                    referral["source"].update(platform="magento", product_id=pid, variant_id=chosen_variant_id)
+                    target = magento_serving_offer.live_target(
+                        magento_scope, product_payload, chosen_variant, referral["source"],
+                    )
+                    if target:
+                        magento_targets[referral["offer_id"]] = target
+                    external_offers.append(referral)
+                    continue
                 internal_offers.append(internal_summary)
                 resolved_target = {
                     "merchant_id": str(merchant_id),
@@ -7801,7 +7867,9 @@ async def _handle_offers_resolve(
     # wrong-spec problem into a 100% no-answer problem, which is strictly worse.
     if live_offer_verification.is_enabled() and offers:
         try:
-            verdicts = await live_offer_verification.verify_offers(offers)
+            verdicts = await live_offer_verification.verify_offers(
+                offers, **({"magento_targets": magento_targets} if magento_targets else {})
+            )
             offers = live_offer_verification.apply_verdicts(offers, verdicts)
         except Exception as exc:  # noqa: BLE001
             logger.warning("live offer verification failed; serving unverified: %s", exc)

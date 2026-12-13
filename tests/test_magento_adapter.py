@@ -216,6 +216,82 @@ async def test_magento_fetch_products_uses_search_pagination_and_children(monkey
     assert requests[1][0].endswith("/configurable-products/TEE/children")
 
 
+
+def _legacy_client(module, monkeypatch, products_payload, child_status=200, child_payload=None, store_configs=None):
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, **kwargs):
+            if url.endswith("/products"):
+                return FakeResponse(200, products_payload)
+            if url.endswith("/store/storeConfigs"):
+                return FakeResponse(200, store_configs or [])
+            return FakeResponse(child_status, child_payload)
+
+    async def public_target(_url):
+        return "shop.example", "8.8.8.8"
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(module, "_validate_public_https_target", public_target)
+
+
+@pytest.mark.asyncio
+async def test_legacy_page_keeps_parent_when_children_read_fails(monkeypatch):
+    # Connections made before scoped grants keep the deployed behavior: a failed
+    # child read is logged and the parent is still returned, without variants.
+    from adapters import magento_adapter as module
+
+    _legacy_client(module, monkeypatch, {"items": [_configurable_parent()], "total_count": 1},
+                   child_status=500, child_payload={"message": "down"})
+    products, _, error = await module.MagentoProductAdapter.fetch_products(
+        store_url="shop.example", access_token="t", merchant_id="m", page_token="1")
+    assert error is None
+    assert [p.sku for p in products] == ["TEE"]
+    assert products[0].orderable is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_page_skips_one_invalid_product_and_keeps_the_rest(monkeypatch):
+    from adapters import magento_adapter as module
+
+    _legacy_client(module, monkeypatch, {"items": [{"name": "no id or sku"}, _configurable_child()], "total_count": 2})
+    products, _, error = await module.MagentoProductAdapter.fetch_products(
+        store_url="shop.example", access_token="t", merchant_id="m", page_token="1")
+    assert error is None
+    assert [p.sku for p in products] == ["TEE-BLUE"]
+    # Legacy reads add no scoped-only fields.
+    assert products[0].barcode is None and "canonical_url" not in products[0].platform_metadata
+    assert products[0].variants[0].available is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_connection_falls_back_to_first_store_view_but_scoped_probe_does_not(monkeypatch):
+    from adapters import magento_adapter as module
+
+    _legacy_client(module, monkeypatch, {"items": [], "total_count": 0},
+                   store_configs=[{"code": "other", "name": "Other Store", "base_currency_code": "EUR"}])
+    adapter = module.MagentoAdapter({"store_url": "shop.example", "access_token": "t", "store_view_code": "default"})
+    legacy = await adapter.test_connection()
+    assert legacy["store_name"] == "Other Store" and legacy["currency"] == "EUR"
+    scoped = await adapter.test_connection(strict=True)
+    assert scoped["store_name"] == "shop.example" and scoped["currency"] is None
+
+
 def test_prepare_platform_credentials_parses_magento_blob():
     from routes.universal_product_sync import prepare_platform_credentials
 
@@ -351,3 +427,66 @@ def test_magento_pins_validated_address_without_changing_tls_hostname():
         )
         == "https://[2001:4860:4860::8888]:8443/base/rest/default/V1"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed, expect_reread", [
+    ({"items": [], "total_count": 0}, False),               # nothing changed: parent not re-read
+    ({"items": None, "total_count": 0}, False),             # Magento 2.4.8's actual empty answer
+    ({"items": [{"id": 101}], "total_count": 1}, True),     # its child changed
+    ({"items": [{"id": 5}], "total_count": 5000}, True),    # too many to list: re-read to be safe
+    (None, True),                                            # change query unreadable: re-read
+])
+async def test_scoped_delta_rereads_a_configurable_only_when_it_or_a_child_changed(monkeypatch, changed, expect_reread):
+    from datetime import datetime, timezone
+
+    from adapters import magento_adapter as module
+
+    parent = {**_configurable_parent(), "updated_at": "2026-01-02 10:00:00",
+              "extension_attributes": {**_configurable_parent()["extension_attributes"],
+                                       "configurable_product_links": [101], "website_ids": [1]}}
+    child = {**_configurable_child(), "extension_attributes": {
+        **_configurable_child()["extension_attributes"], "website_ids": [1]}}
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code, self._payload = status_code, payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, **kwargs):
+            params = kwargs.get("params") or {}
+            if url.endswith("/products") and "fields" in params:
+                calls.append("changed_ids")
+                assert params["searchCriteria[filter_groups][0][filters][0][value]"] == "2026-02-01 00:00:00"
+                return FakeResponse(500, None) if changed is None else FakeResponse(200, changed)
+            if url.endswith("/products"):
+                calls.append("list")
+                return FakeResponse(200, {"items": [parent], "total_count": 1})
+            calls.append("children")
+            return FakeResponse(200, [child])
+
+    async def public_target(_url):
+        return "shop.example", "8.8.8.8"
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(module, "_validate_public_https_target", public_target)
+    products, cursor, error = await module.MagentoProductAdapter.fetch_products(
+        store_url="shop.example", access_token="t", merchant_id="m", after_entity_id=0, website_id=1,
+        updated_since=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    assert error is None and cursor is None
+    assert calls[:2] == ["list", "changed_ids"]
+    assert ("children" in calls) is expect_reread
+    assert [p.sku for p in products] == (["TEE"] if expect_reread else [])

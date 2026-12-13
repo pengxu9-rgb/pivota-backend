@@ -1,0 +1,76 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it: production skips
+-- startup migrations (SKIP_HEAVY_STARTUP_INIT) and the suffix keeps the file out of the runner wherever the full
+-- startup runs. It is applied by hand, as a gated one-off with its own go, with scripts/ops/apply_parted_migration.py
+-- (dry run by default; --apply), after its PR is deployed and BEFORE AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED goes on.
+-- Until it is applied a live Shopify link selection refuses (services/payment_orchestration/shopify_link_evidence
+-- reads the table before it selects anything), so the code may ship first.
+--
+-- 318: THE LIVE SHOPIFY LINK EVIDENCE. One row per A2A purchase opened from a live Storefront read of an explicitly
+-- connected store (the product was not in our index): what was read, from which store, and the click it was sold
+-- under. The worker reads it again before token, relay and confirm. US/USD Storefront selections only. No credential,
+-- buyer identity, raw page, address or payment detail is stored. A row goes with its purchase (ON DELETE CASCADE).
+--
+-- ONE PART, ONE TRANSACTION. The table is a new object; its foreign key takes a brief SHARE ROW EXCLUSIVE lock on
+-- public.a2a_rail_purchases, under the 3 s lock_timeout (a timeout rolls the part back; rerun it).
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds: every column (name, type, length, NOT NULL) and the constraint kinds (one primary key, one foreign key,
+-- one unique, four CHECKs). Any other shape (a partial or hand-made table) raises, and the whole part rolls back with
+-- nothing changed. Rerunning it on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/318_a2a_shopify_link_evidence_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.a2a_shopify_link_evidence (
+    purchase_id VARCHAR(40) PRIMARY KEY REFERENCES public.a2a_rail_purchases(id) ON DELETE CASCADE,
+    product_key VARCHAR(255) NOT NULL,
+    store_id VARCHAR(96) NOT NULL,
+    merchant_id VARCHAR(50) NOT NULL,
+    merchant_domain VARCHAR(253) NOT NULL,
+    shop_domain VARCHAR(253) NOT NULL,
+    click_id VARCHAR(64) NOT NULL UNIQUE,
+    product_id VARCHAR(20) NOT NULL,
+    handle VARCHAR(200) NOT NULL,
+    variant_id VARCHAR(20) NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 10),
+    unit_minor BIGINT NOT NULL CHECK (unit_minor > 0),
+    available INTEGER NOT NULL CHECK (available >= quantity),
+    vendor VARCHAR(255) NOT NULL,
+    observed_at BIGINT NOT NULL CHECK (observed_at > 0)
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', ' ORDER BY c.column_name)
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'a2a_shopify_link_evidence';
+    SELECT string_agg(k.contype, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = to_regclass('public.a2a_shopify_link_evidence') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'available integer not null, click_id character varying(64) not null, '
+        || 'handle character varying(200) not null, merchant_domain character varying(253) not null, '
+        || 'merchant_id character varying(50) not null, observed_at bigint not null, '
+        || 'product_id character varying(20) not null, product_key character varying(255) not null, '
+        || 'purchase_id character varying(40) not null, quantity integer not null, '
+        || 'shop_domain character varying(253) not null, store_id character varying(96) not null, '
+        || 'unit_minor bigint not null, variant_id character varying(20) not null, '
+        || 'vendor character varying(255) not null'
+       OR found_constraints IS DISTINCT FROM 'ccccfpu' THEN
+        RAISE EXCEPTION '318 refused: public.a2a_shopify_link_evidence exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;
