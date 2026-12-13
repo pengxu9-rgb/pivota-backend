@@ -298,6 +298,9 @@ VALUES: Dict[Any, Any] = {
     ("payments", "status"): "'succeeded'", ("refund_records", "status"): "'completed'",
     ("refund_retry_queue", "retry_count"): "3", ("refund_retry_queue", "max_retries"): "3",
     ("reviews_invitation_send_jobs", "status"): "'sent'", ("webhook_outbox", "status"): "'completed'",
+    # 321 requires expiry after issue, and no decision time on a pending review.
+    ("saved_card_reviews", "issued_at"): "1", ("saved_card_reviews", "expires_at"): "301",
+    ("saved_card_reviews", "currency"): "'USD'", ("saved_card_reviews", "status"): "'pending'",
     ("shop_login_otps", "consumed_at"): "now()", ("x402_transactions", "status"): "'settled'",
     ("shop_account_links", "status"): "'revoked'", ("shop_account_links", "revoked_at"): "now()",
     ("shop_account_links", "refresh_token_ct"): "NULL", ("shop_account_links", "claimed_sub_hash"): "NULL",
@@ -515,6 +518,24 @@ async def test_without_held_rows_the_scrub_ends_clear_and_is_idempotent(db):
     code, lines = await _run(db, "scrub", "--apply")
     assert code == P.EXIT_OK and "nothing to scrub" in lines
     assert await _snapshot(db) == once
+
+
+@on_one_loop
+async def test_scrub_preserves_saved_card_evidence_even_without_a_held_rail(db):
+    # The review ID is the primary key. Clearing the fixed-width handles or digests
+    # would also break their checks and sever the binding to what the buyer saw.
+    table = "saved_card_reviews"
+    await _fill(db, table)
+    await _fill(db, table, status="'confirmed'", decided_at="2")
+    read = "SELECT * FROM saved_card_reviews ORDER BY review_id"
+    before = await db.fetch(read)
+    assert {row["status"] for row in before} == {"pending", "confirmed"}
+    code, lines = await _run(db, "scrub", "--apply", only=[table])
+    assert code == P.EXIT_STOP, lines
+    _no_values(lines)
+    assert {"saved_card_reviews.review_id", "saved_card_reviews.owner_hash",
+            "saved_card_reviews.card_handle", "saved_card_reviews.facts_digest"} <= _named(lines, "HELD ")
+    assert await db.fetch(read) == before
 
 
 @on_one_loop
