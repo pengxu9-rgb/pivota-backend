@@ -65,6 +65,16 @@ def test_choice_is_the_opaque_handle_even_when_both_cards_have_the_same_digits()
     assert other.network == "Visa" and other.card_handle != facts.card_handle
 
 
+def test_reject_distinct_handles_with_the_same_visible_brand_and_digits():
+    args = snapshot_args()
+    args["rail"]["card_options"] = ledger.card_options_text([
+        dict(id="pm_1", network="Mastercard", last4="4242"),
+        dict(id="pm_2", network="MASTERCARD", last4="4242"),
+    ])
+    with pytest.raises(ValueError):
+        build_snapshot(**args)
+
+
 def test_owner_scoped_parent_projection():
     args = snapshot_args()
     expected = build_snapshot(**args)

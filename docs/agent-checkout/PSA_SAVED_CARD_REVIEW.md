@@ -6,7 +6,7 @@
 
 A signed-in account submitted a decision about a particular saved card and one exact set of checkout facts. This is application evidence. An authenticated request alone cannot establish a human gesture, a passkey assertion or a network mandate. No decision starts a payment, confirms the existing card picker, cancels an underlying order, submits an order, creates an outbox event or authorizes another service to act.
 
-Only US delivery and a single quoted USD item line are supported. The two cards in the test have identical last four digits and different handles. The selected handle determines the card. A link holder, agent API key, text reply or last four digits cannot stand in for the signed-in account.
+Only US delivery and a single quoted USD item line are supported. The two cards in the test have identical last four digits and different handles. The selected handle determines the card. If a second card would show the same brand and digits, the review is refused. A link holder, agent API key, text reply or last four digits cannot stand in for the signed-in account.
 
 ## Isolated contract
 
@@ -37,7 +37,7 @@ For internal analysis, match an existing offer_checkout_bindings row on rail = '
 
 ## Local checks
 
-Use a disposable SQLite database or a dedicated PostgreSQL test database. The fixture creates its own schema on PostgreSQL. The credentials and merchant data are synthetic.
+Use a disposable SQLite database or a dedicated PostgreSQL test database. The fixture creates its own schema on PostgreSQL. The credentials and merchant data are synthetic. The PostgreSQL dialect gate also discovers the database and HTTP tests via test_saved_card_review_postgres.py.
 
 ```sh
 python -m pytest -q tests/test_accounts_saved_card_review.py tests/test_saved_card_reviews_db.py tests/test_saved_card_snapshot.py tests/test_saved_card_review.py

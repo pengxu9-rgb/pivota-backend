@@ -48,7 +48,14 @@ def _card(rail: dict, handle: str, key: str) -> dict:
     ]
     if len(matches) != 1:
         raise ValueError(_UNAVAILABLE)
-    return matches[0]
+    chosen = matches[0]
+    # The HMAC identifies a card to the server. Buyers see only its brand
+    # and digits. Do not ask them to choose between identical labels.
+    if any(other["id"] != chosen["id"] and other["last4"] == chosen["last4"]
+           and (other["network"] or "").lower() == (chosen["network"] or "").lower()
+           for other in options):
+        raise ValueError(_UNAVAILABLE)
+    return chosen
 
 
 def _ship_to(rail: dict) -> str:
