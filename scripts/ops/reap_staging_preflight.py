@@ -453,6 +453,9 @@ _LINKS = (
     Link("partner_agent_merchant_blocks", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "agent_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "acp_checkout_sessions", ("id",), up=False),
     Link("delegate_tokens", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
@@ -1679,6 +1682,7 @@ a2a_rail_held_wait_close_audit: purchase_id from_state from_code from_state_ente
 a2a_rail_manual_resolution_audit: purchase_id from_state from_code from_state_entered_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind provider_reference!f attests_no_authorization attests_no_merchant_order lookup_ran lookup_agreed provider_origin evidence_sha256 recorded_at
 a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at
 a2a_rail_worker_heartbeat: id ticked_at
+a2a_shopify_link_evidence: purchase_id product_key store_id merchant_id merchant_domain shop_domain click_id product_id handle variant_id quantity unit_minor available vendor observed_at
 a9_4_backfill_checkpoint: phase ref_id observed_id previous_value status updated_at
 a9_4_barekey_restore_snapshot: seed_id current_apk restore_apk applied_at captured_at
 acp_checkout_sessions: id merchant_id agent_id platform status buyer=c items=xa fulfillment_address=c quote=x metadata=x currency total_cents order_id completion=x idempotency_key capture_attempt psp_idempotency_key created_at updated_at completed_at expires_at

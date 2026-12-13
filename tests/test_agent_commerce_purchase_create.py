@@ -604,6 +604,202 @@ async def test_an_explicit_a2a_choice_it_cannot_take_is_a_404_never_reap(client,
     await _nothing_written()
 
 
+def _policy_body():
+    request = body(product_url=f"https://{SHOP}/products/gloss", variant_id=VARIANT,
+                   payment_preference={"rail": "a2a", "source": "link_policy"})
+    request.pop("product_key")
+    return request
+
+
+def _link_policy_stubs(monkeypatch):
+    # The product URL cases own the real catalog checks. Here exercise the real routing plan and key.
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+
+    async def resolve(*args, **kwargs):
+        return FACTS["product_key"]
+
+    async def sku(**kwargs):
+        return None
+
+    load = reap_routes._load_cart_link_item
+
+    async def priced_load(*, priced_sku, **kwargs):
+        priced_sku["sku_key"] = "selected"
+        return await load(**kwargs)
+
+    async def check_price(**kwargs):
+        assert kwargs["priced"] == {"sku_key": "selected"}
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", priced_load)
+    monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+
+
+async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(client, stubs, monkeypatch):
+    _link_policy_stubs(monkeypatch)
+    request = _policy_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
+    plan = json.loads(parent["routing_plan"]) if isinstance(parent["routing_plan"], str) else parent["routing_plan"]
+    assert plan["basis"] == "orchestrator_selected_rail" and plan["dropped"] == {"reap": "link_policy"}
+    monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    monkeypatch.setattr(CALLER, "allowed_merchants", [])
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == pid
+    assert len(stubs.clicks) == 1 and len(stubs.catalog) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("disabled,missing", [
+    ("A2A_SHIPPING_CAPTURE_ENABLED", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_GATE", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_WRITE_ENABLED", ("shipping_address",)),
+    ("AGENPAS_INTERNAL_READ_ENABLED", ("email",)),
+    ("AGENT_PURCHASE_LINK_PREPARE_ENABLED", ("email", "shipping_address")),
+])
+async def test_hosted_link_replay_survives_capture_shutdown(client, stubs, monkeypatch, disabled, missing):
+    from tests.test_agenpas_shipping_address import CAPTURE_ENV
+
+    _link_policy_stubs(monkeypatch)
+    for name, value in {
+        **CAPTURE_ENV, "AGENPAS_INTERNAL_READ_ENABLED": "1", "A2A_RAIL_CHECKOUT_STEP_ENABLED": "1",
+        "A2A_RAIL_TOKEN_STEP_ENABLED": "1", "PIVOTA_ENV": "staging",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert unified_routes.shipping_capture.capture_enabled()
+    request = _policy_body()
+    for field in missing:
+        request["buyer"].pop(field)
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    assert pid.startswith("ap_")
+    before = await _every_row()
+    monkeypatch.setenv(disabled, "0")
+
+    async def never(*args, **kwargs):
+        pytest.fail("replay or blocked create reached a fresh admission check")
+
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", never)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", never)
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json() == opened.json()
+    _assert_dark(await client.post(BASE, {**request, "idempotency_key": "fresh"}))
+    changed = await client.post(BASE, {**request, "quantity": 2})
+    assert changed.status_code == 409 and "idempotency_conflict" in changed.text and pid in changed.text
+    for attr, other in (("agent_id", "agent_other"), ("agent_user_ref", "other-buyer")):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(CALLER, attr, other)
+            response = await client.post(BASE, request)
+            _assert_dark(response)
+            assert pid not in response.text
+    assert await _every_row() == before
+    assert len(stubs.clicks) == len(stubs.catalog) == 1 and not stubs.reap
+
+
+async def test_capture_off_replay_is_only_for_tagged_a2a_product_links(client, stubs, monkeypatch):
+    monkeypatch.setenv("A2A_SHIPPING_CAPTURE_ENABLED", "0")
+    request = _policy_body()
+    request["buyer"].pop("shipping_address")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unexpected lookup or rail handoff")
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", unexpected)
+    for preference in (None, {"rail": "a2a"}, {"rail": "a2a", "source": "other"},
+                       {"rail": "reap", "source": "link_policy"}, {"rail": "shop_pay", "source": "link_policy"}):
+        response = await client.post(BASE, {**request, "payment_preference": preference})
+        assert response.status_code == 400 and "invalid_request" in response.text
+    catalog = {**request, "product_key": "pk_1"}
+    catalog.pop("product_url")
+    assert (await client.post(BASE, catalog)).status_code == 400
+
+    async def other_rail(**kwargs):
+        return "rp_" + "a" * 24
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", other_rail)
+    monkeypatch.setattr(reap_routes, "_owner_view", unexpected)
+    _assert_dark(await client.post(BASE, request))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
+async def test_link_policy_refuses_a_woo_seller_before_any_lookup_and_still_replays_the_owner(
+        client, stubs, monkeypatch):
+    # The tagged link lane is Shopify-only. A new tagged attempt at a listed WooCommerce seller is the dark
+    # answer before routing and before any catalog or Shopify read; the owner's same key and body still replay.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+
+    async def resolve(*args, **kwargs):
+        return FACTS["product_key"]
+
+    async def sku(**kwargs):
+        return None
+
+    load = reap_routes._load_cart_link_item
+
+    async def priced_load(*, priced_sku, **kwargs):
+        priced_sku["sku_key"] = "selected"
+        return await load(**kwargs)
+
+    async def check_price(**kwargs):
+        return None
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", priced_load)
+    monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+    request = _policy_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, SHOP)
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("a tagged attempt at a WooCommerce seller reached a lookup")
+
+    for module, name in ((reap_routes, "_resolve_link_for_agent"), (reap_routes, "_resolved_product_key"),
+                         (reap_routes, "_resolve_selected_variant_key"), (reap_routes, "_load_cart_link_item"),
+                         (woo_cart, "load_woo_cart_link_item"), (unified_routes, "_a2a_worker_alive"),
+                         (tierb_eligibility, "is_cart_link_eligible")):
+        monkeypatch.setattr(module, name, forbidden)
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == pid, retry.text
+    request["idempotency_key"] = "tagged-woo-new-attempt"
+    refused = await client.post(BASE, request)
+    assert refused.status_code == 404 and refused.json()["detail"] == {"error": "not_available"}, refused.text
+    assert len(stubs.clicks) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("case", ["dark", "unhealthy", "catalog", "reap", "shop_pay", "country", "currency"])
+async def test_link_policy_can_only_narrow_and_never_falls_back(client, stubs, monkeypatch, case):
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    request = _policy_body()
+    if case == "dark":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    elif case == "unhealthy":
+        await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
+    elif case == "catalog":
+        request.pop("product_url")
+        request["product_key"] = FACTS["product_key"]
+    elif case in ("reap", "shop_pay"):
+        request["payment_preference"]["rail"] = case
+    elif case == "country":
+        request["buyer"]["shipping_address"]["country"] = "CA"
+    else:
+        request["expected_currency"] = "CAD"
+    response = await client.post(BASE, request)
+    assert response.status_code == 404, response.text
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
 async def test_an_explicit_a2a_choice_records_the_buyer_as_the_decider(client):
     pid = (await client.post(BASE, body(payment_preference={"rail": "a2a"}))).json()["purchase_id"]
     parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
@@ -2095,3 +2291,104 @@ async def test_a_pilot_purchase_made_with_the_service_key_is_the_service_agent_s
     assert (await client.get(f"{BASE}/{pid}")).status_code == 200
     CALLER.agent_id = AGENT
     assert (await client.get(f"{BASE}/{pid}")).status_code == 404
+
+
+@pytest.mark.parametrize("rail", [None, "a2a", "reap"])
+@pytest.mark.parametrize("program", ["vic", "mastercard_agent_pay"])
+async def test_magento_prepared_cart_is_never_dispatched_as_a_shopify_link_or_reap_variant(
+    client, stubs, monkeypatch, rail, program
+):
+    from services.payment_orchestration import magento_acceptance
+
+    seen = []
+
+    async def eligibility(scope, **facts):
+        seen.append((scope.program, scope.store_id, facts["market"], facts["currency"]))
+        return {r: magento_acceptance.transport_blocker(r, scope.program) for r in rail_router.RAILS}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    req = body(item_source="magento_guest_cart", magento_checkout={
+        "store_id": "store-test", "store_view_code": "default", "method": "card", "program": program,
+    }, payment_preference={"rail": rail})
+    resp = await client.post(BASE, req)
+    assert resp.status_code == 404
+    assert seen == [(program, "store-test", "US", "USD")]
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
+    await _nothing_written()
+
+
+_MAGENTO_SCOPE = {"store_id": "store-test", "store_view_code": "default", "method": "card", "program": "vic"}
+
+
+async def test_a_magento_cart_key_row_is_keyed_replays_its_body_and_conflicts_on_another_scope(
+    client, stubs, monkeypatch
+):
+    """The Magento checkout scope is folded INTO the keyed fingerprint (routes/agent_commerce_reap._request_hash),
+    so the key row holds an `h2:` value, the same body replays, and another scope under the key is a 409. No rail
+    opens a Magento cart today, so the router is forced to the A2A rail here to land a key row at all."""
+    from services.payment_orchestration import magento_acceptance
+    from services.purchase_request_fingerprint import KEYED_RE
+
+    async def eligibility(scope, **facts):
+        return {}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **_: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail", dropped={"reap": "a2a_preferred"}))
+
+    def magento(**scope):
+        return body(item_source="magento_guest_cart", magento_checkout={**_MAGENTO_SCOPE, **scope})
+
+    first = await client.post(BASE, magento())
+    assert first.status_code == 202, first.text
+    pid = first.json()["purchase_id"]
+    stored = await _stored_request_hash()
+    assert KEYED_RE.fullmatch(stored), stored
+    req = unified_routes.CreatePurchaseRequest.model_validate(magento())
+    expected = reap_routes._request_hash(
+        merchant_domain=SHOP, product_key="pk_1", variant_key=None, quantity=1, email=EMAIL,
+        shipping_address=reap_routes._buyer_address_for_client(req.buyer), return_url=reap_routes._default_return_url(),
+        item_source="magento_guest_cart", expected_unit_price_minor=2820, expected_currency="USD",
+        magento_checkout=_MAGENTO_SCOPE)
+    assert stored == expected.keyed
+
+    again = await client.post(BASE, magento())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid, again.text
+    for changed in (magento(method="other_card"), magento(store_view_code="second"),
+                    magento(program="mastercard_agent_pay"), magento(store_id="store-other")):
+        resp = await client.post(BASE, changed)
+        assert resp.status_code == 409 and "idempotency_conflict" in resp.text, resp.text
+        detail = resp.json().get("detail") or resp.json()
+        assert detail["purchase_id"] == pid
+    # The same key for the same item as a plain cart link is another body too.
+    assert (await client.post(BASE, body())).status_code == 409
+    assert await _stored_request_hash() == stored and await _count("a2a_rail_purchases") == 1
+
+
+def test_a_non_magento_fingerprint_is_byte_for_byte_the_one_before_the_magento_scope(monkeypatch):
+    """Pinned from main's `_request_hash` (before the Magento scope was a fact) under this test key: no
+    stored key row of an existing request changes meaning. The scope is a fact only when present."""
+    from services.purchase_request_fingerprint import KEY_ENV
+
+    monkeypatch.setenv(KEY_ENV, "test-only-purchase-request-hash-key-not-a-secret")
+    address = {"addressLine1": "1 Test St", "country": "US"}
+    cart = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD")
+    assert (cart.keyed, cart.legacy_sha256) == (
+        "h2:2c87a174bcc1119152c1ca54c1889fd17ac8d95e27877066dd39cab50b32a",
+        "f06734dc1eb78f6a63d3f46ab457e747cd6569e16f94fb0d5d305fd354d6d2d0")
+    variant = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key="pk_1::sku_1", quantity=2,
+        email="ada@example.test", shipping_address=address, return_url="https://return.example/done",
+        offer_code="SAVE10")
+    assert (variant.keyed, variant.legacy_sha256) == (
+        "h2:38cce629b4c429522cd7ac3af3fec3889091136d7889ccb04e0065a7f0243",
+        "bc1f70faa64d151a9bd946a07adb2a3a7051c2a04544b3cf872690b6a834e700")
+    assert reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD", magento_checkout=None) == cart

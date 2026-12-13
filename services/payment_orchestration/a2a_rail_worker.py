@@ -253,6 +253,7 @@ import db.partner_agent_merchant_blocks as agent_blocks
 from services.payment_orchestration import a2a_markets
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
+from services.payment_orchestration import shopify_link_evidence as live_link
 from utils.money import ZERO_DECIMAL_CURRENCIES
 
 logger = logging.getLogger(__name__)
@@ -999,6 +1000,8 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     Called right before a send, beside the run condition, never on a read or a reconcile."""
     from services.seller_admission import exclusion_check as sx
 
+    if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
+        return await live_link.worker_seller_cause(s.row)
     if not sx.seller_exclusion_enabled():
         return None
     try:
@@ -2051,6 +2054,7 @@ CHECKOUT_SETUP_UNRECOGNISED = "checkout_setup_unrecognised"
 #: The confirm card showed a total that is unreadable, in another currency or above the ceiling: the
 #: flow was cancelled before the confirm, so nothing was submitted.
 CHECKOUT_CONFIRM_TOTAL_REFUSED = "checkout_confirm_total_refused"
+CHECKOUT_LIVE_PROOF_REFUSED = "checkout_live_proof_refused"
 #: The relay refused before sending anything (no token id, a setup it will not send): nothing went out.
 CHECKOUT_RELAY_REFUSED = "checkout_relay_refused"
 #: A row on the checkout path whose lock is malformed (an order id without a positive ceiling, or the
@@ -2718,7 +2722,7 @@ async def _setup_answer(s: _Step, resolves: Optional[str], setup: Any) -> str:
 
 
 async def _cancel_checkout(s: _Step, fail_code: str) -> str:
-    """Cancel a checkout that must not be confirmed, ONLY in the step that read the bad confirm-card amount
+    """Cancel a checkout that must not be confirmed, ONLY in the step that refused the confirm card or live proof
     (the confirm was never sent). Recorded first (`checkout.confirm#cancel`): a cancel cut or unseen is held,
     never followed by a confirm. Failed with `fail_code` only on a definite cancel."""
     if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_CANCEL_ACTION) is None:
@@ -2754,12 +2758,21 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
+    live = str(s.row.get("product_key") or "").startswith(live_link.PREFIX)
+    if live and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
+                 or s.row.get("last_error_code") != CHECKOUT_CONFIRM_PENDING_CHECK):
+        # Never re-enter a submitted or unresolved checkout. Recovery owns those rows.
+        return "lost"
     if setup_answer_refused(setup, s.row.get("quoted_total_minor"), s.row.get("currency")):
         # A card of the setup's answer we cannot verify against the ceiling (money-like and not exactly a named
         # shape within it: services/payment_orchestration/checkout_amounts; a card too large to read; a value
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
+    if live and await _seller_cause(s) is not None:
+        # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
+        # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     # NOTHING MONEY-LIKE on the card (the provider's measured confirm card has none: merchant, shipping,
     # cardLast4, cardBrand), or exactly a named shape within the ceiling: confirm. This rests on the token having been
     # minted for EXACTLY the ceiling (`amount_cents == quoted_total_minor`, `_start_token`): the provider

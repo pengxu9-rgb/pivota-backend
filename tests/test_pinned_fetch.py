@@ -32,6 +32,9 @@ PUBLIC = "93.184.216.34"
 PUBLIC_2 = "151.101.1.67"
 PUBLIC_V6 = "2606:2800:220:1:248:1893:25c8:1946"
 JWKS = b'{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y"}]}'
+#: Names under Pivota's and AgenPaz's zones that are not sandbox hosts: the prod-reference host rule refuses them in
+#: the sandbox mode; production's mode fetches them. The test certificate names them too.
+PROD_NAMES = ("jwks.pivota.cc", "api.pivota.cc", "id.agenpaz.com")
 
 
 # --- a local TLS server for NAME ------------------------------------------------------------------------------
@@ -157,21 +160,30 @@ class Dns:
 
 @pytest.fixture
 async def net(tmp_path, monkeypatch):
-    ca_path, cert_path, key_path = _cert(tmp_path)
+    ca_path, cert_path, key_path = _cert(tmp_path, names=(NAME,) + PROD_NAMES)
     server = Server()
     await server.start(cert_path, key_path)
     dns = Dns()
     monkeypatch.setattr(socket, "getaddrinfo", dns)
     connected = []
 
+    server.unreachable, server.blackholed, server.connect_timeouts = set(), set(), []
+
     class Redirecting(httpcore.AnyIOBackend):
         async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
             connected.append((host, port))
+            server.connect_timeouts.append(timeout)
+            if host in server.unreachable:
+                raise httpcore.ConnectError("connection refused")
+            if host in server.blackholed:
+                await asyncio.sleep(timeout)
+                raise httpcore.ConnectTimeout("timed out")
             return await super().connect_tcp("127.0.0.1", server.port, timeout=timeout)
 
     monkeypatch.setattr(pf, "_network_backend", Redirecting)
     monkeypatch.setattr(pf, "_ssl_context", lambda: ssl.create_default_context(cafile=str(ca_path)))
     monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", ())
+    monkeypatch.delenv(pf.REFUSED_LB_IP_DIGESTS_ENV, raising=False)
     dns.answers[NAME] = [[PUBLIC]]
     try:
         yield server, dns, connected
@@ -179,9 +191,9 @@ async def net(tmp_path, monkeypatch):
         await server.stop()
 
 
-async def _refused(url=URL):
+async def _refused(url=URL, *, refuse_prod_targets=True, **kwargs):
     with pytest.raises(pf.PinnedFetchRefused) as info:
-        await pf.fetch(url)
+        await pf.fetch(url, refuse_prod_targets=refuse_prod_targets, **kwargs)
     assert str(info.value) == pf.OPAQUE_MESSAGE  # one opaque message, whatever the reason
     return info.value.reason
 
@@ -191,7 +203,7 @@ async def _refused(url=URL):
 
 async def test_a_public_name_is_fetched_from_its_one_resolved_address_with_sni_and_host(net):
     server, dns, connected = net
-    assert await pf.fetch(URL) == JWKS
+    assert await pf.fetch(URL, refuse_prod_targets=True) == JWKS
     assert dns.calls == [NAME]  # resolved once
     assert connected == [(PUBLIC, 443)]  # by number, the address that was checked
     assert server.sni == [NAME]
@@ -204,26 +216,26 @@ async def test_a_public_name_is_fetched_from_its_one_resolved_address_with_sni_a
 
 async def test_a_query_string_is_kept(net):
     server, _, _ = net
-    await pf.fetch(URL + "?v=2")
+    await pf.fetch(URL + "?v=2", refuse_prod_targets=True)
     assert server.requests[0]["line"] == "GET /.well-known/jwks.json?v=2 HTTP/1.1"
 
 
 async def test_a_public_ipv6_answer_is_connected_by_number(net):
     _, dns, connected = net
     dns.answers[NAME] = [[PUBLIC_V6]]
-    assert await pf.fetch(URL) == JWKS
+    assert await pf.fetch(URL, refuse_prod_targets=True) == JWKS
     assert connected == [(PUBLIC_V6, 443)]
 
 
 async def test_explicit_port_443_is_the_same_url(net):
-    assert await pf.fetch("https://%s:443/.well-known/jwks.json" % NAME) == JWKS
+    assert await pf.fetch("https://%s:443/.well-known/jwks.json" % NAME, refuse_prod_targets=True) == JWKS
 
 
 async def test_a_rebinding_answer_cannot_move_the_connection(net):
     """First lookup public, second private: the fetch must still connect to the first (it never looks again)."""
     _, dns, connected = net
     dns.answers[NAME] = [[PUBLIC], ["127.0.0.1"]]
-    assert await pf.fetch(URL) == JWKS
+    assert await pf.fetch(URL, refuse_prod_targets=True) == JWKS
     assert dns.calls == [NAME]
     assert connected == [(PUBLIC, 443)]
 
@@ -232,7 +244,7 @@ async def test_the_certificate_is_checked_against_the_name(net, tmp_path):
     """The server's certificate names jwks.example.com only; another name pointing at it is refused at TLS."""
     _, dns, connected = net
     dns.answers["other.example.com"] = [[PUBLIC]]
-    assert await _refused("https://other.example.com/jwks.json") == "error"
+    assert await _refused("https://other.example.com/jwks.json") == "connect_failed"
     assert connected == [(PUBLIC, 443)]
 
 
@@ -353,7 +365,7 @@ async def test_an_address_on_the_refused_list_is_refused_by_its_digest(net, monk
     assert await _refused() == "refused_lb_address"
     assert connected == []
     dns.answers[NAME] = [[PUBLIC]]  # an address not on the list still fetches with the list in force
-    assert await pf.fetch(URL) == JWKS
+    assert await pf.fetch(URL, refuse_prod_targets=True) == JWKS
 
 
 def test_the_digest_is_salted_scrypt_of_the_canonical_address():
@@ -390,7 +402,7 @@ async def test_a_body_of_64_kib_is_read_and_one_byte_more_is_refused(net, mode):
     server, _, _ = net
     server.mode = mode
     server.body = b"x" * pf.MAX_BODY_BYTES
-    assert await pf.fetch(URL) == server.body
+    assert await pf.fetch(URL, refuse_prod_targets=True) == server.body
     server.body = b"x" * (pf.MAX_BODY_BYTES + 1)
     assert await _refused() == "too_large"
     assert pf.MAX_BODY_BYTES == 64 * 1024
@@ -434,3 +446,288 @@ async def test_the_deadline_also_bounds_a_hung_resolver(net, monkeypatch):
 
 def test_the_shipped_deadline_is_five_seconds():
     assert pf.DEADLINE_SECONDS == 5.0
+
+
+
+# --- the two modes: refuse_prod_targets -----------------------------------------------------------------------
+
+
+async def test_the_mode_is_a_required_boolean(net):
+    _, dns, connected = net
+    with pytest.raises(TypeError):
+        await pf.fetch(URL)  # no default: every caller says which mode it wants
+    for bad in (None, 1, "true", "false"):
+        with pytest.raises(TypeError):
+            await pf.fetch(URL, refuse_prod_targets=bad)
+        with pytest.raises(TypeError):
+            pf.check_url(URL, refuse_prod_targets=bad)
+    assert dns.calls == [] and connected == []
+
+
+@pytest.mark.parametrize("host", PROD_NAMES)
+async def test_production_mode_fetches_a_pivota_or_agenpaz_host_the_sandbox_mode_refuses(net, host):
+    """A registered issuer may serve its JWKS from a Pivota or AgenPaz host: production fetches it (pinned, every
+    address rule in force); the sandbox refuses the same URL by name, before any lookup."""
+    server, dns, connected = net
+    url = "https://%s/.well-known/jwks.json" % host
+    dns.answers[host] = [[PUBLIC]]
+    assert await _refused(url, refuse_prod_targets=True) == "prod_reference"
+    assert dns.calls == [] and connected == []
+    assert await pf.fetch(url, refuse_prod_targets=False) == JWKS
+    assert dns.calls == [host] and connected == [(PUBLIC, 443)]
+    assert server.sni == [host]
+    assert ("User-Agent", "pivota-jwks-fetch/1") in server.requests[0]["headers"]
+
+
+async def test_the_sandbox_mode_names_itself_in_the_user_agent(net):
+    server, _, _ = net
+    await pf.fetch(URL, refuse_prod_targets=True)
+    assert ("User-Agent", "pivota-sandbox-provision/1") in server.requests[0]["headers"]
+
+
+@pytest.mark.parametrize("url,reason", [
+    ("http://%s/jwks.json" % NAME, "not_https"),
+    ("https://%s:8443/jwks.json" % NAME, "port"),
+    ("https://user@%s/jwks.json" % NAME, "userinfo"),
+    ("https://93.184.216.34/jwks.json", "ip_literal"),
+    ("https://localhost/jwks.json", "bad_host"),
+    ("https://metadata.google.internal/jwks.json", "local_host"),
+    ("https://jwks.example.com\\@evil.example/", "bad_url"),
+])
+async def test_production_mode_keeps_every_name_rule_but_the_prod_one(net, url, reason):
+    _, dns, connected = net
+    assert await _refused(url, refuse_prod_targets=False) == reason
+    assert dns.calls == [] and connected == []
+
+
+@pytest.mark.parametrize("answer,reason", [
+    (["10.0.0.5"], "not_global"),
+    (["100.64.1.1"], "not_global"),
+    (["169.254.169.254"], "not_global"),
+    (["127.0.0.1"], "not_global"),
+    (["fd00::1"], "not_global"),
+    (["::ffff:10.0.0.1"], "embedded_v4"),
+    (["2002:a00:1::1"], "embedded_v4"),
+    (["64:ff9b::a00:1"], "embedded_v4"),
+    ([PUBLIC, "192.168.1.10"], "not_global"),
+])
+async def test_production_mode_keeps_every_address_rule(net, answer, reason):
+    """The rebinding case production exists for: a registered name whose DNS now answers an internal address."""
+    _, dns, connected = net
+    dns.answers[NAME] = [answer]
+    assert await _refused(refuse_prod_targets=False) == reason
+    assert connected == []
+
+
+async def test_production_mode_never_resolves_twice(net):
+    _, dns, connected = net
+    dns.answers[NAME] = [[PUBLIC], ["169.254.169.254"]]
+    assert await pf.fetch(URL, refuse_prod_targets=False) == JWKS
+    assert dns.calls == [NAME] and connected == [(PUBLIC, 443)]
+
+
+async def test_the_digest_list_binds_the_sandbox_mode_only(net, monkeypatch):
+    """Production's own load balancer is a public address production may reach (a first-party issuer's JWKS);
+    the digest list exists to keep the SANDBOX away from it."""
+    _, dns, connected = net
+    monkeypatch.setenv(pf.REFUSED_LB_IP_DIGESTS_ENV, pf.lb_ip_digest(PUBLIC))
+    assert await _refused(refuse_prod_targets=True) == "refused_lb_address"
+    assert connected == []
+    assert await pf.fetch(URL, refuse_prod_targets=False) == JWKS
+
+
+async def test_a_malformed_digest_setting_refuses_every_sandbox_fetch_and_no_production_one(net, monkeypatch):
+    _, dns, connected = net
+    monkeypatch.setenv(pf.REFUSED_LB_IP_DIGESTS_ENV, "not-a-digest")
+    assert await _refused(refuse_prod_targets=True) == "digest_setting"
+    assert dns.calls == [] and connected == []
+    assert await pf.fetch(URL, refuse_prod_targets=False) == JWKS
+
+
+# --- the refused digests from the env -------------------------------------------------------------------------
+
+
+D1 = pf.lb_ip_digest("192.0.2.1")
+D2 = pf.lb_ip_digest("2001:db8::7")
+
+
+def test_the_env_digests_merge_with_the_in_code_list(monkeypatch):
+    monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", (D1,))
+    assert pf.refused_lb_ip_digests({}) == frozenset({D1})
+    assert pf.refused_lb_ip_digests({pf.REFUSED_LB_IP_DIGESTS_ENV: " %s ,\n%s, " % (D2, D1)}) == frozenset({D1, D2})
+    monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", ())
+    assert pf.refused_lb_ip_digests({pf.REFUSED_LB_IP_DIGESTS_ENV: ""}) == frozenset()
+    assert pf.refused_lb_ip_digests({pf.REFUSED_LB_IP_DIGESTS_ENV: " , ,"}) == frozenset()
+    assert pf.REFUSED_LB_IP_DIGESTS_ENV == "SANDBOX_REFUSED_LB_IP_DIGESTS"
+
+
+def test_the_env_digests_are_read_from_the_process_env_by_default(monkeypatch):
+    monkeypatch.setattr(pf, "REFUSED_LB_IP_DIGESTS", ())
+    monkeypatch.setenv(pf.REFUSED_LB_IP_DIGESTS_ENV, D2)
+    assert pf.refused_lb_ip_digests() == frozenset({D2})
+
+
+@pytest.mark.parametrize("bad", [
+    D1.upper(), D1[:-1], D1 + "0", "g" + D1[1:], "192.0.2.1", "2001:db8::7", D1[:32] + " " + D1[32:],
+])
+def test_each_malformed_digest_is_refused_by_position_never_by_value(bad):
+    with pytest.raises(ValueError) as info:
+        pf.refused_lb_ip_digests({pf.REFUSED_LB_IP_DIGESTS_ENV: "%s,%s" % (D1, bad)})
+    message = str(info.value)
+    assert "SANDBOX_REFUSED_LB_IP_DIGESTS entry 2 " in message
+    assert bad not in message and D1 not in message
+
+
+def test_the_digest_is_cached_and_still_canonical():
+    pf._digest_of_canonical.cache_clear()
+    first = pf.lb_ip_digest("2001:0db8:0000:0000:0000:0000:0000:0007")
+    assert pf.lb_ip_digest("2001:db8::7") == first == D2
+    assert pf._digest_of_canonical.cache_info().hits >= 1
+    with pytest.raises(ValueError):
+        pf.lb_ip_digest("not-an-address")
+
+
+# --- the digest command ---------------------------------------------------------------------------------------
+
+
+def _run_main(argv, stdin_text=""):
+    import io
+
+    out, err = io.StringIO(), io.StringIO()
+    code = pf.main(argv, stdin=io.StringIO(stdin_text), stdout=out, stderr=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_the_digest_command_prints_one_digest_per_address_in_order():
+    code, out, err = _run_main(["digest", "2001:0db8::0007", "192.0.2.1"])
+    assert code == 0
+    assert out.splitlines() == [D2, D1]
+    assert "192.0.2.1" not in err + out and "2001:db8" not in err + out
+
+
+def test_the_digest_command_reads_stdin_when_no_address_is_given():
+    code, out, _ = _run_main(["digest"], "# the prod LB\n192.0.2.1, 2001:db8::7\n\n  # staging\n")
+    assert code == 0 and out.splitlines() == [D1, D2]
+
+
+def test_the_digest_command_notes_a_non_public_address_but_still_digests_it():
+    code, out, err = _run_main(["digest", "192.0.2.1"])
+    assert code == 0 and out.splitlines() == [D1]
+    assert "item 1 is not a public address" in err
+
+
+def test_a_public_address_gets_no_note():
+    code, out, err = _run_main(["digest", PUBLIC])
+    assert code == 0 and out.splitlines() == [pf.lb_ip_digest(PUBLIC)] and err == ""
+
+
+@pytest.mark.parametrize("argv,stdin_text", [
+    ([], ""), (["hash", "192.0.2.1"], ""), (["digest"], ""), (["digest"], "# only a comment\n"),
+    (["digest", "192.0.2.1", "example.com"], ""), (["digest", "192.0.2.300"], ""),
+])
+def test_the_digest_command_refuses_bad_input_without_echoing_it(argv, stdin_text):
+    code, out, err = _run_main(argv, stdin_text)
+    assert code == 2 and out == ""
+    assert "example.com" not in err and "192.0.2.300" not in err
+
+
+def test_the_digest_command_names_the_bad_item_by_position():
+    code, _, err = _run_main(["digest", "192.0.2.1", "example.com"])
+    assert code == 2 and "item 2 is not an IP address" in err
+
+
+def test_the_digest_command_runs_as_a_module():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(pf.__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.endswith(("_PROXY", "_proxy"))}
+    env["PYTHONPATH"] = str(repo)
+    out = subprocess.run([sys.executable, "-m", "services.pinned_fetch", "digest", "198.51.100.7"], cwd=str(repo),
+                         env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.splitlines() == [pf.lb_ip_digest("198.51.100.7")]
+
+
+# --- connect: the next checked address, only on a connect failure ---------------------------------------------
+
+
+async def test_a_refused_connect_moves_on_to_the_next_checked_address(net):
+    server, dns, connected = net
+    dns.answers[NAME] = [[PUBLIC, PUBLIC_2]]
+    server.unreachable.add(PUBLIC)
+    assert await pf.fetch(URL, refuse_prod_targets=False) == JWKS
+    assert connected == [(PUBLIC, 443), (PUBLIC_2, 443)]
+    assert dns.calls == [NAME] and len(server.requests) == 1
+
+
+async def test_a_blackholed_address_gets_the_attempt_cap_not_the_whole_deadline(net, monkeypatch):
+    server, dns, connected = net
+    monkeypatch.setattr(pf, "CONNECT_ATTEMPT_SECONDS", 0.2)
+    dns.answers[NAME] = [[PUBLIC, PUBLIC_2]]
+    server.blackholed.add(PUBLIC)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    assert await pf.fetch(URL, refuse_prod_targets=False, deadline=3.0) == JWKS
+    assert loop.time() - started < 2.0
+    assert connected == [(PUBLIC, 443), (PUBLIC_2, 443)]
+    first, last = server.connect_timeouts
+    assert first == pytest.approx(0.2) and 2.0 < last <= 3.0  # the last attempt gets what is left
+
+
+async def test_when_no_checked_address_connects_the_fetch_is_refused(net):
+    server, dns, connected = net
+    dns.answers[NAME] = [[PUBLIC, PUBLIC_2]]
+    server.unreachable.update({PUBLIC, PUBLIC_2})
+    assert await _refused(refuse_prod_targets=False) == "connect_failed"
+    assert connected == [(PUBLIC, 443), (PUBLIC_2, 443)]
+
+
+async def test_a_failure_after_connecting_does_not_try_another_address(net):
+    server, dns, connected = net
+    dns.answers[NAME] = [[PUBLIC, PUBLIC_2]]
+    server.mode = "redirect"
+    assert await _refused(refuse_prod_targets=False) == "status"
+    assert connected == [(PUBLIC, 443)] and len(server.requests) == 1
+
+
+# --- the caller's deadline and body cap -----------------------------------------------------------------------
+
+
+async def test_the_callers_deadline_bounds_the_whole_fetch(net):
+    server, _, _ = net
+    server.mode = "slow"
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    assert await _refused(refuse_prod_targets=False, deadline=0.6) == "deadline"
+    assert loop.time() - started < 2.0
+
+
+async def test_the_callers_body_cap_replaces_the_default(net):
+    server, _, _ = net
+    server.body = b"x" * (pf.MAX_BODY_BYTES + 1)
+    assert await pf.fetch(URL, refuse_prod_targets=False, max_bytes=pf.MAX_BODY_BYTES + 1) == server.body
+    assert await _refused(refuse_prod_targets=False, max_bytes=pf.MAX_BODY_BYTES) == "too_large"
+    server.body = b"x" * 11
+    assert await _refused(refuse_prod_targets=False, max_bytes=10) == "too_large"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"deadline": 0}, {"deadline": -1}, {"deadline": pf.MAX_DEADLINE_SECONDS + 0.001}, {"deadline": float("nan")},
+    {"deadline": float("inf")}, {"deadline": True}, {"deadline": "5"},
+    {"max_bytes": 0}, {"max_bytes": pf.MAX_BODY_BYTES_LIMIT + 1}, {"max_bytes": 1.5}, {"max_bytes": True},
+])
+async def test_a_bad_deadline_or_cap_is_the_callers_bug_and_raises_before_any_io(net, kwargs):
+    _, dns, connected = net
+    with pytest.raises(ValueError):
+        await pf.fetch(URL, refuse_prod_targets=False, **kwargs)
+    assert dns.calls == [] and connected == []
+
+
+async def test_the_limits_at_their_edges_are_accepted(net):
+    assert await pf.fetch(URL, refuse_prod_targets=False, deadline=pf.MAX_DEADLINE_SECONDS,
+                          max_bytes=pf.MAX_BODY_BYTES_LIMIT) == JWKS
+    assert pf.MAX_DEADLINE_SECONDS == 30.0 and pf.MAX_BODY_BYTES_LIMIT == 1024 * 1024
+    assert pf.CONNECT_ATTEMPT_SECONDS == 2.0
