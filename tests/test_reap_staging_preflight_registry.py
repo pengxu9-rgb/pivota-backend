@@ -371,6 +371,8 @@ return_records.items_json=xa return_records.raw_payload=x
 review_group_membership.evidence=x
 reviews_invitation_send_jobs.last_error=x
 reviews_invitation_shortlinks.code=l reviews_invitation_shortlinks.invitation_token=l
+saved_card_reviews.card_handle=k saved_card_reviews.facts_digest=f saved_card_reviews.offer_digest=f saved_card_reviews.owner_hash=f
+saved_card_reviews.rail_purchase_id=f saved_card_reviews.review_id=f saved_card_reviews.session_hash=f
 seller_feedback.order_ref=f seller_feedback.dims_json=x seller_feedback.body=x
 service_booking_notifications_outbox.payload=x service_booking_notifications_outbox.last_error=x
 service_booking_notifications_outbox.metadata=x
@@ -1360,6 +1362,9 @@ _BELONGING = [
     ("partner_agent_merchant_blocks", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
     ("a2a_shopify_link_evidence", {"purchase_id": "p1"}, "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
     ("a2a_shopify_link_evidence", {"purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
+    ("saved_card_reviews", {"rail_purchase_id": "p1"}, "a2a_rail_purchases", {"id": "p1", "state": "paying"}),
+    ("saved_card_reviews", {"rail_purchase_id": "p1"}, "reap_agentic_purchases", {"id": "p1", "state": "processing"}),
+    ("saved_card_reviews", {"rail_purchase_id": "p1"}, "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
     ("ucp_order_webhook_deliveries", {"status": "pending", "checkout_id": "c1"},
      "ucp_checkout_sessions", {"id": "c1", "status": "in_progress"}),
 ]
