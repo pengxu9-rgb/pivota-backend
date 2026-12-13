@@ -5733,3 +5733,29 @@ async def test_seller_a_checkout_being_placed_is_never_re_checked(seller_check):
     rail = Rail().on("checkout.await#poll", _checkout_await())
     await _step(rail, pid)
     assert len(seller_check["calls"]) == before
+
+
+@pytest.mark.parametrize("missed", [0, 1, 2])
+async def test_offer_observation_counts_only_actual_confirms(monkeypatch, missed):
+    seen = []
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+
+    async def observe(db, rail, purchase, fact, at, amount, currency):
+        seen.append((purchase, fact, at, amount, currency))
+
+    monkeypatch.setattr(worker.offer_payments, "_insert", observe)
+    pid = await _approving()
+    rail = _approved(Rail(), confirm_answer=_checkout_result(total="$50.00"))
+    _failing_confirm_tokens(monkeypatch, missed)
+    result = await _step(rail, pid)
+    sent = [r for r in seen if r[1] == "dispatched"]
+    assert len(sent) == rail.actions().count("checkout.confirm#confirm") == int(missed < 2)
+    if missed == 2:
+        assert result == "checkout_confirm_not_sent"
+        assert all(r[1] == "held" for r in seen)
+    else:
+        assert result == "completed"
+        assert sorted(r[1] for r in seen) == ["dispatched", "rail_completed"]
+        completed = next(r for r in seen if r[1] == "rail_completed")
+        assert sent[0][0] == completed[0] == pid and sent[0][2] <= completed[2]
+        assert completed[3:] == (5000, "USD")
