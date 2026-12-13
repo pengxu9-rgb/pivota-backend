@@ -69,6 +69,7 @@ INVENTORY = {
     ('openapi_config.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/accounts_orders_api.py', 'gateway.pivota.cc'): (SANDBOX_REFUSED, 'Aurora exchange: 404 in the sandbox before any call (SF1)'),
     ('routes/accounts_orders_api.py', 'pivota.ai'): (DISPLAY, 'a sender/support address or link in an email; the guard refuses every email-provider key'),
+    ('routes/accounts_saved_card_review.py', 'agent.pivota.cc'): (DISPLAY, 'exact inbound browser Origin check for the unmounted buyer review, never fetched'),
     ('routes/admin_amazon_oauth.py', 'api.pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/after_sales_cases.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),
     ('routes/agent_account.py', 'pivota.cc'): (DISPLAY, 'a link, label or text handed to a person or a client, never fetched by the server'),

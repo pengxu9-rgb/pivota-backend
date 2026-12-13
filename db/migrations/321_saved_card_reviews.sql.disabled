@@ -1,0 +1,48 @@
+-- HAND-APPLIED ONLY. This file is outside the boot runner. Use the gated
+-- scripts/ops/apply_parted_migration.py workflow only after separate approval.
+-- No execution or payment permission is granted by a review. The opaque card
+-- handle is scoped to one purchase. Neither card details nor contact data belong here.
+-- Reversal: down/321_saved_card_reviews_down.sql (empty table only).
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.saved_card_reviews (
+    review_id VARCHAR(36) PRIMARY KEY NOT NULL,
+    purchase_id VARCHAR(64) NOT NULL UNIQUE,
+    rail_purchase_id VARCHAR(40) NOT NULL UNIQUE,
+    agent_id VARCHAR(128) NOT NULL,
+    owner_hash VARCHAR(64) NOT NULL CHECK (length(owner_hash) = 64),
+    session_hash VARCHAR(64) NOT NULL CHECK (length(session_hash) = 64),
+    card_handle VARCHAR(24) NOT NULL CHECK (length(card_handle) = 24),
+    facts_digest VARCHAR(64) NOT NULL CHECK (length(facts_digest) = 64),
+    offer_digest VARCHAR(64) NOT NULL CHECK (length(offer_digest) = 64),
+    currency VARCHAR(3) NOT NULL CHECK (currency = 'USD'),
+    total_minor BIGINT NOT NULL CHECK (total_minor BETWEEN 1 AND 9007199254740991),
+    terms_version VARCHAR(32) NOT NULL,
+    privacy_version VARCHAR(32) NOT NULL,
+    issued_at BIGINT NOT NULL CHECK (issued_at > 0),
+    expires_at BIGINT NOT NULL CHECK (expires_at > issued_at),
+    status VARCHAR(16) NOT NULL CHECK (status IN ('pending', 'confirmed', 'cancelled', 'invalidated', 'expired')),
+    decided_at BIGINT,
+    CHECK ((status = 'pending') = (decided_at IS NULL)),
+    CHECK (decided_at IS NULL OR decided_at >= issued_at),
+    CHECK (status <> 'confirmed' OR decided_at < expires_at),
+    CHECK (status <> 'expired' OR decided_at >= expires_at)
+);
+
+-- Refuse an older or partial table missing either uniqueness guarantee.
+DO $shape$
+BEGIN
+    IF (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.saved_card_reviews'::regclass
+           AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (review_id)', 'UNIQUE (purchase_id)', 'UNIQUE (rail_purchase_id)'
+           )) <> 3 THEN
+        RAISE EXCEPTION '321 refused: saved_card_reviews needs unique review, purchase and rail purchase identifiers';
+    END IF;
+END
+$shape$;
