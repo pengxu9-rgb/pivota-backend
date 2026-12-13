@@ -1470,13 +1470,15 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "316_shop_pay_rail_ledger.sql.disabled" in names
     # 317 widens the consent table's rail and step CHECKs for the Shop Pay sign-in (ADR-036), parted like 316.
     assert "317_agent_purchase_consents_shop_pay.sql.disabled" in names
+    # 318 is the live Shopify link evidence, applied before AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED: one part.
+    assert "318_a2a_shopify_link_evidence.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",
                     "017_agent_payout_comprehensive"):
         assert (REPO_ROOT / "db" / "migrations" / f"{retired}.sql.disabled").exists(), retired
         assert f"{retired}.sql.disabled" not in names, retired
-    assert sum(n.endswith(".sql.disabled") for n in names) == 11
+    assert sum(n.endswith(".sql.disabled") for n in names) == 12
     # Every active file is in, in version order, with 260 placed by its number.
     active = [Path(p).name for p in list_migration_files(str(REPO_ROOT))]
     assert set(active) <= set(names)

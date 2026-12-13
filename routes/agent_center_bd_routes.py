@@ -43,7 +43,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, validator
 
-from db.merchant_audit_runs import fetch_audit_run_by_id, recent_runs_for_merchant
+from db.merchant_audit_runs import COMPLETED_RUN_STATUSES, fetch_audit_run_by_id, recent_runs_for_merchant
 from services.agent_center_bd_report_service import (
     build_structured_report,
     run_bd_probes,
@@ -1383,3 +1383,240 @@ async def bd_list_executor_runs(
         "count": len(rows),
         "runs": rows,
     }
+
+
+# ---------------------------------------------------------------------------
+# Staff list of audit runs (employee portal Merchants > AEO/GEO audits).
+#
+# merchant_audit_runs holds every audit: a merchant's own (merchant_id = its id), a BD cold-start audit (a synthetic
+# `prospect_<hex12>` id, see _prospect_merchant_id) and a public-funnel run (no owner; its domain in
+# partial_result_jsonb.funnel.domain). GET /api/audits lists only the signed-in MERCHANT's runs; staff had no list.
+# These two reads are staff-only and read nothing else: the list carries status and the three scores, never the
+# report; one run's report is read alone.
+# ---------------------------------------------------------------------------
+
+AUDIT_RUNS_MAX_LIMIT = 100
+#: state -> the statuses it covers. "ready" includes the pre-stage-era status 'completed'.
+_AUDIT_RUN_STATES = {"running": ("running",), "ready": tuple(COMPLETED_RUN_STATUSES), "failed": ("failed",)}
+_AUDIT_RUN_KINDS = ("prospect", "merchant", "funnel")
+
+#: Where a report keeps its name, domain, verdict and competitors. A BD brand report has them at the top (verdict under
+#: aggregate); a per-SKU report (the worker's mode) has the verdict and its explanation at the top, and no aggregate
+#: or competitors; a URL-wedge run nests the brand report under brand_report.
+_R = "r.report_jsonb"
+_AUDIT_RUN_COLUMNS = f"""
+    CAST(r.run_id AS TEXT) AS run_id, r.merchant_id, r.subject_type, r.status, r.stage, r.requested_at, r.completed_at,
+    r.visibility_score_avg, r.attribution_score_avg, r.category_visibility_score_avg,
+    COALESCE(cardinality(r.product_keys), 0) AS products, r.product_keys[1] AS first_product_key,
+    {_R} IS NOT NULL AS has_report,
+    COALESCE({_R} ->> 'merchant_name', {_R} -> 'brand_report' ->> 'merchant_name') AS report_name,
+    COALESCE({_R} ->> 'merchant_domain', {_R} -> 'brand_report' ->> 'merchant_domain') AS report_domain,
+    COALESCE({_R} ->> 'brand_verdict_label', {_R} -> 'aggregate' ->> 'brand_verdict_label',
+             {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_label') AS verdict,
+    r.partial_result_jsonb -> 'funnel' ->> 'domain' AS funnel_domain,
+    COALESCE(r.error_message = 'upstream_mock_fallback', FALSE) AS mock_refused"""
+
+# Keys first: the filter, order and limit run on the bare rows (no report is read), then only the page's rows are
+# joined back for their columns. Reading report_jsonb in the same pass detoasted every row's report before the sort.
+_AUDIT_RUNS_SQL = f"""
+SELECT {_AUDIT_RUN_COLUMNS}
+FROM (
+    SELECT m.run_id
+    FROM merchant_audit_runs m
+    WHERE (CAST(:statuses AS TEXT[]) IS NULL OR m.status = ANY(CAST(:statuses AS TEXT[])))
+      AND (CAST(:kind AS TEXT) IS NULL
+           OR (CAST(:kind AS TEXT) = 'prospect' AND left(m.merchant_id, 9) = 'prospect_')
+           OR (CAST(:kind AS TEXT) = 'funnel' AND m.merchant_id IS NULL)
+           OR (CAST(:kind AS TEXT) = 'merchant' AND m.merchant_id IS NOT NULL AND left(m.merchant_id, 9) <> 'prospect_'))
+      AND (CAST(:merchant_id AS TEXT) IS NULL OR m.merchant_id = CAST(:merchant_id AS TEXT))
+      AND (m.requested_at, m.run_id) < (CAST(:before_at AS TIMESTAMPTZ), CAST(:before_id AS UUID))
+    ORDER BY m.requested_at DESC, m.run_id DESC
+    LIMIT :limit
+) k
+JOIN merchant_audit_runs r ON r.run_id = k.run_id
+ORDER BY r.requested_at DESC, r.run_id DESC
+"""
+
+#: One run, and only the parts of its report the page shows (a report can run to megabytes).
+_AUDIT_RUN_SQL = f"""
+SELECT {_AUDIT_RUN_COLUMNS},
+    COALESCE({_R} ->> 'brand_verdict_explanation', {_R} -> 'aggregate' ->> 'brand_verdict_explanation',
+             {_R} -> 'brand_report' -> 'aggregate' ->> 'brand_verdict_explanation') AS verdict_explanation,
+    COALESCE({_R} -> 'cross_product_competitors', {_R} -> 'brand_report' -> 'cross_product_competitors') AS competitors
+FROM merchant_audit_runs r
+WHERE r.run_id = CAST(:run_id AS UUID)
+"""
+
+AUDIT_RUN_MAX_COMPETITORS = 15
+
+_MAX_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+
+def _require_staff(current_user: Dict[str, Any]) -> None:
+    if current_user.get("role") not in EMPLOYEE_STAFF_ROLES:
+        raise HTTPException(status_code=403, detail="Staff only.")
+
+
+def _audit_run_kind(merchant_id: Optional[str]) -> str:
+    if merchant_id is None:
+        return "funnel"
+    return "prospect" if merchant_id.startswith("prospect_") else "merchant"
+
+
+def _audit_run_state(status_value: Optional[str]) -> str:
+    for state, statuses in _AUDIT_RUN_STATES.items():
+        if status_value in statuses:
+            return state
+    return str(status_value or "unknown")
+
+
+def _host_of(value: Any) -> Optional[str]:
+    from urllib.parse import urlsplit
+
+    if not isinstance(value, str) or "://" not in value:
+        return None
+    host = (urlsplit(value).hostname or "").strip(".").lower()
+    while host.startswith("www."):
+        host = host[4:]
+    return host or None
+
+
+def _audit_run_item(row: Any) -> Dict[str, Any]:
+    from db.merchant_audit_runs import funnel_domain_of
+
+    r = dict(row)
+    kind = _audit_run_kind(r.get("merchant_id"))
+    domain = r.get("report_domain")
+    if not domain and kind == "funnel":
+        # Re-normalized on read, as the claim gate reads it.
+        domain = funnel_domain_of({"partial_result_jsonb": {"funnel": {"domain": r.get("funnel_domain")}}})
+    if not domain and kind == "prospect":
+        # A cold-start run's product keys are the product pages it found (the report holds the domain only once done).
+        domain = _host_of(r.get("first_product_key"))
+
+    def iso(value: Any) -> Optional[str]:
+        return value.isoformat() if value is not None else None
+
+    return {
+        "run_id": r["run_id"],
+        "kind": kind,
+        # Only a real merchant's id: a prospect id is a hash of its domain, and a funnel run has none.
+        "merchant_id": r.get("merchant_id") if kind == "merchant" else None,
+        "name": r.get("report_name"),
+        "domain": domain,
+        "subject_type": r.get("subject_type"),
+        "state": _audit_run_state(r.get("status")),
+        "stage": r.get("stage"),
+        "requested_at": iso(r.get("requested_at")),
+        "completed_at": iso(r.get("completed_at")),
+        "scores": {
+            "visibility": r.get("visibility_score_avg"),
+            "attribution": r.get("attribution_score_avg"),
+            "category_visibility": r.get("category_visibility_score_avg"),
+        },
+        "products": int(r.get("products") or 0),
+        "verdict": r.get("verdict"),
+        "mock_refused": bool(r.get("mock_refused")),
+        "has_report": bool(r.get("has_report")),
+    }
+
+
+def _audit_runs_cursor(raw: Optional[str]):
+    from datetime import datetime, timezone
+
+    if raw is None:
+        return datetime(9999, 12, 31, tzinfo=timezone.utc), _MAX_UUID
+    at, sep, run_id = raw.partition("|")
+    try:
+        if not sep:
+            raise ValueError
+        moment = datetime.fromisoformat(at)
+        if moment.tzinfo is None:
+            raise ValueError
+        # In UTC, so an offset at the ends of the calendar (0001-01-01T00:00+14:00) is refused here, not by asyncpg.
+        return moment.astimezone(timezone.utc), str(UUID(run_id))
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="cursor_invalid")
+
+
+@router.get("/audit-runs")
+async def list_audit_runs_for_staff(
+    state: Optional[str] = None,
+    kind: Optional[str] = None,
+    merchant_id: Optional[str] = None,
+    cursor: Optional[str] = None,
+    limit: int = 50,
+    current_user: Dict[str, Any] = Depends(get_current_employee),
+) -> Dict[str, Any]:
+    """Every audit run, newest first: who or what it audited, its state and its three scores. No report body."""
+    from db.database import database
+
+    _require_staff(current_user)
+    if state is not None and state not in _AUDIT_RUN_STATES:
+        raise HTTPException(status_code=400, detail="state_invalid")
+    if kind is not None and kind not in _AUDIT_RUN_KINDS:
+        raise HTTPException(status_code=400, detail="kind_invalid")
+    if not 1 <= limit <= AUDIT_RUNS_MAX_LIMIT:
+        raise HTTPException(status_code=400, detail="limit_invalid")
+    # One real merchant's runs. A prospect id is never echoed, so it is not a filter either.
+    if merchant_id is not None and (not merchant_id.strip() or merchant_id.startswith("prospect_") or len(merchant_id) > 200):
+        raise HTTPException(status_code=400, detail="merchant_id_invalid")
+    before_at, before_id = _audit_runs_cursor(cursor)
+    rows = await database.fetch_all(_AUDIT_RUNS_SQL, {
+        "statuses": list(_AUDIT_RUN_STATES[state]) if state else None,
+        "kind": kind,
+        "merchant_id": merchant_id,
+        "before_at": before_at,
+        "before_id": before_id,
+        "limit": limit + 1,
+    })
+    items = [_audit_run_item(r) for r in rows[:limit]]
+    next_cursor = f"{items[-1]['requested_at']}|{items[-1]['run_id']}" if len(rows) > limit and items else None
+    return {"runs": items, "next_cursor": next_cursor}
+
+
+@router.get("/audit-runs/{run_id}")
+async def get_audit_run_for_staff(
+    run_id: UUID,
+    current_user: Dict[str, Any] = Depends(get_current_employee),
+) -> Dict[str, Any]:
+    """One run and what the page shows of its report: the verdict's explanation and the stores AI named instead.
+    report is None when the run has no report; competitors is None when the report does not list them."""
+    from db.database import database
+
+    _require_staff(current_user)
+    row = await database.fetch_one(_AUDIT_RUN_SQL, {"run_id": str(run_id)})
+    if row is None:
+        raise HTTPException(status_code=404, detail="audit_run_not_found")
+    r = dict(row)
+    item = _audit_run_item(r)
+    if not item["has_report"]:
+        return {"run": item, "report": None}
+    return {"run": item, "report": {
+        "verdict_explanation": r.get("verdict_explanation"),
+        "competitors": _competitors(r.get("competitors")),
+    }}
+
+
+def _competitors(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    import json as _json
+
+    if isinstance(raw, str):
+        try:
+            raw = _json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for c in raw:
+        if isinstance(c, dict) and isinstance(c.get("host"), str) and c["host"]:
+            times = c.get("times_cited")
+            out.append({
+                "host": c["host"],
+                "confidence": c.get("confidence") if isinstance(c.get("confidence"), str) else None,
+                "times_cited": times if isinstance(times, int) and not isinstance(times, bool) else None,
+            })
+        if len(out) == AUDIT_RUN_MAX_COMPETITORS:
+            break
+    return out

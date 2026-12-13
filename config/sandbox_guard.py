@@ -87,6 +87,16 @@ POSITIVE CHECKS (S1: what a setting MUST be, not only what it must not be):
                      Visa, AWS keys, ...) hold nothing but an off value, a number, or a test-shaped
                      value for that setting (sk_test_/pk_test_ for Stripe); store-platform
                      credentials (Shopify, Cafe24, Wix, ... *_TOKEN/*_SECRET/*_KEY) are unset.
+  pem_public_key     the provision service's two pinned verification keys
+                     (SANDBOX_PROVISION_PUBLIC_KEY_1/_2, services/sandbox_provision_contract.py) are
+                     PEM public keys: base64 text that can, by chance, look like a //host or a hex
+                     address to the URL and address rules. A value under exactly those two names
+                     that is nothing but one strict "PUBLIC KEY" PEM block (header, base64 lines of
+                     at most 64 characters, footer) skips the value-text rules; any other value under
+                     those names is checked like every other setting.
+
+``names_prod_reference(value)`` is the prod-reference rule on its own, public for the provision
+service's pinned JWKS fetch (services/pinned_fetch.py), which runs it on a caller-picked host.
 
 WHAT IT DOES NOT CLAIM. The flag lists are the flags this codebase has today; a store fetch behind a
 flag of a different shape, or behind no flag at all, is not caught here. The second lock is the
@@ -105,6 +115,7 @@ from typing import List, Mapping, Optional, Tuple
 
 __all__ = [
     "SandboxGuardRefused",
+    "names_prod_reference",
     "Violation",
     "SANDBOX_SCHEDULER_JOBS",
     "sandbox_violations",
@@ -359,7 +370,14 @@ _FLAGS_ALLOWED_ON = frozenset({
     "ENABLE_BRAND_DIRECT_OFFER_TYPE", "ENABLE_KBEAUTY_AGENT_DECISION_GATES", "ENABLE_STORELESS_BRAND_CATALOG",
     # Purchase webhooks to the partner's own registered endpoint (off by default outside production).
     "WEBHOOK_DELIVERY_ENABLED",
+    # The provision service's own switch (routes/sandbox_provision.py): it writes only the sandbox
+    # database (test agents, ak_test_ keys, issuers) and fetches a JWKS through the pinned fetcher.
+    "SANDBOX_PROVISION_ENABLED",
 })
+#: Settings that hold one PEM public key (the provision service's pinned verification keys).
+_PEM_PUBLIC_KEY_SETTINGS = frozenset({"SANDBOX_PROVISION_PUBLIC_KEY_1", "SANDBOX_PROVISION_PUBLIC_KEY_2"})
+_PEM_BASE64_LINE_RE = re.compile(r"[A-Za-z0-9+/]{1,64}={0,2}\Z")
+_PEM_MAX_BODY_LINES = 32
 
 
 @dataclass(frozen=True)
@@ -415,7 +433,7 @@ def _names_a_private_ip_outside_the_sandbox(value: str) -> bool:
     return False
 
 
-def _prod_reference_rule(value: str) -> Optional[str]:
+def names_prod_reference(value: str) -> Optional[str]:
     """Which prod-reference rule ``value`` breaks, or None. The rule text never quotes the value."""
     low = value.lower()
     if _PROD_PROJECT_RE.search(low):
@@ -434,6 +452,24 @@ def _prod_reference_rule(value: str) -> Optional[str]:
             if not any("sandbox" in label for label in labels if label):
                 return "names a non-sandbox %s host" % zone
     return None
+
+
+#: The old private name, kept for any caller that still uses it.
+_prod_reference_rule = names_prod_reference
+
+
+def _is_strict_pem_public_key(name: str, value: str) -> bool:
+    """True when ``name`` is one of the PEM key settings and ``value`` is exactly one "PUBLIC KEY" PEM
+    block: the header, 1..32 lines of base64 (at most 64 characters each), the footer, nothing else."""
+    if name not in _PEM_PUBLIC_KEY_SETTINGS:
+        return False
+    lines = value.strip().split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+    if len(lines) < 3 or lines[0] != "-----BEGIN PUBLIC KEY-----" or lines[-1] != "-----END PUBLIC KEY-----":
+        return False
+    body = lines[1:-1]
+    return len(body) <= _PEM_MAX_BODY_LINES and all(
+        len(line) <= 64 and _PEM_BASE64_LINE_RE.match(line) for line in body)
 
 
 def _allowed_url_host(scheme: str, host: str) -> bool:
@@ -627,6 +663,8 @@ def sandbox_violations(env: Mapping[str, str]) -> List[Violation]:
         value = env.get(name) or ""
         if not value.strip() or name in dsn_names or _DISPLAY_ONLY_LINKS.get(name) == value.strip():
             continue
+        if _is_strict_pem_public_key(name, value):
+            continue
         rule = _url_rule(name, value)
         if rule is None and _HOST_NAME_RE.search(name):
             rule = next((r for r in map(_host_item_rule, _items(value)) if r), None)
@@ -711,7 +749,9 @@ def sandbox_violations(env: Mapping[str, str]) -> List[Violation]:
             continue
         if _DISPLAY_ONLY_LINKS.get(name) == value.strip():
             continue
-        rule = _prod_reference_rule(value)
+        if _is_strict_pem_public_key(name, value):
+            continue
+        rule = names_prod_reference(value)
         if rule:
             out.append(Violation(name, rule))
     return out

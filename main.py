@@ -147,6 +147,7 @@ from routes.agent_account import router as agent_account_router  # Agent account
 from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
+from routes.offer_trace import router as offer_trace_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
 from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
@@ -298,6 +299,7 @@ from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_route
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
 from routes.employee_agent_activity import router as employee_agent_activity_router
 from routes.employee_orders import router as employee_orders_router
+from routes.employee_rails import router as employee_rails_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
 from routes.employee_cps_deals import CpsDarkMiddleware, router as employee_cps_deals_router
 from routes.employee_affiliate_programs import RegistryDarkMiddleware
@@ -393,6 +395,7 @@ from routes.agent_recommendations import router as agent_recommendations_router
 from routes.fix_orders_table import router as fix_orders_table_router
 from routes.agent_metrics import router as agent_metrics_router
 from routes.agent_keys import router as agent_keys_router
+from routes.agent_sandbox import router as agent_sandbox_router
 from routes.agent_identity_issuers import router as agent_identity_issuers_router, internal_router as agent_identity_issuers_internal_router
 from routes.payment_grant_issuers import router as payment_grant_issuers_router, internal_router as payment_grant_issuers_internal_router
 from routes.agent_webhooks import router as agent_webhooks_router
@@ -435,6 +438,7 @@ from routes.outbound_links import router as outbound_links_router
 from routes.attribution_conversions import router as attribution_conversions_router
 from routes.merchant_events import router as merchant_events_router
 from routes.cafe24_integration import router as cafe24_integration_router
+from routes.magento_payment_acceptance import router as magento_payment_acceptance_router
 from routes.magento_integration import router as magento_integration_router
 from routes.adobe_commerce_events import router as adobe_commerce_events_router
 from routes.cafe24_webhooks import router as cafe24_webhooks_router
@@ -1237,6 +1241,7 @@ app.include_router(agent_commerce_reap_router)
 # GET /agent/v2/commerce/purchases[/{id}]: the rail-neutral purchase read (payment orchestration
 # P0). Read-only; dark (404) unless AGENT_PURCHASE_LEDGER_ENABLED, read per request.
 app.include_router(agent_commerce_purchases_router)
+app.include_router(offer_trace_router)
 # POST /agent/v2/storefront-handoffs[/read]: the UCP storefront hand-off record (FIX_PLAN O-02), written
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
@@ -1313,6 +1318,8 @@ app.include_router(employee_agent_mgmt_router)
 # Per-agent purchase activity for staff. Dark: EMPLOYEE_AGENT_ACTIVITY_ENABLED (404 while off).
 app.include_router(employee_agent_activity_router)
 app.include_router(employee_orders_router)
+# The last 24 h on each rail (UCP, VIC, Agent Pay, the MCP door), for staff. Dark: EMPLOYEE_RAILS_ENABLED.
+app.include_router(employee_rails_router)
 # Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
 app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)
@@ -1460,6 +1467,7 @@ app.include_router(outbound_links_router)  # Outbound links (resolve + redirect 
 app.include_router(attribution_conversions_router)  # Non-custodial conversion-report / receipt-ingest API (#1482)
 app.include_router(merchant_events_router)  # Platform-neutral Agent Commerce event ingestion
 app.include_router(cafe24_integration_router)  # Cafe24 OAuth/manual connection and catalog adapter
+app.include_router(magento_payment_acceptance_router)
 app.include_router(magento_integration_router)  # Magento/Adobe Commerce native REST catalog adapter
 app.include_router(adobe_commerce_events_router)  # Signed Adobe I/O order/payment/refund events
 app.include_router(cafe24_webhooks_router)  # Cafe24 Data Bridge + order lifecycle events
@@ -1543,6 +1551,7 @@ app.include_router(agent_docs_router)  # Agent developer docs
 app.include_router(fix_orders_table_router)  # Fix orders table structure
 app.include_router(agent_metrics_router)  # Agent API metrics and monitoring
 app.include_router(agent_keys_router)  # Agent API key management
+app.include_router(agent_sandbox_router)  # Developer portal's sandbox (/agents/me/sandbox/*): dark unless PORTAL_SANDBOX_PROVISION_ENABLED is exactly "true"
 app.include_router(agent_identity_issuers_router)  # Federated buyer identity: per-agent user-token issuers (portal self-serve)
 app.include_router(agent_identity_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/identity-issuers)
 app.include_router(payment_grant_issuers_router)  # Which PSPs may authorize money — ADMIN-only registration (Antom lane)
@@ -2277,6 +2286,14 @@ async def app_lifespan(_app: FastAPI):
 
         report_missing_buyer_identity_hash_secret(force=True)
         report_legacy_copy_matches_token_key()
+    except Exception:  # noqa: BLE001 - a log line must never stop the boot
+        pass
+    # The purchase door's request-fingerprint key: one ERROR, by name only, when PURCHASE_REQUEST_HASH_KEY is
+    # unset or too short (every new purchase key is then a 503 request_fingerprint_unavailable). Never fatal.
+    try:
+        from services.purchase_request_fingerprint import report_key_at_boot
+
+        report_key_at_boot()
     except Exception:  # noqa: BLE001 - a log line must never stop the boot
         pass
 

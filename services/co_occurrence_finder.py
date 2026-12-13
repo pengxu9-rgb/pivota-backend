@@ -40,7 +40,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
-from services import crawl_politeness
+from services import crawl_identity, crawl_politeness
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +54,7 @@ _CACHE_TTL_SECONDS = 24 * 3600
 # Polite User-Agent — identifies us, includes a contact URL so site
 # owners can reach out if our crawler misbehaves. Required by good
 # crawler etiquette and most sites' robots.txt accept conditions.
-_USER_AGENT = (
-    "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; "
-    "verifies merchant audit claims against editorial articles)"
-)
+_USER_AGENT = crawl_identity.audit_user_agent("verifies merchant audit claims against editorial articles")
 _FETCH_TIMEOUT_SECONDS = 5.0
 # Max bytes to download per article — editorial articles are
 # typically <500KB; stop reading at 2MB to bound memory.

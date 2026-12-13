@@ -7,7 +7,7 @@ flag on, against stores that answer `429 local_rate_limited` today:
     python scripts/ops/web_bot_auth_probe.py flowerknows.co dermalogica.com
 
 Per store: ONE unsigned and ONE signed GET /products.json?limit=1, 3 s apart, both with the
-declared PivotaBot User-Agent, so the signature is the only difference. The ORDER alternates per store (signed first on the 1st, 3rd, ...): a
+declared PivotaAgent User-Agent, so the signature is the only difference. The ORDER alternates per store (signed first on the 1st, 3rd, ...): a
 limit the first request draws could otherwise carry over to the second and read as "both 429".
 It bypasses the crawl pacers (10 requests at most), so do not run it inside the nightly crawl
 windows (02:20-04:20, 05:15-06:15 UTC). At most 5 stores. Prints `E3 <host> <unsigned|signed> <status>

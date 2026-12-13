@@ -2087,6 +2087,12 @@ Keep the full read in the support record that `--evidence-reference` names.
 `checkout_found` with no journal id, `--checkout-id`. `retire-unopened` takes `--agent-id`,
 `--owner-hash`, `--native-key`, `--cart-key`, `--native-request-hash`, `--cart-request-hash`,
 `--expected-database-json` and `--provenance-json` (its `checked_at` must be within 5 minutes).
+The two request hashes are the **keyed** form (`h2:` + 61 hex, `routes.agent_commerce_reap._request_hash`
+over each original body), so compute them where `PURCHASE_REQUEST_HASH_KEY` is mounted, the same
+secret the `web` service mounts; a bare 64-hex (pre-change, unsalted) value is refused
+`original_request_hashes_required`. Retirement fences and their receipt are never spent by the key
+retention (services/purchase_request_fingerprint, "the one exception"); fences applied before the
+keyed fingerprint keep their unsalted digests and still recover, with or without the key.
 
 Exit codes: `0` ok (list, eligible preview, resolution, exact replay); `2` bad arguments or a
 refused guard (nothing connected), a database identity that differs from `--expect-database`

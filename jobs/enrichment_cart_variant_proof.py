@@ -255,7 +255,7 @@ SKIP_LISTING_INCOMPLETE = "skip_listing_incomplete"
 SKIP_TRANSIENT = "skip_transient"  # suffixed with the fetch outcome in the report
 
 # ── pacing ──────────────────────────────────────────────────────────────────────────────────────
-USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or crawl_identity.DECLARED_USER_AGENT
 MIN_REQUEST_GAP_FLOOR_S = 1.5
 REQUEST_TIMEOUT_S = 20.0
 MAX_REDIRECTS = 5

@@ -37,15 +37,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 from xml.etree import ElementTree as ET
-from services import crawl_politeness
+from services import crawl_identity, crawl_politeness
 
 logger = logging.getLogger(__name__)
 
 
-_USER_AGENT = (
-    "PivotaAuditBot/1.0 (+https://pivota.cc/about/audit-bot; "
-    "auto-discovers products for BD cold-start audits)"
-)
+_USER_AGENT = crawl_identity.audit_user_agent("auto-discovers products for BD cold-start audits")
 _FETCH_TIMEOUT_SECONDS = 8.0
 _MAX_BYTES_HTML = 1 * 1024 * 1024     # 1MB caps the homepage fetch
 _MAX_BYTES_XML = 5 * 1024 * 1024      # 5MB caps a sitemap (Shopify

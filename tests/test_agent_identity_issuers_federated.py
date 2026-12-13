@@ -36,34 +36,19 @@ def _token(key, kid, **claims):
 
 
 def _install_jwks_http(monkeypatch, url_to_jwks, calls=None):
-    """The federated verifier fetches a binding's JWKS with httpx.AsyncClient; serve from memory by URL."""
+    """The federated verifier fetches a binding's JWKS through services.pinned_fetch (production mode: no
+    prod-reference or LB-digest rule); serve from memory by URL. An unknown URL fails as the fetch does."""
     import services.agent_user_jwt as mod
 
-    class _Resp:
-        def __init__(self, doc, status=200):
-            self._doc, self.status_code = doc, status
+    async def fake_fetch(url, *, refuse_prod_targets, deadline=None, max_bytes=None):
+        assert refuse_prod_targets is False and max_bytes == mod.JWKS_MAX_BYTES
+        if calls is not None:
+            calls.append(url)
+        if url in url_to_jwks:
+            return json.dumps(url_to_jwks[url]).encode("utf-8")
+        raise mod.pinned_fetch.PinnedFetchRefused("status")
 
-        def json(self):
-            return self._doc
-
-    class _Client:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, headers=None):
-            if calls is not None:
-                calls.append(url)
-            if url in url_to_jwks:
-                return _Resp(url_to_jwks[url])
-            return _Resp({}, 404)
-
-    monkeypatch.setattr(mod.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(mod.pinned_fetch, "fetch", fake_fetch)
     mod._JWKS_CACHE.clear()
     mod._JWKS_LAST_REFRESH.clear()
 

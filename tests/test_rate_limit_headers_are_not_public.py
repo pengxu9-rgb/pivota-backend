@@ -660,3 +660,33 @@ async def test_internal_trusted_path_marks_the_caller_as_authenticated(
     )
     # And no per-agent limit is invented for them.
     assert getattr(request.state, "agent_rate_limit_limit", None) is None
+
+
+@pytest.mark.parametrize("redis", [False, True], ids=["memory", "redis"])
+def test_pre_resolution_intent_has_its_own_bounded_budget(monkeypatch, redis):
+    from tests._rate_limit_clock import freeze_rate_limiter_clock
+
+    freeze_rate_limiter_clock(monkeypatch)
+    fake = _FakeRedis() if redis else None
+    monkeypatch.setattr("middleware.rate_limiter.get_redis_client", lambda: fake)
+    app = FastAPI()
+    app.add_middleware(RateLimitMiddleware, requests_per_minute=1)
+    intent, purchase = "/agent/v2/commerce/offer-intents", "/agent/v2/commerce/purchases"
+
+    @app.post(intent, status_code=202)
+    @app.post(purchase, status_code=202)
+    async def accept():
+        return {}
+
+    headers = {"x-api-key": "checkout-budget-test-key"}
+    with TestClient(app) as c:
+        assert c.post(intent, headers=headers).status_code == 202
+        assert c.post(purchase, headers=headers).status_code == 202
+        assert c.post(intent, headers=headers).status_code == 429
+        assert c.post(purchase, headers=headers).status_code == 429
+        assert c.get(intent, headers=headers).status_code == 429
+        assert c.post(intent + "/other", headers=headers).status_code == 429
+        assert c.post(intent, headers={"x-api-key":"other-key"}).status_code == 202
+        if fake:
+            assert not _middleware_of(app).request_store
+            assert len([k for k in fake.counts if k.startswith("offer_intent_rate_limit:")]) == 2

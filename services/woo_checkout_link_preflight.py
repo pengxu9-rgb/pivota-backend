@@ -41,16 +41,25 @@ even where urlsplit sees this store. It must also carry proof that WooCommerce's
 and exactly our utm_source + utm_content. A home-page or cart redirect that echoes our query is not
 a landing.
 
-PRICES ARE ISO MINOR UNITS. The Store API gives a price in the STORE's minor unit
-(`currency_minor_unit`, its decimals setting); it is rescaled to the currency's ISO 4217 exponent
-before any comparison, and a price that does not land on a whole ISO minor unit is unreadable.
+PRICES ARE OUR MINOR UNITS. The Store API gives a price in the STORE's minor unit
+(`currency_minor_unit`, its decimals setting); it is rescaled to the exponent in
+utils.money.AGREED_MINOR_EXPONENTS (where every converter here and ISO 4217 agree) before any
+comparison. A currency outside that table is refused as an input and is a CURRENCY_MISMATCH from
+the store; a price that does not land on a whole minor unit is unreadable; a price of 0 is
+PRODUCT_UNAVAILABLE (nothing for a card to pay).
 
 THE ONE SIDE EFFECT is request 3: following WooCommerce's own handler it starts a guest session and
 a cart holding the product on the merchant's store (no order: the redirect is not followed, so the
 checkout page, which may create a draft order, is never loaded). Nothing is paid and no payment step
 is touched. It is asked only after 1 and 2 passed, so a store that fails earlier gets no cart. Every
-result that reached it says `guest_cart_maybe_created=True`, and a transport failure there is NOT
-retryable (the request may have made a cart; a retry would make another).
+result whose checkout-link request was sent says `guest_cart_maybe_created=True`, and is retryable
+only when the answer was a throttle or challenge: a 5xx, 403, timeout or reset there may already have
+made a cart, and a retry would make another. A caller that CANCELS the preflight task after the cart
+request (step 2 done) gets no result at all, and a cart may exist: count it as such.
+
+Known limit: ELIGIBLE reads only the checkout link's first redirect, never where the checkout page
+itself goes next; and the `session` token rule rests on reading WooCommerce's CheckoutLink.php
+(10.0.0, 10.4.0, 11.3.1). If a version drops it, the result is CHECKOUT_LINK_ABSENT (fails safe).
 
 A 200 that is not JSON labelled as JSON (a WAF or cache page, a gzip body despite
 `Accept-Encoding: identity`) is BLOCKED_UNKNOWN and retryable, never "no Store API".
@@ -102,10 +111,16 @@ from services.outbound_links_service import (
     build_woo_checkout_link,
 )
 from services.shopify_cart_link_preflight import throttle_signal
-from utils.money import ZERO_DECIMAL_CURRENCIES
+from utils.money import AGREED_MINOR_EXPONENTS, agreed_minor_exponent
 
 STORE_API_PRODUCT_PATH = "/wp-json/wc/store/v1/products/{product_id}"
 STORE_API_CART_PATH = "/wp-json/wc/store/v1/cart"
+STORE_API_PRODUCTS_PATH = "/wp-json/wc/store/v1/products"
+#: WordPress's REST error code for a route it does not have: the one 404 that means "no Store API here".
+REST_NO_ROUTE = "rest_no_route"
+#: How many products one slug lookup asks for. Only exact slug matches with no parent are kept, so this bounds
+#: what a store may answer, not what we accept.
+SLUG_LOOKUP_PER_PAGE = 10
 REQUEST_TIMEOUT_S = 20.0
 MAX_BODY_BYTES = 1024 * 1024  # a product answer carries descriptions and image lists; this bounds a hostile one
 MAX_PAYMENT_METHODS = 32
@@ -127,9 +142,11 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # a gateway id or a product type
 _PRICE_DIGITS = re.compile(r"(?:0|[1-9][0-9]{0,14})")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+# A product slug as WooCommerce stores ASCII ones (post_name): lower-case letters, digits and inner hyphens. A
+# percent-encoded (non-ASCII) slug is not looked up: what the store stored for it cannot be told from our URL.
+_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,198}[a-z0-9])?")
+_WOO_ID = re.compile(r"[1-9][0-9]{0,19}")
 _READ_CHUNK_BYTES = 16 * 1024
-# ISO 4217 currencies with THREE minor digits. Zero-digit ones come from utils.money; all others have two.
-THREE_DECIMAL_CURRENCIES = frozenset({"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"})
 # A Location is read only if it is plain printable ASCII with no backslash and no space: a browser
 # (WHATWG URL) reads `\` as `/`, so `/\evil.test/x` or `https://evil.test\@shop/x` would be one host
 # to urlsplit and another to the buyer's browser.
@@ -170,6 +187,7 @@ class Verdict(str, enum.Enum):
 
 
 _RETRYABLE = frozenset({Verdict.BLOCKED_UNKNOWN, Verdict.TRANSPORT_ERROR})
+_FIXED_STORE_REASONS = frozenset({"product_price_not_whole_minor_units"})
 
 
 @dataclass(frozen=True)
@@ -233,9 +251,11 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
             return None, "product_currency_unreadable"
         if isinstance(unit, bool) or not isinstance(unit, int) or not 0 <= unit <= 4:
             return None, "product_minor_unit_unreadable"
-        price_minor = to_iso_minor(int(price), unit, currency)
-        if price_minor is None:
-            return None, "product_price_not_whole_minor_units"
+        price_minor: Optional[int] = None
+        if agreed_minor_exponent(currency) is not None:  # any other currency fails the currency check
+            price_minor = to_iso_minor(int(price), unit, currency)
+            if price_minor is None:
+                return None, "product_price_not_whole_minor_units"
         limits = doc.get("add_to_cart") if isinstance(doc.get("add_to_cart"), dict) else {}
         minimum, maximum = limits.get("minimum"), limits.get("maximum")
         return {
@@ -252,18 +272,14 @@ def read_product(doc: Any, product_id: str) -> Tuple[Optional[Dict[str, Any]], O
         return None, "product_unparseable"
 
 
-def iso_exponent(currency: str) -> int:
-    """The ISO 4217 minor-unit exponent: 0, 3, or 2 for every other currency."""
-    if currency in ZERO_DECIMAL_CURRENCIES:
-        return 0
-    return 3 if currency in THREE_DECIMAL_CURRENCIES else 2
-
-
 def to_iso_minor(store_price: int, store_unit: int, currency: str) -> Optional[int]:
-    """A Store API price, given in the STORE's minor unit (its decimals setting), in ISO minor units.
-    A USD store set to 0 decimals answers "22" for $22.00 = 2200; one set to 3 answers "21980" for
-    $21.98 = 2198. A price that does not land on a whole ISO minor unit is None, never rounded."""
-    exponent = iso_exponent(currency)
+    """A Store API price, given in the STORE's minor unit (its decimals setting), in our minor units
+    (utils.money.AGREED_MINOR_EXPONENTS, which match ISO 4217). A USD store set to 0 decimals answers
+    "22" for $22.00 = 2200; one set to 3 answers "20750" for $20.75 = 2075. A price that does not
+    land on a whole minor unit, or a currency outside the table, is None, never rounded or guessed."""
+    exponent = agreed_minor_exponent(currency)
+    if exponent is None:
+        return None
     if store_unit <= exponent:
         return store_price * 10 ** (exponent - store_unit)
     step = 10 ** (store_unit - exponent)
@@ -331,7 +347,8 @@ def classify_checkout_link_redirect(
         target, why = location_target(f"https://{host}{WOO_CHECKOUT_LINK_PATH}", location)
         if target is None:
             return Verdict.CHECKOUT_LINK_REFUSED, why or "redirect_unreadable", None
-        target_host = (target.hostname or "").lower().rstrip(".")
+        target_host = (target.hostname or "").lower()
+        target_host = target_host[:-1] if target_host.endswith(".") else target_host  # one root dot only
         if target.scheme != "https" or target_host not in _family(host) or target.port not in (None, 443):
             return Verdict.CHECKOUT_LINK_REFUSED, "redirect_off_store", None
         query = parse_qs(target.query, keep_blank_values=True)
@@ -376,7 +393,7 @@ def _default_resolver(host: str) -> bool:
 
 
 def _own_client_transport() -> dict:
-    """Signed (Web Bot Auth, declared PivotaBot UA) when this process signs; else `{}`. The process
+    """Signed (Web Bot Auth, declared PivotaAgent UA) when this process signs; else `{}`. The process
     HTTPS proxy is honoured explicitly, because passing a transport switches off httpx's own
     environment-proxy lookup (the Shopify preflight's rule)."""
     if crawl_identity.status() != "signed":
@@ -389,7 +406,7 @@ class _Fetcher:
     def __init__(self, client: httpx.AsyncClient, resolver: Callable[[str], Any], timeout: float) -> None:
         self.client, self.resolver, self.timeout = client, resolver, timeout
         self.requests = 0
-        self.cart_step = False  # set just before the checkout-link request
+        self.cart_step = False  # set just before the checkout-link request is sent
 
     async def _guarded_get(self, host: str, path_and_query: str, *, json_body: bool) -> _Answer:
         if validate_merchant_domain(host) != host:
@@ -397,6 +414,8 @@ class _Fetcher:
         if await asyncio.wait_for(asyncio.to_thread(self.resolver, host), self.timeout) is not True:
             raise _Refused("host_not_public")
         self.client.cookies.clear()  # no cookie is ever sent: every request is a fresh guest
+        if path_and_query.startswith(WOO_CHECKOUT_LINK_PATH):
+            self.cart_step = True  # from here on a guest cart may exist on the store
         headers = {"User-Agent": crawl_identity.DECLARED_USER_AGENT, "Accept-Encoding": "identity",
                    "Accept": "application/json" if json_body else "text/html,*/*;q=0.8"}
         self.requests += 1
@@ -466,6 +485,8 @@ def _input_refusal(shop_domain: Any, product_id: Any, click_id: Any, quantity: A
         return "link_inputs"
     if not isinstance(expected_currency, str) or not _CURRENCY.fullmatch(expected_currency):
         return "expected_currency"
+    if expected_currency not in AGREED_MINOR_EXPONENTS:
+        return "expected_currency_unsupported"
     if expected_price_minor is not None and (
         isinstance(expected_price_minor, bool) or not isinstance(expected_price_minor, int) or expected_price_minor < 0
     ):
@@ -511,13 +532,14 @@ async def preflight(
         else:
             http.cookies.clear()  # a caller's client leaves with no cookie a store set
     verdict = facts.pop("verdict")
-    retryable = verdict in _RETRYABLE
+    # A store setting, not a passing state: a price below a whole minor unit stays so until the store changes.
+    retryable = verdict in _RETRYABLE and facts.get("reason") not in _FIXED_STORE_REASONS
     if fetch.cart_step:
         facts["guest_cart_maybe_created"] = True
-        # A transport failure after the checkout-link request was sent may already have made a cart;
-        # retrying it would make another. A throttle or challenge answer did not, and stays retryable.
+        # Once the checkout-link request was sent a cart may exist; a retry would make another. Only
+        # a throttle or challenge answer (the store refused before its handler ran) stays retryable.
+        retryable = retryable and bool(facts.get("throttled"))
         if verdict is Verdict.TRANSPORT_ERROR:
-            retryable = False
             facts["reason"] = f"checkout_link_{facts.get('reason')}"
     return WooPreflightResult(verdict=verdict, retryable=retryable, requests=fetch.requests, **base, **facts)
 
@@ -543,15 +565,17 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return _unreadable(answer, "product")
     if answer.too_large:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_too_large"}
-    if answer.not_json and answer.status == 200:
-        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_not_json"}
+    if answer.not_json:  # an encoded 404 is unreadable too, never "no Store API"
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": f"product_{answer.status}_not_json"}
     doc = _load(answer.body)
     if answer.status == 404:
         if isinstance(doc, dict) and doc.get("code") == "woocommerce_rest_product_invalid_id":
             return {"verdict": Verdict.PRODUCT_GONE, "reason": "product_invalid_id"}
-        return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_route_404"}
-    if answer.status == 410:
-        return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_status_410"}
+        # ONLY WordPress's own JSON 404 for an unknown route says the Store API is not there (review of the proof
+        # job, item 4): a CDN or maintenance page's 404 is the store not answering, never a fact about it.
+        if isinstance(doc, dict) and doc.get("code") == REST_NO_ROUTE:
+            return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_route_404"}
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_404_unrecognised"}
     if answer.status == 200 and doc is None:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_unparseable"}
     if answer.status != 200:
@@ -571,6 +595,8 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return {**out, "verdict": Verdict.PRODUCT_UNAVAILABLE, "reason": "quantity_out_of_bounds"}
     if product["currency"] != currency:
         return {**out, "verdict": Verdict.CURRENCY_MISMATCH, "reason": "currency"}
+    if product["price_minor"] == 0:  # nothing for a card to pay: free or a price-on-request listing
+        return {**out, "verdict": Verdict.PRODUCT_UNAVAILABLE, "reason": "price_zero"}
     if expected_price_minor is not None and product["price_minor"] != expected_price_minor:
         return {**out, "verdict": Verdict.PRICE_DRIFT, "reason": "price",
                 "price_drift_minor": product["price_minor"] - expected_price_minor}
@@ -591,7 +617,6 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
     # 3. The checkout link (its one side effect: a guest cart). Never followed past the redirect.
     link = build_woo_checkout_link(shop_domain=host, product_id=pid, click_id=click_id, quantity=quantity)
     parts = urlsplit(link or "")
-    fetch.cart_step = True
     answer, answered_by = await fetch.get(host, f"{parts.path}?{parts.query}", json_body=False)
     out["checkout_link_status"] = answer.status
     if answer.throttled:
@@ -604,3 +629,130 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return {**out, "verdict": Verdict.CHECKOUT_LINK_REFUSED, "reason": "redirect_unreadable"}
     verdict, reason, kept = classify_checkout_link_redirect(answered_by, answer.location or "", click_id)
     return {**out, "verdict": verdict, "reason": reason, "click_id_kept": kept}
+
+
+# ── the product id, from the page's slug ─────────────────────────────────────────────────────
+
+
+class LookupVerdict(str, enum.Enum):
+    FOUND = "FOUND"
+    INVALID_INPUT = "INVALID_INPUT"
+    # No published product (and no variation of a published one) has this slug.
+    NOT_FOUND = "NOT_FOUND"
+    # More than one parent product answers to it (a store should not allow it; we never pick one).
+    AMBIGUOUS = "AMBIGUOUS"
+    STORE_API_ABSENT = "STORE_API_ABSENT"
+    BLOCKED_UNKNOWN = "BLOCKED_UNKNOWN"
+    TRANSPORT_ERROR = "TRANSPORT_ERROR"
+
+
+_LOOKUP_RETRYABLE = frozenset({LookupVerdict.BLOCKED_UNKNOWN, LookupVerdict.TRANSPORT_ERROR})
+
+
+@dataclass(frozen=True)
+class WooSlugLookup:
+    shop_domain: str
+    slug: str
+    verdict: LookupVerdict
+    product_id: Optional[str] = None  # a parent product's id (never a variation's), only when FOUND
+    product_type: Optional[str] = None
+    reason: Optional[str] = None
+    retryable: bool = False
+    throttled: Optional[str] = None
+    requests: int = 0
+
+
+def slug_from_product_url(url: Any) -> Optional[str]:
+    """The last non-empty path segment of a product page URL (WooCommerce's product permalink ends in the
+    product's slug, whatever its base: /product/x/, /shop/x/, /x/), when it is a plain ASCII slug. None
+    otherwise: a query or fragment is ignored, and nothing is lower-cased or decoded for the caller."""
+    if not isinstance(url, str):
+        return None
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return None
+    segments = [part for part in path.split("/") if part]
+    if not segments or not _SLUG.fullmatch(segments[-1]):
+        return None
+    return segments[-1]
+
+
+def _lookup_answer(answer: _Answer, slug: str) -> Dict[str, Any]:
+    if answer.throttled:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_throttled", "throttled": answer.throttled}
+    if answer.too_large:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_too_large"}
+    if answer.not_json:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": f"products_{answer.status}_not_json"}
+    if answer.status == 404:
+        doc = _load(answer.body)
+        if isinstance(doc, dict) and doc.get("code") == REST_NO_ROUTE:
+            return {"verdict": LookupVerdict.STORE_API_ABSENT, "reason": "products_route_404"}
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_404_unrecognised"}
+    if answer.status != 200:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": f"products_status_{answer.status}"}
+    doc = _load(answer.body)
+    if not isinstance(doc, list):
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_not_a_list"}
+    found = []
+    for item in doc:
+        if not isinstance(item, dict) or item.get("slug") != slug:
+            continue
+        parent = item.get("parent")
+        if isinstance(parent, bool) or not isinstance(parent, int):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_parent_unreadable"}
+        if parent != 0:
+            continue  # a variation sharing the slug: never the product page's own id
+        pid, ptype = item.get("id"), item.get("type")
+        if isinstance(pid, bool) or not isinstance(pid, int) or not _WOO_ID.fullmatch(str(pid)):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_id_unreadable"}
+        if not isinstance(ptype, str) or not _TOKEN.fullmatch(ptype):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_type_unreadable"}
+        found.append((str(pid), ptype))
+    if not found:
+        return {"verdict": LookupVerdict.NOT_FOUND, "reason": "no_product_with_this_slug"}
+    if len(set(found)) > 1:
+        return {"verdict": LookupVerdict.AMBIGUOUS, "reason": "several_products_with_this_slug"}
+    return {"verdict": LookupVerdict.FOUND, "product_id": found[0][0], "product_type": found[0][1]}
+
+
+async def lookup_product_id(
+    *,
+    shop_domain: str,
+    slug: str,
+    client: Optional[httpx.AsyncClient] = None,
+    resolver: Optional[Callable[[str], Any]] = None,
+    timeout: float = REQUEST_TIMEOUT_S,
+) -> WooSlugLookup:
+    """The id and type of the ONE published parent product whose slug is `slug`, read from the Store API's
+    product list (`?slug=` is an exact match on post_name; trunk's ProductQuery, read 2026-12-10). One GET (plus
+    at most one apex/www hop), the same guarded fetcher as the preflight: our own host list only, no cookie,
+    a capped JSON body. NO side effect. Never raises."""
+    base = {"shop_domain": shop_domain if isinstance(shop_domain, str) else "", "slug": slug if isinstance(slug, str) else ""}
+    if not isinstance(shop_domain, str) or validate_merchant_domain(shop_domain) != shop_domain:
+        return WooSlugLookup(verdict=LookupVerdict.INVALID_INPUT, reason="shop_domain", **base)
+    if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+        return WooSlugLookup(verdict=LookupVerdict.INVALID_INPUT, reason="slug", **base)
+    own = client is None
+    http = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False, **_own_client_transport())
+    fetch = _Fetcher(http, resolver or _default_resolver, timeout)
+    try:
+        answer, _ = await fetch.get(
+            shop_domain, f"{STORE_API_PRODUCTS_PATH}?slug={slug}&per_page={SLUG_LOOKUP_PER_PAGE}", json_body=True)
+        facts = _lookup_answer(answer, slug)
+    except _Refused as exc:
+        facts = {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": str(exc)}
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": "timeout"}
+    except httpx.HTTPError as exc:
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": type(exc).__name__}
+    except Exception:  # noqa: BLE001 - one store's failure is a result, never a raise
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": "lookup_failed"}
+    finally:
+        if own:
+            await http.aclose()
+        else:
+            http.cookies.clear()
+    verdict = facts.pop("verdict")
+    return WooSlugLookup(verdict=verdict, retryable=verdict in _LOOKUP_RETRYABLE, requests=fetch.requests, **base, **facts)
