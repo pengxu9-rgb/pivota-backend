@@ -1,0 +1,67 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it: production skips
+-- startup migrations (SKIP_HEAVY_STARTUP_INIT) and the suffix keeps the file out of the runner wherever the full
+-- startup runs. It is applied by hand, as a gated one-off with its own go, with scripts/ops/apply_parted_migration.py
+-- (dry run by default; --apply), after its PR is deployed, with or after 316 and BEFORE SHOP_PAY_RAIL_SCHEMA_ENABLED
+-- goes on. Then the boot heal (db/agent_purchase_consents) finds both CHECKs built and issues no DDL.
+--
+-- 317: THE SHOP PAY RAIL'S SIGN-IN IS CONSENT-GATED (ADR-036): agent_purchase_consents admits rail 'shop_pay' and
+-- step 'wallet_sign_in'. The buyer accepts Pivota's terms and privacy policy on the AgenPaz page before the page opens
+-- Shop's sign-in for them; one row per (sp_ purchase, 'wallet_sign_in', approval epoch 0), written by POST
+-- .../consents (dark). The Shop Pay login route (routes/agent_internal_shop_pay_login) already refuses a sign-in
+-- without that row: until this is applied, no Shop Pay sign-in can start.
+--
+-- WIDEN ONLY: every existing row (rails 'reap' / 'a2a'; steps 'card_binding' / 'approval' / 'shipping_address') still
+-- satisfies both new lists. 'wallet_sign_in' is 14 characters and 'shop_pay' 8 (both columns are VARCHAR(16)).
+-- Written `col::text IN (...)`, as 316 writes the parent's: the one spelling PostgreSQL prints back the same after a
+-- dump and restore, so a restored copy matches the heal's text and its boot takes no lock here.
+--
+-- The same widening is in db/agent_purchase_consents (_CREATE_TABLE_PG for a new table; the guarded heal for one an
+-- earlier boot built, run only while SHOP_PAY_RAIL_SCHEMA_ENABLED is on: a deploy never changes these CHECKs by
+-- itself). tests/test_agent_purchase_consents_317_postgres.py applies THIS file through the runner and proves the two
+-- build the same constraints, from a 293 table with rows in it, and that a pg_dump / pg_restore brings them back.
+--
+-- THE PARTS, in file order (db.sql_migrations.split_parts; the runner honours each part's mode):
+--   1-checks    both CHECKs re-added with the new lists, NOT VALID: no scan, an instant ACCESS EXCLUSIVE under a
+--               500 ms lock_timeout. Each is skipped where its definition is already the new one (a rerun, or a
+--               database the boot heal or the module's CREATE built).
+--   2-validate  VALIDATE CONSTRAINT, each: SHARE UPDATE EXCLUSIVE, so reads and writes go on during the scan.
+-- A lock timeout rolls its part back; rerun from that part (the runner prints the line).
+--
+-- ROLLBACK AFTER THIS IS APPLIED: an older image is safe here (its 293 heal only looks for 'shipping_address', which
+-- both lists hold, so it never narrows them). The down file is db/migrations/down/317_agent_purchase_consents_shop_pay_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-checks transaction
+SET LOCAL lock_timeout = '500ms';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
+
+DO $consents$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conrelid = pg_catalog.to_regclass('public.agent_purchase_consents')
+                      AND conname = 'ck_agent_purchase_consents_rail'
+                      AND replace(pg_catalog.pg_get_constraintdef(oid), ' NOT VALID', '')
+                          = $def$CHECK (((rail)::text = ANY (ARRAY['reap'::text, 'a2a'::text, 'shop_pay'::text])))$def$) THEN
+        ALTER TABLE public.agent_purchase_consents DROP CONSTRAINT IF EXISTS ck_agent_purchase_consents_rail;
+        ALTER TABLE public.agent_purchase_consents ADD CONSTRAINT ck_agent_purchase_consents_rail
+            CHECK (rail::text IN ('reap', 'a2a', 'shop_pay')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                    WHERE conrelid = pg_catalog.to_regclass('public.agent_purchase_consents')
+                      AND conname = 'ck_agent_purchase_consents_step'
+                      AND replace(pg_catalog.pg_get_constraintdef(oid), ' NOT VALID', '')
+                          = $def$CHECK (((step)::text = ANY (ARRAY['card_binding'::text, 'approval'::text, 'shipping_address'::text, 'wallet_sign_in'::text])))$def$) THEN
+        ALTER TABLE public.agent_purchase_consents DROP CONSTRAINT IF EXISTS ck_agent_purchase_consents_step;
+        ALTER TABLE public.agent_purchase_consents ADD CONSTRAINT ck_agent_purchase_consents_step
+            CHECK (step::text IN ('card_binding', 'approval', 'shipping_address', 'wallet_sign_in')) NOT VALID;
+    END IF;
+END
+$consents$;
+
+-- @part 2-validate transaction
+SET LOCAL lock_timeout = '500ms';
+SET LOCAL search_path = pg_catalog, public, pg_temp;
+
+ALTER TABLE public.agent_purchase_consents VALIDATE CONSTRAINT ck_agent_purchase_consents_rail;
+ALTER TABLE public.agent_purchase_consents VALIDATE CONSTRAINT ck_agent_purchase_consents_step;

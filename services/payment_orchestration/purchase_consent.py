@@ -116,10 +116,10 @@ GATED_PAGE_FOR_STATE: Dict[str, str] = {
 }
 
 #: A rail whose consent steps are its own, by unified state (only the states it asks in). The Shop Pay rail (ADR-036)
-#: asks for NONE yet: its sign-in step (`wallet_sign_in`) needs the consent table's CHECKs widened (its own migration
-#: PR, which adds the mapping here), and its Pay tap records the terms version itself (db/shop_pay_rail_ledger.
-#: record_pay_confirm). Until then no consent block is offered for it, rather than one the write would refuse.
-RAIL_STEP_FOR_STATE: Dict[str, Dict[str, str]] = {"shop_pay": {}}
+#: asks for one: its sign-in (`wallet_sign_in`, migration 317 widened the consent table's CHECKs for it) while it waits
+#: for the buyer's Shop login; the Shop Pay login route refuses to start one without it. Its Pay tap records the terms
+#: version itself (db/shop_pay_rail_ledger.record_pay_confirm), so no `approval` step is asked.
+RAIL_STEP_FOR_STATE: Dict[str, Dict[str, str]] = {"shop_pay": {"needs_payment_method": "wallet_sign_in"}}
 
 #: The A2A rail's shipping-address step (no unified state of its own: `routing` while the rail is `opened`).
 SHIPPING_STEP = "shipping_address"
