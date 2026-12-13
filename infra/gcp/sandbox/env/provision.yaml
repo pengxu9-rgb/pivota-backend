@@ -18,28 +18,30 @@ DB_POOL_MIN_SIZE: "1"
 DB_POOL_MAX_SIZE: "2"
 DB_COMMAND_TIMEOUT_SECONDS: "30"
 
-# -- the dark switch: exactly "true" serves the ops (every op route answers 404 otherwise). Rendered from
-#    config.sh SANDBOX_PROVISION_ENABLED (false until rollout step 5). check_profile.py refuses "true"
-#    while either placeholder below is unfilled.
+# -- the switch: exactly "true" serves the ops (every op route answers 404 otherwise). Rendered from
+#    config.sh SANDBOX_PROVISION_ENABLED (true since rollout step 5). check_profile.py refuses "true"
+#    while either value below is a placeholder.
 SANDBOX_PROVISION_ENABLED: "@@SANDBOX_PROVISION_ENABLED@@"
 
 # -- the pinned verification keys: production's Cloud KMS EC_SIGN_P256_SHA256 public key(s), PEM. PUBLIC.
-#    Slot 1 is filled by a later commit, after the KMS key exists (rollout step 4), as a YAML block scalar:
-#      SANDBOX_PROVISION_PUBLIC_KEY_1: |
-#        -----BEGIN PUBLIC KEY-----
-#        <base64 lines, at most 64 characters each>
-#        -----END PUBLIC KEY-----
-#    (exactly two spaces of indent, nothing else in the block; check_profile.py checks it is one EC P-256
-#    public key). Until then the placeholder renders EMPTY while the switch is off, and refuses the deploy
-#    while it is on. Slot 2 is for rotation and stays empty until a rotation.
-SANDBOX_PROVISION_PUBLIC_KEY_1: "@@UNFILLED_PROVISION_PUBLIC_KEY_1@@"
+#    Slot 1 is cryptoKeyVersions/1 of projects/pivota-prod/locations/us-west1/keyRings/sandbox-provision/
+#    cryptoKeys/portal-request-signer (rollout step 4), as a YAML block scalar: exactly two spaces of indent,
+#    nothing else in the block; check_profile.py checks it is one EC P-256 public key. Slot 2 is for rotation
+#    and stays empty until a rotation (put the new version's key in slot 2, deploy, move production to it,
+#    then empty slot 1).
+SANDBOX_PROVISION_PUBLIC_KEY_1: |
+  -----BEGIN PUBLIC KEY-----
+  MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYGiKEs9FzRrAQKewXy4TUzhI/TGP
+  ulIrvZonvNAQsV9k0kZzpcl/wt9XMWmy+QlU73TT0i5sbQ0tyYbuI8t9FA==
+  -----END PUBLIC KEY-----
 SANDBOX_PROVISION_PUBLIC_KEY_2: ""
 
 # -- production's and staging's public load-balancer addresses, as salted scrypt digests (64 hex each,
 #    comma-separated; services/pinned_fetch.py lb_ip_digest). Public: the addresses themselves are never
-#    written here. The JWKS fetch refuses an address whose digest is listed. Filled by a later commit;
-#    same placeholder rule as slot 1.
-SANDBOX_REFUSED_LB_IP_DIGESTS: "@@UNFILLED_REFUSED_LB_IP_DIGESTS@@"
+#    written here. The JWKS fetch refuses an address whose digest is listed. Made by the rollout step 4 KMS kit
+#    from both projects' reserved addresses and forwarding rules (8 digests). Re-make them when an address
+#    changes.
+SANDBOX_REFUSED_LB_IP_DIGESTS: "5e0db813456a2866ae80653f85fe015cf86f1d52ab2a1294e7273c1ea57ba7c9,60d610761644d132d85d4a0143864dd1663040c5ba06644fe27d7f258b13625b,7d579f2e3a69709129059eb7f53eb6a2f3e0a993984e1618ceda815aa5a4a9dc,c14402e4bdd130b0470b80254c6e8819386ab8132ca38290c7a3875298c109ce,dcf754dc9e1ad709c257f0e209570c6714fa45edb66f7113be7ffc72ebf9e509,e06ce7b0529dfe924277059078a67dce1b138e482cbf83276d0bec03c5836ebd,ea83180467e161d4a9e05931fa366287908b3f6df09a65293c7ee23de9a2e95a,f2f31456750322c4fa15b0500e8c47f8fd5a0f1993295b835a365eb4b377da29"
 
 # -- ids agent.create never hands out: the same values as web.yaml (R18 keeps them equal). A2A_RAIL_PILOT_AGENT_IDS
 #    is NOT set, as on web: no A2A_* setting exists in the sandbox (R2), so no pilot id exists here to refuse.
