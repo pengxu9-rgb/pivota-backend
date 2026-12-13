@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from db._ddl_guard import apply_ddl_statements, reset_ddl_state
@@ -177,6 +179,83 @@ def _as_read(row: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
+_SQLITE_PRESENT = f"SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = '{TABLE}'"
+
+
+async def table_present() -> bool:
+    """Whether the table exists, by a catalog read only: NEVER DDL. The proof job (jobs/woo_checkout_link_proof.py)
+    requires it before contacting any store, so in production the table is only ever built by the 315 kit, as
+    the kit's role, and never first by an app process."""
+    from db.database import database
+
+    if IS_POSTGRES:
+        return bool((await database.fetch_one(_PROBE_POSTGRES))["table_exists"])
+    return bool((await database.fetch_one(_SQLITE_PRESENT))["n"])
+
+
+#: The writer. A proof is replaced whole: every column but the key and created_at takes the new run's value.
+_UPSERT_SQL = f"""
+    INSERT INTO {TABLE} (product_key, sku_key, shop_host, woo_product_id, product_type, verdict,
+                         price_minor, currency, card_available, checked_at)
+    VALUES (:product_key, :sku_key, :shop_host, :woo_product_id, :product_type, :verdict,
+            :price_minor, :currency, :card_available, :checked_at)
+    ON CONFLICT (product_key, sku_key) DO UPDATE SET
+           shop_host = excluded.shop_host, woo_product_id = excluded.woo_product_id,
+           product_type = excluded.product_type, verdict = excluded.verdict,
+           price_minor = excluded.price_minor, currency = excluded.currency,
+           card_available = excluded.card_available, checked_at = excluded.checked_at,
+           updated_at = CURRENT_TIMESTAMP
+"""
+_VERDICT_TOKEN = re.compile(r"[A-Z][A-Z_]{0,39}")
+_WOO_ID = re.compile(r"[1-9][0-9]{0,19}")
+_CURRENCY = re.compile(r"[A-Z]{3}")
+
+
+def proof_row(*, product_key: str, sku_key: str, shop_host: str, woo_product_id: str, product_type: Optional[str],
+              verdict: str, price_minor: Optional[int], currency: Optional[str], card_available: Optional[bool],
+              checked_at: datetime) -> Dict[str, Any]:
+    """The row `upsert_proof` writes, checked by the table's own rules first (a ValueError names the field), so
+    a bad row never reaches the database. An ELIGIBLE row needs all its evidence."""
+    def bad(field: str) -> ValueError:
+        return ValueError(f"woo proof row: {field}")
+
+    for name, value in (("product_key", product_key), ("sku_key", sku_key)):
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise bad(name)
+    if not isinstance(shop_host, str) or not 1 <= len(shop_host) <= 255:
+        raise bad("shop_host")
+    if not isinstance(woo_product_id, str) or not _WOO_ID.fullmatch(woo_product_id):
+        raise bad("woo_product_id")
+    if not isinstance(verdict, str) or not _VERDICT_TOKEN.fullmatch(verdict):
+        raise bad("verdict")
+    if price_minor is not None and (type(price_minor) is not int or price_minor < 0):
+        raise bad("price_minor")
+    if currency is not None and (not isinstance(currency, str) or not _CURRENCY.fullmatch(currency)):
+        raise bad("currency")
+    if card_available is not None and type(card_available) is not bool:
+        raise bad("card_available")
+    if product_type is not None and (not isinstance(product_type, str) or not product_type):
+        raise bad("product_type")
+    if not isinstance(checked_at, datetime) or checked_at.tzinfo is None:
+        raise bad("checked_at")
+    if verdict == VERDICT_ELIGIBLE and not (
+        price_minor is not None and price_minor > 0 and currency is not None and card_available is True
+        and product_type in ("simple", "variation")
+    ):
+        raise bad("eligible_without_evidence")
+    return {"product_key": product_key, "sku_key": sku_key, "shop_host": shop_host, "woo_product_id": woo_product_id,
+            "product_type": product_type, "verdict": verdict, "price_minor": price_minor, "currency": currency,
+            "card_available": card_available, "checked_at": checked_at.astimezone(timezone.utc)}
+
+
+async def upsert_proof(**fields: Any) -> None:
+    """Write one proof (see `proof_row`). No DDL: a missing table is the database's error, which the job counts
+    as a failed record. A database error propagates."""
+    from db.database import database
+
+    await database.execute(_UPSERT_SQL, proof_row(**fields))
+
+
 def _reset_for_tests() -> None:
     global _DDL_READY, _FETCH_DDL_FAILED_AT
     _DDL_READY = False
@@ -184,4 +263,7 @@ def _reset_for_tests() -> None:
     reset_ddl_state(_DDL_LABEL)
 
 
-__all__: List[str] = ["TABLE", "VERDICT_ELIGIBLE", "MAX_PROOFS_PER_PRODUCT", "ensure_table", "fetch_proofs"]
+__all__: List[str] = [
+    "TABLE", "VERDICT_ELIGIBLE", "MAX_PROOFS_PER_PRODUCT", "ensure_table", "fetch_proofs", "proof_row",
+    "table_present", "upsert_proof",
+]

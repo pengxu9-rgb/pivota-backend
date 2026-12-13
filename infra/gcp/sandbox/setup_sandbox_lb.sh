@@ -121,12 +121,17 @@ have g compute security-policies describe "$ARMOR" \
   || run g compute security-policies create "$ARMOR" --type=CLOUD_ARMOR \
        --description="sandbox provision: only production's egress may call /_provision/*"
 # Only the two rules this script makes may exist. Another one (made by hand, or left from an older run) stops the
-# run; it is named and never deleted here.
+# run; it is named and never deleted here. Some gcloud releases print the described policy as a ONE-element list:
+# that is read as the policy; an empty or longer list is unreadable.
 armor_json=$(g compute security-policies describe "$ARMOR" --format=json 2>/dev/null) || armor_json=""
 rules=$(printf '%s' "$armor_json" | python3 -I -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
+    if isinstance(d, list):
+        assert len(d) == 1
+        d = d[0]
+    assert isinstance(d, dict)
     ps = [r["priority"] for r in d.get("rules") or []]
     assert all(isinstance(p, (int, str)) and str(p).isdigit() for p in ps)
 except Exception:

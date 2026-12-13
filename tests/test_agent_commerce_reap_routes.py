@@ -653,6 +653,27 @@ async def test_cart_link_needs_a_fresh_tierb_verdict_before_minting_a_buyer(clie
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
+async def test_opted_in_reap_cart_keeps_the_winning_offer(client, monkeypatch):
+    for sql in (REPO_ROOT / "db/migrations/320_offer_trace.sql").read_text().split(";"):
+        if sql.strip():
+            await database.execute(sql)
+    await _seed_tierb_shopify_item()
+    await _seed_tierb_verdict()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_AGENT_IDS", AGENT)
+    trace = {"request_id": str(uuid.uuid4()), "action_id": str(uuid.uuid4()), "entry_mode": "external_link"}
+    request = _body(item_source="cart_link", offer_trace=trace)
+    created = await client.post(f"{BASE}/purchases", json=request)
+    assert created.status_code == 202, created.text
+    pid = created.json()["purchase_id"]
+    assert (await client.post(f"{BASE}/purchases", json=request)).json()["purchase_id"] == pid
+    rows = await database.fetch_all(
+        "SELECT * FROM offer_checkout_bindings WHERE rail='reap' AND rail_purchase_id=:id", {"id":pid})
+    assert len(rows) == 1 and rows[0]["request_id"] == trace["request_id"]
+    assert rows[0]["variant_id"] == "50041364447509" and rows[0]["unit_minor"] == 4250
+
+
 async def test_cart_link_route_builds_server_priced_item_and_owned_click(client, monkeypatch):
     await _seed_tierb_shopify_item()
     await _seed_tierb_verdict()

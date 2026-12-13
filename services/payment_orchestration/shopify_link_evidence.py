@@ -1,0 +1,365 @@
+"""Unindexed Shopify selections. A read-only Storefront proof followed by purchase-scoped evidence.
+
+Store mapping is operator-owned. Never fetch the product page or use its host to send a credential.
+Only a truly unseen item may take this path. A failed proof is a refusal, never a catalog fallback.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import email.utils
+import json
+import os
+import re
+import time
+from typing import Any, Callable, Mapping, Optional
+
+import httpx
+
+from db.database import database
+from db.reap_agentic_ledger import amount_minor_or_none
+from services import reap_cart_link
+from services.merchant_store_service import parse_api_credentials
+from services.payment_orchestration import a2a_markets, a2a_shipping_address
+from services.reap_agentic_purchase import PurchaseRefused
+from services.seller_admission import exclusion_check as sx
+from services.shopify_domain import normalize_myshopify_domain
+from services.shopify_variant_identity import clean_variant_title
+from services.text_normalization.display_text import clean_product_name
+
+
+PREFIX = "shopify_live:v1:"
+_SWITCH = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED"
+_STORES = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES"
+_VERSION = "2026-04"
+_FRESH_SECONDS = 15
+_ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+_HANDLE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,198}[a-z0-9])?")
+_VARIANT = re.compile(r"[1-9][0-9]{0,19}")
+_QUERY = """
+query LinkSelection($id: ID!) @inContext(country: US) {
+  shop { primaryDomain { host } }
+  localization { country { isoCode currency { isoCode } } }
+  node(id: $id) {
+    __typename
+    ... on ProductVariant {
+      id title availableForSale currentlyNotInStock requiresShipping requiresComponents
+      quantityAvailable quantityRule { minimum increment maximum }
+      quantityPriceBreaks(first: 1) { nodes { minimumQuantity } }
+      price { amount currencyCode }
+      product { id handle title vendor onlineStoreUrl availableForSale requiresSellingPlan }
+    }
+  }
+}
+"""
+
+
+@dataclass(frozen=True)
+class Store:
+    merchant_domain: str
+    shop_domain: str
+    store_id: str
+    merchant_id: str
+
+
+@dataclass(frozen=True)
+class Selection:
+    store: Store
+    product_id: str
+    handle: str
+    variant_id: str
+    quantity: int
+    unit_minor: int
+    available: int
+    brand: str
+    product_name: str
+    variant_title: Optional[str]
+    observed_at: int
+    started: float = field(repr=False)
+
+    @property
+    def product_key(self) -> str:
+        return f"{PREFIX}{self.store.store_id}:{self.product_id}"
+
+    @property
+    def variant_key(self) -> str:
+        return f"{self.product_key}:{self.variant_id}"
+
+    @property
+    def facts(self) -> dict:
+        return {"currency": "USD", "our_price_minor": self.unit_minor,
+                "product_name": self.product_name, "variant_title": self.variant_title}
+
+    def require_fresh(self) -> None:
+        if not 0 <= time.monotonic() - self.started <= _FRESH_SECONDS or not _fresh(self.observed_at):
+            raise PurchaseRefused("row_price_stale")
+
+
+def _fresh(timestamp: int) -> bool:
+    return -2 <= time.time() - timestamp <= _FRESH_SECONDS
+
+
+def configured_store(host: str, *, existing: bool = False) -> Optional[Store]:
+    """Never infer a store from a URL or an alias. A missing/invalid allowlist enables no new route."""
+    if not existing and os.getenv(_SWITCH) != "1":
+        return None
+    try:
+        raw = json.loads(os.getenv(_STORES, "[]"))
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 50:
+            return None
+        stores = [Store(**value) for value in raw]
+        for store in stores:
+            if (not _ID.fullmatch(store.store_id) or not _ID.fullmatch(store.merchant_id)
+                    or len(store.merchant_id) > 50  # the attribution ledger's merchant_id bound
+                    or not _HOST.fullmatch(store.merchant_domain) or len(store.merchant_domain) > 253
+                    or store.merchant_domain.startswith("www.")
+                    or normalize_myshopify_domain(store.shop_domain) != store.shop_domain
+                    or not store.shop_domain):
+                return None
+        if any(len({getattr(s, key) for s in stores}) != len(stores)
+               for key in ("merchant_domain", "shop_domain", "store_id")):
+            return None
+        return next((s for s in stores if s.merchant_domain == host), None)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+async def _store_token(store: Store) -> str:
+    # Exact, unique active installation. No primary-store fallback, admin token, token rotation,
+    # global Storefront credential or request-supplied endpoint.
+    rows = await database.fetch_all(
+        """SELECT store_id, merchant_id, platform, domain, status, api_key
+             FROM merchant_stores
+            WHERE store_id = :id OR (status = 'active' AND lower(trim(domain)) IN (:shop, :host, :www))
+            LIMIT 2""",
+        {"id": store.store_id, "shop": store.shop_domain, "host": store.merchant_domain,
+         "www": "www." + store.merchant_domain},
+    )
+    if len(rows) != 1:
+        raise PurchaseRefused("not_available_on_this_rail")
+    row = rows[0]
+    if (row["store_id"], row["merchant_id"], row["platform"], row["domain"], row["status"]) != (
+            store.store_id, store.merchant_id, "shopify", store.shop_domain, "active"):
+        raise PurchaseRefused("not_available_on_this_rail")
+    creds = parse_api_credentials(row["api_key"])
+    token = creds.get("storefront_access_token")
+    if (not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,256}", token)
+            or token.startswith(("shpat_", "shpca_", "shpss_", "shpsa_"))
+            or token == creds.get("access_token")):
+        raise PurchaseRefused("not_available_on_this_rail")
+    return token
+
+
+async def _known(store: Store, handle: str, variant: str, product_id: Optional[str] = None) -> bool:
+    """Tombstones, incomplete seeds, foreign catalog owners and conflicting IDs all count as known.
+
+    This check only disqualifies the new path. Existing listings still have to pass every original
+    resolver, availability, seller and offer check. Recheck after the remote read with both native IDs.
+    """
+    params = {"host": store.merchant_domain, "www": "www." + store.merchant_domain,
+              "path": "%/products/" + handle + "%", "vid": variant}
+    if await database.fetch_one(
+        """SELECT 1 FROM external_product_seeds
+            WHERE lower(trim(domain)) IN (:host, :www) AND
+                  (lower(canonical_url) LIKE :path OR lower(destination_url) LIKE :path
+                   OR attached_variant_id = :vid)
+            LIMIT 1""", params,
+    ):
+        return True
+    return bool(await database.fetch_one(
+        """SELECT 1 FROM catalog_products p
+            WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
+              AND (lower(p.canonical_url) LIKE :path OR p.source_product_id IN (:pid, :pgid)
+                   OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
+                                AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
+            LIMIT 1""",
+        {**params, "shop": store.shop_domain, "merchant": store.merchant_id, "pid": product_id,
+         "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
+         "suffix": "%:" + variant},
+    ))
+
+
+async def _fetch(store: Store, token: str, gid: str) -> tuple[dict, int]:
+    """One bounded, read-only query. No redirects, ambient proxies, mutations, or provider error logging."""
+    url = f"https://{store.shop_domain}/api/{_VERSION}/graphql.json"
+    async with httpx.AsyncClient(timeout=2.0, trust_env=False, follow_redirects=False) as client:
+        async with client.stream(
+            "POST", url, headers={"X-Shopify-Storefront-Access-Token": token, "Cache-Control": "no-cache"},
+            json={"query": _QUERY, "variables": {"id": gid}},
+        ) as reply:
+            if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
+                    or reply.headers.get("Age", "0") != "0"):
+                raise PurchaseRefused("row_variant_unverified")
+            observed = int(email.utils.parsedate_to_datetime(reply.headers["Date"]).timestamp())
+            if not _fresh(observed):
+                raise PurchaseRefused("row_price_stale")
+            raw = bytearray()
+            async for chunk in reply.aiter_bytes():
+                if len(raw) + len(chunk) > 32768:
+                    raise PurchaseRefused("row_variant_unverified")
+                raw.extend(chunk)
+            body = json.loads(raw)
+            if "errors" in body or not isinstance(body.get("data"), dict):
+                raise PurchaseRefused("row_variant_unverified")
+            return body["data"], observed
+
+
+def _parse(data: dict, observed: int, started: float, store: Store, handle: str,
+           variant: str, quantity: int) -> Selection:
+    country = data["localization"]["country"]
+    node = data["node"]
+    product = node["product"]
+    pid = re.fullmatch(r"gid://shopify/Product/([1-9][0-9]{0,19})", product["id"])
+    if (data["shop"]["primaryDomain"]["host"] != store.merchant_domain
+            or node["__typename"] != "ProductVariant" or node["id"] != "gid://shopify/ProductVariant/" + variant
+            or not pid or product["handle"] != handle
+            or product["onlineStoreUrl"] != f"https://{store.merchant_domain}/products/{handle}"
+            or country["isoCode"] != "US" or country["currency"]["isoCode"] != "USD"):
+        raise PurchaseRefused("row_variant_unverified")
+    rule = node["quantityRule"]
+    minimum, increment, maximum = rule["minimum"], rule["increment"], rule["maximum"]
+    stock = node["quantityAvailable"]
+    if (product["availableForSale"] is not True or node["availableForSale"] is not True
+            or node["currentlyNotInStock"] is not False or node["requiresShipping"] is not True
+            or node["requiresComponents"] is not False or product["requiresSellingPlan"] is not False
+            or type(stock) is not int or stock < quantity or type(minimum) is not int or not 1 <= minimum <= quantity
+            or type(increment) is not int or increment < 1 or quantity % increment
+            or (maximum is not None and (type(maximum) is not int or maximum < quantity))
+            or node["quantityPriceBreaks"]["nodes"] != []):
+        raise PurchaseRefused("row_variant_unverified")
+    price = node["price"]
+    if price["currencyCode"] != "USD":
+        raise PurchaseRefused("row_currency_mismatch")
+    if not isinstance(price["amount"], str) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", price["amount"]):
+        raise PurchaseRefused("row_unpriced")
+    unit = amount_minor_or_none(price["amount"], "USD")
+    if not unit or unit <= 0:
+        raise PurchaseRefused("row_unpriced")
+    vendor = product["vendor"]
+    title = clean_product_name(product["title"])
+    if (not title or not isinstance(vendor, str) or not vendor.strip() or len(vendor) > 255
+            or not vendor.isprintable()):
+        raise PurchaseRefused("seller_identity_unverified")
+    return Selection(store, pid.group(1), handle, variant, quantity, unit, stock, vendor.strip(),
+                     title, clean_variant_title(node["title"]), observed, started)
+
+
+async def _admit_seller(store: Store, brand: Optional[str] = None) -> None:
+    try:
+        await sx.require_seller_not_excluded(domain=store.merchant_domain, merchant_id=store.merchant_id,
+                                             market="US", brand=brand, surface="reap_checkout")
+    except sx.SellerRefused as exc:
+        raise PurchaseRefused(exc.code) from None
+
+
+async def _fresh_proof(store: Store, handle: str, variant: str, quantity: int, *, existing: bool) -> Selection:
+    """One bounded read using the exact installed credential. Check binding on both sides of the read."""
+    if not _HANDLE.fullmatch(handle) or not _VARIANT.fullmatch(variant) or not 1 <= quantity <= 10:
+        raise PurchaseRefused("row_variant_unverified")
+    if configured_store(store.merchant_domain, existing=existing) != store:
+        raise PurchaseRefused("not_available_on_this_rail")
+    token = await _store_token(store)
+    started = time.monotonic()
+    data, observed = await asyncio.wait_for(
+        _fetch(store, token, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
+    )
+    selection = _parse(data, observed, started, store, handle, variant, quantity)
+    if (await _known(store, handle, variant, selection.product_id)
+            or configured_store(store.merchant_domain, existing=existing) != store
+            or await _store_token(store) != token):
+        raise PurchaseRefused("row_variant_unverified")
+    selection.require_fresh()
+    return selection
+
+
+async def select_unseen(*, store: Store, url: str, variant: str, quantity: int,
+                        require_seller: Callable[[str], None]) -> Optional[Selection]:
+    """Call only after store eligibility. Known items retain their existing seller binding."""
+    prefix = f"https://{store.merchant_domain}/products/"
+    handle = url.removeprefix(prefix)
+    if (not url.startswith(prefix) or not _HANDLE.fullmatch(handle) or not _VARIANT.fullmatch(variant)
+            or type(quantity) is not int or not 1 <= quantity <= 10):
+        return None
+    try:
+        if await _known(store, handle, variant):
+            return None
+        require_seller(store.merchant_id)
+        # The migration is operator-applied. A partial deployment must not open a purchase.
+        await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1 = 0")
+        await _admit_seller(store)
+        selection = await _fresh_proof(store, handle, variant, quantity, existing=False)
+        await _admit_seller(store, selection.brand)
+        selection.require_fresh()
+        return selection
+    except PurchaseRefused:
+        raise
+    except Exception:
+        # Never include transport/SQL errors, upstream data or credentials in the answer.
+        raise PurchaseRefused("row_variant_unverified") from None
+
+
+async def save(purchase_id: str, selection: Selection, click_id: str) -> None:
+    """Bound to the same durable transaction as purchase and idempotency claim. Never a catalog write."""
+    selection.require_fresh()
+    await database.execute(
+        """INSERT INTO a2a_shopify_link_evidence
+              (purchase_id, product_key, store_id, merchant_id, merchant_domain, shop_domain, click_id, product_id, handle,
+               variant_id, quantity, unit_minor, available, vendor, observed_at)
+           VALUES (:purchase, :key, :store, :seller, :host, :shop, :click, :product, :handle,
+                   :variant, :quantity, :unit, :available, :vendor, :observed)""",
+        {"purchase": purchase_id, "key": selection.product_key, "store": selection.store.store_id,
+         "seller": selection.store.merchant_id, "host": selection.store.merchant_domain,
+         "shop": selection.store.shop_domain, "click": click_id,
+         "product": selection.product_id, "handle": selection.handle, "variant": selection.variant_id,
+         "quantity": selection.quantity, "unit": selection.unit_minor, "available": selection.available,
+         "vendor": selection.brand, "observed": selection.observed_at},
+    )
+
+
+async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
+    """Fresh pre-send proof. Never called by polling, recovery, or a pending-write reconciliation."""
+    try:
+        evidence = await database.fetch_one(
+            """SELECT merchant_id, store_id, shop_domain, vendor, variant_id, product_id, handle, click_id, observed_at
+                 FROM a2a_shopify_link_evidence
+                WHERE purchase_id = :purchase AND product_key = :key AND merchant_domain = :host
+                  AND quantity = :quantity AND unit_minor = :unit""",
+            {"purchase": row["id"], "key": row["product_key"], "host": row["merchant_domain"],
+             "quantity": row["quantity"], "unit": row["our_price_minor"]},
+        )
+        if not evidence or not evidence["merchant_id"] or not evidence["vendor"] or row["currency"] != "USD":
+            return "seller_check_unavailable"
+        await sx.require_seller_not_excluded(
+            domain=row["merchant_domain"], merchant_id=evidence["merchant_id"], brand=evidence["vendor"],
+            market="US", surface="a2a_rail", worker=True,
+        )
+        # Validate the original observation against its purchase time. Buyer approval can take
+        # minutes, so only the new proof below must be fresh relative to the current clock.
+        created = row["created_at"]
+        if isinstance(created, str):
+            created = datetime.fromisoformat(created)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if not -3 <= created.timestamp() - evidence["observed_at"] <= _FRESH_SECONDS + 1:
+            return "seller_check_unavailable"
+        host = row["merchant_domain"]
+        cart = row["checkout_url"]
+        if (not cart or reap_cart_link.validate_cart_link(
+                cart, click_id=evidence["click_id"], shop_domain=host, market="US") != cart
+                or reap_cart_link.cart_link_host(cart) != host
+                or reap_cart_link.cart_link_line(cart) != (evidence["variant_id"], row["quantity"])
+                or not a2a_markets.address_matches_currency(
+                    a2a_shipping_address._address(row["shipping_address"]), "USD")):
+            return "seller_check_unavailable"
+        store = Store(host, evidence["shop_domain"], evidence["store_id"], evidence["merchant_id"])
+        fresh = await _fresh_proof(store, evidence["handle"], evidence["variant_id"], row["quantity"], existing=True)
+        if (fresh.product_id != evidence["product_id"] or fresh.product_key != row["product_key"]
+                or fresh.brand != evidence["vendor"] or fresh.unit_minor != row["our_price_minor"]):
+            return "seller_check_unavailable"
+    except sx.SellerRefused as exc:
+        return exc.code
+    except Exception:
+        return "seller_check_unavailable"
+    return None

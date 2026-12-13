@@ -258,7 +258,9 @@ def _routing_plan(
     market (services/payment_orchestration/router.decision_record). `policy` and `market` are written
     only when well-formed: a value that is not is left out, never stored as given and never an error
     (this runs on the best-effort parent write, after the purchase has committed)."""
-    plan: Dict[str, Any] = {"rail": rail, "executor": "rail_managed", "basis": basis}
+    # The rail's executor, as the parent row's own column says it (services/payment_orchestration/rails.RAIL_EXECUTOR).
+    plan: Dict[str, Any] = {"rail": rail, "executor": "ucp_complete" if rail == "shop_pay" else "rail_managed",
+                            "basis": basis}
     if dropped:
         plan["dropped"] = {str(k): str(v) for k, v in dropped.items()}
     if isinstance(policy, str) and _POLICY_RE.fullmatch(policy):
@@ -360,6 +362,61 @@ async def ensure_a2a_parent(
         _SELECT_PARENT_ID_SQL, {"rail": "a2a", "rail_purchase_id": rail_purchase_id}
     )
     return str(row["id"]) if row else None
+
+
+_INSERT_SHOP_PAY_PARENT_SQL = """
+    INSERT INTO agent_purchases (
+        id, rail, executor, rail_purchase_id, agent_id, agent_user_ref_hash, routing_plan,
+        created_at
+    )
+    SELECT :id, 'shop_pay', 'ucp_complete', r.id, r.agent_id, r.agent_user_ref_hash,
+           CAST(:routing_plan AS JSONB), r.created_at
+      FROM shop_pay_purchases r
+     WHERE r.id = :rail_purchase_id
+    ON CONFLICT (rail, rail_purchase_id) DO NOTHING
+"""
+_INSERT_SHOP_PAY_PARENT_SQL_SQLITE = _INSERT_SHOP_PAY_PARENT_SQL.replace(
+    "CAST(:routing_plan AS JSONB)", ":routing_plan"
+)
+
+
+async def ensure_shop_pay_parent(
+    rail_purchase_id: str, *, basis: str = "orchestrator_selected_rail", dropped: Optional[Mapping[str, str]] = None,
+    policy: Optional[str] = None, market: Optional[str] = None,
+) -> Optional[str]:
+    """The parent id for a Shop Pay purchase (ADR-036), writing it if absent; None when no such child row. Same
+    contract as `ensure_a2a_parent`: identity copied from the committed child, idempotent (an existing parent keeps
+    the plan it was written with). The executor is the rail's own (`ucp_complete`)."""
+    rail_purchase_id = str(rail_purchase_id or "").strip()
+    if not rail_purchase_id:
+        return None
+    values = {
+        "id": new_purchase_id(),
+        "routing_plan": _routing_plan(basis, "shop_pay", dropped, policy=policy, market=market),
+        "rail_purchase_id": rail_purchase_id,
+    }
+    if IS_POSTGRES:
+        await database.execute(_INSERT_SHOP_PAY_PARENT_SQL, values)
+    else:
+        await database.execute(_INSERT_SHOP_PAY_PARENT_SQL_SQLITE, values)
+    row = await database.fetch_one(
+        _SELECT_PARENT_ID_SQL, {"rail": "shop_pay", "rail_purchase_id": rail_purchase_id}
+    )
+    return str(row["id"]) if row else None
+
+
+_SELECT_SHOP_PAY_MISSING_PARENTS_FOR_OWNER_SQL = """
+    SELECT r.id
+      FROM shop_pay_purchases r
+     WHERE r.agent_id = :agent_id
+       AND r.agent_user_ref_hash = :agent_user_ref_hash
+       AND NOT EXISTS (
+            SELECT 1 FROM agent_purchases p
+             WHERE p.rail = 'shop_pay' AND p.rail_purchase_id = r.id
+           )
+     ORDER BY r.created_at DESC, r.id DESC
+     LIMIT :limit
+"""
 
 
 _SELECT_REAP_MISSING_PARENTS_SQL = """
@@ -602,6 +659,28 @@ async def heal_a2a_parents_for_owner(
         },
     )
     return await _heal_rows("owner", "a2a", rows, ensure_a2a_parent, deferred=deferred,
+                            limit=_clamp(limit, maximum=500), tally=Counter())
+
+
+async def heal_shop_pay_parents_for_owner(
+    agent_id: str, agent_user_ref_hash: str, *, limit: int = 100
+) -> int:
+    """The owner-scoped heal for the Shop Pay rail, newest first (see `heal_reap_parents_for_owner`). Reads nothing
+    while the rail's table is not built (SHOP_PAY_RAIL_SCHEMA off): 0, as with no rows."""
+    from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
+
+    if not shop_pay_rail_schema_enabled():
+        return 0
+    deferred = _deferred_ids("owner", "shop_pay")
+    rows = await database.fetch_all(
+        _SELECT_SHOP_PAY_MISSING_PARENTS_FOR_OWNER_SQL,
+        {
+            "agent_id": agent_id,
+            "agent_user_ref_hash": agent_user_ref_hash,
+            "limit": _clamp(limit + len(deferred), maximum=500),
+        },
+    )
+    return await _heal_rows("owner", "shop_pay", rows, ensure_shop_pay_parent, deferred=deferred,
                             limit=_clamp(limit, maximum=500), tally=Counter())
 
 

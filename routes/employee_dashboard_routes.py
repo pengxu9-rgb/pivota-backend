@@ -281,6 +281,8 @@ async def _fetch_employee_merchant_analytics(merchant_id: str) -> Dict[str, Any]
         "order_growth": round(order_growth, 1),
         "revenue_growth": round(revenue_growth, 1),
         "gmv_growth": round(gmv_growth, 1),
+        "paid_order_share_pct": payment_success_rate,
+        "metric_basis": "legacy_paid_orders_over_orders",
         "conversion_rate": payment_success_rate,
         "order_generation_rate": 100.0 if orders_last_30 > 0 else 0.0,
         "total_order_attempts": orders_last_30,

@@ -147,6 +147,7 @@ from routes.agent_account import router as agent_account_router  # Agent account
 from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
 from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
+from routes.offer_trace import router as offer_trace_router
 from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
 from routes.identity_lane_intake import router as identity_lane_intake_router
 from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
@@ -426,6 +427,7 @@ from routes.agent_internal_decision_slates import router as agent_internal_decis
 from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
 import routes.agent_internal_shop_pay_login as agent_internal_shop_pay_login
+import routes.agent_internal_shop_pay_checkout as agent_internal_shop_pay_checkout
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
 from routes.buyer_api import router as buyer_router
@@ -436,6 +438,7 @@ from routes.outbound_links import router as outbound_links_router
 from routes.attribution_conversions import router as attribution_conversions_router
 from routes.merchant_events import router as merchant_events_router
 from routes.cafe24_integration import router as cafe24_integration_router
+from routes.magento_payment_acceptance import router as magento_payment_acceptance_router
 from routes.magento_integration import router as magento_integration_router
 from routes.adobe_commerce_events import router as adobe_commerce_events_router
 from routes.cafe24_webhooks import router as cafe24_webhooks_router
@@ -1238,6 +1241,7 @@ app.include_router(agent_commerce_reap_router)
 # GET /agent/v2/commerce/purchases[/{id}]: the rail-neutral purchase read (payment orchestration
 # P0). Read-only; dark (404) unless AGENT_PURCHASE_LEDGER_ENABLED, read per request.
 app.include_router(agent_commerce_purchases_router)
+app.include_router(offer_trace_router)
 # POST /agent/v2/storefront-handoffs[/read]: the UCP storefront hand-off record (FIX_PLAN O-02), written
 # and read by the gateway for the partner it vouches for. Dark (404) unless
 # UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
@@ -1463,6 +1467,7 @@ app.include_router(outbound_links_router)  # Outbound links (resolve + redirect 
 app.include_router(attribution_conversions_router)  # Non-custodial conversion-report / receipt-ingest API (#1482)
 app.include_router(merchant_events_router)  # Platform-neutral Agent Commerce event ingestion
 app.include_router(cafe24_integration_router)  # Cafe24 OAuth/manual connection and catalog adapter
+app.include_router(magento_payment_acceptance_router)
 app.include_router(magento_integration_router)  # Magento/Adobe Commerce native REST catalog adapter
 app.include_router(adobe_commerce_events_router)  # Signed Adobe I/O order/payment/refund events
 app.include_router(cafe24_webhooks_router)  # Cafe24 Data Bridge + order lifecycle events
@@ -1538,6 +1543,7 @@ app.include_router(agent_internal_decision_slates_router)  # Gateway-served slat
 app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
 agent_internal_shop_pay_login.mount(app)  # Shop Pay rail sign-in for the AgenPas gateway (ADR-036 D4); registered only with SHOP_PAY_LOGIN_ENABLED on at startup
+agent_internal_shop_pay_checkout.mount(app)  # Shop Pay rail review + Pay tap for the AgenPas gateway (ADR-036); registered only with SHOP_PAY_CHECKOUT_ROUTES_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
 app.include_router(refund_api_router)  # Refund processing

@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from db.database import database
+from services.purchase_item_evidence import enabled_for as capture_item
 from services.commerce_attribution_service import (
     close_external_order_conversion,
     extract_click_id_from_note_attributes,
@@ -454,6 +455,7 @@ async def _process_order(
         payment_gateways=paid_gateways,
         # ADR-009 §D3: the store we polled IS the converting store-of-record.
         converting_shop_domain=shop_domain,
+        **({"shopify_receipt_source": "poller"} if capture_item(merchant_id, shop_domain) else {}),
     )
     if is_skipped_claimed(result):
         # Reap already closed this cart-link sale's click (mig 230). NOT "closed": nothing was.
@@ -508,12 +510,15 @@ async def poll_external_conversions_for_merchant(
     run_started = now
     summary["updated_at_min"] = updated_at_min.astimezone(timezone.utc).isoformat()
 
+    fields = _ORDER_FIELDS
+    if capture_item(merchant_id, shop_domain):
+        fields += ",cancelled_at,line_items"
     base_params = {
         "status": "any",
         "financial_status": "paid",
         "limit": ORDERS_PAGE_LIMIT,
         "updated_at_min": updated_at_min.astimezone(timezone.utc).isoformat(),
-        "fields": _ORDER_FIELDS,
+        "fields": fields,
     }
 
     page_info: Optional[str] = None
@@ -527,7 +532,7 @@ async def poll_external_conversions_for_merchant(
         # `fields` is allowed with a cursor, and every page needs it: without it a later page comes back
         # as whole orders, card details and buyer contact included, though the closer reads none of it.
         params = (
-            {"limit": ORDERS_PAGE_LIMIT, "page_info": page_info, "fields": _ORDER_FIELDS}
+            {"limit": ORDERS_PAGE_LIMIT, "page_info": page_info, "fields": fields}
             if page_info
             else base_params
         )
