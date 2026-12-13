@@ -936,3 +936,250 @@ async def test_another_host_on_the_row_is_still_row_not_found_on_every_door(clie
     created = await client.post(CREATE, json=create_body(witness, "other-host-reap", by="variant_id"))
     assert error(created) == "row_not_found", created.text
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+# The partner preview lives on the unified endpoint. Its first capability is a stored
+# A2A cart selection. Only worker health and auth are fixtures. Both dialects run these.
+LINK_PREPARE = DOOR + "/prepare"
+
+
+@pytest.fixture
+def link_pilot(monkeypatch, prepare_auth_agent, door_mounted):
+    import routes.agent_commerce_purchases as unified
+    from services.payment_orchestration import router as rails
+
+    for flag in ("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "AGENT_PURCHASE_LEDGER_ENABLED",
+                 "PAYMENT_ORCHESTRATOR_ENABLED", "A2A_RAIL_ENABLED", rails.A2A_RAIL_CREATE_ENABLED_ENV):
+        monkeypatch.setenv(flag, "1")
+    monkeypatch.setenv(rails.A2A_RAIL_PILOT_AGENT_IDS_ENV, prepare_auth_agent)
+    monkeypatch.setenv(rails.A2A_RAIL_MERCHANTS_ENV, f"{DOMAIN}:US")
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    monkeypatch.delenv(rails.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    monkeypatch.delenv(rails.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, raising=False)
+    monkeypatch.setenv("REAP_AGENTIC_ENABLED", "0")
+    monkeypatch.setenv("REAP_AGENTIC_CREATE_ENABLED", "0")
+
+    async def healthy():
+        return True
+
+    monkeypatch.setattr(unified, "_a2a_heartbeats_fresh", healthy)
+
+
+async def test_link_prepare_without_reap_or_prior_search_is_read_only(client, monkeypatch, link_pilot):
+    await seed(monkeypatch)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "0")
+    before = await unchanged_state()
+    execute = database.execute
+
+    async def read_only(query, *args, **kwargs):
+        assert IS_POSTGRES and query == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        return await execute(query, *args, **kwargs)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(database, "execute", read_only)
+        response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["execution_rail"] == "a2a"
+    selected = response.json()["selection"]
+    assert selected == {
+        "item_source": "cart_link", "product_key": PRODUCT, "variant_id": VARIANT, "variant_key": SKU,
+        "merchant_domain": DOMAIN, "market": "US", "quantity": 1, "unit_price_minor": 1399,
+        "currency": "USD", "product_name": "Lip Ink", "variant_title": None,
+    }
+    assert await unchanged_state() == before
+
+    # A preview never freezes price. A real create re-reads the original URL and refuses
+    # changed money before it can issue the click, let alone open a purchase.
+    await database.execute("UPDATE catalog_offers SET merchant_effective_price = 17")
+    request = url_create_body(selected, "price-moved")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 409 and error(response) == "price_changed", response.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("gate", [
+    "AGENT_PURCHASE_LINK_PREPARE_ENABLED", "PAYMENT_ORCHESTRATOR_ENABLED", "AGENT_PURCHASE_LEDGER_ENABLED",
+    "A2A_RAIL_ENABLED", "A2A_RAIL_CREATE_ENABLED", "A2A_RAIL_PILOT_AGENT_IDS",
+])
+async def test_link_prepare_dark_before_parsing_or_sql(client, monkeypatch, link_pilot, gate):
+    monkeypatch.delenv(gate, raising=False)
+    with monkeypatch.context() as patches:
+        forbid_sql(patches)
+        response = await client.post(LINK_PREPARE, content="not json")
+    assert response.status_code == 404 and error(response) == "not_available"
+
+
+async def test_link_prepare_never_looks_up_a_woo_seller_as_a_shopify_listing(client, monkeypatch, link_pilot):
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    with monkeypatch.context() as patches:
+        forbid_sql(patches)
+        response = await client.post(LINK_PREPARE, json=url_body())
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+@pytest.mark.parametrize("change", [
+    {"quantity": True}, {"quantity": 0}, {"quantity": 11}, {"variant_id": 1}, {"variant_id": "0"},
+    {"variant_id": None}, {"variant_id": VARIANT + " "}, {"product_url": URL + "?variant=42"},
+    {"product_url": URL + "#%76ariant=42"}, {"product_url": "https://other.example/products/ink"},
+    {"product_url": URL.replace("https:", "http:")}, {"product_url": URL.replace(DOMAIN, DOMAIN + ":80")},
+    {"product_key": PRODUCT}, {"product_key": None}, {"unit_price_minor": 1}, {"buyer": {}},
+    {"payment_preference": {"rail": "a2a"}}, {"market_country": "USA"},
+])
+async def test_link_prepare_selectors_only(client, monkeypatch, link_pilot, change):
+    request = {**url_body(), **change}
+    with monkeypatch.context() as patches:
+        forbid_sql(patches)
+        response = await client.post(LINK_PREPARE, json=request)
+    assert response.status_code == 400 and error(response) == "invalid_request", response.text
+
+
+async def test_link_prepare_needs_buyer_and_merchant_scope(client, monkeypatch, prepare_auth_app, link_pilot):
+    from routes.agent_auth import get_agent_context
+    from routes.agent_user_auth import get_agent_user_context
+
+    await seed(monkeypatch)
+    deps = prepare_auth_app.dependency_overrides
+    with monkeypatch.context() as patches:
+        patches.setitem(deps, get_agent_user_context, lambda: None)
+        forbid_sql(patches)
+        assert (await client.post(LINK_PREPARE, json=url_body())).status_code == 401
+    caller = await deps[get_agent_context]()
+    monkeypatch.setattr(caller, "can_access_merchant", lambda merchant: merchant in caller.allowed_merchants)
+    for allowed in ([], ["somebody_else"]):
+        monkeypatch.setattr(caller, "allowed_merchants", allowed)
+        for url in (URL, URL + "-unknown"):
+            r = await client.post(LINK_PREPARE, json=url_body(url))
+            assert r.status_code == 404 and error(r) == "not_available", r.text
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("cold", "row_not_found"), ("proof", "row_variant_unverified"), ("merchant", "merchant_not_eligible"),
+    ("sku", "row_currency_mismatch"), ("limit", "amount_over_limit"), ("price", "row_price_ambiguous"),
+])
+async def test_link_prepare_evidence_checks(client, monkeypatch, link_pilot, failure, reason):
+    await seed(monkeypatch, proof=failure != "proof")
+    if failure == "merchant":
+        await database.execute("DELETE FROM tierb_cart_link_eligibility")
+    elif failure == "sku":
+        await database.execute("UPDATE catalog_skus SET currency='EUR'")
+    elif failure == "limit":
+        monkeypatch.setenv("A2A_RAIL_MAX_TOTAL_MINOR", "USD:2000")
+    elif failure == "price":
+        await database.execute(
+            "INSERT INTO catalog_offers (offer_id,sku_key,product_key,merchant_id,currency,"
+            "merchant_effective_price,availability) SELECT 'other',sku_key,product_key,merchant_id,"
+            "currency,14.99,availability FROM catalog_offers WHERE offer_id='prepare-offer'"
+        )
+    before = await unchanged_state()
+    request = url_body(URL + "-unknown" if failure == "cold" else URL, quantity=2)
+    response = await client.post(LINK_PREPARE, json=request)
+    assert response.status_code == 409 and error(response) == reason, response.text
+    assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("failure", ["worker", "merchant", "run_condition", "market"])
+async def test_link_prepare_no_resolution_before_admission(client, monkeypatch, link_pilot, failure):
+    import routes.agent_commerce_purchases as unified
+
+    async def refused(*args, **kwargs):
+        return False
+
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    if failure == "worker":
+        monkeypatch.setattr(unified, "_a2a_heartbeats_fresh", refused)
+    elif failure == "merchant":
+        monkeypatch.delenv("A2A_RAIL_MERCHANTS")
+    elif failure == "run_condition":
+        monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "a2a")
+        monkeypatch.setattr(unified.agent_run_condition, "agent_may_run", refused)
+    else:
+        monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    response = await client.post(LINK_PREPARE, json=url_body())
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+@pytest.mark.parametrize("failure, status, reason", [
+    ("price", 409, "row_price_ambiguous"), ("sku", 409, "row_currency_mismatch"),
+    ("http", 400, "invalid_request"),
+])
+async def test_link_policy_new_start_rechecks_preview_evidence(
+    client, monkeypatch, link_pilot, failure, status, reason,
+):
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "link-policy-changed")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    if failure == "price":
+        # The cheapest offer is unchanged, but the same seller now quotes two prices.
+        await database.execute(
+            "INSERT INTO catalog_offers (offer_id,sku_key,product_key,merchant_id,currency,"
+            "merchant_effective_price,availability) SELECT 'other',sku_key,product_key,merchant_id,"
+            "currency,14.99,availability FROM catalog_offers WHERE offer_id='prepare-offer'"
+        )
+    elif failure == "sku":
+        await database.execute("UPDATE catalog_skus SET currency='EUR'")
+    else:
+        request["product_url"] = URL.replace("https:", "http:")
+    before = await unchanged_state()
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == status and error(response) == reason, response.text
+    assert await unchanged_state() == before
+
+
+@pytest.mark.parametrize("rail", ["a2a", "reap"])
+@pytest.mark.parametrize("scope", ["empty", "other", "revoked"])
+async def test_link_prepare_cannot_bypass_scope_by_creating_directly(
+    client, monkeypatch, link_pilot, prepare_auth_app, rail, scope,
+):
+    from routes.agent_auth import get_agent_context
+    from reap_selection_prepare_cases import SELLER
+
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    monkeypatch.setenv("REAP_AGENTIC_ENABLED", "1")
+    monkeypatch.setenv("REAP_AGENTIC_CREATE_ENABLED", "1")
+    caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
+    allowed = {"empty": [], "other": ["other"], "revoked": [SELLER]}[scope]
+    monkeypatch.setattr(caller, "allowed_merchants", allowed)
+    if scope == "revoked":
+        # Rights can change after the preliminary lookup. Check the actual priced seller too.
+        answers = iter((True, False))
+        monkeypatch.setattr(caller, "can_access_merchant", lambda _: next(answers))
+    before = await unchanged_state()
+    request = url_create_body(selected, "scope-check")
+    request["payment_preference"] = {"rail": rail}
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 404 and error(response) == "not_available_on_this_rail", response.text
+    assert await unchanged_state() == before
+
+
+async def test_link_prepare_scope_change_allows_same_owner_replay_but_no_new_purchase(
+    client, monkeypatch, link_pilot, prepare_auth_app,
+):
+    from routes.agent_auth import get_agent_context
+    from reap_selection_prepare_cases import SELLER
+
+    await seed(monkeypatch)
+    caller = await prepare_auth_app.dependency_overrides[get_agent_context]()
+    monkeypatch.setattr(caller, "allowed_merchants", [SELLER])
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    monkeypatch.setenv("REAP_AGENTIC_ENABLED", "1")
+    monkeypatch.setenv("REAP_AGENTIC_CREATE_ENABLED", "1")
+    request = url_create_body(selected, "prior-owner")
+    request["payment_preference"] = {"rail": "reap"}
+    opened = await client.post(DOOR, json=request)
+    assert opened.status_code == 202, opened.text
+    monkeypatch.setattr(caller, "allowed_merchants", [])
+    retry = await client.post(DOOR, json=request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == opened.json()["purchase_id"], retry.text
+    request["idempotency_key"] = "new-attempt"
+    denied = await client.post(CREATE, json=request)
+    assert denied.status_code == 404, denied.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1
