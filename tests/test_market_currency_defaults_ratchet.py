@@ -152,6 +152,9 @@ ROUTE_SEED_FILES = (
 #: both. A pattern with `*` files a whole family; a plain name files one file and must exist.
 #: Being listed here does NOT mean "never scanned": a file a seed route imports is scanned anyway.
 NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
+    "unmounted first-party review, reachable only in an isolated test app with a buyer account session": (
+        "accounts_saved_card_review.py",
+    ),
     "admin console and one-off maintenance endpoints, behind the admin key or an employee login; "
     "no partner credential reaches them": (
         "admin_*", "ap2_agent_registration.py", "ap2_trusted_issuers_admin.py", "funnel_metrics_routes.py",
