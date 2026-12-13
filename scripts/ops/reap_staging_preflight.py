@@ -453,6 +453,9 @@ _LINKS = (
     Link("partner_agent_merchant_blocks", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("partner_agent_merchant_blocks", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "agent_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
+    Link("a2a_shopify_link_evidence", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
     Link("acp_delegate_allowances", ("checkout_session_id",), "acp_checkout_sessions", ("id",), up=False),
     Link("delegate_tokens", ("checkout_session_id",), "checkout_sessions", ("id",), up=False),
@@ -1036,6 +1039,11 @@ HOLD_REASONS = {
     "idempotency_keys": "a request-key store: the key is what stops a second one",
     "mvp_events": "append-only, hash chained",
     "mvp_idempotency_keys": "a request-key store: the key is what stops a second one",
+    "offer_checkout_bindings": "immutable scoped reference from the chosen offer to its winning payment rail",
+    "offer_intents": "buyer alias and request are part of the primary key shared by choices and observations",
+    "offer_observations": "buyer and request are part of the key and seller actions refer to one another",
+    "offer_payment_adjustments": "immutable cumulative refund evidence tied to the canonical receipt",
+    "offer_payment_facts": "immutable submission and receipt evidence used for reconciliation",
     "pcs_audit_logs": "append-only, hash chained",
     "pcs_evidence_packs": "immutable by version, signed",
     "pcs_order_facts": "append-only, hash chained",
@@ -1679,6 +1687,7 @@ a2a_rail_held_wait_close_audit: purchase_id from_state from_code from_state_ente
 a2a_rail_manual_resolution_audit: purchase_id from_state from_code from_state_entered_at resolved_state resolution_code provider_status operator_ref evidence_source evidence_reference!f evidence_file_sha256 evidence_observed_at provider_reference_kind provider_reference!f attests_no_authorization attests_no_merchant_order lookup_ran lookup_agreed provider_origin evidence_sha256 recorded_at
 a2a_rail_purchases: id member_id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity currency our_price_minor consent_version consented_at payment_method_id=k payment_token_id=k quote_id order_id quoted_total_minor final_total_minor shipping_minor tax_minor buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code pending_write pending_write_at attempts next_poll_at claimed_by claimed_at buyer_email=c shipping_address=c contact_purged_at created_at updated_at state_entered_at terminal_at checkout_task_id ceiling_source checkout_lookups card_network=k card_last4=k card_method_id=k card_options=k card_confirmed_at card_new_requested_at
 a2a_rail_worker_heartbeat: id ticked_at
+a2a_shopify_link_evidence: purchase_id product_key store_id merchant_id merchant_domain shop_domain click_id product_id handle variant_id quantity unit_minor available vendor observed_at
 a9_4_backfill_checkpoint: phase ref_id observed_id previous_value status updated_at
 a9_4_barekey_restore_snapshot: seed_id current_apk restore_apk applied_at captured_at
 acp_checkout_sessions: id merchant_id agent_id platform status buyer=c items=xa fulfillment_address=c quote=x metadata=x currency total_cents order_id completion=x idempotency_key capture_attempt psp_idempotency_key created_at updated_at completed_at expires_at
@@ -1984,6 +1993,12 @@ niche_target_outcomes: id merchant_id normalized_query ownership_state opportuni
 nonce_tracker: nonce agent_id consent_id used_at expires_at request_path
 observed_store_offer_verifications: deal_id variant_id canonical_variant_id state verified_at expires_at verified_via authorized_by ref_quantity ref_unit_price ref_compare_at_price ref_subtotal ref_discount_amount ref_currency ref_automatic_discounts failure_reason created_at updated_at
 observed_store_offers: deal_id deal_key seller_id market code platform_rule_ref program_id kind value currency min_subtotal new_customer_only once_per_customer segment_limited usage_limited eligibility_known scope_kind scope_refs starts_at ends_at source source_url observed_at terms_text orders_seen orders_applied last_order_at created_at updated_at
+offer_checkout_bindings: action_id!f agent_id channel created_at currency market merchant_domain owner_hash!f platform product_key quantity rail rail_purchase_id!f request_id!f route_decision!x snapshot_id!f unit_minor variant_id
+offer_graph_grants: agent_id evidence_ref merchant_domain valid_from valid_until
+offer_intents: agent_id channel created_at decision_id!f entry_mode identity_basis is_test market owner_hash!f provider request_id!f
+offer_observations: action_id!f agent_id channel choice_action_id!f created_at currency event merchant_ref offer_ref owner_hash!f price_minor prior_action_id!f product_ref provider quantity rank request_id!f variant_ref
+offer_payment_adjustments: observed_at rail rail_purchase_id!f receipt_key!f refunded_minor
+offer_payment_facts: amount_minor currency executor fact occurred_at provider rail rail_purchase_id!f receipt_key!f submission_key!f
 operation_cost_config: id operation_type base_cost_credits tier_multipliers_json version effective_from effective_until status created_at updated_at
 ops_category_override: category_id pinned hidden display_name_override image_override priority_boost updated_by reason updated_at
 order_events: id event_type merchant_id order_id product_ids total_amount currency payment_method status error_message=x metadata=x created_at

@@ -94,3 +94,96 @@ accepted by the PaaS Integration Token connection route.
 - https://developer.adobe.com/events/docs/guides/
 - https://developer.adobe.com/commerce/extensibility/webhooks/api
 - https://developer.adobe.com/commerce/webapi/rest/authentication/server-to-server
+
+## Scoped merchant catalog
+
+The merchant catalog extension defaults off. In an authorized test environment set
+`MAGENTO_MERCHANT_CATALOG_ENABLED=true`, then connect with `use_catalog_grant=true`.
+The returned store ID binds each permitted view and its native website. Legacy
+connections keep the original universal sync path. An already-synced legacy store
+requires identity reconciliation before moving its numeric IDs to scoped IDs.
+
+Use the existing `POST /merchant/integrations/commerce-index/sources` with
+provider `magento`, status `active`, a real `consent_ref`, and the authorized
+mapping at `source_metadata.magento_views[store_id][store_view_code]`. Keep
+existing approved views when updating that source contract. A view records:
+
+| Field | Meaning |
+| --- | --- |
+| `store_url` | Exact normalized HTTPS origin and optional installation path on the connected store |
+| `market`, `currency` | Explicit buyer market and currency. REST catalog prices also require a matching observed website base currency |
+| `catalog_storage` | `request_only` for transient discovery, or `durable` for canonical publication |
+| `allow_discovery` | Permission to return normalized catalog pages. Canonical catalog publication and buyer-facing offers also require this grant |
+| `allow_live_quote` | Permission to read a fresh storefront quote for one exact parent and variant |
+| `allow_matching` | Permission to process variant identifiers through shared matching and enrichment |
+| `retained_use` | Set `ongoing_publication_and_derivatives` only when Pivota may continue holding and publishing existing copies and derivations after access ends, including enrichment/model processing |
+| `expires_at` | Optional timezone-qualified end of access. Expired or malformed terms close reads and reingest |
+
+Disabling the source or removing a view stops new scoped requests. A revocable
+discovery or limited-retention agreement can use request-only reads. These return
+`Cache-Control: private, no-store` and create no local catalog, identity or matching
+rows. Existing durable systems preserve content keys, quality snapshots and derived
+indexes. Use request-only access for a grant requiring erasure of those copies on
+withdrawal. Source quarantine can suppress selected readers and the existing
+pruner can tombstone listings, but neither purges shared derivatives. Reserve
+the `adobe_platform_feed` provider for future contracts. Its adapter and activation
+are disabled.
+
+All of these POST operations resolve an active merchant store and its exact view:
+
+| Suffix under `/integrations/magento/{store_id}` | Body in addition to `store_view_code` | Result |
+| --- | --- | --- |
+| `/capabilities` | None | Read-only REST collection check where allowed and GraphQL schema evidence for storefront, catalog and cart. An unavailable schema yields unknown capabilities |
+| `/catalog/read-page` | Optional `after_entity_id`, `updated_since`, and `limit` (1–100) | One transient normalized page for authorized discovery |
+| `/catalog/sync-page` | Same | Idempotent cache/Commerce Graph ingest, counts and next entity cursor |
+| `/live-offer` | Exact `parent_sku`, `variant_sku`, `market`, `currency` | Current final price plus currency and stock state, or an unverified response. No quantity guarantee |
+
+In a sandbox set `PIVOTA_MERCHANT_TOKEN` to its merchant session credential and run:
+
+```sh
+python scripts/sync_magento_catalog.py --base-url "$PIVOTA_TEST_ORIGIN" \
+  --store-id "$STORE_ID" --store-view-code "$STORE_VIEW" --checkpoint ./magento-cursor.json
+```
+
+The runner performs a full pass first. Later runs include products updated since
+the start of the preceding successful pass. A child-only change may leave its
+parent's timestamp untouched, so each delta page also lists configurable parents
+and asks Magento once for the IDs updated since the cursor. A parent's children
+are re-read only when the parent or one of its `configurable_product_links`
+changed. If that ID list is unreadable or over 1,000 IDs, every parent on the
+page is re-read. Sales never move `updated_at` (Magento records them as
+reservations), so sale-driven stock is left to the serving-time live check.
+
+Neither `GET /V1/products` nor `/configurable-products/{sku}/children` returns
+`stock_item` on Magento 2.4.8. Each scoped page therefore makes one storefront
+GraphQL read (`products(filter: {sku: {in: ...}})`, `Store` = the granted view) for
+its parent SKUs. Magento's `stock_status` (salable, MSI reservations included)
+sets each variant's `available`; a child is available only with its parent, and a
+SKU the storefront does not return (out of stock and hidden, not visible, disabled)
+is unavailable. Quantities stay unknown (0). If that read fails the page fails and
+the cursor stays. Legacy page-number reads are unchanged and still carry no stock.
+
+The checkpoint binds
+origin, store, and view. It advances only after page acceptance. `--full` detects
+hard deletions and assignment changes that produced no update event. Use periodic
+full passes in addition to deltas. Pages reflect successive merchant reads, not
+a transactionally frozen snapshot.
+
+The full pass reconciles only the entity-ID interval it read in the selected
+store/view/market namespace. A delta reconciles explicitly withdrawn products
+and removed child memberships. The existing `CATALOG_SYNC_PRUNE_TOMBSTONE_ENABLED`
+switch and scope cap govern retirement; a blocked reconciliation returns 409 and
+leaves the cursor for retry. Currencies and observed website ID come from store
+configuration, with a website filter on the products REST request. SKU and entity
+ID are scoped to the listing. Verified GTINs flow to existing matching. Product
+referrals use the merchant's same-host scoped base link and the existing attributed
+redirect. Inventory and base price caches never authorize payment. Sandbox and
+merchant acceptance must establish actual merchant-specific offers.
+
+[Adobe REST search criteria](https://developer.adobe.com/commerce/webapi/rest/use-rest/performing-searches) ·
+[Store configuration](https://developer.adobe.com/commerce/webapi/graphql/schema/store/queries/store-config) ·
+[Configurable product variants](https://developer.adobe.com/commerce/webapi/graphql/schema/products/interfaces/types/configurable)
+
+## Checkout and payment
+
+The gateway owns the native guest-cart client and isolated Open Source environment in `PIVOTA-Agent/integrations/magento-sandbox`. The corresponding backend read test is `tests/test_magento_open_source_sandbox.py`. Adobe Shopper MCP has a separate tenant binding and sandbox operator command in the gateway's `mcp-server` package. Payment acceptance is scoped to the exact merchant, view, market, currency, checkout method, rail and program. [Partner evidence and AgenPaz routing](MAGENTO_PAYMENT_ACCEPTANCE.md)

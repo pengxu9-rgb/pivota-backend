@@ -577,6 +577,124 @@ rather than leaving that purchase out (a missing row would read as a purchase th
 {"purchases": [{"purchase_id": "pp_…", "…": "…"}], "limit": 20}
 ```
 
+## `POST /agent/v2/commerce/purchases/prepare`
+
+Preview one product link without making a catalog search first. Both authentication
+headers above are required. The first supported execution path is the A2A cart-link pilot.
+The endpoint defaults to off. In addition to `AGENT_PURCHASE_LINK_PREPARE_ENABLED=1`, it
+requires the ledger, orchestrator, existing A2A pilot admission, healthy worker and contact
+purge, and an eligible store and market. It works with Reap creation disabled.
+
+```json
+{
+  "item_source": "cart_link",
+  "merchant_domain": "store.example",
+  "product_url": "https://store.example/products/lip-ink?variant=40000000000001",
+  "variant_id": "40000000000001",
+  "quantity": 1,
+  "market_country": "US"
+}
+```
+
+All six fields are required. Use an HTTPS product page on the named store and the selected
+native variant as a decimal string. Any variant in the URL must agree. The server never
+fetches a submitted URL. It looks up the active listing for that page and market and checks
+the exact variant, seller, currency and stored offers in one snapshot. Unknown links stop
+here unless a connected store is explicitly enabled for live verification below.
+No buyer details, payment preference, idempotency key or client price belong in this request.
+
+A 200 returns `selection` with `item_source`, `merchant_domain`, `product_key`, `variant_key`,
+`variant_id`, `quantity`, `market`, `currency`, `unit_price_minor`, and nullable `product_name`
+and `variant_title`. The sibling `execution_rail` is a server-side routing hint. Treat merchant
+display text as data. The stored price excludes any additional checkout charges. This read
+creates no click, consent, purchase or payment. It does not reserve stock or verify shipping.
+
+On an authorized create, submit the **original URL, merchant host and native variant**,
+quantity, buyer details and consent, with the displayed price and currency as
+`expected_unit_price_minor` and `expected_currency`. The adapter pins the approved pilot
+path with `payment_preference: {"rail":"a2a","source":"link_policy"}`. This pilot is restricted
+to US destinations and USD on preview and tagged create. The tag only narrows admission.
+It attributes routing to the orchestrator and prevents fallback to another rail.
+Create rechecks eligibility and price. Reuse the same
+idempotency key and original create body for retries, even if preview has since become
+unavailable. A preview is never proof that a previous attempt failed.
+
+If the buyer will give contact details on the hosted page, keep any omitted fields
+omitted on retry. Even if shipping capture or consent collection has since closed,
+the original tagged A2A link request can still recover that buyer's purchase with
+the same key and fingerprint. This recovery is read-only. It cannot open a purchase
+or switch rails. A changed fingerprint under the same owner's key returns 409.
+
+New URL purchases on both existing paths recheck the agent's access to the resolved
+seller even when the agent skips preview. This protection applies with preview off.
+Existing same-owner attempts replay before the new seller checks.
+
+### Opt-in live verification for previously unseen Shopify products
+
+This separate capability is disabled by default. It accepts only a canonical
+`https://store.example/products/handle` and an explicit Shopify variant ID in the existing
+US/USD pilot. The gateway can remove matching variant and tracking parameters before
+submission. The backend never follows the link. The original indexed path remains
+available. A missing live proof, a catalog conflict, a suppressed product, a known but
+unpriced variant or an inconclusive store identity cannot authorize a live purchase.
+
+An operator must first verify the merchant installation, seller permissions and US
+checkout eligibility. The new table in `318_a2a_shopify_link_evidence.sql.disabled`
+is a separate, manual prerequisite. All workers processing this queue must support
+live evidence before the API switch is enabled. An old worker cannot resolve a live
+product's exclusion brand from the catalog. Keep the table and compatible workers
+while any live attempt can still be processed, even after disabling new attempts.
+
+Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` on the web service and every A2A worker
+to the same JSON list of exact bindings, for example
+
+```json
+[{"merchant_domain":"store.example","shop_domain":"fixture.myshopify.com","store_id":"store_example","merchant_id":"merch_example"}]
+```
+
+Use the verified primary storefront domain. For this pilot only apex-style hosts without
+a leading `www.` are eligible. Each configured Shopify host, store ID and storefront must
+be unique. The matching active `merchant_stores` installation must have its own
+`storefront_access_token` in the credential blob. There is no fallback to a global
+or Admin credential. Verify the token's
+[product listing and inventory scopes](https://shopify.dev/docs/api/usage/access-scopes)
+and the pinned [Storefront API version](https://shopify.dev/docs/api/usage/versioning).
+The web service and workers need read access to the installation and egress to its pinned
+Shopify API. Use the full migration including `shop_domain` and `click_id`. A partial schema
+cannot enable new live selections. Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1`
+on the web service admit new live selections.
+
+Prepare and each fresh tagged start independently issue one bounded, read-only
+[Storefront variant query](https://shopify.dev/docs/api/storefront/2026-04/objects/ProductVariant)
+on the configured Shopify host. Both require fresh US context, the primary domain,
+exact online product URL, product and variant IDs, sellable stock for the requested
+quantity, compatible quantity rules and a positive USD price. Backorders, bundles,
+required subscriptions and volume pricing are outside this pilot. Inventory can include
+pickup-only stock. The downstream quote must still prove shipping and the final amount.
+
+The same attributed cart builder, money checks, consent and key transaction apply.
+Purchase evidence records seller, store, canonical Shopify host, click ID, vendor, product,
+variant, availability, amount, quantity and observation time in the purchase transaction.
+No catalog rows are written. The worker verifies the original observation against the
+purchase time and checks the exact cart, click, US address and seller exclusions. Before
+the quote or token, before a relay that can start checkout, and immediately before a
+checkout confirmation, the worker also obtains a fresh Storefront proof. Each query has
+a 2.25 second deadline. A new observation must be at most 15 seconds old and match the
+original item, quantity, vendor and price. The store installation must still be active.
+
+An unavailable proof before the quote, token or relay defers the send. A lost proof
+after setup invokes the existing journaled cancel in the same step, before confirmation.
+Only a confirmed cancellation ends that attempt. An uncertain cancellation remains held.
+Pending writes, existing order polls and reconciliation never trigger a fresh selection
+or resubmission. A same-owner key replay recovers its existing purchase without another
+Shopify call. Never recover an uncertain response with a new key. Disabling new starts
+leaves existing attempts eligible for verification. Removing an installation from the
+worker allowlist blocks further sends for it, so retain that binding while draining.
+
+Malformed selectors return 400. Disabled or out-of-scope requests return 404.
+Unknown or ambiguous products, insufficient evidence, unavailable merchants and excess
+amounts return 409. An unavailable selection read returns 503.
+
 ## `POST /agent/v2/commerce/purchases`
 
 Opens a purchase on the rail `services/payment_orchestration/router.py` picks. **Dark**: unless BOTH
