@@ -221,3 +221,75 @@ async def test_a_real_card_false_row_reads_false(proof_db):
     await database.execute(_INSERT, _row(verdict="NO_CARD_PAYMENT", card_available=False))
     [got] = await proofs.fetch_proofs(_row()["product_key"])
     assert got["card_available"] is False
+
+
+# ── the writer (jobs/woo_checkout_link_proof.py) ─────────────────────────────────────────────
+
+
+async def test_the_presence_check_never_builds_the_table(proof_db):
+    assert await proofs.table_present() is True
+    await database.execute(f"DROP TABLE {proofs.TABLE}")
+    proofs._reset_for_tests()
+    assert await proofs.table_present() is False
+    assert await proofs.table_present() is False  # a read only: still absent after asking twice
+
+
+async def test_the_writer_inserts_then_replaces_the_whole_proof(proof_db):
+    await proofs.upsert_proof(**_row())
+    later = datetime(2026, 12, 11, 5, 0, tzinfo=timezone.utc)
+    await proofs.upsert_proof(**_row(verdict="PRICE_DRIFT", price_minor=2399, card_available=None,
+                                     woo_product_id="4712", checked_at=later))
+    [got] = await proofs.fetch_proofs(_row()["product_key"])
+    assert (got["verdict"], got["price_minor"], got["card_available"], got["woo_product_id"]) == (
+        "PRICE_DRIFT", 2399, None, "4712")
+    assert "2026-12-11" in str(got["checked_at"])
+    assert await database.fetch_val(f"SELECT count(*) FROM {proofs.TABLE}") == 1
+
+
+async def test_a_written_eligible_proof_is_usable_by_the_real_reader(proof_db):
+    from datetime import timedelta
+
+    from routes.agent_commerce_woo_cart import proof_usable
+
+    await proofs.upsert_proof(**_row(checked_at=datetime.now(timezone.utc) - timedelta(minutes=5)))
+    [got] = await proofs.fetch_proofs(_row()["product_key"])
+    assert proof_usable(got, merchant_host="shop.example", currency="USD", now=datetime.now(timezone.utc),
+                        product_key=_row()["product_key"])
+
+
+async def test_the_writer_never_builds_the_table(proof_db):
+    await database.execute(f"DROP TABLE {proofs.TABLE}")
+    proofs._reset_for_tests()
+    with pytest.raises(Exception):
+        await proofs.upsert_proof(**_row())
+    assert await proofs.table_present() is False
+
+
+@pytest.mark.parametrize("over,field", [
+    ({"product_key": ""}, "product_key"), ({"sku_key": " x"}, "sku_key"), ({"shop_host": ""}, "shop_host"),
+    ({"shop_host": "a" * 256}, "shop_host"), ({"woo_product_id": "0471"}, "woo_product_id"),
+    ({"woo_product_id": 4711}, "woo_product_id"), ({"woo_product_id": "1" * 21}, "woo_product_id"),
+    ({"verdict": "eligible"}, "verdict"), ({"price_minor": -1}, "price_minor"), ({"price_minor": True}, "price_minor"),
+    ({"price_minor": 20.75}, "price_minor"), ({"currency": "usd"}, "currency"), ({"card_available": 1}, "card_available"),
+    ({"product_type": ""}, "product_type"), ({"checked_at": datetime(2026, 12, 10)}, "checked_at"),
+    ({"price_minor": 0}, "eligible_without_evidence"), ({"price_minor": None}, "eligible_without_evidence"),
+    ({"currency": None}, "eligible_without_evidence"), ({"card_available": False}, "eligible_without_evidence"),
+    ({"product_type": "variable"}, "eligible_without_evidence"),
+])
+def test_the_writer_refuses_a_bad_row_before_the_database(over, field):
+    with pytest.raises(ValueError, match=f"woo proof row: {field}$"):
+        proofs.proof_row(**_row(**over))
+
+
+def test_the_writer_stores_utc():
+    from datetime import timedelta
+
+    row = proofs.proof_row(**_row(checked_at=datetime(2026, 12, 10, 13, 0, tzinfo=timezone(timedelta(hours=8)))))
+    assert row["checked_at"] == datetime(2026, 12, 10, 5, 0, tzinfo=timezone.utc)
+    assert row["checked_at"].utcoffset() == timedelta(0)
+
+
+def test_a_refusal_row_needs_no_evidence():
+    row = proofs.proof_row(**_row(verdict="SLUG_NOT_FOUND", product_type=None, price_minor=None, currency=None,
+                                  card_available=None))
+    assert row["verdict"] == "SLUG_NOT_FOUND"
