@@ -6,6 +6,7 @@ keeps revocation and limit accounting serialized. Issued never means paid.
 """
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 import time
@@ -245,6 +246,18 @@ async def record(req: Request, response: Response) -> str:
         checked_response(req, response, now=now)
         _require(req == entry.request)
         if entry.status in ("issued", "declined", "revoked"):
+            # Concurrent provider reads can finish out of order. A stale pending
+            # answer is harmless. A different terminal outcome or credential
+            # must stop future draws without rewriting historical spend.
+            if response.status in ("issued", "declined", "revoked"):
+                saved = await database.fetch_one(_OPERATION, dict(
+                    authorization_id=req.authorization_id, operation_id=req.operation_id))
+                if (entry.status != response.status or saved["credential_ref"] != response.credential_ref
+                        or (response.authorization_ref is not None
+                            and response.authorization_ref != a["authorization_ref"])):
+                    await database.execute(_STOP, dict(authorization_id=req.authorization_id, now=now))
+                    logging.getLogger(__name__).error("vic_conflicting_terminal_outcomes")
+                    return "conflict"
             return entry.status
         status = response.status
         if status == "pending" or (req.operation == "revoke" and status == "declined"):

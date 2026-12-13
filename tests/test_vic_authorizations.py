@@ -128,7 +128,7 @@ async def test_issue_once_and_verify_both_scope_columns(vic_db):
     assert await vic_db.fetch_val("SELECT count(*) FROM vic_authorizations") == 1
     results = await race(*(ledger.record(req, _issued(req, 1)) for _ in range(3)))
     assert results == ["issued"] * 3
-    assert await ledger.record(req, Response(req, "declined")) == "issued"
+    assert await ledger.record(req, Response(req, "pending")) == "issued"
     assert await ledger.balance(_ONE) == dict(state="active", currency="USD", limit_minor=1000,
         issued_minor=100, reserved_minor=0, remaining_minor=900, expires_at=200)
     assert await vic_db.fetch_val("SELECT count(*) FROM vic_operations") == 1
@@ -293,3 +293,19 @@ async def test_migration_reentry_and_rollback_guard(vic_db):
     with pytest.raises(Exception, match="322 refused"):
         await _apply(vic_db, schema, _DOWN)
     assert (await ledger.operation(_ONE, req.operation_id)).status == "issued"
+
+@pytest.mark.parametrize("case", ["other_credential", "other_outcome", "issue_after_refusal"])
+async def test_terminal_conflict_blocks_further_draws_without_reversing_history(vic_db, case, caplog):
+    await _active()
+    req = await ledger.start(_ONE, **_order(2))
+    issued = _issued(req, 2)
+    declined = Response(req, "declined")
+    first = declined if case == "issue_after_refusal" else issued
+    second = declined if case == "other_outcome" else _issued(req, 3)
+    await ledger.record(req, first)
+    before = await ledger.balance(_ONE)
+    assert await ledger.record(req, second) == "conflict"
+    assert (await ledger.balance(_ONE)) == {**before, "state": "revoking"}
+    assert (await ledger.operation(_ONE, req.operation_id)).status == first.status
+    assert await _try_start(_ONE, **_order(3)) is None
+    assert "vic_conflicting_terminal_outcomes" in caplog.text and "vault_" not in caplog.text
