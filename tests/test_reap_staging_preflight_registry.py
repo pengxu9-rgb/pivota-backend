@@ -398,6 +398,10 @@ transactions.meta=x
 ugc_question_replies.body=x ugc_question_replies.risk_flags=x
 ugc_questions.question=x ugc_questions.risk_flags=x
 users.email=c users.password_hash=t users.full_name=c
+vic_authorizations.authorization_id!f vic_authorizations.authorization_ref!f vic_authorizations.card_ref!f
+vic_authorizations.consent_digest!f vic_authorizations.owner_hash!f
+vic_operations.authorization_id!f vic_operations.challenge_ref!f vic_operations.credential_ref!f vic_operations.facts_digest!f
+vic_operations.operation_id!f vic_operations.purchase_id!f vic_operations.rail_purchase_id!f vic_operations.review_id!f
 webhook_events.reference=f webhook_events.payload=x webhook_events.headers=x webhook_events.error_message=x
 webhook_events.signature_header=t
 webhook_outbox.payload=x webhook_outbox.last_error=x webhook_outbox.response_body=x
@@ -602,7 +606,7 @@ def test_what_must_not_change_is_held():
     held = {t for t, columns in P.REGISTRY.items() if any(m and m.held for m in columns.values())}
     assert held == set(P.HOLD_REASONS)
     assert {"a2a_rail_manual_resolution_audit", "reap_agentic_purchase_keys", "agent_purchase_consents",
-            "reap_checkout_dispatch_events", "reap_unopened_attempt_retirements"} <= held
+            "reap_checkout_dispatch_events", "reap_unopened_attempt_retirements", "vic_authorizations", "vic_operations"} <= held
     assert P.REGISTRY["reap_agentic_purchase_keys"]["request_hash"].held
     for table in held - P.PARTIAL_HOLD:
         assert not any(m and not m.held for m in P.REGISTRY[table].values()), f"{table} mixes held and cleared"

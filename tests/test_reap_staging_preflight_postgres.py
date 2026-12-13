@@ -288,6 +288,13 @@ VALUES: Dict[Any, Any] = {
     ("reap_agentic_enrollments", "status"): "'dead'",
     # 320's CHECK wants a grant's interval to end after it starts.
     ("offer_graph_grants", "valid_until"): "now() + interval '1 day'",
+    # 322 keeps a credential on an issued operation or a challenge on a waiting one, never both.
+    ("vic_authorizations", "state"): "'active'", ("vic_authorizations", "currency"): "'USD'",
+    ("vic_authorizations", "expires_at"): "1000", ("vic_authorizations", "limit_minor"): "5000",
+    ("vic_authorizations", "consent_digest"): "md5(random()::text) || md5(random()::text)",
+    ("vic_operations", "amount_minor"): "2500",
+    ("vic_operations", "kind"): "'draw'", ("vic_operations", "status"): "'issued'",
+    ("vic_operations", "review_expires_at"): "100", ("vic_operations", "challenge_ref"): "NULL",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
     ("agent_webhook_deliveries", "status"): "'delivered'", ("authorization_tokens", "used_at"): "now()",
@@ -553,6 +560,23 @@ async def test_one_held_row_alone_is_a_stop_that_names_it(db, table):
         assert not any(ln.startswith("CLEAR") for ln in lines)
         _no_values(lines)
     assert await db.fetchval(row) == before
+
+
+@on_one_loop
+async def test_scrub_holds_the_vic_balance_and_outstanding_challenge_together(db):
+    await _fill(db, "vic_authorizations", authorization_id="'va_test'", reserved_minor="2500")
+    await _fill(db, "vic_operations", authorization_id="'va_test'", amount_minor="2500",
+                status="'challenge'", credential_ref="NULL", challenge_ref=f"'{BUYER}'")
+    tables = ("vic_authorizations", "vic_operations")
+    before = await _snapshot(db)
+    code, lines = await _run(db, "scrub", "--apply", only=tables)
+    assert code == P.EXIT_STOP, lines
+    _no_values(lines)
+    assert {"vic_authorizations.authorization_ref", "vic_authorizations.consent_digest", "vic_operations.challenge_ref",
+            "vic_operations.facts_digest"} <= _named(lines, "HELD ")
+    after = await _snapshot(db)
+    for table in tables:
+        assert before[table] and after[table] == before[table]
 
 
 @on_one_loop
