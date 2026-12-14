@@ -97,6 +97,7 @@ _WALK_SKIPPED_PARTS = {".git", "__pycache__", "venv", ".venv", "node_modules"}
 BASELINE: Dict[str, FrozenSet[str]] = {
     "external_product_seeds": frozenset({
         "jobs/sandbox_catalog_copy.py",  # dynamic, see DYNAMIC_TABLE_WRITES
+        "jobs/sandbox_catalog_proofs.py",  # sandbox only, two proof fields on an existing seed, same seller
         "routes/employee_products.py",
         "scripts/audit_crawl_seed_recall_scope.py",
         "scripts/backfill_agent_seed_variants.sql",

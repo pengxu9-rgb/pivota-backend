@@ -1544,6 +1544,8 @@ async def test_refresh_only_imports_verified_pairs(db, tmp_path):
     from jobs import sandbox_catalog_proofs as proofs
 
     pairs = await _example_drop(db, tmp_path)
+    # The storage partition and the buying market are independent.
+    await db.execute(f"UPDATE {DST}.external_product_seeds SET market='another_partition'")
     before = await _rows(db, DST, "external_product_seeds", ["*"], "id")
     assert (await proofs.refresh(db, pairs, schema=DST))["would_change"] == 2
     assert before == await _rows(db, DST, "external_product_seeds", ["*"], "id")
@@ -1557,13 +1559,15 @@ async def test_refresh_only_imports_verified_pairs(db, tmp_path):
     assert (await proofs.refresh(db, {"a": pairs["a"]}, apply=True, schema=DST))["changed"] == 0
 
 
-@pytest.mark.parametrize("fault", ["sku", "quote", "stale", "future", "scope", "different_url", "price", "stock", "hidden", "id"])
+@pytest.mark.parametrize("fault", ["other_market", "sku", "quote", "stale", "future", "scope", "different_url", "price", "stock", "hidden", "id"])
 async def test_bad_second_proof_rolls_back_first(db, tmp_path, fault):
     from jobs import sandbox_catalog_proofs as proofs
 
     pairs = await _example_drop(db, tmp_path)
     proof, selected = pairs["b"]
-    if fault == "sku":
+    if fault == "other_market":
+        await db.execute(f"UPDATE {DST}.catalog_offers SET market='CA' WHERE product_key='b'")
+    elif fault == "sku":
         await db.execute(f"UPDATE {DST}.catalog_skus SET source_variant_id='4567' WHERE product_key='b'")
     elif fault == "quote":
         await db.execute(f"UPDATE {DST}.catalog_offers SET merchant_effective_price=19.99 WHERE product_key='b'")

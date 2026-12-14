@@ -66,12 +66,13 @@ async def refresh(conn, pairs, *, apply=False, schema="public"):
         await conn.execute("SET LOCAL statement_timeout = '15s'")
         now = await conn.fetchval("SELECT now()")
         # Use the same predicate on both runs. Only the apply transaction locks the rows.
+        # Market comes from the eligibility and offer records. A seed partition has no geographic meaning.
         target = copy._q(schema)
         query = f"""
             SELECT e.domain, e.canonical_url, e.destination_url, e.seed_data::text AS seed_data
             FROM {target}.external_product_seeds e
-            JOIN {target}.tierb_cart_link_eligibility t ON t.shop_domain=e.domain AND t.market=e.market
-            WHERE e.id=$1 AND e.market='US' AND e.status='active' AND t.verdict='ELIGIBLE'
+            JOIN {target}.tierb_cart_link_eligibility t ON t.shop_domain=e.domain AND t.market='US'
+            WHERE e.id=$1 AND e.status='active' AND t.verdict='ELIGIBLE'
               AND t.checked_at BETWEEN now()-interval '30 days' AND now()
               AND EXISTS (
                   SELECT 1 FROM {target}.catalog_products p
@@ -84,7 +85,7 @@ async def refresh(conn, pairs, *, apply=False, schema="public"):
                     AND k.source_variant_id IN ($2::text, 'gid://shopify/ProductVariant/' || $2,
                          substring(p.product_key from '::(ext_[a-z0-9]+)$') || ':' || $2)
                     AND o.suppressed_at IS NULL AND o.suppression_reason IS NULL
-                    AND o.market='US' AND o.availability='in_stock' AND o.currency='USD'
+                    AND o.market=t.market AND o.availability='in_stock' AND o.currency='USD'
                     AND COALESCE(o.merchant_effective_price, o.list_price)*100=$3::bigint
               )
         """
@@ -126,7 +127,7 @@ async def read_pairs(store, stamp, ids, *, specs=copy.CATALOG_TABLES):
     copy.validate_manifest(manifest, specs)
     entry = next(e for e in manifest["tables"] if e["name"] == name)
     columns = entry["columns"]
-    required = {"id", "status", "market", "domain", "canonical_url", "destination_url", "seed_data"}
+    required = {"id", "status", "domain", "canonical_url", "destination_url", "seed_data"}
     if (manifest.get("stamp") != stamp or entry["file"] != f"{stamp}/{name}.csv.gz"
             or not required.issubset(columns) or len(set(columns)) != len(columns)):
         raise CopyRefused("invalid seed entry")
@@ -143,7 +144,7 @@ async def read_pairs(store, stamp, ids, *, specs=copy.CATALOG_TABLES):
             if key not in ids:
                 continue
             row = dict(zip(columns, cells))
-            if key in pairs or row["market"] != "US" or row["status"] != "active":
+            if key in pairs or row["status"] != "active":
                 raise CopyRefused("duplicate or inactive source example")
             try:
                 snapshot = json.loads(row["seed_data"])["snapshot"]
