@@ -420,6 +420,7 @@ class _Landing:
     body: str
     chain: List[Hop]
     too_many_redirects: bool = False
+    render_url: str = field(default="", repr=False, compare=False)
 
 
 # A last label that is all digits or `0x`-hex is not a DNS name: `127.1`, `0x7f.1`, `10.1` and
@@ -533,7 +534,7 @@ async def _fetch_following(
             raise _TransportFailure(exc, chain) from None
         finally:
             await response.aclose()
-        return _Landing(response.status_code, body, chain)
+        return _Landing(response.status_code, body, chain, render_url=str(response.url))
     return _Landing(chain[-1][0] if chain else 0, "", chain, too_many_redirects=True)
 
 
@@ -1249,6 +1250,68 @@ async def preflight(
     return replace(result, market=market.upper())
 
 
+
+async def _render_card(landing: _Landing, host: str, market: str) -> str:
+    """Inspect this already validated, buyer-free checkout in a separate process.
+
+    No database, API or job environment is passed to the renderer. The document
+    and temporary URL travel only via stdin. Output is a single fixed status.
+    """
+    import asyncio
+    import os
+    import sys
+    from pathlib import Path
+
+    if os.getenv("MERCHANT_RENDER_CARD_CHECK") != "1":
+        return "off"
+    from services.tierb_cart_link_merchants import load_merchants
+
+    try:
+        u = urlparse(landing.render_url)
+        if (
+            u.scheme != "https"
+            or u.netloc not in {host, "www." + host}
+            or not _CHECKOUT_PATH.match(u.path)
+            or u.fragment
+            or not any((m.domain, m.market) == (host, market) for m in load_merchants())
+        ):
+            return "out_of_scope"
+        module = Path(__file__).with_name("shopify_card_render.py")
+        data = json.dumps(
+            {"url": landing.render_url, "body": landing.body}, ensure_ascii=False
+        ).encode()
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(module),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={
+                "HOME": "/tmp",
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "LANG": "C.UTF-8",
+            },
+            start_new_session=True,
+        )
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(data), 32)
+            if proc.returncode == 0 and output.strip() in (b"verified", b"unknown"):
+                return output.strip().decode("ascii")
+        finally:
+            if proc.returncode is None:
+                import signal
+
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+    except Exception:
+        pass
+    return "unavailable"
+
+
 async def _preflight(
     raw_host: str,
     raw_market: Any,
@@ -1368,6 +1431,18 @@ async def _preflight(
         detector_note=detector_note,
     )
     checkout_country = checkout_buyer_country(landing.body) if landing.status == 200 else None
+    # Shopify may initially return PendingTerms. Never infer acceptance from a
+    # gateway name, or override a negative verdict, a conflict or a bad shape.
+    render_status = "off"
+    if (market == "US" and buyer is None and check_card and verdict is Verdict.ELIGIBLE
+            and card_available is None and not detector_note and not payment_methods
+            and landed_price_minor is not None and landed_price_minor > 0
+            and "availablePaymentLines" not in html.unescape(landing.body)
+            and any(isinstance(p, dict) and p.get("__typename") == "PendingTerms"
+                    for p in _json_values_after(html.unescape(landing.body), "payment"))):
+        render_status = await _render_card(landing, host, market)
+        if render_status == "verified":
+            payment_methods, card_available = ("shopify_hosted_card_fields",), True
     total = _CHECKOUT_TOTAL.search(html.unescape(landing.body)) if landing.status == 200 else None
     return _done(PreflightResult(
         verdict=verdict,
@@ -1387,7 +1462,8 @@ async def _preflight(
         checkout_total=(total.group(1) if total else None),
         checkout_currency=(total.group(2) if total else None),
         detail=(
-            f"status_{landing.status}" if verdict is Verdict.UNCLASSIFIED
+            "rendered_card_" + render_status if render_status != "off"
+            else f"status_{landing.status}" if verdict is Verdict.UNCLASSIFIED
             else f"checkout_country_{checkout_country or 'unreadable'}" if verdict is Verdict.CHECKOUT_MARKET_MISMATCH
             else detector_note if detector_note and verdict is Verdict.BLOCKED_UNKNOWN
             else "no_card_in_" + ",".join(payment_methods) if verdict is Verdict.NO_CARD_PAYMENT
