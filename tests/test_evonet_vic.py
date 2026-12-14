@@ -30,7 +30,7 @@ def _reply(observation):
     if observation.payment_url:
         data["payment_url"] = observation.payment_url
     if observation.status == "ACTIVE":
-        data["network_token"] = {"cryptogram": "private-test-value", "dynamic_data_type": "DAVV"}
+        data["network_token"] = {"cryptogram": "", "cvv": "private-test-value", "dynamic_data_type": "DAVV"}
     return httpx.Response(200, json={"code": "0000", "data": data})
 
 
@@ -106,7 +106,8 @@ async def trial(case, visa, isolated_db, vic_keys, monkeypatch):
     return first, scope, broker, signed
 
 
-async def test_shopping_agent_two_signed_orders_challenge_loss_recovery_and_revocation(case, visa, trial, caplog):
+@pytest.mark.parametrize("draw_result", ["active", "lost", "pending"])
+async def test_shopping_agent_two_signed_orders_and_revocation(case, visa, trial, caplog, draw_result):
     first, scope, broker, signed = trial
     service = _service(case, broker)
     assert not broker.calls and not broker.routes
@@ -137,17 +138,31 @@ async def test_shopping_agent_two_signed_orders_challenge_loss_recovery_and_revo
     second, before = await _second_review(case, first)
     draw = await signed(second, "draw")
 
-    def lost_after_issuance(request):
-        broker.attest(broker.routes[request.headers["Idempotency-Key"]], _NEXT)
-        raise TimeoutError("private-test-value")
+    def draw_reply(request):
+        route = broker.routes[request.headers["Idempotency-Key"]]
+        if draw_result == "pending":
+            pending = replace(_PENDING, token_id=_CHILD)
+            broker.attest(route, pending)
+            return _reply(pending)
+        broker.attest(route, _NEXT)
+        if draw_result == "lost":
+            raise TimeoutError("private-test-value")
+        return _reply(_NEXT)
 
-    broker.responses.append(lost_after_issuance)
-    lost = await service.submit(**second, approval=draw)
-    assert lost.status == "unknown" and lost.operation_id != issued.operation_id
-    assert await service.submit(**second, approval=draw) == lost
-    assert (await service.balance(**scope))["reserved_minor"] == 9600
-    broker.responses.append(lambda _: _reply(_NEXT))
-    recovered = await _service(case, broker).recover(cookie=case.cookie, purchase_id=second["purchase_id"])
+    broker.responses.append(draw_reply)
+    drawn = await service.submit(**second, approval=draw)
+    assert drawn.operation_id != issued.operation_id and not drawn.payment_authorized
+    assert await service.submit(**second, approval=draw) == drawn
+    recovered = drawn
+    if draw_result != "active":
+        assert drawn.status == "unknown" and (await service.balance(**scope))["reserved_minor"] == 9600
+        if draw_result == "pending":
+            # The CLI has no draw challenge contract. Hold even with a
+            # challenge-shaped proof and do not redirect or retry the buyer.
+            assert len(broker.calls) == 4 and (await service.balance(**scope))["issued_minor"] == 9600
+            return
+        broker.responses.append(lambda _: _reply(_NEXT))
+        recovered = await _service(case, broker).recover(cookie=case.cookie, purchase_id=second["purchase_id"])
     assert recovered.status == "issued" and not recovered.payment_authorized
     assert await service.submit(**second, approval=draw) == recovered
     assert (await service.balance(**scope))["remaining_minor"] == 800
@@ -167,13 +182,14 @@ async def test_shopping_agent_two_signed_orders_challenge_loss_recovery_and_revo
     calls = broker.calls
     assert [(c.method, c.url.path.removeprefix(_PATH)) for c in calls] == [
         ("POST", "/create"), ("GET", "/" + _ROOT), ("GET", "/" + _ROOT),
-        ("POST", f"/{_ROOT}/visa/draw"), ("GET", "/" + _CHILD),
+        ("POST", f"/{_ROOT}/visa/draw"),
+        *([("GET", "/" + _CHILD)] if draw_result == "lost" else []),
         ("POST", f"/{_ROOT}/revoke"), ("GET", "/" + _ROOT)]
     assert all(c.headers["X-Api-Key"] == "offline-fixture-only" for c in calls)
     assert all(not c.content and "Idempotency-Key" not in c.headers for c in calls if c.method == "GET")
     assert [c.headers["Idempotency-Key"] for c in calls if c.method == "POST"] == [
-        initial.operation_id, lost.operation_id, held.operation_id]
-    assert calls[5].url.params["member_id"] == first["member_id"] and not calls[5].content
+        initial.operation_id, drawn.operation_id, held.operation_id]
+    assert calls[-2].url.params["member_id"] == first["member_id"] and not calls[-2].content
     start, repeat = (json.loads(calls[i].content) for i in (0, 3))
     assert start["payment_method_id"] == "pm_1" and first["payment_method_id"] == "pm_2"
     assert start["visa"]["max_amount_cents"] == 20000
@@ -182,7 +198,7 @@ async def test_shopping_agent_two_signed_orders_challenge_loss_recovery_and_revo
     assert repeat["external_transaction_id"] == second["purchase_id"]
     assert first == await ev.rail.get_purchase_internal(case.rid)
     assert before == await ev.rail.get_purchase_internal(before["id"])
-    outputs = caplog.text + json.dumps([asdict(o) for o in (initial, issued, lost, recovered, held)])
+    outputs = caplog.text + json.dumps([asdict(o) for o in (initial, issued, drawn, recovered, held)])
     rows = [dict(row) for row in await case.db.fetch_all("SELECT * FROM vic_operations")]
     assert len(rows) == 3 and {row["credential_ref"] for row in rows} == {_alias(2), _alias(3), None}
     for private in (case.cookie, _ROOT, _CHILD, _URL, "private-test-value", first["member_id"]):

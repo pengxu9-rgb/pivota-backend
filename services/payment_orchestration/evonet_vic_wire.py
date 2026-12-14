@@ -106,7 +106,10 @@ def _challenge(url: object) -> bool:
 
 def _consistent(data: dict, expected: dict) -> bool:
     # A contradictory echo is disqualifying. Absent echoes are never proof.
-    if ("currency" in data and data["currency"] != "USD"
+    # A legacy TAVV cryptogram conflicts with the requested DAVV even
+    # when the provider omitted the type. Never return either value.
+    if (any(data.get(key) not in (None, "") for key in ("cryptogram", "token_cryptogram"))
+            or "currency" in data and data["currency"] != "USD"
             or any(data[k] not in ("visa", "Visa") for k in ("brand", "payment_brand") if k in data)
             or data.keys() & {"error", "errors", "error_code", "reason", "code", "payment_token_id", "vcn",
                               "amount", "max_amount", "success"}):
@@ -132,7 +135,11 @@ def _observation(envelope: object, expected: dict) -> Observation:
     if "network_token" in data and status != "ACTIVE":
         raise ValueError(_INVALID)
     for key in ("visa", "network_token"):
-        if key in data and (type(data[key]) is not dict or not _consistent(data[key], expected)):
+        if key not in data:
+            continue
+        nested = data[key]
+        if (type(nested) is not dict or not _consistent(nested, expected)
+                or ("status" in nested and nested["status"] != status)):
             raise ValueError(_INVALID)
     url = data.get("payment_url")
     if status == "PENDING":

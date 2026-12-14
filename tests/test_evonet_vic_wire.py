@@ -124,6 +124,9 @@ def test_reject_conflicting_echoes_even_when_token_and_status_match(patch):
     {"status": "PENDING"}, {"status": "REVOKED", "network_token": {}}, {"payment_url": LINK},
     {"id": None}, {"id": "ptk_"}, {"id": "ptk_1234567890123"}, {"id": "ptk_x/../y"},
     {"type": "vcn"}, {"payment_brand": "mastercard"}, {"network_token": {"brand": "other"}},
+    {"network_token": {"status": "FAILED"}}, {"visa": {"status": "PENDING"}},
+    {"network_token": {"cryptogram": "private"}}, {"network_token": {"token_cryptogram": "private"}},
+    {"network_token": {"dynamic_data_type": "DAVV", "cryptogram": "private"}},
     {"network_token": {"dynamic_data_type": "TAVV"}}, {"network_token": "secret"}, {"currency": "CAD"},
     {"error": "private"}, {"reason": "authorization_limit_exceeded"}, {"payment_token_id": CHILD},
 ])

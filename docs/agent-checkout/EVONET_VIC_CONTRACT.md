@@ -12,7 +12,7 @@ Run the following in an isolated checkout with the test dependencies and disposa
 
 ## What the test proves
 
-Two signed-in US Shopping Agent orders use the isolated account review route, separate buyer and quote test keys, the existing coordinator and the real test ledger. The provider and its private evidence are simulated. The first USD 96 request includes an explicit cumulative USD 200 limit. A PENDING token creates a challenge. An ACTIVE reply lacking verified passkey evidence leaves the USD 96 reserved. A verified read consumes that amount once. A second confirmed USD 96 order gets a new child token. The response is deliberately lost. Read-only recovery accounts for the child once, leaving USD 8. A token revoke response alone keeps the grant frozen until separate evidence establishes grant-wide revocation.
+Two signed-in US Shopping Agent orders use the isolated account review route, separate buyer and quote test keys, the existing coordinator and the real test ledger. The provider and its private evidence are simulated. The first USD 96 request includes an explicit cumulative USD 200 limit. A PENDING token creates a challenge. An ACTIVE reply lacking verified passkey evidence leaves the USD 96 reserved. A verified read consumes that amount once. A second confirmed USD 96 order gets a new child token. Both immediate success and a lost response followed by read-only recovery account for the child once, leaving USD 8. A separate case holds an unexpected PENDING draw. A token revoke response alone keeps the grant frozen until separate evidence establishes grant-wide revocation.
 
 The amounts are examples. The test never enters a merchant checkout. Neither credential issuance nor the remaining balance proves a payment or a conversion. No card digits, chat message or signed link can replace an authenticated explicit buyer decision.
 
@@ -24,10 +24,10 @@ The reference is [Agenzo token CLI 0.10.6](https://www.npmjs.com/package/@agenzo
 |---|---|
 | POST /payment-tokens/create | Use the reviewed Visa, member, merchant routing, explicit reusable limit, exact order cents and order reference. Require PENDING first. |
 | GET /payment-tokens/{id} | Use the operation's recorded token only. A missing mapping holds the reservation. Never retry a write for discovery. |
-| POST /payment-tokens/{root}/visa/draw | Use a new operation key per signed order on the same grant. Reject reuse of the root as the child. The reply may omit its parent. |
+| POST /payment-tokens/{root}/visa/draw | Use a new operation key per signed order on the same grant. Require an ACTIVE child and reject reuse of the root. The reply may omit its parent. |
 | POST /payment-tokens/{root}/revoke | Verify the member and root. A token-level result alone cannot establish grant-wide revocation. |
 
-Pivota's implementation intentionally accepts a narrow subset of token IDs, challenge origins and response fields. It requires the successful envelope and requests DAVV for these fixtures. Confirm all of these choices in sandbox. The CLI has no caller-selected authorization expiry field. Never represent a local deadline as a confirmed provider deadline.
+Pivota's implementation intentionally accepts a narrow subset of token IDs, challenge origins and response fields. It requires the successful envelope and requests DAVV for these fixtures. An unexpected TAVV cryptogram or conflicting nested status keeps the hold. Confirm all of these choices in sandbox. The CLI has no caller-selected authorization expiry field. Never represent a local deadline as a confirmed provider deadline.
 
 The Authority interface is an internal requirement. The fixture provides both a private journal and independent approval evidence. No Evonet receipt schema, signature, idempotency lookup, card mapping or grant-wide revoke endpoint has been inferred. Production requires a trusted component that durably binds each operation to its member, reviewed method, merchant, provider route, parent, child, supported checkout, amount, validity and passkey result. That component must protect credential material, ensure unique claims, and prevent a response copied from one operation from validating another. No raw payment material may be returned to an agent or stored in this ledger.
 

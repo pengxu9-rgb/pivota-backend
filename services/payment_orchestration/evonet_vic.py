@@ -160,6 +160,7 @@ class EvonetVIC:
             # The pinned Visa create contract starts at the hosted challenge.
             # A lost response can still be accounted for by a verified read.
             if ((action == "create" and observed.status != "PENDING")
+                    or (req.operation == "draw" and observed.status != "ACTIVE")
                     or (read and observed.token_id != lookup_id)
                     or (req.operation == "revoke" and observed.token_id != route.root_id)
                     or (req.operation == "draw" and observed.token_id == route.root_id)
