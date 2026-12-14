@@ -1,7 +1,7 @@
-"""Shopping Agent adapter for the Agenzo token API, restricted to offline tests.
+"""Shopping Agent adapter for the Agenzo token API, offline or explicit local sandbox.
 
-The token API and the A2A worker are separate. There is no live transport,
-secret lookup, registration, checkout, charge, runtime factory or fallback.
+The token API and the A2A worker are separate. There is no production
+transport, registration, checkout, charge, runtime factory or fallback.
 We require independent vault evidence even for an HTTP 200 with ACTIVE.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import httpx
 
 from services.payment_orchestration import evonet_vic_review, evonet_vic_wire as wire
 from services.payment_orchestration import saved_card_evidence, vic_review_binding
+from services.payment_orchestration.evonet_vic_sandbox import REMEDIATION, SandboxTransport
 from services.payment_orchestration.vic_provider import Request, Response, checked_response, validate_request
 
 _TEST_HOST = "agent-dev.agenzo.com"  # Testing profile in the pinned CLI. No socket transport.
@@ -67,13 +68,29 @@ class Authority(Protocol):
     async def receipt(self, operation_id: str) -> Receipt | None: ...
 
 
+class SandboxAuthority(Authority, Protocol):
+    """Persist the token mapping for reads. This must not create proof.
+
+    The journal must atomically pin each operation to its original token.
+    The independent receipt verifier cannot promote an observation to an
+    approval without separate evidence of passkey, scope and eligibility.
+    """
+
+    async def journal(self, operation_id: str, observation: wire.Observation) -> bool: ...
+
+
+def _has_broker(authority: Authority) -> bool:
+    return all(callable(getattr(authority, name, None)) for name in ("claim", "receipt", "journal", "lookup"))
+
+
 def _now() -> int:
     return int(time.time())
 
 
-def _enabled() -> bool:
-    return (os.getenv("PIVOTA_ENV") == "test" and os.getenv(vic_review_binding.ENABLED) == "1"
-            and os.getenv(saved_card_evidence.ENABLED) == "1")
+def _enabled(action: str) -> bool:
+    issuing = os.getenv(vic_review_binding.ENABLED) == "1" and os.getenv(saved_card_evidence.ENABLED) == "1"
+    remediation = action in ("read", "revoke") and os.getenv(REMEDIATION) == "1"
+    return os.getenv("PIVOTA_ENV") == "test" and (issuing or remediation)
 
 
 def _check_route(request: Request, route: Route) -> None:
@@ -101,10 +118,13 @@ def _decision(route: Route, observed: wire.Observation, receipt: Receipt | None)
 
 
 class EvonetVIC:
-    """Per-session adapter. Use only via Lifecycle, with an isolated provider simulator."""
+    """Per-session adapter. Use only via Lifecycle, with a test authority."""
 
-    def __init__(self, *, cookie: str, authority: Authority, transport: httpx.MockTransport):
-        if type(transport) is not httpx.MockTransport or authority is None:
+    def __init__(self, *, cookie: str, authority: Authority, transport: httpx.MockTransport | SandboxTransport):
+        if type(transport) is SandboxTransport:
+            if not _has_broker(authority):
+                raise ValueError("sandbox VIC journal required")
+        elif type(transport) is not httpx.MockTransport or authority is None:
             raise ValueError("offline VIC transport required")
         self._transport = transport
         self._authority = authority
@@ -126,7 +146,11 @@ class EvonetVIC:
         read = action == "read"
         validate_request(req, now=_now(), reconciliation=read)
         unknown = Response(req, "unknown")
-        if not _enabled() or (not read and action != req.operation):
+        transport = self._transport
+        sandbox = type(transport) is SandboxTransport
+        if (not _enabled(action) or (not read and action != req.operation)
+                or (not sandbox and type(transport) is not httpx.MockTransport)
+                or (sandbox and (not transport.permitted(action) or not _has_broker(self._authority)))):
             return unknown
         try:
             lookup_id = None
@@ -146,6 +170,7 @@ class EvonetVIC:
             message = wire.build(req, now=_now(), lookup_id=lookup_id, **ids)
             if message.method != ("GET" if read else "POST"):
                 return unknown
+            deadline = None
             if not read and action != "revoke":
                 # Revalidate *after* any slow route or entitlement lookup.
                 deadline = await evonet_vic_review.check_dispatch(
@@ -153,10 +178,15 @@ class EvonetVIC:
                     member_id=route.member_id, method_id=route.method_id)
                 if _now() >= min(deadline, req.expires_at):
                     return unknown
-            if not _enabled() or type(self._transport) is not httpx.MockTransport:
+            if not _enabled(action) or self._transport is not transport:
                 return unknown
-            status, raw = await self._exchange(message)
-            observed = wire.parse(status, raw, request=req, **ids)
+            if sandbox:
+                if not _has_broker(self._authority):
+                    return unknown
+                observed = await transport._observe(req, action=action, lookup_id=lookup_id, deadline=deadline, **ids)
+            else:
+                status, raw = await self._exchange(message)
+                observed = wire.parse(status, raw, request=req, **ids)
             # The pinned Visa create contract starts at the hosted challenge.
             # A lost response can still be accounted for by a verified read.
             if ((action == "create" and observed.status != "PENDING")
@@ -164,7 +194,10 @@ class EvonetVIC:
                     or (read and observed.token_id != lookup_id)
                     or (req.operation == "revoke" and observed.token_id != route.root_id)
                     or (req.operation == "draw" and observed.token_id == route.root_id)
-                    or (observed.payment_url is not None and urlsplit(observed.payment_url).netloc != _TEST_HOST)):
+                    or (not sandbox and observed.payment_url is not None
+                        and urlsplit(observed.payment_url).netloc != _TEST_HOST)):
+                return unknown
+            if sandbox and await self._authority.journal(req.operation_id, observed) is not True:
                 return unknown
             # The verifier receives only the operation ID. Never ask it to
             # echo this response, the request or a locally inferred status.

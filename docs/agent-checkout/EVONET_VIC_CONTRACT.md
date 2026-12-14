@@ -2,7 +2,7 @@
 
 ## Controller handoff
 
-Review this after #3116, #3118 and #3119. Keep both AGENPAS_VIC_REUSE_ENABLED and AGENPAS_PSA_REVIEW_ENABLED unset and keep 321 and 322 unapplied. This change adds no route, worker, registration, checkout, real API key or migration. The adapter accepts only an HTTPX MockTransport in the test environment. It uses a synthetic X-Api-Key. Neither flag can connect it to a provider. There is no change to Shop Pay, the A2A worker, the buyer page or Chance.ai.
+Review this after #3116, #3118 and #3119. Keep both AGENPAS_VIC_REUSE_ENABLED and AGENPAS_PSA_REVIEW_ENABLED unset and keep 321 and 322 unapplied. This change adds no route, worker, registration, checkout, real API key or migration. The offline adapter uses HTTPX MockTransport and a synthetic X-Api-Key. An explicit [local sandbox transport](EVONET_VIC_SANDBOX.md) requires separate configuration and a journal. Neither flag alone connects to a provider. There is no change to Shop Pay, the A2A worker, the buyer page or Chance.ai.
 
 Run the following in an isolated checkout with the test dependencies and disposable databases.
 
