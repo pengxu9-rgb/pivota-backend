@@ -102,6 +102,6 @@ async def test_terminal_create_and_revoking_draw_do_not_dispatch(case, reserved)
     second, _ = await _second_review(case, reserved.first)
     draw = await reserved.reserve(second, "draw")
     assert await guard.check_dispatch(draw.req, **draw.args) == draw.deadline
-    assert await ledger.stop(draw.scope) is None
+    assert (await ledger.stop(draw.scope)).operation == "revoke"
     await _blocked(draw.req, draw.args)
     assert (await ledger.balance(draw.scope))["reserved_minor"] == draw.req.amount_minor
