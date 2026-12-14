@@ -1,0 +1,159 @@
+"""Historical Agenzo request and response fixtures. No provider I/O."""
+from dataclasses import asdict, replace
+import json
+
+import pytest
+
+from services.payment_orchestration.evonet_vic_wire import Observation, Wire, build, parse
+from tests.test_vic_provider import CREATE, DRAW, REVOKE
+
+PATH = "/api/token/v1/payment-tokens"
+ROOT = "ptk_root"
+CHILD = "ptk_child"
+LINK = "https://verify.example.test/challenge?ticket=private"
+SCOPE = dict(now=100, member_id="pvm_member", method_id="pm_selected", provider_id="store_1")
+ACTIVE = dict(id=ROOT, status="ACTIVE", type="network_token", payment_brand="visa")
+
+
+def test_create_uses_exact_cents_scope_order_and_explicit_limit():
+    call = build(CREATE, root_id=None, **SCOPE)
+    assert call == Wire("POST", PATH + "/create", {"Idempotency-Key": CREATE.operation_id}, {
+        "type": "network_token", "payment_method_id": "pm_selected", "currency": "USD",
+        "member_id": "pvm_member", "external_transaction_id": CREATE.purchase_id, "provider_id": "store_1",
+        "visa": {"order_amount_cents": 1500, "merchant_order_id": CREATE.purchase_id, "usage": "reusable",
+                 "max_amount_cents": 9000, "dynamic_data_type": "DAVV"},
+    })
+    assert SCOPE["member_id"] not in repr(call)
+
+
+def test_draw_inherits_the_original_grant_and_cannot_replace_method_or_scope():
+    call = build(DRAW, root_id=ROOT, **SCOPE)
+    assert call == Wire("POST", PATH + "/ptk_root/visa/draw", {"Idempotency-Key": DRAW.operation_id}, {
+        "member_id": "pvm_member", "currency": "USD", "external_transaction_id": DRAW.purchase_id,
+        "order_amount_cents": 1500, "dynamic_data_type": "DAVV",
+    })
+    assert ROOT not in repr(call)
+
+
+def test_revoke_is_scoped_and_bodyless_even_after_expiry():
+    call = build(REVOKE, root_id=ROOT, **{**SCOPE, "now": 201})
+    assert call == Wire("POST", PATH + "/ptk_root/revoke?member_id=pvm_member",
+                        {"Idempotency-Key": REVOKE.operation_id}, None)
+
+
+@pytest.mark.parametrize("req,root,lookup", [(CREATE, None, ROOT), (DRAW, ROOT, CHILD), (REVOKE, ROOT, ROOT)])
+def test_recovery_is_only_a_read_even_after_expiry(req, root, lookup):
+    call = build(req, root_id=root, lookup_id=lookup, **{**SCOPE, "now": 201})
+    assert call == Wire("GET", f"{PATH}/{lookup}", {}, None)
+
+
+@pytest.mark.parametrize("req,root", [(CREATE, None), (DRAW, ROOT)])
+def test_enforce_write_bounds_before_building_request(req, root):
+    max_order = replace(req, amount_minor=99_999_999, limit_minor=99_999_999_999)
+    assert build(max_order, root_id=root, **SCOPE).method == "POST"
+    for bad in (replace(req, amount_minor=True), replace(req, amount_minor=1.0),
+                replace(max_order, amount_minor=100_000_000), replace(req, limit_minor=100_000_000_000),
+                replace(req, amount_minor=req.limit_minor + 1), replace(req, expires_at=SCOPE["now"]),
+                replace(req, currency="CAD"), replace(req, operation_id=req.operation_id + "\n")):
+        with pytest.raises(ValueError):
+            build(bad, root_id=root, **SCOPE)
+
+
+@pytest.mark.parametrize("req,root,lookup", [
+    (CREATE, ROOT, None), (DRAW, None, None), (DRAW, ROOT, ROOT), (REVOKE, ROOT, CHILD),
+    (REVOKE, None, ROOT), (DRAW, ROOT, ""), (CREATE, None, "ptk_../foo"),
+    (DRAW, "ptk_foo%2Fbar", None), (REVOKE, "ptk_x?member_id=wrong", None),
+])
+def test_reject_root_child_confusion_and_path_injection(req, root, lookup):
+    with pytest.raises(ValueError):
+        build(req, root_id=root, lookup_id=lookup, **SCOPE)
+
+
+@pytest.mark.parametrize("field", ["member_id", "method_id", "provider_id"])
+def test_reject_missing_or_malformed_identity_or_routing(field):
+    for bad in (None, True, "", "/path", "a&b", "m\n", "x" * 129):
+        with pytest.raises(ValueError):
+            build(CREATE, root_id=None, **{**SCOPE, field: bad})
+
+
+def _reply(**patch):
+    return json.dumps({"code": "0000", "data": {**ACTIVE, **patch}}).encode()
+
+
+def test_only_minimal_observation_leaves_parser():
+    challenge = parse(200, _reply(status="PENDING", payment_url=LINK, payment_url_expires_in=600))
+    assert challenge == Observation(ROOT, "PENDING", LINK)
+    assert LINK not in repr(challenge) and ROOT not in repr(challenge)
+    active = parse(200, _reply(id=CHILD, network_token={
+        "brand": "Visa", "dynamic_data_type": "DAVV", "value": "private", "cvv": "private",
+    }, instruction_id="private", expires_at="private"))
+    assert asdict(active) == {"token_id": CHILD, "status": "ACTIVE", "payment_url": None}
+    assert parse(200, b'{"code":"0000","data":{"id":"ptk_root","status":"REVOKED"}}') == (
+        Observation(ROOT, "REVOKED"))
+
+
+def test_scope_checked_against_provider_echoes_including_optional_visa_object():
+    raw = _reply(id=CHILD, member_id="pvm_member", payment_method_id="pm_selected", currency="USD",
+                 provider_id="store_1", external_transaction_id=DRAW.purchase_id, parent_payment_token_id=ROOT,
+                 visa={"order_amount_cents": 1500, "merchant_order_id": DRAW.purchase_id,
+                       "usage": "reusable", "max_amount_cents": 9000})
+    assert parse(200, raw, request=DRAW, root_id=ROOT, member_id="pvm_member",
+                 method_id="pm_selected", provider_id="store_1") == Observation(CHILD, "ACTIVE")
+    with pytest.raises(ValueError):
+        parse(200, raw, request=DRAW)
+    with pytest.raises(ValueError):
+        parse(200, raw, root_id=ROOT)
+
+
+@pytest.mark.parametrize("patch", [
+    {"member_id": "other"}, {"provider_id": "other"}, {"payment_method_id": "pm_other"},
+    {"external_transaction_id": CREATE.purchase_id}, {"currency": "CAD"}, {"order_amount_cents": 1499},
+    {"amount_cents": "1500"}, {"amount": "15.00"}, {"parent_payment_token_id": CHILD},
+    {"visa": {"usage": "single"}}, {"visa": {"max_amount_cents": 9100}},
+    {"visa": {"merchant_order_id": CREATE.purchase_id}}, {"network_token": {"member_id": "someone_else"}},
+    {"visa": {"order_amount_cents": True}}, {"network_token": {"order_amount_cents": 1500.0}},
+])
+def test_reject_conflicting_echoes_even_when_token_and_status_match(patch):
+    with pytest.raises(ValueError):
+        parse(200, _reply(id=CHILD, **patch), request=DRAW, root_id=ROOT,
+              member_id="pvm_member", method_id="pm_selected", provider_id="store_1")
+
+
+@pytest.mark.parametrize("patch", [
+    {"status": "FAILED"}, {"status": "PAID"}, {"status": "active"}, {"status": True},
+    {"status": "PENDING"}, {"status": "REVOKED", "network_token": {}}, {"payment_url": LINK},
+    {"id": None}, {"id": "ptk_"}, {"id": "ptk_1234567890123"}, {"id": "ptk_x/../y"},
+    {"type": "vcn"}, {"payment_brand": "mastercard"}, {"network_token": {"brand": "other"}},
+    {"network_token": {"dynamic_data_type": "TAVV"}}, {"network_token": "secret"}, {"currency": "CAD"},
+    {"error": "private"}, {"reason": "authorization_limit_exceeded"}, {"payment_token_id": CHILD},
+])
+def test_errors_conflicts_and_wrong_network_are_inconclusive(patch):
+    with pytest.raises(ValueError):
+        parse(200, _reply(**patch))
+
+
+@pytest.mark.parametrize("url", [
+    "http://verify.example.test/", "https://user@verify.example.test/", "https://verify.example.test:8443/",
+    "https://verify.example.test/#fragment", "https://verify.example.test/\n", "https://verify.example.test\\abc",
+    "https://[private", LINK + "x" * 4096, None, 1,
+])
+def test_reject_invalid_challenge_syntax(url):
+    with pytest.raises(ValueError):
+        parse(200, _reply(status="PENDING", payment_url=url))
+
+
+@pytest.mark.parametrize("code,raw", [
+    (302, _reply()), (500, _reply()), (200.0, _reply()), (200, _reply().decode()),
+    (200, b'{"code":"1403","data":{"reason":"authorization_limit_exceeded"}}'),
+    (200, b'{"code":"1403","code":"0000","data":{}}'), (200, b'{"code":"0000","data":null}'),
+    (200, _reply().replace(b'"id":', b'"id":"ptk_bad","id":')),
+    (200, _reply().replace(b'"code":', b'"error":"private","code":')),
+    (200, _reply().replace(b'"0000"', b'0')), (200, _reply().replace(b'"0000"', b'"1403"')),
+    (200, _reply(ignored=float("nan"))), (200, _reply(ignored="x" * 65_536)),
+    (200, b"\xffprivate"), (200, b'[{"private": '), (200, b"[" * 3000 + b"]" * 3000),
+])
+def test_malformed_or_ambiguous_envelopes_never_leak_parser_details(code, raw):
+    with pytest.raises(ValueError) as error:
+        parse(code, raw)
+    assert str(error.value) == "invalid VIC token message"
+    assert error.value.__context__ is None
