@@ -12,7 +12,7 @@ import asyncio
 import json
 import re
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 _PCI = "checkout.pci.shopifyinc.com"
 _FIELDS = re.compile(
@@ -30,6 +30,23 @@ _BRANDS = re.compile(
     r"^(Visa|Mastercard|American Express|Discover|Amex|JCB|Maestro|UnionPay|Diners Club)$",
     re.I,
 )
+
+
+def same_checkout(initial, current):
+    """Shopify can strip recommendation parameters via history.replaceState."""
+    if current == initial:
+        return True
+    a, b = urlsplit(initial), urlsplit(current)
+    if a[:3] != b[:3] or a.fragment or b.fragment:
+        return False
+
+    def stable(query):
+        args = parse_qs(query, keep_blank_values=True, max_num_fields=100)
+        for name in ("_su_rec_id", "_su_rec"):
+            args.pop(name, None)
+        return args
+
+    return stable(a.query) == stable(b.query)
 
 
 def field_type(url):
@@ -50,8 +67,6 @@ def permitted(host, url, method, kind):
         return kind in {"script", "stylesheet", "font", "fetch", "xhr", "image"}
     # The checkout UI's own request to calculate the payment methods.
     if method == "POST" and kind in {"xhr", "fetch"} and u.netloc == host:
-        from urllib.parse import parse_qs
-
         op = parse_qs(u.query).get("operationName")
         return (
             u.path.startswith("/checkouts/")
@@ -138,11 +153,11 @@ async def check(url, body):
             await ctx.route_web_socket("**/*", lambda ws: ws.close())
             await page.goto(url, wait_until="domcontentloaded", timeout=14000)
             for _ in range(24):
-                if not served or page.url != url:
+                if not served or not same_checkout(url, page.url):
                     return False
                 try:
                     if await has_card(page):
-                        return page.url == url
+                        return same_checkout(url, page.url)
                 except Error:
                     # Field frames can be replaced while payment terms resolve.
                     if page.is_closed():

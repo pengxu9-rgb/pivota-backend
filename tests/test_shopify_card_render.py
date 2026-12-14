@@ -180,3 +180,22 @@ async def test_check_eligibility(monkeypatch, case):
     if case == "wallet":
         assert result.card_available is False
     assert "disposable" not in repr(pf._Landing(200, "", [], render_url=CHECKOUT))
+
+
+def test_checkout_identity_during_hydration():
+    initial = CHECKOUT + "?key=abc&_su_rec=1&_su_rec_id=2&country=US"
+    clean = CHECKOUT + "?country=US&key=abc"
+    assert renderer.same_checkout(initial, clean)
+    assert renderer.same_checkout(clean, initial)
+    for changed in [
+        clean.replace("US", "CA"),
+        clean.replace("abc", "def"),
+        clean.replace(HOST, "different.com"),
+        clean.replace("https", "http"),
+        clean.replace("disposable", "other"),
+        clean + "&country=CA",
+        clean + "#pay",
+        clean + "&_su_rec_id2=1",
+        CHECKOUT,
+    ]:
+        assert not renderer.same_checkout(initial, changed)
