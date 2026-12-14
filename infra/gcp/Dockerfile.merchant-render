@@ -1,0 +1,15 @@
+# Build with the repository as context. Only for merchant-purchasability-sweep.
+# Supply the backend image matching the job and stamp the source revision.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS dependencies
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --target=/opt/card-playwright playwright==1.56.0
+USER app
+RUN /usr/bin/chromium-headless-shell --version
+
+FROM dependencies
+COPY --chown=app:app services/shopify_card_render.py services/shopify_cart_link_preflight.py /app/services/
+ARG COMMIT_SHA
+RUN test -n "$COMMIT_SHA" && printf '%s' "$COMMIT_SHA" > /app/.image_commit_sha
