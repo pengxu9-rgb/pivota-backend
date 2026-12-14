@@ -31,6 +31,7 @@ async def reserved(case, visa, isolated_db, vic_keys, monkeypatch):  # noqa: F81
     async def intercept(request, *, send, deadline):
         # Stop exactly after the coordinator commits, before any external I/O.
         assert send and not case.db.connection()._transaction_stack
+        assert await ledger.claim_write(request)
         return request, deadline
 
     monkeypatch.setattr(service, "_observe", intercept)
@@ -66,7 +67,7 @@ async def test_recheck_is_scoped_to_the_selected_method_and_committed_request(ca
                     dict(amount_minor=9600.0), dict(amount_minor=9599), dict(limit_minor=20001),
                     dict(operation_id="vop_" + "2" * 32), dict(expires_at=r.req.expires_at + 1)):
         await _blocked(replace(r.req, **changes), r.args)
-    assert await ledger.operation(r.scope, r.req.operation_id) == ledger.Entry(r.req, "sending", r.deadline)
+    assert await ledger.operation(r.scope, r.req.operation_id) == ledger.Entry(r.req, "unknown", r.deadline)
     assert await ev.rail.get_purchase_internal(case.rid) == r.first
 
 
@@ -77,7 +78,7 @@ async def test_recheck_is_scoped_to_the_selected_method_and_committed_request(ca
     "UPDATE vic_operations SET review_id='different'",
     "UPDATE vic_operations SET rail_purchase_id='different'",
     "UPDATE vic_operations SET review_expires_at=review_expires_at+600",
-    "UPDATE vic_operations SET status='unknown'",
+    "UPDATE vic_operations SET status='sending'",
     "UPDATE vic_authorizations SET reserved_minor=1",
 ])
 async def test_late_changes_invalidate_dispatch(case, reserved, statement):  # noqa: F811

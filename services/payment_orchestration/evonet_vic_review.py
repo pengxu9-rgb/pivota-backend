@@ -28,7 +28,9 @@ async def _reservation(req: vic_provider.Request, review: reviews.ReviewBinding)
     vic_provider.validate_request(stored, now=now)
     creating = req.operation == "create"
     deadline = row["review_expires_at"]  # earlier of exact quote and review expiry
-    if (stored != req or row["status"] != "sending" or row["review_id"] != review.review_id
+    # Lifecycle has consumed the sending state before entering the
+    # adapter. This check cannot itself authorize a retry of an unknown.
+    if (stored != req or row["status"] != "unknown" or row["review_id"] != review.review_id
             or row["rail_purchase_id"] != review.rail_purchase_id
             or type(deadline) is not int or not review.decided_at <= row["created_at"] <= now < deadline <= review.expires_at
             or grant["state"] != ("pending" if creating else "active")

@@ -38,3 +38,13 @@ The Authority interface is an internal requirement. The fixture provides both a 
 3. Implement and review the broker, protected challenge handoff, signed buyer and enforceable merchant quote sources. Ensure the existing worker and any alternate payment method cannot execute the same purchase. Revalidate price and mandate at irreversible checkout. The dispatch preflight releases its locks before I/O and cannot replace an execution fence.
 4. Exercise the actual signed-in Shopping Agent UI and approved sandbox before requesting activation. Separate provider issuance, payment success, merchant order confirmation and attributed conversion. Chance.ai follows a successful first-party pilot and separate approval.
 
+
+## Controller follow-up on concurrency
+
+The coordinator consumes each new operation's only write under the grant lock. A new reservation starts as `sending`. The winner commits `unknown` before invoking the provider. A concurrent reader seeing `sending` returns an unresolved status without consuming the claim. Duplicate writers cannot decline or release another caller's hold. Only the winner can decline locally when revocation or expiry has already prevented dispatch. An interrupted claim or unresolved response never authorizes another write. Review stale reservations operationally. There is no automatic retry, timeout release or recovery worker.
+
+The adapter repeats the review checks after routing and still requires its own independent one-time broker claim. A revocation arriving after a committed claim must treat that operation as potentially in flight. A local lock cannot cancel a remote write already in flight.
+
+A verified late approval for a previously declined initial grant records the exposure once and retains the root alias solely for revocation. The grant remains frozen, with the historical decline intact. Conflicting root identities, duplicate aliases and conflicting late draws require operational reconciliation. No automatic debit or credit is inferred for disputed draws.
+
+Before activation, resolve the remaining controller findings about safe revoke retry, recovery and revocation access during a shutdown, durable dispute handling, and fencing of concurrent provider and merchant actions. Keep all existing flags off. Do not rely on an earlier `sending` row being unsent in any preexisting database. Inspect outstanding operations before adopting these semantics.
