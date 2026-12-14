@@ -22,9 +22,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
-from tests.test_agent_commerce_purchase_create import (  # noqa: F401 - fixtures are found by name
+#: Taken at import, before the create harness's autouse `_no_network` replaces it: only the proof job's own run
+#: (against a MockTransport store) gets it back, and the guard is restored before the route is called.
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+from tests.test_agent_commerce_purchase_create import (  # noqa: E402,F401 - fixtures are found by name
     BASE, _db, _env, _no_network, body, client, stubs,
 )
 
@@ -103,7 +108,8 @@ async def woo_world(_db, monkeypatch):
             {"sk": PLACEHOLDER, "pk": PK, "m": seller})
         await database.execute(
             "INSERT INTO external_product_seeds (id, market, destination_url, domain, attached_product_key, "
-            "attached_variant_id, seed_data) VALUES (:id, 'US', :url, :d, :pk, NULL, CAST(:sd AS JSONB))",
+            "attached_variant_id, price_currency, seed_data) VALUES (:id, 'US', :url, :d, :pk, NULL, 'USD', "
+            "CAST(:sd AS JSONB))",
             {"id": SEED, "url": f"https://{HOST}/product/linen-tote/", "d": HOST, "pk": PK,
              "sd": json.dumps({"snapshot": {"brand": BRAND, "title": "Linen Tote"}})})
         yield {"seller": seller, "proofs": woo_proofs, "database": database}
@@ -214,3 +220,153 @@ async def test_a_real_simple_and_variation_proof_of_one_product_buy_nothing(clie
         resp = await client.post(BASE, _contract_body(**extra))
         assert "row_variant_ambiguous" in resp.text, (extra, resp.text)
     assert stubs.clicks == []
+
+
+async def _run_the_job(store):
+    import functools
+    import time
+
+    import jobs.woo_checkout_link_proof as job
+    import services.woo_checkout_link_preflight as wp
+
+    async def no_wait(_s: float) -> None:
+        return None
+
+    from services import crawl_ip_throttle, crawl_politeness
+
+    # Every request passes crawl_politeness, as in production: robots.txt is read (the fake store has none, a 404 =
+    # nothing to obey) through the job's robots transport, and the per-host interval is off so the test does not sleep.
+    saved = {k: os.environ.get(k) for k in ("CRAWL_MIN_INTERVAL_SECONDS", "CRAWL_ROBOTS_ENABLED")}
+    os.environ.update({"CRAWL_MIN_INTERVAL_SECONDS": "0", "CRAWL_ROBOTS_ENABLED": "true"})
+    crawl_politeness.reset_for_tests()
+    crawl_ip_throttle.reset_for_tests()
+    guard = httpx.AsyncClient
+    httpx.AsyncClient = _REAL_ASYNC_CLIENT
+    try:
+        return await job.run(
+            environ={job.GATE_ENV: "1", job.MERCHANTS_ENV: HOST}, transport=httpx.MockTransport(store.handler),
+            robots_transport=lambda: httpx.MockTransport(lambda r: httpx.Response(404)),
+            lookup_fn=functools.partial(wp.lookup_product_id, resolver=store.resolver),
+            preflight_fn=functools.partial(wp.preflight, resolver=store.resolver),
+            clock=time.monotonic, sleep=no_wait, emit=lambda line: None)
+    finally:
+        httpx.AsyncClient = guard
+        crawl_politeness.reset_for_tests()
+        crawl_ip_throttle.reset_for_tests()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+async def test_the_proof_job_writes_the_proof_a_real_purchase_opens(client, stubs, woo_world):
+    """THE PRODUCER TOO: the real job (real candidate read, the loader's own reads, the real slug lookup and
+    preflight against a fake store, the real writer) makes the row; the real route then opens a purchase."""
+    from urllib.parse import urlencode
+
+    from tests.test_woo_checkout_link_preflight import Store, _json, cart_doc, product_doc
+
+    def link(request: httpx.Request) -> httpx.Response:
+        kept = [(k, v) for k, v in request.url.params.multi_items() if k != "products"] + [("session", "tok1")]
+        return httpx.Response(302, headers={"location": f"https://{HOST}/checkout/?{urlencode(kept)}"})
+
+    store = Store({
+        (HOST, "/wp-json/wc/store/v1/products"): _json(
+            [{"id": int(WOO_ID), "slug": "linen-tote", "parent": 0, "type": "simple"}]),
+        (HOST, f"/wp-json/wc/store/v1/products/{WOO_ID}"): _json(product_doc(id=int(WOO_ID))),
+        (HOST, "/wp-json/wc/store/v1/cart"): _json(cart_doc()),
+        (HOST, "/checkout-link/"): link,
+    })
+    assert await woo_world["proofs"].ensure_table()  # in production: the 315 kit, never the job
+    summary = await _run_the_job(store)
+    assert (summary.exit_code, summary.asked, summary.written, summary.guest_carts) == (0, 1, 1, 1), summary.to_dict()
+    assert [r.url.path for r in store.requests] == [
+        "/wp-json/wc/store/v1/products", f"/wp-json/wc/store/v1/products/{WOO_ID}", "/wp-json/wc/store/v1/cart",
+        "/checkout-link/"]
+    [proof] = await woo_world["proofs"].fetch_proofs(PK)
+    assert (proof["sku_key"], proof["woo_product_id"], proof["verdict"], proof["price_minor"]) == (
+        PLACEHOLDER, WOO_ID, "ELIGIBLE", 2075)
+
+    resp = await client.post(BASE, _contract_body())
+    assert resp.status_code == 202, resp.text
+    import db.a2a_rail_ledger as a2a_ledger
+
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    url = urlsplit(row["checkout_url"])
+    assert parse_qs(url.query)["products"] == [f"{WOO_ID}:1"]
+
+
+async def test_the_proof_job_writes_a_drifted_price_that_the_purchase_then_refuses(client, stubs, woo_world):
+    from tests.test_woo_checkout_link_preflight import Store, _json, product_doc
+
+    doc = product_doc(id=int(WOO_ID))
+    doc["prices"] = {**doc["prices"], "price": "2399"}
+    store = Store({
+        (HOST, "/wp-json/wc/store/v1/products"): _json(
+            [{"id": int(WOO_ID), "slug": "linen-tote", "parent": 0, "type": "simple"}]),
+        (HOST, f"/wp-json/wc/store/v1/products/{WOO_ID}"): _json(doc),
+    })
+    assert await woo_world["proofs"].ensure_table()
+    summary = await _run_the_job(store)
+    assert (summary.exit_code, summary.written, summary.guest_carts) == (0, 1, 0)
+    assert "/checkout-link/" not in [r.url.path for r in store.requests]  # no cart for a drifted price
+    [proof] = await woo_world["proofs"].fetch_proofs(PK)
+    assert (proof["verdict"], proof["price_minor"]) == ("PRICE_DRIFT", 2399)
+    resp = await client.post(BASE, _contract_body())
+    assert "row_variant_unverified" in resp.text and stubs.clicks == []
+
+
+@pytest.mark.parametrize("currency,skipped", [("SGD", "ours_row_variant_unverified"), (None, "seed_market_unknown")],
+                         ids=["sgd-seed-in-the-us-partition", "seed-states-no-currency"])
+async def test_the_proof_job_takes_a_seeds_market_from_its_currency_never_its_partition(
+        client, stubs, woo_world, currency, skipped):
+    """Every seed sits in the 'US' partition (tests/test_seed_partition_is_not_a_market.py). An SGD seed is an SG
+    product: the loader cannot sell it to a US buyer, so it is never proven as a US one at a USD price; a seed
+    stating no currency has no market at all. Neither is asked about."""
+    from tests.test_woo_checkout_link_preflight import Store
+
+    await woo_world["database"].execute(
+        "UPDATE external_product_seeds SET price_currency = :c WHERE id = :id", {"c": currency, "id": SEED})
+    assert await woo_world["proofs"].ensure_table()
+    store = Store({})
+    summary = await _run_the_job(store)
+    assert (summary.asked, summary.skipped, store.requests) == (0, 1, []), summary.to_dict()
+    assert summary.outcomes[0].candidate.skipped == skipped
+    assert await woo_world["proofs"].fetch_proofs(PK) == []
+
+
+async def test_the_proof_job_asks_never_proven_products_first_then_the_oldest_proofs(woo_world):
+    """Review of 36b56525f: the per-store cap walks the whole store over the days, never the same first rows."""
+    import jobs.woo_checkout_link_proof as job
+    from db.database import database
+
+    extra = [f"{PK}_b", f"{PK}_c"]
+    assert await woo_world["proofs"].ensure_table()
+    try:
+        for n, key in enumerate(extra):
+            await database.execute(
+                "INSERT INTO catalog_products (product_key, merchant_id, platform, source_product_id, title, brand, "
+                "category, product_type, source_domain, source_system, source_ref, seller_ref, seed_kind) VALUES "
+                "(:pk, :m, 'external_seed', :ext, 'Tote', :brand, 'bags', 'Tote', :d, "
+                "'external_product_seeds_mirror_v1', :seed, NULL, NULL)",
+                {"pk": key, "m": woo_world["seller"], "ext": f"{EXT}_{n}", "brand": BRAND, "d": HOST,
+                 "seed": f"{SEED}_{n}"})
+            await database.execute(
+                "INSERT INTO external_product_seeds (id, market, destination_url, domain, attached_product_key, "
+                "price_currency, seed_data) VALUES (:id, 'US', :url, :d, :pk, 'USD', CAST('{}' AS JSONB))",
+                {"id": f"{SEED}_{n}", "url": f"https://{HOST}/product/tote-{n}/", "d": HOST, "pk": key})
+        now = datetime.now(timezone.utc)
+        for key, age_h in ((PK, 1), (extra[0], 30)):  # PK proven an hour ago, _b 30 hours ago, _c never
+            await woo_world["proofs"].upsert_proof(
+                product_key=key, sku_key=f"{key}::canonical", shop_host=HOST, woo_product_id=WOO_ID,
+                product_type="simple", verdict="PRICE_DRIFT", price_minor=2399, currency="USD", card_available=None,
+                checked_at=now - timedelta(hours=age_h))
+        got = [c.product_key for c in await job.candidates_for(HOST)]
+        assert got == [extra[1], extra[0], PK]
+        assert [c.product_key for c in await job.candidates_for(HOST, limit=1)] == [extra[1]]
+    finally:
+        for key in extra:
+            await database.execute(f"DELETE FROM {woo_world['proofs'].TABLE} WHERE product_key = :pk", {"pk": key})
+            await database.execute("DELETE FROM catalog_products WHERE product_key = :pk", {"pk": key})
+            await database.execute("DELETE FROM external_product_seeds WHERE attached_product_key = :pk", {"pk": key})

@@ -106,6 +106,7 @@ import db.reap_continuation as continuation
 # so tests can assert BY IDENTITY that this module, services/reap_agentic_purchase and the
 # ledger call the same function object — see that function's docstring for the production
 # divergence three copies of the rule produced.
+from services import offer_trace
 from db.reap_agentic_ledger import require_consent_version as consent_shape
 import db.tierb_cart_link_eligibility as tierb_eligibility
 import db.merchant_purchasability as purchasability
@@ -568,6 +569,9 @@ class ReapBuyer(BaseModel):
 
 
 class StartPurchaseRequest(BaseModel):
+    # Optional correlation only. Ignore malformed extensions, as before. Never
+    # used for idempotency, consent, owner resolution, pricing or rail selection.
+    offer_trace: Any = None
     item_source: Literal["reap_variant", "cart_link"] = "reap_variant"
     merchant_domain: str = Field(..., min_length=1, max_length=255)
     #: Exactly one of `product_key` (OUR catalog key) and `product_url` (CART-LINK ONLY: the merchant's
@@ -2064,7 +2068,8 @@ async def _load_cart_link_item(
     variant), is the gateway's live read of that variant at the store's own UCP door. On a MIRROR row whose chosen
     sku names a variant it decides that variant (services/a2a_door_live_proof.py, scope `door_live`) INSTEAD of the
     seed's stored proof; on one whose skus name none, the stored proof still decides and the read must be about the
-    variant it proved and agree. Either way the stored offer price must equal the store's (`row_price_stale`).
+    variant it proved and agree. A differing price requires explicit live quote authority on a real variant
+    SKU. Keep the stored amount intact for the seller checks, returning the proven quote separately.
     None: exactly as before.
     """
     from services.exact_retailer_cohorts import PROTECTED_RETAILER_LISTING_KEYS
@@ -2275,9 +2280,15 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_currency_mismatch", "offer currency differs from market")
     if not price_minor or price_minor <= 0:
         raise svc.PurchaseRefused("row_unpriced", "offer price is not an exact minor amount")
-    if door_proof is not None and (door_proof.currency != currency or door_proof.price_minor != int(price_minor)):
-        # The store's live price is not our stored offer's: never repriced, refused before anything opens.
-        raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
+    quote = None
+    if door_proof is not None and door_proof.currency != currency:
+        raise svc.PurchaseRefused("row_currency_mismatch", "door read: offer and store currencies differ")
+    if door_proof is not None and door_proof.price_minor != price_minor:
+        # Only a real, already priced variant can take a different store price. A product-level
+        # placeholder still requires exact agreement, even for a sole variant.
+        if not door_live_proof.quote_enabled() or _is_placeholder_sku(sku, product_key):
+            raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
+        quote = door_proof
     if priced_sku is not None:
         priced_sku["sku_key"] = str(sku["sku_key"])
 
@@ -2286,6 +2297,7 @@ async def _load_cart_link_item(
     return (
         {"shop_domain": merchant_domain, "our_price_minor": int(price_minor),
          "currency": currency, "market_country": market_country,
+         **({"door_quote": quote} if quote is not None else {}),
          # Merchant-typed catalog text: the same display rule as the variant title after it.
          "product_name": clean_product_name(product.get("product_title")),
          "product_key": product_key,
@@ -3811,6 +3823,14 @@ async def start_reap_purchase(
                     )
                     if winning_view is None:
                         raise _PurchasePersistenceUnavailable()
+                elif offer_trace.enabled():
+                    await offer_trace.bind_winner(
+                        trace=req.offer_trace, agent_id=agent_id, owner=agent_user_ref_hash,
+                        rail="reap", purchase_id=purchase_id, merchant_domain=merchant_host,
+                        product_key=product_key, variant_id=cart_variant if cart_facts is not None else row.variant_key,
+                        platform="shopify" if cart_facts is not None else "reap_variant",
+                        market=market_country, unit_minor=actual_minor, currency=actual_currency,
+                        quantity=int(req.quantity), routing=_handed_routing(request))
         except svc.PurchaseRefused:
             raise
         except Exception as exc:

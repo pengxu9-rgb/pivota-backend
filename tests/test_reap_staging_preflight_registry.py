@@ -318,6 +318,13 @@ missing_catalog_products.candidate_url=l
 mvp_events.geo_json!x mvp_events.payload_json!x mvp_events.payload_sha256!f
 mvp_idempotency_keys.idem_key!f mvp_idempotency_keys.value_json!x
 mvp_recommendation_packs.pack_json=x
+offer_checkout_bindings.action_id!f offer_checkout_bindings.owner_hash!f offer_checkout_bindings.rail_purchase_id!f
+offer_checkout_bindings.request_id!f offer_checkout_bindings.route_decision!x offer_checkout_bindings.snapshot_id!f
+offer_intents.decision_id!f offer_intents.owner_hash!f offer_intents.request_id!f
+offer_observations.action_id!f offer_observations.choice_action_id!f offer_observations.owner_hash!f
+offer_observations.prior_action_id!f offer_observations.request_id!f
+offer_payment_adjustments.rail_purchase_id!f offer_payment_adjustments.receipt_key!f
+offer_payment_facts.rail_purchase_id!f offer_payment_facts.receipt_key!f offer_payment_facts.submission_key!f
 order_events.error_message=x order_events.metadata=x
 orders.customer_name=c orders.customer_email=c orders.shipping_address=c orders.items=xa orders.payment_method_id=k
 orders.client_secret=k orders.tracking_number=l orders.agent_session_id=f orders.metadata=x orders.agent_user_ref=f
@@ -364,6 +371,8 @@ return_records.items_json=xa return_records.raw_payload=x
 review_group_membership.evidence=x
 reviews_invitation_send_jobs.last_error=x
 reviews_invitation_shortlinks.code=l reviews_invitation_shortlinks.invitation_token=l
+saved_card_reviews.card_handle!k saved_card_reviews.facts_digest!f saved_card_reviews.offer_digest!f saved_card_reviews.owner_hash!f
+saved_card_reviews.purchase_id!f saved_card_reviews.rail_purchase_id!f saved_card_reviews.review_id!f saved_card_reviews.session_hash!f
 seller_feedback.order_ref=f seller_feedback.dims_json=x seller_feedback.body=x
 service_booking_notifications_outbox.payload=x service_booking_notifications_outbox.last_error=x
 service_booking_notifications_outbox.metadata=x
@@ -391,6 +400,10 @@ transactions.meta=x
 ugc_question_replies.body=x ugc_question_replies.risk_flags=x
 ugc_questions.question=x ugc_questions.risk_flags=x
 users.email=c users.password_hash=t users.full_name=c
+vic_authorizations.authorization_id!f vic_authorizations.authorization_ref!f vic_authorizations.card_ref!f
+vic_authorizations.consent_digest!f vic_authorizations.owner_hash!f
+vic_operations.authorization_id!f vic_operations.challenge_ref!f vic_operations.credential_ref!f vic_operations.facts_digest!f
+vic_operations.operation_id!f vic_operations.purchase_id!f vic_operations.rail_purchase_id!f vic_operations.review_id!f
 webhook_events.reference=f webhook_events.payload=x webhook_events.headers=x webhook_events.error_message=x
 webhook_events.signature_header=t
 webhook_outbox.payload=x webhook_outbox.last_error=x webhook_outbox.response_body=x
@@ -595,7 +608,7 @@ def test_what_must_not_change_is_held():
     held = {t for t, columns in P.REGISTRY.items() if any(m and m.held for m in columns.values())}
     assert held == set(P.HOLD_REASONS)
     assert {"a2a_rail_manual_resolution_audit", "reap_agentic_purchase_keys", "agent_purchase_consents",
-            "reap_checkout_dispatch_events", "reap_unopened_attempt_retirements"} <= held
+            "reap_checkout_dispatch_events", "reap_unopened_attempt_retirements", "vic_authorizations", "vic_operations"} <= held
     assert P.REGISTRY["reap_agentic_purchase_keys"]["request_hash"].held
     for table in held - P.PARTIAL_HOLD:
         assert not any(m and not m.held for m in P.REGISTRY[table].values()), f"{table} mixes held and cleared"

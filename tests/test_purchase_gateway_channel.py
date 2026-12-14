@@ -854,6 +854,14 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
         assert write not in opener, write
     calls = opener.split("_commit_a2a_selection(")[1:]
     assert len(calls) == 2 and all("request=request" in call.split("\n    )")[0] for call in calls)
+    # The Shop Pay rail's create (ADR-036) is the unified door's other open point: the same rule, before its writes.
+    shop_pay = inspect.getsource(unified_routes._open_shop_pay_purchase)
+    point = shop_pay.index("gateway_channel.refuse_at_open_point(")
+    assert re.search(r"\n    gateway_channel\.refuse_at_open_point\(request, ", shop_pay)
+    for write in ("await issue_click(", "sp_ledger.create_purchase(", "_claim_idempotency_key("):
+        assert point < shop_pay.index(write), write
+    assert inspect.signature(unified_routes._open_shop_pay_purchase).parameters["request"].default \
+        is inspect.Parameter.empty
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}
     reap = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
     point = reap.index("gateway_channel.refuse_at_open_point(")

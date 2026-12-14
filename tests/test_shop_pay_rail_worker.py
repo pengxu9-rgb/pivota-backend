@@ -845,3 +845,33 @@ async def test_a_settle_whose_write_is_lost_is_held_not_reported_completed(fake,
     assert (await _tick()) == {"held_settle_not_written": 1}
     row = await _row(pid)
     assert row["state"] == "completing" and row["last_error_code"] == "held_settle_not_written"
+
+
+@pytest.mark.parametrize("failure", ["before", "timeout", "none", "telemetry"])
+async def test_offer_observation_is_one_bound_complete_without_claiming_payment(fake, monkeypatch, failure):
+    seen = []
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+
+    async def observe(db, rail, purchase, fact, at, amount, currency):
+        seen.append((rail, purchase, fact))
+        if failure == "telemetry":
+            raise RuntimeError("telemetry outage")
+
+    monkeypatch.setattr(store.offer_payments, "_insert", observe)
+    pid = await _to_awaiting_pay(fake)
+    await _tap(pid)
+    await _due(pid)
+    if failure == "before":
+        fake.answers["get_checkout"] = httpx.ReadTimeout("read")
+    if failure == "timeout":
+        fake.answers["complete_checkout"] = httpx.ReadTimeout("submit")
+    await _tick()
+    assert seen.count(("shop_pay", pid, "dispatched")) == fake.tools().count("complete_checkout") == int(failure != "before")
+    if failure == "before":
+        assert seen == []
+    elif failure == "timeout":
+        assert seen[-1] == ("shop_pay", pid, "held")
+    else:
+        assert seen[-1] == ("shop_pay", pid, "rail_completed")
+        assert (await _row(pid))["state"] == "completed"
+    assert all(event[2] not in ("paid", "receipt_matched") for event in seen)

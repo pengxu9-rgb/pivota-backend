@@ -115,6 +115,12 @@ GATED_PAGE_FOR_STATE: Dict[str, str] = {
     "awaiting_buyer_authorization": "approval",
 }
 
+#: A rail whose consent steps are its own, by unified state (only the states it asks in). The Shop Pay rail (ADR-036)
+#: asks for one: its sign-in (`wallet_sign_in`, migration 317 widened the consent table's CHECKs for it) while it waits
+#: for the buyer's Shop login; the Shop Pay login route refuses to start one without it. Its Pay tap records the terms
+#: version itself (db/shop_pay_rail_ledger.record_pay_confirm), so no `approval` step is asked.
+RAIL_STEP_FOR_STATE: Dict[str, Dict[str, str]] = {"shop_pay": {"needs_payment_method": "wallet_sign_in"}}
+
 #: The A2A rail's shipping-address step (no unified state of its own: `routing` while the rail is `opened`).
 SHIPPING_STEP = "shipping_address"
 
@@ -301,7 +307,7 @@ def step_for(rail: str, rail_state: Any, *, awaits_contact: bool = False) -> Opt
     while it is `opened` and `awaits_contact` (it waits for the buyer's shipping address / email)."""
     if rail == "a2a" and str(rail_state or "") == "opened":
         return SHIPPING_STEP if awaits_contact else None
-    return STEP_FOR_STATE.get(unified_state(rail, rail_state) or "")
+    return RAIL_STEP_FOR_STATE.get(rail, STEP_FOR_STATE).get(unified_state(rail, rail_state) or "")
 
 
 def view_step(rail: str, unified: str, detail: Any) -> Optional[str]:
@@ -314,7 +320,7 @@ def view_step(rail: str, unified: str, detail: Any) -> Optional[str]:
                 isinstance(marker, Mapping) and marker.get("kind") == SHIPPING_STEP):
             return SHIPPING_STEP
         return None
-    return STEP_FOR_STATE.get(unified)
+    return RAIL_STEP_FOR_STATE.get(rail, STEP_FOR_STATE).get(unified)
 
 
 # ── reading the consents ─────────────────────────────────────────────────────────────────────

@@ -115,6 +115,12 @@ from utils.money import AGREED_MINOR_EXPONENTS, agreed_minor_exponent
 
 STORE_API_PRODUCT_PATH = "/wp-json/wc/store/v1/products/{product_id}"
 STORE_API_CART_PATH = "/wp-json/wc/store/v1/cart"
+STORE_API_PRODUCTS_PATH = "/wp-json/wc/store/v1/products"
+#: WordPress's REST error code for a route it does not have: the one 404 that means "no Store API here".
+REST_NO_ROUTE = "rest_no_route"
+#: How many products one slug lookup asks for. Only exact slug matches with no parent are kept, so this bounds
+#: what a store may answer, not what we accept.
+SLUG_LOOKUP_PER_PAGE = 10
 REQUEST_TIMEOUT_S = 20.0
 MAX_BODY_BYTES = 1024 * 1024  # a product answer carries descriptions and image lists; this bounds a hostile one
 MAX_PAYMENT_METHODS = 32
@@ -136,6 +142,10 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")  # a gateway id or a product type
 _PRICE_DIGITS = re.compile(r"(?:0|[1-9][0-9]{0,14})")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+# A product slug as WooCommerce stores ASCII ones (post_name): lower-case letters, digits and inner hyphens. A
+# percent-encoded (non-ASCII) slug is not looked up: what the store stored for it cannot be told from our URL.
+_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,198}[a-z0-9])?")
+_WOO_ID = re.compile(r"[1-9][0-9]{0,19}")
 _READ_CHUNK_BYTES = 16 * 1024
 # A Location is read only if it is plain printable ASCII with no backslash and no space: a browser
 # (WHATWG URL) reads `\` as `/`, so `/\evil.test/x` or `https://evil.test\@shop/x` would be one host
@@ -561,9 +571,11 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
     if answer.status == 404:
         if isinstance(doc, dict) and doc.get("code") == "woocommerce_rest_product_invalid_id":
             return {"verdict": Verdict.PRODUCT_GONE, "reason": "product_invalid_id"}
-        return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_route_404"}
-    if answer.status == 410:
-        return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_status_410"}
+        # ONLY WordPress's own JSON 404 for an unknown route says the Store API is not there (review of the proof
+        # job, item 4): a CDN or maintenance page's 404 is the store not answering, never a fact about it.
+        if isinstance(doc, dict) and doc.get("code") == REST_NO_ROUTE:
+            return {"verdict": Verdict.STORE_API_ABSENT, "reason": "product_route_404"}
+        return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_404_unrecognised"}
     if answer.status == 200 and doc is None:
         return {"verdict": Verdict.BLOCKED_UNKNOWN, "reason": "product_200_unparseable"}
     if answer.status != 200:
@@ -617,3 +629,130 @@ async def _run(fetch: _Fetcher, host: str, pid: str, click_id: str, quantity: in
         return {**out, "verdict": Verdict.CHECKOUT_LINK_REFUSED, "reason": "redirect_unreadable"}
     verdict, reason, kept = classify_checkout_link_redirect(answered_by, answer.location or "", click_id)
     return {**out, "verdict": verdict, "reason": reason, "click_id_kept": kept}
+
+
+# ── the product id, from the page's slug ─────────────────────────────────────────────────────
+
+
+class LookupVerdict(str, enum.Enum):
+    FOUND = "FOUND"
+    INVALID_INPUT = "INVALID_INPUT"
+    # No published product (and no variation of a published one) has this slug.
+    NOT_FOUND = "NOT_FOUND"
+    # More than one parent product answers to it (a store should not allow it; we never pick one).
+    AMBIGUOUS = "AMBIGUOUS"
+    STORE_API_ABSENT = "STORE_API_ABSENT"
+    BLOCKED_UNKNOWN = "BLOCKED_UNKNOWN"
+    TRANSPORT_ERROR = "TRANSPORT_ERROR"
+
+
+_LOOKUP_RETRYABLE = frozenset({LookupVerdict.BLOCKED_UNKNOWN, LookupVerdict.TRANSPORT_ERROR})
+
+
+@dataclass(frozen=True)
+class WooSlugLookup:
+    shop_domain: str
+    slug: str
+    verdict: LookupVerdict
+    product_id: Optional[str] = None  # a parent product's id (never a variation's), only when FOUND
+    product_type: Optional[str] = None
+    reason: Optional[str] = None
+    retryable: bool = False
+    throttled: Optional[str] = None
+    requests: int = 0
+
+
+def slug_from_product_url(url: Any) -> Optional[str]:
+    """The last non-empty path segment of a product page URL (WooCommerce's product permalink ends in the
+    product's slug, whatever its base: /product/x/, /shop/x/, /x/), when it is a plain ASCII slug. None
+    otherwise: a query or fragment is ignored, and nothing is lower-cased or decoded for the caller."""
+    if not isinstance(url, str):
+        return None
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return None
+    segments = [part for part in path.split("/") if part]
+    if not segments or not _SLUG.fullmatch(segments[-1]):
+        return None
+    return segments[-1]
+
+
+def _lookup_answer(answer: _Answer, slug: str) -> Dict[str, Any]:
+    if answer.throttled:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_throttled", "throttled": answer.throttled}
+    if answer.too_large:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_too_large"}
+    if answer.not_json:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": f"products_{answer.status}_not_json"}
+    if answer.status == 404:
+        doc = _load(answer.body)
+        if isinstance(doc, dict) and doc.get("code") == REST_NO_ROUTE:
+            return {"verdict": LookupVerdict.STORE_API_ABSENT, "reason": "products_route_404"}
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_404_unrecognised"}
+    if answer.status != 200:
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": f"products_status_{answer.status}"}
+    doc = _load(answer.body)
+    if not isinstance(doc, list):
+        return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_not_a_list"}
+    found = []
+    for item in doc:
+        if not isinstance(item, dict) or item.get("slug") != slug:
+            continue
+        parent = item.get("parent")
+        if isinstance(parent, bool) or not isinstance(parent, int):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_parent_unreadable"}
+        if parent != 0:
+            continue  # a variation sharing the slug: never the product page's own id
+        pid, ptype = item.get("id"), item.get("type")
+        if isinstance(pid, bool) or not isinstance(pid, int) or not _WOO_ID.fullmatch(str(pid)):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_id_unreadable"}
+        if not isinstance(ptype, str) or not _TOKEN.fullmatch(ptype):
+            return {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": "products_type_unreadable"}
+        found.append((str(pid), ptype))
+    if not found:
+        return {"verdict": LookupVerdict.NOT_FOUND, "reason": "no_product_with_this_slug"}
+    if len(set(found)) > 1:
+        return {"verdict": LookupVerdict.AMBIGUOUS, "reason": "several_products_with_this_slug"}
+    return {"verdict": LookupVerdict.FOUND, "product_id": found[0][0], "product_type": found[0][1]}
+
+
+async def lookup_product_id(
+    *,
+    shop_domain: str,
+    slug: str,
+    client: Optional[httpx.AsyncClient] = None,
+    resolver: Optional[Callable[[str], Any]] = None,
+    timeout: float = REQUEST_TIMEOUT_S,
+) -> WooSlugLookup:
+    """The id and type of the ONE published parent product whose slug is `slug`, read from the Store API's
+    product list (`?slug=` is an exact match on post_name; trunk's ProductQuery, read 2026-12-10). One GET (plus
+    at most one apex/www hop), the same guarded fetcher as the preflight: our own host list only, no cookie,
+    a capped JSON body. NO side effect. Never raises."""
+    base = {"shop_domain": shop_domain if isinstance(shop_domain, str) else "", "slug": slug if isinstance(slug, str) else ""}
+    if not isinstance(shop_domain, str) or validate_merchant_domain(shop_domain) != shop_domain:
+        return WooSlugLookup(verdict=LookupVerdict.INVALID_INPUT, reason="shop_domain", **base)
+    if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+        return WooSlugLookup(verdict=LookupVerdict.INVALID_INPUT, reason="slug", **base)
+    own = client is None
+    http = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False, **_own_client_transport())
+    fetch = _Fetcher(http, resolver or _default_resolver, timeout)
+    try:
+        answer, _ = await fetch.get(
+            shop_domain, f"{STORE_API_PRODUCTS_PATH}?slug={slug}&per_page={SLUG_LOOKUP_PER_PAGE}", json_body=True)
+        facts = _lookup_answer(answer, slug)
+    except _Refused as exc:
+        facts = {"verdict": LookupVerdict.BLOCKED_UNKNOWN, "reason": str(exc)}
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": "timeout"}
+    except httpx.HTTPError as exc:
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": type(exc).__name__}
+    except Exception:  # noqa: BLE001 - one store's failure is a result, never a raise
+        facts = {"verdict": LookupVerdict.TRANSPORT_ERROR, "reason": "lookup_failed"}
+    finally:
+        if own:
+            await http.aclose()
+        else:
+            http.cookies.clear()
+    verdict = facts.pop("verdict")
+    return WooSlugLookup(verdict=verdict, retryable=verdict in _LOOKUP_RETRYABLE, requests=fetch.requests, **base, **facts)

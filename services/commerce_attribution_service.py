@@ -1444,6 +1444,7 @@ async def close_external_order_conversion(
     trusted_partner_provenance: Optional[Mapping[str, Any]] = None,
     payment_methods: Optional[Sequence[str]] = None,
     payment_gateways: Optional[Sequence[str]] = None,
+    shopify_receipt_source: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Materialize a `converted` external attribution edge from an orders/paid webhook.
 
@@ -1735,6 +1736,18 @@ async def close_external_order_conversion(
                 #       to compare against, so we make NO mismatch claim (honest silence).
             # else: click_matched is False → T2-3 already excludes this edge; we do NOT
             #       double-guard with seller_mismatch, only stamp the converting domain.
+
+    if (shopify_receipt_source and not is_self_report and trusted_partner_provenance is None
+            and click_matched and click_seller_ref == merchant_id and converting_host):
+        from services.purchase_item_evidence import project
+
+        item = project(
+            source=shopify_receipt_source, merchant_id=merchant_id, shop=converting_host,
+            click=click_row, order=note_attrs_or_payload, external_id=external_order_id,
+            gross=gross_amount_cents, currency=currency,
+        )
+        if item:
+            metadata["shopify_paid_item_v1"] = item
 
     # M-05: both merchants' is_test, read by primary key now (None, with no read, unless both flags
     # are on; a failure or timeout is "not test").

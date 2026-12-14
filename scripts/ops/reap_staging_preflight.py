@@ -1039,6 +1039,11 @@ HOLD_REASONS = {
     "idempotency_keys": "a request-key store: the key is what stops a second one",
     "mvp_events": "append-only, hash chained",
     "mvp_idempotency_keys": "a request-key store: the key is what stops a second one",
+    "offer_checkout_bindings": "immutable scoped reference from the chosen offer to its winning payment rail",
+    "offer_intents": "buyer alias and request are part of the primary key shared by choices and observations",
+    "offer_observations": "buyer and request are part of the key and seller actions refer to one another",
+    "offer_payment_adjustments": "immutable cumulative refund evidence tied to the canonical receipt",
+    "offer_payment_facts": "immutable submission and receipt evidence used for reconciliation",
     "pcs_audit_logs": "append-only, hash chained",
     "pcs_evidence_packs": "immutable by version, signed",
     "pcs_order_facts": "append-only, hash chained",
@@ -1048,7 +1053,10 @@ HOLD_REASONS = {
     "reap_checkout_dispatch_resolution_audit": "append-only audit",
     "reap_checkout_manual_resolution_audit": "append-only audit",
     "reap_unopened_attempt_retirements": "kept for the lifetime of the request keys",
+    "saved_card_reviews": "one decision per purchase, bound to the buyer, card and exact reviewed facts",
     "shop_account_claims": "the claim is the primary key, and is what stops a second account linking the login",
+    "vic_authorizations": "a reusable spending authorization and its balance must stay bound to the buyer",
+    "vic_operations": "replay and reconciliation evidence for the authorization and each draw",
 }
 #: Tables where only the `!` columns are held and the rest is cleared. The app itself rewrites this payload
 #: in place for a GDPR request (routes/webhook_routes.py), and leaves the hash beside it.
@@ -1988,6 +1996,12 @@ niche_target_outcomes: id merchant_id normalized_query ownership_state opportuni
 nonce_tracker: nonce agent_id consent_id used_at expires_at request_path
 observed_store_offer_verifications: deal_id variant_id canonical_variant_id state verified_at expires_at verified_via authorized_by ref_quantity ref_unit_price ref_compare_at_price ref_subtotal ref_discount_amount ref_currency ref_automatic_discounts failure_reason created_at updated_at
 observed_store_offers: deal_id deal_key seller_id market code platform_rule_ref program_id kind value currency min_subtotal new_customer_only once_per_customer segment_limited usage_limited eligibility_known scope_kind scope_refs starts_at ends_at source source_url observed_at terms_text orders_seen orders_applied last_order_at created_at updated_at
+offer_checkout_bindings: action_id!f agent_id channel created_at currency market merchant_domain owner_hash!f platform product_key quantity rail rail_purchase_id!f request_id!f route_decision!x snapshot_id!f unit_minor variant_id
+offer_graph_grants: agent_id evidence_ref merchant_domain valid_from valid_until
+offer_intents: agent_id channel created_at decision_id!f entry_mode identity_basis is_test market owner_hash!f provider request_id!f
+offer_observations: action_id!f agent_id channel choice_action_id!f created_at currency event merchant_ref offer_ref owner_hash!f price_minor prior_action_id!f product_ref provider quantity rank request_id!f variant_ref
+offer_payment_adjustments: observed_at rail rail_purchase_id!f receipt_key!f refunded_minor
+offer_payment_facts: amount_minor currency executor fact occurred_at provider rail rail_purchase_id!f receipt_key!f submission_key!f
 operation_cost_config: id operation_type base_cost_credits tier_multipliers_json version effective_from effective_until status created_at updated_at
 ops_category_override: category_id pinned hidden display_name_override image_override priority_boost updated_by reason updated_at
 order_events: id event_type merchant_id order_id product_ids total_amount currency payment_method status error_message=x metadata=x created_at
@@ -2097,6 +2111,7 @@ reviews_invitation_shortlinks: id code=l merchant_id order_id invitation_token=l
 routing_logs: id merchant_id agent_id order_id considered_psps chosen_psp decision_trace merchant_rules_applied agent_rules_applied conflict_detected resolution_method execution_time_ms created_at resolved_by revenue_calculated
 routing_migration_log: id migration_type old_table new_table records_migrated migration_date notes
 routing_policies: id owner_type owner_id policy is_active priority created_by created_at updated_at
+saved_card_reviews: agent_id card_handle!k currency decided_at expires_at facts_digest!f issued_at offer_digest!f owner_hash!f privacy_version purchase_id!f rail_purchase_id!f review_id!f session_hash!f status terms_version total_minor
 sandbox_agent_links: created_at id prod_agent_id sandbox_agent_id status unlinked_at user_id
 sandbox_agent_owners: agent_id created_at owner_ref
 scheduler_job_slots: job_id slot_date attempts first_started_at last_started_at completed_at
@@ -2151,6 +2166,8 @@ ugc_questions: id user_id subject_type subject_id question=x risk_flags=x status
 user_subscriptions: id merchant_id plan_id stripe_subscription_id status started_at current_period_start current_period_end cancel_at_period_end canceled_at created_at updated_at
 users: id email=c password_hash=t full_name=c role merchant_id active created_at updated_at last_login permissions
 verification_runs: verify_id audit_run_id merchant_id product_key execution_route_id verifier_id status evidence_jsonb error_message last_checked_at created_at completed_at claimed_by_worker claimed_until retry_count max_retries not_before idempotency_key
+vic_authorizations: agent_id authorization_id!f authorization_ref!f card_ref!f consent_digest!f created_at currency expires_at issued_minor limit_minor merchant owner_hash!f reserved_minor state updated_at
+vic_operations: amount_minor authorization_id!f challenge_ref!f created_at credential_ref!f facts_digest!f kind operation_id!f purchase_id!f rail_purchase_id!f review_expires_at review_id!f status updated_at
 wallet_verification_logs: log_id wallet_id verification_method result details created_at
 webhook_events: id event_id event_type psp_type order_id reference=f payload=x headers=x status processed_at error_message=x signature_verified signature_header=t retry_count last_retry_at received_at created_at updated_at
 webhook_outbox: id event_type payload=x webhook_url merchant_id status attempts max_attempts next_attempt_at last_attempt_at last_error=x response_status response_body=x request_id checkout_session_id order_id created_at completed_at

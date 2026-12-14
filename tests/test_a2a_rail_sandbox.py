@@ -1,7 +1,8 @@
 """Live contract check of the A2A rail client against the provider's SANDBOX. Opt-in, read-only.
 
-Skipped unless A2A_RAIL_SANDBOX=1. The sandbox origin comes from A2A_RAIL_SANDBOX_BASE_URL (it must
-be on the shipped allowlist). The key is read from the file A2A_RAIL_SANDBOX_KEY_FILE, from the line
+Set TEST_ALLOW_NETWORK=1 for live requests. Skipped unless A2A_RAIL_SANDBOX=1.
+The sandbox origin comes from A2A_RAIL_SANDBOX_BASE_URL (it must
+match the sandbox host). The key is read from the file A2A_RAIL_SANDBOX_KEY_FILE, from the line
 named by A2A_RAIL_SANDBOX_KEY_NAME (default `A2A_RAIL_API_KEY`), and never printed. Only
 read-only actions are sent, so the test can run any number of times without creating anything.
 Member and expectations come from A2A_RAIL_SANDBOX_MEMBER (default `pivota-sandbox-buyer-1`).
@@ -41,7 +42,8 @@ def _key() -> str:
 
 
 async def test_the_live_card_list_parses_into_the_documented_card():
-    client = a2a.A2ARailClient(_env("A2A_RAIL_SANDBOX_BASE_URL"), _key())
+    origin = a2a.validate_sandbox_base_url(_env("A2A_RAIL_SANDBOX_BASE_URL"))
+    client = a2a.A2ARailClient(origin, _key())
     member = os.getenv("A2A_RAIL_SANDBOX_MEMBER") or "pivota-sandbox-buyer-1"
     context = client.context_for(member, f"contract_{uuid.uuid4().hex[:12]}")
     result = await client.send_action(
