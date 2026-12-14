@@ -12,7 +12,8 @@
 - a seller whose checkout a real order went through is checkout-verified for that market, and its products are brought into the index;
 - what counts is a paid, completed order. A checkout that reached the payment step and was not paid is a lower fact, and never verifies;
 - coverage grows from orders, not from probing stores a source found;
-- the platform catalog and search only lead a buyer's checkout to a store. What we store comes from the seller's own store.
+- the platform catalog and search only lead a buyer's checkout to a store. What we store comes from the seller's own store;
+- ingested price and stock are never treated as current. Price and stock are always verified in a real-time call to the seller's store.
 
 The items below carry that out.
 
@@ -21,7 +22,7 @@ The items below carry that out.
    - It is held on that item's proof-state row, one per (canonical domain, market). No other table records it. The row is not built yet. ADR-029 names migration 310 for it, but 310 became the seller exclusion guard, so the row takes its own migration.
    - A seller is checkout-verified in a market while its proof state there has at least one good order and is not `blocked`. `proven` still needs 3 good orders, and the trial limits are unchanged.
    - It is per market: an order shipped in the US verifies the US only.
-   - Only the rail worker's terminal states write it, as ADR-029 says. A purchase closed by hand does not count (question 2 below).
+   - Only the rail worker's terminal states write it, as ADR-029 says. A purchase closed by hand does not count (question 1 below).
 
 2. **It says the checkout works, not that the seller may sell a brand.**
    - It is not one of S2's tiers, and a completed order is never evidence under S3: a store whose checkout works can still sell an item that is not genuine.
@@ -49,7 +50,11 @@ The items below carry that out.
      - Rows go to seeds, offers and catalog products only for brands the seller is admitted for in that market.
      - The rest stay stored and counted, and are written if the seller is admitted for that brand later.
    - **Dropped and counted before anything is stored,** as Amendment 4 item 3 says: a marketplace host, an excluded seller, a quarantined domain, a test merchant, an international domain.
-   - **The index finds and ranks; it never decides a purchase.** A purchase still rests on a fresh live read at the seller's door (ADR-029 Amendment 3, items 2 and 3).
+   - **The index finds and ranks. Price and stock always come from a real-time call** to the seller's store, never from the index.
+     - The call is the seller's UCP door; where the door gives no answer, the storefront's own product page, read in the same request.
+     - A price or stock shown to a buyer as buyable, the approval page, and every purchase each rest on that call (ADR-029 Amendment 3, items 2 and 3).
+     - When neither answers, the item is not offered as buyable and the purchase is refused. No stored proof stands in, whatever its age: the 7-day stored variant proof that decides today when the door is silent (`services/a2a_door_live_proof.py`) is retired.
+     - A stored price or stock may rank and match items, and may be refreshed from what a real-time call returned.
    - **When checkout-verified ends,** the ingest stops for that seller and market. Rows already written stay under admission's rules, and are no longer bought inside the agent.
 
 6. **What buyers and partners are told.**
@@ -64,14 +69,15 @@ The items below carry that out.
    - `CHECKOUT_VERIFIED_INGEST` (off, report, on): `report` reads and counts the catalogue and stores nothing; `on` stores it as item 5 says.
 
 9. **Questions for the owner.**
-   1. **The stored-proof fallback at purchase.** When the seller's door does not answer at purchase (no door, a 429, a timeout), the variant proof stored on the seed decides, up to 7 days old (`services/a2a_door_live_proof.py`). Proposed: 24 hours. It is decided when the door read is switched on.
-   2. **A purchase closed by hand.** Whether a close by an operator counts as a good order when it records the merchant's order number and a charged total equal to the approved total.
-   3. **The first ingest's size per seller.** Proposed: at most 5,000 products in the first pass, then the rest on later runs.
+   1. **A purchase closed by hand.** Whether a close by an operator counts as a good order when it records the merchant's order number and a charged total equal to the approved total.
+   2. **The first ingest's size per seller.** Proposed: at most 5,000 products in the first pass, then the rest on later runs.
+   3. **Lists of many products.** Whether a search list calls each store for every item it shows, or shows no price until an item is opened.
 
 10. **Text this amendment overrides:**
     - Amendment 5 item 4's "Seeds, offers and catalog products still wait for `enforce_new`", for a checkout-verified seller's rows of brands it is admitted for in that market (item 5);
     - ADR-029 Amendment 3 item 6's "(migration 310)" (item 1);
-    - the hand-kept file as the cart-link job's only input (item 4).
+    - the hand-kept file as the cart-link job's only input (item 4);
+    - the stored variant proof as the decider when the door is silent at purchase (item 5).
 
     Everything else stands.
 
