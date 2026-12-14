@@ -127,11 +127,17 @@ def test_a_disallowed_path_is_refused_even_though_the_root_is_allowed(
 def test_a_disallow_aimed_at_our_agent_blocks_even_when_the_wildcard_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """With the agent every caller really passes -- the full declared User-Agent, not the literal
+    token, which hid that the full string matched as "Mozilla" and never reached this group."""
+    from services import crawl_identity
+
     _serve_robots(monkeypatch, {
         "brand.com": "User-agent: *\nAllow: /\n\nUser-agent: PivotaBot\nDisallow: /products/\n",
     })
+    real_agent = crawl_identity.robots_user_agent(crawl_identity.DECLARED_USER_AGENT)
+    assert real_agent == crawl_identity.DECLARED_USER_AGENT
     assert asyncio.run(
-        cp.robots_allows("https://brand.com/products/x", user_agent="PivotaBot")
+        cp.robots_allows("https://brand.com/products/x", user_agent=real_agent)
     ) is False
     # ...and a different crawler is unaffected, proving the block is agent-scoped, not blanket.
     cp.reset_for_tests()
@@ -253,10 +259,8 @@ def test_a_robots_crawl_delay_slows_us_down_but_never_speeds_us_up(
     would let us hit it every second while still "having a robots check", which is the shape of
     compliance without the substance. The reverse also matters: a host asking for 0.1s must not
     make us FASTER than our own floor."""
-    # NOTE: `Crawl-delay: 0.1` would be VACUOUS here — RobotFileParser accepts only an INTEGER
-    # (it gates on `.isdigit()`), so a fractional value is discarded by the PARSER and never
-    # reaches our max(). The eager case must therefore use an integer below our floor, which
-    # means raising our floor above 1 to have anything to be faster than.
+    # The eager case uses an integer below our floor (so it reads the same under any parser),
+    # which means raising our floor above 1 to have anything to be faster than.
     _serve_robots(monkeypatch, {
         "slow.com": "User-agent: *\nCrawl-delay: 10\n",
         "eager.com": "User-agent: *\nCrawl-delay: 1\n",
@@ -711,22 +715,15 @@ def test_the_host_caches_cannot_grow_without_bound(monkeypatch: pytest.MonkeyPat
 def test_a_parser_that_blows_up_fails_OPEN_like_every_other_robots_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The defensive `except` around `can_fetch` had no coverage, so nothing stopped it being
+    """The defensive `except` around the rule check had no coverage, so nothing stopped it being
     flipped to fail-closed — which would contradict the module's stated contract everywhere else
     and silently stop crawling a host whose robots.txt merely confuses the parser."""
     _serve_robots(monkeypatch, {"brand.com": "User-agent: *\nDisallow: /products/\n"})
 
-    class _ExplodingParser:
-        def parse(self, _lines: Any) -> None:
-            return None
+    def _explode(*_a: Any, **_kw: Any) -> bool:
+        raise ValueError("malformed rule set")
 
-        def crawl_delay(self, _ua: str) -> None:
-            return None
-
-        def can_fetch(self, _ua: str, _url: str) -> bool:
-            raise ValueError("malformed rule set")
-
-    monkeypatch.setattr(cp, "RobotFileParser", _ExplodingParser)
+    monkeypatch.setattr(cp.robots_rules, "allows", _explode)
     assert asyncio.run(
         cp.robots_allows("https://brand.com/products/x", user_agent="PivotaBot")
     ) is True, "a parser failure is an outage, not a refusal"
@@ -917,9 +914,23 @@ def test_the_inflight_map_is_dropped_when_the_event_loop_changes() -> None:
     async def once() -> bool:
         return await cp.robots_allows("https://shop.example/x", user_agent="PivotaBot")
 
-    assert asyncio.run(once()) is True
-    cp._ROBOTS.clear()          # force a cache miss so the second run takes the leader path
-    assert asyncio.run(once()) is True, "a second event loop must not inherit a stale future"
+    # Each asyncio.run() copies this context, so the scripted robots.txt (a 404: no rules)
+    # reaches both loops. Unscripted, both runs looked the host up for real.
+    fetched: List[str] = []
+
+    def robots(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(404, request=request)
+
+    token = cp.ROBOTS_TRANSPORT_FACTORY.set(lambda: httpx.MockTransport(robots))
+    try:
+        assert asyncio.run(once()) is True
+        cp._ROBOTS.clear()          # force a cache miss so the second run takes the leader path
+        assert asyncio.run(once()) is True, "a second event loop must not inherit a stale future"
+    finally:
+        cp.ROBOTS_TRANSPORT_FACTORY.reset(token)
+    # The second loop really did lead a fresh fetch, rather than finding something cached.
+    assert fetched == ["https://shop.example/robots.txt"] * 2
 
 
 # --- per-lane semantics, not just "the string is present" -------------------------------------
@@ -1194,6 +1205,7 @@ def _fetch_with_observed(
     status_code: int,
     final_url: str,
     headers: Optional[Dict[str, str]] = None,
+    history: Any = "absent",
 ) -> Dict[str, Any]:
     """Drive the REAL `_fetch_html` and return what it stamped into `observed`."""
     from services import external_offers_service as eos
@@ -1202,6 +1214,8 @@ def _fetch_with_observed(
         pass
 
     resp = _Resp()
+    if history != "absent":
+        resp.history = history
     resp.status_code = status_code
     resp.headers = {"content-type": "text/html", **(headers or {})}
     resp.encoding = "utf-8"
@@ -1261,6 +1275,24 @@ def test_fetch_html_reports_the_FINAL_url_after_a_redirect(
     )
     assert observed["final_url"] == "https://brand.com/collections/all"
     assert observed["status_code"] == 200
+
+
+def test_fetch_html_reports_how_many_redirects_it_followed(monkeypatch: "pytest.MonkeyPatch") -> None:
+    """An A -> B -> A chain ends on the URL it asked for: only the hop count shows it (the handle-less read rule)."""
+    hops = _fetch_with_observed(
+        monkeypatch, status_code=200, final_url="https://brand.com/products/x", history=[object(), object()]
+    )
+    none = _fetch_with_observed(monkeypatch, status_code=200, final_url="https://brand.com/products/x", history=[])
+    assert hops["redirect_hops"] == 2
+    assert none["redirect_hops"] == 0
+
+
+def test_fetch_html_leaves_the_redirect_count_unknown_when_the_response_has_no_history(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> None:
+    """Unknown, never 0: `classify_handleless_read` refuses a missing count."""
+    observed = _fetch_with_observed(monkeypatch, status_code=200, final_url="https://brand.com/products/x")
+    assert "redirect_hops" not in observed
 
 
 def test_fetch_html_reports_a_404_before_it_raises(monkeypatch: "pytest.MonkeyPatch") -> None:
@@ -1546,14 +1578,14 @@ def test_a_non_numeric_crawl_delay_cannot_slip_past_the_cap(
     `robots_delay > cap` never fires — and then poisons the host permanently, because
     `start + nan` is nan and `max(now, nan)` is nan for every later caller.
 
-    Today's stdlib `RobotFileParser` gates `Crawl-delay` on `isdigit()`, so this is
-    unreachable through the parser and the guard is insurance on a value we do not own. That
-    is exactly why it needs a row: an unreachable guard with no test is indistinguishable from
-    a guard that does not work. Driven by stubbing `crawl_delay` directly.
+    The shared reader (`services.robots_rules`) accepts only digits, so this is unreachable
+    through the parser and the guard is insurance on a value we do not own. That is exactly why
+    it needs a row: an unreachable guard with no test is indistinguishable from a guard that does
+    not work. Driven by stubbing `crawl_delay` directly.
     """
     _serve_robots(monkeypatch, {"nan.com": "User-agent: *\nCrawl-delay: 5\n"})
     slept = _patch_sleep(monkeypatch)
-    monkeypatch.setattr(cp.RobotFileParser, "crawl_delay", lambda self, ua: float("nan"))
+    monkeypatch.setattr(cp.robots_rules, "crawl_delay", lambda robots, names: float("nan"))
 
     async def go() -> None:
         await cp.await_slot("https://nan.com/a", user_agent="PivotaBot", max_wait=0)

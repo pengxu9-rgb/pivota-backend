@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel
 from config.settings import resolve_public_api_base_url
 from utils.auth import MERCHANT_OR_ADMIN_ROLES, get_current_user
+from utils.tenant_scope import assert_merchant_scope
 from db.database import database
 from db.merchant_onboarding import merchant_onboarding
 from db.merchant_portal_preferences import (
@@ -34,6 +35,7 @@ from services.merchant_webhook_service import (
     send_test_webhook as send_merchant_test_webhook,
     update_webhook_config as update_merchant_webhook_config,
 )
+from services import webhook_delivery_gate
 from services.merchant_psp_config_service import (
     build_runtime_adapter_kwargs,
     build_provider_connect_record,
@@ -731,6 +733,7 @@ async def get_merchant_stores(
     """Get merchant's connected stores from database"""
     if current_user["role"] not in ["merchant", "admin", "super_admin"]:
         raise HTTPException(status_code=403, detail="Not authorized")
+    assert_merchant_scope(current_user, merchant_id)
     
     stores = []
     cache_counts_by_platform: Dict[str, int] = {}
@@ -843,6 +846,7 @@ async def get_merchant_psps(
     """Get merchant's connected PSPs."""
     if current_user["role"] not in MERCHANT_OR_ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Not authorized")
+    assert_merchant_scope(current_user, merchant_id)
     
     psps = []
     
@@ -919,6 +923,7 @@ async def get_merchant_orders(
     """Get merchant's orders from real database"""
     if current_user["role"] not in MERCHANT_OR_ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Not authorized")
+    assert_merchant_scope(current_user, merchant_id)
     
     try:
         # Build query with optional status filter
@@ -1010,6 +1015,7 @@ async def get_merchant_analytics(
     try:
         if current_user["role"] not in MERCHANT_OR_ADMIN_ROLES:
             raise HTTPException(status_code=403, detail="Not authorized")
+        assert_merchant_scope(current_user, merchant_id)
 
         # Get analytics from real orders
         analytics_query = """
@@ -1136,6 +1142,8 @@ async def get_merchant_analytics(
             "revenue_growth": round(revenue_growth, 1),
             "gmv_growth": round(gmv_growth, 1),
             "recent_orders": recent_orders,
+            "paid_order_share_pct": payment_success_rate,
+            "metric_basis": "legacy_paid_orders_over_orders",
             "conversion_rate": payment_success_rate,
             # Analytics page specific fields
             "order_generation_rate": order_generation_rate,
@@ -1410,14 +1418,19 @@ async def test_webhook(
             event_type=payload.event_type or "order.created",
             request_id=request.headers.get("x-request-id"),
         )
-        return {
-            "status": "success",
-            "data": delivery,
-        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to send test webhook: {exc}")
+    if webhook_delivery_gate.skipped_by_environment(delivery):
+        raise HTTPException(
+            status_code=webhook_delivery_gate.SKIP_HTTP_STATUS,
+            detail=webhook_delivery_gate.SKIP_DETAIL,
+        )
+    return {
+        "status": "success",
+        "data": delivery,
+    }
 
 @router.post("/merchant/psp/{psp_id}/test")
 async def test_psp_connection(

@@ -36,6 +36,38 @@ Missing or empty `X-Agent-User-JWT` → **401 `agent_user_required`**. (401 and 
 assert that we know who the buyer is and are refusing them. We do not know — there is no token.
 A token that is *present and invalid* already answers 401 from `routes/agent_user_auth`.)
 
+### Purchases are opened through the gateway (`AGENT_PURCHASE_GATEWAY_ONLY`)
+
+Partners buy only through the MCP endpoint, via the gateway. The routes that open or continue a
+purchase, `POST /purchases`, `POST /purchases/prepare` and `POST /purchases/{purchase_id}/resume`,
+also require the **gateway's own identity**: its Google-signed Cloud Run identity token in
+`X-Pivota-Gateway-Identity`, verified against the purchase channel's own audience and
+service-account allow-list (`AGENT_PURCHASE_GATEWAY_OIDC_AUDIENCE`,
+`AGENT_PURCHASE_GATEWAY_SERVICE_ACCOUNTS`; `utils/purchase_gateway_channel.py`). The check runs after
+the agent is authenticated, so a request with no agent credential is still the 401 above.
+
+The dial, read per request: `off` (the default, and any value other than the three) checks
+nothing; `shadow` verifies and logs one WARNING line per call (route, agent, credential class,
+verdict, dial; never a token, key, body or purchase id) and never refuses; `enforce` refuses a
+request without a verified identity:
+
+```json
+{"detail": {"error": "gateway_required", "message": "purchases are made through the MCP endpoint"}}
+```
+
+with **403**, inside the usual envelope. An unconfigured purchase verifier refuses the same way
+(fail closed). `gateway_required` is not a refusal of the purchase: nothing was opened, nothing
+is remembered against the key, and it is not a reason to try another lane.
+
+**A same-key retry still replays.** On create the refusal waits for the idempotency-key lookup:
+a same-key same-body retry of a purchase the caller's key already opened is answered as before
+(its `202`, or the `409 idempotency_conflict` / `opened_on_another_rail` naming it), so a
+purchase opened directly before the dial moved is never stranded. The replay is the ordinary one:
+with create on it records the buyer's consent again, as every replay does; it opens nothing.
+Every other request is the 403.
+
+**Always open:** `POST /purchases/recover` and every `GET`. They open nothing.
+
 ---
 
 ## The error envelope — read this before you write a client
@@ -87,7 +119,8 @@ Resolves a buyer-selected numeric Shopify variant to its **existing catalog SKU 
 creating the original purchase body or idempotency key. Both agent and buyer authentication
 apply. Master, credentials, create and cart-link gates must be live; a paused create refuses
 preparation. The request has exactly `item_source: "cart_link"`, `merchant_domain`,
-`product_key`, `variant_id`, `quantity` and `market_country`. Selector IDs are positive decimal
+`product_key` **or** `product_url` (exactly one; see `product_url` under create), `variant_id`, `quantity`
+and `market_country`. Selector IDs are positive decimal
 strings; quantity is a strict integer. Extra keys, caller price, buyer contact, consent,
 idempotency and variant-key assertions are refused with `invalid_request`.
 
@@ -97,9 +130,17 @@ Success is HTTP 200 with a `selection` object containing `product_key`, `variant
 The merchant field preserves the validated observed storefront host needed by the create
 lane; pilot and merchant eligibility use the existing canonical merchant rule.
 
-The selected numeric ID must resolve to exactly one unsuppressed, nonplaceholder SKU of that
-product and seller/source. Duplicate aliases refuse `row_variant_ambiguous`; no SKU is chosen
-by ordering or a default variant. The existing cart-link reader validates active attached
+The selected numeric ID resolves by create's own `variant_id` rule (see `variant_id` under
+`POST /purchases`): every unsuppressed, nonplaceholder SKU naming it must be that product's own
+seller/source SKU, else `row_variant_unverified`. One variant spelled by two catalog writers is
+priced per spelling; the priced spellings must agree (`row_price_ambiguous`) and the lowest SKU
+key is named. A product whose only variant it is, or that has only its `::canonical`
+placeholder, takes the no-key path, and the witness names the SKU that load priced. This is
+exactly the load a `variant_id` create makes, so **create from a witness with `variant_id` (and
+the witness's money), not with its `variant_key`.** A `variant_id` create is held to that
+variant. A placeholder witness's `variant_key` (`<product_key>::canonical`) names no variant, so
+a create naming it is refused `409 row_variant_unverified` before anything is written -- a sole
+variant priced only on that placeholder beside an unpriced real SKU is bought by `variant_id`. The existing cart-link reader validates active attached
 source, seller identity, current storefront proof and the selected SKU's own offer. Missing,
 expired or contradictory evidence refuses. Preparation requires its usable own offers to
 agree on exact currency and minor price, and enforces the same current agent, domain, market,
@@ -113,7 +154,8 @@ selection description, **not a reservation or permission to skip create's checks
 checks the selected witness before its first create dispatch, then saves the original body,
 key and buyer session. A missing, refused or uncertain preparation never authorizes another
 checkout route. Original-attempt recovery does not prepare again and remains independent of
-current catalog/proof/scope while create is paused.
+current catalog/proof/scope while create is paused. While `AGENT_PURCHASE_GATEWAY_ONLY=enforce`,
+preparation needs the gateway's identity (`403 gateway_required`; see Authentication).
 
 ---
 
@@ -160,15 +202,17 @@ poller drives the state machine afterwards, on another process, over the next mi
 | `item_source` | no (default `reap_variant`) | Set to `cart_link` for Tier B. Choose the source explicitly before the first POST; never retry a refused variant purchase as cart-link. The cart-link lane remains unavailable (404) until `REAP_AGENTIC_CART_LINK_ENABLED` is on (the base and create gates, bounded pilot scope and fresh eligibility/proof checks must also pass; the quote uses Reap's published `externalCheckout` body since 2026-09-28). |
 | `offer_code` | no | the buyer's own offer (coupon) code, either lane: a string of 1..128 characters with at least one non-whitespace character and no control character, sent to Reap **exactly as given** (not trimmed, not upper-cased). Empty, whitespace-only, over-long or control characters ⇒ `400 invalid_offer_code`; a non-string ⇒ `400 invalid_request`. Part of the idempotency hash when present (a retry that adds or changes a code is a different purchase). If Reap refuses the code (`OFFER_CODE_INVALID` / `OFFER_CODE_EXPIRED`) the purchase is re-quoted **once without it** and `offer_code_outcome` says so — tell your user before they approve. |
 | `merchant_domain` | yes | a bare host name, sent as observed (`www.brand.example` or `brand.example`); anything else — a scheme, port, path, userinfo, IP or single label — is `400 invalid_request`. Matched **canonically**: lower case, one leading `www.` removed, so `www.brand.example` and `brand.example` are the same merchant (`wwwbrand.example` is not). Variant lane: must be enabled in `reap_agentic_eligibility`. Cart-link lane: must have a fresh `tierb_cart_link_eligibility` verdict, and builds its cart URL on the host as sent. Both are checked in the buyer's market. |
-| `product_key` | yes | our catalog key (`catalog_products.product_key`). |
-| `variant_key` | no | our sku key (`catalog_skus.sku_key`), matched **exactly**. Omit only when the product has exactly one variant; a multi-variant product with no `variant_key` is `row_not_found`. |
+| `product_key` | one of | our catalog key (`catalog_products.product_key`). Exactly one of `product_key` and `product_url`, else `400 invalid_request`. On the cart-link lane, while it is on, a key starting `product_url:` is `400 invalid_request` (no catalog key does; it would share a `product_url` request's idempotency hash). |
+| `product_url` | one of | **cart-link lane only** (else `400 invalid_request`): the merchant's own product page, as a search card's `canonical_url` shows it. It must be an http(s) URL on `merchant_domain` (one `www.` is noise; a subdomain, lookalike, IP literal, userinfo or non-default port is `400 invalid_request`). Printable ASCII only (a non-ASCII page is sent percent-encoded); whitespace, invisible or non-ASCII characters are `400 invalid_request`, never trimmed. **`variant_id` is required beside it** (a page names a product, not a variant), and the query and fragment are each read as a parameter list, split before decoding: every key found after a `&` or a `;` that decodes (percent-encoding, `+`, HTML entities; at most 4 rounds, deeper is refused) to `variant` or `variant[]`, in any case, must have exactly `variant_id` as its value as a store reads it (up to the next `&`, percent-decoded once), else `400 invalid_request` (another id, leading zeros, a blank, a missing value, `<id>;x`, `<id>%3Bx`, a double-encoded id). Other parameters and fragment words (`utm_content=variant_a`, `#variant-picker`) are ignored, as a store ignores them. It is a **lookup key only**: we find the active same-market seed whose product page (its `canonical_url`, else its `destination_url`) is that page on this storefront and take the live catalog product it is attached to, then everything (price, seller, proofs, the cart host) is read from that record exactly as for a `product_key`. Beyond that `variant=` check, query and fragment are ignored; the path is compared case-folded. None found ⇒ `409 row_not_found`; two or more distinct products ⇒ `409 product_ambiguous` (never a pick). The idempotency hash holds the URL as sent (normalised), and it is resolved only after the replay lookup, so a `product_url` body and a `product_key` body for the same product are different purchases. Also accepted by `/prepare`, `/recover` and `/resume` (recovery never resolves it). The merchant-level gates (purchasability, disabled, Tier B) run before it is resolved, so a merchant we never enabled answers as for a key. |
+| `variant_key` | no | our sku key (`catalog_skus.sku_key`), matched **exactly**. Omit only when the product has exactly one variant; a multi-variant product with no `variant_key` is `row_not_found`. A cart-link create naming the `<product_key>::canonical` placeholder is `409 row_variant_unverified` (it names no variant): send no key, or `variant_id`. On the cart-link lane, while it is on, a key starting `variant_id:` is `400 invalid_request` (no sku key does; it would share a `variant_id` request's idempotency hash). |
+| `variant_id` | no | **cart-link lane only, never with `variant_key`** (else `400 invalid_request`): the buyer's chosen variant as the storefront numbers it (`get_product`'s `variants[].variant_id`, a string of digits). We resolve it to our own sku, with `/purchases/prepare`'s guards: every live sku naming that id must be this listing's own (the product's merchant and platform), else `409 row_variant_unverified`; none naming it ⇒ `409 row_variant_unverified`. When it is the product's only variant (or the product has only its `::canonical` placeholder) it is bought exactly as with no key. Several spellings of it (one variant written by two catalog writers; more than 4 ⇒ `409 row_variant_ambiguous`) ⇒ each is priced as a named sku, a spelling this merchant has no usable offer on is passed over, any other refusal stands, and the priced ones must agree (`409 row_price_ambiguous`). Whatever path is taken, the variant bought must BE the selected one, else `409 row_variant_unverified`. **Prefer it to `variant_key`**: never spell a sku key yourself (`::sku_<hash>`, `::v:<n>`, `::v::<n>` and `::v:retailer-<hash>` all occur). The idempotency hash holds the id as sent, so a `variant_id` body and a `variant_key` body for the same variant are different purchases. Also accepted by `/recover` and `/resume` (the same body). |
 | `quantity` | no (default 1) | 1..10 (`MAX_QUANTITY`). |
 | `buyer.email` | yes | the contact for **this purchase**. It is **not** an identity: nothing about the buyer we resolve or create is derived from it. See "The buyer identity" below. |
-| `buyer.consent_version` | **yes** | the version tag of the terms your user accepted, ≤ 32 printable characters. Missing, blank, over-long or unprintable ⇒ `400 consent_required`. Stored against the buyer and **overwritten on every purchase**, so it is always the latest version they accepted. Not an enum — we record the tag, we do not adjudicate it — and not part of the idempotency hash, so re-consenting mid-retry still replays. |
+| `buyer.consent_version` | **yes** | the version tag of the terms your user accepted, ≤ 32 printable characters. Missing, blank, over-long or unprintable ⇒ `400 consent_required`. Stored against the buyer and **overwritten on every purchase** (a replay included, while create is on; a replay while create is off is read-only and writes nothing), so it is the latest version they accepted. Not an enum — we record the tag, we do not adjudicate it — and not part of the idempotency hash, so re-consenting mid-retry still replays. |
 | `buyer.shipping_address` | yes | **the Reap client's field names**, not the snake_case shape `/agent/v2/commerce/checkouts` uses. Required: `firstName`, `lastName`, `phone`, `addressLine1`, `city`, `country`. Optional: `addressLine2`, `region`, `postalCode`. Unknown keys are dropped. |
 | `buyer.name`, `buyer.phone` | no | **fallbacks only.** Used when the address omits the field; never override it. `name` splits on the last space. |
 | `return_url` | no | defaults to `REAP_AGENTIC_RETURN_URL`, else `https://<first REAP_RETURN_URL_HOSTS host>/reap/return` — with nothing set, `https://api.pivota.cc/reap/return`, a static page this backend serves. Must be https, no userinfo, on a host in `REAP_RETURN_URL_HOSTS`. |
-| `idempotency_key` | **yes** (create and recovery) | nonempty after trimming, ≤ 128 printable characters; missing, blank, over-long or unprintable ⇒ `400 invalid_request` before anything is read or written. One key is one attempt: it is what makes a retry of an unknown outcome (a lost `202`, a `503 checkout_outcome_unknown`) the **same** purchase, and recovery can only find a keyed attempt. Immutable, scoped to `(agent, buyer)`, retained for the lifetime of the attempt. Same normalized body returns the original purchase regardless of age or terminal state; a different body is `409 idempotency_conflict`. An unverifiable legacy hash fails closed. Refusal tombstones also persist. A new intentional purchase requires a fresh key; age never permits rollover. |
+| `idempotency_key` | **yes** (create and recovery) | nonempty after trimming, ≤ 128 printable characters; missing, blank, over-long or unprintable ⇒ `400 invalid_request` before anything is read or written. One key is one attempt: it is what makes a retry of an unknown outcome (a lost `202`, a `503 checkout_outcome_unknown`) the **same** purchase, and recovery can only find a keyed attempt. Immutable, scoped to `(agent, buyer)`, retained for the lifetime of the attempt. Same normalized body returns the original purchase regardless of age or terminal state, until the key is **spent**: a key opened more than 71 h ago whose purchase is terminal (or that never opened one) has its request fingerprint overwritten (retention: the fingerprint is derived from the buyer's email and address), after which any retry under it, same body or not, is `409 idempotency_key_spent` naming the purchase (never `idempotency_conflict`, whose remedy, resend the original body, could not succeed). A different body is `409 idempotency_conflict`. An unverifiable legacy hash fails closed. Refusal tombstones also persist (their fingerprint is spent the same way). A new intentional purchase requires a fresh key; age never permits rollover. |
 | `expected_unit_price_minor`, `expected_currency` | **yes**, both | the unit money the buyer was shown, bound into the attempt. Partial or malformed ⇒ `400 invalid_request` before anything is read. **Both** omitted ⇒ `400 invalid_request` before any write, unless the key already names an attempt keyed without money (before 2026-10-04): that retry gets the read-only replay (see below). See "Immutable selected money on new attempts" below. |
 | `click_context` | no | accepted and not forwarded. The click id this rail records is one **we** mint. |
 
@@ -292,7 +336,10 @@ numeric variant in the cart URL is what is bought. `null` when the proof recorde
 
 A **replay** (same `idempotency_key`, same agent, same buyer, at any age, **and the same
 request**) returns the same `purchase_id` and the purchase's **current** state, which may not be
-`resolving` (and, on the cart-link lane, the same `variant_title`).
+`resolving` (and, on the cart-link lane, the same `variant_title`). **It replays while create is
+off too** (the rail dial, an unconfigured client, `REAP_AGENTIC_CREATE_ENABLED`, the pilot scope,
+or the cart-link lane's dial): the key is looked up before any of those refuse, and the replay is
+then read-only (the consent tag is not rewritten). Only a new attempt is refused.
 
 The key is compared together with a hash of the request it was used for: item source, merchant, product,
 variant, quantity, buyer email, shipping address and return url. Reuse a key on a **different**
@@ -304,21 +351,28 @@ or that supplies the recipient through `buyer.name` rather than in the address, 
 
 | status | `detail.error` | meaning | what the door should do |
 |---|---|---|---|
-| 404 | `not_available_on_this_rail` | the dial is off, or the Reap client is unconfigured | show unavailable; preserve the selected route and original attempt |
+| 403 | `gateway_required` | `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and the request does not carry the gateway's verified identity (see Authentication). Decided after the key lookup: a retry of a purchase your key opened still replays | purchases are made through the MCP endpoint; nothing was opened |
+| 404 | `not_available_on_this_rail` | the dial is off, or the Reap client is unconfigured, and this key names no purchase of yours (a retry of one still replays, above). While create is off a retry the route cannot read is this 404 too, before the key is looked up: one with no `buyer.consent_version`, or any other malformed body | show unavailable; preserve the selected route and original attempt; a retry resends the original body exactly as first sent |
 | 401 | `agent_user_required` | no `X-Agent-User-JWT` | obtain the original buyer session; do not switch routes |
-| 409 | `merchant_not_eligible` | no variant-lane row, or no fresh ELIGIBLE cart-link verdict, for this domain **in the buyer's market** | show blocked; do not retry through cart-link |
+| 409 | `merchant_not_eligible` | no variant-lane row, or no fresh ELIGIBLE cart-link verdict, for this domain **in the buyer's market**; or, while `PARTNER_AGENT_RUN_CONDITION_RAILS` names `reap`, the merchant does not meet ADR-030 D11's run condition (see below) | show blocked; do not retry through cart-link |
 | 409 | `merchant_disabled` | an operator turned this merchant off: a variant-lane merchant row for this domain and market is disabled. Answered on **both** lanes | show blocked; do not try another Reap lane |
+| 409 | `seller_excluded` | a person excluded this seller (for every brand, or for this product's brand), on every market and every lane. Only while `SELLER_EXCLUSION` is on | show blocked; do not try another lane |
+| 503 | `seller_check_unavailable` | the seller exclusion could not be checked, and no recent copy could decide. Nothing was written. Only while `SELLER_EXCLUSION` is on | retry the same request shortly |
+| 503 | `request_fingerprint_unavailable` | the server's request-fingerprint key (`PURCHASE_REQUEST_HASH_KEY`) is not configured: a new attempt cannot be keyed, and a retry of a key written since the keyed fingerprint cannot be judged. Nothing was written. A server configuration fault | retry the same request (same key and body) later; never under a new key |
 | 409 | `buyer_unlinked` | **you should never see this.** Since WP4b the buyer identity is created on the first purchase, so this no longer means "no link" — it is the fail-closed answer when the identity or the opaque ref could not be *stored* (a storage fault, not a request fault). Retrying is reasonable; editing the body will not help. | show unknown or unavailable; recover the exact original attempt before retrying |
 | 409 | `row_not_found` | no such product under this domain, or the variant is not this product's, or no variant named and the product has more than one | show blocked; resolve the refusal before any new purchase intent |
+| 409 | `product_ambiguous` | a `product_url` names more than one live catalog product at this storefront and market (or more seeds than the resolver reads) | show blocked; send the `product_key` instead, or resolve the refusal before any new purchase intent |
 | 409 | `row_not_shopify` | the catalog row's intake lane is not `shopify` | show blocked; resolve the refusal before any new purchase intent |
-| 409 | `row_variant_unverified` | Tier B has no numeric Shopify variant verified from our catalog or active same-market seed | show blocked; resolve the refusal before any new purchase intent |
+| 409 | `row_variant_unverified` | Tier B has no numeric Shopify variant verified from our catalog or active same-market seed; or no live sku names the selected `variant_id` | show blocked; resolve the refusal before any new purchase intent |
 | 409 | `seller_identity_unverified` | the catalog seller identity does not agree with the offer owner | show blocked; resolve the refusal before any new purchase intent |
 | 409 | `row_unpriced` | **this merchant** has no usable offer of its own on the sku, or the price is not exactly representable in minor units. On the **cart-link lane** "usable" includes "priced in the buyer market's currency", so a row whose offers are all in another currency answers `row_unpriced` here, not `row_currency_mismatch` | show blocked; resolve the refusal before any new purchase intent |
-| 409 | `row_price_ambiguous` | cart-link lane, no `variant_key`: the catalog spells the ONE chosen Shopify variant with several skus, and this merchant's usable offers on them carry different prices | show blocked; resolve the refusal before any new purchase intent |
+| 409 | `row_price_ambiguous` | cart-link lane, no `variant_key` (or a `variant_id`): the catalog spells the ONE chosen Shopify variant with several skus, and this merchant's usable offers on them carry different prices | show blocked; resolve the refusal before any new purchase intent |
 | 409 | `row_currency_mismatch` | the offer is priced in a currency the buyer's market does not use (variant lane, and the cart-link lane's enrichment rows; the cart-link lane otherwise reads only offers in the market's currency and answers `row_unpriced` instead) | show blocked; resolve the refusal before any new purchase intent |
 | 409 | `row_price_stale` | cart-link lane, **enrichment rows only** (dark flag): the catalog offer's price differs from the price the storefront proof read live | show blocked; resolve the refusal before any new purchase intent |
 | 409 | `row_variant_ambiguous` | cart-link lane, **enrichment rows only** (dark flag): no `variant_key`, and the product is not single-variant: two or more `::v:` skus in the catalog (suppressed ones counted), or a storefront handle with several variants | show blocked; resolve the refusal before any new purchase intent |
-| 409 | `idempotency_conflict` | this key was already used for a **different** request | preserve the original key and body; recover its outcome before any new purchase intent |
+| 409 | `idempotency_conflict` | this key was already used for a **different** request. When the key opened a purchase, the body also carries `purchase_id` (that purchase, on any rail: `rp_…`, `ap_…` or `sp_…`) and `rail`; it is always the caller's own (the key is scoped to the agent and the end user) | preserve the original key and body; read that purchase before any new purchase intent: an `rp_…` id with `GET /agent/v2/commerce/reap/purchases/{purchase_id}` (always on), an `ap_…` id with `GET /agent/v2/commerce/purchases/{purchase_id}` |
+| 409 | `idempotency_key_spent` | this key is past retention: it was opened more than 71 h ago and its purchase ended (or it never opened one), so its stored request fingerprint was spent and **no** body matches it again, the original included. When the key opened a purchase, the body carries `purchase_id` and `rail` as above | do **not** resend; read that purchase by id (as above) for its outcome. A new purchase needs new buyer intent and a fresh key |
+| 409 | `opened_on_another_rail` | this key (same body) already opened a purchase on **another payment rail**, through the rail-neutral door `POST /agent/v2/commerce/purchases` (docs/agent_purchases_routes.md). The body also carries `purchase_id` (that rail's id, e.g. `ap_…`) and `rail`. Answered on a replay, and to the loser of a same-key race (whose own Reap row is then refused `duplicate_idempotency_key`). Unreachable until that door is switched on. | the purchase EXISTS: read it with `GET /agent/v2/commerce/purchases/{purchase_id}`; never start another with a new key |
 | 400 | `consent_required` | `buyer.consent_version` is **absent, blank, longer than 32 characters, or carries an unprintable character** — i.e. a string-shaped value that is not usable | show your user the terms, then resend with the tag |
 | 400 | `invalid_request` | `buyer.consent_version` is **present but not a string** (`123`, `true`, `{}`, `[]`, `1.5`) — a type error is a malformed body, not a missing act by a human, and the two codes tell you to do different things | fix the request |
 | 400 | `invalid_request` | the body is not a JSON object, did not validate (including a missing or blank `idempotency_key`, a partial `expected_unit_price_minor`/`expected_currency` pair, or no pair on a key that names no earlier money-less attempt), `quantity` out of range, `limit` out of range, or an identifier carries an unprintable character | fix the request |
@@ -394,6 +448,22 @@ including a body that is not JSON, the wrong content-type, and `?limit=500`:
 > rail exists at all.
 
 ---
+
+### The run condition for Reap's checkout agent (ADR-030 D11, dark)
+
+`PARTNER_AGENT_RUN_CONDITION_RAILS` (unset: off) names the rails whose checkout agent must meet ADR-030
+D11's run condition. While it names `reap`, a NEW attempt on either lane is admitted only when the host
+it names has a fresh stored "publishes an agentic checkout protocol" fact (`db/merchant_agent_checkout_facts`,
+migration 294, written by the census run with `--store`; a positive counts for 30 days) and no open
+challenge or block recorded for the `reap` rail (`db/partner_agent_merchant_blocks`, migration 295,
+entered and cleared by an operator). Anything else, a missing or unreadable table included, is
+`409 merchant_not_eligible`, the lane's own answer; the cause is a WARNING log line
+(`agent_run_condition: not met ... cause=...`), never the body.
+
+It runs after the key lookup (a retry of an existing purchase is never refused by it), after the pilot
+scope, purchasability, an operator's disabled row and the lane's own eligibility, and before any catalog
+read on the cart-link lane and any buyer, click, key or purchase write. Create only: the resume door
+does not re-check it, and purchases already open are not re-checked.
 
 ## `GET /agent/v2/commerce/reap/purchases/{purchase_id}`
 
@@ -870,8 +940,9 @@ request that uses it.
   an unrecognised tag would reject the newest consent the moment the door shipped it.
 * **Latest wins *on the buyer row*.** `reap_agentic_buyer_refs.consent_version` is rewritten on
   **every** `POST` that succeeds, alongside a `consented_at` timestamp — **including an idempotent
-  replay**. Send a newer tag with a retried `idempotency_key` and the stored tag moves, even
-  though the response is the original purchase.
+  replay while create is on**. Send a newer tag with a retried `idempotency_key` and the stored tag
+  moves, even though the response is the original purchase. While create is off a replay is
+  read-only: the original purchase comes back and the stored tag stays as it was.
 * **The purchase row keeps the tag it was opened under, for ever.** Migration **233** stores the
   same validated string on `reap_agentic_purchases` in the same request, and nothing rewrites it:
   it is absent from the transition statement, so no poller step can revise it, and the terminal
@@ -887,13 +958,15 @@ request that uses it.
   url. Consent is not one of those: folding it in would turn a door that upgraded its consent
   version mid-retry into `409 idempotency_conflict`, which is the opposite of what you want from
   a client that just collected a *stronger* consent. So a retry carrying a new tag replays to the
-  same purchase **and** records the new tag.
+  same purchase **and**, while create is on, records the new tag.
 * **A non-string is `invalid_request`, not `consent_required`.** `123`, `true`, `{}` and `[]` are
   refused as a malformed body; they never reach the consent check. `consent_required` means "go
   and ask your user", `invalid_request` means "fix your JSON".
 
-The dial is still checked **first**: a dark rail answers `404` to a request with no consent, the
-same as to every other request, so this field cannot be used to probe whether the rail is armed.
+The dial still wins over this check: while create is off (or the rail is dark), a request with
+no consent answers the same `404` as every other request that names no purchase of yours, so this
+field cannot be used to probe whether the rail is armed. (The dials are read first; their refusal
+is answered after the key lookup, so a retry of an existing purchase still replays.)
 
 ---
 
@@ -916,11 +989,13 @@ The canonical hash is identical to create: merchant domain, product/variant, qua
 * `200`: normally the same redacted owner purchase view as GET-by-ID, including `checkout_dispatch_state` and `contact_reentry_required`. **Except** for an attempt an operator retired before it opened a purchase: then the body is only `{"recovery_status": "retired", "reconciliation_id": "<id>"}`, with no `checkout_dispatch_state`, no `contact_reentry_required` and no purchase fields. Branch on `recovery_status` first. A retired attempt opened no purchase and cannot continue; a new purchase needs new buyer intent and a fresh key.
 * `404 purchase_not_found`: unknown key, refusal tombstone, missing purchase or unowned purchase.
 * `409 idempotency_conflict`: a changed request or unverifiable stored fingerprint.
+* `409 idempotency_key_spent`: the key is past retention (its fingerprint was spent); read the purchase it names.
+* `409 opened_on_another_rail` (with `purchase_id` and `rail`): the key opened a purchase on another payment rail through the rail-neutral door; read it there (docs/agent_purchases_routes.md).
 * `400`: malformed original body or missing/invalid key; `401`: missing end-user identity.
 * `503 checkout_outcome_unknown`: the retirement receipt could not be read, or the key's stored mapping is a refusal marker this server cannot interpret. Retry recovery with the same body and key; never re-POST.
 * `500`: any other database error (for example while reading the key mapping or the purchase). It says nothing about the outcome; retry recovery the same way, never re-POST.
 
-A failed recovery preserves uncertainty; it never authorizes a new payment attempt. Retry read-only recovery or escalate with the original key. On the enabled create route, a same-body replay still returns `202` for the existing purchase and follows the established consent update contract. Disabled create remains disabled; use recover for a read-only lookup. No schema migration is needed. Do not delete or overwrite the key mapping merely because 24 hours elapsed. Older application versions can still perform rollover, so replace all create handlers before relying on the lifetime guarantee.
+Recovery is never behind `AGENT_PURCHASE_GATEWAY_ONLY`: it opens nothing, so a direct caller can always read its own attempt. A failed recovery preserves uncertainty; it never authorizes a new payment attempt. Retry read-only recovery or escalate with the original key. On the enabled create route, a same-body replay still returns `202` for the existing purchase and follows the established consent update contract. With create disabled (any of the dials above), a same-body replay of an existing purchase still returns its `202`, read-only (no consent update); a changed body under a key that opened a purchase is still `409 idempotency_conflict` naming it; a key that opened a purchase on another rail is still `409 opened_on_another_rail`. Every other create request, a new attempt or a malformed one alike, is the one `404 not_available_on_this_rail`. Recover remains the read-only lookup. No schema migration is needed. Do not delete or overwrite the key mapping merely because 24 hours elapsed (the retention spend overwrites only the request fingerprint, past 71 h and only once the purchase is terminal; the mapping itself is never deleted). Older application versions can still perform rollover, so replace all create handlers before relying on the lifetime guarantee.
 
 
 
@@ -943,7 +1018,8 @@ purchase; otherwise `404 not_available_on_this_rail`, exactly like create. The r
 gate are checked first; the cart-link gate and the pilot scope are checked late, as part of the
 fresh admission, so a purchase can get a `409` (for example `terminal_purchase_not_resumable`)
 before their `404`. **While create is paused, resume is unavailable** and the re-entry window
-keeps running.
+keeps running. While `AGENT_PURCHASE_GATEWAY_ONLY=enforce`, resume also needs the gateway's
+identity (`403 gateway_required`, before any of the above).
 
 **Request.** The **original create body, unchanged**: the same JSON that opened the purchase,
 including the same `idempotency_key`, the same buyer email and shipping address (the server
@@ -978,12 +1054,14 @@ lists the refusals **in the order the handler checks them**; the first that appl
 
 | status | `detail.error` | meaning | what the door should do |
 |---|---|---|---|
+| 403 | `gateway_required` | `AGENT_PURCHASE_GATEWAY_ONLY=enforce` and the request does not carry the gateway's verified identity (see Authentication); checked before the handler runs | resume through the MCP endpoint; keep polling `GET` |
 | 404 | `not_available_on_this_rail` | rail dark or unconfigured, or the create gate off | show unavailable; keep polling `GET`. The re-entry window is still running |
 | 401 | `agent_user_required` | no `X-Agent-User-JWT` | obtain the original buyer session |
 | 400 | `invalid_request` | the body is not JSON or does not validate as a create body, or an identifier is malformed | send the exact original body |
 | 400 | `consent_required` | `buyer.consent_version` is unusable | send the original tag |
 | 400 | `invalid_offer_code`, `invalid_address` | the re-entered contact does not validate | send the exact original body |
-| 409 | `idempotency_conflict` | the key was used for a **different** body (a changed email, address, price pair, return url, offer code, ...) | send the exact original body |
+| 409 | `idempotency_conflict` | the key was used for a **different** body (a changed email, address, price pair, return url, offer code, ...). Like create's, the body names the key's purchase (`purchase_id`, `rail`) when it opened one | send the exact original body |
+| 409 | `idempotency_key_spent` | the key is past retention and its request fingerprint was spent: no body, the original included, matches it again (this is never a body mistake, so resending loops). Names the key's purchase like create's | stop; read the purchase with `GET` for its outcome |
 | 409 | `merchant_not_eligible`, `attempt_retired` | the key names a remembered refusal or a retired attempt, not a purchase | do not create; this attempt cannot continue |
 | 503 | `checkout_outcome_unknown` | the key's stored mapping is a refusal marker this server cannot interpret (a database error reading it is a `500`) | call `POST /purchases/recover` with the same body and key, never re-POST |
 | 404 | `purchase_not_found` | the key is unknown for this agent and buyer, maps to another purchase, or the purchase is not theirs | do not create; check you hold the original key and buyer session |
@@ -1023,7 +1101,7 @@ recovered by `GET`, not by a new purchase.
 
 ### Optional direct-create pilot controls
 
-`REAP_AGENTIC_CREATE_ENABLED` pauses fresh work independently of status and authenticated recovery. Production requires `REAP_AGENTIC_PILOT_SCOPE` with all five cohort lists plus `variant_keys`, `currency` and `max_total_minor`; the exact literal `unrestricted` is the only explicit opt-out. Missing, malformed, incomplete or outside-scope create admission returns the private `404 not_available_on_this_rail` before buyer identity/consent writes. Quantity is a strict integer for create; authenticated recovery retains the earlier accepted numeric-body normalization. Existing owner GET/recover and checkout reconciliation remain independent of current create scope. See the runbook for variant namespaces, quote caps and worker pause diagnostics.
+`REAP_AGENTIC_CREATE_ENABLED` pauses fresh work independently of status, authenticated recovery and same-key create replays. Production requires `REAP_AGENTIC_PILOT_SCOPE` with all five cohort lists plus `variant_keys`, `currency` and `max_total_minor`; the exact literal `unrestricted` is the only explicit opt-out. Missing, malformed, incomplete or outside-scope create admission returns the private `404 not_available_on_this_rail` before buyer identity/consent writes. Quantity is a strict integer for create; authenticated recovery retains the earlier accepted numeric-body normalization. Existing owner GET/recover and checkout reconciliation remain independent of current create scope. See the runbook for variant namespaces, quote caps and worker pause diagnostics.
 
 ### Immutable selected money on new attempts
 
@@ -1056,8 +1134,11 @@ byte-for-byte. On **create** it only replays: if its key names an attempt keyed
 that way, the answer is that attempt's (`202` with the same purchase, its
 remembered refusal, `attempt_retired`, or `idempotency_conflict`), and nothing is
 written -- not even the consent tag a money-bearing replay rewrites. If the key
-names nothing, it is `400 invalid_request` and nothing is written. **Recovery**
-accepts it as before. Old client attempts—including attempts whose client retained a selection witness
+names nothing, it is `400 invalid_request` and nothing is written. While create is
+off, only the `202` replay (and an `idempotency_conflict` naming a purchase) is
+answered as such; a remembered refusal, `attempt_retired`, a conflict naming no
+purchase and a key naming nothing are all `404 not_available_on_this_rail`.
+**Recovery** accepts it as before. Old client attempts—including attempts whose client retained a selection witness
 without putting a money pair on the original backend body—must recover with that
 original body. Do not infer or add money fields from a retained witness, do not
 remint the attempt, and do not switch checkout routes after any refusal.

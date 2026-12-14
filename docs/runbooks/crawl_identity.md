@@ -30,8 +30,57 @@ fingerprint or UA disguise) is out of scope.
 |---|---|
 | external-offer fetch (`services/external_offers_service.py::_fetch_html`): the referral refresh and the HTML repair scripts | yes, every redirect hop |
 | Reap cart proofs, enrichment and mirror, and `scripts/backfill_shopify_variant_ids.py`: all through `services/shopify_presentment.py::no_cookie_client` (#2527) | yes |
-| Tier B, purchasability sweep (`jobs/tierb_cart_link_eligibility.py::PacedTransport`) | NOT YET: separate PR, after the sweep throttle fix lands. They also still send a desktop-Chrome UA |
+| Tier B, purchasability sweep, `scripts/ops/refresh_tierb_seed_hints.py` (`jobs/tierb_cart_link_eligibility.py::_default_inner_transport`, `jobs/merchant_purchasability_sweep.py::_inner_transport`, the preflight's own client) | WIRED, DO NOT ENABLE YET (see below). Signed innermost; the sweep's proxy vantage is never signed |
 | curated brand feed, retailer-ingest drain, destination sweep | NOT YET |
+
+**Every signed request declares PivotaAgent.** `SigningTransport` sets `User-Agent` to
+`crawl_identity.DECLARED_USER_AGENT` on exactly the requests it signs. A request that goes out
+unsigned (flag off, no key, fail-open, the sweep's proxy vantage) keeps its lane's User-Agent. So the
+registration's "User-Agent string" holds for every signed request, on every lane.
+
+**The crawler is named PivotaAgent; it was PivotaBot.** `DECLARED_USER_AGENT` is
+`Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)` and robots.txt groups are matched on
+its product token, `crawl_identity.ROBOTS_PRODUCT_TOKEN`, derived from it. A group a site wrote for the
+old name still binds us (`crawl_identity.LEGACY_ROBOTS_PRODUCT_TOKENS`): every group that names
+PivotaAgent or PivotaBot must allow a path, the `*` group decides only when neither is named, and
+`Crawl-delay` is the largest any of those groups asks for. So a PivotaAgent Allow does NOT lift a
+PivotaBot Disallow. Groups naming one name are merged, names are compared exactly (`User-agent: bot`
+does not bind us) and versioned group names (`PivotaAgent/1.0`, `PivotaBot/*`) match; the longest
+matching rule wins. A group naming us without a `Crawl-delay` means no delay from robots.txt, even if
+`*` has one, and a delay above `CRAWL_MAX_ROBOTS_DELAY_SECONDS` skips the host. One reader,
+`services/robots_rules.py`, serves both `crawl_politeness` and the protocol census.
+A registration filed with the old name or User-Agent no longer describes the signed requests:
+re-file it (step 8 below).
+
+**The audit crawler is PivotaAuditAgent; it was PivotaAuditBot.** The BD cold-start discovery,
+co-occurrence and seed-link liveness lanes send `crawl_identity.audit_user_agent(...)`
+(`PivotaAuditAgent/1.0 (+https://pivota.cc/about/audit-bot; <purpose>)`), unsigned. Its robots names
+are `crawl_identity.AUDIT_ROBOTS_PRODUCT_TOKENS` (PivotaAuditAgent, and PivotaAuditBot still
+binds), under the same rule as above. The two identities are separate: PivotaAgent/PivotaBot groups
+never bind the audit crawler, and PivotaAuditAgent/PivotaAuditBot groups never bind PivotaAgent.
+
+**Tier B and the purchasability sweep: wired, but do NOT turn the flag on for them yet.** Two open
+questions (review of #2532, 2026-10-08):
+
+1. **robots.txt.** The preflight fetches `/cart/<variant>:1` and the `/checkouts/...` page it
+   redirects to, to confirm a product can be bought. Shopify's default robots.txt disallows `/cart`
+   and `/checkouts/` for every User-Agent. A declared, signed PivotaAgent fetching them contradicts the
+   registration form's attestation ("will operate in accordance with ... the robots.txt directives
+   published by individual stores"). This is for the owner and counsel
+   (reports/shopify_crawl_access_2026_10_08/LEGAL_QUESTIONS.md, question 7).
+2. **Tier B verdicts.** A checkout that answers a declared bot with a challenge is recorded
+   `BLOCKED_UNKNOWN`, which is a definite verdict and overwrites ELIGIBLE. That would drop merchants
+   out of the cart-link lane. Before enabling, run the Tier B job twice in dry-run (flag off, then on)
+   over the same cohort and compare verdicts.
+
+The flag is PROCESS-WIDE: a shell that exported `CRAWL_WEB_BOT_AUTH_ENABLED=true` and the key (for
+example to run `scripts/backfill_shopify_variant_ids.py` signed) also signs anything else it runs,
+including `scripts/ops/refresh_tierb_seed_hints.py` and `scripts/ops/tierb_cart_link_preflight.py`.
+Unset it before running those.
+
+On purpose, neither job's setup script has a `WEB_BOT_AUTH` switch yet (unlike
+`setup_reap_cart_proof_jobs.sh`): `--set-env-vars` there would wipe a flag set by hand, and there
+should be no supported way to enable these lanes until both questions are answered.
 
 To wire a lane, pass `**crawl_identity.transport_kwargs()` to its `httpx.AsyncClient(...)`. Or wrap
 the transport that actually sends: `crawl_identity.crawl_transport(httpx.AsyncHTTPTransport(...))`.
@@ -61,7 +110,7 @@ proxy transport: `crawl_transport(httpx.AsyncHTTPTransport(proxy=...))`.
 which form it accepts. Start with `string`. If signed requests still get `local_rate_limited` while
 the directory check passes, try `dictionary` on one job before concluding anything.
 
-## Setup (Peng runs; Claude never sees the private key)
+## Setup (the owner runs; Claude never sees the private key)
 
 1. Generate the key on your machine, into a file only you can read:
    ```bash
@@ -77,7 +126,7 @@ the directory check passes, try `dictionary` on one job before concluding anythi
    this repo sets it, so re-check before granting. The cart-proof setup script refuses `on` until
    `sa-worker` holds the grant.
    ```bash
-   for sa in sa-backend@pivota-prod.iam.gserviceaccount.com sa-worker@pivota-prod.iam.gserviceaccount.com 388293626878-compute@developer.gserviceaccount.com; do gcloud secrets add-iam-policy-binding WEB_BOT_AUTH_PRIVATE_KEY --project pivota-prod --member "serviceAccount:$sa" --role roles/secretmanager.secretAccessor; done
+   for sa in sa-backend@pivota-prod.iam.gserviceaccount.com sa-worker@pivota-prod.iam.gserviceaccount.com $(gcloud projects describe pivota-prod --format='value(projectNumber)')-compute@developer.gserviceaccount.com; do gcloud secrets add-iam-policy-binding WEB_BOT_AUTH_PRIVATE_KEY --project pivota-prod --member "serviceAccount:$sa" --role roles/secretmanager.secretAccessor; done
    ```
 4. Publish the directory. On a backend image that contains this code, mount the key on `web`:
    ```bash
@@ -113,10 +162,13 @@ the directory check passes, try `dictionary` on one job before concluding anythi
      ```
    - The cart-proof run report carries `web_bot_auth: signed | off | unsigned_<reason>`.
 8. File https://forms.gle/V88RD31uAVirqE4e9 with:
+   - the bot name: `PivotaAgent` (a registration filed before the rename says PivotaBot: re-file it,
+     bot name and User-Agent both);
    - the directory URL;
-   - the User-Agent: `Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)`, unless
-     `EXTERNAL_OFFER_USER_AGENT` overrides it on a job;
-   - the egress IP 34.82.199.35;
+   - the User-Agent: `Mozilla/5.0 (compatible; PivotaAgent/1.0; +https://pivota.cc)` (every signed
+     request carries it, and robots.txt is evaluated for it, whatever `EXTERNAL_OFFER_USER_AGENT` says);
+   - the egress IP 136.67.250.98 (`pivota-crawl-egress-ip-2`, since 2026-10-16; 34.82.199.35 before
+     it, kept reserved for rollback -- name both if the registration predates the swap);
    - the request rate (the shared pacer: 2 req/s overall, about 1 req/host/s);
    - the purpose: commerce discovery feeding UCP checkout on the merchant's own store.
 

@@ -222,6 +222,65 @@ async def get_all_agents(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get agents: {str(e)}")
 
+# Registered before GET /agents/{agent_id}: Starlette matches in registration order, and that
+# route's path parameter accepts "alerts", so registered after it this answered 404 "Agent not
+# found" to every call (employee portal, 2026-12-10). Keep every static GET /agents/<word> above it.
+@router.get("/agents/alerts")
+async def get_all_alerts(
+    severity: Optional[str] = None,
+    resolved: bool = False,
+    current_user: dict = Depends(get_current_user)
+):
+    """Get all alerts across all agents"""
+    if current_user["role"] not in EMPLOYEE_STAFF_ROLES:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    try:
+        query = """
+            SELECT 
+                al.alert_id, al.agent_id, al.alert_type, al.severity, 
+                al.message, al.created_at, al.resolved,
+                a.agent_name AS agent_name, a.owner_email AS agent_email
+            FROM agent_alerts al
+            JOIN agents a ON al.agent_id = a.agent_id
+            WHERE al.resolved = :resolved
+        """
+        params = {"resolved": resolved}
+        
+        if severity:
+            query += " AND al.severity = :severity"
+            params["severity"] = severity
+        
+        query += " ORDER BY al.created_at DESC LIMIT 100"
+        
+        alerts = await database.fetch_all(query, params)
+        
+        return {
+            "status": "success",
+            "alerts": [
+                {
+                    "alert_id": dict(a).get("alert_id"),
+                    "agent_id": dict(a).get("agent_id"),
+                    "agent_name": dict(a).get("agent_name"),
+                    "alert_type": dict(a).get("alert_type"),
+                    "severity": dict(a).get("severity"),
+                    "message": dict(a).get("message"),
+                    "created_at": str(dict(a).get("created_at")) if dict(a).get("created_at") else None
+                }
+                for a in alerts
+            ],
+            "total": len(alerts)
+        }
+    
+    except Exception as e:
+        # If agent_alerts table doesn't exist, return empty list
+        logger.warning(f"Alerts query failed (table may not exist): {e}")
+        return {
+            "status": "success",
+            "alerts": [],
+            "total": 0
+        }
+
 @router.get("/agents/{agent_id}")
 async def get_agent_details(
     agent_id: str,
@@ -1043,62 +1102,6 @@ async def resolve_agent_alert(
     
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to resolve alert: {str(e)}")
-
-@router.get("/agents/alerts")
-async def get_all_alerts(
-    severity: Optional[str] = None,
-    resolved: bool = False,
-    current_user: dict = Depends(get_current_user)
-):
-    """Get all alerts across all agents"""
-    if current_user["role"] not in EMPLOYEE_STAFF_ROLES:
-        raise HTTPException(status_code=403, detail="Not authorized")
-    
-    try:
-        query = """
-            SELECT 
-                al.alert_id, al.agent_id, al.alert_type, al.severity, 
-                al.message, al.created_at, al.resolved,
-                a.name as agent_name, a.email as agent_email
-            FROM agent_alerts al
-            JOIN agents a ON al.agent_id = a.agent_id
-            WHERE al.resolved = :resolved
-        """
-        params = {"resolved": resolved}
-        
-        if severity:
-            query += " AND al.severity = :severity"
-            params["severity"] = severity
-        
-        query += " ORDER BY al.created_at DESC LIMIT 100"
-        
-        alerts = await database.fetch_all(query, params)
-        
-        return {
-            "status": "success",
-            "alerts": [
-                {
-                    "alert_id": dict(a).get("alert_id"),
-                    "agent_id": dict(a).get("agent_id"),
-                    "agent_name": dict(a).get("agent_name"),
-                    "alert_type": dict(a).get("alert_type"),
-                    "severity": dict(a).get("severity"),
-                    "message": dict(a).get("message"),
-                    "created_at": str(dict(a).get("created_at")) if dict(a).get("created_at") else None
-                }
-                for a in alerts
-            ],
-            "total": len(alerts)
-        }
-    
-    except Exception as e:
-        # If agent_alerts table doesn't exist, return empty list
-        logger.warning(f"Alerts query failed (table may not exist): {e}")
-        return {
-            "status": "success",
-            "alerts": [],
-            "total": 0
-        }
 
 @router.get("/agents/{agent_id}/health-score")
 async def get_agent_health_score(

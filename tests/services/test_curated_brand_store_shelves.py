@@ -154,13 +154,66 @@ def test_the_head_noun_names_the_product_on_a_measured_title_host(domain, ptype,
     assert resolve(ptype, title, domain) == (want, HEAD)
 
 
+# Read 2026-10-10: the SOS Daily Rescue Facial Spray is tower28's only spray, and its body wash names
+# the body. Both were unresolved, so the drain left them out (#2403 pinned them as refusals).
+@pytest.mark.parametrize("title,want", [
+    ("SOS Rescue Spray", "beauty/skincare/tone/toner"),
+    ("SOS Rescue Spray - Standard Size", "beauty/skincare/tone/toner"),
+    ("Travel SOS Rescue Spray", "beauty/skincare/tone/toner"),
+    ("SOS Rescue + Relief Body Wash Treatment", "beauty/body/care"),
+])
+def test_tower28s_facial_spray_and_body_wash_resolve(title, want):
+    assert resolve("", title, "tower28beauty.com") == (want, HEAD)
+
+
+_NOT_THE_SPRAY_HEAD = "not tone/toner"  # unresolved, or a pattern's own leaf (#2547's setting-spray leaf)
+
+
+# The body-area answer applies on every measured title host, to every body area the guard knows: a
+# face-skincare head on a hand, body or foot product is that area's (constructed titles).
+@pytest.mark.parametrize("domain", ["tower28beauty.com", "stilacosmetics.com"])
+@pytest.mark.parametrize("title", ["SOS Daily Rescue Hand Cream", "SOS Rescue Body Lotion", "SOS Foot Cream"])
+def test_a_hand_body_or_foot_cream_on_a_measured_title_host_is_body_care(domain, title):
+    assert resolve("", title, domain) == ("beauty/body/care", HEAD)
+
+
+@pytest.mark.parametrize("domain,ptype,title,want", [
+    # the host's "spray" head is never another product's: each is constructed
+    ("tower28beauty.com", "", "Setting Spray", _NOT_THE_SPRAY_HEAD),
+    ("tower28beauty.com", "", "Makeup Setting Spray", _NOT_THE_SPRAY_HEAD),
+    ("tower28beauty.com", "", "Hair Spray", None),
+    ("tower28beauty.com", "", "Body Spray", None),
+    ("tower28beauty.com", "", "Room & Linen Spray", None),
+    # ...nor a sun spray: these name no sunscreen pattern, so only the veto keeps them off tone/toner
+    ("tower28beauty.com", "", "Sun Spray", None),
+    ("tower28beauty.com", "", "Daily Sun Spray", None),
+    ("tower28beauty.com", "", "SPF Glow Spray", None),
+    # ...a pattern that names something keeps its answer
+    ("tower28beauty.com", "", "SunnyDays SPF 30 Sunscreen Spray", "beauty/skincare/sun/sunscreen"),
+    # ...a typed shelf is not the blank type the spray head was read on
+    ("tower28beauty.com", "Foundations & Concealers", "SOS Rescue Spray", None),
+    # ...and the spray head is tower28's alone
+    ("stilacosmetics.com", "", "Rescue Spray", None),
+    # a makeup head that names the body stays refused (no body leaf for makeup)
+    ("tower28beauty.com", "", "SuperDew Body Highlighter", None),
+])
+def test_the_spray_head_and_the_body_area_answer_stay_narrow(domain, ptype, title, want):
+    got = resolve(ptype, title, domain)
+    if want is None:
+        assert unresolved(got)
+    elif want is _NOT_THE_SPRAY_HEAD:
+        assert unresolved(got) or got[0] != "beauty/skincare/tone/toner"
+    else:
+        assert got[0] == want
+
+
 @pytest.mark.parametrize("domain,ptype,title", [
     # review of #2403: the head of the whole title is not the product
     ("stilacosmetics.com", "Sale", "Convertible Color™ Dual Lip & Cheek Cream"),
     ("stilacosmetics.com", "Sale", "Stay All Day® Foundation & Concealer"),
     ("stilacosmetics.com", "Sale", "Calligraphy Lip Stain in Michelle (Warm Blush)"),
     ("stilacosmetics.com", "", "Free Mini HUGE Extreme Lash Mascara"),
-    ("tower28beauty.com", "", "SOS Rescue + Relief Body Wash Treatment"),
+    ("tower28beauty.com", "", "SOS Face & Body Wash"),        # constructed: the face is named too
     ("tower28beauty.com", "", "MakeWaves Lash Primer"),
     ("tower28beauty.com", "", "ShineOn Lip Primer"),
     ("tower28beauty.com", "", "GetSet Brow Powder"),
@@ -208,7 +261,8 @@ def test_the_head_noun_rule_leaves_lip_rows_to_the_lip_door_and_its_hold():
     ("", "The Cheeky Duo"),
     ("", "Keep-It Together Keychain"),                    # merch
     ("", "$10 Gift Card"),
-    ("", "SOS Rescue Spray"),                             # names no leaf
+    ("", "SOS Rescue Spray Refill"),                      # a refill
+    ("", "SOS Spray Duo"),                                # a duo
     ("", "MakeWaves Mascara Trio"),                       # constructed: a set word no gift-set pattern reads
     ("", "MakeWaves Mascara Holiday Edition"),            # constructed: the gift-set pattern, no set word
     ("Hidden", "Free Mini HUGE Extreme Lash Mascara"),    # a type nobody listed
@@ -274,3 +328,62 @@ def test_a_long_whitespace_run_resolves_in_linear_time(ptype, title, domain):
     started = time.perf_counter()
     resolve(ptype, title, domain)
     assert time.perf_counter() - started < 0.5  # quadratic took 4-36s (third review of #2403)
+
+
+# --- a third brand store's shelves (read 2026-11-21; titles constructed) --------------------------
+
+BRAND_STORE_C = "surrattbeauty.com"
+
+
+@pytest.mark.parametrize("ptype,title,want", [
+    ("CREME SHADOW", "Velvet Lid Colour", "beauty/makeup/eye/eyeshadow"),
+    ("BROW GEL", "Sculpting Brow Pomade", BROW),
+])
+def test_the_third_stores_measured_shelves_resolve_their_products(ptype, title, want):
+    assert resolve(ptype, title, BRAND_STORE_C) == (want, SHELF)
+
+
+@pytest.mark.parametrize("ptype,title,want", [
+    ("SALE", "Satin Eyeshadow", "beauty/makeup/eye/eyeshadow"),
+    ("SKIN CARE", "Botanical Cleansing Oil", "beauty/skincare/cleanse/cleanser"),
+    ("SKIN CARE", "Botanical Facial Mist", "beauty/skincare/tone/toner"),
+    ("", "Satin Eyeshadow", "beauty/makeup/eye/eyeshadow"),
+])
+def test_the_third_stores_untyped_and_house_shelves_read_the_head_noun(ptype, title, want):
+    assert resolve(ptype, title, BRAND_STORE_C) == (want, HEAD)
+
+
+@pytest.mark.parametrize("ptype,title", [
+    # a loyalty redemption is not a product a buyer orders, whatever its head noun
+    ("", "Satin Eyeshadow (Reward)"),
+    ("", "Botanical Cleansing Oil Sample (Reward)"),
+    ("SALE", "Satin Eyeshadow Reward"),
+    # lip heads stay the lip door's; a lash curler has no leaf; a palette shelf is more than one class
+    ("SALE", "Matte Lip Crayon"),
+    ("LASH CURLER", "Precision Lash Curler"),
+    ("LASH CURLER REFILL PADS", "Precision Lash Curler Refill Pads"),
+    ("CURATED PALETTE", "Warm Neutrals"),
+    # a shelf's tool is not its formula
+    ("BROW GEL", "Brow Gel Spoolie"),
+])
+def test_the_third_store_refuses_rewards_lip_heads_tools_and_mixed_shelves(ptype, title):
+    assert unresolved(resolve(ptype, title, BRAND_STORE_C))
+
+
+def test_the_third_stores_shelves_yield_to_a_title_naming_another_leaf():
+    # "cream" names the moisturiser leaf, so the title outranks the shelf (and nothing is guessed)
+    assert unresolved(resolve("CREME SHADOW", "Velvet Lid Cream", BRAND_STORE_C))
+    # a brush on the shelf is still the brush the tool rule files, not the shelf's eyeshadow
+    assert resolve("CREME SHADOW", "Cream Shadow Brush", BRAND_STORE_C)[0] == BRUSH
+
+
+def test_a_reward_is_refused_on_every_measured_title_host():
+    for domain in ("tower28beauty.com", "stilacosmetics.com", BRAND_STORE_C):
+        assert unresolved(resolve("", "Satin Eyeshadow (Reward)", domain))
+
+
+@pytest.mark.parametrize("domain", ["sephora.com", "tartecosmetics.com", "", None])
+def test_the_third_stores_shelves_mean_nothing_elsewhere(domain):
+    assert unresolved(resolve("CREME SHADOW", "Velvet Lid Colour", domain))
+    assert unresolved(resolve("BROW GEL", "Sculpting Brow Pomade", domain))
+    assert unresolved(resolve("SKIN CARE", "Botanical Facial Mist", domain))

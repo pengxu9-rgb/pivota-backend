@@ -5,7 +5,7 @@ Properly handles all database schema issues and edge cases
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, BackgroundTasks
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime
 from db.database import database
 from routes.agent_auth import AgentContext, get_agent_context
@@ -55,6 +55,9 @@ from db.agent_ranking_log import log_ranking_batch
 from db.agent_product_events import log_product_events
 from routes.agent_auth import log_agent_request
 from services import agent_search_gateway_proxy
+from services.seed_data_egress_projection import serve_search_products
+from services.test_merchant_policy import get_excluded_merchant_ids, static_test_merchant_ids
+from services.connection_layer import LIVE_STORE_STATUSES
 from config.settings import settings as _app_settings
 
 router = APIRouter(prefix="/agent/v1", tags=["agent-sdk"])
@@ -334,6 +337,9 @@ async def _build_external_seed_product(
         _redirect_ctx["seller_ref"] = _seller_ref
     if _seed_kind:
         _redirect_ctx["seed_kind"] = _seed_kind
+    from services.seller_admission.exclusion_check import seed_token_ctx
+
+    _redirect_ctx.update(seed_token_ctx({**seed_row, "seed_data": seed_data}))  # ADR-033 P4: the link's seller
 
     token = make_redirect_token(
         {
@@ -643,184 +649,301 @@ async def health_check():
 # AUTHENTICATION
 # ============================================================================
 
-class AgentAuthRequest(BaseModel):
-    agent_name: str
-    agent_email: str
-    company: Optional[str] = "Independent"
-    description: Optional[str] = None
-
-@router.post("/auth")
-async def generate_api_key(request: AgentAuthRequest):
-    """Generate or retrieve agent API key"""
-    try:
-        # Check if agent exists
-        check_query = "SELECT agent_id, api_key FROM agents WHERE email = :email"
-        existing = await database.fetch_one(check_query, {"email": request.agent_email})
-        
-        if existing:
-            return {
-                "status": "success",
-                "message": "Agent already exists",
-                "agent_id": existing["agent_id"],
-                "api_key": existing["api_key"],
-                "rate_limit": {
-                    "requests_per_minute": 1000,
-                    "tier": "standard"
-                }
-            }
-        
-        # Generate new agent
-        agent_id = f"agent_{secrets.token_hex(8)}"
-        api_key = f"ak_live_{secrets.token_hex(32)}"
-        
-        # Insert with full schema
-        insert_query = """
-            INSERT INTO agents (
-                agent_id, name, email, company, use_case, api_key, 
-                status, created_at, request_count, success_rate, rate_limit
-            )
-            VALUES (
-                :agent_id, :name, :email, :company, :use_case, :api_key,
-                :status, :created_at, :request_count, :success_rate, :rate_limit
-            )
-        """
-        
-        await database.execute(insert_query, {
-            "agent_id": agent_id,
-            "name": request.agent_name,
-            "email": request.agent_email,
-            "company": request.company,
-            "use_case": request.description or "General API access",
-            "api_key": api_key,
-            "status": "active",
-            "created_at": datetime.now(),
-            "request_count": 0,
-            "success_rate": 0,
-            "rate_limit": 1000
-        })
-        
-        return {
-            "status": "success",
-            "message": "API key generated successfully",
-            "agent_id": agent_id,
-            "api_key": api_key,
-            "rate_limit": {
-                "requests_per_minute": 1000,
-                "tier": "standard"
-            }
-        }
-    
-    except Exception as e:
-        logger.error(f"Failed to generate API key: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate API key: {str(e)}")
+# RETIRED (501). Agent keys are issued by POST /agent/account/register (routes/agent_account.py)
+# and rotated through the authenticated key routes. Takes no body: 501 for any payload, never 422.
+@router.post("/auth", include_in_schema=False)
+async def generate_api_key():
+    """Retired: answers 501, reads and writes nothing."""
+    raise HTTPException(
+        status_code=501,
+        detail="Agent key issuance here is retired; register through POST /agent/account/register",
+    )
 
 # ============================================================================
 # MERCHANTS
 # ============================================================================
 
+# Managed onboarding (founder decision D-09, 2026-11-08): `scope=available` lists
+# a merchant to partners only when ALL of these hold, on top of
+# `status='approved'`, the PSP rule and the test/rig exclusion:
+#
+#  * staff approved it ON OR AFTER the D-09 cutover. Since D-09 the only
+#    writer of status='approved' is db.merchant_onboarding.update_kyc_status
+#    with approved_by_staff=True, called only by the two require_admin routes
+#    (`/merchant/onboarding/kyb/{id}` from the employee portal,
+#    `/merchant/onboarding/approve/{id}`); it stamps `verified_at` and clears
+#    `auto_approved`. Before D-09 the same function also stamped `verified_at`
+#    for AUTOMATIC approvals, and not all of those left `auto_approved=True`:
+#    the transaction-abort retry approved five seconds later and wrote nothing
+#    else, and the main signup lane set the flag in a second, separate UPDATE
+#    that could fail. Old columns cannot tell those rows from a staff approval,
+#    so only a `verified_at` at or after the cutover counts. Every merchant
+#    approved before it needs a staff re-approval to list. There is no
+#    approver column, and no existing JSON column can hold one safely: the
+#    merchant itself writes kyc_documents, apm_scope_jsonb and platform_profile.
+#    `auto_approved` NULL still counts as not-automatic (the `databases`
+#    insert path never applied the column's False default).
+#  * it has at least one live connected store: a `merchant_stores` row whose
+#    status is in services.connection_layer.LIVE_STORE_STATUSES (the repo's
+#    canonical "connected"), or the legacy single-store record on
+#    merchant_onboarding (`mcp_connected` with a shop domain), which the
+#    purchasability sweep and get_merchant_active_stores also treat as a
+#    store. Store-less merchants have no transact path.
+#
+# A PSP connection alone therefore never lists a merchant: the PSP routes set
+# `psp_connected` but write neither the staff approval nor a store.
+# Every literal below comes from a module constant, never from the request.
+#
+# The D-09 cutover, naive UTC like `verified_at` (update_kyc_status stamps it
+# with utcnow). Fixed in code on purpose: an env value could move it back and
+# re-admit the old automatic approvals. Approvals between this instant and the
+# deploy were made by the old code; the residual is the automatic approvals in
+# that window that left auto_approved unset (retry lane, failed second UPDATE).
+D09_STAFF_APPROVAL_CUTOVER_UTC = datetime(2026, 11, 8, 0, 0, 0)
+_STAFF_LISTED_MERCHANT_WHERE = (
+    "COALESCE(mo.auto_approved, FALSE) = FALSE",
+    "mo.verified_at >= :staff_approval_cutover",  # NULL (never approved by update_kyc_status) fails too
+    "(EXISTS (SELECT 1 FROM merchant_stores ms_listed "
+    "WHERE ms_listed.merchant_id = mo.merchant_id "
+    "AND lower(trim(COALESCE(ms_listed.status, ''))) IN ("
+    + ", ".join(f"'{s}'" for s in LIVE_STORE_STATUSES)
+    + ")) OR (COALESCE(mo.mcp_connected, FALSE) = TRUE "
+    "AND trim(COALESCE(mo.mcp_shop_domain, '')) <> ''))",
+)
+
+
 @router.get("/merchants")
 async def list_merchants(
-    status: str = "active",
-    limit: int = Query(default=50, le=100),
+    status: str = Query(
+        default="active",
+        description=(
+            "Merchant status. scope=available and scope=protocol accept only 'active' "
+            "(or its alias 'approved')."
+        ),
+    ),
+    scope: Literal["available", "mine", "protocol"] = Query(
+        default="available",
+        description=(
+            "'available' (default): approved merchants this agent can order from. "
+            "'mine': only merchants this agent has already placed orders with. "
+            "'protocol': merchants a purchase reaches through a checkout protocol, one row "
+            "per merchant domain and market, with the checkout routes it can take."
+        ),
+    ),
+    market: Optional[str] = Query(
+        default=None,
+        description="ISO 3166-1 alpha-2 market, e.g. US. Filters scope=protocol; ignored by the other scopes.",
+    ),
+    limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     context: AgentContext = Depends(get_agent_context)
 ):
-    """List connected merchants - FIXED to only query existing columns"""
+    """List merchants for this agent.
+
+    `scope=available` is what a new agent needs to find a `merchant_id`:
+    approved, PSP-connected merchants (the PSP rule product search uses) that
+    staff approved and that have a connected store (managed onboarding, see
+    `_STAFF_LISTED_MERCHANT_WHERE`).
+    `scope=mine` keeps the order-history view this endpoint served before,
+    and is the only scope that takes another `status`. Both scopes honour the
+    agent's `allowed_merchants` the way `can_access_merchant` does: None means
+    every merchant, a list (even an empty one) means only those. (The legacy
+    search lane now also reads `[]` as no merchant, via
+    `routes.agent_auth.has_no_merchant_scope`; it is still looser in one way:
+    with `search_all_merchants=true` it bypasses an allowlist of exactly
+    `["external_seed"]`.)
+
+    Both scopes drop test/demo rigs (`services/test_merchant_policy`, the same
+    exclusion the shop-gateway lanes apply), so a rig never lists as a real
+    merchant. Source quarantines are not applied: they gate offer rows by
+    storefront host and price provenance, and this list carries no offers.
+
+    Contact email, PSP type and created_at are returned only for merchants the
+    agent has ordered from, so an API key cannot pull every merchant's contact
+    or processor details.
+
+    `scope=protocol` is the protocol directory (services/agent_merchant_directory.py):
+    merchants no portal integration knows, reached through a payment partner's
+    checkout or a prefilled cart the buyer finishes. Rows are keyed by
+    `merchant_domain` + `market` (the pair a purchase names) and carry
+    `checkout_routes`; there is no `merchant_id`. The agent's `allowed_merchants`
+    is matched against the domain, not the merchant id the purchase route checks.
+    """
+    if scope in ("available", "protocol") and status not in ("active", "approved"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"scope={scope} lists active merchants only; use scope=mine to filter by status",
+        )
+    # `market` filters scope=protocol only; the other scopes ignore it, as they did before it existed.
+    if scope == "protocol":
+        return await _list_protocol_merchants(context=context, market=market, limit=limit, offset=offset)
     try:
         # Map status values
-        if status == "active":
+        if status in ("active", "approved"):
             db_status = "approved"
         else:
             db_status = status
-        
-        # Query merchants this agent has interacted with (via orders)
-        # Only show merchants where agent has created orders
+
+        params: Dict[str, Any] = {"status": db_status, "agent_id": context.agent_id}
+        where = [
+            "mo.status = :status",
+            "mo.status NOT IN ('deleted', 'rejected')",
+        ]
+        if scope == "mine":
+            where.append("o.merchant_id IS NOT NULL")
+        else:
+            # The PSP rule cross-merchant product search applies, and only a
+            # staff-approved merchant with a connected store is listed (D-09).
+            where.append("mo.psp_connected = TRUE")
+            where.extend(_STAFF_LISTED_MERCHANT_WHERE)
+            params["staff_approval_cutover"] = D09_STAFF_APPROVAL_CUTOVER_UTC
+        allowed = context.allowed_merchants
+        if allowed is not None:
+            if not allowed:
+                return {
+                    "status": "success",
+                    "scope": scope,
+                    "merchants": [],
+                    "pagination": {"total": 0, "limit": limit, "offset": offset, "has_more": False},
+                }
+            names = []
+            for i, mid in enumerate(allowed):
+                params[f"allowed_{i}"] = mid
+                names.append(f":allowed_{i}")
+            where.append(f"mo.merchant_id IN ({', '.join(names)})")
+
+        # Test/demo rigs. Fail-soft like the gateway lanes, but never fail open:
+        # if the demo-domain lookup breaks, the baked-in + env ids still apply.
+        try:
+            excluded = await get_excluded_merchant_ids(database)
+        except Exception:
+            logger.warning("list_merchants: test-merchant resolve failed; static ids only", exc_info=True)
+            excluded = static_test_merchant_ids()
+        if excluded:
+            ex_names = []
+            for i, mid in enumerate(sorted(excluded)):
+                params[f"excluded_{i}"] = mid
+                ex_names.append(f":excluded_{i}")
+            where.append(f"mo.merchant_id NOT IN ({', '.join(ex_names)})")
+
+        from_clause = """
+            FROM merchant_onboarding mo
+            LEFT JOIN (
+                SELECT merchant_id,
+                       COUNT(order_id) AS total_orders,
+                       SUM(CASE WHEN payment_status = 'paid' THEN total ELSE 0 END) AS total_gmv
+                FROM orders
+                WHERE agent_id = :agent_id
+                  AND (is_deleted IS NULL OR is_deleted = FALSE)
+                GROUP BY merchant_id
+            ) o ON o.merchant_id = mo.merchant_id
+            WHERE """ + "\n              AND ".join(where)
+
         query = """
-            SELECT DISTINCT
-                mo.merchant_id, 
-                mo.business_name, 
+            SELECT
+                mo.merchant_id,
+                mo.business_name,
                 mo.status,
                 mo.store_url,
                 mo.website,
                 mo.region,
                 mo.contact_email,
                 COALESCE(mo.psp_connected, CASE WHEN EXISTS (
-                    SELECT 1 FROM merchant_psps mp 
+                    SELECT 1 FROM merchant_psps mp
                     WHERE mp.merchant_id = mo.merchant_id AND mp.status = 'active'
                 ) THEN true ELSE false END) AS psp_connected,
                 COALESCE(mo.psp_type, (
-                    SELECT mp.provider FROM merchant_psps mp 
+                    SELECT mp.provider FROM merchant_psps mp
                     WHERE mp.merchant_id = mo.merchant_id AND mp.status = 'active'
                     ORDER BY mp.connected_at DESC LIMIT 1
                 )) AS psp_type,
                 mo.created_at,
-                COUNT(o.order_id) as total_orders,
-                SUM(CASE WHEN o.payment_status = 'paid' THEN o.total ELSE 0 END) as total_gmv
-            FROM merchant_onboarding mo
-            INNER JOIN orders o ON o.merchant_id = mo.merchant_id
-            WHERE mo.status = :status
-            AND mo.status != 'deleted'
-            AND o.agent_id = :agent_id
-            AND (o.is_deleted IS NULL OR o.is_deleted = FALSE)
-            GROUP BY mo.merchant_id, mo.business_name, mo.status, mo.store_url, 
-                     mo.website, mo.region, mo.contact_email, mo.psp_connected, 
-                     mo.psp_type, mo.created_at
-            ORDER BY total_orders DESC, mo.business_name
+                COALESCE(o.total_orders, 0) AS total_orders,
+                COALESCE(o.total_gmv, 0) AS total_gmv
+        """ + from_clause + """
+            ORDER BY COALESCE(o.total_orders, 0) DESC, mo.business_name, mo.merchant_id
             LIMIT :limit OFFSET :offset
         """
-        
-        merchants = await database.fetch_all(query, {
-            "status": db_status,
-            "agent_id": context.agent_id,
-            "limit": limit,
-            "offset": offset
-        })
-        
-        # Get total count (only merchants this agent has ordered from)
-        count_query = """
-            SELECT COUNT(DISTINCT mo.merchant_id) as total
-            FROM merchant_onboarding mo
-            INNER JOIN orders o ON o.merchant_id = mo.merchant_id
-            WHERE mo.status = :status
-            AND mo.status != 'deleted'
-            AND o.agent_id = :agent_id
-            AND (o.is_deleted IS NULL OR o.is_deleted = FALSE)
-        """
-        total_result = await database.fetch_one(count_query, {
-            "status": db_status,
-            "agent_id": context.agent_id
-        })
-        
+
+        merchants = await database.fetch_all(query, {**params, "limit": limit, "offset": offset})
+        total_result = await database.fetch_one(
+            "SELECT COUNT(*) AS total " + from_clause, params
+        )
+        total = int(total_result["total"]) if total_result and total_result["total"] else 0
+
+        def _created_at(value: Any) -> Optional[str]:
+            if not value:
+                return None
+            return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+        def _row(m: Any) -> Dict[str, Any]:
+            ordered = int(m["total_orders"] or 0) > 0
+            return {
+                "merchant_id": m["merchant_id"],
+                "business_name": m["business_name"],
+                "status": "active" if m["status"] == "approved" else m["status"],
+                "store_url": m["store_url"],
+                "website": m["website"],
+                "region": m["region"],
+                # Only where this agent has a trading relationship.
+                "contact_email": m["contact_email"] if ordered else None,
+                "psp_connected": bool(m["psp_connected"]),
+                "psp_type": m["psp_type"] if ordered else None,
+                "created_at": _created_at(m["created_at"]) if ordered else None,
+                "total_orders": int(m["total_orders"] or 0),
+                "total_gmv": float(m["total_gmv"]) if m["total_gmv"] else 0
+            }
+
         return {
             "status": "success",
-            "merchants": [
-                {
-                    "merchant_id": m["merchant_id"],
-                    "business_name": m["business_name"],
-                    "status": "active" if m["status"] == "approved" else m["status"],
-                    "store_url": m["store_url"],
-                    "website": m["website"],
-                    "region": m["region"],
-                    "contact_email": m["contact_email"],
-                    "psp_connected": m["psp_connected"],
-                    "psp_type": m["psp_type"],
-                    "created_at": m["created_at"].isoformat() if m["created_at"] else None,
-                    "total_orders": m["total_orders"],
-                    "total_gmv": float(m["total_gmv"]) if m["total_gmv"] else 0
-                }
-                for m in merchants
-            ],
+            "scope": scope,
+            "merchants": [_row(m) for m in merchants],
             "pagination": {
-                "total": total_result["total"] if total_result else 0,
+                "total": total,
                 "limit": limit,
                 "offset": offset,
-                "has_more": (total_result["total"] if total_result else 0) > offset + limit
+                "has_more": total > offset + limit
             }
         }
-    
+
     except Exception as e:
         logger.error(f"Failed to list merchants: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list merchants: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to list merchants")
+
+async def _list_protocol_merchants(*, context: AgentContext, market: Optional[str], limit: int, offset: int):
+    from services import agent_merchant_directory as directory
+
+    if market is not None:
+        market_key = market.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", market_key):
+            raise HTTPException(status_code=422, detail="market must be an ISO 3166-1 alpha-2 code")
+    else:
+        market_key = None
+    try:
+        rows = await directory.list_for_agent(
+            agent_id=str(context.agent_id), allowed_merchants=context.allowed_merchants, market=market_key
+        )
+    except directory.DirectoryUnavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="Merchant directory is being rebuilt; retry shortly",
+            headers={"Retry-After": "15"},
+        )
+    except Exception:
+        logger.error("Failed to list protocol merchants", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to list merchants")
+    total = len(rows)
+    return {
+        "status": "success",
+        "scope": "protocol",
+        "merchants": rows[offset:offset + limit],
+        "pagination": {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": total > offset + limit,
+        },
+    }
 
 # ============================================================================
 # PRODUCTS SEARCH
@@ -853,6 +976,10 @@ async def search_products(
     external_seed_strategy: str = Query(default="legacy"),
     fast_mode: bool = Query(default=False),
     market: Optional[str] = Query(default=None),
+    serving_market: Optional[str] = Query(
+        default=None,
+        description="The BUYER's market (ISO-2): decides the served currency; `market` stays the storage partition.",
+    ),
     context: AgentContext = Depends(get_agent_context)
 ):
     """
@@ -868,7 +995,10 @@ async def search_products(
         _expand_product_ref_aliases,
         _matches_catalog_surface,
         _normalize_catalog_surface,
+        SERVING_MARKET_REFUSAL_REASONS,
         agent_search_products,
+        direct_call_external_seed_only,
+        direct_call_payment_context_unread,
     )
 
     normalized_catalog_surface = _normalize_catalog_surface(catalog_surface)
@@ -978,6 +1108,13 @@ async def search_products(
                 params["in_stock"] = in_stock
 
             where_clause = " AND ".join(where_clauses)
+            # ADR-033 P4: this lane also answers when the filtered search above came back EMPTY, which is what
+            # the search returns for an excluded merchant; so it drops that merchant's rows itself, before the
+            # LIMIT ("" with SELLER_EXCLUSION off or nothing excluded: the statement is then what it was).
+            from services.seller_admission import exclusion_check as _sx
+
+            _sx_sql, _sx_binds = await _sx.connected_sql(surface="agent_sdk_legacy_search", alias="p")
+            params.update(_sx_binds)
 
             rows = await database.fetch_all(
                 f"""
@@ -991,7 +1128,7 @@ async def search_products(
                     m.business_name as merchant_name
                 FROM products_cache p
                 JOIN merchant_onboarding m ON p.merchant_id = m.merchant_id
-                WHERE {where_clause}
+                WHERE {where_clause}{_sx_sql}
                   AND m.status != 'deleted'
                   AND (p.cache_status IS NULL OR p.cache_status != 'expired')
                 ORDER BY p.cached_at DESC
@@ -999,6 +1136,7 @@ async def search_products(
                 """,
                 params,
             )
+            rows = await _sx.drop_excluded_cache_rows(rows or [], surface="agent_sdk_legacy_search")
 
             products: List[Dict[str, Any]] = []
             for row in rows or []:
@@ -1047,7 +1185,7 @@ async def search_products(
             )
             return {
                 "status": "success",
-                "products": page_items,
+                "products": serve_search_products(page_items),
                 "pagination": {
                     "total": total,
                     "limit": limit,
@@ -1181,10 +1319,18 @@ async def search_products(
                 limit=limit,
                 offset=offset,
                 allow_external_seed=allow_external_seed,
+                external_seed_only=direct_call_external_seed_only(
+                    caller="sdk_products_search", background_tasks=background_tasks, context=context,
+                    merchant_id=merchant_id, merchant_ids=merchant_ids, search_all_merchants=search_all_merchants,
+                ),
                 allow_stale_cache=allow_stale_cache,
                 external_seed_strategy=external_seed_strategy,
                 fast_mode=fast_mode,
                 market=market,
+                serving_market=serving_market,
+                # This route reads no payment context; until AGENT_SEARCH_DIRECT_CALL_PAYMENT_CONTEXT is on, the
+                # search answers as it always did for it (every offer with a requirement rejected, `actual` None).
+                payment_context_unread=direct_call_payment_context_unread(),
                 context=context,
             ),
             delegate_timeout_s,
@@ -1208,7 +1354,11 @@ async def search_products(
 
     if merchant_id and isinstance(result, dict):
         current_products = result.get("products")
-        if isinstance(current_products, list) and not current_products:
+        # A page refused for its serving market is the answer, not a miss: the legacy lane has no market or
+        # currency filter and would serve the refused market a page in another market's currency.
+        delegate_metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+        refused_for_market = delegate_metadata.get("reason_code") in SERVING_MARKET_REFUSAL_REASONS
+        if isinstance(current_products, list) and not current_products and not refused_for_market:
             result = await _legacy_scoped_search_fallback()
 
     if isinstance(result, dict):
@@ -1231,6 +1381,7 @@ async def search_products(
                 record_decision_candidates,
                 record_decision_event,
                 record_exposure_events,
+                resolve_card_identities,
             )
             from services.protocols import DEFAULT_PROTOCOL
 
@@ -1239,7 +1390,9 @@ async def search_products(
             for idx, product in enumerate(raw_products):
                 rows.append(
                     {
-                        "content_key": product.get("content_key") or product.get("product_key"),
+                        # content_key only; resolve_card_identities maps a product_key in the background.
+                        "content_key": product.get("content_key"),
+                        "product_key": product.get("product_key"),
                         "catalog_offer_id": product.get("catalog_offer_id") or product.get("offer_id"),
                         "position": idx,
                         "eligibility_flags": {
@@ -1270,6 +1423,7 @@ async def search_products(
                             "offset": offset,
                         },
                     )
+                    await resolve_card_identities(rows)
                     await record_decision_candidates(decision_id, rows)
                     await record_exposure_events(decision_id, rows)
                 except Exception:
@@ -1323,6 +1477,9 @@ async def search_products_beauty(
         allow_stale_cache=allow_stale_cache,
         external_seed_strategy=external_seed_strategy,
         fast_mode=fast_mode,
+        # Called as a plain function: passed explicitly, never left as FastAPI's Query default object.
+        market=None,
+        serving_market=None,
         context=context,
     )
 

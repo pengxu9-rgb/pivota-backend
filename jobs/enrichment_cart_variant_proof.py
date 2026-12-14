@@ -194,7 +194,7 @@ from db.enrichment_cart_variant_proofs import OUTCOME_OK, PROOF_SOURCES, TABLE  
 from db.reap_agentic_ledger import amount_minor_or_none  # noqa: E402
 # The map the purchase lane prices with. One map, so the proof's currency and the lane's agree.
 from routes.agent_commerce_reap import _MARKET_CURRENCY  # noqa: E402
-from services import crawl_politeness, shopify_edge_pacer  # noqa: E402
+from services import crawl_identity, crawl_politeness, shopify_edge_pacer  # noqa: E402
 from services.curated_brand_feed import _same_storefront_host  # noqa: E402
 from services.reap_enrichment_cart_proof import (  # noqa: E402
     ENRICHMENT_SOURCE_SYSTEM,
@@ -255,7 +255,7 @@ SKIP_LISTING_INCOMPLETE = "skip_listing_incomplete"
 SKIP_TRANSIENT = "skip_transient"  # suffixed with the fetch outcome in the report
 
 # ── pacing ──────────────────────────────────────────────────────────────────────────────────────
-USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or crawl_identity.DECLARED_USER_AGENT
 MIN_REQUEST_GAP_FLOOR_S = 1.5
 REQUEST_TIMEOUT_S = 20.0
 MAX_REDIRECTS = 5
@@ -688,7 +688,7 @@ async def fetch_json(client: Any, url: str, *, requested_host: str, pacer: Pacer
         # host still shares its backoff, because every answer is noted for both (below).
         await pacer.wait()
         try:
-            await crawl_politeness.before_request(polite_urls[0], user_agent=USER_AGENT,
+            await crawl_politeness.before_request(polite_urls[0], user_agent=crawl_identity.robots_user_agent(USER_AGENT),
                                                   max_wait=max_polite_wait_s())
         except crawl_politeness.RobotsDisallowed:
             return Fetched(outcome="robots_disallowed")

@@ -3,12 +3,15 @@ Agent 专用 API 路由
 为 AI Agent 提供优化的电商接口
 """
 
+from services.synthetic_call import is_synthetic_call
 from services.seed_variant_options import normalize_seed_variant_options
 from services import agent_search_gateway_proxy
 from config.settings import settings as _app_settings
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, Header, Response, Request
+from fastapi import params as fastapi_params
 from fastapi.responses import JSONResponse
+from services.test_merchant_policy import get_excluded_merchant_ids
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any, Awaitable, Callable
 from decimal import Decimal
@@ -18,6 +21,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import random
 import os
 import re
 import time
@@ -31,9 +35,11 @@ from mvp.idempotency import PostgresIdempotencyStore
 from db.database import database
 from db.merchant_onboarding import get_merchant_onboarding
 from db.orders import (
+    OrderQuoteClaimUnavailable,
     find_replayable_order_for_create,
     get_order,
     get_orders_by_merchant,
+    read_quote_claim_holder,
     update_order,
     update_payment_info,
 )
@@ -41,12 +47,25 @@ from routes.refund_api import process_refund
 from routes.order_routes import cancel_order as admin_cancel_order
 from routes.fulfillment_api import track_order_fulfillment
 import routes.order_routes as order_routes_module
-from routes.agent_auth import AgentContext, get_agent_context, log_agent_request
+from routes.agent_auth import (
+    AgentContext,
+    ensure_checkout_token_order_access,
+    get_agent_context,
+    has_no_merchant_scope,
+    log_agent_request,
+)
+from routes.agent_order_owner_check import (
+    MODE_OFF as ORDER_OWNER_CHECK_OFF,
+    ROUTE_PAYMENT_CONFIRM,
+    ROUTE_PAYMENT_OFFER_EVIDENCE,
+    check_order_owner,
+    order_owner_check_mode,
+)
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from utils.logger import logger
 from utils.agent_search_intent import infer_query_overrides
 from services.product_query_service import get_products_hybrid
-from services.quote_service import QuoteError
+from services.quote_service import QuoteError, require_quote_for_caller
 from services.commerce_execution_policy import (
     COMMERCE_PATH_PIVOTA_DIRECT_QUOTE_FIRST,
     SURFACE_PUBLIC_AGENT_PURCHASE,
@@ -68,9 +87,11 @@ from services.external_seed_stock import (
     seed_stock_fields,
     seed_variant_stock_fields,
 )
+from services.seller_admission import exclusion_check as _seller_exclusion
 from services.external_seed_search import (
     EXTERNAL_SEED_SERVING_SELECT_LIST as _EXTERNAL_SEED_SERVING_SELECT_LIST,
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
+    seed_exclusion_clause as _seed_exclusion_clause,
     dedupe_external_seed_rows,
     fetch_external_seed_rows,
 )
@@ -79,6 +100,7 @@ from services.external_referral_readiness import (
     should_block_external_referral_runtime,
 )
 from services.offer_buyability import expected_currency_for_market
+from utils.market_code import iso2_market
 from services.agent_ranking_service import (
     AgentRankingFeatures,
     get_agent_ranking_config,
@@ -103,11 +125,17 @@ from services.merchant_psp_config_service import (
 from services.payment_offer_evidence_service import (
     emit_payment_offer_analytics_event,
     enrich_product_cards_with_payment_offers,
+    UNREAD_PAYMENT_CONTEXT,
     payment_context_from_mapping,
     redact_payment_method_evidence,
     stable_payment_offer_hash,
 )
 from services.refund_observability import build_order_refund_tracking_payload
+from services.seed_data_egress_projection import (
+    replace_lone_surrogates,
+    serve_detail_product,
+    serve_search_products,
+)
 from services.order_confirmation_email_service import order_confirmation_email_enabled
 from db.agent_product_events import log_product_events
 from config.feature_flags import ENABLE_QUOTE_FIRST_ORDER_CREATE
@@ -121,7 +149,14 @@ import uuid
 from db.merchant_order_sync_jobs import enqueue_merchant_order_create
 
 from routes.reviews_invitation_issuer import mint_invitations_from_paid_order
-from utils.transient_errors import db_busy_http_exception, is_asyncpg_busy_error
+from utils.transient_errors import (
+    ORDER_QUOTE_GUARD_UNAVAILABLE,
+    ORDER_REPLAY_LOOKUP_UNAVAILABLE,
+    commerce_path_unknown_http_exception_fields,
+    db_busy_http_exception,
+    is_asyncpg_busy_error,
+    order_existence_unknown_http_exception_fields,
+)
 
 
 router = APIRouter(prefix="/agent/v1", tags=["agent-api"])
@@ -265,6 +300,17 @@ def _set_request_taxonomy_state(request: Optional[Request], taxonomy: Optional[D
         request.state.traffic_taxonomy = dict(taxonomy)
     except Exception:
         return
+
+
+def _is_stamped_test_order_create(merchant_id: Optional[str]) -> bool:
+    """O-07: whether a just-created order is test traffic that create_order stamped (the rig
+    merchant / probe legs of services.test_traffic; the canary does not create through this
+    route). False whenever TEST_TRAFFIC_STAMP_ENABLED is off, so counting is then unchanged."""
+    from services import test_traffic
+
+    if not test_traffic.stamp_enabled():
+        return False
+    return test_traffic.is_test_traffic(merchant_ids=[merchant_id])
 
 
 def _enqueue_agent_create_order_background_task(
@@ -492,30 +538,133 @@ async def _build_agent_order_create_response_from_order(order: Dict[str, Any]) -
     return response
 
 
+def _order_create_replay_owner(context: Any) -> Dict[str, Optional[str]]:
+    """Who an order-create replay belongs to: the calling agent, and a checkout token's session.
+
+    Every REST partner reaches the same merchants, and the idempotency key is the caller's own
+    string, so replay (both the response cache and the order lookup) is scoped to the calling
+    agent. A checkout token is narrowed further to its own intent: the hosted page must not replay
+    an order its agent created elsewhere.
+    """
+    agent_id = str(getattr(context, "agent_id", None) or "").strip() or None
+    intent_id = None
+    token_payload = getattr(context, "checkout_token_payload", None)
+    if isinstance(token_payload, dict):
+        intent_id = str(token_payload.get("intent_id") or "").strip() or None
+    return {"agent_id": agent_id, "intent_id": intent_id}
+
+
+def _order_create_idempotency_cache_key(
+    idempotency_key: Optional[str],
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
+) -> Optional[str]:
+    """The idempotency-store key for an order create, namespaced by its owner (None = no caching)."""
+    key = str(idempotency_key or "").strip()
+    agent = str(agent_id or "").strip()
+    if not key or not agent:
+        return None
+    intent = str(intent_id or "").strip()
+    if intent:
+        return f"agent:{agent}:intent:{intent}:{key}"
+    return f"agent:{agent}:{key}"
+
+
+async def _get_cached_agent_order_create_response(
+    idempotency_key: Optional[str],
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
+) -> Any:
+    """The cached order-create response for this owner's key, or None.
+
+    Entries are stored under the owner-namespaced key. Entries written before that (under the bare
+    key, kept for the idempotency TTL) are still replayed, byte for byte, but only when the order
+    they name is this caller's: its `agent_id`, and for a checkout token its intent. Anything else is
+    a miss, so another agent's entry never answers. The legacy read can go once the TTL has passed.
+    """
+    cache_key = _order_create_idempotency_cache_key(
+        idempotency_key,
+        agent_id=agent_id,
+        intent_id=intent_id,
+    )
+    if not cache_key:
+        return None
+    record = await _AGENT_ORDER_IDEMPOTENCY_STORE.get(scope="order_create", key=cache_key)
+    if record is not None:
+        return record
+    legacy_key = str(idempotency_key or "").strip()
+    legacy = await _AGENT_ORDER_IDEMPOTENCY_STORE.get(scope="order_create", key=legacy_key)
+    legacy_value = getattr(legacy, "value", None)
+    if not isinstance(legacy_value, dict):
+        return None
+    legacy_order_id = str(legacy_value.get("order_id") or "").strip()
+    if not legacy_order_id:
+        return None
+    order = await get_order(legacy_order_id)
+    if not isinstance(order, dict) or str(order.get("agent_id") or "").strip() != str(agent_id or "").strip():
+        return None
+    if intent_id:
+        order_metadata = _coerce_json_object(order.get("metadata"))
+        if str(order_metadata.get("intent_id") or "").strip() != str(intent_id).strip():
+            return None
+    return legacy
+
+
 async def _cache_agent_order_create_response_best_effort(
     idempotency_key: Optional[str],
     response: Dict[str, Any],
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
 ) -> None:
-    if not idempotency_key:
+    cache_key = _order_create_idempotency_cache_key(
+        idempotency_key,
+        agent_id=agent_id,
+        intent_id=intent_id,
+    )
+    if not cache_key:
         return
     try:
-        await _AGENT_ORDER_IDEMPOTENCY_STORE.put(scope="order_create", key=idempotency_key, value=response)
+        await _AGENT_ORDER_IDEMPOTENCY_STORE.put(scope="order_create", key=cache_key, value=response)
     except Exception:
         pass
 
 
+class OrderCreateReplayUnavailable(HTTPException):
+    """The replay lookup could not be read, so it is not known whether this order already exists.
+
+    Three outcomes of the lookup, never two: an order (replay it), no order (None: create), and
+    this one. An unreadable lookup is not "no order": treated as one, a resend under the database
+    pressure that failed the first attempt wrote a second order for the same quote. It is a
+    retriable 503 and an HTTPException, so wherever it is raised in order create the answer is the
+    refusal and nothing after it runs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(**order_existence_unknown_http_exception_fields(ORDER_REPLAY_LOOKUP_UNAVAILABLE))
+
+
 async def _load_replayable_agent_order_create_response(
     order_request: CreateOrderRequest,
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
+    """The caller's existing order for this create as a response, or None when a lookup that
+    SUCCEEDED found none. Raises OrderCreateReplayUnavailable when the lookup failed."""
     replay_perf_order = getattr(order_request, "order_id", None)
     try:
         _t = time.perf_counter()
         existing_order = await find_replayable_order_for_create(
             merchant_id=order_request.merchant_id,
+            agent_id=agent_id,
             idempotency_key=getattr(order_request, "idempotency_key", None),
             quote_id=getattr(order_request, "quote_id", None),
             agent_session_id=getattr(order_request, "agent_session_id", None),
             preferred_psp=getattr(order_request, "preferred_psp", None),
+            intent_id=intent_id,
         )
         logger.info(
             "[AgentAPI][PERF] step=_load_replayable.find_replayable_order_for_create "
@@ -532,7 +681,12 @@ async def _load_replayable_agent_order_create_response(
             replay_perf_order,
             type(exc).__name__,
         )
-        return None
+        logger.warning(
+            "[agent_orders_create] replay lookup failed (%s); refusing the create with a "
+            "retriable 503 instead of treating it as no existing order",
+            type(exc).__name__,
+        )
+        raise OrderCreateReplayUnavailable() from exc
     if not existing_order:
         return None
     _t = time.perf_counter()
@@ -571,17 +725,36 @@ ORDER_CREATE_BUSY_REPLAY_MAX_DELAY_SECONDS = max(
 async def _load_replayable_agent_order_create_response_with_backoff(
     order_request: CreateOrderRequest,
     *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
     attempts: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Poll for an already-persisted order after transient asyncpg busy failures."""
+    """Poll for an already-persisted order after transient asyncpg busy failures.
+
+    Returns the order's response, or None only when the LAST poll read the table and found no
+    order. A failed poll is retried like an empty one, but if the last poll failed the answer is
+    not "no order": OrderCreateReplayUnavailable is raised, so a caller can never re-create on it.
+    """
     total_attempts = max(1, attempts or ORDER_CREATE_BUSY_REPLAY_ATTEMPTS)
     delay = ORDER_CREATE_BUSY_REPLAY_INITIAL_DELAY_SECONDS
+    last_poll_failure: Optional[OrderCreateReplayUnavailable] = None
     for attempt in range(total_attempts):
-        replay_response = await _load_replayable_agent_order_create_response(order_request)
+        try:
+            replay_response = await _load_replayable_agent_order_create_response(
+                order_request,
+                agent_id=agent_id,
+                intent_id=intent_id,
+            )
+            last_poll_failure = None
+        except OrderCreateReplayUnavailable as unavailable:
+            replay_response = None
+            last_poll_failure = unavailable
         if replay_response:
             await _cache_agent_order_create_response_best_effort(
                 getattr(order_request, "idempotency_key", None),
                 replay_response,
+                agent_id=agent_id,
+                intent_id=intent_id,
             )
             return replay_response
         if attempt >= total_attempts - 1:
@@ -592,7 +765,125 @@ async def _load_replayable_agent_order_create_response_with_backoff(
             pass
         if delay > 0:
             delay = min(ORDER_CREATE_BUSY_REPLAY_MAX_DELAY_SECONDS, delay * 2)
+    if last_poll_failure is not None:
+        raise last_poll_failure
     return None
+
+
+#: Set on the caller's context once an order create's governance ran, so it runs once per create
+#: when a route validates before calling agent_create_order (its rate counts requests).
+ORDER_CREATE_GOVERNANCE_VALIDATED = "order_create_governance_validated"
+
+
+async def validate_order_create_governance(context: Any) -> None:
+    """An agent order create's governance: the agent's status (`blocked` or `suspended`: 403) and
+    its request rate (429). Neither answer is a listed refusal. It runs before anything of the
+    create is answered, an order the quote already holds included."""
+    from services.agent_governance import agent_governance
+
+    await validate_request_compat(agent_governance, context.agent_id, fail_closed=True)
+    try:
+        setattr(context, ORDER_CREATE_GOVERNANCE_VALIDATED, True)
+    except Exception:  # noqa: BLE001 - a context that takes no attribute is validated again below
+        pass
+
+
+async def answer_for_a_quote_that_holds_its_order(
+    holder: Any,
+    order_request: Any,
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """What a create answers when its quote already holds an order (`holder`, the result of
+    `read_quote_claim_holder`, or the exception it raised). None when there is no holder.
+
+    The order is answered only inside this caller's ordinary replay scope (its agent, a checkout
+    token's intent, the provider choice): `_replay_order_that_holds_quote`. Outside it the answer is
+    409 QUOTE_CONSUMED (OrderForQuoteExists), never a refusal that says nothing was ordered. A read
+    that failed is the retriable 503 ORDER_QUOTE_GUARD_UNAVAILABLE.
+    """
+    if isinstance(holder, OrderQuoteClaimUnavailable):
+        raise HTTPException(**order_existence_unknown_http_exception_fields(ORDER_QUOTE_GUARD_UNAVAILABLE)) from holder
+    if isinstance(holder, BaseException):
+        raise holder
+    if not holder:
+        return None
+    replay_response = await _replay_order_that_holds_quote(
+        order_request, str(holder), agent_id=agent_id, intent_id=intent_id
+    )
+    if replay_response:
+        return replay_response
+    raise order_routes_module.OrderForQuoteExists(str(holder))
+
+
+async def answer_for_a_create_whose_quote_holds_its_order(
+    context: Any,
+    *,
+    merchant_id: str,
+    quote_id: Optional[str],
+    idempotency_key: Optional[str],
+    preferred_psp: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """For a route that validates a create before it reaches agent_create_order (POST
+    /agent/v2/orders): read the quote's claim for this caller and answer it as
+    `answer_for_a_quote_that_holds_its_order` does, with the replay key agent_create_order uses."""
+    try:
+        holder: Any = await read_quote_claim_holder(agent_id=getattr(context, "agent_id", None), quote_id=quote_id)
+    except Exception as exc:  # noqa: BLE001 - answered by the function below
+        holder = exc
+    replay_request = SimpleNamespace(
+        merchant_id=merchant_id,
+        quote_id=quote_id,
+        idempotency_key=idempotency_key
+        or (
+            _default_order_create_idempotency_key(merchant_id=merchant_id, quote_id=quote_id, preferred_psp=preferred_psp)
+            if quote_id
+            else None
+        ),
+        agent_session_id=None,
+        preferred_psp=preferred_psp,
+    )
+    return await answer_for_a_quote_that_holds_its_order(holder, replay_request, **_order_create_replay_owner(context))
+
+
+async def _replay_order_that_holds_quote(
+    order_request: CreateOrderRequest,
+    claimed_order_id: str,
+    *,
+    agent_id: Optional[str],
+    intent_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """The database guard refused a create because the quote already has its order
+    (`claimed_order_id`). Answer with that order when the ordinary replay lookup, with its
+    ordinary scope (this agent, this merchant, the token's intent, the provider choice), finds
+    exactly that order; otherwise None and the caller's refusal stands.
+
+    The session id is left out of the lookup: by this point it may be the per-second default,
+    which another of the agent's orders can share, and only the quote's own order may answer.
+    A failed lookup raises OrderCreateReplayUnavailable like every other.
+    """
+    try:
+        lookup_request = order_request.model_copy(update={"agent_session_id": None})
+    except Exception:
+        lookup_request = SimpleNamespace(**vars(order_request))
+        lookup_request.agent_session_id = None
+    replay_response = await _load_replayable_agent_order_create_response(
+        lookup_request,
+        agent_id=agent_id,
+        intent_id=intent_id,
+    )
+    if not isinstance(replay_response, dict):
+        return None
+    if str(replay_response.get("order_id") or "").strip() != str(claimed_order_id or "").strip():
+        return None
+    await _cache_agent_order_create_response_best_effort(
+        getattr(order_request, "idempotency_key", None),
+        replay_response,
+        agent_id=agent_id,
+        intent_id=intent_id,
+    )
+    return replay_response
 FIND_PRODUCTS_MULTI_SEED_BUDGET_MS = max(
     0,
     min(
@@ -2842,11 +3133,17 @@ def _build_external_seed_cache_key(
     limit: int,
     page_offset: int = 0,
     request_market_named: bool = True,
+    serving_market: Optional[str] = None,
 ) -> str:
     """`request_market_named=False` (the request named no market) appends ONE extra component
     after the integer offset bucket. A key built for a named market always ENDS in that integer,
     so no market value — however spelled — can produce the unnamed key; and a named request's key
-    is byte-identical to the key this function built before the flag existed."""
+    is byte-identical to the key this function built before the flag existed.
+
+    `serving_market` (the buyer's market, distinct from the `market` PARTITION -- see
+    `agent_search_products`) appends its own LAST component only when named: a page served for
+    an SG buyer out of the US partition must never share an entry with the US buyer's page, and a
+    request naming no serving market builds exactly the key it always did."""
     normalized_query = _normalize_external_seed_cache_query(query)
     normalized_market = str(market or DEFAULT_EXTERNAL_SEED_MARKET).strip().upper() or DEFAULT_EXTERNAL_SEED_MARKET
     normalized_strategy = str(strategy or "legacy").strip().lower() or "legacy"
@@ -2870,7 +3167,9 @@ def _build_external_seed_cache_key(
         f"{normalized_surface}|{normalized_semantic_class}|{expansion_hash}|{required_terms_hash}|"
         f"{prune_token}|{limit_bucket}|{offset_bucket}"
     )
-    return key if request_market_named else f"{key}|market_unnamed"
+    key = key if request_market_named else f"{key}|market_unnamed"
+    normalized_serving = str(serving_market or "").strip().upper()
+    return f"{key}|serving:{normalized_serving}" if normalized_serving else key
 
 
 def _get_cached_external_seed_products(cache_key: str) -> Optional[List[Dict[str, Any]]]:
@@ -2890,6 +3189,10 @@ def _get_cached_external_seed_products(cache_key: str) -> Optional[List[Dict[str
 
 
 def _put_cached_external_seed_products(cache_key: str, products: List[Dict[str, Any]]) -> None:
+    # Our own eval traffic reads this cache but never writes it (services/synthetic_call.py): its products
+    # carry /r links stamped synthetic, whose clicks a real buyer served from here would lose.
+    if is_synthetic_call():
+        return
     ttl_seconds = AGENT_EXTERNAL_SEED_CACHE_HIT_TTL_SECONDS if products else AGENT_EXTERNAL_SEED_CACHE_EMPTY_TTL_SECONDS
     _EXTERNAL_SEED_SEARCH_CACHE[cache_key] = {
         "products": [dict(item) if isinstance(item, dict) else item for item in (products or [])],
@@ -2945,7 +3248,11 @@ def _schedule_external_seed_cache_refresh(
     brand_prefer_terms: Optional[List[str]],
     brand_query_detected: bool,
     request_market: Optional[str] = None,
+    serving_market: Optional[str] = None,
 ) -> bool:
+    if is_synthetic_call():
+        # A refresh scheduled here would run synthetic (and hold the in-flight slot a real one needs).
+        return False
     existing = _EXTERNAL_SEED_SEARCH_CACHE_INFLIGHT.get(cache_key)
     if existing is not None and not existing.done():
         return False
@@ -2971,6 +3278,7 @@ def _schedule_external_seed_cache_refresh(
                 brand_query_detected=brand_query_detected,
                 metrics_out=refresh_metrics,
                 request_market=request_market,
+                serving_market=serving_market,
             )
             if _should_cache_external_seed_result(products=refreshed or [], metrics=refresh_metrics):
                 _put_cached_external_seed_products(cache_key, refreshed or [])
@@ -3003,8 +3311,15 @@ async def _load_external_seed_products_with_cache(
     brand_prefer_terms: Optional[List[str]] = None,
     brand_query_detected: bool = False,
     metrics_out: Optional[Dict[str, Any]] = None,
+    serving_market: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     normalized_market = str(market or DEFAULT_EXTERNAL_SEED_MARKET).strip().upper() or DEFAULT_EXTERNAL_SEED_MARKET
+    # `serving_market` NEVER becomes `request_market`. The minted `/r` token's market is the seed
+    # ROW's (US for every SGD seed), and `request_market_observed` would stamp it observed from a
+    # request that named only a serving market -- a token saying "US, observed" for an SG buyer,
+    # which the warm lane then forwards to the purchasability gate. A wrong observed market is
+    # strictly worse than none (services/outbound_links_service, MARKET PROVENANCE), so a
+    # serving-market-only request keeps its tokens UNOBSERVED, exactly like a market-less one.
     metrics = metrics_out if isinstance(metrics_out, dict) else {}
     metrics.setdefault("executed", False)
     metrics.setdefault("skip_reason", "not_attempted")
@@ -3052,6 +3367,7 @@ async def _load_external_seed_products_with_cache(
             brand_query_detected=brand_query_detected,
             metrics_out=metrics,
             request_market=market,
+            serving_market=serving_market,
         )
 
     is_first_screen = int(page_offset or 0) == 0
@@ -3076,6 +3392,7 @@ async def _load_external_seed_products_with_cache(
             brand_query_detected=brand_query_detected,
             metrics_out=metrics,
             request_market=market,
+            serving_market=serving_market,
         )
 
     cache_scope = (
@@ -3095,6 +3412,7 @@ async def _load_external_seed_products_with_cache(
         query=query,
         market=normalized_market,
         request_market_named=request_market_observed(market),
+        serving_market=serving_market,
         strategy=normalized_seed_strategy,
         surface=normalized_catalog_surface,
         scope=cache_scope,
@@ -3173,6 +3491,7 @@ async def _load_external_seed_products_with_cache(
                     brand_prefer_terms=normalized_brand_prefer_terms,
                     brand_query_detected=brand_query_detected,
                     request_market=market,
+                    serving_market=serving_market,
                 )
             )
         return cached_products[:limit]
@@ -3196,6 +3515,7 @@ async def _load_external_seed_products_with_cache(
         brand_query_detected=brand_query_detected,
         metrics_out=metrics,
         request_market=market,
+        serving_market=serving_market,
     )
     metrics["executed"] = True
     if sync_rows:
@@ -3227,6 +3547,7 @@ async def _load_external_seed_products_with_cache(
             brand_prefer_terms=normalized_brand_prefer_terms,
             brand_query_detected=brand_query_detected,
             request_market=market,
+            serving_market=serving_market,
         )
     return sync_rows[:limit]
 
@@ -3401,7 +3722,9 @@ async def _search_products_fast_mode(
     if not AGENT_SEARCH_FAST_MODE_SKIP_MERCHANT_JOIN:
         where_clauses.extend(
             [
-                "mo.status NOT IN ('deleted', 'rejected')",
+                # Approved, not merely "not rejected": a merchant pending staff
+                # review that connected a PSP is not transactable (D-09).
+                "mo.status = 'approved'",
                 "mo.psp_connected = true",
             ]
         )
@@ -3434,6 +3757,9 @@ async def _search_products_fast_mode(
             )
         where_clauses.append("(" + " OR ".join(cache_where_parts) + ")")
 
+    # ADR-033 P4: an excluded connected merchant's rows, dropped before the LIMIT ("" with nothing excluded).
+    _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_fast_mode", alias="pc")
+    params.update(_sx_binds)
     if AGENT_SEARCH_FAST_MODE_SKIP_MERCHANT_JOIN:
         rows = await database.fetch_all(
             f"""
@@ -3443,7 +3769,7 @@ async def _search_products_fast_mode(
                    pc.cached_at,
                    pc.expires_at
             FROM products_cache pc
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -3461,7 +3787,7 @@ async def _search_products_fast_mode(
             FROM products_cache pc
             JOIN merchant_onboarding mo
               ON mo.merchant_id = pc.merchant_id
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -3474,6 +3800,8 @@ async def _search_products_fast_mode(
     stale_cache_used = False
     seen_keys = set()
 
+    # ADR-033 P4: an excluded connected merchant's rows (the same rows, untouched, with SELLER_EXCLUSION off).
+    rows = await _seller_exclusion.drop_excluded_cache_rows(rows or [], surface="agent_search_fast_mode")
     for row in rows or []:
         row_data = _row_as_dict(row)
         if not row_data:
@@ -3687,7 +4015,14 @@ async def _build_external_seed_product(
     market = str(seed_row.get("market") or DEFAULT_EXTERNAL_SEED_MARKET).strip().upper() or DEFAULT_EXTERNAL_SEED_MARKET
     tool = str(seed_row.get("tool") or "*").strip() or "*"
     seed_data = _ensure_json_obj(seed_row.get("seed_data"))
-    snapshot = _ensure_json_obj(seed_data.get("snapshot"))
+    _raw_snapshot = seed_data.get("snapshot")
+    snapshot = _ensure_json_obj(_raw_snapshot)
+    if isinstance(_raw_snapshot, str):
+        # A snapshot stored as JSON TEXT can hold an escaped lone surrogate (a split emoji), and parsing
+        # yields a raw one. Every field copied from it below -- the URLs and the id included, which go
+        # into the UTF-8 redirect token before any response boundary -- must be encodable, or the token
+        # raises and the product is silently dropped.
+        snapshot = replace_lone_surrogates(snapshot)
     canonical_url = (
         str(seed_row.get("canonical_url") or "").strip()
         or str(snapshot.get("canonical_url") or "").strip()
@@ -3865,6 +4200,7 @@ async def _build_external_seed_product(
         _redirect_ctx["seller_ref"] = _seller_ref
     if _seed_kind:
         _redirect_ctx["seed_kind"] = _seed_kind
+    _redirect_ctx.update(_seller_exclusion.seed_token_ctx({**seed_row, "seed_data": seed_data}))  # ADR-033 P4
 
     token = make_redirect_token(
         {
@@ -4058,13 +4394,17 @@ async def _load_external_seed_products_for_search(
     brand_query_detected: bool = False,
     metrics_out: Optional[Dict[str, Any]] = None,
     request_market: Optional[str] = None,
+    serving_market: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Load employee-managed external products (unattached external seeds) and surface as first-class products.
 
     `market` selects the seed partition (and is defaulted to DEFAULT_EXTERNAL_SEED_MARKET for
     serving); `request_market` is the RAW market the buyer's request named, if any, and is the
-    only thing the minted `/r` token may stamp as observed.
+    only thing the minted `/r` token may stamp as observed. `serving_market` is the market the
+    BUYER is served in: it decides the currency every seed row must be priced in
+    (fetch_external_seed_rows), while the partition read stays `market`. Absent, every fetch
+    behaves exactly as before (the partition's own currency).
     """
     metrics = metrics_out if isinstance(metrics_out, dict) else None
     if metrics is not None:
@@ -4130,6 +4470,7 @@ async def _load_external_seed_products_for_search(
     stage_a_result = await fetch_external_seed_rows(
         database=database,
         market=normalized_market,
+        serving_market=serving_market,
         query=query,
         limit=limit,
         offset=max(0, int(page_offset or 0)),
@@ -4168,6 +4509,7 @@ async def _load_external_seed_products_for_search(
         lean_rescue_result = await fetch_external_seed_rows(
             database=database,
             market=normalized_market,
+            serving_market=serving_market,
             query=query,
             limit=limit,
             offset=max(0, int(page_offset or 0)),
@@ -4220,6 +4562,7 @@ async def _load_external_seed_products_for_search(
         stage_b_result = await fetch_external_seed_rows(
             database=database,
             market=normalized_market,
+            serving_market=serving_market,
             query=stage_b_query,
             limit=stage_b_limit,
             offset=0,
@@ -4306,6 +4649,7 @@ async def _load_external_seed_products_for_search(
         broad_fetch_result = await fetch_external_seed_rows(
             database=database,
             market=normalized_market,
+            serving_market=serving_market,
             query=query,
             limit=broad_limit,
             offset=0,
@@ -4480,7 +4824,7 @@ async def _load_external_seed_product_by_product_id(*, req: Request, product_id:
                 OR id = :pid
                 OR seed_data->>'external_product_id' = :pid
               )
-              {_seed_quarantine_clause()}
+              {_seed_quarantine_clause()}{_seed_exclusion_clause()}
             ORDER BY updated_at DESC, created_at DESC
             LIMIT 1
             """,
@@ -4509,7 +4853,7 @@ async def _load_external_seed_product_by_product_id(*, req: Request, product_id:
                     WHERE status = 'active'
                       AND attached_product_key IS NULL
                       AND (external_product_id = :pid OR id = :pid)
-                      {_seed_quarantine_clause()}
+                      {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                     ORDER BY updated_at DESC, created_at DESC
                     LIMIT 1
                     """,
@@ -4670,6 +5014,20 @@ async def verify_merchant_active(merchant_id: str) -> Dict[str, Any]:
     
     return merchant
 
+async def _refuse_excluded_merchant(merchant_id: Optional[str], *, surface: str, items: Any = None) -> None:
+    """ADR-033 P4 (S6 "Exclusion, at use"): checkout creation refuses a connected merchant a person excluded,
+    by its covered merchant id or its store domain (for every brand, or for an item's brand): HTTPException 409 {"error": "seller_excluded", "message": ...},
+    or 503 {"error": "seller_check_unavailable", ...} when the check cannot be read and no snapshot can decide
+    (fail closed). A no-op with SELLER_EXCLUSION off."""
+    try:
+        await _seller_exclusion.require_seller_not_excluded(
+            merchant_id=merchant_id or None, surface=surface,
+            brands=_seller_exclusion.connected_item_brands(merchant_id, items),
+        )
+    except _seller_exclusion.SellerRefused as exc:
+        raise _seller_exclusion.http_exception(exc) from None
+
+
 async def load_cached_product_data_for_merchant(merchant_id: str) -> List[Dict[str, Any]]:
     """
     Load cached StandardProduct dicts for a merchant across all active stores.
@@ -4692,6 +5050,11 @@ async def load_cached_product_data_for_merchant(merchant_id: str) -> List[Dict[s
             logger.error(f"Failed to load cached products for merchant={merchant_id} platform={platform}: {e}")
             continue
 
+    # ADR-033 P4: an excluded connected merchant's cached products are not loaded (the same list, untouched, with
+    # SELLER_EXCLUSION off).
+    rows = await _seller_exclusion.drop_excluded_cache_rows(
+        rows, surface="load_cached_product_data_for_merchant", merchant_id=merchant_id,
+    )
     products: List[Dict[str, Any]] = []
     for row in rows:
         data = (row or {}).get("product_data")
@@ -4869,10 +5232,11 @@ async def agent_create_acp_checkout_session(
         raise HTTPException(status_code=400, detail="merchant_id is required")
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
-
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="items[] is required")
+    # ADR-033 P4: as the order create.
+    await _refuse_excluded_merchant(merchant_id, surface="agent_acp_session", items=items)
 
     # Determine platform for ACP routing.
     stores = await get_merchant_active_stores(merchant_id)
@@ -5019,40 +5383,190 @@ async def agent_get_shopify_webhook_events(
 # 产品搜索和浏览
 # ============================================================================
 
+def _normalize_serving_market_param(raw: Any) -> Optional[str]:
+    """ONE ISO-2 market the backend can price, upper-cased, else None (ignored). The repo's one
+    ISO-2 normaliser (utils.market_code.iso2_market) plus the pricing map: a locale ('en-US'), a
+    list ('US,SG'), a three-letter code ('USA') or a well-formed code nothing is priced for
+    ('ZZ', 'DE') makes no claim about the buyer."""
+    code = iso2_market(raw)
+    return code if code and expected_currency_for_market(code) else None
+
+
+def _plain_argument(value: Any, default: Any) -> Any:
+    """`value`, unless it is a FastAPI parameter object (a route's `Query(...)` / `Depends(...)` default left in
+    by a caller that called a route function as a plain one): then `default`, the value the route would
+    have resolved for an absent parameter."""
+    if isinstance(value, (fastapi_params.Param, fastapi_params.Depends)):
+        return default
+    return value
+
+
+#: The scope of an UNSCOPED search that reaches `agent_search_products` through one of its direct callers
+#: (the SDK search route, the beauty search route, the /products/resolve fallback). Those callers left
+#: `external_seed_only` out, and the Query default object read as True, so since 2026-02-26 they have
+#: searched external seeds only: connected merchants' products_cache rows were never read, and an agent
+#: with an allowed_merchants list got seeds too. Restoring the cross-merchant scope puts those rows back,
+#: and the products_cache arm of this search applies no test-merchant exclusion
+#: (services/test_merchant_policy is not read on it) and no currency guard without a price bound. So:
+#:   off (default, and any unknown value): today's scope -- external_seed_only=True, unchanged;
+#:   shadow: today's scope, plus one count-only log line per SAMPLED unscoped call (merchants it would
+#:           search, how many are test merchants); DIRECT_CALL_SHADOW_SAMPLE_RATE_ENV, default 0 = none;
+#:   on: the caller's own external_seed_only (False unless asked), i.e. the cross-merchant scope.
+DIRECT_CALL_CROSS_MERCHANT_ENV = "AGENT_SEARCH_DIRECT_CALL_CROSS_MERCHANT"
+
+
+def direct_call_cross_merchant_mode() -> str:
+    raw = str(os.getenv(DIRECT_CALL_CROSS_MERCHANT_ENV) or "").strip().lower()
+    return raw if raw in {"off", "shadow", "on"} else "off"
+
+
+#: Shadow's sample rate, 0..1 (default 0: shadow adds no query at all). Each sampled unscoped call costs one
+#: merchant_onboarding read and the test-merchant set (cached in-process), off the request path.
+DIRECT_CALL_SHADOW_SAMPLE_RATE_ENV = "AGENT_SEARCH_DIRECT_CALL_SHADOW_SAMPLE_RATE"
+
+
+def _direct_call_shadow_sample_rate() -> float:
+    try:
+        rate = float(str(os.getenv(DIRECT_CALL_SHADOW_SAMPLE_RATE_ENV) or "0").strip())
+    except ValueError:
+        return 0.0
+    return min(1.0, max(0.0, rate)) if rate == rate else 0.0
+
+
+#: The payment context the SDK product search and the /products/resolve fallback hand the search. They never
+#: passed one, so FastAPI's Query objects stood in for every field: every payment offer with a requirement
+#: was rejected as a mismatch (and the object's text was echoed). A sibling of the scope flag, because it is
+#: display-only (DISPLAY_ONLY_POLICY: no quote, PSP amount or discount reads it) and can go on alone:
+#:   off (default, and any unknown value): today's decisions and counts (UNREAD_PAYMENT_CONTEXT, which also
+#:        renders the rejected decisions' `actual` as None instead of that text -- the one unflagged change);
+#:   on: no payment context, as the HTTP product-detail route reads it (offers with a requirement are
+#:       `potential`, with their estimated savings).
+DIRECT_CALL_PAYMENT_CONTEXT_ENV = "AGENT_SEARCH_DIRECT_CALL_PAYMENT_CONTEXT"
+
+
+def direct_call_payment_context_unread() -> bool:
+    return str(os.getenv(DIRECT_CALL_PAYMENT_CONTEXT_ENV) or "").strip().lower() != "on"
+
+
+async def _log_direct_call_scope_shadow(*, caller: str, context: Any) -> None:
+    """Counts only: how many merchants the cross-merchant scope would search, and how many are test merchants."""
+    try:
+        allowed = getattr(context, "allowed_merchants", None)
+        if isinstance(allowed, list) and [m for m in allowed if str(m).strip()]:
+            would = [str(m).strip() for m in allowed if str(m).strip() and str(m).strip() != EXTERNAL_SEED_MERCHANT_ID]
+        else:
+            rows = await database.fetch_all(
+                """
+                SELECT merchant_id, business_name FROM merchant_onboarding
+                WHERE status = 'approved'
+                AND psp_connected = true
+                LIMIT 100
+                """
+            )
+            would = [str((_row_as_dict(r) or {}).get("merchant_id") or "").strip() for r in rows]
+            would = [m for m in would if m]
+        excluded = await get_excluded_merchant_ids(database)
+        logger.info(
+            "agent_search.direct_call_scope_shadow %s",
+            json.dumps({
+                "event": "agent_search.direct_call_scope_shadow",
+                "caller": caller,
+                "would_search_merchants": len(would),
+                "would_search_test_merchants": len([m for m in would if m in (excluded or set())]),
+            }, sort_keys=True),
+        )
+    except Exception:
+        logger.debug("agent_search direct-call scope shadow failed", exc_info=True)
+
+
+def direct_call_external_seed_only(
+    *,
+    caller: str,
+    background_tasks: BackgroundTasks,
+    context: Any,
+    merchant_id: Optional[str],
+    merchant_ids: Optional[List[str]],
+    search_all_merchants: Any,
+    requested: bool = False,
+) -> bool:
+    """The `external_seed_only` a direct caller passes, by DIRECT_CALL_CROSS_MERCHANT_ENV (see above)."""
+    mode = direct_call_cross_merchant_mode()
+    if mode == "on":
+        return bool(requested)
+    unscoped = not merchant_id and not merchant_ids and search_all_merchants is not True
+    if mode == "shadow" and unscoped and not requested:
+        rate = _direct_call_shadow_sample_rate()
+        if rate > 0 and random.random() < rate:
+            background_tasks.add_task(_log_direct_call_scope_shadow, caller=caller, context=context)
+    return True
+
+
+#: The `metadata.reason_code`s of a search page refused for its serving market (`_serving_market_refusal`). A
+#: caller that replaces an empty page with another lane's (the SDK door's merchant-scoped legacy fallback)
+#: must pass these through: the other lane has no market filter and would serve the market that was refused.
+SERVING_MARKET_REFUSAL_REASONS = frozenset({"market_invalid", "market_not_priced"})
+
+
+def _serving_market_refusal(raw: Any) -> Optional[Dict[str, Any]]:
+    """Why a SENT `serving_market` cannot be served, or None (absent, blank, or a market Pivota prices).
+
+    Only a string is a sent value. Anything else is ABSENT: over HTTP FastAPI hands this a str or None, and a
+    route that calls `agent_search_products` as a plain function and omits the argument leaves FastAPI's
+    `Query(...)` default object in place (the `isinstance(..., str)` coercion routes/merchant_products.py
+    uses for the same reason). Read with `str()`, that object was refused as market_invalid on every call.
+
+    `market_invalid`: not two ASCII letters (a locale, a list, 'USA', a Unicode look-alike such as 'ſg', which
+    case-folding would read as SG); the value is never repeated back. `market_not_priced`: a well-formed code
+    nothing is priced in (DE, ZZ); the code is named. The cross-door tokens offers.resolve and get_offers use.
+    Before, either was ignored and the page held to the partition's currency: a buyer who named a market was
+    silently served another one's."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return None
+    code = iso2_market(text)
+    if code is None:
+        return {"reason_code": "market_invalid"}
+    if not expected_currency_for_market(code):
+        return {"reason_code": "market_not_priced", "serving_market": code}
+    return None
+
+
 async def agent_search_products(
+    *,
     req: Request,
     background_tasks: BackgroundTasks,
     merchant_id: Optional[str] = None,  # Now optional for cross-merchant search
-    merchant_ids: Optional[List[str]] = Query(None, description="List of merchant IDs to search"),
-    search_all_merchants: bool = Query(
-        default=False,
-        description="Opt-in cross-merchant search (requires explicit intent to avoid irrelevant results)",
-    ),
+    merchant_ids: Optional[List[str]] = None,
+    search_all_merchants: bool = False,
     query: Optional[str] = None,
     category: Optional[str] = None,
-    catalog_surface: Optional[str] = Query(
-        default=None,
-        description="Optional search surface. Set to 'beauty' for beauty-only candidate filtering.",
-    ),
+    catalog_surface: Optional[str] = None,
     min_price: Optional[float] = None,
     max_price: Optional[float] = None,
     in_stock_only: bool = True,
     in_stock_filter_explicit: Optional[bool] = None,
-    limit: int = Query(default=20, ge=1),
-    offset: int = Query(default=0, ge=0),
-    allow_external_seed: bool = Query(default=True),
-    external_seed_only: bool = Query(default=False),
-    allow_stale_cache: bool = Query(default=True),
-    external_seed_strategy: str = Query(default="legacy"),
-    fast_mode: bool = Query(default=False),
-    market: Optional[str] = Query(default=None),
-    psp: Optional[str] = Query(default=None),
-    payment_method_type: Optional[str] = Query(default=None),
-    card_network: Optional[str] = Query(default=None),
-    issuer_name: Optional[str] = Query(default=None),
-    wallet_type: Optional[str] = Query(default=None),
-    installment_provider: Optional[str] = Query(default=None),
-    context: AgentContext = Depends(get_agent_context),
+    limit: int = 20,
+    offset: int = 0,
+    allow_external_seed: bool = True,
+    external_seed_only: bool = False,
+    allow_stale_cache: bool = True,
+    external_seed_strategy: str = "legacy",
+    fast_mode: bool = False,
+    # `market` is the storage partition. `serving_market` is the BUYER's market (ISO-2): it decides the currency
+    # every served row must be priced in. A SENT value that is not two ASCII letters, or one nothing is priced
+    # in, is answered with no products and a named `metadata.reason_code` (`market_invalid` /
+    # `market_not_priced`, _serving_market_refusal); it is never read as the partition's market.
+    market: Optional[str] = None,
+    serving_market: Optional[str] = None,
+    psp: Optional[str] = None,
+    payment_method_type: Optional[str] = None,
+    card_network: Optional[str] = None,
+    issuer_name: Optional[str] = None,
+    wallet_type: Optional[str] = None,
+    installment_provider: Optional[str] = None,
+    # A caller that never read a payment context (see DIRECT_CALL_PAYMENT_CONTEXT_ENV).
+    payment_context_unread: bool = False,
+    context: AgentContext,
 ):
     """
     智能产品搜索 - Cross-Merchant Support
@@ -5064,7 +5578,27 @@ async def agent_search_products(
     - 价格区间筛选
     - 分页支持
     - 相关度评分
+
+    NOT A ROUTE. The search routes (routes/agent_sdk_fixed.search_products, agent_search_products_beauty
+    below) and the /products/resolve fallback call this as a plain function, so its defaults are plain
+    Python values. They used to be FastAPI `Query(...)` objects, and a caller that left one out passed the
+    object itself: `external_seed_only` left out read as True (`bool(Query(default=False))`), so an
+    unscoped search was answered from external seeds only. tests/test_route_functions_called_directly.py
+    holds every direct call of a function with FastAPI parameter defaults to passing each one.
     """
+    # Defence in depth: a FastAPI parameter object is a route's default, never a value a caller chose.
+    (merchant_ids, search_all_merchants, catalog_surface, limit, offset, allow_external_seed, external_seed_only,
+     allow_stale_cache, external_seed_strategy, fast_mode, market, serving_market, psp, payment_method_type,
+     card_network, issuer_name, wallet_type, installment_provider) = (
+        _plain_argument(merchant_ids, None), _plain_argument(search_all_merchants, False),
+        _plain_argument(catalog_surface, None), _plain_argument(limit, 20), _plain_argument(offset, 0),
+        _plain_argument(allow_external_seed, True), _plain_argument(external_seed_only, False),
+        _plain_argument(allow_stale_cache, True), _plain_argument(external_seed_strategy, "legacy"),
+        _plain_argument(fast_mode, False), _plain_argument(market, None), _plain_argument(serving_market, None),
+        _plain_argument(psp, None), _plain_argument(payment_method_type, None), _plain_argument(card_network, None),
+        _plain_argument(issuer_name, None), _plain_argument(wallet_type, None),
+        _plain_argument(installment_provider, None),
+    )
     # Preserve whether the caller actually requested a hard stock filter.
     # FastAPI's historical default is True, but omission is discovery intent
     # and must not erase rows whose inventory still needs a live quote.
@@ -5074,8 +5608,44 @@ async def agent_search_products(
             or "inStockOnly" in req.query_params
         )
     in_stock_only = bool(in_stock_only and in_stock_filter_explicit)
-    expected_price_currency = expected_currency_for_market(market)
+    # TWO MARKETS, TWO MEANINGS (2026-10-09, the PIVOTA-Agent discovery feed's buyer-market
+    # fallback). `market` is the storage PARTITION to read, as it always was. `serving_market` is
+    # the market the BUYER is served in: every SGD seed is filed under the 'US' partition and the
+    # 'SG' partition holds zero rows, so a caller that named `market=SG` got nothing, while the
+    # gateway's find_products_multi lane -- which binds the deployment's partitions and filters by
+    # the buyer's currency -- serves SGD rows. This surfaces the same split on this door. The
+    # expected currency follows the serving market when named, else the partition, as before.
     started = time.perf_counter()
+    # A serving market that was SENT and cannot be served is answered here, with no products and its reason
+    # named, before anything is read. The empty-page shape this door already gives a request it cannot scope
+    # (`no_merchant_scope`), so a caller reading `products` sees an empty page, not an error.
+    serving_refusal = _serving_market_refusal(serving_market)
+    if serving_refusal is not None:
+        background_tasks.add_task(log_agent_request, context=context, status_code=200, merchant_id="serving_market_refused")
+        return {
+            "status": "success",
+            "products": [],
+            "pagination": {
+                "total_count": 0, "limit": limit, "offset": offset, "page": (offset // limit) + 1,
+                "total_pages": 0, "has_more": False,
+            },
+            "search_context": {
+                "merchant_id": None, "merchant_ids": [], "merchants_searched": [], "cross_merchant_search": False,
+                "catalog_surface": catalog_surface,
+            },
+            "filters_applied": {
+                "query": query, "category": category, "catalog_surface": catalog_surface,
+                "min_price": min_price, "max_price": max_price, "in_stock_only": in_stock_only,
+            },
+            "metadata": _finalize_search_metadata({
+                "source": "agent_search_products",
+                **serving_refusal,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "external_seed_returned_count": 0,
+            }),
+        }
+    normalized_serving_market = _normalize_serving_market_param(serving_market)
+    expected_price_currency = expected_currency_for_market(normalized_serving_market or market)
     auth_lookup_ms = max(0, int(getattr(getattr(req, "state", None), "agent_auth_lookup_ms", 0) or 0))
     auth_total_ms = max(0, int(getattr(getattr(req, "state", None), "agent_auth_total_ms", 0) or 0))
     rate_limit_check_ms = max(0, int(getattr(getattr(req, "state", None), "agent_rate_limit_check_ms", 0) or 0))
@@ -5123,6 +5693,53 @@ async def agent_search_products(
         # Contract: allow callers to request above 200, but clamp internally.
         limit = max(1, min(int(limit or 20), AGENT_SEARCH_LIMIT_MAX))
         offset = max(0, int(offset or 0))
+
+        # An agent whose allowlist is an EMPTY list may search NO merchant. Every lane below
+        # falls back to cross-merchant search when it finds no scope, which read `[]` as
+        # "unrestricted" (a new self-serve key starts at `[]` until staff grant merchants).
+        if has_no_merchant_scope(context):
+            if merchant_id or any(str(m or "").strip() for m in (merchant_ids or [])):
+                # A named merchant this agent may not access: the 403 the scoped lanes below give.
+                raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+            background_tasks.add_task(
+                log_agent_request,
+                context=context,
+                status_code=200,
+                merchant_id="no_merchant_scope",
+            )
+            return {
+                "status": "success",
+                "products": [],
+                "pagination": {
+                    "total_count": 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "page": (offset // limit) + 1,
+                    "total_pages": 0,
+                    "has_more": False,
+                },
+                "search_context": {
+                    "merchant_id": None,
+                    "merchant_ids": [],
+                    "merchants_searched": [],
+                    "cross_merchant_search": False,
+                    "catalog_surface": catalog_surface,
+                },
+                "filters_applied": {
+                    "query": query,
+                    "category": category,
+                    "catalog_surface": catalog_surface,
+                    "min_price": min_price,
+                    "max_price": max_price,
+                    "in_stock_only": in_stock_only,
+                },
+                "metadata": _finalize_search_metadata({
+                    "source": "agent_search_products",
+                    "reason_code": "no_merchant_scope",
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                    "external_seed_returned_count": 0,
+                }),
+            }
 
         def _record_search_metric(*, mode: str, path: str, result: str) -> None:
             try:
@@ -5307,6 +5924,10 @@ async def agent_search_products(
                 if allowed:
                     subquery_where_allowed = "AND merchant_id = ANY(:allowed_merchants)"
                     params["allowed_merchants"] = allowed
+                # ADR-033 P4: dropped inside the subquery, before its LIMIT ("" with nothing excluded).
+                _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_browse")
+                subquery_where_allowed += _sx_sql
+                params.update(_sx_binds)
 
                 rows = await database.fetch_all(
                     """
@@ -5324,7 +5945,7 @@ async def agent_search_products(
 	                    ) pc
 	                    JOIN merchant_onboarding mo
 	                      ON mo.merchant_id = pc.merchant_id
-	                    WHERE mo.status NOT IN ('deleted', 'rejected')
+	                    WHERE mo.status = 'approved'
 	                      AND mo.psp_connected = true
 	                    ORDER BY pc.expires_at DESC, pc.id DESC
 	                    """.format(subquery_where_allowed=subquery_where_allowed),
@@ -5332,6 +5953,8 @@ async def agent_search_products(
 	                )
 
                 products: List[Dict[str, Any]] = []
+                # ADR-033 P4: an excluded connected merchant's rows, before the page is cut.
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="agent_search_browse")
                 for row in rows:
                     row_data = _row_as_dict(row)
                     if not row_data:
@@ -5401,7 +6024,7 @@ async def agent_search_products(
 
                 return {
                     "status": "success",
-                    "products": page_items,
+                    "products": serve_search_products(page_items),
                     "pagination": {
                         # Avoid COUNT(*) in hot path; provide a lower bound.
                         "total_count": page_offset + len(page_items) + (1 if has_more else 0),
@@ -5513,7 +6136,7 @@ async def agent_search_products(
                 # is kept for client-side explicitness but is not required.
                 query_merchants = """
                     SELECT merchant_id, business_name FROM merchant_onboarding
-                    WHERE status NOT IN ('deleted', 'rejected')
+                    WHERE status = 'approved'
                     AND psp_connected = true
                     LIMIT 100
                 """
@@ -5596,6 +6219,7 @@ async def agent_search_products(
                         req=req,
                         query=query,
                         market=market,
+                        serving_market=normalized_serving_market,
                         query_semantic_class=query_semantic_class,
                         limit=ext_limit,
                         build_budget_ms=AGENT_EXTERNAL_SEED_FAST_SUPPLEMENT_BUDGET_MS,
@@ -5832,7 +6456,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": paginated_products,
+                "products": serve_search_products(paginated_products),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -5950,7 +6574,7 @@ async def agent_search_products(
 	                    SELECT merchant_id, business_name
 	                    FROM merchant_onboarding
 	                    WHERE merchant_id = ANY(:merchant_ids)
-	                      AND status NOT IN ('deleted', 'rejected')
+	                      AND status = 'approved'
 	                      AND psp_connected = true
 	                    """,
                     {"merchant_ids": merchants_to_search},
@@ -6012,6 +6636,12 @@ async def agent_search_products(
                     )
 
                     out: List[Dict[str, Any]] = []
+                    # ADR-033 P4: the connected search path, per merchant, before any cap across merchants.
+                    _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_search_connected")
+                    if _sx_excluded is not None:
+                        products = [
+                            sp for sp in products if not _sx_excluded(mid, _seller_exclusion.product_brand(sp))
+                        ]
                     for sp in products:
                         prod_dict = sp.model_dump()
                         prod_dict["merchant_id"] = mid
@@ -6068,6 +6698,7 @@ async def agent_search_products(
                     req=req,
                     query=query,
                     market=market,
+                    serving_market=normalized_serving_market,
                     query_semantic_class=query_semantic_class,
                     limit=external_seed_limit,
                     build_budget_ms=AGENT_EXTERNAL_SEED_GENERAL_BUDGET_MS,
@@ -6231,7 +6862,7 @@ async def agent_search_products(
 
             return {
                 "status": "success",
-                "products": paginated_products,
+                "products": serve_search_products(paginated_products),
                 "pagination": {
                     "total_count": total,
                     "limit": limit,
@@ -6612,6 +7243,8 @@ async def agent_search_products(
             if str(value or "").strip()
         }
         payment_context = PivotPaymentContext(**payment_context_payload) if payment_context_payload else None
+        if payment_context_unread:
+            payment_context = UNREAD_PAYMENT_CONTEXT
         paginated_products = await enrich_product_cards_with_payment_offers(
             paginated_products,
             merchant_id=merchant_id,
@@ -6758,7 +7391,7 @@ async def agent_search_products(
         
         return {
             "status": "success",
-            "products": paginated_products,
+            "products": serve_search_products(paginated_products),
             "pagination": {
                 "total_count": total,
                 "limit": limit,
@@ -6914,6 +7547,7 @@ async def agent_search_products_beauty(
     external_seed_strategy: str = Query(default="legacy"),
     fast_mode: bool = Query(default=False),
     market: Optional[str] = Query(default=None),
+    serving_market: Optional[str] = Query(default=None, description="The BUYER's market (ISO-2); `market` stays the storage partition."),
     psp: Optional[str] = Query(default=None),
     payment_method_type: Optional[str] = Query(default=None),
     card_network: Optional[str] = Query(default=None),
@@ -7034,10 +7668,15 @@ async def agent_search_products_beauty(
         limit=limit,
         offset=offset,
         allow_external_seed=allow_external_seed,
+        external_seed_only=direct_call_external_seed_only(
+            caller="beauty_products_search", background_tasks=background_tasks, context=context,
+            merchant_id=merchant_id, merchant_ids=merchant_ids, search_all_merchants=search_all_merchants,
+        ),
         allow_stale_cache=allow_stale_cache,
         external_seed_strategy=external_seed_strategy,
         fast_mode=fast_mode,
         market=market,
+        serving_market=serving_market,
         psp=psp,
         payment_method_type=payment_method_type,
         card_network=card_network,
@@ -7201,6 +7840,12 @@ async def agent_resolve_products(
                     pdata = None
             if not isinstance(pdata, dict):
                 continue
+            if _sx_excluded is not None and _sx_excluded(
+                row_data.get("merchant_id"), _seller_exclusion.product_brand(pdata)
+            ):
+                # ADR-033 P4: an excluded connected merchant's product is no candidate
+                _seller_exclusion._count("hidden", surface="agent_products_resolve")
+                continue
             _add_candidate(
                 merchant=row_data.get("merchant_id"),
                 platform=row_data.get("platform"),
@@ -7213,6 +7858,10 @@ async def agent_resolve_products(
                 source=source_name,
                 score=score,
             )
+
+    # ADR-033 P4: the connected-merchant predicate, read once for this request (None with SELLER_EXCLUSION off or
+    # nothing excluded); the catalog lookups below carry the product mark instead.
+    _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_products_resolve")
 
     # Source 1: exact lookup first (primary/unique-key oriented).
     cache_exact_started = time.perf_counter()
@@ -7405,7 +8054,7 @@ async def agent_resolve_products(
             if sku_aliases:
                 rows = await asyncio.wait_for(
                     database.fetch_all(
-                        """
+                        f"""
                         SELECT cp.source_product_id AS platform_product_id,
                                cs.merchant_id,
                                cs.platform,
@@ -7419,7 +8068,7 @@ async def agent_resolve_products(
                           -- path, so resolving one hands the caller an id that
                           -- get_product and get_offers will both decline.
                           AND cs.suppressed_at IS NULL
-                          AND cp.suppressed_at IS NULL
+                          AND cp.suppressed_at IS NULL{_seller_exclusion.product_exclusion_clause("cp")}
                         ORDER BY cp.product_key
                         LIMIT 80
                         """,
@@ -7432,7 +8081,7 @@ async def agent_resolve_products(
             if product_aliases and not catalog_rows:
                 rows = await asyncio.wait_for(
                     database.fetch_all(
-                        """
+                        f"""
                         SELECT cp.source_product_id AS platform_product_id,
                                cp.merchant_id,
                                cp.platform,
@@ -7444,7 +8093,7 @@ async def agent_resolve_products(
                                OR cp.content_key = ANY(:pid_aliases)
                                OR cp.product_key = ANY(:pid_aliases))
                           AND COALESCE(cp.source_product_id, '') <> ''
-                          AND cp.suppressed_at IS NULL
+                          AND cp.suppressed_at IS NULL{_seller_exclusion.product_exclusion_clause("cp")}
                         ORDER BY cp.product_key
                         LIMIT 80
                         """,
@@ -7510,22 +8159,39 @@ async def agent_resolve_products(
     if search_query and not candidates_by_key:
         async def _resolve_with_search(*, scoped_merchant: Optional[str], source_name: str) -> bool:
             search_started = time.perf_counter()
+            search_background_tasks = BackgroundTasks()
             try:
                 result = await asyncio.wait_for(
                     agent_search_products(
                         req=req,
-                        background_tasks=BackgroundTasks(),
+                        background_tasks=search_background_tasks,
                         merchant_id=scoped_merchant,
                         merchant_ids=None,
                         search_all_merchants=(scoped_merchant is None),
                         query=search_query,
                         category=None,
+                        catalog_surface=None,
                         min_price=None,
                         max_price=None,
                         in_stock_only=True,
                         in_stock_filter_explicit=True,
                         limit=max(20, min(80, limit * 3)),
                         offset=0,
+                        allow_external_seed=True,
+                        external_seed_only=direct_call_external_seed_only(
+                            caller="products_resolve", background_tasks=search_background_tasks, context=context,
+                            merchant_id=scoped_merchant, merchant_ids=None,
+                            search_all_merchants=(scoped_merchant is None),
+                        ),
+                        allow_stale_cache=True,
+                        external_seed_strategy="legacy",
+                        fast_mode=False,
+                        # This lookup names no market (#2848: passed as None, never a Query default object; the
+                        # search's own defaults are None too) and reads no payment context: every payment field
+                        # was a Query object's text, kept as UNREAD_PAYMENT_CONTEXT until its flag is on.
+                        market=None,
+                        serving_market=None,
+                        payment_context_unread=direct_call_payment_context_unread(),
                         context=context,
                     ),
                     timeout=search_timeout_s,
@@ -7620,6 +8286,12 @@ async def agent_resolve_products(
                     for r in rows:
                         rd = dict(r)
                         if str(rd.get("product_group_id") or "") != canonical_group_id:
+                            continue
+                        # ADR-033 P4: a member of an excluded connected merchant is never the canonical pointer
+                        # (the group's other members, else the top candidate, which is already filtered). A member
+                        # row carries no brand: a record for every brand of the merchant covers it.
+                        if _sx_excluded is not None and _sx_excluded(rd.get("merchant_id"), None):
+                            _seller_exclusion._count("hidden", surface="agent_products_resolve_group")
                             continue
                         if bool(rd.get("is_primary")):
                             primary = rd
@@ -8022,9 +8694,11 @@ async def agent_get_product(
                 status_code=200,
                 merchant_id=merchant_id,
             )
+            # The stored seed_data blob is internal state; only its allowlisted projection leaves, and
+            # every string is made encodable (copy-on-write: `prod` and its row keep the full blob).
             return {
                 "status": "success",
-                "product": prod,
+                "product": serve_detail_product(prod),
                 "metadata": {
                     "detail_source": "upstream",
                 },
@@ -8034,39 +8708,10 @@ async def agent_get_product(
         if not _context_can_access_merchant(context, merchant_id):
             raise HTTPException(status_code=403, detail="Not authorized for this merchant")
         
-        # Special handling for Platform Orders products (SKU-xxx format)
-        # These are from Amazon/Temu and don't exist in Shopify/Wix cache
-        if product_id.startswith('SKU-'):
-            logger.info(f"Returning mock product for Platform Order SKU: {product_id}")
-            background_tasks.add_task(
-                log_agent_request,
-                context=context,
-                status_code=200,
-                merchant_id=merchant_id
-            )
-            return {
-                "status": "success",
-                "product": {
-                    "id": product_id,
-                    "title": f"Platform Order Product {product_id}",
-                    "price": 10.00,  # Default price, actual price is in order data
-                    "currency": "USD",
-                    "platform": "shopify",  # Mock as shopify for ACP compatibility
-                    "stock": 999,
-                    "available": True,
-                    "variants": [{
-                        "id": product_id,
-                        "title": "Default",
-                        "price": 10.00,
-                        "sku": product_id,
-                        "available": True
-                    }]
-                },
-                "metadata": {
-                    "detail_source": "upstream",
-                },
-            }
-        
+        # A `SKU-*` id gets no special case. This route used to answer any such id with a made-up product
+        # (10.00 USD, stock 999) for "Platform Orders" lines; nothing calls it that way, and a partner was
+        # served a fake price (FIX_PLAN D-10). It now takes the same lookup, and the same 404, as any id.
+        #
         # Detail source order:
         # 1) fresh_cache
         # 2) upstream (realtime path)
@@ -8109,6 +8754,14 @@ async def agent_get_product(
                 detail_source = "stale_cache"
 
         if product is not None:
+            # ADR-033 P4: a connected merchant a person excluded (for this product's brand, or every brand) has no
+            # product detail here: 404, as for a product that is not found, whichever source found it (fresh
+            # cache, upstream, stale cache). As routes/agent_products.py's detail route. Nothing is read with
+            # SELLER_EXCLUSION off.
+            _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_product_detail")
+            if _sx_excluded is not None and _sx_excluded(merchant_id, _seller_exclusion.product_brand(product)):
+                _seller_exclusion._count("hidden", surface="agent_product_detail")
+                raise HTTPException(status_code=404, detail="Product not found")
             background_tasks.add_task(
                 log_agent_request,
                 context=context,
@@ -8378,6 +9031,8 @@ async def agent_record_payment_offer_evidence(
     order = None
     if evidence_request.order_id:
         order = await get_order(str(evidence_request.order_id))
+        # A checkout token records evidence only on its own order (before not-found: no probe).
+        ensure_checkout_token_order_access(context, order)
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
 
@@ -8390,6 +9045,12 @@ async def agent_record_payment_offer_evidence(
         raise HTTPException(status_code=400, detail="merchant_id is required when order_id is omitted")
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+
+    # AGENT_PAYMENT_ORDER_OWNER_CHECK (default off): evidence is written on an order only by its
+    # owner. After the merchant refusal, so a caller outside that scope gets the answer it had.
+    owner_check_mode = order_owner_check_mode()
+    if owner_check_mode != ORDER_OWNER_CHECK_OFF and order is not None:
+        check_order_owner(order, context, route=ROUTE_PAYMENT_OFFER_EVIDENCE, mode=owner_check_mode)
 
     metadata = _coerce_json_object((order or {}).get("metadata"))
     pricing_quote = _coerce_json_object(metadata.get("pricing_quote"))
@@ -8484,11 +9145,13 @@ async def agent_create_order(
     if order_request.merchant_id == EXTERNAL_SEED_MERCHANT_ID:
         raise HTTPException(status_code=400, detail="EXTERNAL_PRODUCT_CHECKOUT_DISABLED")
 
-    # STEP 1: Governance validation (before main logic)
+    # STEP 1: Governance validation (before main logic), once per create: POST /agent/v2/orders
+    # runs it itself before it answers anything (validate_order_create_governance).
     from services.agent_governance import agent_governance
     _t = time.perf_counter()
     try:
-        await validate_request_compat(agent_governance, context.agent_id, fail_closed=True)
+        if getattr(context, ORDER_CREATE_GOVERNANCE_VALIDATED, False) is not True:
+            await validate_order_create_governance(context)
     finally:
         logger.info(
             "[AgentAPI][PERF] step=validate_request_compat duration_ms=%d order=%s",
@@ -8548,6 +9211,8 @@ async def agent_create_order(
     success = False
     decision_layer_decision_id: Optional[str] = None
     decision_layer_checkout_decision_id: Optional[str] = None
+    # Replay (cache + order lookup) belongs to the calling agent, and to a checkout token's intent.
+    replay_owner = _order_create_replay_owner(context)
     
     try:
         # 验证商户访问权限
@@ -8613,6 +9278,11 @@ async def agent_create_order(
                 },
             )
 
+        # S-28: a quote the caller does not own is refused BEFORE anything reads it: it carries its
+        # preview's buyer email and address, and the default replay key below is built from the
+        # quote id alone, so another agent's quote id would otherwise replay that agent's order.
+        await require_quote_for_caller(order_request.quote_id, context)
+
         order_create_idempotency_key = getattr(order_request, "idempotency_key", None)
         if order_request.quote_id and not order_create_idempotency_key:
             order_create_idempotency_key = _default_order_create_idempotency_key(
@@ -8648,9 +9318,9 @@ async def agent_create_order(
             if not order_create_idempotency_key:
                 return None
             _t = time.perf_counter()
-            existing = await _AGENT_ORDER_IDEMPOTENCY_STORE.get(
-                scope="order_create",
-                key=order_create_idempotency_key,
+            existing = await _get_cached_agent_order_create_response(
+                order_create_idempotency_key,
+                **replay_owner,
             )
             logger.info(
                 "[AgentAPI][PERF] step=idempotency.get duration_ms=%d order=%s",
@@ -8661,7 +9331,7 @@ async def agent_create_order(
 
         async def _timed_load_replayable_agent_order_create_response() -> Optional[Dict[str, Any]]:
             _t = time.perf_counter()
-            replay = await _load_replayable_agent_order_create_response(replay_order_request)
+            replay = await _load_replayable_agent_order_create_response(replay_order_request, **replay_owner)
             logger.info(
                 "[AgentAPI][PERF] step=_load_replayable_agent_order_create_response duration_ms=%d order=%s",
                 int((time.perf_counter() - _t) * 1000),
@@ -8670,16 +9340,70 @@ async def agent_create_order(
             return replay
 
         _parallel_started = time.perf_counter()
-        store_info_for_policy, idempotency_cache, replay_response = await asyncio.gather(
+        store_info_for_policy, idempotency_cache, replay_response, quote_holder = await asyncio.gather(
             _timed_get_primary_store_for_policy(),
             _timed_idempotency_get(),
             _timed_load_replayable_agent_order_create_response(),
+            # Does this caller's quote already hold an order (read only, no provider, intent or key
+            # in it)? Acted on right after this create's own replay, before any refusal below.
+            read_quote_claim_holder(agent_id=getattr(context, "agent_id", None), quote_id=order_request.quote_id),
             return_exceptions=True,
         )
         logger.info(
             "[AgentAPI][PERF] step=parallel_pre_create_reads duration_ms=%d order=%s",
             int((time.perf_counter() - _parallel_started) * 1000),
             _agent_order_id_for_perf,
+        )
+
+        # Quote-first idempotency: scope the default replay key by preferred_psp as well.
+        # This prevents a first PSP-specific checkout attempt from silently replaying into
+        # later attempts that reuse the same quote with a different explicit provider choice.
+        if order_request.quote_id and not order_request.idempotency_key:
+            order_request.idempotency_key = order_create_idempotency_key
+
+        # An order this create already made is answered FIRST, before anything below can refuse
+        # the request: the commerce-path decision reads the store live, and a resend after a store
+        # change (or while the policy read cannot tell) must get its order, not a refusal that says
+        # nothing was ordered. The cached answer, then the replay lookup's. A lookup that failed is
+        # the retriable 503 (raised here); a cache read that failed is raised where it always was,
+        # below the commerce-path decision (the lookup, which reads the table, found no order).
+        # Idempotency replay: if provided and already processed, replay the cached response.
+        idempotency_cache_value = None if isinstance(idempotency_cache, BaseException) else getattr(idempotency_cache, "value", None)
+        if idempotency_cache and isinstance(idempotency_cache_value, dict):
+            if (
+                idempotency_cache_value.get("status") == "success"
+                and idempotency_cache_value.get("order_id")
+                and (idempotency_cache_value.get("merchant_id") in (None, order_request.merchant_id))
+            ):
+                _agent_order_id_for_perf = idempotency_cache_value.get("order_id")
+                return idempotency_cache_value
+
+        if isinstance(replay_response, BaseException):
+            raise replay_response
+        if replay_response:
+            _agent_order_id_for_perf = replay_response.get("order_id") if isinstance(replay_response, dict) else None
+            await _cache_agent_order_create_response_best_effort(
+                getattr(order_request, "idempotency_key", None),
+                replay_response,
+                **replay_owner,
+            )
+            return replay_response
+
+        # Another create for a quote that already holds its order: that order (inside this caller's
+        # replay scope) or 409 QUOTE_CONSUMED, never a listed refusal below.
+        held_quote_response = await answer_for_a_quote_that_holds_its_order(
+            quote_holder, order_request, **replay_owner
+        )
+        if held_quote_response is not None:
+            _agent_order_id_for_perf = held_quote_response.get("order_id") if isinstance(held_quote_response, dict) else None
+            return held_quote_response
+
+        # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+        # checked and no snapshot can decide (503 seller_check_unavailable). Here and no earlier: governance and
+        # the quote's owner come first, and an order this create already made is answered before any refusal that
+        # says nothing was ordered. Neither code is a listed refusal. Nothing is read with SELLER_EXCLUSION off.
+        await _refuse_excluded_merchant(
+            order_request.merchant_id, surface="agent_orders_create", items=order_request.items,
         )
 
         if isinstance(store_info_for_policy, BaseException):
@@ -8714,8 +9438,16 @@ async def agent_create_order(
                         **({"details": e.details} if getattr(e, "details", None) else {}),
                     },
                 )
-            except Exception:
-                platform_for_policy = None
+            except Exception as policy_read_failed:
+                # Could not tell which commerce path serves this merchant: a retriable 503, never
+                # the listed "unsupported" refusal (that says the path was decided). Logged at ERROR
+                # with its type, so a failure that is not transient does not hide behind the retry.
+                logger.error(
+                    "[agent_orders_create] commerce path unknown: the policy quote read failed (%s) for merchant %s",
+                    type(policy_read_failed).__name__,
+                    order_request.merchant_id,
+                )
+                raise HTTPException(**commerce_path_unknown_http_exception_fields()) from policy_read_failed
 
         commerce_policy = resolve_commerce_execution_policy(
             platform=platform_for_policy,
@@ -8731,35 +9463,8 @@ async def agent_create_order(
                 },
             )
 
-        # Quote-first idempotency: scope the default replay key by preferred_psp as well.
-        # This prevents a first PSP-specific checkout attempt from silently replaying into
-        # later attempts that reuse the same quote with a different explicit provider choice.
-        if order_request.quote_id and not order_request.idempotency_key:
-            order_request.idempotency_key = order_create_idempotency_key
-
         if isinstance(idempotency_cache, BaseException):
             raise idempotency_cache
-
-        # Idempotency replay: if provided and already processed, replay the cached response.
-        idempotency_cache_value = getattr(idempotency_cache, "value", None)
-        if idempotency_cache and isinstance(idempotency_cache_value, dict):
-            if (
-                idempotency_cache_value.get("status") == "success"
-                and idempotency_cache_value.get("order_id")
-                and (idempotency_cache_value.get("merchant_id") in (None, order_request.merchant_id))
-            ):
-                _agent_order_id_for_perf = idempotency_cache_value.get("order_id")
-                return idempotency_cache_value
-
-        if isinstance(replay_response, BaseException):
-            raise replay_response
-        if replay_response:
-            _agent_order_id_for_perf = replay_response.get("order_id") if isinstance(replay_response, dict) else None
-            await _cache_agent_order_create_response_best_effort(
-                getattr(order_request, "idempotency_key", None),
-                replay_response,
-            )
-            return replay_response
 
         precomputed_loaded_quote = None
 
@@ -8955,10 +9660,18 @@ async def agent_create_order(
 
             token_payload = getattr(context, "checkout_token_payload", None)
             if isinstance(token_payload, dict):
-                for key in ("intent_id", "buyer_ref", "job_id", "market", "locale", "brief_id", "brief_schema_version"):
+                # The token's intent id is what binds this order to the token (routes.agent_auth
+                # checkout_token_may_use_order), so it is always the token's, never the caller's.
+                order_request.metadata["intent_id"] = str(token_payload.get("intent_id") or "").strip() or None
+                for key in ("buyer_ref", "job_id", "market", "locale", "brief_id", "brief_schema_version"):
                     v = token_payload.get(key)
                     if v and not order_request.metadata.get(key):
                         order_request.metadata[key] = v
+            else:
+                # Not a checkout-token caller: an intent id in its metadata is the caller's claim,
+                # and an order carrying a token's intent is one that token may then read and pay
+                # for (checkout_token_may_use_order). Only a token puts its intent on an order.
+                order_request.metadata.pop("intent_id", None)
 
             # Agent tools end-user attribution (verified via JWKS).
             if agent_user and not order_request.metadata.get("agent_user_ref"):
@@ -9083,13 +9796,25 @@ async def agent_create_order(
                     int((time.perf_counter() - _t) * 1000),
                     _agent_order_id_for_perf,
                 )
+            except order_routes_module.OrderForQuoteExists as claimed:
+                # The database guard: this quote already has its order. Answer with it if the
+                # caller may replay it; otherwise the 409 stands. Never a second order.
+                replay_response = await _replay_order_that_holds_quote(
+                    order_request, claimed.order_id, **replay_owner
+                )
+                if replay_response:
+                    _agent_order_id_for_perf = replay_response.get("order_id")
+                    return replay_response
+                raise
             except Exception as e:
                 # `create_new_order` persists the order row before PSP creation.
                 # On a transient DB-busy failure, first try to replay that persisted
-                # order. Only if no order exists yet do we retry the full create.
+                # order. Only if a lookup that SUCCEEDED found no order do we retry the
+                # full create: a lookup that failed raises OrderCreateReplayUnavailable
+                # (503) out of here, because the row may be there.
                 if is_asyncpg_busy_error(e):
                     _t = time.perf_counter()
-                    replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request)
+                    replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request, **replay_owner)
                     logger.info(
                         "[AgentAPI][PERF] step=_load_replayable_agent_order_create_response_with_backoff.initial duration_ms=%d order=%s",
                         int((time.perf_counter() - _t) * 1000),
@@ -9124,10 +9849,18 @@ async def agent_create_order(
                             int((time.perf_counter() - _t) * 1000),
                             _agent_order_id_for_perf,
                         )
+                    except order_routes_module.OrderForQuoteExists as claimed:
+                        replay_response = await _replay_order_that_holds_quote(
+                            order_request, claimed.order_id, **replay_owner
+                        )
+                        if replay_response:
+                            _agent_order_id_for_perf = replay_response.get("order_id")
+                            return replay_response
+                        raise
                     except Exception as e2:
                         if is_asyncpg_busy_error(e2):
                             _t = time.perf_counter()
-                            replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request)
+                            replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request, **replay_owner)
                             logger.info(
                                 "[AgentAPI][PERF] step=_load_replayable_agent_order_create_response_with_backoff.retry duration_ms=%d order=%s",
                                 int((time.perf_counter() - _t) * 1000),
@@ -9264,6 +9997,9 @@ async def agent_create_order(
                     merchant_id=order_request.merchant_id,
                     order_id=order_response.order_id,
                     order_amount=order_amount,
+                    # The one call that counts an order (agents.total_orders/total_gmv). A test
+                    # order (services/test_traffic.py) is not counted while stamping is on.
+                    order_created=not _is_stamped_test_order_create(order_request.merchant_id),
                 ),
             )
         except Exception as log_error:
@@ -9515,6 +10251,7 @@ async def agent_create_order(
             lambda: _cache_agent_order_create_response_best_effort(
                 getattr(order_request, "idempotency_key", None),
                 response,
+                **replay_owner,
             ),
         )
 
@@ -9546,12 +10283,15 @@ async def agent_create_order(
         
     except HTTPException as e:
         success = False
-        # If the handler wrapped an asyncpg busy error into a 500, surface a retryable 503 instead.
-        try:
-            if is_asyncpg_busy_error(e):
-                raise db_busy_http_exception()
-        except Exception:
-            pass
+        # A 5xx that wraps a busy database error (a helper turned the busy error into its own
+        # 500) is answered as the retriable 503 instead. This used to be written as a `raise`
+        # inside `try/except Exception: pass`, which swallowed it, so the 500 left as a 500.
+        # Only a 5xx is converted: a 4xx with a busy error somewhere behind it is a refusal that
+        # was decided (e.g. the 409 for a quote that already has its order) and stays as it is,
+        # and a 503 already says "retry" (and may name why). No lookup and no create happens here.
+        busy_as_503: Optional[HTTPException] = None
+        if e.status_code >= 500 and e.status_code != 503 and is_asyncpg_busy_error(e):
+            busy_as_503 = db_busy_http_exception()
         # Quote-first telemetry: capture quote drift diagnostics distribution (no PII).
         try:
             detail = getattr(e, "detail", None)
@@ -9649,11 +10389,13 @@ async def agent_create_order(
             )
         except Exception as log_error:
             logger.warning(f"[agent_orders_create] usage logging failed for order create HTTP error: {log_error}")
+        if busy_as_503 is not None:
+            raise busy_as_503 from e
         raise
     except Exception as e:
         success = False
         if is_asyncpg_busy_error(e):
-            replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request)
+            replay_response = await _load_replayable_agent_order_create_response_with_backoff(order_request, **replay_owner)
             if replay_response:
                 return replay_response
             raise db_busy_http_exception()
@@ -9763,6 +10505,14 @@ async def agent_confirm_payment(
 
         if not context.can_access_merchant(order["merchant_id"]):
             raise HTTPException(status_code=403, detail="Not authorized for this order")
+
+        # AGENT_PAYMENT_ORDER_OWNER_CHECK (default off): a payment is confirmed, captured and the
+        # order marked paid only for the order's owner. Before the PSP is asked anything, before
+        # any write, and before any answer below that carries the order's payment state or its
+        # payment intent id.
+        owner_check_mode = order_owner_check_mode()
+        if owner_check_mode != ORDER_OWNER_CHECK_OFF:
+            check_order_owner(order, context, route=ROUTE_PAYMENT_CONFIRM, mode=owner_check_mode)
 
         await validate_request_compat(agent_governance, context.agent_id, fail_closed=True)
 
@@ -10624,6 +11374,11 @@ async def agent_refund_order(
             if str(stored or "") not in allowed_refs:
                 raise HTTPException(status_code=403, detail="Not authorized for this order")
 
+        # D-03 (2026-11-08): the merchant makes refunds; an agent's call never executes one.
+        from services.agent_refund_policy import refuse_agent_refund_execution
+
+        refuse_agent_refund_execution()
+
         # Build refund request (full refund)
         class _Req(BaseModel):
             order_id: str
@@ -10694,6 +11449,14 @@ async def agent_cancel_order(
             if str(stored or "") not in allowed_refs:
                 raise HTTPException(status_code=403, detail="Not authorized for this order")
 
+        # FIX_PLAN C-11 (CHECKOUT_CANCEL_UPSTREAM_ENABLED): this door cancels the way POST /agent/v2/orders/{id}/cancel
+        # does, closing the hosted payment page at the PSP first and cancelling only an unpaid row, with v2's codes.
+        # Off (the default): the unchanged path below.
+        from services.checkout_cancel_upstream import checkout_cancel_upstream_enabled
+
+        if checkout_cancel_upstream_enabled():
+            return await _agent_cancel_order_upstream(order_id, order, context, background_tasks)
+
         # Block cancel if clearly paid/succeeded
         paid_status = str(order.get("payment_status") or "").lower()
         if paid_status in ("paid", "succeeded", "completed"):
@@ -10763,6 +11526,50 @@ async def agent_cancel_order(
     except Exception as e:
         logger.error(f"Agent cancel error: {e}")
         raise HTTPException(status_code=500, detail="Failed to cancel order")
+
+
+async def _agent_cancel_order_upstream(
+    order_id: str,
+    order: Dict[str, Any],
+    context: AgentContext,
+    background_tasks: BackgroundTasks,
+) -> Dict[str, Any]:
+    """The v1 cancel with CHECKOUT_CANCEL_UPSTREAM_ENABLED on: services/checkout_cancel_upstream.cancel_order_upstream
+    and v2's answers (409 ORDER_ALREADY_PAID / PAYMENT_PROCESSING, 503 CANCEL_NOT_CONFIRMED). A 200 keeps v1's own
+    keys (order_id, and the "already cancelled" message) beside v2's `cancel` block. The order_cancelled event and
+    the order.cancelled webhook go out only when THIS call cancelled the row."""
+    from routes.agent_v2 import cancel_upstream_answer
+    from services.checkout_cancel_upstream import OUTCOME_ALREADY_CANCELED, OUTCOME_CANCELED, cancel_order_upstream
+
+    result = await cancel_order_upstream(order, agent_id=str(context.agent_id))
+    answer = cancel_upstream_answer(order_id, order, result)  # raises the 409 / 503 answers
+    if result["outcome"] == OUTCOME_ALREADY_CANCELED:
+        return {"status": "success", "order_id": order_id, "message": "Order already cancelled", "cancel": answer["cancel"]}
+    if result["outcome"] == OUTCOME_CANCELED:
+        try:
+            from db.products import log_order_event
+
+            await log_order_event(
+                event_type="order_cancelled",
+                order_id=order_id,
+                merchant_id=order["merchant_id"],
+                status="cancelled",
+                metadata={"cancelled_by": "agent"},
+            )
+        except Exception:
+            pass
+        try:
+            from services.agent_webhook_service import emit_agent_webhook_event
+
+            background_tasks.add_task(
+                emit_agent_webhook_event,
+                context.agent_id,
+                event_type="order.cancelled",
+                payload={"order_id": order_id, "merchant_id": order["merchant_id"], "status": "cancelled"},
+            )
+        except Exception:
+            pass
+    return {"status": "success", "order_id": order_id, "cancel": answer["cancel"]}
 
 
 @router.get("/orders/{order_id}/track")

@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient
 
 from main import app
 from services.reap_external_auth import normalize_descriptor
+from tests.number_leaks import says_number  # noqa: E402
 
 SECRET = "whsec_authz_test_1234567890"
 HEADER = "x-reap-webhook-signature"
@@ -761,9 +762,10 @@ def test_no_authorization_content_ever_reaches_a_log_line(rig, caplog, monkeypat
     assert response.status_code == 200
 
     text = caplog.text
-    for secret_content in ("ACME", "acme", "Berlin", "10115", "42.5", "4250", "Electronics",
-                           "acct_secret_value", "5732", "postCode", "mccCategory"):
+    for secret_content in ("ACME", "acme", "Berlin", "42.5", "Electronics", "acct_secret_value", "postCode", "mccCategory"):
         assert secret_content not in text, f"{secret_content!r} leaked into a log line"
+    for number in ("10115", "4250", "5732"):  # ids, times and line numbers hold any digits by chance
+        assert not says_number(text, number), f"{number!r} leaked into a log line"
 
 
 def test_a_slow_decision_warns(rig, monkeypatch, caplog):
@@ -980,6 +982,7 @@ def test_an_absurd_amount_leaves_no_traceback_carrying_it(rig, caplog):
     assert r.status_code == 200
     text = caplog.text
     assert "Traceback" not in text
+    # Plain `in`: a 21+ digit run is exactly what says_number takes out as a handle, so it would hide this very leak.
     for fragment in ("1e+20", "1e20", "100000000000000000000", "10000000000000000000000"):
         assert fragment not in text, f"{fragment!r} reached a log line"
 
@@ -1245,7 +1248,7 @@ def test_the_unrecordable_decision_error_names_only_the_event_id(rig, monkeypatc
     message = str(excinfo.value)
     assert "evt_authz_1" in message
     for leaked in ("ACME", "Berlin", "4250", "acct_secret_value", "5732", "10115"):
-        assert leaked not in message
+        assert not says_number(message, leaked)
 
 
 # --- F4: descriptors that carry no merchant identity --------------------------------------------

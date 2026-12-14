@@ -12,7 +12,8 @@ defaults: the sweep's Cloud Run Job is provisioned dark (gate false, trigger pau
 `routes/agent_commerce_reap.py` does not consult the fact at all.
 
 **The sweep is a Cloud Run Job, `merchant-purchasability-sweep`, on the crawl subnet
-`pivota-crawl` (NAT 34.82.199.35), fired hourly by Cloud Scheduler.** It is not a
+`pivota-crawl` (NAT 136.67.250.98 since 2026-10-16; 34.82.199.35 before, kept for rollback), fired
+hourly by Cloud Scheduler.** It is not a
 `services/audit_scheduler` job any more (it was until 2026-09-27): the worker's egress is the
 payment-partner-allowlisted NAT, and every worker deploy restarted its interval clock. See §9.
 
@@ -177,7 +178,7 @@ arrival).
 | variable | default | bounds | what it does |
 |---|---|---|---|
 | `MERCHANT_PURCHASABILITY_SWEEP_ENABLED` | **unset = off** | truthy allowlist: `1`, `true`, `on`, `yes` (case/space-insensitive) | **DIAL 1 of 2** (`db.merchant_purchasability.is_sweep_enabled`). Gates the sweep JOB and nothing else. Off = the job contacts no merchant, which matters because every check creates an abandoned checkout on a live store. **Set on the sweep's Cloud Run Job by `setup_merchant_purchasability_sweep_job.sh` — `--enable` sets it true, a run without the flag sets it false.** A value on `web` or `worker` does nothing to the sweep (on `web` it only feeds the ops route's informational `sweep_enabled`) |
-| `MERCHANT_PURCHASABILITY_ENFORCE` | **unset = off** | same truthy allowlist | **DIAL 2 of 2** (`db.merchant_purchasability.is_enforcement_enabled`). Gates the CONSUMERS and nothing else: the Reap route's `merchant_not_purchasable` refusal and the checkout tier's downgrade. Off = a missing fact refuses nothing. Also the `enforced` field the gateway reads |
+| `MERCHANT_PURCHASABILITY_ENFORCE` | **unset = off** | same truthy allowlist | **DIAL 2 of 2** (`db.merchant_purchasability.is_enforcement_enabled`). Gates the CONSUMERS and nothing else: the Reap route's `merchant_not_purchasable` refusal, the checkout tier's downgrade, and the offers.resolve and product-card cart mints (a browse-only merchant is minted a `referral_only` PDP instead of a prefilled cart — see "The offers.resolve mint" and "The product-card lanes" in §9). Off = a missing fact refuses nothing. Also the `enforced` field the gateway reads |
 | `MERCHANT_PURCHASABILITY_TTL_HOURS` | `72` | `1`–`720` | how long one positive fact stays positive. 720 h is 30 days; past that "fresh" is not a word that means anything |
 | `MERCHANT_PURCHASABILITY_BUYER_VANTAGE` | `worker` | any string, truncated to 32 chars | the vantage `is_purchasable` demands a positive fact **FROM**. See §6 — this is the dial that decides whose question the gate is answering |
 | `VANTAGE_PROXY_URL` | **unset** | must start `http://` or `https://`, else ignored | when set, every merchant is ALSO checked through that proxy and recorded under vantage `proxy`. Anything else is ignored rather than handed to httpx, which would raise inside the run |
@@ -227,7 +228,7 @@ door.
 ### `worker` now means OUR CRAWL EGRESS
 
 Since 2026-09-27 the sweep runs in a Cloud Run Job on `pivota-crawl`, so vantage `worker` names
-**the crawl egress (NAT 34.82.199.35)** — not the worker service, and never the payment NAT
+**the crawl egress (NAT 136.67.250.98 since 2026-10-16; 34.82.199.35 before)** — not the worker service, and never the payment NAT
 (8.231.167.230) the worker leaves from. The name was kept deliberately; the alternative was a new
 vantage (say `crawl`) with `MERCHANT_PURCHASABILITY_BUYER_VANTAGE` switched to it. Measured on
 2026-09-27: prod `web` has `MERCHANT_PURCHASABILITY_ENFORCE=1` and **no**
@@ -429,7 +430,8 @@ negotiable.**
 
 ### The egress rule
 
-**The sweep must only ever run from `pivota-crawl` (NAT 34.82.199.35).** Never from `worker`,
+**The sweep must only ever run from `pivota-crawl` (NAT 136.67.250.98 since 2026-10-16;
+34.82.199.35 before, kept reserved for rollback).** Never from `worker`,
 `web` or a job on the `default` subnet: their egress is 8.231.167.230, **the address payment
 partners allowlist**, and every check renders a merchant checkout. NAT port exhaustion is per-IP;
 ~50 requests over 37 Cloudflare-fronted domains in ~1 minute once tripped a cross-domain, IP-level
@@ -503,7 +505,7 @@ unions a third lane (`_CONNECTED_LANE_SQL`):
   they are never defaulted. A wrong region costs one abandoned checkout and a negative fact,
   which is the same answer as no fact.
 
-**Every connected store is a test store today** (Peng, 2026-09-29). There is no real
+**Every connected store is a test store today** (the owner, 2026-09-29). There is no real
 outside-merchant connection yet; the lane exists so the first one is covered on day one.
 
 Measured on prod 2026-09-29, applying the policy to the lane's own rows: **6 rows → 4
@@ -586,9 +588,10 @@ now unions a fourth lane, `_cart_mint_lane`:
   when there is none.
 
 ```sql
--- The scan cache: one row per attempt, newest first. `hosts` is [[host, market, seeds], ...].
+-- The scan cache: one row per attempt, newest first. `hosts` is [[host, market, seeds], ...]
+-- for the cart-mint lane, plus the warm-click lane's tagged 4-element entries (counted below).
 SELECT scanned_at, complete, reason, seeds_scanned, cart_seeds, elapsed_ms,
-       json_array_length(hosts::json) AS keys
+       (SELECT count(*) FROM json_array_elements(hosts::json) e WHERE json_array_length(e) = 3) AS keys
   FROM merchant_purchasability_cart_mint_scans
  ORDER BY scanned_at DESC LIMIT 10;
 ```
@@ -597,6 +600,122 @@ SELECT scanned_at, complete, reason, seeds_scanned, cart_seeds, elapsed_ms,
 `DELETE FROM merchant_purchasability_cart_mint_scans WHERE scanned_at >= date_trunc('day', now()) + interval '5 hours';`
 The next hourly run scans. **To roll the cache back**, drop the table
 (`db/migrations/down/245_…`). The next run recreates it and scans once.
+
+### The warm-click lane (2026-11-08)
+
+The `/r` warm handoff (#2729, `OUTBOUND_WARM_HANDOFF_FACT_ELIGIBLE`) gave the fact a third
+consumer: `offers.resolve` signs `warm_fact: human_handoff` into a COLD seed link when
+`human_handoff_allowed(<destination host>, <listing market>)` answers yes, and the click is then
+upgraded to a prefilled checkout. That read asks for the destination host of a link that mints
+**no cart**, so none of the four lanes above named it. Measured on prod 2026-11-08 (read-only):
+the four lanes held 196 keys; active seeds pointed at 489 (destination host × market) keys, and
+**310 of them (23,221 seeds) were in no lane; 303 had no fact row at all**. Mostly cross-retailer
+seeds: they carry no shop domain, so the minter builds no cart on them.
+
+`load_population` now adds a fifth lane, `warm-click`:
+
+* **The host** is `normalize_domain(url)` for both spellings the mint may ask (`canonical_url or
+  destination_url`, and the destination), exactly the key `warm_fact` reads.
+* **Never an affiliate destination** (`is_affiliate_destination`, the gateway's own reference): a
+  stamp skip and a click knockout, so a fact about it gates nothing.
+* **Every other stamp skip is ignored on purpose** (a cart, a named variant, stock, a preflight
+  refusal): they vary per request, and a population narrower than the consumer is a link that can
+  never warm. The superset only re-checks hosts the cart-mint lane names anyway.
+* **The market** is the seed row's `market`, as for the cart-mint lane (the stamp is signed only
+  when the listing market equals the request market). Never defaulted: a market-less seed is
+  counted in `population_skipped_market_unknown` once per lane that names it.
+* **No catalog variant hint**, as for the cart-mint lane: the preflight picks the storefront's
+  first available variant itself.
+* **Not filtered to Shopify, but guarded** (be#2772 review). About a third of the new keys are not
+  Shopify by the variant-id shape. A big retailer's bot wall answers the catalog read with a 429
+  or a Cloudflare challenge, which is a THROTTLE signal, so unguarded, three of them in one run
+  trip the IP breaker and stop it. And the ~300 never-checked keys, swept first, would push every
+  existing key's re-check back by about a day. So:
+  - **A per-run cap.** One staleness order over every key, but warm-only keys (named by no other
+    lane) take at most `MERCHANT_PURCHASABILITY_WARM_CLICK_MAX_PER_RUN` = 8 slots of a run. The
+    other lanes' due keys always keep the rest (16 of `BATCH` = 24), and a warm-only key is never
+    re-checked ahead of a staler one of theirs. Both numbers are pinned in the setup script.
+  - **Proven Shopify before it counts.** A warm-only key is proven when its last check gave a
+    verdict only a Shopify storefront gives (`SHOPIFY_STOREFRONT_VERDICTS`: ELIGIBLE, a Shopify
+    sign-in or password wall, a 410 permalink, a checkout page...), **or when it held a card
+    positive recently**: its `positive_until` (armed only by `ELIGIBLE` with a card checkout)
+    ended less than `..._WARM_CLICK_STICKY_DAYS` = 14 days ago, and its last check was not a
+    no-catalog answer. So one throttle on a card-positive store does not unprove it, and a host
+    that has left Shopify stops counting within two weeks, or at its first no-catalog answer.
+    **The sticky rule covers card stores only.** A `NO_CARD_PAYMENT` or `PRICE_DRIFT` store (warm-
+    positive, but no card window), or one demoted since, is unproven by one throttle for that run.
+    Widening it to `consecutive_failures > 0` would also make a non-Shopify site that redirects
+    `/products.json` to a sign-in page sticky, so it is not done. Unproven requests feed
+    neither the IP breaker nor the shared Shopify-edge budget; the run's own 1.5 s pacer still
+    spaces them.
+  - **Weekly for no catalog.** A warm-only key whose last check found no Shopify catalog
+    (`VARIANT_UNVERIFIED` with `products_json_page_1_status_404`, `_410`, or `_200` with a body
+    that is not a product list; never a 5xx, a 403 or a throttle, which are transient) is
+    re-checked only every `..._WARM_CLICK_NOT_SHOPIFY_RECHECK_DAYS` = 7 days, and is counted in
+    `SweepReport.population_deferred_not_shopify` meanwhile. It stays in `population_total`.
+    A key that held a card positive within the 14-day sticky window is never deferred: one odd
+    page-1 answer from a store we have checked out on is far likelier transient.
+  - A key another lane also names is that lane's key: no cap, always proven, never deferred.
+* **Same daily scan, same cache row.** The lane is computed in the cart-mint scan's pass over the
+  seeds (no second read of the seed table) and cached in the same `hosts` array as tagged entries
+  `[host, market, seeds, "warm-click"]`, so it needed no DDL. An image that predates the lane
+  reads only 3-element entries and ignores them; a scan written by such an image carries none,
+  so **after re-imaging the job the lane fills at the next 05:00Z scan** (or force a rescan as
+  above).
+* The run log line gains `warm_seeds=… warm_keys=…`, and the census reports
+  `warm-click keys by state` and `warm-click seeds by state`.
+
+```sql
+-- Warm-click keys in the newest scan (the 4-element entries tagged 'warm-click'; the one tagged
+-- 'warm-click-seeds' carries the lane's seed count).
+SELECT scanned_at, complete,
+       (SELECT count(*) FROM json_array_elements(hosts::json) e
+         WHERE json_array_length(e) = 4 AND e->>3 = 'warm-click') AS warm_keys
+  FROM merchant_purchasability_cart_mint_scans
+ ORDER BY scanned_at DESC LIMIT 3;
+```
+
+**A seed with no market (`''`) fails closed.** Neither this lane nor the cart-mint lane keys it, so
+it is never swept and never gets a fact; it is counted in `population_skipped_market_unknown` once
+per lane that names it (one such seed can count twice). Whatever a request then asks for that
+host, the fact read answers no.
+
+**Rollback, two levers:**
+- **To stop warm upgrades now:** remove `OUTBOUND_WARM_HANDOFF_FACT_ELIGIBLE` from `web`
+  (`gcloud run services update web ... --remove-env-vars OUTBOUND_WARM_HANDOFF_FACT_ELIGIBLE`, in
+  the controller's quiet window; backend deploys keep hand-set env). That stops new stamps, and a
+  stamped token is no longer eligible at click (see docs/runbooks/outbound_warm_handoff_rollout.md).
+  The sweep cap does NOT do this: facts already gathered keep stamping until they expire.
+- **To stop sweeping the lane:** set `WARM_CLICK_MAX_PER_RUN=0` in the setup script and re-run it
+  with `--enable`. That takes the lane out of the population; the other four lanes are unchanged.
+  A hand `gcloud run jobs update --update-env-vars MERCHANT_PURCHASABILITY_WARM_CLICK_MAX_PER_RUN=0`
+  works at once but is reset by the next run of the setup script.
+
+**The directory freshness check follows the job's dials, a day late at most.** The R-03 check
+(`services/freshness_clock_check.py`, on the `worker`, behind `FRESHNESS_DIRECTORY_CHECK_ENABLED`)
+keeps a clock on every key the sweep refreshes. It reads `WARM_CLICK_MAX_PER_RUN`,
+`WARM_CLICK_NOT_SHOPIFY_RECHECK_DAYS`, `WARM_CLICK_STICKY_DAYS` and `MERCHANT_PURCHASABILITY_TTL_HOURS` from what the job
+**published with its daily cart-mint scan** (the `sweep-dial` entries of the scan row), not from the
+worker's environment, so a rollback on the job takes the warm-only keys off the clock at the next
+05:00Z scan, well inside the 72 h before any of them could page. Its summary line echoes the three
+values and `dials_source`:
+
+- `sweep_scan`: the job's published values are in use. Nothing else to do.
+- `env`: the newest complete scan carries no dials (the job image predates the publish, or the scan
+  is from before the re-image). The check is then using the **worker's** environment. **Until
+  `dials_source` reads `sweep_scan`, set the same dial on the worker too** (`gcloud run services
+  update worker --update-env-vars ...`), or about 72 h after a rollback every warm-only key pages
+  as stale for good. Re-imaging the job (below) is what makes it publish.
+
+**`MERCHANT_PURCHASABILITY_TTL_HOURS` must be the same value on `web` and on the sweep job.** The
+job's value arms `positive_until` (what the card gate reads) and is the limit the freshness check
+uses; `web`'s value is what the warm-handoff gate (`human_handoff_allowed`) compares `checked_at`
+with. Only one value is meaningful: with a shorter TTL on `web`, the handoff gate drops a merchant
+before the freshness check pages. Change it on both, in one step.
+
+**The job never redeploys on merge.** Re-image it with the setup script **and `--enable`**
+(without it the script DISARMS the lane):
+`infra/gcp/setup_merchant_purchasability_sweep_job.sh prod <backend-tag> --enable`.
 
 ### Capacity: a population larger than the batch (2026-09-28)
 
@@ -623,7 +742,8 @@ pathological merchant (~300 s) ≈ 810 s — inside the 1200 s task timeout. The
 measured from the start of the run, scan included, so a slow scan shortens the checks, never the
 other way round.
 
-**No `BATCH` or `BUDGET_SECONDS` change is needed**, and raising `BATCH` buys little:
+**No `BATCH` or `BUDGET_SECONDS` change was needed** for this lane (2026-09-28; the warm-click lane
+later raised `BATCH` to 24, see below), and raising `BATCH` buys little:
 - *Coverage* depends on the batch, not on the time per target, so it is the same at 10.4 s as at
   4.4 s.
 - *Budget.* At 10.4 s a run fits ~52 targets in the 600 s budget after a 60 s scan. `BATCH` = 40
@@ -643,8 +763,28 @@ other way round.
 | checks (= abandoned checkouts) per merchant per day, 21 × 20 / *T* | ~5.6 | ~1.8 |
 | first full pass after arming (every key has a fact) | ~4 h | ~12–15 h |
 
-The rotation stops keeping every positive fact fresh only past *T* ≈ 1,240 (62 runs of 20 inside
-72 h). Watch `population_total` and `population_never_checked` in the `SweepReport`: after the
+**With the warm-click lane and its guard (2026-11-09: cap 8 of `BATCH` 24)** *T* ≈ 196 + 310 ≈ 506.
+Estimates, at 21 runs a day with the 01:07 → 05:07 gap counted; "lost runs" means one run in five
+does not happen:
+
+| | average gap | worst gap | worst, 1 run in 5 lost |
+|---|---|---|---|
+| the other lanes' 196 keys (≥ 16 slots a run) | ~14 h (was ~11 h) | ~16 h | ~20 h |
+| warm-only keys, first pass (303 never-checked at 8 a run, ~38 runs) | — | ~43 h | ~54 h |
+| warm-only keys, steady (~210 at ~154 a day, the ~100 no-catalog ones weekly) | ~33 h | ~36 h | ~44 h |
+
+All inside the 72 h TTL. At the earlier cap of 6 of 20 the first pass's worst gap was ~61 h, and
+~76 h with lost runs. That fails closed (the link stays a product page), but loses upgrades.
+
+- **Run length:** 24 checks at ~10.4 s ≈ 250 s, inside the 600 s budget. The request RATE per check is
+  unchanged; there are 4 more checks a run.
+- **Watch:** `population_never_checked` should fall by ~8 a run, and `population_deferred_not_shopify`
+  should settle near ~100. If a warm-only key's re-check gap passes ~60 h, raise the cap and `BATCH`
+  together in the setup script (e.g. 10 of 30, ~310 s of checks).
+
+The rotation stops keeping every positive fact fresh only past *T* ≈ 1,000 keys of the OTHER lanes
+(63 runs of their 16 slots inside 72 h; the warm-click lane's 8 slots rotate separately, see the
+capacity table above). Watch `population_total` and `population_never_checked` in the `SweepReport`: after the
 first rotation `population_never_checked` should read ~0, and a key that stays never-checked is
 one the rotation is not reaching. If *T* ever approaches that limit, raise `BATCH` in
 `infra/gcp/setup_merchant_purchasability_sweep_job.sh` (the task timeout is derived from it) —
@@ -756,7 +896,8 @@ abandoned checkouts double). A dark job executed by hand exits 0 and contacts no
    something, and §6 is where to look.
 5. **Verify coverage merchant by merchant** through
    `GET /ops/merchant-purchasability?domain=…&market=…`. Every merchant you expect to be
-   purchasable must read `"tier": "purchase"`. If one stays `browse_only`, the response's `note`
+   purchasable must read `"tier": "purchase"` (and `"human_handoff_tier": "purchase"` for a cart
+   handed to a human — `NO_CARD_PAYMENT` reads `browse_only` / `purchase`). If one stays `browse_only`, the response's `note`
    names the three candidate reasons — a positive row under a DIFFERENT vantage, an expired
    window, or two consecutive negatives — and §7's demotion query tells you which. **Do not skip
    this step:** it is the only thing standing between step 6 and a 409 on a live merchant.
@@ -1099,6 +1240,106 @@ carries no market today, so it cannot be keyed and keeps failing open; it must f
 market carrier (the buyer's shipping country, or the market the session was created for) before
 the re-read can ask this route. Once it does, it may call this route with no `market` and will get
 the explicit `market_unknown` answer instead of a 422.
+
+### The offers.resolve mint (2026-09-27)
+
+`offers.resolve` mints an `/r` link per external-seed offer, and where it can build a Shopify cart
+permalink the link lands the buyer **in a prefilled cart** (`join_mode: cart_permalink`). The
+warm-handoff click lane deliberately skips a cart join (`is_already_cart_join`), so nothing between
+the mint and the buyer ever asked this fact — a merchant the Reap rail refuses was still handed out
+as a one-click cart. Measured on prod 2026-09-27: 432 active-seed offers mint a cart, **358 of them
+(47 of 53 hosts) with no positive fact in any market**.
+
+Under `MERCHANT_PURCHASABILITY_ENFORCE` the mint (`routes/agent_shop_gateway._CartPurchasabilityGate`)
+now asks first. **It asks the HUMAN cart's question, `human_handoff_allowed`, not the Reap rail's
+`is_purchasable`** (the owner, 2026-10-09):
+
+| state | cart? | DB read |
+|---|---|---|
+| dial off | kept — byte-identical token and payload | none |
+| dial on, request names no ISO-2 market (`market_unknown`) | **declined** | none |
+| dial on, a fresh fact from the buyer vantage with verdict `ELIGIBLE`, `NO_CARD_PAYMENT` or `PRICE_DRIFT` | kept | one per host per request |
+| dial on, a fresh fact nobody can buy under: `LOGIN_REQUIRED`, `PASSWORD_PAGE`, `NOT_ACCEPTING_ORDERS`, `VARIANT_GONE` | **declined** | one per host per request |
+| dial on, anything else (no row, last check older than the TTL, an unverifiable verdict, wrong vantage, DB error) | **declined** | one per host per request |
+
+**Why the two readers part on `NO_CARD_PAYMENT`.** That verdict means the checkout's accept-list
+was read and holds no *on-site* card line. For the Reap rail — a card paid with nobody present —
+that is a confirmed negative. For a human it is nothing: the PR controller's spot-check on
+2026-10-09 found **643 of 839 negative cart seeds (26 hosts) were `NO_CARD_PAYMENT`**, and most of
+those checkouts take cards through an *offsite* provider (Eximbay, Payfast, "Pay via Cards /
+Wallets / Bank Transfer") that a human completes without noticing; the rest take PayPal. The
+first cut of this gate (`is_purchasable`) would have turned every one of them into a referral.
+Freshness for the human reader is the **last check inside the TTL** (`checked_at`), because
+`positive_until` is armed only by `ELIGIBLE` + card and the whole point is a verdict that never
+arms it. The preflight, the sweep and the fact's three write rules are unchanged; `is_purchasable`
+and the Reap rail are unchanged.
+
+The ops route publishes both answers: `tier` (the rail's) and `human_handoff_tier` (the mints').
+~~**The gateway's own gate (`PIVOTA-Agent src/offers/offersPriority.js`) strips `execution_spec.cart_url`
+on `tier`** — the rail's field — so when armed it has the same defect on human carts; it must read
+`human_handoff_tier` instead.~~ **Fixed in PIVOTA-Agent (client "rule 7", 2026-10-09):**
+`merchantPurchasabilityClient.shouldOfferPurchase` takes a `rail`; its three human seams (the offer
+stamp and `offers.resolve`, the warm cart, the escalation `continue_url`) name `RAIL.human` and act
+on `human_handoff_tier` when the answer carries it (else `tier`, so a backend before #2411 reads as
+before); the Reap agentic lane names `RAIL.card` and acts on `tier`. An unnamed rail is the card
+rail. One read serves both. The gateway's gate is still unarmed in prod.
+
+A decline removes the **cart**, never the offer: `execution_spec.cart_url` / `variant_id` null,
+`rail: referral`, `tracking.join_mode: referral_only`, `cart_prefilled: false`, and the `/r` hop
+signs the attributed PDP. The token ctx carries `purchasability_tier: browse_only`, and
+`evaluate_warm_eligibility` knocks such a token out (`warm_reason=purchase_declined`) — otherwise
+the warm lane would rebuild the refused cart at click time. The key is absent on every other
+token.
+
+The market is the **request's** (`payload.market`), never the seed row's listing market and never
+the `or "US"` serving default. So a market-less caller (the UCP `get_offers` tool today) loses its
+carts even on merchants that are positive for US — the same answer the gateway's own gate gives.
+
+**A declared storefront market is a market; a per-request fallback is not** (the owner, 2026-10-09).
+"Never default a market" forbids a *fallback*: a value a door fills in when the caller said nothing
+(`or "US"`, a browser language, a geo-IP guess made on the caller's behalf). It does not forbid a
+*declaration*: a surface that serves exactly one market may state that market on every call, and
+the door then has a real buyer market to key on. agent.pivota.cc's `STOREFRONT_MARKET = 'US'`
+(agent-ui #376) is such a declaration — the storefront prices everything in USD and offers no
+other market — and it keys this gate correctly. The distinction is *who decided*: the surface that
+owns the buyer relationship declares; a door downstream never guesses. When agent-ui starts
+serving a buyer's own market (from their location, as the partner surfaces do with
+`buyer_region`), it declares that market per request instead; the rule and the gate do not change.
+
+Measured 2026-10-09, 7 days: of 242 find_products_multi requests reaching this door, the 216
+market-less ones were CI gates and probes, the gateway's own re-invokes and the Aurora chat skill —
+not buyers (see the PIVOTA-Agent follow-ups). Real buyers through agent.pivota.cc already carry
+the declaration.
+
+### The product-card lanes (2026-09-27)
+
+The card lanes mint the same seeds' cart links, and now ask the same gate with the same table
+above. Each builds **one gate per request on its request carrier** — the value its
+`request_market_observed` reads — and decides **before** the mint, so the nulled cart id feeds
+both the mint and `_seed_attribution_from_redirect` (which refuses unless its recomposed primary
+equals the signed dest). A declined card has no `cart_url`, `tracking.join_mode: referral_only`,
+an attributed PDP `destination_url`, and the same `purchasability_tier: browse_only` in its token.
+
+| lane | request market | volume, 14 days to 2026-09-27 |
+|---|---|---|
+| `POST /attribution/external-seed-links` (`mint_external_seed_links`) | `body.market` (never `candidate.market`, which is the seed row's) | 477 calls from the gateway (464 × 200, 13 × 504) |
+| find_products_multi seed cards + `_build_prefetched_external_seed_wrappers` | `_request_market_for_multi` (`search.market`, then `metadata.market`); **one gate shared by both** | 2,658 at the gateway door; 404 caller requests reached this door, **389 (96%) named no market** (`multi.invoke.market`) |
+| `_attach_connected_product_redirects` | its `request_market` keyword: `_request_market_for_multi` from the find_products_multi wrapper, `metadata.market` from find_products / get_product_detail | find_products 0, get_product_detail 1 |
+
+What that means under enforcement:
+
+* **A market-less find_products_multi request gets no seed carts at all** — 96% of them today,
+  until the UI sends `metadata.market` (agent-ui #376). With a market, only hosts with a fresh
+  positive worker fact keep their cart.
+* **Connected-store cards are referrals** until the sweep covers them: its population is the Reap
+  variant ledger plus the Tier B cart-link allowlist, and connected stores are in neither.
+  Measured 2026-09-27: 2 active connected Shopify stores (one host, 2 cached products), 0 facts.
+  The connected lane's served `market` and its `market_observed` are unchanged; only the gate reads
+  `request_market`.
+* A link the caller hands the prefetched lane already minted (`external_redirect_url` on the
+  candidate) is left as minted. The gateway's JS-built candidates carry none today.
+* `tests/test_purchase_gate_market_not_defaulted.py::test_every_purchasability_gate_is_built_on_the_request_market`
+  resolves every `_CartPurchasabilityGate(...)` argument back to its leaves against an exact list.
 
 ### Rolling back
 

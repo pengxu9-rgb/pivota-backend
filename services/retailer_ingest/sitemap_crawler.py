@@ -1,6 +1,6 @@
 """Generic sitemap-driven retailer crawler + deterministic product extraction.
 
-Politeness: identifies as PivotaBot, bounds body size + timeout, and crawls with
+Politeness: identifies with the declared crawler User-Agent, bounds body size + timeout, and crawls with
 a small bounded thread pool (default 6). Callers should respect the retailer's
 robots.txt before enumerating (StyleKorean's allows /product/*; see the adapter).
 
@@ -21,13 +21,14 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional
 
+from services.crawl_identity import DECLARED_USER_AGENT
 from services.external_offers_service import (
     _availability_from_raw,
     _extract_jsonld_offer,
     _parse_jsonld_texts,
 )
 
-USER_AGENT = "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+USER_AGENT = DECLARED_USER_AGENT
 _MAX_BODY_BYTES = 2_000_000
 _FETCH_TIMEOUT_S = 25
 # Per-request politeness delay (each pool worker sleeps this long before its

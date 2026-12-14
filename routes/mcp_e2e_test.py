@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 from db.database import database
-from utils.auth import get_current_user
+from utils.auth import EMPLOYEE_STAFF_ROLES, get_current_user
+from utils.tenant_scope import assert_merchant_scope
 import httpx
 import json
 import logging
@@ -16,6 +17,7 @@ from adapters.bigcommerce_adapter import (
     normalize_bigcommerce_store_hash,
 )
 from adapters.woocommerce_adapter import normalize_woocommerce_store_url
+from utils.secret_fingerprint import secret_fingerprint
 
 logger = logging.getLogger(__name__)
 # No prefix here: main.py mounts this router at the real prefix AND at the
@@ -87,7 +89,11 @@ async def run_mcp_e2e_test(
     3. Inventory data availability
     4. Order processing capability
     5. ALL Payment processors readiness
+
+    The merchant itself or staff: the tests exercise the merchant's stored
+    store and PSP credentials and report on them.
     """
+    assert_merchant_scope(current_user, merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     start_time = datetime.now()
     tests: List[MCPTestResult] = []
     
@@ -232,7 +238,7 @@ async def _test_single_store_api(platform: str, domain: str, api_key: str, name:
                     parsed = json.loads(api_key)
                     token = parsed.get("access_token") or parsed.get("token") or api_key
                     token_source = "json_parsed"
-                    logger.info(f"Shopify token parsed from JSON: {token[:15]}...")
+                    logger.info(f"Shopify token parsed from JSON: {secret_fingerprint(token)}")
             except Exception as parse_error:
                 logger.warning(f"Failed to parse Shopify token as JSON: {parse_error}")
                 token_source = "parse_failed"

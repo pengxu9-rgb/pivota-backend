@@ -35,6 +35,9 @@ Job registration happens at start-up time. Currently registers:
   generates prior-month partner settlement files from snapshots.
 - `settlement_file_transfer` — in-process monthly day-10 UTC cron,
   transfers prior-month pending settlement files through Stripe Connect.
+  DORMANT unless SETTLEMENT_FILE_TRANSFER_ENABLED is literally 'true' (O-05);
+  T7/T8 (paused) likewise need INVOICE_GENERATION_MONTHLY_ENABLED /
+  PARTNER_SETTLEMENT_MONTHLY_ENABLED to do anything once resumed.
 - `store_lifecycle_reconciliation` — hourly at :17, probes connected stores
   upstream (Shopify shop.json / Wix products query) and disconnects the ones
   the platform no longer recognises, then re-derives
@@ -54,6 +57,22 @@ Job registration happens at start-up time. Currently registers:
 - `cafe24_reconciliation` — every 15 minutes, replays Cafe24 webhook and
   Data Bridge logs for a bounded least-recently-run store batch. It is dormant
   unless CAFE24_RECONCILIATION_ENABLED is explicitly enabled.
+- `a2a_rail_purchase_poll` — every A2A_RAIL_POLL_INTERVAL_SECONDS (default 20): advance A2A token
+  rail purchases one step each (jobs/a2a_rail_purchase_poll). Dormant unless A2A_RAIL_WORKER_ENABLED
+  and the rail client is configured.
+- `shop_pay_rail_purchase_poll` — every SHOP_PAY_RAIL_POLL_INTERVAL_SECONDS (default 20): advance Shop Pay
+  rail purchases one step each (jobs/shop_pay_rail_purchase_poll). Dormant unless SHOP_PAY_RAIL_WORKER_ENABLED
+  and the buyer-token key ring opens; its complete_checkout has its own flag (SHOP_PAY_COMPLETE_ENABLED).
+- `a2a_rail_contact_purge` — cron at :03/:18/:33/:48: delete the buyer's email and address from A2A
+  purchases opened more than 71 h ago (jobs/a2a_rail_contact_purge), whatever the rail's own dials.
+  On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch. Each run also spends the request
+  fingerprint of purchase keys (both rails) past 71 h whose purchase is terminal or never opened
+  (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
+- `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
+  minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
+- `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
+  detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
+  webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
 - `reap_agentic_purchase_poll` — every REAP_AGENTIC_POLL_INTERVAL_SECONDS
   (default 30), drives jobs/reap_agentic_purchase_poll: requeue stale claims,
   expire overdue purchases (the PII deadline), fail attempt-exhausted ones, then
@@ -90,7 +109,7 @@ import asyncio
 import logging
 import math
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 from config.platform import is_deployed, platform_env, service_name
 from services.worker_flag import worker_flag_override  # the one AUDIT_WORKER_ENABLED parser
@@ -136,11 +155,14 @@ _JOB_RUN_DEADLINES = {
     "identity_reconcile_sweep": 7200,
     "gmv_aggregation_daily": 3600,
     "agent_share_accrual_daily": 3600,
+    "cps_commission_accrual_daily": 3600,
     "gmv_invoice_credit_daily": 3600,
     "audit_stability_canary": 1800,
     # 6-hourly catalog sweeps (bounded per run, stalest-first)
     "pdp_scope_backfill": 7200,
     "catalog_row_trust_backfill": 7200,
+    # hourly CRAWL_FRESH decay recheck (bounded; under the next run's start)
+    "catalog_row_trust_crawl_fresh_recheck": 1800,
     "agent_pdp_view_reconcile": 7200,
     "pdp_will_render_reconcile": 7200,
     # monthly money crons (external calls, must never wedge silently)
@@ -153,6 +175,8 @@ _JOB_RUN_DEADLINES = {
     "cafe24_reconciliation": 900,
     "audit_health_tick": 600,
     "catalog_onboard_queue_drain": 1500,
+    # hourly; a few hundred job rows plus one evidence read, then at most MAX_PER_RUN inserts
+    "retailer_ingest_weekly_reenqueue": 900,
     "external_conversion_poll": 600,
     "external_seed_catalog_materialization": 600,
     # Orphan card revocation: up to AGENT_CARD_REVOCATION_BATCH (100) orphans per run, each one
@@ -260,11 +284,35 @@ _JOB_RUN_DEADLINES = {
     # try/finally that releases every claim on CancelledError, so a cut run
     # strands no leases and the next tick simply re-claims what it did not reach.
     "reap_agentic_purchase_poll": 600,
+    # Detect reads at most 200 candidates; hand-over starts no new round of 10 after 150 s and one
+    # POST is capped at 10 s, so a tick ends well inside 300 s (a cut tick releases its claims).
+    "agent_purchase_events": 300,
+    # Starts no new step after 60 s. One step is a card read plus at most one write; each call is
+    # bounded by the client's total deadline (60 s) and the first may also mint a token (another
+    # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
+    # step, and a write cut mid-call stays pending for the next holder to reconcile.
+    "a2a_rail_purchase_poll": 300,
+    "shop_pay_rail_purchase_poll": 300,
+    # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
+    # key table (db/purchase_key_retention); no outside call.
+    "a2a_rail_contact_purge": 120,
+    # At most 20 bounded DELETEs of <= 500 rows each on one table; no outside call.
+    "login_otp_purge": 120,
+}
+
+
+#: Deadlines of jobs registered ONLY while their flag is on (R-03). Kept out of
+#: `_JOB_RUN_DEADLINES` so that table still names exactly the jobs registered with every flag off
+#: (tests/test_scheduler_job_isolation.py holds that both ways).
+_FLAGGED_JOB_RUN_DEADLINES: Dict[str, float] = {
+    # R-03 over the protocol directory: the directory's own build (waited on for at most 15 s), the
+    # sweep's population reads (cart-mint lane from its cache) and three small table reads.
+    "freshness_directory_check": 300,
 }
 
 
 def run_deadline_for(job_id: str) -> float:
-    d = _JOB_RUN_DEADLINES.get(job_id)
+    d = _JOB_RUN_DEADLINES.get(job_id, _FLAGGED_JOB_RUN_DEADLINES.get(job_id))
     if d is None:
         logger.warning(
             "audit_scheduler: job %r has no entry in _JOB_RUN_DEADLINES; using "
@@ -272,6 +320,34 @@ def run_deadline_for(job_id: str) -> float:
         )
         return _DEFAULT_RUN_DEADLINE_SECONDS
     return float(d)
+
+
+# Money jobs with no agreed commission model behind them (FIX_PLAN O-05 / D-04). Each runs only
+# when its flag is literally "true" (case and surrounding spaces ignored; "1"/"yes"/"on" do NOT
+# arm it). Read at RUN time, so an operator arms or disarms without a redeploy, and a forced
+# run-now (POST /admin/scheduler/jobs/{id}/run-now) or a resume obeys the same gate.
+#   settlement_file_transfer    — Stripe Connect transfers to channel partners (money OUT).
+#   partner_settlement_monthly  — T8: settlement snapshots + legacy pending payout rows.
+#   invoice_generation_monthly  — T7: Stripe invoices to merchants for GMV take.
+# The flags and the literal-true parse live in services/money_flags.py (one parser for the
+# scheduler and the services that move money); re-exported here under the same names.
+from services.money_flags import (  # noqa: E402
+    INVOICE_GENERATION_MONTHLY_FLAG,
+    PARTNER_SETTLEMENT_MONTHLY_FLAG,
+    SETTLEMENT_FILE_TRANSFER_FLAG,
+    money_job_enabled,
+)
+
+
+def _skip_money_job(job_id: str, flag: str) -> None:
+    # The "pivota" logger: prod drops a module logger's INFO, and a skipped money job must be
+    # visible in the run's logs.
+    from utils.logger import logger as operator_logger
+
+    operator_logger.warning(
+        "audit_scheduler: %s SKIPPED — %s is not 'true' (raw %r); no money job ran",
+        job_id, flag, os.getenv(flag),
+    )
 
 
 def scheduler_diagnostics() -> dict:
@@ -358,7 +434,10 @@ def _queue_worker_enabled() -> bool:
     # On a managed host, only production drains the shared queue; the shim's
     # fail-closed "production" therefore keeps the prod worker running, which
     # is the direction this gate has always erred in.
-    if is_deployed() and platform_env() in ("staging", "development", "test"):
+    # The partner sandbox (PIVOTA_ENV=sandbox) is off by default like staging: its worker opts in
+    # with AUDIT_WORKER_ENABLED=true, and config.sandbox_guard then requires a
+    # SCHEDULER_JOB_ALLOWLIST naming only sandbox-safe jobs.
+    if is_deployed() and platform_env() in ("staging", "sandbox", "development", "test"):
         return False
     return True
 
@@ -589,6 +668,95 @@ async def start_scheduler() -> None:
             coalesce=True,
         )
 
+        # Rail-purchase webhook events (payment orchestration P1): detect events from the
+        # agent_purchases ledger and hand them to the agent webhook sender. Dormant unless
+        # AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED (checked inside the job).
+        # max_instances=1 + coalesce: a slow tick never stacks; the hand-over claim is the fence.
+        from jobs.agent_purchase_events import (
+            job_interval_seconds as _ape_interval_seconds,
+            run_agent_purchase_events,
+        )
+        _ape_interval = _ape_interval_seconds()
+        _add_job(
+            run_agent_purchase_events,
+            "interval",
+            seconds=_ape_interval,
+            id="agent_purchase_events",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=_ape_interval,
+            coalesce=True,
+        )
+
+        # The A2A token rail's purchase worker (payment orchestration P2b): one step per claimed
+        # purchase. Dormant unless A2A_RAIL_WORKER_ENABLED and the rail client is configured (both
+        # checked inside the job). max_instances=1 + coalesce; the ledger claim is the fence.
+        from jobs.a2a_rail_purchase_poll import (
+            job_interval_seconds as _a2a_interval_seconds,
+            run_a2a_rail_purchase_poll,
+        )
+        _a2a_interval = _a2a_interval_seconds()
+        _add_job(
+            run_a2a_rail_purchase_poll,
+            "interval",
+            seconds=_a2a_interval,
+            id="a2a_rail_purchase_poll",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=_a2a_interval,
+            coalesce=True,
+        )
+
+        # The Shop Pay rail's purchase worker (ADR-036): one step per claimed purchase. Dormant unless
+        # SHOP_PAY_RAIL_WORKER_ENABLED and the buyer-token key ring opens (both checked inside the job); its one
+        # complete_checkout has its own flag. max_instances=1 + coalesce; the ledger claim is the fence.
+        from jobs.shop_pay_rail_purchase_poll import (
+            job_interval_seconds as _shop_pay_interval_seconds,
+            run_shop_pay_rail_purchase_poll,
+        )
+        _shop_pay_interval = _shop_pay_interval_seconds()
+        _add_job(
+            run_shop_pay_rail_purchase_poll,
+            "interval",
+            seconds=_shop_pay_interval,
+            id="shop_pay_rail_purchase_poll",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=_shop_pay_interval,
+            coalesce=True,
+        )
+
+        # The A2A buyer-contact purge on its OWN clock: the worker's tick purges too, but only while the
+        # rail's dials are on, and the buyer terms promise deletion within 72 h regardless. On by default;
+        # A2A_RAIL_CONTACT_PURGE_DISABLED (checked inside the job) is the kill switch. Cron, not interval: a
+        # redeploy must not push the next run back (jobs/a2a_rail_contact_purge has the arithmetic).
+        from jobs.a2a_rail_contact_purge import run_a2a_rail_contact_purge
+        _add_job(
+            run_a2a_rail_contact_purge,
+            "cron",
+            minute="3,18,33,48",
+            id="a2a_rail_contact_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Email login codes past their use, with their email and IP (jobs/login_otp_purge). On by default;
+        # LOGIN_OTP_PURGE_DISABLED (checked inside the job) is the off switch. Cron, not interval: a
+        # redeploy must not push the next run back.
+        from jobs.login_otp_purge import run_login_otp_purge
+        _add_job(
+            run_login_otp_purge,
+            "cron",
+            minute="7,22,37,52",
+            id="login_otp_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
         # Store-lifecycle reconciliation (issue #1648): probe stores we believe
         # are connected against their upstream platform and disconnect the ones
         # that are gone, then re-derive catalog_merchants.status from
@@ -681,6 +849,24 @@ async def start_scheduler() -> None:
             replace_existing=True,
             misfire_grace_time=600,
             coalesce=True,
+        )
+
+        # Re-enqueue of every done retailer-ingest cohort before its last price read ages out, each with an
+        # explicit options.market (services/retailer_ingest/weekly_reenqueue.py). Hourly; a cohort is due
+        # when its last applied read is INTERVAL_HOURS old. OFF BY DEFAULT: the tick returns before touching
+        # the database unless RETAILER_INGEST_WEEKLY_REENQUEUE_ENABLED is set. Database-only (it crawls
+        # nothing), so it runs here rather than in the crawl-subnet drain, whose image is pinned and rolled
+        # by hand.
+        from jobs.retailer_ingest_weekly_reenqueue import run_retailer_ingest_weekly_reenqueue_tick
+        _add_job(
+            run_retailer_ingest_weekly_reenqueue_tick,
+            "cron",
+            minute=11,
+            id="retailer_ingest_weekly_reenqueue",
+            replace_existing=True,
+            misfire_grace_time=1800,
+            coalesce=True,
+            max_instances=1,
         )
 
         # P2.2: drive queued audit_runs through the async lifecycle.
@@ -843,6 +1029,9 @@ async def start_scheduler() -> None:
             2026-07-02 -> period = 2026-06-01..2026-06-30. Idempotent on
             billing_runs.idempotency_key.
             """
+            if not money_job_enabled(INVOICE_GENERATION_MONTHLY_FLAG):
+                _skip_money_job("invoice_generation_monthly", INVOICE_GENERATION_MONTHLY_FLAG)
+                return
             today = _dt.now(_tz.utc).date()
             first_of_this_month = today.replace(day=1)
             last_of_prev_month = first_of_this_month - _td(days=1)
@@ -859,6 +1048,9 @@ async def start_scheduler() -> None:
             invoice cycle has finished. Picks the most recent billing_runs
             row whose status='completed' and runs settlement against it.
             """
+            if not money_job_enabled(PARTNER_SETTLEMENT_MONTHLY_FLAG):
+                _skip_money_job("partner_settlement_monthly", PARTNER_SETTLEMENT_MONTHLY_FLAG)
+                return
             row = await database.fetch_one(
                 "SELECT id, period_start, period_end FROM billing_runs "
                 "WHERE status = 'completed' ORDER BY completed_at DESC LIMIT 1"
@@ -887,7 +1079,15 @@ async def start_scheduler() -> None:
             )
 
         async def _transfer_prior_month_for_all_partners() -> None:
-            """PR #8 day-10 wrapper: transfer prior-month pending settlement files."""
+            """PR #8 day-10 wrapper: transfer prior-month pending settlement files.
+
+            Real Stripe Connect transfers in production. Runs only when
+            SETTLEMENT_FILE_TRANSFER_ENABLED is literally 'true' (O-05: no agreed commission
+            model yet). Off, it reads and writes nothing: pending files stay pending.
+            """
+            if not money_job_enabled(SETTLEMENT_FILE_TRANSFER_FLAG):
+                _skip_money_job("settlement_file_transfer", SETTLEMENT_FILE_TRANSFER_FLAG)
+                return
             today = _dt.now(_tz.utc).date()
             prior_month = (today.replace(day=1) - _td(days=1)).replace(day=1)
             results = await settlement_file_service.transfer_all_pending_for_month(
@@ -970,6 +1170,32 @@ async def start_scheduler() -> None:
             max_instances=1,
         )
 
+        # CPS commission accrual, daily at 02:45 UTC (PAUSED): one ledger row per sale sent to a store under a
+        # live direct CPS deal, priced under the terms in force when it sold; pending entries past their return
+        # window approved; test orders and reported refunds reversed (services/cps_commission_accrual, migration
+        # 314). Resuming it is its own go, and it also needs CPS_COMMISSION_ACCRUAL_ENABLED; with 311/314 not
+        # applied it writes nothing (ledger_ready).
+        async def _run_cps_commission_accrual() -> None:
+            from services.cps_commission_accrual import is_enabled as _cps_enabled, run_once as _cps_run
+
+            if not _cps_enabled():
+                return
+            summary = await _cps_run()
+            logger.info("audit_scheduler: cps_commission_accrual_daily -> %s", summary)
+
+        _add_job(
+            _run_cps_commission_accrual,
+            "cron",
+            hour=2,
+            minute=45,
+            id="cps_commission_accrual_daily",
+            replace_existing=True,
+            misfire_grace_time=900,
+            coalesce=True,
+            max_instances=1,
+            next_run_time=None,  # paused: resuming is its own go
+        )
+
         # GMV invoice credits, daily at 02:15 UTC: what recent refunds took off days already invoiced,
         # computed as PENDING credits. Nothing reaches Stripe here; an admin approves each credit
         # (/admin/billing/invoice-credits). Also decides the channel partner's share of issued
@@ -1049,7 +1275,8 @@ async def start_scheduler() -> None:
         # PR #8 — Stripe Connect transfer, monthly on day 10 02:00 UTC.
         # Registered in-process alongside the audit scheduler; the service
         # itself gates real Stripe transfers to production unless an explicit
-        # staging override env var is set.
+        # staging override env var is set. The job body is a no-op unless
+        # SETTLEMENT_FILE_TRANSFER_ENABLED is literally 'true' (O-05).
         _add_job(
             _transfer_prior_month_for_all_partners,
             "cron",
@@ -1119,6 +1346,7 @@ async def start_scheduler() -> None:
 
         from jobs.catalog_row_trust_backfill_cron import (
             run_catalog_row_trust_backfill_tick,
+            run_catalog_row_trust_crawl_fresh_recheck_tick,
         )
         _add_job(
             run_catalog_row_trust_backfill_tick,
@@ -1128,6 +1356,19 @@ async def start_scheduler() -> None:
             id="catalog_row_trust_backfill",
             replace_existing=True,
             misfire_grace_time=1800,  # fire up to 30min late (post-restart) not skip
+            coalesce=True,
+            max_instances=1,
+        )
+        # CRAWL_FRESH decay recheck (services/catalog_row_trust_upserter), hourly:
+        # a crawl-fresh row whose read aged past N is re-derived within the hour.
+        # A bounded GIN-index read that writes nothing while no row carries the code.
+        _add_job(
+            run_catalog_row_trust_crawl_fresh_recheck_tick,
+            "cron",
+            minute=47,
+            id="catalog_row_trust_crawl_fresh_recheck",
+            replace_existing=True,
+            misfire_grace_time=1800,
             coalesce=True,
             max_instances=1,
         )
@@ -1361,6 +1602,28 @@ async def start_scheduler() -> None:
             max_instances=1,
         )
 
+        # R-03 (FIX_PLAN): a read-only freshness check over the protocol directory that writes alert
+        # lines. REGISTERED ONLY WHILE ITS FLAG IS ON, so with the flag off the registered job set (and
+        # /__scheduler_health) is exactly what it was. A flag change is an env change, i.e. a new
+        # revision, so a registration-time read is the same as a per-tick one here.
+        #
+        # CRON not `interval`: the worker redeploys on every merge, and an interval clock restarts
+        # with it (see the merchant_purchasability_sweep note in the module docstring), which would
+        # starve the check and make its went-silent policy page with the job healthy. Hourly at
+        # :34 (services/freshness_clock_check.py says why that minute).
+        from services import freshness_clock_check
+        if freshness_clock_check.directory_check_enabled():
+            _add_job(
+                freshness_clock_check.run_freshness_directory_check_tick,
+                "cron",
+                minute=freshness_clock_check.DIRECTORY_CRON_MINUTE,
+                id=freshness_clock_check.DIRECTORY_JOB_ID,
+                replace_existing=True,
+                misfire_grace_time=freshness_clock_check.DIRECTORY_MISFIRE_GRACE_SECONDS,
+                coalesce=True,
+                max_instances=1,
+            )
+
         # Repairs orders whose merchant-order create was never QUEUED — an
         # enqueue lost to a DB failure, or an order predating the queue. It
         # ENQUEUES rather than creating, and skips any order that already has a
@@ -1482,10 +1745,14 @@ async def start_scheduler() -> None:
             "+ gmv_aggregation_daily (02:00 UTC, ACTIVE) "
             "+ gmv_invoice_credit_daily (02:15 UTC, pending credits only) "
             "+ agent_share_accrual_daily (02:30 UTC, flag AGENT_SHARE_ACCRUAL_ENABLED) "
-            "+ invoice_generation_monthly (day 2 03:00 UTC, PAUSED) "
-            "+ partner_settlement_monthly (day 3 04:00 UTC, PAUSED) "
+            "+ cps_commission_accrual_daily (02:45 UTC, PAUSED, and flag CPS_COMMISSION_ACCRUAL_ENABLED) "
+            "+ invoice_generation_monthly (day 2 03:00 UTC, PAUSED, and flag "
+            "INVOICE_GENERATION_MONTHLY_ENABLED resolved now as %s) "
+            "+ partner_settlement_monthly (day 3 04:00 UTC, PAUSED, and flag "
+            "PARTNER_SETTLEMENT_MONTHLY_ENABLED resolved now as %s) "
             "+ settlement_file_generate (day 5 02:00 UTC, ACTIVE) "
-            "+ settlement_file_transfer (day 10 02:00 UTC, ACTIVE) "
+            "+ settlement_file_transfer (day 10 02:00 UTC, DORMANT unless "
+            "SETTLEMENT_FILE_TRANSFER_ENABLED is literally 'true' — resolved now as %s) "
             "+ catalog_row_trust_backfill (cron */6h :17, ACTIVE) "
             "+ agent_pdp_view_reconcile (cron */6h :43, ACTIVE) "
             "+ cafe24_reconciliation (15min, flag-gated CAFE24_RECONCILIATION_ENABLED) "
@@ -1518,6 +1785,9 @@ async def start_scheduler() -> None:
             "+ catalog_import_drain_tick (30s, ON by default; kill switch "
             "CATALOG_IMPORT_DRAIN_ENABLED=false — resolved now as %s) "
             "+ catalog_import_stale_reaper (5min, ACTIVE, not flag-gated)",
+            "ON" if money_job_enabled(INVOICE_GENERATION_MONTHLY_FLAG) else "OFF",
+            "ON" if money_job_enabled(PARTNER_SETTLEMENT_MONTHLY_FLAG) else "OFF",
+            "ON" if money_job_enabled(SETTLEMENT_FILE_TRANSFER_FLAG) else "OFF",
             os.getenv("OFFICIAL_DOMAIN_LIVENESS_ENABLED"),
             "ON" if liveness_job_enabled() else "OFF",
             "ON" if _catalog_import_drain_enabled() else "OFF",

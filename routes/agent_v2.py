@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from db.database import database
 from db.orders import get_order
@@ -18,9 +18,18 @@ from models.order import CreateOrderRequest, OrderItem, ShippingAddress
 from models.catalog import PivotPaymentContext
 from models.quote import QuotePreviewRequest
 from routes.agent_api import agent_create_order as agent_v1_create_order
+from routes.agent_api import answer_for_a_create_whose_quote_holds_its_order, validate_order_create_governance
 from routes.agent_api import agent_search_products as agent_v1_search_products
-from routes.agent_api import agent_track_order as agent_v1_track_order
-from routes.agent_auth import AgentContext, get_agent_context
+from routes.fulfillment_api import fulfillment_tracking_answer
+from routes.agent_auth import AgentContext, ensure_checkout_token_order_access, get_agent_context, log_agent_request
+from routes.agent_forwarded_owner import (
+    PARTNER_AGENT_ID_METADATA_KEY,
+    PARTNER_IDENTITY_METADATA_KEY,
+    forwarded_owner_context,
+    order_access_allowed,
+    partner_identity_forwarding_enabled,
+    partner_identity_metadata,
+)
 from routes.agent_checkout_intents import (
     CheckoutIntentItem,
     CreateCheckoutIntentRequest,
@@ -33,8 +42,9 @@ from services.pcs_tier_service import get_merchant_pcs_tier
 from services.agent_governance import validate_request_compat
 from services.platform_capabilities import get_store_platform_capabilities
 from services.psp_capabilities import get_psp_capabilities
-from services.quote_service import QuoteError, QuoteService
+from services.quote_service import QuoteError, QuoteService, caller_may_use_quote, require_quote_for_caller
 from services.refund_observability import build_order_refund_tracking_payload
+from services.request_market import ASSUMED_MARKET, assumed_flag_honoured, market_assumed_label, market_is_unnamed, strict_true
 from services.traffic_taxonomy_service import attach_traffic_taxonomy, build_traffic_taxonomy
 from utils.availability_vocabulary import IN_STOCK, OUT_OF_STOCK, normalize_availability
 
@@ -83,6 +93,16 @@ class SearchProductsRequest(BaseModel):
     fast_mode: bool = False
     payment_context: Optional[PivotPaymentContext] = None
     request_context: Optional[RequestContext] = None
+    # DECISION D-10, internal: the gateway sends `market: "US"` for a call that named no market, and says so here.
+    # Honoured only beside that US: the search is then answered as an ASSUMED US (served as US, never stamped
+    # observed, labelled), exactly as a search that named nothing. Absent/False: unchanged.
+    market_assumed: bool = False
+
+    @field_validator("market_assumed", mode="before")
+    @classmethod
+    def _assumed_is_literal_true(cls, value: Any) -> bool:
+        """Only a literal True; anything else (None, "true", 1, {...}) is not assumed, and never an error."""
+        return strict_true(value)
 
 
 class QuoteOfferRef(BaseModel):
@@ -773,6 +793,13 @@ async def search_products_v2(
     search_all_merchants = body.search_all_merchants or (
         not body.merchant_id and not body.merchant_ids
     )
+    # THE MARKET THIS SEARCH IS ANSWERED FOR (decision D-10, services/request_market.py): the caller's
+    # `market`, else its `request_context.country`; a search that names neither is answered as US and the
+    # answer says so in `market_assumed`. A named market, valid or not, is passed through unchanged. A
+    # BLANK `market` names nothing, so it no longer hides a named `request_context.country`.
+    country = body.request_context.country if body.request_context and body.request_context.country else None
+    requested_market = body.market if not market_is_unnamed(body.market) else country
+    market_assumed = market_is_unnamed(requested_market) or assumed_flag_honoured(body.market_assumed, requested_market)
     result = await agent_v1_search_products(
         req=req,
         background_tasks=background_tasks,
@@ -793,11 +820,13 @@ async def search_products_v2(
         allow_stale_cache=body.allow_stale_cache,
         external_seed_strategy=body.external_seed_strategy,
         fast_mode=body.fast_mode,
-        market=body.market or (
-            body.request_context.country
-            if body.request_context and body.request_context.country
-            else None
-        ),
+        # ASSUMED, NOT OBSERVED. The assumed US is the SERVING market (every row priced in USD), never the
+        # request's `market`: the `/r` minters stamp `market_observed` from that argument, and a token must
+        # not claim the buyer named a market nobody named (the warm-handoff sink keys its gate only on an
+        # observed market, and click telemetry counts these as `none_unobserved`, as before D-10). The
+        # storage partition is the one a market-less search always read.
+        market=None if market_assumed else requested_market,
+        **({"serving_market": ASSUMED_MARKET} if market_assumed else {}),
         psp=body.payment_context.psp if body.payment_context else None,
         payment_method_type=body.payment_context.payment_method_type if body.payment_context else None,
         card_network=body.payment_context.card_network if body.payment_context else None,
@@ -824,6 +853,7 @@ async def search_products_v2(
             record_decision_candidates,
             record_decision_event,
             record_exposure_events,
+            resolve_card_identities,
         )
         from services.protocols import derive_protocol_for_surface
 
@@ -832,7 +862,10 @@ async def search_products_v2(
         for idx, product in enumerate(raw_products):
             rows.append(
                 {
-                    "content_key": product.get("content_key") or product.get("product_key"),
+                    # content_key only; a product_key is mapped to its content_key in the
+                    # background (resolve_card_identities), never written as one.
+                    "content_key": product.get("content_key"),
+                    "product_key": product.get("product_key"),
                     "catalog_offer_id": product.get("catalog_offer_id") or product.get("offer_id"),
                     "position": idx,
                     "eligibility_flags": {
@@ -871,6 +904,7 @@ async def search_products_v2(
                         else None,
                     },
                 )
+                await resolve_card_identities(rows)
                 await record_decision_candidates(decision_id, rows)
                 await record_exposure_events(decision_id, rows)
             except Exception:
@@ -879,7 +913,7 @@ async def search_products_v2(
         asyncio.create_task(_record_search_decision())
     except Exception:
         logger.debug("agent_v2 decision event scheduling failed", exc_info=True)
-    return {
+    response = {
         "status": str(result.get("status") or "success"),
         "products": products,
         "pagination": result.get("pagination") or {},
@@ -888,12 +922,15 @@ async def search_products_v2(
         if body.request_context
         else None,
     }
+    if market_assumed:
+        response["market_assumed"] = market_assumed_label()
+    return response
 
 
 @router.post("/quotes/preview")
 async def preview_quote_v2(
     body: QuotePreviewBody,
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("preview_quote")),
 ):
     request_context = body.request_context.model_dump(exclude_none=True) if body.request_context else {}
     buyer_context = body.buyer_context or BuyerContext()
@@ -973,7 +1010,13 @@ async def get_quote_v2(
 ):
     await expire_quote_if_needed(quote_id)
     row = await get_quote(quote_id)
-    if not row:
+    # Another agent's quote (or another checkout's, under a token) reads exactly like a missing one.
+    if not row or not caller_may_use_quote(
+        quote_id=quote_id,
+        quote_agent_id=row.get("agent_id"),
+        snapshot_json=row.get("snapshot_json"),
+        context=context,
+    ):
         raise HTTPException(status_code=404, detail="Quote not found")
     if not context.can_access_merchant(str(row.get("merchant_id") or "")):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
@@ -992,13 +1035,37 @@ async def get_quote_v2(
     }
 
 
+async def _refuse_excluded_seller(merchant_id: Any, *, surface: str, items: Any = None) -> None:
+    """ADR-033 P4: checkout creation refuses a seller a person excluded. HTTPException 409
+    {"error": "seller_excluded", "message": ...}; 503 {"error": "seller_check_unavailable", ...} when the check
+    cannot be read and no snapshot can decide (fail closed). A no-op with SELLER_EXCLUSION off."""
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        mid = str(merchant_id or "").strip() or None
+        await _sx.require_seller_not_excluded(
+            merchant_id=mid, surface=surface, brands=_sx.connected_item_brands(mid, items),
+        )
+    except _sx.SellerRefused as exc:
+        raise _sx.http_exception(exc) from None
+
+
 @router.post("/orders")
 async def create_order_v2(
     body: CreateOrderBody,
     background_tasks: BackgroundTasks,
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("create_order", resource=("body", "quote_id"))),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ):
+    # Governance first, as the order create's STEP 1 is on v1: the agent's status (blocked or
+    # suspended: 403) and its rate (429), decided from the caller alone, before any read of the
+    # quote. A blocked agent is told nothing of a quote or an order, not even a consumed quote's
+    # order id. Once per create: the order create below does not run it again.
+    await validate_order_create_governance(context)
+
+    # S-28: the quote carries its preview's buyer email and address into the order below, so a
+    # quote the caller does not own is refused first, as if it did not exist.
+    await require_quote_for_caller(body.quote_id, context)
     service = QuoteService()
     try:
         quote = await service.load_active_quote_or_raise(quote_id=body.quote_id)
@@ -1008,6 +1075,18 @@ async def create_order_v2(
             detail={"error": exc.code, "message": exc.message, "details": exc.details},
         )
 
+    # Another create for a quote that already holds its order: that order (inside this caller's
+    # replay scope) or 409 QUOTE_CONSUMED, before any refusal below can say nothing was ordered.
+    held = await answer_for_a_create_whose_quote_holds_its_order(
+        context,
+        merchant_id=quote.merchant_id,
+        quote_id=body.quote_id,
+        idempotency_key=body.idempotency_key,
+        preferred_psp=body.preferred_psp,
+    )
+    if held is not None:
+        return await _order_created_answer(held, body)
+
     request_json = quote.request_json if isinstance(quote.request_json, dict) else {}
     items = _order_items_from_quote_request(request_json)
     if not items:
@@ -1015,6 +1094,10 @@ async def create_order_v2(
             status_code=400,
             detail={"error": "INVALID_QUOTE", "message": "quote snapshot does not contain orderable items"},
         )
+    # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). After the replay above: an order that
+    # already exists is answered as before. Nothing is read with SELLER_EXCLUSION off.
+    await _refuse_excluded_seller(quote.merchant_id, surface="agent_v2_orders", items=items)
 
     customer_email = str(body.buyer_context.customer_email or request_json.get("customer_email") or "").strip()
     if not customer_email:
@@ -1030,6 +1113,14 @@ async def create_order_v2(
     shipping_address = _coerce_shipping_address(raw_shipping)
 
     metadata = dict(body.metadata or {})
+    if partner_identity_forwarding_enabled():
+        # The partner stamp is this service's record of a VERIFIED owner: never a caller's claim.
+        metadata.pop(PARTNER_IDENTITY_METADATA_KEY, None)
+        metadata.pop(PARTNER_AGENT_ID_METADATA_KEY, None)
+        partner_stamp = partner_identity_metadata(context)
+        if partner_stamp:
+            metadata[PARTNER_IDENTITY_METADATA_KEY] = partner_stamp
+            metadata[PARTNER_AGENT_ID_METADATA_KEY] = partner_stamp["partner_agent_id"]
     agent_v2_meta = dict(metadata.get("agent_v2") or {}) if isinstance(metadata.get("agent_v2"), dict) else {}
     agent_v2_meta.update({
         "contract_version": "merchant-network-middleware-v1",
@@ -1042,6 +1133,12 @@ async def create_order_v2(
         metadata["selected_payment_offer_id"] = body.selected_payment_offer_id
     if isinstance(body.payment_method_evidence, dict):
         metadata["payment_method_evidence"] = body.payment_method_evidence
+    token_payload = getattr(context, "checkout_token_payload", None)
+    if isinstance(token_payload, dict):
+        # An order created under a checkout token carries that token's intent, whatever the body
+        # says: that is what binds the order to the token (routes.agent_auth.checkout_token_may_use_order).
+        # agent_create_order stamps it again; this keeps the v2 metadata honest on its own.
+        metadata["intent_id"] = str(token_payload.get("intent_id") or "").strip() or None
     metadata = attach_traffic_taxonomy(
         metadata,
         build_traffic_taxonomy(
@@ -1089,6 +1186,11 @@ async def create_order_v2(
         agent_user=agent_user,
         x_buyer_ref=body.buyer_context.buyer_ref,
     )
+    return await _order_created_answer(response, body)
+
+
+async def _order_created_answer(response: Any, body: CreateOrderBody) -> Dict[str, Any]:
+    """POST /agent/v2/orders' answer for the order agent order create answered (made or replayed)."""
     order_id = str((response or {}).get("order_id") or "").strip()
     if not order_id:
         raise HTTPException(status_code=502, detail="Order creation did not return an order_id")
@@ -1121,12 +1223,12 @@ async def create_order_v2(
 @router.get("/orders/{order_id}")
 async def get_order_v2(
     order_id: str,
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("get_order_status", resource=("path", "order_id"))),
 ):
     order = await get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if str(order.get("agent_id") or "") != str(context.agent_id):
+    if not order_access_allowed(order, context):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
     return {
         "status": "success",
@@ -1137,15 +1239,19 @@ async def get_order_v2(
 @router.post("/payments/checkout-sessions")
 async def create_checkout_session_v2(
     body: CreateCheckoutSessionBody,
-    context: AgentContext = Depends(get_agent_context),
+    # The gateway reaches this route for two operations: a hosted link and a strict submit_payment.
+    context: AgentContext = Depends(forwarded_owner_context("create_payment_link", "submit_payment", resource=("body", "order_id"))),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ):
     from services.agent_governance import agent_governance
 
     order = await get_order(body.order_id)
+    # A checkout token may open a session only for its own order; checked before the not-found
+    # answer so a token cannot probe order ids (routes.agent_auth CHECKOUT_TOKEN_ROUTES "body").
+    ensure_checkout_token_order_access(context, order)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if str(order.get("agent_id") or "") != str(context.agent_id):
+    if not order_access_allowed(order, context):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
 
     await validate_request_compat(agent_governance, context.agent_id, fail_closed=True)
@@ -1160,6 +1266,8 @@ async def create_checkout_session_v2(
                 "order_state": order_state,
             },
         )
+    # ADR-033 P4: an order placed before its seller was excluded opens no payment session after it.
+    await _refuse_excluded_seller(order.get("merchant_id"), surface="agent_v2_checkout_sessions", items=order.get("items"))
 
     raw_items = order.get("items") or []
     items: List[CheckoutIntentItem] = []
@@ -1327,14 +1435,26 @@ async def list_merchant_capabilities_v2(
 @router.get("/orders/{order_id}/tracking")
 async def track_order_v2(
     order_id: str,
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("get_order_status", resource=("path", "order_id"))),
 ):
     order = await get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if str(order.get("agent_id") or "") != str(context.agent_id):
+    # THE SAME OWNER RULE AS GET /orders/{id} (routes.agent_forwarded_owner.order_access_allowed): the order's own
+    # agent and, with PARTNER_IDENTITY_FORWARDING_ENABLED on, the service that vouched for the partner that owns it
+    # when it reads WITHOUT the partner's assertion (the gateway's kernel order read). A strict owner check here
+    # answered 403 on a partner-owned order, which the gateway turns into "that quote is no longer available"
+    # (review 11-11 P2-A, audit 11-22 F5). An order with no owner is nobody's.
+    if not str(order.get("agent_id") or "") or not order_access_allowed(order, context):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
-    tracking_response = await agent_v1_track_order(order_id=order_id, context=context)
+    if not context.can_access_merchant(order["merchant_id"]):
+        raise HTTPException(status_code=403, detail="Not authorized for this order")
+    try:
+        tracking_response = fulfillment_tracking_answer(order_id, order)
+    except Exception as error:  # noqa: BLE001 - the fulfillment route's answer for a tracking error, unchanged
+        logger.error(f"Fulfillment tracking error: {error}")
+        await log_agent_request(context=context, status_code=500, order_id=order_id, error_message=str(error))
+        raise HTTPException(status_code=500, detail="Failed to get tracking information")
     amounts = _order_amounts_from_row(order)
     return {
         "status": "success",
@@ -1354,21 +1474,121 @@ async def track_order_v2(
     }
 
 
+async def _require_checkout_cancel_upstream() -> None:
+    """Off (the default): the cancel route below does not exist. Resolved BEFORE the agent context, so an off route
+    answers every caller with FastAPI's own 404 body, byte for byte what an unregistered path answers."""
+    from services.checkout_cancel_upstream import checkout_cancel_upstream_enabled
+
+    if not checkout_cancel_upstream_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@router.post("/orders/{order_id}/cancel")
+async def cancel_order_v2(
+    order_id: str,
+    _enabled: None = Depends(_require_checkout_cancel_upstream),
+    context: AgentContext = Depends(forwarded_owner_context("cancel_order", resource=("path", "order_id"))),
+):
+    """Cancel an unpaid order and close its hosted payment page at the PSP (FIX_PLAN C-11).
+
+    CHECKOUT_CANCEL_UPSTREAM_ENABLED (default OFF). See services/checkout_cancel_upstream.py. Answers:
+      200 cancel.outcome "canceled" | "already_canceled" (cancel.canceled true)
+      409 ORDER_ALREADY_PAID: the buyer paid first; not canceled; the refund is a request to the merchant
+      409 PAYMENT_PROCESSING: a payment is settling at the PSP; not canceled
+      503 CANCEL_NOT_CONFIRMED: the PSP surface could not be closed; not canceled; retry
+      404 Order not found: unknown, or another agent's (never 403: the id is not confirmed to a non-owner)
+
+    WHO MAY CANCEL: the shared owner rule (routes.agent_forwarded_owner.order_access_allowed), as GET /orders/{id}.
+    With PARTNER_IDENTITY_FORWARDING_ENABLED on, a request-bound `cancel_order` assertion makes the partner the
+    caller (adopted), and the vouching gateway without one is served on the partner-owned order it created.
+    `checkout_cancel.agent_id` records the caller that cancelled.
+    """
+    from services.checkout_cancel_upstream import cancel_order_upstream
+
+    order = await get_order(order_id)
+    if not order or not str(order.get("agent_id") or "") or not order_access_allowed(order, context):
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    result = await cancel_order_upstream(order, agent_id=str(context.agent_id))
+    return cancel_upstream_answer(order_id, order, result)
+
+
+def cancel_upstream_answer(order_id: str, order: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    """The answer for a `cancel_order_upstream` result: the 200 body, or the 409/503 it raises. One mapping for
+    POST /agent/v2/orders/{id}/cancel and, with the flag on, POST /agent/v1/orders/{id}/cancel
+    (routes/agent_api.py), so both doors give the gateway the same codes."""
+    from services.checkout_cancel_upstream import (
+        OUTCOME_ALREADY_CANCELED,
+        OUTCOME_CANCELED,
+        OUTCOME_PAID,
+        OUTCOME_PROCESSING,
+        refund_request_answer,
+    )
+
+    outcome = result["outcome"]
+    after = result.get("order") or order
+    surface = result.get("payment_surface") or {}
+    base = {
+        "order_id": order_id,
+        "outcome": outcome,
+        "order_state": _order_state_from_row(after),
+        "payment_status": str(after.get("payment_status") or ""),
+        "payment_surface": {"action": surface.get("action"), "reference_type": surface.get("reference_type")},
+    }
+    if outcome in (OUTCOME_CANCELED, OUTCOME_ALREADY_CANCELED):
+        return {"status": "success", "cancel": {**base, "canceled": True}}
+    if outcome == OUTCOME_PAID:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "ORDER_ALREADY_PAID",
+                "message": "The buyer already paid for this order, so it was not canceled.",
+                **base,
+                "canceled": False,
+                "refund": refund_request_answer(),
+            },
+        )
+    if outcome == OUTCOME_PROCESSING:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "PAYMENT_PROCESSING",
+                "message": "A payment for this order is being processed, so it was not canceled.",
+                **base,
+                "canceled": False,
+            },
+        )
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "error": "CANCEL_NOT_CONFIRMED",
+            "message": "The hosted payment page could not be closed, so the order was not canceled.",
+            **base,
+            "canceled": False,
+            "retryable": True,
+        },
+    )
+
+
 @router.post("/orders/{order_id}/refunds")
 async def create_refund_v2(
     order_id: str,
     body: RefundCreateBody,
     background_tasks: BackgroundTasks,
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("request_after_sales", resource=("path", "order_id"))),
 ):
     from services.agent_governance import agent_governance
 
     order = await get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if str(order.get("agent_id") or "") != str(context.agent_id):
+    if not order_access_allowed(order, context):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
     await validate_request_compat(agent_governance, context.agent_id, fail_closed=True)
+    # D-03 (2026-11-08): the merchant makes refunds; an agent's call never executes one.
+    from services.agent_refund_policy import refuse_agent_refund_execution
+
+    refuse_agent_refund_execution()
     response = await process_refund_route(
         order_id=order_id,
         refund_request=RefundRequest(

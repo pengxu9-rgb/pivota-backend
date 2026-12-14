@@ -12,11 +12,15 @@ from services.agent_webhook_service import (
     list_webhook_events_catalog,
     receive_managed_inbox_delivery,
     retry_delivery,
+    RotationSuperseded,
     rotate_signing_secret,
     send_test_webhook,
     update_webhook_config,
 )
-from utils.auth import get_current_user
+from services import webhook_delivery_gate
+from db.database import database
+from utils.auth import EMPLOYEE_STAFF_ROLES, get_current_user
+from utils.tenant_scope import assert_agent_scope_or_owner
 
 
 router = APIRouter(prefix="/agents", tags=["agent-webhooks"])
@@ -26,15 +30,6 @@ class UpdateWebhookConfigRequest(BaseModel):
     enabled: bool = False
     destination_url: Optional[str] = None
     subscribed_events: List[str] = Field(default_factory=list)
-
-
-def _authorize_agent_scope(agent_id: str, current_user: dict) -> None:
-    role = current_user.get("role")
-    if role in {"admin", "employee", "super_admin"}:
-        return
-    user_agent_id = current_user.get("agent_id") or current_user.get("user_id")
-    if str(user_agent_id or "") != str(agent_id):
-        raise HTTPException(status_code=403, detail="Not authorized")
 
 
 @router.post("/{agent_id}/webhooks/managed-inbox")
@@ -68,7 +63,7 @@ async def get_agent_webhook_config(
     agent_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     try:
         await ensure_agent_webhook_tables()
         return {
@@ -87,7 +82,7 @@ async def put_agent_webhook_config(
     request: UpdateWebhookConfigRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     try:
         config = await update_webhook_config(
             agent_id,
@@ -101,6 +96,8 @@ async def put_agent_webhook_config(
         }
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save webhook config: {exc}")
 
@@ -110,7 +107,7 @@ async def get_agent_webhook_events_catalog(
     agent_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     return list_webhook_events_catalog()
 
 
@@ -120,12 +117,17 @@ async def post_agent_webhook_test(
     request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     try:
         result = await send_test_webhook(
             agent_id,
             request_id=request.headers.get("x-request-id"),
         )
+        if webhook_delivery_gate.skipped_by_environment(result):
+            raise HTTPException(
+                status_code=webhook_delivery_gate.SKIP_HTTP_STATUS,
+                detail=webhook_delivery_gate.SKIP_DETAIL,
+            )
         return {
             "status": "success",
             "delivery": result,
@@ -145,7 +147,7 @@ async def get_agent_webhook_deliveries(
     status: Optional[str] = Query(default=None),
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     try:
         return await list_deliveries(agent_id, limit=limit, status=status)
     except HTTPException:
@@ -160,9 +162,14 @@ async def post_agent_webhook_retry(
     delivery_id: str,
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     try:
         delivery = await retry_delivery(agent_id, delivery_id)
+        if webhook_delivery_gate.skipped_by_environment(delivery):
+            raise HTTPException(
+                status_code=webhook_delivery_gate.SKIP_HTTP_STATUS,
+                detail=webhook_delivery_gate.SKIP_DETAIL,
+            )
         return {
             "status": "success",
             "delivery": delivery,
@@ -175,15 +182,37 @@ async def post_agent_webhook_retry(
         raise HTTPException(status_code=500, detail=f"Failed to retry webhook delivery: {exc}")
 
 
+_ROTATE_ACTIVATIONS = ("auto", "immediate")
+
+
 @router.post("/{agent_id}/webhooks/signing-secret/rotate")
 async def post_agent_webhook_rotate_secret(
     agent_id: str,
+    activation: str = Query(
+        default="auto",
+        description=(
+            "auto: immediate when the current secret was never shown, else a 24 h overlap. "
+            "immediate: the new secret signs now and the old (and any pending) one ends now."
+        ),
+    ),
     current_user: dict = Depends(get_current_user),
 ):
-    _authorize_agent_scope(agent_id, current_user)
+    await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=EMPLOYEE_STAFF_ROLES)
+    # Called as a plain function (not through FastAPI), an omitted param is the Query object.
+    mode = activation if isinstance(activation, str) else "auto"
+    if mode not in _ROTATE_ACTIVATIONS:
+        raise HTTPException(status_code=400, detail="activation must be 'auto' or 'immediate'")
+    if mode == "immediate":
+        # Ends a possibly live secret now: the owning agent's own choice only, never staff's.
+        await assert_agent_scope_or_owner(database, current_user, agent_id, staff_roles=())
     try:
-        result = await rotate_signing_secret(agent_id)
+        result = await rotate_signing_secret(agent_id, force_immediate=mode == "immediate")
         return result
+    except RotationSuperseded:
+        raise HTTPException(
+            status_code=409,
+            detail="A concurrent rotation replaced this one. Rotate again.",
+        )
     except HTTPException:
         raise
     except Exception as exc:

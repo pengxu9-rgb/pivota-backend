@@ -29,9 +29,19 @@ from db.database import database
 from services.catalog_identity import validated_source_gtin
 from services.claim_safety import ensure_category_disclaimers
 from services.offer_buyability import availability_is_known_unavailable
+from services.seed_offer_currency import seed_projected_offer_guard_and_sql
+from services.seller_admission.exclusion_check import (
+    mark_clause,
+    offer_exclusion_clause,
+    product_exclusion_clause,
+)
 from services.source_quarantine import (
     CATALOG_PRODUCT_DOMAIN_SQL,
     build_quarantine_anti_join_sql,
+)
+from services.exact_retailer_cohorts import (
+    EXACT_ONLY_FAMILY_URLS, EXACT_ONLY_LISTING_KEYS,
+    PROOF_KEY as EXACT_RETAILER_SHADE_PROOF_KEY,
 )
 from services.title_normalization import normalize_display_title
 
@@ -74,7 +84,35 @@ _SOURCE_QUARANTINE_ANTI_JOIN = build_quarantine_anti_join_sql(
     row_source_system_expr="cp.source_system",
     row_source_ref_expr="cp.source_ref",
 )
+_EXACT_ONLY_RETAILER_KEYS = ", ".join(f"'{key}'" for key in sorted(EXACT_ONLY_LISTING_KEYS))
+_EXACT_ONLY_LISTING_IDENTITIES = ", ".join(f"'{url.removeprefix('https://')}'" for url in EXACT_ONLY_FAMILY_URLS)
 
+
+def _is_exact_only_seed_alias(seed_ref: str) -> str:
+    def matches(field: str) -> str:
+        return f"""COALESCE(lower(rtrim(regexp_replace(split_part(split_part({seed_ref}.{field}, '?', 1), '#', 1),
+                           '^https?://(www[.])?', '', 'i'), '/')) IN ({_EXACT_ONLY_LISTING_IDENTITIES}), FALSE)"""
+
+    return f"({matches('canonical_url')} OR {matches('destination_url')})"
+
+
+def _is_excluded_exact_retailer_listing(product_key_ref: str) -> str:
+    # Any listing carrying a reviewed exact-shade proof is excluded here regardless of which
+    # cohort config or private manifest this runtime loaded (fail closed without the manifest).
+    return f"""(COALESCE({product_key_ref} IN ({_EXACT_ONLY_RETAILER_KEYS}), FALSE) OR EXISTS (
+        SELECT 1 FROM catalog_offers pilot
+        WHERE pilot.product_key = {product_key_ref}
+          AND pilot.offer_payload->'{EXACT_RETAILER_SHADE_PROOF_KEY}' IS NOT NULL
+    ))"""
+
+
+# ADR-033 P4 (S6 "Stored views: the agent product view's stored offers and its canonical pick"): with
+# SELLER_EXCLUSION on, an excluded seller's catalog product never reaches pick_canonical, its offers never reach the
+# view, and its seed is never the content fallback; each is the row's own mark (migration 307), beside the
+# quarantine anti-join. Off, each fragment is "" and every statement here is byte for byte what it was. The
+# reconciler's truth CTE (jobs/agent_pdp_view_reconciler_cron) carries the same product fragment, so the two
+# predicates do not diverge.
+_SEED_MARK_PREFIX = "\n          "
 
 # ---------------------------------------------------------------------
 # DB fetch helpers
@@ -123,7 +161,7 @@ async def fetch_products_for_key(content_key: str, *, db: Any = None) -> List[Di
           -- pick_canonical's brand-store rule: the ingest pipeline's own seller verdict for this row
           EXISTS (
             SELECT 1 FROM catalog_offers o
-            WHERE o.product_key = cp.product_key AND o.suppressed_at IS NULL
+            WHERE o.product_key = cp.product_key AND o.suppressed_at IS NULL{offer_exclusion_clause("o", prefix=" ")}
               AND o.offer_type = 'brand_direct'
           ) AS has_brand_direct_offer,
           pgm.product_group_id,
@@ -134,7 +172,10 @@ async def fetch_products_for_key(content_key: str, *, db: Any = None) -> List[Di
          AND pgm.platform = cp.platform
          AND pgm.platform_product_id = cp.source_product_id
         WHERE cp.content_key = :ck
-        {_SOURCE_QUARANTINE_ANTI_JOIN}
+        {_SOURCE_QUARANTINE_ANTI_JOIN}{product_exclusion_clause("cp")}
+          -- Reviewed exact-retailer children are resolved at shade grain by offers.resolve.
+          -- Exclude the entire marked listing before gathering generic prices and variants.
+          AND NOT {_is_excluded_exact_retailer_listing('cp.product_key')}
         """,
         {"ck": content_key},
     )
@@ -161,11 +202,19 @@ async def fetch_skus_for_keys(product_keys: List[str], *, db: Any = None) -> Lis
 
 
 async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> List[Dict[str, Any]]:
+    """The live offers of a content_key's listings, minus the ones that are not prices.
+
+    An offer copied off a seed (services/seed_offer_currency) is a price only in that seed's own
+    currency: on 2026-10-19 this view served SKINTIFIC's set with five USD 23.56 offers that the
+    variant backfill had copied off seed_data.variants, while the seed itself had been re-read in
+    AUD. The same rule bounds the gateway's search offers, so a PDP and a search card cannot
+    disagree on whether a row is a price. Kill switch: CANONICAL_SEED_PROJECTED_OFFER_CURRENCY_GUARD=off
+    (default on, read per call), the gateway's own name."""
     if not product_keys:
         return []
     read_db = db or database
     rows = await read_db.fetch_all(
-        """
+        f"""
         SELECT
           o.offer_id, o.sku_key, o.product_key, o.merchant_id,
           o.availability, o.currency, o.list_price,
@@ -175,7 +224,7 @@ async def fetch_offers_for_keys(product_keys: List[str], *, db: Any = None) -> L
         FROM catalog_offers o
         LEFT JOIN catalog_merchants m ON m.merchant_id = o.merchant_id
         WHERE o.product_key = ANY(:keys)
-          AND o.suppressed_at IS NULL
+          AND o.suppressed_at IS NULL{offer_exclusion_clause("o")}{seed_projected_offer_guard_and_sql("o", "o.product_key")}
         """,
         {"keys": product_keys},
     )
@@ -200,12 +249,13 @@ async def fetch_external_seed_for_keys(
         return None
     read_db = db or database
     row = await read_db.fetch_one(
-        """
+        f"""
         SELECT id, attached_product_key, title, image_url, seed_data,
                canonical_url, destination_url
-        FROM external_product_seeds
+        FROM external_product_seeds seed
         WHERE attached_product_key = ANY(:keys)
           AND status = 'active'
+          AND NOT {_is_exact_only_seed_alias('seed')}{mark_clause("seed", prefix=_SEED_MARK_PREFIX)}
         ORDER BY created_at DESC
         LIMIT 1
         """,
@@ -227,11 +277,13 @@ async def fetch_external_seed_by_id(
     """
     read_db = db or database
     row = await read_db.fetch_one(
-        """
+        f"""
         SELECT id, attached_product_key, title, image_url, seed_data,
-               canonical_url, destination_url
-        FROM external_product_seeds
-        WHERE id = :seed_id
+               canonical_url, destination_url,
+               ({_is_excluded_exact_retailer_listing('seed.attached_product_key')}
+                OR {_is_exact_only_seed_alias('seed')}) AS exact_retailer_shade_listing
+        FROM external_product_seeds seed
+        WHERE id = :seed_id{mark_clause("seed")}
         """,
         {"seed_id": seed_id},
     )
@@ -255,7 +307,7 @@ async def fetch_own_seed_copy_for_keys(
         return {}
     read_db = db or database
     rows = await read_db.fetch_all(
-        """
+        f"""
         SELECT DISTINCT ON (attached_product_key)
                attached_product_key,
                domain,
@@ -265,9 +317,10 @@ async def fetch_own_seed_copy_for_keys(
                (seed_data->'snapshot_quarantine'->'pivota_description_rollback_v1') IS NOT NULL
                  AS description_reviewed,
                seed_data->'pdp_details_sections' AS details_sections
-        FROM external_product_seeds
+        FROM external_product_seeds seed
         WHERE attached_product_key = ANY(:keys)
           AND status = 'active'
+          AND NOT {_is_exact_only_seed_alias('seed')}
         ORDER BY attached_product_key, updated_at DESC, id DESC
         """,
         {"keys": product_keys},
@@ -847,6 +900,14 @@ def read_image_urls(payload: Any) -> List[str]:
     upstream shapes vary (Shopify nests under .images[].src, Wix has
     .media, our external seeds drop a flat array). Try the common ones.
     """
+    # `fetch_products_for_key` reads rows with raw SQL, and through `databases` + asyncpg a JSONB
+    # column arrives as its TEXT (no JSON codec is registered). A str here is that text; read it,
+    # or every row reads as "no gallery of its own".
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return []
     if not isinstance(payload, dict):
         return []
     found: List[str] = []
@@ -910,6 +971,7 @@ def aggregate_offers(
     primary_merchant_id: Optional[str],
     merchant_url_by_id: Dict[str, Optional[str]],
     seller_trust_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    listing_host_by_product_key: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[
     Optional[str],
     Optional[Decimal],
@@ -919,24 +981,22 @@ def aggregate_offers(
 ]:
     """Compute price aggregates + top-N offers. Stable ordering:
     sellable before known-unavailable, then primary merchant first, then
-    price ASC, then merchant_id ASC — all applied BEFORE the top-N cut.
+    price ASC, then merchant_id ASC — all applied BEFORE the top-N cut, which
+    takes one offer per SELLER first (`_top_offers`).
 
     `seller_trust_by_id` (W8): the outcome-derived per-merchant trust envelope,
     injected onto each offer like `url` is. Absent/None → offers carry no trust
     key (the honest empty state — no transacted outcomes, no claim).
+
+    `listing_host_by_product_key`: each catalog row's own host, the second half
+    of an offer's seller (`_offer_seller_key`). Absent: the seller is the merchant.
     """
-    trust_by_id = seller_trust_by_id or {}
-    normalized: List[Dict[str, Any]] = []
-    for o in offers:
-        n = normalize_offer(o, primary_merchant_id)
-        if not n:
-            continue
-        merchant_id = n.get("merchant_id") or ""
-        n["url"] = merchant_url_by_id.get(merchant_id)
-        trust = trust_by_id.get(merchant_id)
-        if trust:
-            n["seller_trust"] = trust
-        normalized.append(n)
+    pairs = _normalized_offer_pairs(
+        offers, primary_merchant_id, merchant_url_by_id, seller_trust_by_id
+    )
+    # The currency, the price bounds and offer_count read the offers WITHOUT their placeholder
+    # twins (THE AGGREGATES READ THE OFFERS, NOT THE TWINS, below).
+    normalized = [n for _, n, _ in _offers_without_twins(pairs, listing_host_by_product_key)]
 
     if not normalized:
         return None, None, None, 0, []
@@ -974,10 +1034,11 @@ def aggregate_offers(
     # defect, not a preference (The Ordinary out of stock over ulta.com in stock at the same
     # $19; COSRX out of stock at $15 over stylekorean in stock at $6.30). The best_offer
     # companion to #2218 (PIVOTA-Agent#2240, offersToSignals) makes the same call. The primary still leads WITHIN its
-    # stock group, and can only leave the stored set when it is unavailable and at least N
-    # sellable offers exist — 0 rows in prod that day. No reader of these offers (backend,
+    # stock group, and can only leave the stored set when it is unavailable and at least N other
+    # sellers can sell (since the per-seller cut; "N sellable offers" before it) — 0 rows in prod
+    # on 2026-09-18. No reader of these offers (backend,
     # PIVOTA-Agent, pivota-agent-ui) keys on is_primary or offers[0]; offer_count, price_min
-    # and price_max still cover every offer, unavailable ones included.
+    # and price_max still cover every offer but the placeholder twins, unavailable ones included.
     #
     # Unknown availability is sellable here: one vocabulary, OFFER_UNAVAILABLE_AVAILABILITIES,
     # shared with offers.resolve; the reasons are at the constant in services/offer_buyability.py.
@@ -986,16 +1047,416 @@ def aggregate_offers(
     # offer's `availability` is what catalog_sync wrote from the gate's own stock verdict
     # (standard_variant_in_stock: `available` first, then quantity), so an untracked or
     # keep-selling variant is in_stock here and a sold-out one is not.
-    def sort_key(o: Dict[str, Any]) -> Tuple[int, int, float, str]:
+    top = _top_offers(pairs, listing_host_by_product_key, currency)
+    return currency, price_min, price_max, len(normalized), top
+
+
+def _normalized_offer_pairs(
+    offers: List[Dict[str, Any]],
+    primary_merchant_id: Optional[str],
+    merchant_url_by_id: Dict[str, Optional[str]],
+    seller_trust_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """(catalog_offers row, normalize_offer of it) for every priced row, with the url and
+    seller_trust injected. The one projection both aggregate_offers and build_market_prices read,
+    so the per-market summaries can never describe a different offer set. The row rides along
+    for the top-N cut, which needs its product_key and sku_key; only the projection is stored."""
+    trust_by_id = seller_trust_by_id or {}
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for o in offers:
+        n = normalize_offer(o, primary_merchant_id)
+        if not n:
+            continue
+        merchant_id = n.get("merchant_id") or ""
+        n["url"] = merchant_url_by_id.get(merchant_id)
+        trust = trust_by_id.get(merchant_id)
+        if trust:
+            n["seller_trust"] = trust
+        pairs.append((o, n))
+    return pairs
+
+
+# THE TOP-N CUT IS PER SELLER. `offers` exists to show who sells the product, and the cut used to
+# count OFFERS: a product's offers are per variant, and every retailer row also carries its
+# product-level `<product_key>::canonical` placeholder offer beside its per-variant one. So after
+# the first cross-merchant (M4) apply on 2026-10-18, 9 of the 28 merged content_keys stored only 2-3
+# of their 4-5 stores -- ck_0dc56bdd (O HUI Age Recovery Eye Cream 25 ml) stored kbeautymakeup x2
+# and nanasbeautyholic x3, the two cheapest sellers' offers and their twins.
+#
+# So, before the cut:
+#   1. A PLACEHOLDER TWIN goes: a `::canonical` offer whose own row states a per-variant offer OF THE
+#      SAME SELLER in the same market and currency. The variant offer is the exact variant -- its
+#      price and its stock (a sold-out variant beside an in-stock placeholder is sold out); the
+#      placeholder repeats the listing at product level. The seller is part of the key because
+#      scripts/attach_retailer_offer.py hangs ANOTHER retailer's offer on an existing product as
+#      `<product_key>::canonical`: that is the retailer's only offer, not a twin. A placeholder with
+#      no such sibling is its row's only offer there and stays.
+#   2. ONE OFFER PER SELLER until OFFER_TOP_N sellers are in. A seller is represented by the offer the
+#      buy pick (offer_buyability.annotate_offer_buyability) would take from it: in the row's
+#      currency, then not known unavailable, then explicitly in stock, then cheapest. The stored
+#      order alone would compare raw amounts across currencies and rank `unknown` stock with in
+#      stock, so a cheaper GBP or unknown-stock offer could stand for a seller and its in-stock offer
+#      in the row's currency be cut. Sellers enter in the stored order of those offers.
+#   3. Remaining slots, in the stored order (_offer_sort_key): a seller's further offers (its other
+#      shades, sizes or currencies).
+# The kept offers keep the stored order. One seller, or at most N offers once the twins are gone:
+# the same offers as before.
+#
+# THE AGGREGATES READ THE OFFERS, NOT THE TWINS. offer_count, price_min, price_max and the row's
+# currency (and each market_prices entry's) read the offers rule 1 keeps, and seller_count counts
+# their sellers (_offer_seller_key). Every reader of offer_count read it as a seller count --
+# agent_pdp_v1's `multi_merchant_canonical` scope, pivota-agent-ui's multi-seller cards (which drop
+# the savings badge), PIVOTA-Agent's discovery cards -- and a one-store retailer row with its one
+# twin pair counted 2. A read-only census of prod on 2026-10-19 (26,763 rows): 18,927 had
+# offer_count > 1 and 1,845 have more than one seller; dropping the twins takes 11,164 to 1, and
+# 5,918 stay above 1 on one store's shades or sizes -- the reason seller_count is a field of its own
+# and the scope reads it. A twin's price was the headline on 632 rows (price_min is
+# agent_pdp_v1's `price.current`): $19 on a placeholder beside shades from $20, a price no variant
+# has.
+_PLACEHOLDER_SKU_SUFFIX = "::canonical"
+
+
+def _offer_seller_key(
+    row: Dict[str, Any], listing_host_by_product_key: Optional[Dict[str, Optional[str]]], index: int
+) -> Tuple[str, str]:
+    """WHO SELLS this offer: its merchant on its listing's host. The merchant alone is not enough --
+    the retired `external_seed` bucket put every seed-mirrored store under one merchant_id -- and the
+    host alone is not either (two brands on one host are two observed sellers, ADR-009 D2). A row
+    with no merchant and no known host is a seller of its own, never merged with another."""
+    merchant = str(row.get("merchant_id") or "").strip()
+    product_key = str(row.get("product_key") or "").strip()
+    host = (listing_host_by_product_key or {}).get(product_key) or ""
+    if not merchant and not host:
+        return ("", f"offer-{index}")
+    return (merchant, host)
+
+
+def _twin_group(row: Dict[str, Any], seller: Tuple[str, str]) -> Tuple[Any, ...]:
+    return (
+        seller,
+        str(row.get("product_key") or "").strip(),
+        str(row.get("market") or "").strip().upper(),
+        str(row.get("currency") or "").strip().upper(),
+    )
+
+
+def _is_placeholder_offer(row: Dict[str, Any]) -> bool:
+    return str(row.get("sku_key") or "").strip().endswith(_PLACEHOLDER_SKU_SUFFIX)
+
+
+def _offers_without_twins(
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    listing_host_by_product_key: Optional[Dict[str, Optional[str]]],
+) -> List[Tuple[Dict[str, Any], Dict[str, Any], Tuple[str, str]]]:
+    """(row, offer, seller) for every offer of `pairs` but the placeholder twins (rule 1 above), in
+    the order given."""
+    keyed = [
+        (row, n, _offer_seller_key(row, listing_host_by_product_key, index))
+        for index, (row, n) in enumerate(pairs)
+    ]
+    variant_groups = {_twin_group(row, seller) for row, _, seller in keyed if not _is_placeholder_offer(row)}
+    return [
+        (row, n, seller) for row, n, seller in keyed
+        if not (_is_placeholder_offer(row) and _twin_group(row, seller) in variant_groups)
+    ]
+
+
+def count_sellers(
+    offers: List[Dict[str, Any]],
+    listing_host_by_product_key: Optional[Dict[str, Optional[str]]] = None,
+) -> int:
+    """How many SELLERS (_offer_seller_key) price these catalog_offers rows, in any currency: the
+    row's seller_count. 0 with no priced offer."""
+    pairs = _normalized_offer_pairs(offers, None, {})
+    return len({seller for _, _, seller in _offers_without_twins(pairs, listing_host_by_product_key)})
+
+
+def _top_offers(
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    listing_host_by_product_key: Optional[Dict[str, Optional[str]]],
+    currency: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """The stored top-N (see THE TOP-N CUT IS PER SELLER above), in the stored order. `currency` is
+    the row's (aggregate_offers' modal currency); None when every offer shares one."""
+    from services.offer_buyability import IN_STOCK_AVAILABILITY
+
+    ranked = sorted(pairs, key=lambda pair: _offer_sort_key(pair[1]))
+    kept = [(n, seller) for _, n, seller in _offers_without_twins(ranked, listing_host_by_product_key)]
+
+    def representative_rank(index: int) -> Tuple[int, int, int, float, int]:
+        n = kept[index][0]
         return (
-            1 if availability_is_known_unavailable(o.get("availability")) else 0,
-            0 if o.get("is_primary") else 1,
-            float(o.get("price") or 0.0),
-            o.get("merchant_id") or "",
+            1 if currency is not None and n.get("currency") != currency else 0,
+            1 if availability_is_known_unavailable(n.get("availability")) else 0,
+            0 if str(n.get("availability") or "").strip().lower() in IN_STOCK_AVAILABILITY else 1,
+            float(n.get("price") or 0.0),
+            index,
         )
 
-    top = sorted(normalized, key=sort_key)[:OFFER_TOP_N]
-    return currency, price_min, price_max, len(normalized), top
+    representative: Dict[Tuple[str, str], int] = {}
+    for index, (_, seller) in enumerate(kept):
+        if seller not in representative or representative_rank(index) < representative_rank(representative[seller]):
+            representative[seller] = index
+    picked = sorted(representative.values())[:OFFER_TOP_N]
+    chosen = set(picked)
+    picked += [index for index in range(len(kept)) if index not in chosen][: max(0, OFFER_TOP_N - len(picked))]
+    return [kept[index][0] for index in sorted(picked)]
+
+
+def listing_hosts(products: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+    """{product_key: the row's own host} -- its source_domain, else its canonical URL's host."""
+    from services.offer_seller_identity import host_from_url, normalize_host
+
+    return {
+        str(p.get("product_key")): normalize_host(p.get("source_domain")) or host_from_url(p.get("canonical_url"))
+        for p in products
+        if p.get("product_key")
+    }
+
+
+def _offer_sort_key(o: Dict[str, Any]) -> Tuple[int, int, float, str]:
+    """The stored-offer order (see the comment in aggregate_offers): sellable
+    first, then primary, then price ASC, then merchant_id ASC."""
+    return (
+        1 if availability_is_known_unavailable(o.get("availability")) else 0,
+        0 if o.get("is_primary") else 1,
+        float(o.get("price") or 0.0),
+        o.get("merchant_id") or "",
+    )
+
+
+# ---------------------------------------------------------------------
+# Per-currency price summary (agent_pdp_view.market_prices, migration 263)
+# ---------------------------------------------------------------------
+#
+# WHY. The row-level currency / price_min / price_max above are ONE currency:
+# the modal one, ties to the higher code. A product can carry offers in several
+# served currencies (retailer_ingest shopify_markets writes USD siblings beside a
+# non-USD base offer today, and SGD siblings beside USD ones once #2553 lands);
+# with USD offers and SGD ones it is a USD row, and every reader that serves an
+# SG buyer from those columns drops it; and the top-N cut sorts raw prices
+# across currencies, so the SGD offers can be cut from `offers` altogether.
+#
+# THE CONTRACT (version 1):
+#
+#   {"version": 1,
+#    "currencies": {"USD": {"price_min": 18.0, "price_max": 24.0,
+#                           "offer_count": 3, "seller_count": 2,
+#                           "offers": [<top-N USD offers>]},
+#                   "SGD": {...}}}
+#
+#   * One entry per currency the offers are priced in (upper-cased ISO code;
+#     an offer with no well-formed code prices no entry). KEYED BY CURRENCY, and
+#     every currency, so the stored value never depends on the writer's
+#     environment (PIVOTA_SERVING_PRICING_REGIONS): the READER maps its buyer's
+#     market to a currency (services/region_pricing) and decides what it serves.
+#     Never offers.market, a DEFAULT 'US' most writers never set.
+#   * No conversion: an entry only compares amounts in its own currency.
+#   * offer_count counts every such offer but the placeholder twins, unavailable
+#     ones included, like the row-level offer_count, and price_min / price_max read
+#     the same offers; seller_count counts their sellers (THE AGGREGATES READ THE
+#     OFFERS, NOT THE TWINS); `offers` is that currency's top OFFER_TOP_N, one per
+#     seller first (_top_offers), in the stored order (_offer_sort_key). An entry
+#     written before seller_count has no such key.
+#   * {"version": 1, "currencies": {}} = computed, no priced offer.
+#
+# STALENESS. A writer without the flag (an old image, a one-off with no env,
+# the flag turned off, scripts/repair_external_seed_offer_mainline.py's
+# APV_OFFER_FIELDS_UPDATE_SQL) rewrites offers and refreshed_at but not the
+# summary. So the flag-on upsert stamps market_prices_refreshed_at with the
+# same NOW() as refreshed_at, and readers use the summary ONLY while the two
+# are equal (MARKET_PRICES_FRESH_SQL); any later write that bumps refreshed_at
+# without restamping retires it. NULL summary, NULL stamp, an unknown version:
+# all read as "not computed", and readers fall back to the legacy columns.
+#
+# The legacy columns are computed exactly as before and never read from here.
+# Written only while AGENT_PDP_VIEW_MARKET_PRICES is on and the columns exist
+# (agent_pdp_view_has_market_prices): otherwise assemble_row emits no summary
+# and the upsert is UPSERT_SQL byte for byte.
+
+MARKET_PRICES_FLAG_ENV = "AGENT_PDP_VIEW_MARKET_PRICES"
+MARKET_PRICES_VERSION = 1
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def market_prices_enabled() -> bool:
+    """Write flag for agent_pdp_view.market_prices. Default OFF."""
+    return (os.getenv(MARKET_PRICES_FLAG_ENV) or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def market_prices_fresh_sql(alias: str = "") -> str:
+    """The summary only while it was written by the write that set refreshed_at, else NULL.
+    Every reader selects the column through this, never bare."""
+    a = f"{alias}." if alias else ""
+    return (
+        f"CASE WHEN {a}market_prices_refreshed_at = {a}refreshed_at "
+        f"AND {a}market_prices->>'version' = '{MARKET_PRICES_VERSION}' "
+        f"THEN {a}market_prices END"
+    )
+
+
+def build_market_prices(
+    offers: List[Dict[str, Any]],
+    primary_merchant_id: Optional[str],
+    merchant_url_by_id: Dict[str, Optional[str]],
+    seller_trust_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    listing_host_by_product_key: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """The per-currency price summary (contract above). Pure, and independent of
+    process environment."""
+    pairs = _normalized_offer_pairs(offers, primary_merchant_id, merchant_url_by_id, seller_trust_by_id)
+    by_currency: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+    for row, n in pairs:
+        code = str(n.get("currency") or "").strip().upper()
+        if _ISO_CURRENCY_RE.match(code):
+            by_currency.setdefault(code, []).append((row, n))
+    currencies: Dict[str, Dict[str, Any]] = {}
+    for code in sorted(by_currency):
+        in_currency = by_currency[code]
+        kept = _offers_without_twins(in_currency, listing_host_by_product_key)
+        prices = [Decimal(str(n["price"])) for _, n, _ in kept]
+        currencies[code] = {
+            "price_min": float(min(prices)),
+            "price_max": float(max(prices)),
+            "offer_count": len(kept),
+            "seller_count": len({seller for _, _, seller in kept}),
+            "offers": _top_offers(in_currency, listing_host_by_product_key),
+        }
+    return {"version": MARKET_PRICES_VERSION, "currencies": currencies}
+
+
+def market_prices_entry(market_prices: Any, currency: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A reader's lookup: the entry for `currency` in a version-1 summary, else None."""
+    if isinstance(market_prices, str):
+        try:
+            market_prices = json.loads(market_prices)
+        except ValueError:
+            return None
+    if not isinstance(market_prices, dict) or market_prices.get("version") != MARKET_PRICES_VERSION:
+        return None
+    currencies = market_prices.get("currencies")
+    code = str(currency or "").strip().upper()
+    entry = currencies.get(code) if isinstance(currencies, dict) and code else None
+    return entry if isinstance(entry, dict) else None
+
+
+# Does agent_pdp_view have both columns? Migration 263 does not self-apply (schema_guard adds the
+# columns at boot, and a heal can defer), and a writer or reader naming a missing column fails --
+# for the refresh path silently, since catalog_sync swallows the error and legacy prices would stop
+# refreshing. Probed once per process: a positive answer is kept, a negative one for
+# _MARKET_PRICES_PROBE_RETRY_S, so a later heal is picked up without a restart.
+_MARKET_PRICES_COLUMNS = ("market_prices", "market_prices_refreshed_at")
+_MARKET_PRICES_PROBE_RETRY_S = 300.0
+_market_prices_probe: Dict[str, Any] = {"present": None, "checked_at": 0.0}
+MARKET_PRICES_COLUMNS_PROBE_SQL = """
+    SELECT count(*) AS n
+    FROM information_schema.columns
+    WHERE table_name = 'agent_pdp_view'
+      AND table_schema = ANY(current_schemas(false))
+      AND column_name IN ('market_prices', 'market_prices_refreshed_at')
+"""
+
+
+def reset_market_prices_probe() -> None:
+    _market_prices_probe.update(present=None, checked_at=0.0)
+
+
+def mark_market_prices_columns_missing() -> None:
+    import time
+
+    _market_prices_probe.update(present=False, checked_at=time.monotonic())
+
+
+async def agent_pdp_view_has_market_prices(db: Any = None) -> bool:
+    import time
+
+    if _market_prices_probe["present"] is True:
+        return True
+    now = time.monotonic()
+    if (
+        _market_prices_probe["present"] is False
+        and now - _market_prices_probe["checked_at"] < _MARKET_PRICES_PROBE_RETRY_S
+    ):
+        return False
+    try:
+        row = await (db or database).fetch_one(MARKET_PRICES_COLUMNS_PROBE_SQL)
+        present = bool(row) and int(dict(row).get("n") or 0) == len(_MARKET_PRICES_COLUMNS)
+    except Exception:  # noqa: BLE001 - an unanswerable probe is "absent": the legacy path is safe
+        present = False
+    _market_prices_probe.update(present=present, checked_at=now)
+    return present
+
+
+def is_missing_market_prices_column_error(exc: BaseException) -> bool:
+    """asyncpg UndefinedColumnError (42703) naming the summary columns."""
+    return _is_missing_column_error(exc, "market_prices")
+
+
+def _is_missing_column_error(exc: BaseException, column: str) -> bool:
+    code = getattr(exc, "sqlstate", None) or getattr(getattr(exc, "orig", None), "sqlstate", None)
+    message = str(exc)
+    return (code == "42703" or "does not exist" in message) and column in message
+
+
+# agent_pdp_view.seller_count (migration 269), probed like the summary columns above and for the
+# same reason: migration 269 does not self-apply, schema_guard's heal can defer, and an upsert
+# naming a missing column fails every refresh. It is NOT on db.catalog's agent_pdp_view Table:
+# audit_evidence_builder and scripts/backfill_audit_content_key.py run agent_pdp_view.select(),
+# which names every Table column, so a heal that lost its lock race would turn those reads into
+# UndefinedColumn errors. routes/agent_pdp_v1 reads it through to_jsonb (SELLER_COUNT_SQL), which
+# answers NULL while the column is absent.
+_seller_count_probe: Dict[str, Any] = {"present": None, "checked_at": 0.0}
+SELLER_COUNT_COLUMN_PROBE_SQL = """
+    SELECT count(*) AS n
+    FROM information_schema.columns
+    WHERE table_name = 'agent_pdp_view'
+      AND table_schema = ANY(current_schemas(false))
+      AND column_name = 'seller_count'
+"""
+
+
+def reset_seller_count_probe() -> None:
+    _seller_count_probe.update(present=None, checked_at=0.0)
+
+
+def mark_seller_count_column_missing() -> None:
+    import time
+
+    _seller_count_probe.update(present=False, checked_at=time.monotonic())
+
+
+async def agent_pdp_view_has_seller_count(db: Any = None) -> bool:
+    import time
+
+    if _seller_count_probe["present"] is True:
+        return True
+    now = time.monotonic()
+    if (
+        _seller_count_probe["present"] is False
+        and now - _seller_count_probe["checked_at"] < _MARKET_PRICES_PROBE_RETRY_S
+    ):
+        return False
+    try:
+        row = await (db or database).fetch_one(SELLER_COUNT_COLUMN_PROBE_SQL)
+        present = bool(row) and int(dict(row).get("n") or 0) == 1
+    except Exception:  # noqa: BLE001 - an unanswerable probe is "absent": the write without it is safe
+        present = False
+    _seller_count_probe.update(present=present, checked_at=now)
+    return present
+
+
+def is_missing_seller_count_column_error(exc: BaseException) -> bool:
+    """asyncpg UndefinedColumnError (42703) naming seller_count."""
+    return _is_missing_column_error(exc, "seller_count")
+
+
+def seller_count_sql(row_ref: str) -> str:
+    """agent_pdp_view.seller_count as a SELECT expression that never names the column: NULL while
+    migration 269 is absent, so a reader cannot fail on it. `row_ref` is the table's alias, or its
+    name when it has none."""
+    return f"CAST(to_jsonb({row_ref}) ->> 'seller_count' AS INTEGER) AS seller_count"
 
 
 def aggregate_variants(skus: List[Dict[str, Any]], canonical_source_product_id: Optional[str]) -> Tuple[List[Dict[str, Any]], int]:
@@ -1390,10 +1851,14 @@ def assemble_row(
     )
 
     image_urls = read_image_urls(canonical.get("product_payload"))
+    # The seed's gallery is a page read; it FILLS a product that carries no gallery of its own and
+    # is never appended to one that does. Appended, a page read's nav tiles and promo crops landed
+    # after the merchant's own images (us.laneige.com, cocomo.sg, 2026-10-14).
+    owns_gallery = bool(image_urls)
     if image_url and image_url not in image_urls:
         image_urls.insert(0, image_url)
     seed_images = seed_data.get("image_urls") if isinstance(seed_data, dict) else None
-    if isinstance(seed_images, list):
+    if not owns_gallery and isinstance(seed_images, list):
         for u in seed_images:
             if isinstance(u, str) and u.strip() and u.strip() not in image_urls:
                 image_urls.append(u.strip())
@@ -1417,8 +1882,15 @@ def assemble_row(
         if mid and mid not in merchant_url_by_id:
             merchant_url_by_id[mid] = p.get("canonical_url")
 
+    hosts = listing_hosts(products)
     currency, price_min, price_max, offer_count, top_offers = aggregate_offers(
-        offers, primary_merchant_id, merchant_url_by_id, seller_trust_by_id
+        offers, primary_merchant_id, merchant_url_by_id, seller_trust_by_id, hosts
+    )
+    sellers = count_sellers(offers, hosts)
+    market_prices = (
+        build_market_prices(offers, primary_merchant_id, merchant_url_by_id, seller_trust_by_id, hosts)
+        if market_prices_enabled()
+        else None
     )
 
     variants_capped, variants_count = aggregate_variants(
@@ -1434,7 +1906,7 @@ def assemble_row(
 
     fashion = coalesce_fashion_fields(products, external_seed)
 
-    return {
+    row = {
         "content_key": content_key,
         "pivota_signature_id": sig,
         "product_group_id": product_group_id,
@@ -1460,6 +1932,8 @@ def assemble_row(
         "price_min": price_min,
         "price_max": price_max,
         "offer_count": offer_count,
+        # Migration 269; written only while the column exists (execute_agent_pdp_view_upsert).
+        "seller_count": sellers,
         "offers": top_offers or None,
         "variants": variants_capped or None,
         "variants_count": variants_count,
@@ -1486,6 +1960,11 @@ def assemble_row(
         "rating_count": canonical.get("rating_count"),
         "refresh_source": refresh_source,
     }
+    # Only while the write flag is on: the key's presence is what selects the
+    # upsert that names the column (upsert_sql_for_row).
+    if market_prices is not None:
+        row["market_prices"] = market_prices
+    return row
 
 
 UPSERT_SQL = """
@@ -1590,6 +2069,112 @@ UPSERT_SQL = """
 """
 
 
+def _upsert_sql_with_market_prices(base: str) -> str:
+    """UPSERT_SQL plus market_prices and its stamp (migration 263), derived from it
+    so the two can never drift in any other column. The stamp is the statement's
+    own NOW(), the value refreshed_at gets in the same row write."""
+    insert_anchor = "      rating_value, rating_count,\n      refreshed_at,"
+    values_anchor = "      :rating_value, :rating_count,\n      NOW(),"
+    update_anchor = "      rating_count = EXCLUDED.rating_count,\n"
+    for anchor in (insert_anchor, values_anchor, update_anchor):
+        if base.count(anchor) != 1:
+            raise RuntimeError("UPSERT_SQL changed shape; update _upsert_sql_with_market_prices")
+    return (
+        base.replace(
+            insert_anchor,
+            "      rating_value, rating_count, market_prices, market_prices_refreshed_at,\n      refreshed_at,",
+        )
+        .replace(
+            values_anchor,
+            "      :rating_value, :rating_count, CAST(:market_prices AS jsonb), NOW(),\n      NOW(),",
+        )
+        .replace(
+            update_anchor,
+            update_anchor
+            + "      market_prices = EXCLUDED.market_prices,\n"
+            + "      market_prices_refreshed_at = EXCLUDED.market_prices_refreshed_at,\n",
+        )
+    )
+
+
+UPSERT_SQL_WITH_MARKET_PRICES = _upsert_sql_with_market_prices(UPSERT_SQL)
+
+
+def _upsert_sql_with_seller_count(base: str) -> str:
+    """`base` (UPSERT_SQL, or its market_prices variant) plus seller_count (migration 269), beside
+    offer_count, derived so the variants never drift in any other column."""
+    insert_anchor = "      currency, price_min, price_max, offer_count, offers,\n"
+    values_anchor = "      :currency, :price_min, :price_max, :offer_count, CAST(:offers AS jsonb),\n"
+    update_anchor = "      offer_count = EXCLUDED.offer_count,\n"
+    for anchor in (insert_anchor, values_anchor, update_anchor):
+        if base.count(anchor) != 1:
+            raise RuntimeError("UPSERT_SQL changed shape; update _upsert_sql_with_seller_count")
+    return (
+        base.replace(insert_anchor, "      currency, price_min, price_max, offer_count, seller_count, offers,\n")
+        .replace(
+            values_anchor,
+            "      :currency, :price_min, :price_max, :offer_count, :seller_count, CAST(:offers AS jsonb),\n",
+        )
+        .replace(update_anchor, update_anchor + "      seller_count = EXCLUDED.seller_count,\n")
+    )
+
+
+UPSERT_SQL_WITH_SELLER_COUNT = _upsert_sql_with_seller_count(UPSERT_SQL)
+UPSERT_SQL_WITH_MARKET_PRICES_AND_SELLER_COUNT = _upsert_sql_with_seller_count(UPSERT_SQL_WITH_MARKET_PRICES)
+
+
+def upsert_sql_for_row(row: Dict[str, Any]) -> str:
+    """The upsert for an assembled row, naming market_prices only when the row carries the key
+    (AGENT_PDP_VIEW_MARKET_PRICES on) and seller_count only when the row carries it (the column
+    probed present). Neither: UPSERT_SQL byte for byte, which runs before migrations 263 and 269."""
+    if "seller_count" in row:
+        return (
+            UPSERT_SQL_WITH_MARKET_PRICES_AND_SELLER_COUNT if "market_prices" in row
+            else UPSERT_SQL_WITH_SELLER_COUNT
+        )
+    return UPSERT_SQL_WITH_MARKET_PRICES if "market_prices" in row else UPSERT_SQL
+
+
+async def execute_agent_pdp_view_upsert(db: Any, row: Dict[str, Any]) -> None:
+    """Write an assembled row. The summary (migration 263) and seller_count (269) are
+    each written only when their columns exist; otherwise -- the heal not run yet --
+    the row is written without them, so the legacy columns keep refreshing instead
+    of every refresh failing on the missing column.
+
+    Inside a caller's transaction the missing-column retry cannot recover: the
+    failed statement has already aborted the transaction, so the legacy retry
+    raises InFailedSQLTransactionError -- loudly, never masked. Only a column
+    dropped AFTER a positive probe gets there (review of #2556, 2026-10-11); the
+    absent-column case is decided by the probe before any statement runs."""
+    if "market_prices" in row and not await agent_pdp_view_has_market_prices(db):
+        row = {k: v for k, v in row.items() if k != "market_prices"}
+    if "seller_count" in row and not await agent_pdp_view_has_seller_count(db):
+        row = {k: v for k, v in row.items() if k != "seller_count"}
+    try:
+        await db.execute(upsert_sql_for_row(row), _upsert_params_for_row(row))
+    except Exception as exc:
+        # The probe said present and the write says otherwise (dropped after the probe).
+        missing = set()
+        if "market_prices" in row and is_missing_market_prices_column_error(exc):
+            mark_market_prices_columns_missing()
+            missing.add("market_prices")
+        if "seller_count" in row and is_missing_seller_count_column_error(exc):
+            mark_seller_count_column_missing()
+            missing.add("seller_count")
+        if not missing:
+            raise
+        legacy = {k: v for k, v in row.items() if k not in missing}
+        await db.execute(upsert_sql_for_row(legacy), _upsert_params_for_row(legacy))
+
+
+def _upsert_params_for_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """row_to_upsert_params, plus seller_count when upsert_sql_for_row names it."""
+    params = row_to_upsert_params(row)
+    if "seller_count" in row:
+        params["seller_count"] = row["seller_count"]
+    return params
+
+
 def to_jsonb(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -1598,8 +2183,11 @@ def to_jsonb(value: Any) -> Optional[str]:
 
 def row_to_upsert_params(row: Dict[str, Any]) -> Dict[str, Any]:
     """Project assemble_row() output to the bind-parameter dict shape
-    UPSERT_SQL expects (JSONB columns → JSON-encoded strings)."""
+    UPSERT_SQL expects (JSONB columns → JSON-encoded strings). Never seller_count:
+    UPSERT_SQL does not name it, and a bind the statement does not define is an
+    error; execute_agent_pdp_view_upsert adds it for the statement that does."""
     params = dict(row)
+    params.pop("seller_count", None)
     params["image_urls"] = to_jsonb(row.get("image_urls"))
     params["offers"] = to_jsonb(row.get("offers"))
     params["variants"] = to_jsonb(row.get("variants"))
@@ -1614,6 +2202,12 @@ def row_to_upsert_params(row: Dict[str, Any]) -> Dict[str, Any]:
     # passes it through verbatim. Re-encode for the SQLAlchemy bind. Other
     # fashion fields are plain text + float and pass through unchanged.
     params["size_guide"] = to_jsonb(row.get("size_guide"))
+    if "market_prices" in row:
+        # Always a version-1 object, never NULL: NULL means "not computed yet".
+        mp = row.get("market_prices")
+        params["market_prices"] = to_jsonb(
+            mp if mp is not None else {"version": MARKET_PRICES_VERSION, "currencies": {}}
+        )
     params["refreshed_by_proposal_id"] = row.get("refreshed_by_proposal_id")
     # Default FALSE, so every existing caller that builds a row without going
     # through build_agent_pdp_view_row keeps the previous overwrite semantics
@@ -1846,6 +2440,11 @@ async def refresh_agent_pdp_view_for_content_key(
     build (no catalog rows / too thin a row to be useful — no title). Raises
     on DB errors so callers can decide isolation; the catalog_sync caller
     wraps this best-effort so a stale PDP cache never breaks ingest.
+
+    Nothing to build must also mean nothing served: when the key still has
+    catalog rows but none the builder may use, the view row it had is deleted
+    (see delete_agent_pdp_view_if_unbuildable). A key with no catalog rows at
+    all is left to the orphan reaper, as before.
     """
     read_db = db or database
     row = await build_agent_pdp_view_row(
@@ -1856,8 +2455,11 @@ async def refresh_agent_pdp_view_for_content_key(
         refreshed_by_proposal_id=refreshed_by_proposal_id,
     )
     if row is None:
+        await delete_agent_pdp_view_if_unbuildable(
+            content_key, refresh_source=refresh_source, db=read_db
+        )
         return False
-    await read_db.execute(UPSERT_SQL, row_to_upsert_params(row))
+    await execute_agent_pdp_view_upsert(read_db, row)
     return True
 
 
@@ -1911,11 +2513,13 @@ async def build_agent_pdp_view_row(
     product_keys = [p["product_key"] for p in products if p.get("product_key")]
     skus = await fetch_skus_for_keys(product_keys, db=read_db)
     offers = await fetch_offers_for_keys(product_keys, db=read_db)
-    external_seed = (
-        await fetch_external_seed_by_id(external_seed_id, db=read_db)
-        if external_seed_id
-        else await fetch_external_seed_for_keys(product_keys, db=read_db)
-    )
+    if external_seed_id:
+        external_seed = await fetch_external_seed_by_id(external_seed_id, db=read_db)
+        if external_seed and external_seed.get("exact_retailer_shade_listing"):
+            external_seed = await fetch_external_seed_for_keys(product_keys, db=read_db)
+            refreshed_by_proposal_id = None
+    else:
+        external_seed = await fetch_external_seed_for_keys(product_keys, db=read_db)
     # Each row's OWN seed, for compose_brand_section_description. Best-effort: without it the
     # description is served exactly as before.
     try:
@@ -2125,6 +2729,537 @@ async def reap_orphaned_agent_pdp_view_rows(
         "deleted": deleted,
         "sample": orphans[:10],
     }
+
+
+# ---------------------------------------------------------------------
+# Unbuildable reaper — the key's catalog rows exist, none of them may be served
+# ---------------------------------------------------------------------
+#
+# The orphan reaper above only fires when NO catalog_products row references the
+# key. A key whose rows all come from a quarantined source (or all lack a title)
+# is not an orphan, yet the builder declines it: fetch_products_for_key anti-joins
+# the quarantine, so the refresh returns False and writes nothing. The view then
+# keeps serving whatever it held when the quarantine landed. Measured 2026-09-29:
+# 922 of 23,473 view rows, 778 of them last written by the 2026-06 backfill
+# (backfill_3a_ii), 553 still serving_eligible or index_eligible. The reconciler
+# excludes these keys by design (its `buildable` gate), so no sweep ever touched
+# them. Owner decision 2026-09-29: quarantined pages stop being cited. Deleting the
+# view row does that: index_pipeline_state reads has_image off the view, so the
+# next recompute takes the key out of serving/index eligibility.
+#
+# "Buildable" is the reconciler's own predicate (jobs/agent_pdp_view_reconciler_cron
+# _TRUTH_CTE): a member that survives the quarantine anti-join with a non-empty
+# title, widened by one arm the reconciler does not need: a surviving member whose
+# product_enrichment overlay carries a title_override. assemble_row serves that
+# override over the storefront title, so such a key IS buildable and the sweep
+# (which judges by this predicate alone) must never delete it.
+#
+# What makes a delete safe to run in production:
+#   * AGENT_PDP_VIEW_UNBUILDABLE_REAP, default OFF: nothing is deleted, by the
+#     refresh path or the sweep, until it is turned on.
+#   * agent_pdp_view_unbuildable_reap_audit (migration 272, healed at boot by
+#     db/schema_guard.py): the delete, the audit row (a full snapshot of the
+#     deleted view row, the reason, the run, and the ids of the funnel links the
+#     delete will null) are ONE statement, so neither lands without the other. No
+#     audit table, no delete.
+#   * restore_reaped_agent_pdp_view_rows: a reaped key that becomes buildable again
+#     (quarantine revoked or expired) is rebuilt by the reconciler tick (or the
+#     `reap_orphaned_agent_pdp_view --restore` one-off), and its funnel links get
+#     their content_key back.
+
+UNBUILDABLE_REAP_FLAG_ENV = "AGENT_PDP_VIEW_UNBUILDABLE_REAP"
+_UNBUILDABLE_REAP_AUDIT_TABLE = "agent_pdp_view_unbuildable_reap_audit"
+
+
+def unbuildable_reap_enabled() -> bool:
+    """Kill switch for deleting unbuildable view rows. Default OFF (read per call)."""
+    return (os.getenv(UNBUILDABLE_REAP_FLAG_ENV) or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _titled_override_arm() -> str:
+    return f"""
+        OR EXISTS (
+            SELECT 1 FROM catalog_products cp
+            JOIN product_enrichment pe
+              ON pe.merchant_id = cp.merchant_id
+             AND pe.platform = cp.platform
+             AND pe.platform_product_id = cp.source_product_id
+             AND pe.geo_code = 'default'
+            WHERE cp.content_key = av.content_key
+              AND pe.title_override IS NOT NULL AND trim(pe.title_override) <> ''
+            {_SOURCE_QUARANTINE_ANTI_JOIN}
+        )"""
+
+
+def _buildable_arms(*, with_enrichment: bool) -> str:
+    """A member that survives the quarantine anti-join and has a title (its own, or an
+    enrichment title_override). Reads `av.content_key`."""
+    return f"""(
+        EXISTS (
+            SELECT 1 FROM catalog_products cp
+            WHERE cp.content_key = av.content_key
+              AND cp.title IS NOT NULL AND trim(cp.title) <> ''
+            {_SOURCE_QUARANTINE_ANTI_JOIN}
+        ){_titled_override_arm() if with_enrichment else ""}
+    )"""
+
+
+_HAS_CATALOG_ROWS = "EXISTS (SELECT 1 FROM catalog_products cp0 WHERE cp0.content_key = av.content_key)"
+
+
+def _unbuildable_predicate(*, with_enrichment: bool) -> str:
+    return f"""
+    {_HAS_CATALOG_ROWS}
+    AND NOT {_buildable_arms(with_enrichment=with_enrichment)}
+"""
+
+
+# Why the key is unbuildable, for the audit row: no member survives the quarantine
+# at all, or some do but none has a title.
+_UNBUILDABLE_REASON_SQL = f"""
+    CASE WHEN EXISTS (
+        SELECT 1 FROM catalog_products cp
+        WHERE cp.content_key = av.content_key
+        {_SOURCE_QUARANTINE_ANTI_JOIN}
+    ) THEN 'no_titled_unquarantined_member' ELSE 'all_members_quarantined' END
+"""
+
+
+def _delete_if_unbuildable_sql(*, with_enrichment: bool, with_links: bool) -> str:
+    # One statement: every CTE reads the snapshot taken when it starts, so `links`
+    # sees the funnel links before the FK's ON DELETE SET NULL runs, and the audit
+    # INSERT and the DELETE commit or fail together.
+    links_cte = (
+        """, links AS (
+        SELECT COALESCE(jsonb_agg(l.link_id::text ORDER BY l.link_id::text), '[]'::jsonb) AS ids
+        FROM agent_decision_funnel_links l
+        WHERE l.content_key = :content_key
+    )"""
+        if with_links
+        else """, links AS (SELECT '[]'::jsonb AS ids)"""
+    )
+    return f"""
+    WITH target AS (
+        SELECT av.content_key, ({_UNBUILDABLE_REASON_SQL}) AS reason
+        FROM agent_pdp_view av
+        WHERE av.content_key = :content_key
+          AND {_unbuildable_predicate(with_enrichment=with_enrichment)}
+    ){links_cte}, del AS (
+        DELETE FROM agent_pdp_view av
+        USING target t
+        WHERE av.content_key = t.content_key
+        RETURNING av.*
+    ), audit AS (
+        INSERT INTO {_UNBUILDABLE_REAP_AUDIT_TABLE}
+          (content_key, pivota_signature_id, reason, run_id, refresh_source,
+           funnel_link_count, funnel_link_ids, row_snapshot)
+        SELECT d.content_key, d.pivota_signature_id, t.reason, :run_id, :refresh_source,
+               jsonb_array_length(links.ids), links.ids, to_jsonb(d)
+        FROM del d JOIN target t ON t.content_key = d.content_key CROSS JOIN links
+        RETURNING audit_id, content_key, reason, funnel_link_count
+    )
+    SELECT a.audit_id, a.content_key, a.reason, a.funnel_link_count,
+           d.pdp_lifecycle_stage, d.refresh_source AS last_refresh_source
+    FROM audit a JOIN del d ON d.content_key = a.content_key
+"""
+
+
+async def _reap_tables_present(db: Any) -> Dict[str, bool]:
+    row = await db.fetch_one(
+        f"""
+        SELECT to_regclass('{_UNBUILDABLE_REAP_AUDIT_TABLE}') IS NOT NULL AS audit,
+               to_regclass('product_enrichment') IS NOT NULL AS enrichment,
+               to_regclass('agent_decision_funnel_links') IS NOT NULL AS links,
+               to_regclass('checkout_decisions') IS NOT NULL AS checkout_decisions,
+               to_regclass('agent_decision_candidates') IS NOT NULL AS candidates
+        """,
+        {},
+    )
+    row = dict(row) if row else {}
+    return {k: bool(row.get(k)) for k in ("audit", "enrichment", "links", "checkout_decisions", "candidates")}
+
+
+def _new_run_id(prefix: str) -> str:
+    import uuid
+
+    return f"{prefix}:{uuid.uuid4().hex[:12]}"
+
+
+async def delete_agent_pdp_view_if_unbuildable(
+    content_key: str,
+    *,
+    refresh_source: Optional[str] = None,
+    run_id: Optional[str] = None,
+    db: Any = None,
+) -> bool:
+    """Delete the view row for `content_key` IFF catalog rows still reference the
+    key but none is buildable, writing its audit row in the same statement. The
+    predicate is re-checked inside the statement, so a member that became
+    buildable after the caller's build returned None keeps its row. No-op for a
+    live key, an orphan, or a key with no view row; and no-op while
+    AGENT_PDP_VIEW_UNBUILDABLE_REAP is off or the audit table is missing.
+
+    Returns True when a row was deleted.
+    """
+    if not content_key or not unbuildable_reap_enabled():
+        return False
+    read_db = db or database
+    present = await _reap_tables_present(read_db)
+    if not present["audit"]:
+        # Fail closed: a delete nobody can restore from is not one this code makes.
+        logger.warning({
+            "event": "agent_pdp_view_unbuildable_reap_skipped",
+            "reason": "audit_table_missing",
+            "content_key": content_key,
+        })
+        return False
+    # Lock the row first, then decide in a NEW statement. The deleting statement's CTEs
+    # read its own snapshot, and a DELETE that waited on a concurrent rebuild re-checks
+    # only its join (EvalPlanQual), so a snapshot taken before a revoke committed could
+    # delete the row that revoke's rebuild just wrote. Under READ COMMITTED the statement
+    # after the FOR UPDATE takes its snapshot once the lock is held, i.e. after any
+    # concurrent writer of this row has committed.
+    async with read_db.transaction():
+        locked = await read_db.fetch_one(
+            "SELECT content_key FROM agent_pdp_view WHERE content_key = :content_key FOR UPDATE",
+            {"content_key": content_key},
+        )
+        if not locked:
+            return False
+        deleted = await read_db.fetch_one(
+            _delete_if_unbuildable_sql(with_enrichment=present["enrichment"], with_links=present["links"]),
+            {
+                "content_key": content_key,
+                "run_id": run_id or _new_run_id("refresh"),
+                "refresh_source": refresh_source,
+            },
+        )
+    if not deleted:
+        return False
+    deleted = dict(deleted)
+    # WARNING: prod drops INFO from module loggers, and a served row going away
+    # is worth seeing.
+    logger.warning({
+        "event": "agent_pdp_view_unbuildable_reaped",
+        "content_key": content_key,
+        "audit_id": deleted.get("audit_id"),
+        "reason": deleted.get("reason"),
+        "funnel_link_count": deleted.get("funnel_link_count"),
+        "pdp_lifecycle_stage": deleted.get("pdp_lifecycle_stage"),
+        "last_refresh_source": deleted.get("last_refresh_source"),
+        "refresh_source": refresh_source,
+    })
+    return True
+
+
+async def reap_unbuildable_agent_pdp_view_rows(
+    *,
+    db: Any = None,
+    limit: Optional[int] = None,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """Sweep the view rows delete_agent_pdp_view_if_unbuildable would delete.
+
+    Dry-run by DEFAULT, unlike the orphan sweep: the first run removes the
+    backlog of stale rows (922 on 2026-09-29), which is a prod write that needs an
+    explicit go. A non-dry run refuses while AGENT_PDP_VIEW_UNBUILDABLE_REAP is
+    off. Returns {"unbuildable", "deleted", "content_keys", "funnel_links",
+    "by_reason", "run_id", "sample"}; `content_keys` is the full list so a dry run
+    can be kept as a manifest, and `funnel_links` maps each key that has links to
+    their count (the links the delete nulls; the audit row keeps their ids).
+    """
+    read_db = db or database
+    if not dry_run and not unbuildable_reap_enabled():
+        raise RuntimeError(f"unbuildable reap is off: set {UNBUILDABLE_REAP_FLAG_ENV}=on to apply")
+    present = await _reap_tables_present(read_db)
+    if not dry_run and not present["audit"]:
+        raise RuntimeError(f"{_UNBUILDABLE_REAP_AUDIT_TABLE} is missing: apply migration 272 first")
+    limit_clause = " LIMIT :limit" if limit and int(limit) > 0 else ""
+    params = {"limit": int(limit)} if limit and int(limit) > 0 else {}
+    links_col = (
+        "(SELECT count(*) FROM agent_decision_funnel_links l WHERE l.content_key = av.content_key)"
+        if present["links"]
+        else "0"
+    )
+    rows = await read_db.fetch_all(
+        f"""
+        SELECT av.content_key, av.pivota_signature_id, av.title,
+               av.pdp_lifecycle_stage, av.refresh_source,
+               ({_UNBUILDABLE_REASON_SQL}) AS reason,
+               {links_col} AS funnel_link_count
+        FROM agent_pdp_view av
+        WHERE {_unbuildable_predicate(with_enrichment=present["enrichment"])}
+        ORDER BY av.refreshed_at ASC, av.content_key
+        """ + limit_clause,
+        params,
+    )
+    found = [dict(r) for r in rows]
+    run_id = _new_run_id("unbuildable_sweep")
+    deleted = 0
+    if not dry_run:
+        for r in found:
+            deleted += int(await delete_agent_pdp_view_if_unbuildable(
+                r["content_key"], refresh_source="unbuildable_sweep", run_id=run_id, db=read_db
+            ))
+    by_reason: Dict[str, int] = {}
+    for r in found:
+        by_reason[r["reason"]] = by_reason.get(r["reason"], 0) + 1
+    funnel_links = {
+        r["content_key"]: int(r["funnel_link_count"]) for r in found if int(r["funnel_link_count"] or 0)
+    }
+    if found:
+        logger.warning({
+            "event": "agent_pdp_view_unbuildable_sweep",
+            "unbuildable": len(found),
+            "deleted": deleted,
+            "dry_run": dry_run,
+            "run_id": run_id,
+            "keys_with_funnel_links": len(funnel_links),
+        })
+    return {
+        "unbuildable": len(found),
+        "deleted": deleted,
+        "run_id": run_id,
+        "by_reason": by_reason,
+        "funnel_links": funnel_links,
+        "content_keys": [r["content_key"] for r in found],
+        "sample": found[:10],
+    }
+
+
+def _restore_queue_sql(*, with_enrichment: bool) -> str:
+    """Unrestored keys that can be finished NOW, a page at a time (keyset on content_key):
+    a view row exists again (another writer rebuilt it), or the key has catalog rows and one
+    of them is buildable. Filtering here, before the LIMIT, is what keeps a key that is still
+    quarantined (or an orphan, or re-quarantined) from holding a page forever. A key the
+    builder declined (or that failed) on an earlier pass waits out its next_attempt_at."""
+    return f"""
+    SELECT av.content_key,
+           EXISTS (SELECT 1 FROM agent_pdp_view v WHERE v.content_key = av.content_key) AS has_view,
+           av.audit_ids, av.since
+    FROM (
+        SELECT a.content_key, array_agg(a.audit_id ORDER BY a.audit_id) AS audit_ids,
+               MIN(a.deleted_at) AS since
+        FROM {_UNBUILDABLE_REAP_AUDIT_TABLE} a
+        WHERE a.restored_at IS NULL AND a.content_key > :after
+          AND (CAST(:ignore_backoff AS boolean) OR a.next_attempt_at IS NULL OR a.next_attempt_at <= NOW())
+        GROUP BY a.content_key
+    ) av
+    WHERE EXISTS (SELECT 1 FROM agent_pdp_view v WHERE v.content_key = av.content_key)
+       OR ({_HAS_CATALOG_ROWS} AND {_buildable_arms(with_enrichment=with_enrichment)})
+    ORDER BY av.content_key
+    LIMIT :page
+"""
+
+
+# A key the predicate calls buildable but the builder declines (or one whose restore raised)
+# is retried after 1h, 2h, 4h, ... capped at 7 days, not on every pass.
+_BACKOFF_SQL = f"""
+    UPDATE {_UNBUILDABLE_REAP_AUDIT_TABLE}
+    SET attempts = attempts + 1,
+        next_attempt_at = NOW() + LEAST(INTERVAL '1 hour' * power(2, LEAST(attempts, 8)), INTERVAL '7 days')
+    WHERE audit_id = ANY(:audit_ids) AND restored_at IS NULL
+"""
+
+
+def _repoint_links_sql(present: Dict[str, bool]) -> str:
+    """The links one reap nulled (their ids are in the audit), plus links INSERTED with
+    content_key NULL while the key was reaped (services/agent_decision_event_store nulls a
+    content_key whose view row is missing rather than drop the link). A NULL content_key alone
+    is not that proof (it is also what a writer that named no valid key leaves), so an inserted
+    link qualifies only if the decision layer's own record names this key, which no reap
+    touches (no FK to the view), and nothing on the link contradicts it:
+
+      * checkout arm: its checkout decision cites :ck, and its own catalog_offer_id (if any)
+        is not today an offer of a DIFFERENT key (the offer and the checkout must not disagree);
+      * candidate arm: a candidate of its decision cites :ck WITH the link's own offer, no
+        candidate of that decision cites the same offer under another key, and its checkout
+        decision (if any) names no other key. The candidate row records what the decision saw,
+        so an offer that later moved to another product (a twin merge) carries the link to the
+        key the decision cited, unless the checkout names another key: then the checkout, the
+        later purchase-time record, decides (its own arm, or NULL when it disagrees with the
+        offer). The arms are therefore exclusive whenever a checkout decision names a key.
+        This arm rarely fires for today's writers: v2/sdk search candidates carry NULL offer
+        ids. Links the reap itself nulled are restored by id from the audit regardless.
+
+    NULL is "unknown", never a match and never a contradiction: a candidate with a NULL key
+    claims nothing (and does not make an offer ambiguous), and an offer whose product has a NULL
+    content_key does not disagree with a checkout. Hence `=` / `<>`, not IS DISTINCT FROM.
+
+    And only if written between the first reap (:since) and the view row's refreshed_at read
+    under the restore's lock (:until): an upper bound on the view's return, not the moment
+    itself, so a link written after the return and before a later refresh still qualifies,
+    through the same decision-layer match."""
+    names_key = []
+    if present.get("checkout_decisions"):
+        names_key.append(
+            """(EXISTS (SELECT 1 FROM checkout_decisions cd
+                       WHERE cd.checkout_decision_id = l.checkout_decision_id AND cd.content_key = :ck)
+              AND NOT EXISTS (
+                  SELECT 1 FROM catalog_offers co
+                  JOIN catalog_products cp ON cp.product_key = co.product_key
+                  WHERE co.offer_id = l.catalog_offer_id AND cp.content_key <> :ck))"""
+        )
+    if present.get("candidates"):
+        defers_to_checkout = (
+            """
+              AND NOT EXISTS (SELECT 1 FROM checkout_decisions cdx
+                              WHERE cdx.checkout_decision_id = l.checkout_decision_id
+                                AND cdx.content_key <> :ck)"""
+            if present.get("checkout_decisions")
+            else ""
+        )
+        names_key.append(
+            f"""(l.catalog_offer_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM agent_decision_candidates c
+                          WHERE c.decision_id = l.decision_id AND c.content_key = :ck
+                            AND c.catalog_offer_id = l.catalog_offer_id)
+              AND NOT EXISTS (SELECT 1 FROM agent_decision_candidates c2
+                              WHERE c2.decision_id = l.decision_id
+                                AND c2.catalog_offer_id = l.catalog_offer_id
+                                AND c2.content_key <> :ck){defers_to_checkout})"""
+        )
+    inserted = (
+        f"""
+        OR (
+            l.created_at >= :since AND l.created_at <= :until
+            AND ({" OR ".join(names_key)})
+        )"""
+        if names_key
+        else ""
+    )
+    return f"""
+    UPDATE agent_decision_funnel_links l
+    SET content_key = :ck
+    WHERE l.content_key IS NULL
+      AND (
+        l.link_id::text IN (
+            SELECT jsonb_array_elements_text(a.funnel_link_ids)
+            FROM {_UNBUILDABLE_REAP_AUDIT_TABLE} a
+            WHERE a.audit_id = ANY(:audit_ids)
+        ){inserted}
+      )
+    RETURNING l.link_id
+"""
+
+
+async def _finish_restore(db: Any, row: Dict[str, Any], *, present: Dict[str, bool]) -> Optional[int]:
+    """Re-point the key's links and stamp its queued audit rows, in ONE transaction, under a
+    lock on the view row. None when the view row is gone again (reaped meanwhile): nothing is
+    stamped and the key stays queued. Only the audit rows read with the queue are stamped, so
+    a newer reap's row is never marked restored by an older pass. The view row's refreshed_at,
+    read under the lock, bounds the window for inserted links (_repoint_links_sql)."""
+    async with db.transaction():
+        held = await db.fetch_one(
+            "SELECT content_key, refreshed_at FROM agent_pdp_view WHERE content_key = :ck FOR UPDATE",
+            {"ck": row["content_key"]},
+        )
+        if not held:
+            return None
+        fixed = []
+        if present.get("links"):
+            sql = _repoint_links_sql(present)
+            params = {"ck": row["content_key"], "audit_ids": list(row["audit_ids"])}
+            if ":since" in sql:
+                params.update(since=row["since"], until=dict(held)["refreshed_at"])
+            fixed = await db.fetch_all(sql, params)
+        await db.execute(
+            f"UPDATE {_UNBUILDABLE_REAP_AUDIT_TABLE} SET restored_at = NOW() "
+            "WHERE audit_id = ANY(:audit_ids) AND restored_at IS NULL",
+            {"audit_ids": list(row["audit_ids"])},
+        )
+    return len(fixed or [])
+
+
+async def restore_reaped_agent_pdp_view_rows(
+    *,
+    db: Any = None,
+    limit: Optional[int] = 200,
+    max_keys: Optional[int] = None,
+    max_seconds: Optional[float] = None,
+    refresh_source: str = "unbuildable_restore",
+    ignore_backoff: bool = False,
+) -> Dict[str, int]:
+    """Finish the reaped keys that can be finished now, within an optional budget.
+
+    The queue (_restore_queue_sql) is the unrestored audit rows of keys that are buildable now
+    or already have a view row again, read `limit` keys per page. For a key without a view row,
+    rebuild it from catalog truth (refresh_agent_pdp_view_for_content_key: today's data, not the
+    snapshot). Then, for every key with a view row, re-point the funnel links the reap nulled and
+    stamp the audit rows (_finish_restore). A key that still does not build, or whose restore
+    raises, is counted (`still_unbuildable` / `errors`, the latter named in a WARNING) and backed
+    off (_BACKOFF_SQL), and the pass goes on.
+
+    `max_keys` / `max_seconds` bound one pass (the reconciler tick sets both, so a large revoke
+    cannot hold up its reconcile pass); `budget_exhausted` = 1 when either stopped it. Keys left
+    over wait for the next pass. None = no bound (the --restore one-off).
+
+    `ignore_backoff` queues backed-off keys too, for this pass only: the operator's way back
+    after a fixed outage (`reap_orphaned_agent_pdp_view --restore --retry-backoff`) without
+    waiting out a backoff of up to 7 days. A key that still fails is backed off again.
+
+    Not gated on AGENT_PDP_VIEW_UNBUILDABLE_REAP: restoring is never the risky direction, and
+    links must heal while deletes are switched off. No audit table: nothing to restore.
+    """
+    import time
+
+    read_db = db or database
+    counters = {"candidates": 0, "restored": 0, "relinked": 0, "still_unbuildable": 0,
+                "links_restored": 0, "errors": 0, "budget_exhausted": 0}
+    present = await _reap_tables_present(read_db)
+    if not present["audit"]:
+        return counters
+    page = int(limit) if limit and int(limit) > 0 else 500
+    cap = int(max_keys) if max_keys and int(max_keys) > 0 else None
+    deadline = time.monotonic() + float(max_seconds) if max_seconds and max_seconds > 0 else None
+    queue_sql = _restore_queue_sql(with_enrichment=present["enrichment"])
+    after = ""
+    while True:
+        rows = [dict(r) for r in await read_db.fetch_all(
+            queue_sql, {"after": after, "page": page, "ignore_backoff": bool(ignore_backoff)})]
+        if not rows:
+            break
+        after = rows[-1]["content_key"]
+        for row in rows:
+            if (cap is not None and counters["candidates"] >= cap) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                counters["budget_exhausted"] = 1
+                break
+            counters["candidates"] += 1
+            ck = row["content_key"]
+            try:
+                if not row["has_view"]:
+                    if not await refresh_agent_pdp_view_for_content_key(
+                        ck, refresh_source=refresh_source, db=read_db
+                    ):
+                        counters["still_unbuildable"] += 1
+                        await read_db.execute(_BACKOFF_SQL, {"audit_ids": list(row["audit_ids"])})
+                        continue
+                fixed = await _finish_restore(read_db, row, present=present)
+                if fixed is None:
+                    counters["still_unbuildable"] += 1
+                    continue
+                counters["restored" if not row["has_view"] else "relinked"] += 1
+                counters["links_restored"] += fixed
+            except Exception as exc:  # noqa: BLE001 — one key must not block the rest
+                counters["errors"] += 1
+                logger.warning({
+                    "event": "agent_pdp_view_unbuildable_restore_failed",
+                    "content_key": ck,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                })
+                try:
+                    await read_db.execute(_BACKOFF_SQL, {"audit_ids": list(row["audit_ids"])})
+                except Exception:  # noqa: BLE001 — the key is retried next pass instead
+                    pass
+        if counters["budget_exhausted"] or len(rows) < page:
+            break
+    if counters["restored"] or counters["relinked"] or counters["errors"] or counters["budget_exhausted"]:
+        logger.warning({"event": "agent_pdp_view_unbuildable_restored", **counters})
+    return counters
 
 
 def _propagate_enrichment_on_write_enabled() -> bool:

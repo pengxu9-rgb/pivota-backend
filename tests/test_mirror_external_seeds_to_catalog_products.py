@@ -103,6 +103,201 @@ def test_mirror_insert_mints_canonical_signature_on_new_rows() -> None:
     assert "ON CONFLICT (merchant_id, platform, source_product_id) DO NOTHING" in source
 
 
+@pytest.mark.parametrize("row,expected", [
+    ({"domain": " WWW.Brand.com ", "destination_url": "https://other.example/products/a"}, "www.brand.com"),
+    ({"domain": None, "destination_url": "https://www.Brand-Two.com/products/x?v=1"}, "www.brand-two.com"),
+    ({"domain": "", "destination_url": None, "canonical_url": "https://three.example/products/y"}, "three.example"),
+    # canonical BEFORE destination: the page the cart-link loader reads the seed's proofs from
+    ({"domain": None, "canonical_url": "https://canon.example/p", "destination_url": "https://dest.example/p"},
+     "canon.example"),
+    # a junk domain is skipped, never written, and never shadows a good page host
+    ({"domain": "N/A", "canonical_url": "https://canon.example/p"}, "canon.example"),
+    ({"domain": "unknown", "destination_url": "https://dest.example/p"}, "dest.example"),
+    ({"domain": "a b.com", "destination_url": "https://dest.example/p"}, "dest.example"),
+    ({"domain": "brand.com.", "destination_url": None}, "brand.com"),
+    ({"domain": "localhost", "destination_url": None, "canonical_url": None}, None),
+    ({"domain": "N/A", "canonical_url": "not a url", "destination_url": ""}, None),
+    ({}, None),
+])
+def test_mirror_source_domain_is_the_seed_host_as_spelled(row, expected) -> None:
+    """The row's source_domain is the first PLAUSIBLE host of the seed's domain, canonical_url,
+    destination_url, EXACTLY as spelled (`www.` kept, lower case) -- the mirror offer writer's order
+    and gate, and scripts/backfill_catalog_source_domain.py's mirror rule."""
+    assert mirror_module._source_domain_for_row(row) == expected
+
+
+class _MirrorApplyDb:
+    """`database` for one `_apply` pass: the candidate read answers ONE seed row; the catalog_products
+    INSERT is recorded and answers its product_key; every other read answers nothing."""
+
+    def __init__(self, seed_row):
+        self.seed_row = seed_row
+        self.product_inserts = []
+
+    async def fetch_all(self, query, values=None):
+        return [dict(self.seed_row)] if "FROM missing" in query else []
+
+    async def fetch_one(self, query, values=None):
+        if "INSERT INTO catalog_products" in query:
+            self.product_inserts.append(dict(values or {}))
+            return {"product_key": (values or {}).get("product_key")}
+        return None
+
+    async def fetch_val(self, query, values=None):
+        return None
+
+    async def execute(self, query, values=None):
+        return None
+
+
+@pytest.mark.parametrize("seed_fields,expected", [
+    ({"domain": "www.Brand.com", "canonical_url": "https://www.brand.com/products/a"}, "www.brand.com"),
+    ({"domain": "N/A", "canonical_url": "https://brand.com/products/a",
+      "destination_url": "https://other.example/products/a"}, "brand.com"),
+    ({"domain": None, "canonical_url": None, "destination_url": None}, None),
+])
+async def test_mirror_apply_writes_the_seed_host_into_source_domain(monkeypatch, seed_fields, expected) -> None:
+    """BEHAVIOURAL: one real `_apply` pass. Before 2026-10-14 the INSERT omitted source_domain, leaving
+    2,927 live mirror rows NULL: the cart-link lane finds a product by its source_domain."""
+    seed_row = {
+        "id": "seed_apply_1", "external_product_id": "ext_apply_1", "attached_product_key": None,
+        "market": "US", "tool": "*", "title": "Hydrating Serum", "price_amount": 20, "price_currency": "USD",
+        "availability": "in_stock", "image_url": None, "seed_data": {"snapshot": {"brand": "Brand"}},
+        "updated_at": None, "duplicate_count": 1, "rn": 1, "mirrored_description": "A serum.",
+        "mirrored_brand": "Brand", "mirrored_product_type": "Serum", "mirrored_category": "skincare",
+        "domain": None, "canonical_url": None, "destination_url": None,
+        **seed_fields,
+    }
+    fake = _MirrorApplyDb(seed_row)
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    async def _seller(**kwargs):
+        return "merch_obs_apply"
+
+    import services.product_group_autogrouper as autogrouper
+    monkeypatch.setattr(mirror_module, "database", fake)
+    monkeypatch.setattr(mirror_module, "ensure_observed_seller", _seller)
+    monkeypatch.setattr(autogrouper, "ensure_singleton_group_membership", _noop)
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_sku_for_mirror_row", _noop)
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_offer_for_mirror_row", _noop)
+    monkeypatch.setattr(mirror_module, "backlink_seed_to_product", _noop)
+    monkeypatch.setattr(mirror_module, "_make_servable_enabled", lambda: False)
+    await mirror_module._apply(limit=1)
+    assert [row["source_domain"] for row in fake.product_inserts] == [expected]
+
+
+@pytest.mark.parametrize("seed_fields, refused", [
+    # skintific.com's shape: column USD over a page read in AUD -> no chain at all
+    ({"price_amount": 23.56, "price_currency": "USD", "seed_data": {"snapshot": {"brand": "Brand", "price_currency": "AUD"}}}, True),
+    # the agreeing control: both writes happen
+    ({"price_amount": 56, "price_currency": "AUD", "seed_data": {"snapshot": {"brand": "Brand", "price_currency": "AUD"}}}, False),
+])
+async def test_mirror_apply_refuses_the_whole_chain_and_counts_it(monkeypatch, seed_fields, refused) -> None:
+    """BEHAVIOURAL: one real `_apply` pass (PR controller review of #2652: restoring the old direct sku
+    and offer upserts in `_apply` survived every test). A seed with no currency it can vouch for writes
+    neither its canonical sku nor its offer, and the pass counts it in `chain_refused_currency`."""
+    seed_row = {
+        "id": "seed_apply_ccy", "external_product_id": "ext_apply_ccy", "attached_product_key": None,
+        "market": "US", "tool": "*", "title": "Glow Cushion Set", "availability": "in_stock",
+        "image_url": None, "updated_at": None, "duplicate_count": 1, "rn": 1, "mirrored_description": "A set.",
+        "mirrored_brand": "Brand", "mirrored_product_type": "Serum", "mirrored_category": "skincare",
+        "domain": "brand.com", "canonical_url": "https://brand.com/products/set", "destination_url": None,
+        **seed_fields,
+    }
+    fake = _MirrorApplyDb(seed_row)
+    writes = []
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    async def _seller(**kwargs):
+        return "merch_obs_apply"
+
+    def _record(kind):
+        async def _write(product_key, row_dict, merchant_id=None):
+            writes.append(kind)
+        return _write
+
+    import services.product_group_autogrouper as autogrouper
+    monkeypatch.setattr(mirror_module, "database", fake)
+    monkeypatch.setattr(mirror_module, "ensure_observed_seller", _seller)
+    monkeypatch.setattr(autogrouper, "ensure_singleton_group_membership", _noop)
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_sku_for_mirror_row", _record("sku"))
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_offer_for_mirror_row", _record("offer"))
+    monkeypatch.setattr(mirror_module, "backlink_seed_to_product", _noop)
+    monkeypatch.setattr(mirror_module, "_make_servable_enabled", lambda: False)
+    result = await mirror_module._apply(limit=1)
+    assert len(fake.product_inserts) == 1
+    assert writes == ([] if refused else ["sku", "offer"])
+    assert result["chain_refused_currency"] == (1 if refused else 0)
+
+
+@pytest.mark.parametrize("outcome, frozen", [("frozen_market_mismatch", 1), ("written", 0), ("held", 0)])
+async def test_mirror_apply_counts_a_frozen_offer(monkeypatch, outcome, frozen) -> None:
+    """BEHAVIOURAL: one real `_apply` pass. The offer writer left the stored row stale because it is declared
+    for another market (services/external_offer_dual_write MIRROR_OFFER_FROZEN_MARKET_MISMATCH): the pass
+    counts it in `chain_frozen_market_mismatch`, apart from the refusals."""
+    seed_row = {
+        "id": "seed_apply_jpy", "external_product_id": "ext_apply_jpy", "attached_product_key": None,
+        "market": "US", "tool": "*", "title": "Glow Cushion Set", "availability": "in_stock",
+        "price_amount": 1800, "price_currency": "JPY", "seed_data": {"snapshot": {"brand": "Brand"}},
+        "image_url": None, "updated_at": None, "duplicate_count": 1, "rn": 1, "mirrored_description": "A set.",
+        "mirrored_brand": "Brand", "mirrored_product_type": "Serum", "mirrored_category": "skincare",
+        "domain": "brand.com", "canonical_url": "https://brand.com/products/set", "destination_url": None,
+    }
+    fake = _MirrorApplyDb(seed_row)
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    async def _seller(**kwargs):
+        return "merch_obs_apply"
+
+    async def _offer(product_key, row_dict, merchant_id=None):
+        return outcome
+
+    import services.product_group_autogrouper as autogrouper
+    monkeypatch.setattr(mirror_module, "database", fake)
+    monkeypatch.setattr(mirror_module, "ensure_observed_seller", _seller)
+    monkeypatch.setattr(autogrouper, "ensure_singleton_group_membership", _noop)
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_sku_for_mirror_row", _noop)
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_offer_for_mirror_row", _offer)
+    monkeypatch.setattr(mirror_module, "backlink_seed_to_product", _noop)
+    monkeypatch.setattr(mirror_module, "_make_servable_enabled", lambda: False)
+    result = await mirror_module._apply(limit=1)
+    assert result["chain_frozen_market_mismatch"] == frozen
+    assert result["chain_refused_currency"] == 0
+
+
+async def test_mirror_run_reports_the_chain_refusals(monkeypatch) -> None:
+    """`_apply`'s refusal count reaches the --apply report's totals (PR controller review of #2652:
+    it was counted and then dropped). A night of refusals is visible next to `inserted_catalog_products`."""
+    import argparse
+
+    class _Db:
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            return None
+
+    async def _report(**kwargs):
+        return {"ok": True, "totals": {"legacy_external_seed_catalog_rows": 0}, "warnings": []}
+
+    async def _apply(limit):
+        return {"inserted": 3, "vertical_guard": {}, "chain_refused_currency": 2, "chain_frozen_market_mismatch": 4}
+
+    monkeypatch.setattr(mirror_module, "database", _Db())
+    monkeypatch.setattr(mirror_module, "_build_report", _report)
+    monkeypatch.setattr(mirror_module, "_apply", _apply)
+    report = await mirror_module._run(argparse.Namespace(sample_limit=0, limit=10, apply=True))
+    assert report["totals"]["inserted_catalog_products"] == 3
+    assert report["totals"]["chain_refused_currency"] == 2
+    assert report["totals"]["chain_frozen_market_mismatch"] == 4
+
+
 def test_mirror_insert_classifies_category_path() -> None:
     # A lip gloss resolves to the Lip Gloss subtype, not the Lipstick catch-all:
     # the classifier grew dedicated lip subtype patterns ahead of Lipstick.
@@ -295,6 +490,13 @@ async def test_ensure_external_seed_merchant_upserts_singleton(monkeypatch) -> N
         async def execute(self, sql, params):
             executed.append({"sql": str(sql), "params": dict(params)})
 
+        async def fetch_one(self, sql, params=None):
+            # The mirror upsert runs with RETURNING; anything else (the column probe) is unanswered.
+            if "INSERT INTO catalog_offers" not in str(sql):
+                raise RuntimeError("no such read in this test")
+            executed.append({"sql": str(sql), "params": dict(params)})
+            return {"offer_id": params["offer_id"]}
+
     monkeypatch.setattr(mirror_module, "database", DummyDB())
 
     await _ensure_external_seed_merchant()
@@ -319,6 +521,13 @@ async def test_upsert_canonical_sku_writes_path_C_compatible_shape(monkeypatch) 
     class DummyDB:
         async def execute(self, sql, params):
             executed.append({"sql": str(sql), "params": dict(params)})
+
+        async def fetch_one(self, sql, params=None):
+            # The mirror upsert runs with RETURNING; anything else (the column probe) is unanswered.
+            if "INSERT INTO catalog_offers" not in str(sql):
+                raise RuntimeError("no such read in this test")
+            executed.append({"sql": str(sql), "params": dict(params)})
+            return {"offer_id": params["offer_id"]}
 
     monkeypatch.setattr(mirror_module, "database", DummyDB())
 
@@ -390,6 +599,13 @@ async def test_upsert_canonical_offer_carries_price_amount_into_three_columns(mo
         async def execute(self, sql, params):
             executed.append({"sql": str(sql), "params": dict(params)})
 
+        async def fetch_one(self, sql, params=None):
+            # The mirror upsert runs with RETURNING; anything else (the column probe) is unanswered.
+            if "INSERT INTO catalog_offers" not in str(sql):
+                raise RuntimeError("no such read in this test")
+            executed.append({"sql": str(sql), "params": dict(params)})
+            return {"offer_id": params["offer_id"]}
+
     monkeypatch.setattr(dual_write_module, "database", DummyDB())
 
     pk = "prod::merch_obs_abc123::external_seed::ext_abc"
@@ -443,6 +659,13 @@ async def test_upsert_canonical_offer_handles_null_price_gracefully(monkeypatch)
         async def execute(self, sql, params):
             executed.append({"sql": str(sql), "params": dict(params)})
 
+        async def fetch_one(self, sql, params=None):
+            # The mirror upsert runs with RETURNING; anything else (the column probe) is unanswered.
+            if "INSERT INTO catalog_offers" not in str(sql):
+                raise RuntimeError("no such read in this test")
+            executed.append({"sql": str(sql), "params": dict(params)})
+            return {"offer_id": params["offer_id"]}
+
     monkeypatch.setattr(dual_write_module, "database", DummyDB())
 
     pk = "prod::external_seed::external_seed::ext_xyz"
@@ -466,6 +689,26 @@ async def test_upsert_canonical_offer_handles_null_price_gracefully(monkeypatch)
     # Confidence must be NULL when price is — surfacing 0.6 confidence
     # on a missing-price row would be a lie.
     assert params["price_confidence"] is None
-    # Default currency falls back to USD so JOIN consumers don't choke
-    # on NULL string handling.
-    assert params["currency"] == "USD"
+    # No currency is ever defaulted (the owner 2026-10-19): an unpriced seed with no
+    # currency writes an unpriced offer with no currency, never a USD label.
+    assert params["currency"] is None
+    assert params["market"] == "US"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, chain", [
+    ("written", "written"), ("held", "written"), ("frozen_market_mismatch", "frozen_market_mismatch"),
+])
+async def test_a_frozen_mirror_offer_is_its_own_chain_outcome(monkeypatch, outcome, chain) -> None:
+    """The offer writer leaves a row declared for another market stale (services/external_offer_dual_write
+    MIRROR_OFFER_FROZEN_MARKET_MISMATCH): the chain says so, so the apply counts it apart from a write."""
+    async def _sku(*_a, **_k):
+        return None
+
+    async def _offer(*_a, **_k):
+        return outcome
+
+    monkeypatch.setattr(mirror_module, "_upsert_canonical_sku_for_mirror_row", _sku)
+    monkeypatch.setattr(mirror_module, "_shared_upsert_offer", _offer)
+    row = {"id": "eps_1", "price_amount": 1800, "price_currency": "JPY", "market": "US"}
+    assert await mirror_module._write_mirror_chain("prod::m::external_seed::p", row, merchant_id="merch_obs_x") == chain

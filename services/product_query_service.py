@@ -37,6 +37,7 @@ from db.products import get_cached_products, upsert_product_cache
 from models.standard_product import StandardProduct, ProductListResponse
 from adapters.merchant_api_adapter import MerchantAPIAdapter
 from core.reliability.budget import RequestBudget
+from services.synthetic_call import is_synthetic_call
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +202,26 @@ async def get_products_hybrid(
     allow_stale_cache: bool = STALE_CACHE_FALLBACK_ENABLED,
     request_budget: Optional[RequestBudget] = None,
 ) -> Tuple[List[StandardProduct], str, Optional[str]]:
+    """`_get_products_hybrid`, without an excluded connected merchant's products (ADR-033 P4: the one seam every
+    agent surface reads a connected merchant's slice through; untouched with SELLER_EXCLUSION off)."""
+    products, query_source, error = await _get_products_hybrid(
+        merchant_id, limit, agent_id, background_tasks, force_cache_only, allow_stale_cache, request_budget,
+    )
+    from services.seller_admission.exclusion_check import drop_excluded_products
+
+    kept = await drop_excluded_products(products, surface="products_hybrid", merchant_id=merchant_id)
+    return kept, query_source, error
+
+
+async def _get_products_hybrid(
+    merchant_id: str,
+    limit: int,
+    agent_id: str,
+    background_tasks: Optional[BackgroundTasks] = None,
+    force_cache_only: bool = False,
+    allow_stale_cache: bool = STALE_CACHE_FALLBACK_ENABLED,
+    request_budget: Optional[RequestBudget] = None,
+) -> Tuple[List[StandardProduct], str, Optional[str]]:
     """
     Hybrid product query - decides between cache and realtime
     
@@ -272,8 +293,9 @@ async def get_products_hybrid(
                     return stale_products, "cache_stale_no_config", None
             return products, "cache", None
         
-        # Step 2: Decide query path
-        if config.realtime_enabled and config.api_endpoint and not force_cache_only:
+        # Step 2: Decide query path. Our own eval traffic (services/synthetic_call.py) makes no merchant
+        # API call and refreshes no cache row: it takes the cache path below.
+        if config.realtime_enabled and config.api_endpoint and not force_cache_only and not is_synthetic_call():
             if budget_enabled and request_budget and request_budget.expired():
                 logger.warning(
                     f"[REALTIME] Budget exhausted before upstream call for {merchant_id}, using cache fallback"

@@ -397,15 +397,16 @@ def test_the_recovery_postgres_step_runs_after_the_gate_it_must_not_mask():
     workflow = yaml.safe_load(
         Path(".github/workflows/postgres-dialect-gate.yml").read_text()
     )
-    names = [s.get("name") for s in
-             workflow["jobs"]["postgres-dialect-gate"]["steps"]]
+    # Since 2026-10-13 the gate's steps live in the `shard` matrix job; one shard
+    # runs the recovery report, after that shard's own assert.
+    names = [s.get("name") for s in workflow["jobs"]["shard"]["steps"]]
     assert names.index("Assert the gate actually gated") < names.index(
         "Recovery report JSONB to authenticated HTTP"
     )
-    step = next(s for s in workflow["jobs"]["postgres-dialect-gate"]["steps"]
+    step = next(s for s in workflow["jobs"]["shard"]["steps"]
                 if s.get("name") == "Recovery report JSONB to authenticated HTTP")
     # It keeps its own junit assertion: a SKIPPED recovery test is a failure.
-    assert "pytest-recovery-postgres.xml" in step["run"]
+    assert "pytest-recovery-postgres-shard-" in step["run"]
     assert "did not execute" in step["run"]
 
 
@@ -692,6 +693,13 @@ def test_the_boot_line_shows_the_liveness_flag_raw_and_resolved(
         # Not this test's subject; pinned in its own line of the same log.
         "_catalog_import_drain_enabled": lambda: True,
     }
+    # The money-job flags on the same line (O-05): not this test's subject either, but the
+    # rendering needs their real names.
+    import services.audit_scheduler as _sched
+
+    for _name in ("money_job_enabled", "INVOICE_GENERATION_MONTHLY_FLAG",
+                  "PARTNER_SETTLEMENT_MONTHLY_FLAG", "SETTLEMENT_FILE_TRANSFER_FLAG"):
+        namespace[_name] = getattr(_sched, _name)
     values = tuple(
         eval(ast.unparse(arg), namespace) for arg in call.args[1:]  # noqa: S307
     )

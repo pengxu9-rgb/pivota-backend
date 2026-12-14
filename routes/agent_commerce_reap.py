@@ -83,7 +83,7 @@ and no values — and it is mapped to a bare reason code below rather than forwa
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import json
 import logging
 import os
@@ -91,36 +91,48 @@ import re
 import secrets
 import unicodedata
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, StrictInt, StrictStr, model_validator
 
+import db.agent_purchase_ledger as agent_purchase_ledger
 import db.reap_agentic_ledger as ledger
 import db.reap_continuation as continuation
 # THE ONE consent-tag shape rule, imported rather than re-implemented. Bound at module level
 # so tests can assert BY IDENTITY that this module, services/reap_agentic_purchase and the
 # ledger call the same function object — see that function's docstring for the production
 # divergence three copies of the rule produced.
+from services import offer_trace
 from db.reap_agentic_ledger import require_consent_version as consent_shape
 import db.tierb_cart_link_eligibility as tierb_eligibility
 import db.merchant_purchasability as purchasability
+from services import market_registry
 import services.reap_agentic_client as rc
 import services.reap_agentic_purchase as svc
-from db.buyer_vault import hash_agent_user_ref, mint_pairwise_buyer_ref
+import services.merchant_item_resolver as merchant_item
+import services.purchase_request_fingerprint as request_fingerprint
+from db.buyer_vault import mint_pairwise_buyer_ref, resolve_agent_user_ref_hash
 from db.commerce_attribution import surface_click_events
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.commerce_attribution_service import IssuedClick, issue_click, new_click_id
+from services.payment_orchestration import agent_run_condition, purchase_consent
+from services.payment_orchestration.purchase_reconciliation import needs_reconciliation, poll_only
 from services.text_normalization.display_text import clean_product_name
 from services.outbound_links_service import (
     build_shopify_cart_permalink,
     extract_shopify_numeric_variant_id,
 )
+from services import a2a_door_live_proof as door_live_proof
+from utils import purchase_gateway_channel as gateway_channel
 from services.shopify_variant_identity import (
     CART_PROOF_SCOPE_NAMED,
+    ProvenCartVariant,
     clean_variant_title,
     verified_cart_variant_id,
     verified_selected_cart_variant_id,
@@ -129,6 +141,13 @@ from services.shopify_variant_identity import (
 # ingestion and re-key path mints with (retailer domain -> etld1 alone, else (brand, etld1)).
 # Imported, never re-implemented -- see `_mirror_seller_ref`.
 from services.seller_identity import resolve_seed_seller_identity
+# THE seed-currency rule for offers copied off a seed (the owner 2026-10-19), in its Python twin: these
+# statements stay one text on both dialects, and the SQL predicate is Postgres-only.
+from services.seed_offer_currency import (
+    is_seed_projected_offer,
+    offer_priced_in_seed_currency,
+    seed_currency_guard_enabled,
+)
 # THE ONE merchant-host canonicaliser, imported rather than re-implemented: lower case, ONE
 # leading `www.` removed, and a ValueError for anything that is not a bare DNS host name —
 # including a trailing dot. It is `tierb_cart_link_eligibility`'s own key function
@@ -197,6 +216,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # middleware wraps these in.
     "invalid_request": 400,
     "invalid_address": 400,
+    # The A2A door's market refusals (services/payment_orchestration/a2a_shipping_address).
+    "shipping_country_unsupported": 400,
+    "shipping_market_unknown": 400,
     "invalid_return_url": 400,
     "currency_unsupported": 400,
     # An offer code Reap's field cannot carry (empty, whitespace only, over 128 characters, a
@@ -227,6 +249,9 @@ _REFUSAL_STATUS: Dict[str, int] = {
     "merchant_not_purchasable": 409,
     "buyer_unlinked": 409,
     "row_not_found": 409,
+    # A product URL that names more than one live catalog product (services/merchant_item_resolver.py):
+    # never a pick. 409 like `row_not_found`: the body is fine, the catalog is not.
+    "product_ambiguous": 409,
     "row_unpriced": 409,
     "price_changed": 409,
     # Tier B: two catalog spellings of the ONE chosen Shopify variant carry different usable
@@ -244,10 +269,27 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # skus. The lane never picks one; the caller names the sku or falls back.
     "row_variant_ambiguous": 409,
     "idempotency_conflict": 409,
+    # The key's request fingerprint was spent after retention (db/purchase_key_retention): no body can match
+    # it again, the original included. Its own code so a client never loops resending the original body.
+    "idempotency_key_spent": 409,
     "attempt_retired": 409,
+    # ADR-033 P4: a person excluded this seller (services/seller_admission/exclusion_check). 409 like its
+    # neighbours: the body is fine, the seller is not available. A separate code from `merchant_disabled`, which is
+    # an operator's per-market off and says nothing about the seller everywhere.
+    "seller_excluded": 409,
+    # ... and the check could not be read, with no last-known-good snapshot to decide from (a cold start with the
+    # database unreachable): this one request is refused, fail closed (decision D5; Amendment 3 item 6).
+    "seller_check_unavailable": 503,
+    # PURCHASE_REQUEST_HASH_KEY is not configured: no new idempotency key can be fingerprinted, nor a
+    # keyed one judged (services/purchase_request_fingerprint). Refused before any write; retryable.
+    request_fingerprint.REFUSAL: 503,
 }
 
 _DEFAULT_REFUSAL_STATUS = 409
+
+#: The refusals that name the purchase the caller's own key opened (`existing_purchase_id`, set only by
+#: `_replayed_purchase_id` from the owner-scoped key row): a changed body, and a key spent after retention.
+_NAMES_ITS_PURCHASE = frozenset({"idempotency_conflict", "idempotency_key_spent"})
 
 
 def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
@@ -261,9 +303,21 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     reason = str(getattr(exc, "reason", "") or "invalid_request")
     if reason in {"create_disabled", "pilot_scope_invalid", "pilot_scope_refused"}:
         return JSONResponse(status_code=404, content={"error": "not_available_on_this_rail"})
+    content: Dict[str, Any] = {"error": reason}
+    existing = getattr(exc, "existing_purchase_id", None)
+    if reason in _NAMES_ITS_PURCHASE and isinstance(existing, str):
+        # Set only by `_replayed_purchase_id`, from the owner-scoped key row: the caller's own purchase.
+        from services.payment_orchestration.rails import RAIL_ID_PREFIX
+
+        content["purchase_id"] = existing
+        content["rail"] = next((r for prefix, r in RAIL_ID_PREFIX.items() if existing.startswith(prefix)), None)
+    markets = getattr(exc, "markets", None)
+    if reason == "shipping_country_unsupported" and isinstance(markets, tuple) and markets:
+        # Set only by the A2A door, from `a2a_markets.enabled_markets()`: the markets switched on (our codes).
+        content["markets"] = list(markets)
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
-        content={"error": reason},
+        content=content,
     )
 
 
@@ -278,6 +332,31 @@ def _rail_is_live() -> bool:
 def _require_rail() -> None:
     if not _rail_is_live():
         raise svc.PurchaseRefused("not_available_on_this_rail")
+
+
+def _create_off_reason() -> Optional[str]:
+    """Why create refuses a NEW attempt right now, or None: `_require_rail()`'s check, then the
+    create dial (which also covers the pilot scope). The same two refusals, in the same order, that
+    create raised before it answered a retry first; both are the one private 404 on the wire."""
+    if not _rail_is_live():
+        return "not_available_on_this_rail"
+    if not svc.is_create_enabled():
+        return "create_disabled"
+    return None
+
+
+def _while_create_off(exc: svc.PurchaseRefused, create_off: Optional[str]) -> svc.PurchaseRefused:
+    """The refusal create answers while `create_off` is set.
+
+    A conflict that names the caller's own purchase stands: the key opened a purchase, and saying
+    "unavailable" about it is the answer a client reads as "nothing exists". Every other refusal is
+    the create-off one, so a malformed body, a missing end user or an old refusal tombstone answers
+    the same 404 a dark rail always has, and is no probe for whether the rail is there."""
+    if create_off is None or getattr(exc, "reason", None) == create_off:
+        return exc
+    if getattr(exc, "reason", None) in _NAMES_ITS_PURCHASE and getattr(exc, "existing_purchase_id", None):
+        return exc
+    return svc.PurchaseRefused(create_off)
 
 
 #: Characters that must never reach a bind on this path. `Cc`/`Cf`/`Cs`/`Co`/`Cn` is the same
@@ -490,10 +569,24 @@ class ReapBuyer(BaseModel):
 
 
 class StartPurchaseRequest(BaseModel):
+    # Optional correlation only. Ignore malformed extensions, as before. Never
+    # used for idempotency, consent, owner resolution, pricing or rail selection.
+    offer_trace: Any = None
     item_source: Literal["reap_variant", "cart_link"] = "reap_variant"
     merchant_domain: str = Field(..., min_length=1, max_length=255)
-    product_key: str = Field(..., min_length=1)
+    #: Exactly one of `product_key` (OUR catalog key) and `product_url` (CART-LINK ONLY: the merchant's
+    #: own product page, as a search card's `canonical_url` shows it). A URL is a lookup key only: the
+    #: route finds OUR record for it (services/merchant_item_resolver.py) after the replay lookup, and
+    #: everything the purchase uses is read from that record, exactly as for a `product_key`.
+    product_key: Optional[str] = Field(None, min_length=1)
+    product_url: Optional[StrictStr] = Field(None, min_length=1, max_length=merchant_item.MAX_PRODUCT_URL_CHARS)
     variant_key: Optional[str] = None
+    #: CART-LINK ONLY, and never with `variant_key`: the buyer's chosen variant as the storefront
+    #: numbers it (get_product's `variants[].variant_id`). The route resolves it to the catalog's own
+    #: sku (`_resolve_selected_variant_key`); a door must not spell a sku key itself, because the
+    #: catalog spells one variant several ways (`::sku_<hash>`, `::v:<n>`, `::v::<n>`, a
+    #: seller-scoped `::v:retailer-<hash>`), and a guessed key that is not there is `row_not_found`.
+    variant_id: Optional[StrictStr] = Field(None, pattern=r"^[1-9][0-9]{0,19}$")
     quantity: StrictInt = Field(1, ge=1, le=svc.MAX_QUANTITY)
     buyer: ReapBuyer
     return_url: Optional[str] = None
@@ -531,6 +624,17 @@ class StartPurchaseRequest(BaseModel):
             raise ValueError("expected money must be a nonnull pair")
         return self
 
+    @model_validator(mode="after")
+    def one_variant_selector(self):
+        if self.variant_id is not None and (str(self.variant_key or "").strip() or self.item_source != "cart_link"):
+            raise ValueError("variant_id is a cart-link selector, never beside variant_key")
+        return self
+
+    @model_validator(mode="after")
+    def one_product_selector(self):
+        _check_one_product_selector(self.product_key, self.product_url, self.item_source)
+        return self
+
 
 class RecoverPurchaseRequest(StartPurchaseRequest):
     # Recovery must recognize bodies accepted before strict create admission; it cannot spend.
@@ -542,12 +646,19 @@ class PreparePurchaseSelectionRequest(BaseModel):
 
     item_source: Literal["cart_link"]
     merchant_domain: StrictStr
-    product_key: StrictStr
+    #: Exactly one, as on create (`StartPurchaseRequest.product_url`).
+    product_key: Optional[StrictStr] = None
+    product_url: Optional[StrictStr] = Field(None, min_length=1, max_length=merchant_item.MAX_PRODUCT_URL_CHARS)
     variant_id: StrictStr
     quantity: StrictInt = Field(..., ge=1, le=svc.MAX_QUANTITY)
     market_country: StrictStr
 
     model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def one_product_selector(self):
+        _check_one_product_selector(self.product_key, self.product_url, self.item_source)
+        return self
 
 
 def _offer_code(value: Any) -> Optional[str]:
@@ -611,16 +722,20 @@ _MERCHANT_ROW = ledger.ELIGIBILITY_MERCHANT_ROW
 #: are denominated in USD will refuse here. That refusal is CORRECT — an SGD storefront quoted in
 #: USD is exactly the divergence this check exists for — but it will look like a bug, so the
 #: runbook names it under "Before arming".
-_MARKET_CURRENCY: Dict[str, str] = {
-    "US": "USD",
-    "CA": "CAD",
-    "GB": "GBP",
-    "AU": "AUD",
-    "SG": "SGD",
-    "HK": "HKD",
-    "JP": "JPY",
-    "NZ": "NZD",
-}
+#:
+#: THE CURRENCIES ARE THE MARKET REGISTRY'S (services/market_registry.py, ADR-026): this lists the markets, and
+#: the registry says each one's currency, so the two cannot drift. The list is also what the merchant directory
+#: advertises as agentic markets (services/agent_merchant_directory.rail_posture), so a market is added here only
+#: when this rail may sell in it.
+_PRICED_MARKETS = ("US", "CA", "GB", "AU", "SG", "HK", "JP", "NZ")
+_MARKET_CURRENCY: Dict[str, str] = {market: market_registry.currency_for(market) for market in _PRICED_MARKETS}
+
+
+def _cart_market_currency(market_country: str, market_currency: Optional[str]) -> Optional[str]:
+    """The currency a cart link is priced in: the caller's `market_currency` when it gives one (the A2A rail
+    passes its own market's, services/payment_orchestration/a2a_markets.currency_for, for markets this lane does
+    not sell in), else this lane's map. A caller that gives none is priced exactly as before."""
+    return market_currency if market_currency is not None else _MARKET_CURRENCY.get(market_country)
 
 #: THE STORED DOMAIN IS CANONICALISED IN THE SQL, not trusted to be canonical.
 #:
@@ -683,6 +798,31 @@ class _Eligibility:
         self.also_accept_domains = also_accept_domains
 
 
+async def _refuse_if_seller_excluded(
+    *, merchant_domain: str, market_country: str, product_key: Optional[str] = None,
+) -> None:
+    """ADR-033 P4 (S6 "Exclusion, at use": checkout creation re-checks a person's exclusion on every path):
+    `seller_excluded` (409) when a live `excluded` record covers this seller, `seller_check_unavailable` (503) when
+    the check cannot be read and no snapshot can decide (services/seller_admission/exclusion_check: one bounded live
+    read, then the last-known-good snapshot). Nothing is read with SELLER_EXCLUSION off.
+
+    ONCE ON A LANE, with the `product_key` known (the product's catalog brand is loaded when a brand-scoped record
+    covers this seller), and AFTER the lane's no-oracle gates: the Tier B verdict and, on create, the partner
+    agent's run condition, which answer only `merchant_not_eligible`. So an agent that may not run at a merchant never
+    learns whether that seller is excluded. Never folded into `_refuse_if_merchant_disabled` or `_eligibility`: the
+    merchant directory calls the first per (domain, market) and must not spend a live read or a checkout counter on
+    it."""
+    from services.seller_admission import exclusion_check as sx
+
+    try:
+        await sx.require_seller_not_excluded(
+            domain=merchant_domain, market=market_country, surface="reap_checkout",
+            brands=sx.catalog_product_brand(product_key),
+        )
+    except sx.SellerRefused as exc:
+        raise svc.PurchaseRefused(exc.code) from None
+
+
 async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: str) -> None:
     """`merchant_disabled` when an operator has a DISABLED merchant row for this merchant in this
     market -- checked on the CART-LINK lane too.
@@ -710,6 +850,20 @@ async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: 
         raise svc.PurchaseRefused(
             "merchant_disabled", "an eligibility row for this domain and market is disabled"
         )
+
+
+async def _refuse_unless_partner_agent_may_run(*, merchant_host: str, agent_id: str) -> None:
+    """ADR-030 D11's run condition for Reap's checkout agent, while PARTNER_AGENT_RUN_CONDITION_RAILS
+    names `reap` (services/payment_orchestration/agent_run_condition.py; off: nothing is read).
+
+    CALLED ON BOTH LANES right after that lane's own merchant eligibility, with the same answer:
+    `merchant_not_eligible`, never a code of its own (the cause is logged there). So it runs after the
+    replay lookup (a retry of an existing purchase is never refused by it), after the pilot list and the
+    merchant checks, before any catalog read on the cart-link lane, and before the buyer row, the click
+    and the purchase are written. Outside every transaction, as its two readers require. CREATE ONLY:
+    `_validate_resume_selection` does not call it."""
+    if not await agent_run_condition.agent_may_run("reap", merchant_host, agent_id=agent_id):
+        raise svc.PurchaseRefused("merchant_not_eligible", "the partner agent's run condition is not met")
 
 
 async def _eligibility(
@@ -1138,10 +1292,15 @@ _SKUS_FOR_PRODUCT_SQL = """
 #: both, and `Decimal(str(...))` is the parse the converter already does.
 #: The ORDER BY deliberately stays on the numeric expression — ordering on the text would sort
 #: '9.00' after '10.00'.
+#: Cheapest first, and more than one: the first row `_offers_priced_in_seed_currency` keeps is the
+#: price, so a stale seed copy that happens to be cheapest cannot hide the seller's real offer.
+#: Bounded at 20: should 20 or more cheaper refused copies sit on one sku, the real offer is not read
+#: and the row answers `row_unpriced`. That fails closed, never a wrong price.
 _OFFER_SQL = """
     SELECT o.currency,
            CAST(coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price)
-                AS TEXT) AS price
+                AS TEXT) AS price,
+           o.source_system
       FROM catalog_offers o
      WHERE o.sku_key = :sku_key
        AND o.product_key = :product_key
@@ -1149,9 +1308,49 @@ _OFFER_SQL = """
        AND o.suppression_reason IS NULL
        AND o.suppressed_at IS NULL
        AND coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) IS NOT NULL
-     ORDER BY coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) ASC
-     LIMIT 1
+     ORDER BY coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) ASC,
+              o.offer_id ASC
+     LIMIT 20
 """
+
+#: EVERY seed attached to the listing an offer prices, as stored, for the seed-currency rule
+#: (services/seed_offer_currency): an offer copied off a seed is a price only while an ACTIVE seed is
+#: attached to its listing and every active one is read in the offer's currency. On 2026-10-19 US
+#: search served SKINTIFIC's set at USD 23.56 from offers the variant backfill copied off a seed that
+#: had since been re-read in AUD; this route must not charge that number. Bounded: past 50 seeds the
+#: listing is not one whose price anyone can vouch for, and its copied offers are refused. That is the
+#: one place this route is stricter than the SQL predicate, which reads every seed and keeps a copy
+#: they all agree with (tests/test_purchase_path_seed_offer_currency_postgres.py pins both answers).
+_LISTING_SEEDS_SQL = """
+    SELECT e.status, e.price_currency, e.seed_data
+      FROM external_product_seeds e
+     WHERE e.attached_product_key = :product_key
+     ORDER BY e.id
+     LIMIT 51
+"""
+_LISTING_SEEDS_MAX = 50
+
+
+async def _offers_priced_in_seed_currency(product_key: str, rows: Any) -> List[Dict[str, Any]]:
+    """`rows` (offers on `product_key`'s listing, in order) minus every offer copied off a seed
+    that is not priced in its seed's currency. An offer no seed-copying writer wrote is kept as it
+    is, and when there is none the seeds are not read at all. With the reader kill switch
+    (CANONICAL_SEED_PROJECTED_OFFER_CURRENCY_GUARD) off, every row is kept, as before the rule."""
+    offers = [dict(row) for row in rows or ()]
+    if not seed_currency_guard_enabled() or not any(is_seed_projected_offer(offer) for offer in offers):
+        return offers
+    seeds = [dict(row) for row in await database.fetch_all(
+        _LISTING_SEEDS_SQL, {"product_key": product_key}
+    )]
+    if len(seeds) > _LISTING_SEEDS_MAX:
+        seeds = []
+    kept = [offer for offer in offers if offer_priced_in_seed_currency(offer, seeds)]
+    if len(kept) != len(offers):
+        logger.warning(
+            "reap.offer_not_in_seed_currency product_key=%s refused=%s kept=%s",
+            product_key, len(offers) - len(kept), len(kept),
+        )
+    return kept
 
 
 async def _load_catalog_row(
@@ -1217,7 +1416,7 @@ async def _load_catalog_row(
             )
         sku = candidates[0]
 
-    offer = await database.fetch_one(
+    offers = await _offers_priced_in_seed_currency(product_key, await database.fetch_all(
         _OFFER_SQL,
         {
             "sku_key": sku["sku_key"],
@@ -1226,12 +1425,12 @@ async def _load_catalog_row(
             # sku — see the note above `_PRODUCT_SQL`.
             "merchant_id": str(product.get("merchant_id") or ""),
         },
-    )
-    if not offer:
+    ))
+    if not offers:
         raise svc.PurchaseRefused(
             "row_unpriced", "the eligible merchant has no usable offer of its own on this sku"
         )
-    offer = dict(offer)
+    offer = offers[0]
 
     currency = str(offer.get("currency") or sku.get("sku_currency") or "").strip().upper()
     if not currency:
@@ -1293,15 +1492,33 @@ async def _load_catalog_row(
 # SKU is synthetic (`source_variant_id == product_key`). Its operator-entered
 # `attached_variant_id` is NOT proof of Shopify identity: it can be a numeric SKU. The mirror
 # therefore needs a product-bound seed with a sole variant stamped from storefront `.js` evidence.
+#: THE PRODUCT'S STORE IS MATCHED UNDER THE ONE-`www.` RULE, as `_PRODUCT_SQL` (the variant lane) and
+#: `_seed_storefront_host` (this lane's seed) already match it: the column folded by the same `CASE`
+#: (SQLite has no `regexp_replace`; see `_ELIGIBILITY_SQL`), the bind the POSTed host through
+#: `_merchant_domain_key` (`_cart_product_params`). The exact `lower(source_domain) = <POSTed host>` it
+#: replaces refused, as `row_not_found`, every mirror row whose stored host is spelled the other way from
+#: the host the door POSTs (`www.<store>` vs `<store>`, either way round): the mirror keeps the seed's
+#: spelling, and the door sends the storefront's. A subdomain (`uk.<store>`, `www2.<store>`) or a
+#: look-alike is still another store, and a NULL `source_domain` still matches nothing. `product_key` is
+#: still the lookup (one row per key), so the fold is a filter on that row, never a choice between rows.
+#: ONLY this match is folded: the permalink and the storefront proof keep the OBSERVED host (see
+#: `_merchant_domain_key`).
 _CART_PRODUCT_SQL = """
     SELECT p.product_key, p.merchant_id, p.seller_ref, p.seed_kind, p.platform,
            p.source_ref, p.source_system, p.title AS product_title, p.brand
       FROM catalog_products p
      WHERE p.product_key = :product_key
-       AND lower(p.source_domain) = :merchant_domain
+       AND CASE WHEN lower(p.source_domain) LIKE 'www.%'
+                THEN substr(lower(p.source_domain), 5)
+                ELSE lower(p.source_domain) END = :merchant_domain
        AND p.suppression_reason IS NULL
        AND p.suppressed_at IS NULL
 """
+
+
+def _cart_product_params(product_key: str, merchant_host: str) -> Dict[str, str]:
+    """`_CART_PRODUCT_SQL`'s binds: the key, and the POSTed host folded ONCE by `_merchant_domain_key`."""
+    return {"product_key": product_key, "merchant_domain": _merchant_domain_key(merchant_host)}
 # A CALLER-NAMED sku is read by its key, exactly (review of #2453): searching the bounded list
 # below for it refused a named variant that sorted past the cap on a product with many skus.
 _CART_SKU_BY_KEY_SQL = """
@@ -1321,13 +1538,39 @@ _CART_PRODUCT_SKUS_SQL = """
 """
 #: More live skus than this is not a product a cart link can name one variant of.
 _CART_MAX_SKUS = 50
+# The seed's STORE is decided by `_seed_storefront_host`, not by `lower(e.domain) = <POSTed host>`: a
+# seed and its mirror row spell one store's host two ways (prod 2026-10-14: 1,540 rows whose seed says
+# `www.<store>` under a product saying `<store>`, 40 the other way), and an exact match refused them all.
 _CART_SEED_VARIANT_SQL = """
-    SELECT e.attached_variant_id, e.seed_data, e.destination_url, e.canonical_url
+    SELECT e.attached_variant_id, e.seed_data, e.destination_url, e.canonical_url, e.domain
       FROM external_product_seeds e
      WHERE e.id = :seed_id AND e.status = 'active'
        AND e.attached_product_key = :product_key
-       AND lower(e.domain) = :merchant_domain AND upper(e.market) = :market_country
+       AND upper(e.market) = :market_country
 """
+
+
+def _seed_storefront_host(seed: Mapping[str, Any], merchant_domain: str) -> Optional[str]:
+    """The storefront host of a mirror row's seed, or None when the seed is not THIS store's.
+
+    It is the host of the seed's product URL (`canonical_url`, else `destination_url`): the page its
+    storefront proofs were fetched from, so the proof readers check against it exactly. The POSTed
+    host, that URL host and the seed's `domain` column (when set) must all be ONE storefront under
+    the one-`www.` rule (`_same_storefront_host`, the enrichment branch's rule too): `www.` is noise,
+    a subdomain (`uk.<store>`) or a lookalike is another store. A seed with no `domain` is placed by
+    its URL alone (the mirror derives the row's seller the same way, `domain` else the URL host).
+    """
+    url = seed.get("canonical_url") or seed.get("destination_url")
+    try:
+        host = (urlsplit(str(url)).hostname or "") if url else ""
+    except ValueError:
+        host = ""
+    if not host or not _same_storefront_host(merchant_domain, host):
+        return None
+    domain = str(seed.get("domain") or "").strip()
+    if domain and not _same_storefront_host(merchant_domain, domain):
+        return None
+    return host
 # THE MARKET'S CURRENCY, in SQL (review of #2457): an offer in another currency is not an offer for
 # this buyer -- not a price to compare, not a cheaper pick. It gates on `currency`, NEVER on
 # `market`, for the reason `services.region_pricing` gives: `market` is NOT NULL DEFAULT 'US' and
@@ -1340,7 +1583,8 @@ _CART_OFFER_MARKET_CURRENCY = "upper(trim(coalesce(o.currency, ''))) = :market_c
 _CART_ALL_OFFERS_SQL = """
     SELECT o.currency,
            CAST(coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price)
-                AS TEXT) AS price
+                AS TEXT) AS price,
+           o.source_system
       FROM catalog_offers o
      WHERE o.product_key = :product_key AND o.sku_key = :sku_key
        AND o.merchant_id = :merchant_id
@@ -1352,10 +1596,12 @@ _CART_ALL_OFFERS_SQL = """
      ORDER BY coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) ASC
      LIMIT 20
 """
+# Cheapest first, and more than one, for the reason `_OFFER_SQL` gives.
 _CART_OFFER_SQL = """
     SELECT o.currency,
            CAST(coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price)
-                AS TEXT) AS price
+                AS TEXT) AS price,
+           o.source_system
       FROM catalog_offers o
      WHERE o.product_key = :product_key AND o.sku_key = :sku_key
        AND o.merchant_id = :merchant_id
@@ -1364,8 +1610,9 @@ _CART_OFFER_SQL = """
        AND lower(coalesce(o.availability, 'unknown')) NOT IN
            ('out_of_stock', 'sold_out', 'unavailable')
        AND """ + _CART_OFFER_MARKET_CURRENCY + """
-     ORDER BY coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) ASC
-     LIMIT 1
+     ORDER BY coalesce(o.merchant_effective_price, o.estimated_best_price, o.list_price) ASC,
+              o.offer_id ASC
+     LIMIT 20
 """
 
 
@@ -1476,8 +1723,8 @@ def _mirror_seller_ref(product: Mapping[str, Any], seed: Mapping[str, Any], seed
     "seller_ref must equal merchant_id" refused all of them. A NULL seller_ref is accepted when the
     row's `merchant_id` is EXACTLY the observed seller id the repo's own minting function derives
     for this storefront: `resolve_seed_seller_identity(brand, domain)` over the attached ACTIVE
-    seed's domain (which `_CART_SEED_VARIANT_SQL` already pinned to `merchant_domain` and this
-    product; no seed row -> None). The brand is the one the mirror minted from
+    seed's domain (which `_seed_storefront_host` already placed on `merchant_domain`'s storefront,
+    and `_CART_SEED_VARIANT_SQL` on this product; no seed row -> None). The brand is the one the mirror minted from
     (`mirrored_seed_brand`: snapshot.brand, brand, snapshot.vendor, vendor), else the product's.
     A non-null seller_ref keeps today's rule: it must equal merchant_id. Live: brand Judydoll + judydoll.com -> merch_obs_a25cbba37ef98c52.
     """
@@ -1684,7 +1931,7 @@ def _enrichment_variant_title(sku: Mapping[str, Any]) -> Optional[str]:
 
 async def _load_enrichment_cart_link_item(
     *, product: Dict[str, Any], merchant_host: str, variant_key: Optional[str],
-    market_country: str,
+    market_country: str, priced_sku: Optional[Dict[str, Any]] = None, market_currency: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str, str, Optional[str]]:
     """`_load_cart_link_item` for an ENRICHMENT row: the same four-tuple, or a refusal.
 
@@ -1775,10 +2022,13 @@ async def _load_enrichment_cart_link_item(
     if len(offers) > _CART_ENRICHMENT_MAX_OFFERS:
         raise svc.PurchaseRefused("row_price_ambiguous", "too many offers for one listing")
     listing = [offer for offer in offers if _enrichment_listing_offer(offer, shop_host, handle)]
-    market_currency = str(_MARKET_CURRENCY.get(market_country) or "").upper()
+    market_currency = str(_cart_market_currency(market_country, market_currency) or "").upper()
     priced, price_minor, price_reason = enrichment_offer_price_ok(listing, proof, market_currency)
     if not priced:
         raise svc.PurchaseRefused(price_reason, "enrichment offer price refused")
+    if priced_sku is not None:
+        priced_sku["sku_key"] = str(sku["sku_key"])
+        priced_sku["enrichment_priced"] = True
 
     return (
         {"shop_domain": merchant_host, "our_price_minor": int(price_minor),
@@ -1795,17 +2045,37 @@ async def _load_enrichment_cart_link_item(
 
 async def _load_cart_link_item(
     *, merchant_domain: str, product_key: str, variant_key: Optional[str],
-    market_country: str,
+    market_country: str, priced_sku: Optional[Dict[str, Any]] = None, market_currency: Optional[str] = None,
+    door_read: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, str, Optional[str]]:
     """Return server-priced cart item, seller identity, and Shopify variant, or refuse.
 
     The buyer/agent supplies only catalog keys. No caller URL, price, Shopify variant, or seller
-    identity is accepted. Mirrored seeds need an attached product and a sole variant proven by
+    identity is accepted HERE: a caller's `product_url` is only a lookup key, resolved to a catalog key
+    before this load (services/merchant_item_resolver.py), and never reaches it. Mirrored seeds need an attached product and a sole variant proven by
     storefront evidence. Numeric operator input alone cannot authorize a purchase.
 
     ENRICHMENT rows (option 2) take `_load_enrichment_cart_link_item` instead, and only while
     REAP_AGENTIC_CART_LINK_ENRICHMENT_ENABLED is on. Off, not one extra statement runs here.
+
+    `priced_sku`, when given, is filled with the `sku_key` of the sku this load PRICED (on success
+    only): the one a no-key load chose, which `/purchases/prepare` names in its witness.
+
+    `market_currency`, when given, is the currency the market is priced in (`_cart_market_currency`); this
+    lane's own callers give none.
+
+    `door_read`, when given (the A2A create only, while A2A_DOOR_LIVE_PROOF_ENABLED is on and the buyer named a
+    variant), is the gateway's live read of that variant at the store's own UCP door. On a MIRROR row whose chosen
+    sku names a variant it decides that variant (services/a2a_door_live_proof.py, scope `door_live`) INSTEAD of the
+    seed's stored proof; on one whose skus name none, the stored proof still decides and the read must be about the
+    variant it proved and agree. A differing price requires explicit live quote authority on a real variant
+    SKU. Keep the stored amount intact for the seller checks, returning the proven quote separately.
+    None: exactly as before.
     """
+    from services.exact_retailer_cohorts import PROTECTED_RETAILER_LISTING_KEYS
+
+    if product_key in PROTECTED_RETAILER_LISTING_KEYS:
+        raise svc.PurchaseRefused("row_not_shopify", "reviewed retailer listing is referral-only")
     if svc.is_cart_link_enrichment_enabled():
         enrichment = await database.fetch_one(
             _CART_ENRICHMENT_PRODUCT_SQL,
@@ -1814,11 +2084,10 @@ async def _load_cart_link_item(
         if enrichment is not None:
             return await _load_enrichment_cart_link_item(
                 product=dict(enrichment), merchant_host=merchant_domain,
-                variant_key=variant_key, market_country=market_country,
+                variant_key=variant_key, market_country=market_country, priced_sku=priced_sku,
+                market_currency=market_currency,
             )
-    raw = await database.fetch_one(
-        _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_domain}
-    )
+    raw = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_domain))
     if raw is None:
         raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
     product = dict(raw)
@@ -1827,6 +2096,7 @@ async def _load_cart_link_item(
         raise svc.PurchaseRefused("row_not_shopify", "cart-link product has no Shopify source")
 
     proof_scope: Optional[str] = None  # the mirror's storefront-proof scope; None on shopify rows
+    door_proof: Optional[door_live_proof.DoorLiveProof] = None  # the store's live answer (`door_read`), if it decided
     proof_variant_title: Optional[str] = None  # the proof's live title, display only
     named: Optional[Dict[str, Any]] = None
     if variant_key:
@@ -1881,30 +2151,51 @@ async def _load_cart_link_item(
         seed = await database.fetch_one(
             _CART_SEED_VARIANT_SQL,
             {"seed_id": product.get("source_ref"), "product_key": product_key,
-             "merchant_domain": merchant_domain,
              "market_country": market_country},
         )
         seed = dict(seed) if seed else {}
+        # Another store's seed is no seed: no proof is read from it, so the row is refused below.
+        seed_host = _seed_storefront_host(seed, merchant_domain) if seed else None
+        if seed_host is None:
+            seed = {}
         seed_data = seed.get("seed_data")
         if isinstance(seed_data, str):
             try:
                 seed_data = json.loads(seed_data)
             except (TypeError, ValueError):
                 seed_data = None
-        # Sole-variant proof, or a named-variant proof (a multi-variant product whose seed names
-        # ONE variant) -- which also requires the catalog's chosen variant to be that one.
-        proven = verified_cart_variant_id(
-            seed_data,
-            product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
-            shop_domain=merchant_domain,
-            catalog_variant_id=sku_variant,
-        )
-        if named is not None and not _is_placeholder_sku(named, product_key):
-            selected_proof = verified_selected_cart_variant_id(
-                seed_data, product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
-                shop_domain=merchant_domain, catalog_variant_id=sku_variant,
+        if door_read is not None and sku_variant is not None:
+            # THE STORE'S OWN DOOR, read moments ago (services/a2a_door_live_proof.py): it proves the chosen
+            # sku's variant or refuses; the stored proof below is not read. Its price is checked after pricing.
+            door_proof = door_live_proof.prove(
+                door_read, merchant_host=merchant_domain, seed=seed, seed_host=seed_host, variant_id=sku_variant,
+                market_country=market_country, market_currency=_cart_market_currency(market_country, market_currency),
             )
-            proven = selected_proof or proven
+            proven = ProvenCartVariant(door_proof.variant_id, door_live_proof.CART_PROOF_SCOPE_DOOR_LIVE,
+                                       door_live_proof.stored_variant_title(seed_data, door_proof.variant_id))
+        else:
+            # Sole-variant proof, or a named-variant proof (a multi-variant product whose seed names
+            # ONE variant) -- which also requires the catalog's chosen variant to be that one.
+            proven = verified_cart_variant_id(
+                seed_data,
+                product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
+                shop_domain=seed_host or merchant_domain,
+                catalog_variant_id=sku_variant,
+            )
+            if named is not None and not _is_placeholder_sku(named, product_key):
+                selected_proof = verified_selected_cart_variant_id(
+                    seed_data, product_urls=[seed.get("canonical_url") or seed.get("destination_url")],
+                    shop_domain=seed_host or merchant_domain, catalog_variant_id=sku_variant,
+                )
+                proven = selected_proof or proven
+            if door_read is not None and proven:
+                # No variant sku names the variant: only the stored proof can. The door read must then be about
+                # THAT variant and agree with it (a live negative refuses), and the price check below applies.
+                door_proof = door_live_proof.prove(
+                    door_read, merchant_host=merchant_domain, seed=seed, seed_host=seed_host,
+                    variant_id=proven.variant_id, market_country=market_country,
+                    market_currency=_cart_market_currency(market_country, market_currency),
+                )
         variant_id = proven.variant_id if proven else None
         proof_scope = proven.scope if proven else None
         proof_variant_title = proven.variant_title if proven else None
@@ -1944,8 +2235,9 @@ async def _load_cart_link_item(
     #     `row_price_ambiguous`;
     #   * only for a mirror row with no caller-named sku; Shopify rows are unchanged.
     mirror_placeholder = placeholder if platform != "shopify" and named is None else None
-    # The same gate when the caller NAMES the placeholder (review of #2457): it is priced by the
-    # ordinary read below, and must not become the way around `live_variant_count == 1`.
+    # The same gate when the placeholder is loaded BY NAME (review of #2457): it is priced by the
+    # ordinary read below, and must not become the way around `live_variant_count == 1`. A create may
+    # no longer name it (`_refuse_named_placeholder`); a resume of a stored body still may.
     if (platform != "shopify" and named is not None and _is_placeholder_sku(named, product_key)
             and _proof_live_variant_count(seed_data) != 1):
         raise svc.PurchaseRefused("row_unpriced", "a placeholder prices only a sole live variant")
@@ -1956,21 +2248,22 @@ async def _load_cart_link_item(
         return dict(candidate), found, cur, ledger.amount_minor_or_none(found.get("price"), cur)
 
     offer_params = {"product_key": product_key, "merchant_id": seller_ref,
-                    "market_currency": _MARKET_CURRENCY.get(market_country)}
+                    "market_currency": _cart_market_currency(market_country, market_currency)}
     priced: List[Tuple[Dict[str, Any], Dict[str, Any], str, Optional[int]]] = []
     for candidate in candidates:
         if mirror_placeholder is not None and candidate["sku_key"] == mirror_placeholder["sku_key"]:
             continue  # the placeholder is only ever read below, every offer, behind the gate
-        found = await database.fetch_one(
+        found = await _offers_priced_in_seed_currency(product_key, await database.fetch_all(
             _CART_OFFER_SQL, {**offer_params, "sku_key": candidate["sku_key"]}
-        )
-        if found is not None:
-            priced.append(_priced(candidate, found))
+        ))
+        if found:
+            priced.append(_priced(candidate, found[0]))
     if (not priced and mirror_placeholder is not None
             and _proof_live_variant_count(seed_data) == 1):
-        priced = [_priced(mirror_placeholder, found) for found in await database.fetch_all(
-            _CART_ALL_OFFERS_SQL, {**offer_params, "sku_key": mirror_placeholder["sku_key"]}
-        )]
+        priced = [_priced(mirror_placeholder, found) for found in await _offers_priced_in_seed_currency(
+            product_key, await database.fetch_all(
+                _CART_ALL_OFFERS_SQL, {**offer_params, "sku_key": mirror_placeholder["sku_key"]}
+            ))]
     if len({(cur, minor) for _c, _o, cur, minor in priced}) > 1:
         raise svc.PurchaseRefused(
             "row_price_ambiguous", "the spellings of this variant carry different prices"
@@ -1983,16 +2276,28 @@ async def _load_cart_link_item(
         # variant's own sku offer is its price. The product-level `::canonical` placeholder offer
         # stands in only under a SOLE proof (one live variant), never here.
         raise svc.PurchaseRefused("row_unpriced", "no offer on the proven variant's own sku")
-    if currency != _MARKET_CURRENCY.get(market_country):
+    if currency != _cart_market_currency(market_country, market_currency):
         raise svc.PurchaseRefused("row_currency_mismatch", "offer currency differs from market")
     if not price_minor or price_minor <= 0:
         raise svc.PurchaseRefused("row_unpriced", "offer price is not an exact minor amount")
+    quote = None
+    if door_proof is not None and door_proof.currency != currency:
+        raise svc.PurchaseRefused("row_currency_mismatch", "door read: offer and store currencies differ")
+    if door_proof is not None and door_proof.price_minor != price_minor:
+        # Only a real, already priced variant can take a different store price. A product-level
+        # placeholder still requires exact agreement, even for a sole variant.
+        if not door_live_proof.quote_enabled() or _is_placeholder_sku(sku, product_key):
+            raise svc.PurchaseRefused("row_price_stale", "door read: the store's price is not the stored offer's")
+        quote = door_proof
+    if priced_sku is not None:
+        priced_sku["sku_key"] = str(sku["sku_key"])
 
     # URL and click id are filled by the route after it mints a new click. These are facts only;
     # there is no URL-shaped caller input anywhere in this path.
     return (
         {"shop_domain": merchant_domain, "our_price_minor": int(price_minor),
          "currency": currency, "market_country": market_country,
+         **({"door_quote": quote} if quote is not None else {}),
          # Merchant-typed catalog text: the same display rule as the variant title after it.
          "product_name": clean_product_name(product.get("product_title")),
          "product_key": product_key,
@@ -2050,6 +2355,202 @@ def _default_return_url() -> str:
     return f"https://{hosts[0]}/reap/return"
 
 
+#: The fingerprint's spelling of a `variant_id` selector. A sku key always starts with its product key
+#: (`prod::…`), and a `variant_key` spelled with this prefix is refused (`_variant_selector`), so none
+#: collides with it.
+_VARIANT_ID_HASH_PREFIX = "variant_id:"
+
+
+def _check_one_product_selector(product_key: Optional[str], product_url: Optional[str], item_source: str) -> None:
+    """Exactly one product selector; a URL only on the cart-link lane (the variant lane's products are the
+    payment partner's own keys, which no storefront URL names)."""
+    has_key = product_key is not None
+    has_url = product_url is not None
+    if has_key == has_url:
+        raise ValueError("name the product by exactly one of product_key and product_url")
+    if has_url and item_source != "cart_link":
+        raise ValueError("product_url is a cart-link selector")
+
+
+def _fingerprint_prefixes_live(req: Any) -> bool:
+    """Whether a key spelled with a selector's fingerprint prefix (`product_url:`, `variant_id:`) must be
+    refused: only where a `product_url` or `variant_id` request can exist, the cart-link lane with its dial
+    on. The hash holds `item_source`, so no other lane's request can share such a fingerprint, and with the
+    dial off every key request answers exactly as before these selectors (dark)."""
+    return getattr(req, "item_source", None) == "cart_link" and svc.is_cart_link_enabled()
+
+
+def _product_selector(req: Any, merchant_host: str) -> Tuple[Optional[str], str, Optional[str]]:
+    """`(product_key, fingerprint_product, normalized_url)` from a create-shaped body.
+
+    THE `_variant_selector` RULE FOR THE PRODUCT: the fingerprint holds what the caller SENT. A
+    `product_key` is itself; a `product_url` is `product_url:<normalised URL>` with no key yet, resolved
+    to OUR record only after the replay lookup (`_resolved_product_key`), so a retry hashes the same
+    whatever the catalog says by then, and a URL request can never replay a key request (a `product_key`
+    spelled with the URL prefix is refused, so none hashes like one).
+
+    A URL names a product page, never a variant: the request must name its variant by `variant_id`, and
+    a `variant=` in the URL's query or fragment must BE it (`merchant_item.check_url_variant`), so the
+    query and fragment the normalisation drops can never pick a different variant than the one bought.
+    """
+    if req.product_url is not None:
+        normalized = merchant_item.normalize_product_url(req.product_url, merchant_host)
+        merchant_item.check_url_variant(req.product_url, getattr(req, "variant_id", None))
+        return None, merchant_item.PRODUCT_URL_HASH_PREFIX + normalized, normalized
+    product_key = _identifier(req.product_key, "product_key", max_chars=1024)
+    if _fingerprint_prefixes_live(req) and product_key.startswith(merchant_item.PRODUCT_URL_HASH_ROOT):
+        raise svc.PurchaseRefused("invalid_request", "product_key is a catalog key, not a product URL")
+    return product_key, product_key, None
+
+
+async def _resolved_product_key(
+    product_key: Optional[str], normalized_url: Optional[str], market_country: str
+) -> str:
+    """The catalog key this request buys: the caller's own, or the ONE live record its URL names."""
+    if product_key is not None:
+        return product_key
+    return await merchant_item.resolve_product_key(
+        normalized_url=str(normalized_url), market_country=market_country
+    )
+
+
+def _require_link_seller(context: AgentContext, seller: Any) -> None:
+    """A missing permission check fails closed. An explicit None scope means unrestricted."""
+    allowed = getattr(context, "allowed_merchants", [])
+    check = getattr(context, "can_access_merchant", None)
+    if (not seller or not callable(check)
+            or (allowed is not None and (not isinstance(allowed, list) or seller not in allowed))
+            or check(seller) is not True):
+        raise svc.PurchaseRefused("not_available_on_this_rail")
+
+
+async def _resolve_link_for_agent(
+    context: AgentContext, merchant_host: str, normalized_url: Optional[str], market: str,
+) -> str:
+    """Only for a new URL selection, after replay and store admission.
+
+    Hide absent and forbidden listings alike from scoped agents. Check the seller of the
+    final priced row again before a click or purchase can be written.
+    """
+    allowed = getattr(context, "allowed_merchants", [])
+    if allowed is not None and (not isinstance(allowed, list) or not allowed):
+        raise svc.PurchaseRefused("not_available_on_this_rail")
+    try:
+        product_key = await _resolved_product_key(None, normalized_url, market)
+    except svc.PurchaseRefused:
+        if allowed is not None:
+            raise svc.PurchaseRefused("not_available_on_this_rail") from None
+        raise
+    if allowed is not None:
+        product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_host))
+        _require_link_seller(context, product["merchant_id"] if product else None)
+    return product_key
+
+
+def _variant_selector(req: "StartPurchaseRequest") -> Tuple[Optional[str], Optional[str]]:
+    """`(variant_key, fingerprint_variant)` from a create-shaped body: the caller's `variant_key` (both
+    the same), or for a `variant_id` no key yet and `variant_id:<n>` in the fingerprint. THE ONE RULE
+    for every door that fingerprints a body (create on either route, resume, recover): the fingerprint
+    holds what the caller SENT, never a key resolved from today's catalog, so a retry hashes the same."""
+    if req.variant_id is not None:
+        return None, _VARIANT_ID_HASH_PREFIX + req.variant_id
+    key = _identifier(req.variant_key, "variant_key", max_chars=1024) if str(req.variant_key or "").strip() else None
+    if key is not None and _fingerprint_prefixes_live(req) and key.startswith(_VARIANT_ID_HASH_PREFIX):
+        # No sku key starts with it (they start with their product key): one that did would share a
+        # `variant_id` request's fingerprint.
+        raise svc.PurchaseRefused("invalid_request", "variant_key is a sku key, not a variant_id")
+    return key, key
+
+
+#: More spellings of ONE selected variant than this is not a catalog to price by loading each (prod: at most 2).
+_MAX_VARIANT_SPELLINGS = 4
+
+
+async def _resolve_selected_variant_key(
+    *, merchant_domain: str, product_key: str, variant_id: str, market_country: str,
+) -> Optional[str]:
+    """What to load for a buyer-selected storefront variant (a `variant_id` selector): a sku key to load as a
+    caller-named one, or None to load with NO key (the no-key path). EITHER WAY the caller then requires the
+    loaded variant to BE `variant_id` (`_require_selected_variant`): nothing here may buy another one.
+
+    `/purchases/prepare`'s guards first: the product on this host (`row_not_found`), and every live
+    non-placeholder sku naming that variant (`_cart_numeric_variant`, the lane's one reader) must be THIS
+    listing's -- the product's own merchant and platform -- or the selection is `row_variant_unverified`.
+      * no real sku at all (the `::canonical` placeholder only): None; the storefront proof is the identity;
+      * real skus, none naming it: `row_variant_unverified`;
+      * it is the product's ONLY distinct variant: None; the no-key path prices it exactly as it would have
+        (a sole-variant placeholder offer included, which a named sku never reads);
+      * one sku names it: that sku;
+      * several (one variant spelled by two writers, e.g. `::sku_<hash>` and `::v:<n>`; more than
+        `_MAX_VARIANT_SPELLINGS` is `row_variant_ambiguous`): the no-key path's pricing rule per spelling --
+        each is loaded as a named sku, a spelling with no usable offer (`row_unpriced`) is passed over, any
+        other refusal stands, the priced ones must agree (`row_price_ambiguous`), and the lowest sku_key wins.
+    Reads only.
+    """
+    product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_domain))
+    if product is None:
+        raise svc.PurchaseRefused("row_not_found", "no catalog product for this domain and key")
+    skus = [dict(row) for row in await database.fetch_all(
+        _CART_PRODUCT_SKUS_SQL.replace(
+            "s.sku_key, s.source_variant_id,", "s.sku_key, s.source_variant_id, s.merchant_id, s.platform,"),
+        {"product_key": product_key})]
+    if len(skus) > _CART_MAX_SKUS:
+        raise svc.PurchaseRefused("row_variant_ambiguous", "too many skus to select a variant from")
+    real = [sku for sku in skus if not _is_placeholder_sku(sku, product_key)]
+    variants = {_cart_numeric_variant(sku.get("source_variant_id"), product_key) for sku in real}
+    matches = sorted((sku for sku in real
+                      if _cart_numeric_variant(sku.get("source_variant_id"), product_key) == variant_id),
+                     key=lambda sku: str(sku["sku_key"]))
+    if any(sku.get("merchant_id") != product["merchant_id"] or sku.get("platform") != product["platform"]
+           for sku in matches):
+        raise svc.PurchaseRefused("row_variant_unverified", "a sku naming the selected variant is another listing's")
+    if not real:
+        return None
+    if not matches:
+        raise svc.PurchaseRefused("row_variant_unverified", "no live sku names the selected variant")
+    if variants == {variant_id}:
+        return None
+    if len(matches) == 1:
+        return str(matches[0]["sku_key"])
+    if len(matches) > _MAX_VARIANT_SPELLINGS:
+        raise svc.PurchaseRefused("row_variant_ambiguous", "too many spellings of the selected variant")
+    priced: List[Tuple[str, int, str]] = []
+    unpriced: Optional[svc.PurchaseRefused] = None
+    for sku in matches:
+        try:
+            facts, _seller, _variant, _kind = await _load_cart_link_item(
+                merchant_domain=merchant_domain, product_key=product_key,
+                variant_key=str(sku["sku_key"]), market_country=market_country)
+        except svc.PurchaseRefused as exc:
+            if exc.reason != "row_unpriced":
+                raise
+            unpriced = unpriced or exc
+            continue
+        priced.append((str(sku["sku_key"]), facts["our_price_minor"], facts["currency"]))
+    if not priced:
+        raise unpriced  # type: ignore[misc] - every spelling was refused row_unpriced
+    if len({(minor, cur) for _key, minor, cur in priced}) > 1:
+        raise svc.PurchaseRefused("row_price_ambiguous", "the spellings of this variant carry different prices")
+    return priced[0][0]
+
+
+def _refuse_named_placeholder(variant_key: Optional[str], product_key: str) -> None:
+    """A CREATE may not NAME the `<product_key>::canonical` placeholder (both lanes spell it so). It names no
+    variant, so nothing at create would hold the purchase to the one a caller saw: a storefront proof that moved
+    between `/purchases/prepare` and the create would buy the new variant at the old price. A caller sends no
+    key, or the storefront `variant_id` (`_require_selected_variant` holds the purchase to it). Recovery and
+    resume are not refused here: recovery re-sends a stored body and reads no catalog, and resume is held to the
+    stored cart's own line (`_validate_resume_selection`)."""
+    if variant_key is not None and variant_key == product_key + _CANONICAL_SKU_SUFFIX:
+        raise svc.PurchaseRefused("row_variant_unverified", "a create names a variant, never the placeholder")
+
+
+def _require_selected_variant(loaded_variant: Any, variant_id: Optional[str]) -> None:
+    """A `variant_id` selection buys THAT variant or nothing: the variant the cart-link load proved must be it."""
+    if variant_id is not None and str(loaded_variant or "") != variant_id:
+        raise svc.PurchaseRefused("row_variant_unverified", "the proven variant is not the selected one")
+
+
 def _request_hash(
     *,
     merchant_domain: str,
@@ -2063,8 +2564,15 @@ def _request_hash(
     offer_code: Optional[str] = None,
     expected_unit_price_minor: Optional[int] = None,
     expected_currency: Optional[str] = None,
-) -> str:
+    magento_checkout: Optional[Mapping[str, Any]] = None,
+) -> request_fingerprint.RequestFingerprint:
     """A stable fingerprint of the fields that DECIDE this purchase.
+
+    KEYED (services/purchase_request_fingerprint): the value is `h2:` + an HMAC of the canonical JSON
+    below under PURCHASE_REQUEST_HASH_KEY, so a stored one confirms no guess of the buyer's email or
+    address. It also carries the pre-change unsalted digest, which is only ever COMPARED, against rows
+    written before the change, and never stored. With no key configured the keyed value is absent and
+    every write of it is refused (`503 request_fingerprint_unavailable`).
 
     WHAT IS IN IT is everything a buyer would notice being different: the merchant, the product,
     the variant, how many, who it goes to and where, and where they come back to afterwards.
@@ -2111,13 +2619,26 @@ def _request_hash(
             raise svc.PurchaseRefused("invalid_request", "expected money must be a strict pair")
         facts["expected_unit_price_minor"] = expected_unit_price_minor
         facts["expected_currency"] = expected_currency
+    # A Magento guest cart's checkout scope (store, view, method, program), only when present, like
+    # `offer_code`: every other request keeps the hash it always had, and the same key with another
+    # scope is another purchase (`idempotency_conflict`), never a replay of the first.
+    if magento_checkout is not None:
+        facts["magento_checkout"] = {str(k): str(v) for k, v in dict(magento_checkout).items()}
     canonical = json.dumps(
         facts,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return request_fingerprint.fingerprint(canonical)
+
+
+def _require_keyed_fingerprint(request_hash: Any) -> str:
+    """The value a NEW key row stores, or `request_fingerprint_unavailable` (503) before any write."""
+    try:
+        return request_fingerprint.require_keyed(request_hash)
+    except request_fingerprint.FingerprintKeyUnavailable:
+        raise svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key") from None
 
 
 async def _replayed_purchase_id(
@@ -2151,10 +2672,34 @@ async def _replayed_purchase_id(
     # A durable attempt remains the same purchase beyond 24 hours. Age never authorizes a
     # second possibly charged checkout; a new intentional purchase requires a new key.
     stored_hash = str(record.get("request_hash") or "")
-    if not stored_hash or stored_hash != request_hash:
-        raise svc.PurchaseRefused(
-            "idempotency_conflict", "this key was used for a different request"
-        )
+    # A keyed row (`h2:`) is compared with the keyed digest, a pre-change row with the unsalted one. A
+    # SPENT row (past retention, db/purchase_key_retention) matches no body, the original included, so it
+    # has its own refusal, `idempotency_key_spent`, naming its purchase: answering `idempotency_conflict`
+    # would send a client that follows the docs ("send the exact original body") round a loop forever. A
+    # keyed row with no key configured cannot be judged: 503, never a guess.
+    spent = stored_hash == request_fingerprint.SPENT
+    try:
+        same_request = (not spent) and request_fingerprint.matches(stored_hash, request_hash)
+    except request_fingerprint.FingerprintKeyUnavailable:
+        raise svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key") from None
+    if not same_request:
+        if spent:
+            refusal = svc.PurchaseRefused(
+                "idempotency_key_spent", "this key's request fingerprint was spent after retention"
+            )
+        else:
+            refusal = svc.PurchaseRefused(
+                "idempotency_conflict", "this key was used for a different request"
+            )
+        # NAME THE PURCHASE THE KEY OPENED, when it opened one. The lookup above is scoped to THIS
+        # agent and THIS end user, so the id is the caller's own. A retry whose details changed
+        # under it (a re-keyed catalog row fills a different product_key) conflicts while that
+        # purchase EXISTS; the id lets the caller read it instead of guessing and buying again.
+        # Never a refusal tombstone or a retirement marker: only a well-formed rail purchase id.
+        existing = str(record.get("purchase_id") or "").strip()
+        if _RAIL_PURCHASE_ID_RE.fullmatch(existing):
+            refusal.existing_purchase_id = existing
+        raise refusal
     stored = str(record.get("purchase_id") or "").strip()
     if stored.startswith(_REFUSED_KEY_PREFIX):
         # A TOMBSTONE: this key, for this exact request, was refused (or retired). The same
@@ -2169,6 +2714,10 @@ async def _replayed_purchase_id(
         raise svc.PurchaseRefused(reason, "this key was refused for this request")
     return stored or None
 
+
+#: A rail's own purchase id, as a key row stores it (Reap `rp_`, the A2A rail `ap_`, the Shop Pay rail `sp_`, ADR-036:
+#: db/shop_pay_rail_ledger._ID_RE). A conflict names it so the caller reads that purchase instead of buying again.
+_RAIL_PURCHASE_ID_RE = re.compile(r"(?:rp|ap|sp)_[0-9a-f]{24}")
 
 #: `reap_agentic_purchase_keys.purchase_id` of a key whose request was REFUSED (not a purchase).
 _REFUSED_KEY_PREFIX = "refused:"
@@ -2209,13 +2758,18 @@ async def _write_idempotency_key(
     *, agent_id: str, agent_user_ref_hash: str, idempotency_key: str, purchase_id: str,
     request_hash: str,
 ) -> bool:
-    """Land a new immutable key mapping. True when this insert won."""
+    """Land a new immutable key mapping. True when this insert won.
+
+    THE ONE WRITER of `reap_agentic_purchase_keys`, so the one place the stored shape is enforced: a
+    keyed `h2:` value or nothing (`request_fingerprint_unavailable`). The pre-change unsalted digest a
+    fingerprint carries for comparison is never what is bound here.
+    """
     values = {
         "agent_id": agent_id,
         "agent_user_ref_hash": agent_user_ref_hash,
         "idempotency_key": idempotency_key,
         "purchase_id": purchase_id,
-        "request_hash": request_hash,
+        "request_hash": _require_keyed_fingerprint(request_hash),
     }
     if IS_POSTGRES:
         row = await database.fetch_one(
@@ -2496,7 +3050,7 @@ def _public_body(view: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 async def _owner_view(
-    *, purchase_id: str, agent_id: str, agent_user_ref_hash: str
+    *, purchase_id: str, agent_id: str, agent_user_ref_hash: str, consents: Any = purchase_consent.LOOKUP
 ) -> Optional[Dict[str, Any]]:
     # Private columns are needed only to scope the legacy enrollment deadline lookup;
     # public_purchase_view must redact them before any response is built.
@@ -2505,11 +3059,17 @@ async def _owner_view(
     )
     if not row:
         return None
-    return await _owner_public_body(row)
+    return await _owner_public_body(row, consents=consents)
 
 
-async def _owner_public_body(row):
-    """Owner-scoped private row to a redacted response with an original-attempt deadline."""
+async def _owner_public_body(row, *, consents: Any = purchase_consent.LOOKUP):
+    """Owner-scoped private row to a redacted response with an original-attempt deadline.
+
+    THE ONE PLACE EVERY REAP SURFACE TAKES ITS HOSTED URL FROM (GET, list, create, resume, recover, the
+    unified door, the purchase.* events, the AgenPas read), so the AgenPas consent gate is applied here,
+    last: with AGENPAS_CONSENT_GATE on and no consent recorded for the page's step, the body carries no
+    `hosted_url` and a `buyer_step` marker instead (services/payment_orchestration/purchase_consent.py).
+    Off: the body is returned untouched. `consents` is a list page's one-read snapshot."""
     row = dict(row)
     if row.get("state") == "needs_enrollment":
         enrollment = None
@@ -2541,6 +3101,104 @@ async def _owner_public_body(row):
         row.get("state") in {"resolving", "needs_enrollment", "quoting"}
         and continuation.contact_required(row)
     )
+    if needs_reconciliation("reap", row):
+        return poll_only(body)
+    return await purchase_consent.gate(
+        body, rail="reap", rail_purchase_id=str(row.get("id") or ""), rail_state=row.get("state"),
+        agent_id=row.get("agent_id"), consents=consents,
+    )
+
+
+#: The most the post-commit parent write may add to the create's 202 (see `_record_purchase_parent`).
+_RECORD_PARENT_TIMEOUT_S = 1.0
+
+
+_ROUTING_KEYS = frozenset({"basis", "dropped", "policy", "market"})
+#: The plan for a parent written on behalf of ANOTHER request's purchase (a key-race loser, for the
+#: winner): the same word the heal and the backfill use for "how this purchase was routed is not known".
+_NEUTRAL_ROUTING: Mapping[str, Any] = MappingProxyType({"basis": "backfill"})
+
+
+def _handed_routing(request: Request) -> Dict[str, Any]:
+    """The router's decision, when the rail-neutral route (routes/agent_commerce_purchases.py) chose this
+    rail and handed the request here: it leaves `router.decision_record(...)` on `request.state`. Empty
+    for an agent that called this route itself, which is recorded as before (`agent_selected_rail`).
+    `request.state` is this process's own object: no header, query or body value lands on it. Anything
+    that is not the expected mapping is ignored, so a fault here can never fail a purchase."""
+    routing = getattr(getattr(request, "state", None), "purchase_routing", None)
+    if not isinstance(routing, Mapping) or not isinstance(routing.get("basis"), str):
+        return {}
+    return {k: v for k, v in routing.items() if k in _ROUTING_KEYS}
+
+
+async def _record_purchase_parent(purchase_id: str, routing: Optional[Mapping[str, Any]] = None) -> None:
+    """Payment orchestration P0: the rail-neutral parent row (db/agent_purchase_ledger.py).
+
+    AFTER this route's own transaction has committed, never inside it, and it never raises: the
+    parent is derived entirely from the committed purchase row, so a parent that is not written
+    here is written by the unified read's heal or by the backfill, and a fault in this table can
+    never fail, delay or roll back a purchase. Dark unless AGENT_PURCHASE_LEDGER_ENABLED is on.
+    BOUNDED: it is awaited inside the 202 path, so a stalled ledger write (queued DDL, an exhausted
+    pool) is abandoned after `_RECORD_PARENT_TIMEOUT_S` and healed later instead of holding the
+    agent's response. On Postgres the bound holds (asyncpg cancels the statement and the pool resets
+    or terminates the connection, so nothing dirty is handed back). On SQLite the cancellation waits
+    out the busy timeout (aiosqlite's single worker thread), which only matters in tests. An idempotent
+    replay returns before this hook. A request that lost its key to an earlier one calls it for the
+    WINNER's purchase with `_NEUTRAL_ROUTING` (`basis="backfill"`), never with its own decision: that
+    covers a winner whose own write was cut, and cannot overwrite one that landed. Whatever is still
+    missing is written by the heal on a read, or by the backfill.
+
+    `routing` (see `_handed_routing`) IS BEST-EFFORT, LIKE THE ROW. The first parent write wins and is
+    never updated, so the router's decision is stored only when THIS write is the first. When the 1 s
+    bound cuts it, or a concurrent read's heal or the backfill writes the parent before it, the parent
+    says `basis="backfill"` and the decision is not recoverable. A reader must treat `backfill` as
+    "how this purchase was routed is not known", never as a decision.
+    """
+    if not agent_purchase_ledger.is_enabled():
+        return
+    try:
+        await asyncio.wait_for(
+            agent_purchase_ledger.ensure_reap_parent(purchase_id, **dict(routing or {})),
+            timeout=_RECORD_PARENT_TIMEOUT_S
+        )
+    except Exception as exc:  # noqa: BLE001 (TimeoutError included)
+        logger.warning(
+            "reap_agentic: agent_purchases parent not written purchase=%s error_type=%s",
+            purchase_id,
+            type(exc).__name__,
+        )
+
+
+#: A key in the shared table that opened a purchase on ANOTHER rail (the rail-neutral door, routes/
+#: agent_commerce_purchases.py, writes its purchases' keys here too: one key, one attempt, either rail).
+#: Answered as a definite "it exists, there", never as "not found": a client that read 404 as "not
+#: created" would mint a new key and buy twice.
+def _opened_on_another_rail(purchase_id: str) -> JSONResponse:
+    from services.payment_orchestration.rails import RAIL_ID_PREFIX
+
+    rail = next((r for prefix, r in RAIL_ID_PREFIX.items() if purchase_id.startswith(prefix)), None)
+    return JSONResponse(status_code=409, content={
+        "error": "opened_on_another_rail", "purchase_id": purchase_id, "rail": rail,
+    })
+
+
+def _is_reap_purchase_id(purchase_id: Optional[str]) -> bool:
+    return str(purchase_id or "").startswith("rp_")
+
+
+def _replay_body(purchase_id: str, view: Mapping[str, Any], item_source: str) -> Dict[str, Any]:
+    """A create replay's 202 body: THE SAME ID, AND THE PURCHASE'S REAL STATE (from `view`)."""
+    body: Dict[str, Any] = {
+        "purchase_id": purchase_id,
+        "status": view.get("state"),
+        "poll_after_seconds": view.get("poll_after_seconds"),
+        "checkout_dispatch_state": view["checkout_dispatch_state"],
+        "contact_reentry_required": view["contact_reentry_required"],
+    }
+    if item_source == "cart_link":
+        # The same additive field the cart-link create answered with. The key's request hash
+        # covers `item_source`, so a replay is always the same lane.
+        body["variant_title"] = view.get("variant_title")
     return body
 
 
@@ -2572,7 +3230,89 @@ def _not_found() -> JSONResponse:
 #: the contract page rather than papered over.
 
 
-@router.post("/purchases/prepare")
+async def _checked_cart_selection(
+    *, context: AgentContext, merchant_host: str, market: str, product_key: str,
+    variant_id: str, market_currency: Optional[str] = None,
+) -> Tuple[Dict[str, Any], str, str]:
+    """Price the exact selected variant, inside the caller's read-only snapshot after admission.
+
+    Both prepare routes require the same seller, offer and currency agreement. A2A supplies
+    its own market currency just as its create route does.
+    """
+    product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_host))
+    if product is None:
+        raise svc.PurchaseRefused("row_not_found")
+    product = dict(product)
+    if str(product.get("platform") or "").lower() not in {"shopify", "external_seed"}:
+        raise svc.PurchaseRefused("row_not_shopify")
+    # THE LOAD A `variant_id` CREATE MAKES, exactly: create's and resume's selector rule
+    # (`_resolve_selected_variant_key`: every sku naming the id is this listing's own; one
+    # variant spelled by two writers is priced per spelling and must agree), then the resolved
+    # key, or none -- the no-key path, for a placeholder-only or sole-variant product. The door
+    # creates by `variant_id`, never by the witness's sku, so the witness names the sku this
+    # load PRICED and the create resolves it again by this same rule.
+    resolved_key = await _resolve_selected_variant_key(
+        merchant_domain=merchant_host, product_key=product_key,
+        variant_id=variant_id, market_country=market,
+    )
+    priced: Dict[str, Any] = {}
+    facts, seller, resolved_id, _seed_kind = await _load_cart_link_item(
+        merchant_domain=merchant_host, product_key=product_key,
+        variant_key=resolved_key, market_country=market, priced_sku=priced, market_currency=market_currency,
+    )
+    _require_selected_variant(resolved_id, variant_id)
+    await _check_priced_sku(
+        product_key=product_key, market=market, market_currency=market_currency,
+        facts=facts, seller=seller, priced=priced,
+    )
+    if not context.can_access_merchant(seller):
+        raise svc.PurchaseRefused("not_available_on_this_rail")
+    return facts, resolved_id, priced["sku_key"]
+
+
+async def _check_priced_sku(
+    *, product_key: str, market: str, market_currency: Optional[str],
+    facts: Dict[str, Any], seller: str, priced: Dict[str, Any],
+) -> None:
+    """Require the exact SKU chosen by the loader to pass the same checks at preview and start."""
+    variant_key = priced.get("sku_key")
+    if not variant_key:
+        raise svc.PurchaseRefused("row_not_found")
+    selected_sku = await database.fetch_one(
+        _CART_SKU_BY_KEY_SQL, {"product_key": product_key, "variant_key": variant_key}
+    )
+    if selected_sku is None:
+        raise svc.PurchaseRefused("row_not_found")
+    if str(selected_sku["currency"] or "").strip().upper() != facts["currency"]:
+        raise svc.PurchaseRefused("row_currency_mismatch")
+    # The enabled, source-bound enrichment loader already requires every live
+    # own-listing offer to agree with this SKU's fresh storefront proof. Its
+    # listing owner is distinct from the product seller
+    # of record; a second query under that seller would incorrectly see no offers.
+    # Mirror/Shopify rows retain their independent seller-owned agreement check.
+    if priced.get("enrichment_priced") is not True:
+        read = [dict(row) for row in await database.fetch_all(
+            _CART_ALL_OFFERS_SQL.replace("LIMIT 20", "LIMIT 21"),
+            {"product_key": product_key, "sku_key": variant_key, "merchant_id": seller,
+             "market_currency": _cart_market_currency(market, market_currency)},
+        )]
+        # Only offers that are prices must agree: a seed copy in another currency than
+        # its seed's is no price at all (`_offers_priced_in_seed_currency`).
+        offers = await _offers_priced_in_seed_currency(product_key, read)
+        prices = {ledger.amount_minor_or_none(row.get("price"), facts["currency"]) for row in offers}
+        if len(read) > 20 or prices != {facts["our_price_minor"]}:
+            raise svc.PurchaseRefused("row_price_ambiguous")
+
+
+
+#: PURCHASES ARE OPENED THROUGH THE GATEWAY (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY):
+#: create, prepare and resume require the gateway's signed identity. `/recover` and every GET stay open. The create
+#: defers its refusal past its replay lookup, so a direct caller's same-key retry still replays its purchase.
+_GATEWAY_CREATE_ROUTE = "reap.create"
+
+
+@router.post("/purchases/prepare", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    "reap.prepare", agent_context=Depends(get_agent_context)))])
 async def prepare_reap_purchase_selection(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
@@ -2580,8 +3320,9 @@ async def prepare_reap_purchase_selection(
 ):
     """Authenticated read-only selection witness, before an original create body exists.
 
-    A numeric selector is not a SKU key. Resolve it to exactly one existing live SKU,
-    then use the create lane's proof, seller and own-offer reader with that exact key.
+    A numeric selector is not a SKU key. Resolve it to one existing live SKU by create's own
+    rule (`_resolve_selected_variant_key`), then use the create lane's proof, seller and
+    own-offer reader with that exact key, the key the witness names.
     No buyer, consent, idempotency, click, enrollment or purchase row is touched; no
     network fetch or provider request is made. Recovery never calls this endpoint.
     """
@@ -2597,7 +3338,7 @@ async def prepare_reap_purchase_selection(
             raise svc.PurchaseRefused("invalid_request") from None
         merchant_host = _identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
         merchant_domain = _merchant_domain_key(merchant_host)
-        product_key = _identifier(req.product_key, "product_key", max_chars=1024)
+        product_key, _hashed_product, product_url = _product_selector(req, merchant_host)
         variant_id = _identifier(req.variant_id, "variant_id", max_chars=20)
         if not re.fullmatch(r"[1-9][0-9]{0,19}", variant_id):
             raise svc.PurchaseRefused("invalid_request")
@@ -2608,6 +3349,7 @@ async def prepare_reap_purchase_selection(
         svc.enforce_pilot_scope(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
             product_key=product_key, quantity=req.quantity, resolved=False,
+            product_pending=product_key is None,
         )
         if svc.is_cart_link_enrichment_enabled():
             # PostgreSQL refuses CREATE TABLE IF NOT EXISTS in a read-only transaction even when
@@ -2626,60 +3368,20 @@ async def prepare_reap_purchase_selection(
             await _refuse_if_merchant_disabled(merchant_domain=merchant_domain, market_country=market)
             if not await tierb_eligibility.is_cart_link_eligible(merchant_host, market):
                 raise svc.PurchaseRefused("merchant_not_eligible")
-            product = await database.fetch_one(
-                _CART_PRODUCT_SQL, {"product_key": product_key, "merchant_domain": merchant_host}
-            )
-            if product is None:
-                raise svc.PurchaseRefused("row_not_found")
-            product = dict(product)
-            if str(product.get("platform") or "").lower() not in {"shopify", "external_seed"}:
-                raise svc.PurchaseRefused("row_not_shopify")
-            skus = [dict(row) for row in await database.fetch_all(
-                _CART_PRODUCT_SKUS_SQL.replace(
-                    "s.sku_key, s.source_variant_id,", "s.sku_key, s.source_variant_id, s.merchant_id, s.platform,"
-                ), {"product_key": product_key}
-            )]
-            if len(skus) > _CART_MAX_SKUS:
-                raise svc.PurchaseRefused("row_variant_ambiguous")
-            matches = [sku for sku in skus
-                       if not _is_placeholder_sku(sku, product_key)
-                       and _cart_numeric_variant(sku.get("source_variant_id"), product_key) == variant_id]
-            if len(matches) != 1:
-                raise svc.PurchaseRefused(
-                    "row_variant_ambiguous" if matches else "row_variant_unverified"
+            if product_key is None:
+                # Inside the snapshot, after the merchant gates (see create).
+                product_key = await _resolved_product_key(None, product_url, market)
+                svc.enforce_pilot_scope(
+                    agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
+                    product_key=product_key, quantity=req.quantity, resolved=False,
                 )
-            variant_key = str(matches[0]["sku_key"])
-            if (matches[0]["merchant_id"] != product["merchant_id"]
-                    or matches[0]["platform"] != product["platform"]):
-                raise svc.PurchaseRefused("row_variant_unverified")
-            facts, seller, resolved_id, _seed_kind = await _load_cart_link_item(
-                merchant_domain=merchant_host, product_key=product_key,
-                variant_key=variant_key, market_country=market,
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market, product_key=product_key,
             )
-            if resolved_id != variant_id:
-                raise svc.PurchaseRefused("row_variant_unverified")
-            if str(matches[0].get("currency") or "").strip().upper() != facts["currency"]:
-                raise svc.PurchaseRefused("row_currency_mismatch")
-            # The enabled, source-bound enrichment loader already requires every live
-            # own-listing offer to agree with this SKU's fresh storefront proof in this
-            # read-only snapshot. Its listing owner is distinct from the product seller
-            # of record; a second query under that seller would incorrectly see no offers.
-            # Mirror/Shopify rows retain their independent seller-owned agreement check.
-            enrichment_priced = (
-                svc.is_cart_link_enrichment_enabled()
-                and product.get("source_system") == ENRICHMENT_SOURCE_SYSTEM
+            facts, resolved_id, variant_key = await _checked_cart_selection(
+                context=context, merchant_host=merchant_host, market=market,
+                product_key=product_key, variant_id=variant_id,
             )
-            if not enrichment_priced:
-                offers = [dict(row) for row in await database.fetch_all(
-                    _CART_ALL_OFFERS_SQL.replace("LIMIT 20", "LIMIT 21"),
-                    {"product_key": product_key, "sku_key": variant_key, "merchant_id": seller,
-                     "market_currency": _MARKET_CURRENCY.get(market)},
-                )]
-                prices = {ledger.amount_minor_or_none(row.get("price"), facts["currency"]) for row in offers}
-                if len(offers) > 20 or prices != {facts["our_price_minor"]}:
-                    raise svc.PurchaseRefused("row_price_ambiguous")
-            if not context.can_access_merchant(seller):
-                raise svc.PurchaseRefused("not_available_on_this_rail")
             _require_rail()
             if not svc.is_create_enabled() or not svc.is_cart_link_enabled():
                 raise svc.PurchaseRefused("not_available_on_this_rail")
@@ -2699,17 +3401,29 @@ async def prepare_reap_purchase_selection(
         return _refused(exc)
 
 
-@router.post("/purchases")
+@router.post("/purchases", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    _GATEWAY_CREATE_ROUTE, agent_context=Depends(get_agent_context), defer_for_replay=True))])
 async def start_reap_purchase(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ):
-    """Open a purchase and answer at once. MAKES NO PARTNER CALL — the poller does that."""
+    """Open a purchase and answer at once. MAKES NO PARTNER CALL — the poller does that.
+
+    ── A RETRY IS ANSWERED BEFORE THE CREATE DIALS ───────────────────────────────────────────
+
+    With the rail off, its client unconfigured, create off (or its pilot scope unreadable), or the
+    cart-link lane off, a same-key same-body retry of a purchase the caller already opened still
+    REPLAYS it, read-only (no consent write, no key write, no buyer write), exactly as `/recover`
+    and the owner GET read it. Refusing it told the client nothing exists while the purchase went
+    on: a client that then sends the buyer elsewhere, or mints a new key, can buy twice. A conflict
+    naming the caller's purchase, and a key that opened one on another rail, are answered as with
+    create on, for the same reason. Every other request (a new attempt, a malformed body, a missing
+    end user) still gets the create-off refusal, unchanged: see `_while_create_off`.
+    """
+    # Decided first, answered after the replay lookup. Nothing below the lookup runs while it is set.
+    create_off = _create_off_reason()
     try:
-        _require_rail()
-        if not svc.is_create_enabled():
-            raise svc.PurchaseRefused("create_disabled")
         agent_user_ref = _require_agent_user(agent_user)
 
         try:
@@ -2728,20 +3442,25 @@ async def start_reap_purchase(
             # is the buyer's address. Never forwarded, never logged.
             raise svc.PurchaseRefused("invalid_request", "the request body did not validate")
 
-        # The cart-link lane has two further dark gates. Decide them before consent or any
-        # merchant/catalog read so a disabled lane is the same 404 unavailability as the base rail.
-        if req.item_source == "cart_link" and not svc.is_cart_link_enabled():
-            raise svc.PurchaseRefused("not_available_on_this_rail")
+        # The cart-link lane has two further dark gates. Decided here, before consent or any
+        # merchant/catalog read, so a disabled lane is the same 404 unavailability as the base
+        # rail; like the base dials, it refuses a new attempt only after the replay lookup. (With
+        # it off, `_fingerprint_prefixes_live` is off too, so a key spelled with a selector prefix
+        # is not refused before the lookup: it can only replay the caller's own purchase under
+        # that same key and fingerprint, read-only, and otherwise gets the same 404.)
+        if create_off is None and req.item_source == "cart_link" and not svc.is_cart_link_enabled():
+            create_off = "not_available_on_this_rail"
 
         # ── CONSENT, AND WHERE IT SITS IN THE ORDER ──────────────────────────────────────────
         #
-        # AFTER THE DIAL, WHICH IS NOT A STYLE CHOICE. `_require_rail()` is the first statement
-        # of this handler and everything about a dark rail depends on it staying first: a
-        # `consent_required` answered before the dial is a 400 where every well-formed request
+        # UNDER THE DIAL, WHICH IS NOT A STYLE CHOICE. The dials are read first (`create_off`)
+        # and everything about a dark rail depends on what `_while_create_off` does with that: a
+        # `consent_required` answered while create is off is a 400 where every well-formed request
         # gets a 404, which is a working probe for a feature that is supposed to be absent. That
         # is the exact defect the note above these handlers records about `Body(...)` and
-        # `Query(...)`, and moving this check one line up would reintroduce it. The mutant table
-        # for this PR kills it in that direction specifically.
+        # `Query(...)`. So while create is off this refusal, and every other one before the
+        # replay lookup, is answered as the create-off 404; only a purchase the caller's key
+        # already opened is answered for what it is.
         #
         # BEFORE ELIGIBILITY, THE CATALOG READ AND EVERY WRITE, which is the other half. A buyer
         # who has not consented must not have an identity minted for them, must not have a
@@ -2774,12 +3493,12 @@ async def start_reap_purchase(
         # Validated here, for BOTH lanes, so a host that is not a bare host name is refused
         # before any read.
         merchant_domain = _merchant_domain_key(merchant_host)
-        product_key = _identifier(req.product_key, "product_key", max_chars=1024)
-        variant_key = (
-            _identifier(req.variant_key, "variant_key", max_chars=1024)
-            if str(req.variant_key or "").strip()
-            else None
-        )
+        # A `product_url` (like a `variant_id`) is resolved to the catalog below, after the replay
+        # lookup; the fingerprint keeps what was sent.
+        product_key, hashed_product, product_url = _product_selector(req, merchant_host)
+        # A `variant_id` selector is resolved to the catalog's sku below, after the replay lookup;
+        # the fingerprint keeps what was sent.
+        variant_key, hashed_variant = _variant_selector(req)
         # THE ONE MARKET RULE (`utils.market_code.iso2_market`, bound as the fact store's
         # `normalize_market`): the same function the purchasability fact is keyed with, so the
         # rail can never ask the gate about a market the fact store would have spelled differently.
@@ -2789,7 +3508,7 @@ async def start_reap_purchase(
             raise svc.PurchaseRefused("invalid_address", "country must be two letters")
 
         agent_id = str(context.agent_id)
-        agent_user_ref_hash = hash_agent_user_ref(agent_user_ref)
+        agent_user_ref_hash = await resolve_agent_user_ref_hash(agent_id, agent_user_ref)
         if not agent_user_ref_hash:
             raise svc.PurchaseRefused("agent_user_required")
 
@@ -2805,8 +3524,8 @@ async def start_reap_purchase(
 
         request_hash = _request_hash(
             merchant_domain=merchant_domain,
-            product_key=product_key,
-            variant_key=variant_key,
+            product_key=hashed_product,
+            variant_key=hashed_variant,
             quantity=int(req.quantity),
             email=buyer_email,
             shipping_address=shipping_address,
@@ -2832,6 +3551,13 @@ async def start_reap_purchase(
             idempotency_key=idempotency_key,
             request_hash=request_hash,
         )
+        # GATEWAY-ONLY, settled HERE, after the key lookup and before the dials: a request without the gateway's
+        # identity (enforce) gets the purchase its own key opened, answered as any replay is (with create on that
+        # records the consent again, below), and opens nothing (utils/purchase_gateway_channel.py). A no-op when the
+        # gate passed, is off or in shadow.
+        gateway_channel.settle_deferred(request, route=_GATEWAY_CREATE_ROUTE, callers_purchase=bool(replayed))
+        if replayed and not _is_reap_purchase_id(replayed):
+            return _opened_on_another_rail(replayed)
         if replayed:
             # THE SAME ID, AND THE PURCHASE'S REAL STATE. Not a hardcoded "resolving": by the
             # time a caller retries, the row may have moved, and answering with a state it is
@@ -2841,6 +3567,11 @@ async def start_reap_purchase(
                 agent_id=agent_id,
                 agent_user_ref_hash=agent_user_ref_hash,
             )
+            if view and create_off is not None:
+                # CREATE IS OFF: the replay is a read, like `/recover` and the owner GET. No
+                # consent write (the attempt's consent was recorded when it opened).
+                replay_body = _replay_body(replayed, view, req.item_source)
+                return JSONResponse(status_code=202, content=replay_body)
             if view:
                 # THE CONSENT IS RECORDED ON A REPLAY TOO, and this is the whole reason
                 # `_linked_buyer_id` exists as a separate read.
@@ -2865,31 +3596,33 @@ async def start_reap_purchase(
                 # the attempt's consent was recorded when it was opened.
                 if replay_buyer_id and not legacy_retry:
                     await _record_consent(replay_buyer_id, consent_version)
-                replay_body: Dict[str, Any] = {
-                    "purchase_id": replayed,
-                    "status": view.get("state"),
-                    "poll_after_seconds": view.get("poll_after_seconds"),
-                    "checkout_dispatch_state": view["checkout_dispatch_state"],
-                    "contact_reentry_required": view["contact_reentry_required"],
-                }
-                if req.item_source == "cart_link":
-                    # The same additive field the cart-link create answered with. The key's
-                    # request hash covers `item_source`, so a replay is always the same lane.
-                    replay_body["variant_title"] = view.get("variant_title")
+                replay_body = _replay_body(replayed, view, req.item_source)
                 return JSONResponse(status_code=202, content=replay_body)
+            if create_off is not None:
+                raise svc.PurchaseRefused(create_off)
             # An immutable key without an owner-visible row cannot authorize a new attempt.
             return _not_found()
+        if create_off is not None:
+            # No purchase under this key: this is a NEW attempt, and create is off.
+            raise svc.PurchaseRefused(create_off)
         if legacy_retry:
             # No attempt under this key and fingerprint: a NEW attempt, and a new attempt binds
             # the money the buyer was shown. Refused before any write.
             raise svc.PurchaseRefused(
                 "invalid_request", "expected_unit_price_minor and expected_currency are required"
             )
+        # A NEW attempt writes a key row, and a key row holds only a keyed fingerprint: with no key
+        # configured, 503 here, before the identity, consent, click or purchase write.
+        _require_keyed_fingerprint(request_hash)
 
+        # A `product_url` request is pre-checked here (everything but the product), and resolved to OUR
+        # record inside the cart-link branch, AFTER the merchant-level gates, so its refusal for a merchant
+        # we never enabled is the same `merchant_not_*` a `product_key` request gets, with no catalog read.
         svc.enforce_pilot_scope(
             agent_id=agent_id, merchant_domain=merchant_domain,
             market_country=str(shipping_address.get("country") or ""),
             product_key=product_key, quantity=req.quantity, resolved=False,
+            product_pending=product_key is None,
         )
 
         # PURCHASABILITY BEFORE EITHER LANE'S ELIGIBILITY, because it is the broader refusal:
@@ -2938,12 +3671,32 @@ async def start_reap_purchase(
                 merchant_host, market_country
             ):
                 raise svc.PurchaseRefused("merchant_not_eligible")
+            await _refuse_unless_partner_agent_may_run(merchant_host=merchant_host, agent_id=agent_id)
+            if product_key is None:
+                # A NEW attempt: the `product_url` becomes OUR record's key; nothing downstream sees the URL.
+                product_key = await _resolve_link_for_agent(context, merchant_host, product_url, market_country)
+                svc.enforce_pilot_scope(
+                    agent_id=agent_id, merchant_domain=merchant_domain,
+                    market_country=str(shipping_address.get("country") or ""),
+                    product_key=product_key, quantity=req.quantity, resolved=False,
+                )
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
+            )
+            if req.variant_id is not None:
+                variant_key = await _resolve_selected_variant_key(
+                    merchant_domain=merchant_host, product_key=product_key,
+                    variant_id=req.variant_id, market_country=market_country)
+            _refuse_named_placeholder(variant_key, product_key)
             cart_facts, cart_seller, cart_variant, cart_seed_kind = await _load_cart_link_item(
                 merchant_domain=merchant_host,
                 product_key=product_key,
                 variant_key=variant_key,
                 market_country=market_country,
             )
+            _require_selected_variant(cart_variant, req.variant_id)
+            if product_url is not None:
+                _require_link_seller(context, cart_seller)
         else:
             # A refusal here writes nothing, the key included: every attempt that reaches here
             # carries bound money that has not passed admission yet. (A `refused:` key written before the pair was
@@ -2953,6 +3706,11 @@ async def start_reap_purchase(
                 market_country=market_country,
                 product_key=product_key,
                 variant_key=variant_key,
+            )
+            await _refuse_unless_partner_agent_may_run(merchant_host=merchant_host, agent_id=agent_id)
+            # ADR-033 P4: the seller, after the no-oracle gates (see `_refuse_if_seller_excluded`).
+            await _refuse_if_seller_excluded(
+                merchant_domain=merchant_domain, market_country=market_country, product_key=product_key,
             )
             row = await _load_catalog_row(
                 merchant_domain=merchant_domain,
@@ -2981,6 +3739,9 @@ async def start_reap_purchase(
             total_minor=(facts["our_price_minor"] if isinstance(facts, dict) else facts.our_price_minor) * req.quantity,
         )
 
+        # THE OPEN POINT, gateway-only: an unverified request (enforce) mints no buyer and opens nothing, whatever
+        # path reached here (the A2A door's hand-offs included: they share this request).
+        gateway_channel.refuse_at_open_point(request, route=_GATEWAY_CREATE_ROUTE)
         buyer_id = await _buyer_id_for(
             agent_id=agent_id, agent_user_ref_hash=agent_user_ref_hash
         )
@@ -3003,6 +3764,9 @@ async def start_reap_purchase(
             cart_link_item = svc.CartLinkItem(cart_url=cart_url, **cart_facts)
 
         winning_view = None
+        other_rail_winner = None
+        # True when this request lost its key to an earlier one and answers with THAT purchase.
+        adopted_winner = False
         try:
             # start_purchase makes no partner call. This short durable unit hides
             # the purchase from other connections until its immutable key lands.
@@ -3044,21 +3808,37 @@ async def start_reap_purchase(
                     idempotency_key=idempotency_key, purchase_id=purchase_id,
                     request_hash=request_hash,
                 )
-                if winner != purchase_id:
+                if winner != purchase_id and not _is_reap_purchase_id(winner):
+                    # The key opened a purchase on another rail first: ours is scrubbed like any
+                    # duplicate, and the answer names the winner on its rail.
+                    await _abandon_duplicate(purchase_id)
+                    other_rail_winner = winner
+                elif winner != purchase_id:
                     await _abandon_duplicate(purchase_id)
                     purchase_id = winner
+                    adopted_winner = True
                     winning_view = await _owner_view(
                         purchase_id=winner, agent_id=agent_id,
                         agent_user_ref_hash=agent_user_ref_hash,
                     )
                     if winning_view is None:
                         raise _PurchasePersistenceUnavailable()
+                elif offer_trace.enabled():
+                    await offer_trace.bind_winner(
+                        trace=req.offer_trace, agent_id=agent_id, owner=agent_user_ref_hash,
+                        rail="reap", purchase_id=purchase_id, merchant_domain=merchant_host,
+                        product_key=product_key, variant_id=cart_variant if cart_facts is not None else row.variant_key,
+                        platform="shopify" if cart_facts is not None else "reap_variant",
+                        market=market_country, unit_minor=actual_minor, currency=actual_currency,
+                        quantity=int(req.quantity), routing=_handed_routing(request))
         except svc.PurchaseRefused:
             raise
         except Exception as exc:
             logger.warning("reap_agentic: atomic create unavailable error_type=%s", type(exc).__name__)
             raise _PurchasePersistenceUnavailable() from None
 
+        if other_rail_winner is not None:
+            return _opened_on_another_rail(other_rail_winner)
         logger.info(
             "reap_agentic: route opened purchase=%s merchant=%s agent=%s",
             purchase_id,
@@ -3077,6 +3857,16 @@ async def start_reap_purchase(
                 raise _PurchasePersistenceUnavailable() from None
         if winning_view is None:
             raise _PurchasePersistenceUnavailable()
+        if adopted_winner:
+            # NOT THIS REQUEST'S DECISION. A request that lost its key answers with the winner's
+            # purchase, and how THIS request came to this rail says nothing about that one. But it is
+            # also the winner's only second chance at a parent row when its own write was cut (the 1 s
+            # bound, a fault): nothing scheduled heals a parent, and a purchase with no parent emits no
+            # events. So write a NEUTRAL parent: `backfill` (how it was routed is not known), never the
+            # handed decision. Insert-only: it cannot overwrite the parent the winner wrote.
+            await _record_purchase_parent(purchase_id, _NEUTRAL_ROUTING)
+        else:
+            await _record_purchase_parent(purchase_id, _handed_routing(request))
         accepted: Dict[str, Any] = {
             "purchase_id": purchase_id,
             "status": winning_view["state"],
@@ -3093,11 +3883,20 @@ async def start_reap_purchase(
     except _PurchasePersistenceUnavailable:
         return JSONResponse(status_code=503, content={"error": "checkout_outcome_unknown"})
     except svc.PurchaseRefused as exc:
-        return _refused(exc)
+        # A refusal before (or at) the key lookup, for a request the gateway-only gate deferred: the 403, unless it is
+        # the conflict naming the caller's own purchase.
+        gateway_channel.settle_deferred(
+            request, route=_GATEWAY_CREATE_ROUTE,
+            callers_purchase=(exc.reason == "idempotency_conflict"
+                              and isinstance(getattr(exc, "existing_purchase_id", None), str)))
+        return _refused(_while_create_off(exc, create_off))
 
 
-async def _validate_resume_selection(req, row, merchant, host, product, variant, market):
-    """Fresh admission for the SAME immutable item and price; creates no buyer/click/attempt."""
+async def _validate_resume_selection(req, row, merchant, host, product, variant, market, *, product_url=None):
+    """Fresh admission for the SAME immutable item and price; creates no buyer/click/attempt.
+
+    A `product_url` request (`product` None) is resolved after the merchant gates, as on create; the
+    record it names must be the row's, or `resume_selection_changed`."""
     if purchasability.is_enforcement_enabled() and not await purchasability.is_purchasable(merchant, market):
         raise svc.PurchaseRefused("merchant_not_purchasable")
     if req.item_source == "cart_link":
@@ -3106,8 +3905,15 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
         await _refuse_if_merchant_disabled(merchant_domain=merchant, market_country=market)
         if not await tierb_eligibility.is_cart_link_eligible(host, market):
             raise svc.PurchaseRefused("merchant_not_eligible")
+        if product is None:
+            product = await _resolved_product_key(None, product_url, market)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
+        if req.variant_id is not None:
+            variant = await _resolve_selected_variant_key(
+                merchant_domain=host, product_key=product, variant_id=req.variant_id, market_country=market)
         facts, _, selected_variant, _ = await _load_cart_link_item(
             merchant_domain=host, product_key=product, variant_key=variant, market_country=market)
+        _require_selected_variant(selected_variant, req.variant_id)
         selected_key = "shopify:" + str(selected_variant)
         price, currency = facts["our_price_minor"], facts["currency"]
         # The stored cart (including attribution) survives; only compare its immutable line.
@@ -3117,6 +3923,7 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
     else:
         eligible = await _eligibility(merchant_domain=merchant, market_country=market,
                                       product_key=product, variant_key=variant)
+        await _refuse_if_seller_excluded(merchant_domain=merchant, market_country=market, product_key=product)
         facts = await _load_catalog_row(merchant_domain=merchant, storefront_host=host,
             product_key=product, variant_key=variant, market_country=eligible.market_country,
             accept_variant_labels=eligible.accept_variant_labels, also_accept_domains=eligible.also_accept_domains)
@@ -3133,7 +3940,8 @@ async def _validate_resume_selection(req, row, merchant, host, product, variant,
         variant_key=selected_key, currency=currency, total_minor=price * req.quantity)
 
 
-@router.post("/purchases/{purchase_id}/resume")
+@router.post("/purchases/{purchase_id}/resume", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    "reap.resume", agent_context=Depends(get_agent_context)))])
 async def resume_reap_purchase(purchase_id: str, request: Request,
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context)):
@@ -3147,8 +3955,8 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         _require_rail()
         if not svc.is_create_enabled():
             raise svc.PurchaseRefused("create_disabled")
-        owner = hash_agent_user_ref(_require_agent_user(agent_user))
         agent = str(context.agent_id)
+        owner = await resolve_agent_user_ref_hash(agent, _require_agent_user(agent_user))
         try:
             req = StartPurchaseRequest.model_validate(await request.json())
         except (ValueError, ValidationError):
@@ -3156,13 +3964,13 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         key = _identifier(req.idempotency_key, "idempotency_key", max_chars=128)
         host = _identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
         merchant = _merchant_domain_key(host)
-        product = _identifier(req.product_key, "product_key", max_chars=1024)
-        variant = _identifier(req.variant_key, "variant_key", max_chars=1024) if str(req.variant_key or "").strip() else None
+        product, hashed_product, product_url = _product_selector(req, host)
+        variant, hashed_variant = _variant_selector(req)
         consent = _consent_version(req.buyer.consent_version)
         offer = _offer_code(req.offer_code)
         address = _buyer_address_for_client(req.buyer)
         email = str(req.buyer.email or "").strip()
-        request_hash = _request_hash(merchant_domain=merchant, product_key=product, variant_key=variant,
+        request_hash = _request_hash(merchant_domain=merchant, product_key=hashed_product, variant_key=hashed_variant,
             quantity=int(req.quantity), email=email, shipping_address=address,
             return_url=str(req.return_url or "").strip() or _default_return_url(), item_source=req.item_source,
             offer_code=offer, expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency)
@@ -3190,7 +3998,8 @@ async def resume_reap_purchase(purchase_id: str, request: Request,
         if linked is None or linked["reap_buyer_ref"] != row.get("buyer_ref"):
             raise svc.PurchaseRefused("buyer_unlinked")
         market = purchasability.normalize_market(req.buyer.shipping_address.country)
-        await _validate_resume_selection(req, row, merchant, host, product, variant, market)
+        await _validate_resume_selection(req, row, merchant, host, product, variant, market,
+                                         product_url=product_url)
         email, address = svc._validated_buyer(svc.BuyerContact(email=email, shipping_address=address))
         restored = await continuation.restore_contact(row, agent_id=agent, owner_hash=owner,
             request_key=key, request_hash=request_hash, email=email, address=address, offer_code=offer)
@@ -3222,7 +4031,7 @@ async def recover_reap_purchase(
     """
     try:
         agent_user_ref = _require_agent_user(agent_user)
-        owner_hash = hash_agent_user_ref(agent_user_ref)
+        owner_hash = await resolve_agent_user_ref_hash(str(context.agent_id), agent_user_ref)
         if not owner_hash:
             raise svc.PurchaseRefused("agent_user_required")
         try:
@@ -3231,12 +4040,14 @@ async def recover_reap_purchase(
         except (ValueError, ValidationError):
             raise svc.PurchaseRefused("invalid_request", "the recovery body did not validate")
         key = _identifier(req.idempotency_key, "idempotency_key", max_chars=128)
-        merchant = _merchant_domain_key(_identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower())
-        product = _identifier(req.product_key, "product_key", max_chars=1024)
-        variant = _identifier(req.variant_key, "variant_key", max_chars=1024) if str(req.variant_key or "").strip() else None
+        recover_host = _identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
+        merchant = _merchant_domain_key(recover_host)
+        # The fingerprint only: recovery never reads the catalog, so a `product_url` is not resolved.
+        _product, hashed_product, _url = _product_selector(req, recover_host)
+        _variant, hashed_variant = _variant_selector(req)
         _consent_version(req.buyer.consent_version)  # Validation only; preserve stored consent.
         request_hash = _request_hash(
-            merchant_domain=merchant, product_key=product, variant_key=variant,
+            merchant_domain=merchant, product_key=hashed_product, variant_key=hashed_variant,
             quantity=int(req.quantity), email=str(req.buyer.email or "").strip(),
             shipping_address=_buyer_address_for_client(req.buyer),
             return_url=str(req.return_url or "").strip() or _default_return_url(),
@@ -3256,6 +4067,8 @@ async def recover_reap_purchase(
             agent_id=str(context.agent_id), agent_user_ref_hash=owner_hash,
             idempotency_key=key, request_hash=request_hash,
         )
+        if purchase_id and not _is_reap_purchase_id(purchase_id):
+            return _opened_on_another_rail(purchase_id)
         if purchase_id:
             view = await _owner_view(purchase_id=purchase_id, agent_id=str(context.agent_id), agent_user_ref_hash=owner_hash)
             if view:
@@ -3280,7 +4093,7 @@ async def get_reap_purchase(
         # Stored owner-scoped status reads survive create disarming/credential outages.
         # This handler makes no provider call and retains both identity dependencies.
         agent_user_ref = _require_agent_user(agent_user)
-        agent_user_ref_hash = hash_agent_user_ref(agent_user_ref)
+        agent_user_ref_hash = await resolve_agent_user_ref_hash(str(context.agent_id), agent_user_ref)
         if not agent_user_ref_hash:
             raise svc.PurchaseRefused("agent_user_required")
     except svc.PurchaseRefused as exc:
@@ -3334,7 +4147,7 @@ async def list_reap_purchases(
     try:
         _require_rail()
         agent_user_ref = _require_agent_user(agent_user)
-        agent_user_ref_hash = hash_agent_user_ref(agent_user_ref)
+        agent_user_ref_hash = await resolve_agent_user_ref_hash(str(context.agent_id), agent_user_ref)
         if not agent_user_ref_hash:
             raise svc.PurchaseRefused("agent_user_required")
         # Parsed HERE, not in the signature: a `Query(le=...)` refusal is a 400 that fires before
@@ -3348,7 +4161,9 @@ async def list_reap_purchases(
     views = await ledger.list_purchases_for_owner(
         str(context.agent_id), agent_user_ref_hash, limit=min(int(limit), _LIST_MAX), include_private=True
     )
+    # ONE consent read for the page (the gate's; nothing is read while it is off).
+    consents = await purchase_consent.snapshot(str(context.agent_id), [("reap", str(v["id"])) for v in views])
     return {
-        "purchases": [await _owner_public_body(view) for view in views],
+        "purchases": [await _owner_public_body(view, consents=consents) for view in views],
         "limit": min(int(limit), _LIST_MAX),
     }

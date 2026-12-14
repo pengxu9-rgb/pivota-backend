@@ -15,7 +15,19 @@ from typing import Optional, Dict, Any, List
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
-from routes.agent_auth import AgentContext, get_agent_context, log_agent_request
+from routes.agent_auth import (
+    AgentContext,
+    ensure_checkout_token_order_access,
+    get_agent_context,
+    log_agent_request,
+)
+from routes.agent_order_owner_check import (
+    MODE_OFF as ORDER_OWNER_CHECK_OFF,
+    ROUTE_PAYMENTS_CREATE,
+    check_order_owner,
+    check_payment_order_owner,
+    order_owner_check_mode,
+)
 from db.merchant_onboarding import get_merchant_onboarding
 from db.orders import get_order, update_payment_info
 from adapters.psp_adapter import get_psp_adapter
@@ -386,12 +398,44 @@ async def create_payment(
             "order lookup",
             lambda: get_order(request.order_id),
         )
+        # A checkout token pays only for its own order (before not-found: no order-id probe).
+        ensure_checkout_token_order_access(context, order)
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
+
+        # AGENT_PAYMENT_ORDER_OWNER_CHECK (default off): the caller must be the order's owner,
+        # checked here, before anything below can answer with the order's state, total or
+        # currency, reuse its payment surface or write a new one. Enforced, that holds for a
+        # caller outside the merchant's scope too: it is refused here and no longer reaches the
+        # answers below. `in_scope` (the merchant this route resolves for the order, as the
+        # merchant refusal below does) only labels the log line.
+        owner_check_mode = order_owner_check_mode()
+        if owner_check_mode != ORDER_OWNER_CHECK_OFF:
+            check_order_owner(
+                order,
+                context,
+                route=ROUTE_PAYMENTS_CREATE,
+                mode=owner_check_mode,
+                in_scope=context.can_access_merchant(_resolve_order_merchant_id(order) or ""),
+            )
         
         if order.get("payment_status") == "paid":
             raise HTTPException(status_code=400, detail="Order already paid")
-        
+
+        # FIX_PLAN C-11 (CHECKOUT_CANCEL_UPSTREAM_ENABLED): a cancelled order gets no PSP payment surface, neither a
+        # new one nor the reuse of one it had. Before the reuse path below, which would hand back the old one.
+        from services.checkout_cancel_upstream import checkout_cancel_upstream_enabled, is_cancelled_order
+
+        if checkout_cancel_upstream_enabled() and is_cancelled_order(order):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "ORDER_CANCELED",
+                    "message": "This order was canceled and can no longer be paid.",
+                    "order_id": request.order_id,
+                },
+            )
+
         merchant_id = _resolve_order_merchant_id(order)
         if not merchant_id:
             raise HTTPException(status_code=400, detail="Order merchant could not be resolved")
@@ -440,6 +484,21 @@ async def create_payment(
         # 2. Verify agent has access to merchant
         if not context.can_access_merchant(merchant_id):
             raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+
+        # ADR-033 P4: an order placed before its seller was excluded is not paid after it, neither by a new
+        # payment surface nor by the reuse of one it had (further below): 409 seller_excluded, or 503
+        # seller_check_unavailable when the check cannot be read and no snapshot decides (payment fails
+        # closed). After the merchant-scope 403, so a caller outside it learns nothing of the seller. As
+        # v2's checkout sessions. Nothing is read with SELLER_EXCLUSION off.
+        from services.seller_admission import exclusion_check as _sx
+
+        try:
+            await _sx.require_seller_not_excluded(
+                merchant_id=str(merchant_id), surface="agent_payments_create",
+                brands=_sx.connected_item_brands(str(merchant_id), order.get("items")),
+            )
+        except _sx.SellerRefused as exc:
+            raise _sx.http_exception(exc) from None
 
         store = await _with_asyncpg_busy_retry(
             "primary store lookup",
@@ -965,16 +1024,47 @@ async def create_payment(
         )
         
         # 8. Update order payment status
-        await _with_asyncpg_busy_retry(
-            "order payment info update",
-            lambda: update_payment_info(
-                order_id=request.order_id,
-                payment_intent_id=payment_intent.id,
-                client_secret=payment_intent.client_secret if hasattr(payment_intent, 'client_secret') else "",
-                payment_status="processing",
-                psp_used=psp_used,
-            ),
-        )
+        # FIX_PLAN C-11 (CHECKOUT_CANCEL_UPSTREAM_ENABLED): the order was read as not cancelled above, but a cancel can
+        # commit while the PSP object was being created. Then the write refuses the cancelled row, the new surface is
+        # closed at the PSP, and the answer is 409: never a live reference and "processing" on a cancelled order.
+        # The off-session capture lane (_acp_offsession) keeps the unconditional write: its charge may already be
+        # captured, which a hosted-surface close does not undo.
+        if checkout_cancel_upstream_enabled() and not _acp_offsession:
+            from db.orders import update_payment_info_unless_cancelled
+
+            surface_written = await _with_asyncpg_busy_retry(
+                "order payment info update",
+                lambda: update_payment_info_unless_cancelled(
+                    order_id=request.order_id,
+                    payment_intent_id=payment_intent.id,
+                    client_secret=payment_intent.client_secret if hasattr(payment_intent, 'client_secret') else "",
+                    payment_status="processing",
+                    psp_used=psp_used,
+                ),
+            )
+            if not surface_written:
+                from services.checkout_cancel_upstream import close_surface_created_for_cancelled_order
+
+                await close_surface_created_for_cancelled_order(order, reference=str(payment_intent.id), psp=psp_used)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "ORDER_CANCELED",
+                        "message": "This order was canceled and can no longer be paid.",
+                        "order_id": request.order_id,
+                    },
+                )
+        else:
+            await _with_asyncpg_busy_retry(
+                "order payment info update",
+                lambda: update_payment_info(
+                    order_id=request.order_id,
+                    payment_intent_id=payment_intent.id,
+                    client_secret=payment_intent.client_secret if hasattr(payment_intent, 'client_secret') else "",
+                    payment_status="processing",
+                    psp_used=psp_used,
+                ),
+            )
 
         # P-T2.0 attribution parity: deposit a commerce_attribution_edge for this
         # protocol/checkout charge, exactly like the redirect + ops-canary paths do
@@ -1434,6 +1524,13 @@ async def get_payment_status(
         # Verify access
         if not context.can_access_merchant(payment["merchant_id"]):
             raise HTTPException(status_code=403, detail="Not authorized")
+
+        # AGENT_PAYMENT_ORDER_OWNER_CHECK (default off): the payment is read only by the owner of
+        # its order. The owner is read by the check, and only when the check is not off, so the
+        # query above is the one this route always ran.
+        owner_check_mode = order_owner_check_mode()
+        if owner_check_mode != ORDER_OWNER_CHECK_OFF:
+            await check_payment_order_owner(payment["order_id"], context, mode=owner_check_mode)
         
         return {
             "status": "success",

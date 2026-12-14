@@ -26,10 +26,15 @@ from services.outbound_links_service import (
     resolve_outbound_link,
     log_outbound_click,
     log_outbound_event,
+    note_click_write_failure,
+    token_is_synthetic,
 )
 from config.settings import settings
+from services.affiliate_subid import apply_click_subid
+from services.deal_lane_decision import TOKEN_DEAL_REF_KEY, deal_destination_at_click
 from services.outbound_warm_handoff import (
     evaluate_warm_eligibility,
+    warm_fact_recheck,
     memo_get,
     memo_set,
     resolve_warm_handoff,
@@ -176,6 +181,22 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
     if not dest.startswith("http://") and not dest.startswith("https://"):
         raise HTTPException(status_code=400, detail="INVALID_DEST")
 
+    # ADR-033 P4 (S6 "Exclusion, at use"): a link issued before a person excluded its seller stops working, expired
+    # or not, synthetic or not, so this runs before every branch below. The seller is the token ctx's merchant id
+    # (covered ids, and a connected merchant's store domain), then its seller_ref, then the seller's domain (the
+    # ctx's own, else the destination host unless it is an affiliate tracking host); its brand from the ctx (none
+    # matches only a wildcard-brand record). Excluded: 410 SELLER_EXCLUDED, no redirect. A check that cannot be read
+    # redirects as today and is counted (Amendment 3 item 6), as is a token with no seller to resolve. Link expiry is
+    # unchanged (Amendment 3 item 5). Nothing is read with SELLER_EXCLUSION off.
+    from services.seller_admission import exclusion_check
+
+    seller_verdict = await exclusion_check.redirect_verdict(payload)
+    if seller_verdict.excluded:
+        exclusion_check._count("redirect_refused", record=seller_verdict.record_id)
+        raise HTTPException(
+            status_code=exclusion_check.REDIRECT_REFUSAL_STATUS, detail=exclusion_check.REDIRECT_REFUSAL_DETAIL,
+        )
+
     # Attributed-redirect lane D3: a VALIDLY-SIGNED but EXPIRED token (e.g. a feed link cached by
     # an agent platform past the 7-day TTL) still 302s to its destination — a dead link punishes
     # the buyer and the merchant for our cache horizon — but the click is NOT logged, so expired
@@ -183,6 +204,23 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
     # never attempt a warm handoff (no cart is ever built for a stale link).
     if is_expired:
         return RedirectResponse(url=dest, status_code=302)
+    # A link minted inside our own eval traffic (TOKEN_SYNTHETIC_KEY): the same 302, no click rows, no
+    # warm-handoff cart. The bit is signed, so a real buyer's link can never carry it.
+    if token_is_synthetic(payload):
+        return RedirectResponse(url=dest, status_code=302)
+
+    # ADR-027 D7: a deal-lane code travels ONLY on this hop. The token signs a deal reference, never
+    # the code; `/r` re-checks it now (flags, stop row, opt-out, verification, TTL) and appends
+    # `discount=` only to the verified variant's pinned cart. Expired and synthetic tokens returned
+    # above with their signed `dest`, which never holds a code. What happened is recorded on the
+    # click row (`discount_carried`) and why on its context (`deal_reason`).
+    if TOKEN_DEAL_REF_KEY in payload:
+        click_deal = await deal_destination_at_click(payload, dest)
+        dest = click_deal.dest
+        payload["discount_carried"] = click_deal.carried
+        deal_ctx = dict(payload.get("ctx")) if isinstance(payload.get("ctx"), dict) else {}
+        deal_ctx["deal_reason"] = click_deal.reason
+        payload["ctx"] = deal_ctx
 
     # Warm-handoff click lane (Pivota_Warm_Handoff_Click_Lane_Spec_2026-07-22.md; flag-gated,
     # DEFAULT OFF — flag off is byte-identical to the cold redirect below). An eligible cold
@@ -211,7 +249,8 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
     # widening and still inside their 7-day TTL — that tail is not closed. See
     # docs/runbooks/outbound_warm_handoff_rollout.md.
     warm_redirect_url: Optional[str] = None
-    if settings.outbound_warm_handoff_enabled:
+    # Never on a carried code: a warm continue_url would replace the cart the code rides on.
+    if settings.outbound_warm_handoff_enabled and not payload.get("discount_carried"):
         # The WHOLE lane is throw-guarded: an unexpected error anywhere in eligibility,
         # memo, or resolve must degrade to the cold redirect — never a 500 on a real click.
         try:
@@ -244,34 +283,50 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
                 market_code, market_reason = warm_market_decision(
                     payload.get("market"), payload.get("market_observed")
                 )
-                # Per-token memo: agent-platform prefetch + the real human click build ONE
-                # cart, and the human click 302s instantly off the memo. The memo is keyed on
-                # the token, and the market travels ON the token, so two markets can never
-                # share one memoed cart.
-                hit, resolved = memo_get(token)
-                if not hit:
-                    resolved = await resolve_warm_handoff(
-                        dest=dest,
-                        ctx=payload.get("ctx") if isinstance(payload.get("ctx"), dict) else {},
-                        settings=settings,
-                        market=payload.get("market"),
-                        market_observed=payload.get("market_observed"),
-                    )
-                    memo_set(token, resolved)
-                if resolved and resolved.get("continue_url"):
-                    warm_redirect_url = str(resolved["continue_url"])
-                    warm_ctx = {"handoff": "warm", "warm_reason": "ok"}
+                # A click eligible ONLY by a mint-time fact re-asks that fact now, for the host the
+                # cart would be built on and this token's market, under its own short deadline. It
+                # can only narrow; anything but a fresh yes keeps the cold redirect, and says why
+                # (`fact_lapsed` / `fact_no_market` / `fact_no_host` / `fact_timeout`).
+                fact_cold_reason = (
+                    await warm_fact_recheck(dest=dest, market=market_code) if reason == "fact" else None
+                )
+                if fact_cold_reason:
+                    warm_ctx = {"handoff": "cold", "warm_reason": fact_cold_reason, "warm_market": market_reason}
                 else:
-                    warm_ctx = {"handoff": "cold", "warm_reason": "unresolved"}
-                # The gate-keying instrument, on the SAME click-event ctx as handoff /
-                # warm_reason: the ISO-2 code the gate was keyed on, or WHY it was not keyed
-                # (`none_unobserved` / `none_invalid`). Two reasons, not one, because they
-                # need different fixes — an unobserved market is a MINTER that never learned
-                # the buyer's market, an invalid one is a caller sending a bad code — and one
-                # bucket would hide whichever is smaller. Counting them here is what stops the
-                # un-gated population being invisible. Literals and country codes only, never
-                # a buyer identifier.
-                warm_ctx["warm_market"] = market_reason
+                    # Per-token memo: agent-platform prefetch + the real human click build ONE
+                    # cart, and the human click 302s instantly off the memo. The memo is keyed on
+                    # the token, and the market travels ON the token, so two markets can never
+                    # share one memoed cart.
+                    hit, resolved = memo_get(token)
+                    if not hit:
+                        resolved = await resolve_warm_handoff(
+                            dest=dest,
+                            ctx=payload.get("ctx") if isinstance(payload.get("ctx"), dict) else {},
+                            settings=settings,
+                            market=payload.get("market"),
+                            market_observed=payload.get("market_observed"),
+                        )
+                        memo_set(token, resolved)
+                    if resolved and resolved.get("continue_url"):
+                        warm_redirect_url = str(resolved["continue_url"])
+                        warm_ctx = {"handoff": "warm", "warm_reason": "ok"}
+                    else:
+                        warm_ctx = {"handoff": "cold", "warm_reason": "unresolved"}
+                    # The gate-keying instrument, on the SAME click-event ctx as handoff /
+                    # warm_reason: the ISO-2 code the gate was keyed on, or WHY it was not keyed
+                    # (`none_unobserved` / `none_invalid`). Two reasons, not one, because they
+                    # need different fixes — an unobserved market is a MINTER that never learned
+                    # the buyer's market, an invalid one is a caller sending a bad code — and one
+                    # bucket would hide whichever is smaller. Counting them here is what stops the
+                    # un-gated population being invisible. Literals and country codes only, never
+                    # a buyer identifier.
+                    warm_ctx["warm_market"] = market_reason
+                    # WHICH RULE made this click eligible (`allowlisted`, `fact` or `rollout`), on the
+                    # same click-event ctx: the instrument that tells a fact-driven upgrade from a
+                    # hand-allowlisted one. A literal, never a buyer identifier. Written only while
+                    # the fact lane is on, so the flag off leaves the click ctx byte-identical.
+                    if settings.outbound_warm_handoff_fact_eligible:
+                        warm_ctx["warm_eligible"] = reason
             else:
                 warm_ctx = {"handoff": "cold", "warm_reason": reason}
             ctx_out = dict(payload.get("ctx")) if isinstance(payload.get("ctx"), dict) else {}
@@ -279,6 +334,29 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
             payload["ctx"] = ctx_out
         except Exception:
             warm_redirect_url = None
+
+    # Affiliate sub-ID (ADR-025 D2; services/affiliate_subid.py; flag-gated, DEFAULT OFF — off, this
+    # block never runs and the redirect and click ctx are byte-identical). On a mapped network host,
+    # our click id goes into the network's sub-ID parameter, replacing any value
+    # there, so a commission report joins back to this click. Applied HERE, after the HMAC check and
+    # to the Location only: `payload["dest"]` (the signed destination, which the click row records and
+    # the published URLs are checked against) is not changed. Never on a warm continue_url (a brand
+    # cart, never a network host), an expired or a synthetic token (both returned above: no click is
+    # recorded, so there is no click id to join on). Throw-guarded: any error keeps `dest`.
+    if settings.affiliate_subid_click_id_enabled and not warm_redirect_url:
+        try:
+            subid = apply_click_subid(
+                dest,
+                payload.get("ctx") if isinstance(payload.get("ctx"), dict) else {},
+                override_json=settings.affiliate_subid_params_json,
+            )
+            if subid.ctx_updates:
+                subid_ctx = dict(payload.get("ctx")) if isinstance(payload.get("ctx"), dict) else {}
+                subid_ctx.update(subid.ctx_updates)
+                payload["ctx"] = subid_ctx
+            dest = subid.url
+        except Exception:
+            pass
 
     # Best-effort click logging.
     try:
@@ -289,8 +367,8 @@ async def redirect_endpoint(req: Request, token: str = Query(..., min_length=10)
                 "ip": getattr(getattr(req, "client", None), "host", None),
             },
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        note_click_write_failure("log_outbound_click", "click", exc)
 
     return RedirectResponse(url=warm_redirect_url or dest, status_code=302)
 
@@ -326,6 +404,8 @@ async def impression_endpoint(req: Request, body: ImpressionRequest) -> Dict[str
             continue
         ctx2[k] = v
     payload["ctx"] = ctx2
+    if token_is_synthetic(payload):
+        return {"ok": True}
 
     try:
         await log_outbound_event(
@@ -336,8 +416,8 @@ async def impression_endpoint(req: Request, body: ImpressionRequest) -> Dict[str
             },
             event_type="impression",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        note_click_write_failure("log_outbound_event", "impression", exc)
 
     return {"ok": True}
 

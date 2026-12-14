@@ -20,6 +20,37 @@ only when someone rebuilds and updates the job.
 Usage:
 
     python3 -m jobs.external_referral_refresh --limit 500 [--budget-seconds 3300] [--host-concurrency 4]
+        [--global-rps 0.5] [--max-new-hosts-per-minute 6] [--ip-throttle-cooldown-seconds 900]
+
+STRICT GLOBAL PACING (2026-10-16). Cloudflare challenge-listed the crawl NAT address after nights of
+2.5-4.0 origin reads/s from it; `--host-concurrency` capped hosts in flight but nothing capped the
+IP. Every origin request now also waits on one shared bucket (`services.crawl_global_pacer`,
+`--global-rps`, `--max-new-hosts-per-minute`), and the IP breaker trips earlier, on 3 hosts
+answering a Cloudflare challenge within 120 s, first into a cool-down at half rate and only on its
+second trip out of the run (`crawl_ip_throttle.StagedIpThrottleBreaker`).
+
+NO KNOB HAS AN "OFF" VALUE (2026-10-17 review). `--global-rps`, `--max-new-hosts-per-minute`,
+`--budget-seconds` and their env vars resolve through `crawl_global_pacer.resolve_setting`: 0, a
+negative, NaN or garbage logs an ERROR and uses the default; the rate is clamped to [0.05, 1.0] and
+the new-host cap rounds up to at least 1. The one kill switch is `CRAWL_GLOBAL_PACER_DISABLED=true`,
+the exact word (any case): `1`, `yes`, `on` or anything else is unreadable, logged at ERROR, and the
+run stays paced. There is no per-lane alias. It logs at ERROR on every run and still leaves the
+breaker's cool-down, its stop and the budget's deadline in force.
+
+A FIRST TRIP LATE IN THE RUN ENDS IT AS A BUDGET STOP, EXIT 1, NOT 3 (review L3). The cool-down is
+900 s and the default budget 3,300 s, so a first trip after ~2,400 s leaves a cool-down that ends past
+the budget. The run does not wait into the 3,600 s task timeout for it: it stops starting rows
+(`stopped_early`, `skipped_for_budget`), and `budget_reach` is usually under `min_budget_reach`, so
+the night reports `degraded` and exits 1. `breaker_trips: 1`, `cooldowns: 1` and the IP_THROTTLE line
+say what happened; read them before reading a 1 as "slow hosts". Exit 3 (`ip_throttled`) is only the
+SECOND trip. Likewise a request whose global slot falls past the deadline is refused, not sent: the
+row is deferred unstamped and counted in `skipped_for_budget`.
+
+ROWS THE PACER REFUSED ARE NEVER STAMPED (review M1). When the breaker's final trip or the budget
+stops the pacer, a row already in flight gets `GlobalPaceStopped` instead of a request;
+`resolve_external_offer` and `_refresh_external_seed_by_id` re-raise it (no cached snapshot is
+written, `last_crawl_attempt_at` is untouched), and the batch counts the row in
+`skipped_for_ip_throttle` or `skipped_for_budget`, so it leads tomorrow's queue.
 
 COVERAGE, measured 2026-09-27 (image 8f7605b1e, serial): 3,282 rows in 3,300s, 2,220 origin
 reads, a ~12-day cycle over ~23.8k active seeds. The launch target is every SERVED seed re-read
@@ -35,10 +66,16 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+import time
 from typing import Any, Dict, Optional
 
+from config.settings import settings
 from db.database import database
 from routes.employee_products import _refresh_external_seed_by_id
+from services import deal_code_capture
+from services import deal_code_retention
+from services import deal_code_verifier
 from services import shopify_edge_pacer
 from services.external_referral_readiness import run_external_referral_refresh_batch
 
@@ -46,7 +83,9 @@ from services.external_referral_readiness import run_external_referral_refresh_b
 logger = logging.getLogger(__name__)
 
 
-async def _refresh_unbounded(seed_id: str) -> Dict[str, Any]:
+async def _refresh_unbounded(
+    seed_id: str, *, catalogue_read: Any = None, page_read_column: bool = False
+) -> Dict[str, Any]:
     """The batch's patience is UNBOUNDED, and it has to say so.
 
     `crawl_politeness` refuses a slot further out than the caller allows, and the default
@@ -75,8 +114,17 @@ async def _refresh_unbounded(seed_id: str) -> Dict[str, Any]:
     (`services.external_referral_readiness.host_backoff_tripped`). That is strictly MORE polite,
     not less — the host gets no further requests this run — and its rows stay unstamped at the
     head of tomorrow's queue. Per-row patience is unchanged.
+
+    `catalogue_read` is the batch's catalogue price lane handing over this seed's entry from its host's
+    `/products.json` (EXTERNAL_REFERRAL_REFRESH_CATALOGUE_ENABLED, default off); without it the page is
+    read as always. `page_read_column` (the lane's run found `last_page_read_at`) is passed through.
     """
-    return await _refresh_external_seed_by_id(seed_id, max_wait=0)
+    kwargs: Dict[str, Any] = {}
+    if catalogue_read is not None:
+        kwargs["catalogue_read"] = catalogue_read
+    if page_read_column:
+        kwargs["page_read_column"] = True
+    return await _refresh_external_seed_by_id(seed_id, max_wait=0, **kwargs)
 
 
 async def run_daily_external_referral_refresh(
@@ -87,7 +135,16 @@ async def run_daily_external_referral_refresh(
     ip_throttle_trip_hosts: Optional[int] = None,
     ip_throttle_window_seconds: Optional[float] = None,
     ip_throttle_enabled: Optional[bool] = None,
+    global_rps: Optional[float] = None,
+    max_new_hosts_per_minute: Optional[float] = None,
+    ip_challenge_trip_hosts: Optional[int] = None,
+    ip_challenge_window_seconds: Optional[float] = None,
+    ip_throttle_cooldown_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
+    started = time.monotonic()
+    if settings.deal_code_capture_shadow:
+        # The counters are per run: a process that runs the job twice must not report the first run again.
+        deal_code_capture.reset_stats()
     summary = await run_external_referral_refresh_batch(
         refresh_seed_by_id=_refresh_unbounded,
         limit=limit,
@@ -96,12 +153,52 @@ async def run_daily_external_referral_refresh(
         ip_throttle_trip_hosts=ip_throttle_trip_hosts,
         ip_throttle_window_seconds=ip_throttle_window_seconds,
         ip_throttle_enabled=ip_throttle_enabled,
+        global_rps=global_rps,
+        max_new_hosts_per_minute=max_new_hosts_per_minute,
+        ip_challenge_trip_hosts=ip_challenge_trip_hosts,
+        ip_challenge_window_seconds=ip_challenge_window_seconds,
+        ip_throttle_cooldown_seconds=ip_throttle_cooldown_seconds,
     )
     if shopify_edge_pacer.enabled():
         # Only with the flag on, so the summary is unchanged while the pacer is dark. Every fetch
         # of this job reaches the shared budget through `crawl_politeness.await_slot`.
         summary["shopify_edge_pacer"] = shopify_edge_pacer.stats()
+    if settings.deal_code_capture_shadow:
+        # ADR-027 code collection, shadow: what the promo regions of the pages this run read printed.
+        summary["deal_code_capture"] = deal_code_capture.stats()
+    # ADR-027 Q18 retention of crawled codes, on EVERY run and whatever DEAL_CODE_CAPTURE_WRITE says: rows written
+    # while the flag was on must still expire after it is turned off. Never raises; counts only. Reported only when
+    # it did something (or was paused, or failed), so a run with nothing to expire keeps the summary as it was.
+    retention = await deal_code_retention.run()
+    if any(retention.values()):
+        summary["deal_code_retention"] = retention
+    # ADR-027 D3: test the crawled codes on each store's own UCP door (services/deal_code_verifier.py). Off unless
+    # DEAL_VERIFY_JOB_ENABLED, DEAL_VERIFY_NONCONNECTED_ENABLED and the route key are all set; then it returns {} and
+    # the summary is unchanged. After retention, so it never builds a cart for a row retention just deleted.
+    # It must finish inside the job's task timeout: the batch alone runs to its 3300 s budget (review P2-2).
+    verifier = await deal_code_verifier.run(deadline=started + verifier_deadline_seconds())
+    if verifier:
+        summary["deal_code_verifier"] = verifier
     return summary
+
+
+# The Cloud Run task timeout (infra/gcp/setup_scheduler.sh: --task-timeout 3600s) and what the verifier step leaves
+# for everything after it (the summary, the stdout lines, the exit). The verifier starts no cart past
+# started + (timeout - margin).
+TASK_TIMEOUT_SECONDS_DEFAULT = 3600
+VERIFIER_DEADLINE_MARGIN_SECONDS = 120
+
+
+def verifier_deadline_seconds() -> float:
+    """Seconds from the start of the run by which the verifier step must be done. The task timeout comes from
+    EXTERNAL_REFERRAL_REFRESH_TASK_TIMEOUT_SECONDS when it is a whole number of seconds from 600 to 86400, else 3600."""
+    try:
+        timeout = int((os.getenv("EXTERNAL_REFERRAL_REFRESH_TASK_TIMEOUT_SECONDS") or "").strip())
+    except ValueError:
+        timeout = TASK_TIMEOUT_SECONDS_DEFAULT
+    if not 600 <= timeout <= 86400:
+        timeout = TASK_TIMEOUT_SECONDS_DEFAULT
+    return float(timeout - VERIFIER_DEADLINE_MARGIN_SECONDS)
 
 
 # Exit codes. Both non-zero ones fail the Cloud Run execution, so an alert on a failed execution
@@ -123,20 +220,64 @@ PRICE_REFRESH_KEYS = (
     "price_skipped_incomplete_pair",
     "price_skipped_currency_mismatch",
     "price_skipped_unreadable",
+    "price_not_read",
+    "availability_not_read",
     "price_unreadable_reasons",
     "price_unreadable_top_hosts",
+    # Rows whose price was NOT re-read because their host answered HTTP 423 three times in a row
+    # (`_HOST_LOCKED_TRIP_DEFAULT`): beside the price outcomes, since they are prices left as they were.
+    "skipped_for_host_423",
+    "host_423_stamped",
 )
+
+
+def handleless_read_line(summary: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The run's handle-less read decisions, as the one `HANDLELESS_READ` log line carries them, or None when the
+    run decided none (the flag is off, or no row's served URL lacked a handle)."""
+    block = summary.get("handleless_read")
+    if not isinstance(block, dict) or not (block.get("totals") or {}).get("decided"):
+        return None
+    return block
+
+
+def ambiguous_price_line(summary: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The run's ambiguous-price guard decisions (EXTERNAL_SEED_AMBIGUOUS_PRICE_GUARD), as the one `AMBIGUOUS_PRICE`
+    log line carries them, or None when the flag is off or the run decided no row."""
+    block = summary.get("ambiguous_price")
+    if not isinstance(block, dict) or not (block.get("totals") or {}).get("decided"):
+        return None
+    return block
+
+
+def unconfirmed_hide_line(summary: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The run's unconfirmed-dead hide (EXTERNAL_SEED_DEAD_UNCONFIRMED_HIDE), as the one `UNCONFIRMED_HIDE` log
+    line carries it, or None when the flag is off or the run recorded no observation."""
+    block = summary.get("unconfirmed_hide")
+    if not isinstance(block, dict) or block.get("mode") == "off" or not (block.get("totals") or {}).get("observed"):
+        return None
+    return block
 
 
 def price_refresh_line(summary: Dict[str, Any]) -> Dict[str, Any]:
     """The run's price outcomes, as the one `PRICE_REFRESH` log line carries them."""
-    return {key: summary.get(key) for key in PRICE_REFRESH_KEYS}
+    line = {key: summary.get(key) for key in PRICE_REFRESH_KEYS}
+    if "price_skipped_ambiguous" in summary:
+        # The ambiguous-price guard's own bucket, only with its flag on or in shadow.
+        line["price_skipped_ambiguous"] = summary["price_skipped_ambiguous"]
+    return line
 
 
 def ip_throttle_line(summary: Dict[str, Any]) -> Dict[str, Any]:
     """The IP breaker's outcome and the 429/503 diagnostics, as the `IP_THROTTLE` line carries them."""
     keys = [k for k in summary if k.startswith("ip_throttle")]
     keys += ["skipped_for_ip_throttle", "throttle_diagnostics", "status", "status_without_ip_throttle"]
+    # The global pacer and the staged breaker (2026-10-16): what rate the run ran at, how long it
+    # waited for it, and whether it tripped, cooled down and resumed.
+    keys += [
+        "global_rps", "final_rate", "global_pacer_disabled", "max_new_hosts_per_minute", "paced_requests",
+        "new_hosts_contacted", "paces_waited_seconds", "breaker_trips", "breaker_trip_events",
+        "cooldowns", "cooldown_seconds",
+    ]
     return {key: summary.get(key) for key in keys}
 
 
@@ -150,8 +291,8 @@ def main() -> int:
         help=(
             "Wall-clock ceiling for the run; stop starting rows once it is spent. "
             "Defaults to EXTERNAL_REFERRAL_REFRESH_BUDGET_SECONDS, then to "
-            "services.external_referral_readiness.EXTERNAL_REFERRAL_REFRESH_BUDGET_SECONDS. "
-            "0 disables it."
+            "services.external_referral_readiness.EXTERNAL_REFERRAL_REFRESH_BUDGET_SECONDS (3300). "
+            "Must be > 0: 0, negative or garbage is logged at ERROR and the default is used."
         ),
     )
     parser.add_argument(
@@ -169,7 +310,8 @@ def main() -> int:
         default=None,
         help=(
             "Distinct hosts answering 429 (or 503 + Retry-After) within the window that trip the "
-            "IP breaker. Defaults to CRAWL_IP_THROTTLE_TRIP_HOSTS, then 10. <= 0 disables it."
+            "IP breaker. Defaults to CRAWL_IP_THROTTLE_TRIP_HOSTS, then 10. <= 0 disables this rule "
+            "only (the challenge rule, --ip-challenge-trip-hosts, has its own)."
         ),
     )
     parser.add_argument(
@@ -179,6 +321,55 @@ def main() -> int:
         help=(
             "The IP breaker's sliding window. Defaults to CRAWL_IP_THROTTLE_WINDOW_SECONDS, then 60. "
             "A value <= 0 is invalid and falls back to 60; use --no-ip-throttle-breaker to disable."
+        ),
+    )
+    parser.add_argument(
+        "--global-rps",
+        type=float,
+        default=None,
+        help=(
+            "The IP's total origin-request rate for this run, shared by every host worker, each gap "
+            "jittered +-30%%. Every page fetch, retry and robots.txt read takes a slot. Defaults to "
+            "EXTERNAL_REFERRAL_REFRESH_GLOBAL_RPS, then 0.5. Clamped to [0.05, 1.0]; 0, negative or "
+            "garbage is logged at ERROR and the default is used (CRAWL_GLOBAL_PACER_DISABLED=true is "
+            "the only off switch)."
+        ),
+    )
+    parser.add_argument(
+        "--max-new-hosts-per-minute",
+        # float, so a fractional value reaches the helper and is rounded UP, never truncated to 0.
+        type=float,
+        default=None,
+        help=(
+            "Hosts contacted for the first time in any 60s window, however fast they answer. "
+            "Defaults to EXTERNAL_REFERRAL_REFRESH_MAX_NEW_HOSTS_PER_MINUTE, then 6. Rounded up, at "
+            "least 1; 0, negative or garbage is logged at ERROR and the default is used."
+        ),
+    )
+    parser.add_argument(
+        "--ip-challenge-trip-hosts",
+        type=int,
+        default=None,
+        help=(
+            "Distinct hosts answering a Cloudflare challenge (cf-mitigated: challenge) within the "
+            "challenge window that trip the IP breaker. Defaults to CRAWL_IP_CHALLENGE_TRIP_HOSTS, "
+            "then 8. <= 0 disables this rule only."
+        ),
+    )
+    parser.add_argument(
+        "--ip-challenge-window-seconds",
+        type=float,
+        default=None,
+        help="The challenge rule's sliding window. Defaults to CRAWL_IP_CHALLENGE_WINDOW_SECONDS, then 120.",
+    )
+    parser.add_argument(
+        "--ip-throttle-cooldown-seconds",
+        type=float,
+        default=None,
+        help=(
+            "After the breaker's FIRST trip, pause every origin read this long, then resume at half "
+            "the global rate; a second trip ends the run. Defaults to "
+            "CRAWL_IP_THROTTLE_COOLDOWN_SECONDS, then 900. <= 0: the first trip ends the run."
         ),
     )
     parser.add_argument(
@@ -209,6 +400,11 @@ def main() -> int:
                 ip_throttle_window_seconds=args.ip_throttle_window_seconds,
                 # None, not True, when the flag is absent: the env var still gets its say.
                 ip_throttle_enabled=False if args.no_ip_throttle_breaker else None,
+                global_rps=args.global_rps,
+                max_new_hosts_per_minute=args.max_new_hosts_per_minute,
+                ip_challenge_trip_hosts=args.ip_challenge_trip_hosts,
+                ip_challenge_window_seconds=args.ip_challenge_window_seconds,
+                ip_throttle_cooldown_seconds=args.ip_throttle_cooldown_seconds,
             )
         finally:
             await database.disconnect()
@@ -221,6 +417,24 @@ def main() -> int:
     print("PRICE_REFRESH " + json.dumps(price_refresh_line(summary), separators=(",", ":"), default=str))
     # Same reason, for the IP breaker and the 429/503 header aggregate: one filterable line a night.
     print("IP_THROTTLE " + json.dumps(ip_throttle_line(summary), separators=(",", ":"), default=str))
+    if "deal_code_capture" in summary:
+        print("DEAL_CODE_CAPTURE " + json.dumps(summary["deal_code_capture"], separators=(",", ":"), default=str))
+    if "deal_code_verifier" in summary:
+        print("DEAL_CODE_VERIFIER " + json.dumps(summary["deal_code_verifier"], separators=(",", ":"), default=str))
+    # And for the catalogue price lane: hosts read, pages, rows priced, why the rest kept their page read.
+    print("CATALOGUE_REFRESH " + json.dumps(summary.get("catalogue"), separators=(",", ":"), default=str))
+    # And for the handle-less read rule (EXTERNAL_SEED_HANDLELESS_READ): only on a run that decided a row.
+    line = handleless_read_line(summary)
+    if line is not None:
+        print("HANDLELESS_READ " + json.dumps(line, separators=(",", ":"), default=str))
+    # And for the unconfirmed-dead hide: only with the flag on or in shadow, on a run that observed a row.
+    line = unconfirmed_hide_line(summary)
+    if line is not None:
+        print("UNCONFIRMED_HIDE " + json.dumps(line, separators=(",", ":"), default=str))
+    # And for the ambiguous-price guard: only with the flag on or in shadow, on a run that decided a row.
+    line = ambiguous_price_line(summary)
+    if line is not None:
+        print("AMBIGUOUS_PRICE " + json.dumps(line, separators=(",", ":"), default=str))
     logger.info("external referral refresh completed", extra={"summary": summary})
     # EXIT CODE FOLLOWS THE SUMMARY. This used to `return 0` unconditionally, so Cloud Run
     # showed a green tick over every run — including nights that stopped on budget with 659
@@ -230,12 +444,13 @@ def main() -> int:
     status = str(summary.get("status") or "").strip().lower()
     if status == "ip_throttled":
         logger.error(
-            "external referral refresh finished ip_throttled: %s distinct hosts answered "
-            "429 within %ss (first 429 %s, tripped %s); %s rows deferred to the next run "
-            "(skipped_for_ip_throttle). Without the IP throttle this run would read %s "
-            "(origin_yield=%s)",
+            "external referral refresh finished ip_throttled: the IP breaker tripped %s time(s) "
+            "(%s cool-down(s); last trip %s distinct hosts; first throttle %s, ended %s); %s rows "
+            "deferred to the next run (skipped_for_ip_throttle). Without the IP throttle this run "
+            "would read %s (origin_yield=%s)",
+            summary.get("breaker_trips"),
+            summary.get("cooldowns"),
             summary.get("ip_throttle_trip_host_count"),
-            summary.get("ip_throttle_window_seconds"),
             summary.get("ip_throttle_first_429_at"),
             summary.get("ip_throttle_tripped_at"),
             summary.get("skipped_for_ip_throttle"),

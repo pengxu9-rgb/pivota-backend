@@ -32,6 +32,67 @@ router = APIRouter()
 logger = logging.getLogger("employees_security")
 
 MANAGED_EMPLOYEE_ROLES = ["employee", "admin", "super_admin", "outsourced"]
+SUPER_ADMIN = "super_admin"
+
+# Every guarded change to an employee row takes this transaction lock first, so two staff changing super admins
+# at once are served one after the other and the count of active super admins below is never stale. One key for
+# the whole table: changes are rare, and a single lock cannot deadlock.
+_GUARD_LOCK_SQL = "SELECT pg_advisory_xact_lock(7214055601) AS locked"
+# Status and role read as sign-in reads them (routes/auth.py _fetch_active_employee_identity): a NULL status is
+# active, and a role is trimmed and lowercased.
+_GUARD_TARGET_SQL = (
+    "SELECT employee_id, LOWER(TRIM(email)) AS email, LOWER(TRIM(COALESCE(role, 'employee'))) AS role, "
+    "COALESCE(status, 'active') = 'active' AS active FROM employees WHERE employee_id = :employee_id FOR UPDATE"
+)
+_ACTIVE_SUPERS_SQL = (
+    "SELECT COUNT(*) AS n FROM employees "
+    "WHERE LOWER(TRIM(COALESCE(role, 'employee'))) = 'super_admin' AND COALESCE(status, 'active') = 'active'"
+)
+# Two rows with one email is an identity the guard cannot tell apart: refused (sign-in takes the first it finds).
+_CALLER_SQL = (
+    "SELECT LOWER(TRIM(COALESCE(role, 'employee'))) AS role, COALESCE(status, 'active') = 'active' AS active "
+    "FROM employees WHERE LOWER(TRIM(email)) = :email LIMIT 2"
+)
+
+
+async def _caller_role(current_user: dict) -> str:
+    """The caller's role as the employees table has it now, not as their token says: a token outlives a demotion or
+    a deactivation. Refused unless the token's email names exactly one active admin or super admin row."""
+    me = str(current_user.get("email") or "").strip().lower()
+    rows = await database.fetch_all(_CALLER_SQL, {"email": me}) if me else []
+    if len(rows) != 1 or not dict(rows[0])["active"] or dict(rows[0])["role"] not in ADMIN_ROLES:
+        raise HTTPException(status_code=403, detail="Your employee account is not an active admin")
+    return dict(rows[0])["role"]
+
+
+async def _guard_change(current_user: dict, employee_id: str, *, new_role: Optional[str] = None,
+                        new_status: Optional[str] = None, deactivate: bool = False) -> None:
+    """Refuses, inside the caller's transaction, a change staff must not make to an employee row:
+
+    - anything, unless your own row (found by your token's email) is an active admin or super admin now;
+    - your own row (matched by the email in your token, never by anything the request sends);
+    - a super admin's row, or granting super admin, unless your row is a super admin;
+    - demoting or deactivating the last active super admin (counted under the lock above). With the caller's own
+      row required to be an active super admin for any change to a super admin, this cannot be reached today: it
+      stays as the last line if that rule ever changes.
+
+    The portal hides these controls too; this is what stops a request sent around the portal."""
+    await database.fetch_one(_GUARD_LOCK_SQL)
+    my_role = await _caller_role(current_user)
+    target = await database.fetch_one(_GUARD_TARGET_SQL, {"employee_id": employee_id})
+    if not target:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    target = dict(target)
+    me = str(current_user.get("email") or "").strip().lower()
+    if not me or target["email"] == me:
+        raise HTTPException(status_code=403, detail="You cannot change your own account here")
+    if (target["role"] == SUPER_ADMIN or new_role == SUPER_ADMIN) and my_role != SUPER_ADMIN:
+        raise HTTPException(status_code=403, detail="Only a super admin can change a super admin or grant that role")
+    losing_super = target["role"] == SUPER_ADMIN and target["active"] and (
+        deactivate or (new_role is not None and new_role != SUPER_ADMIN)
+        or (new_status is not None and new_status != "active"))
+    if losing_super and int((await database.fetch_one(_ACTIVE_SUPERS_SQL))["n"]) <= 1:
+        raise HTTPException(status_code=409, detail="This is the last active super admin")
 
 # Helper functions for password management
 def generate_temp_password(length: int = 12) -> str:
@@ -192,6 +253,9 @@ async def create_employee(
                 status_code=400,
                 detail=f"Invalid role. Must be one of: {', '.join(MANAGED_EMPLOYEE_ROLES)}"
             )
+        my_role = await _caller_role(current_user)
+        if request.role == SUPER_ADMIN and my_role != SUPER_ADMIN:
+            raise HTTPException(status_code=403, detail="Only a super admin can grant super admin")
         
         # Check if employee exists
         check_query = "SELECT employee_id FROM employees WHERE LOWER(email) = LOWER(:email)"
@@ -345,7 +409,9 @@ async def update_employee(
             WHERE employee_id = :employee_id
         """
         
-        await database.execute(update_query, params)
+        async with database.transaction():
+            await _guard_change(current_user, employee_id, new_role=role or None, new_status=status or None)
+            await database.execute(update_query, params)
 
         # Best-effort: keep canonical users table in sync for /api/auth/login.
         try:
@@ -421,7 +487,9 @@ async def delete_employee(
             WHERE employee_id = :employee_id
         """
         
-        await database.execute(update_query, {"employee_id": employee_id})
+        async with database.transaction():
+            await _guard_change(current_user, employee_id, deactivate=True)
+            await database.execute(update_query, {"employee_id": employee_id})
 
         # Best-effort: deactivate corresponding users account for /api/auth/login.
         try:
@@ -461,6 +529,8 @@ async def delete_employee(
             "message": "Employee deactivated successfully"
         }
     
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to deactivate employee: {str(e)}")
 

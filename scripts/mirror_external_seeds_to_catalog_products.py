@@ -50,6 +50,7 @@ import asyncio
 import json
 import os
 import sys
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -73,11 +74,16 @@ from services.catalog_sync_service import (
 # field mapping + upsert) is owned by services.external_offer_dual_write so the
 # mirror and the on-demand / reconciliation paths cannot drift. This script's
 # _derive_mirror_* / _upsert_canonical_offer_for_mirror_row now delegate there.
+from services.storefront_currency import plausible_domain
 from services.external_offer_dual_write import (
     derive_mirror_offer_id as _shared_offer_id,
     derive_mirror_sku_key as _shared_sku_key,
     upsert_catalog_offer_from_seed_row as _shared_upsert_offer,
+    MIRROR_OFFER_FROZEN_MARKET_MISMATCH,
+    seed_offer_amount,
+    seed_offer_currency_and_market,
 )
+from services.seed_offer_currency import SeedOfferCurrencyRefused, seed_currency_of
 # ADR-009 D2 (docs/adr/ADR-009-seller-of-record-identity.md) + IDENTITY_REFERENCE
 # §3 Trap T3: Path B must mint a real per-brand observed seller-of-record at
 # ingestion instead of stuffing everything under the banned 'external_seed'
@@ -483,6 +489,26 @@ def _seed_gtin(seed_data: Any) -> Optional[str]:
     return None
 
 
+def _seed_variants(seed_data: Any) -> List[Dict[str, Any]]:
+    """Every barcoded variant in the crawled seed_data snapshot, as [{barcode, title}] for the
+    resolve-or-attach primitive's `variants` (F2, 2026-10-10). _seed_gtin reads the FIRST variant
+    only; a multi-shade snapshot's other barcodes were never matched. Titles travel with the
+    barcodes so a barcode the store reuses across shades is recognized and not matched on."""
+    if not isinstance(seed_data, dict):
+        return []
+    variants = seed_data.get("variants")
+    out: List[Dict[str, Any]] = []
+    for v in variants if isinstance(variants, list) else []:
+        if not isinstance(v, dict):
+            continue
+        for key in ("barcode", "gtin", "upc", "ean"):
+            value = str(v.get(key) or "").strip()
+            if value:
+                out.append({"barcode": value, "title": v.get("title")})
+                break
+    return out
+
+
 async def _ensure_external_seed_merchant() -> None:
     """Phase 7d: idempotent UPSERT of the singleton 'external_seed'
     merchant row. Path B has all mirrored products under one synthetic
@@ -746,7 +772,10 @@ async def _upsert_canonical_sku_for_mirror_row(
             "sku": row_dict.get("external_product_id"),
             "barcode": None,
             "title": row_dict.get("title"),
-            "currency": row_dict.get("price_currency") or "USD",
+            # The seed's own currency or none: never a USD default (the owner 2026-10-19). A
+            # currency-less seed writes a currency-less sku, as its offer writes no price.
+            # ...normalised and agreed exactly as the offer writer and the readers do (seed_currency_of).
+            "currency": seed_currency_of(row_dict),
             "image_url": row_dict.get("image_url"),
             "visible_attributes": json.dumps({}, ensure_ascii=False),
             "visible_option_labels": json.dumps([], ensure_ascii=False),
@@ -757,11 +786,31 @@ async def _upsert_canonical_sku_for_mirror_row(
     )
 
 
+async def _write_mirror_chain(product_key: str, row_dict: Dict[str, Any], *, merchant_id: str) -> str:
+    """The canonical sku and offer for one mirrored seed, or neither: "written", "refused_currency", or
+    "frozen_market_mismatch" (the sku is written, but the stored offer is declared for another market, so the
+    offer writer left it stale: services/external_offer_dual_write.MIRROR_OFFER_FROZEN_MARKET_MISMATCH).
+
+    Refused BEFORE any write (PR controller review of #2652). A priced seed with no currency or
+    market of its own, or whose column and page read disagree (services/seed_offer_currency),
+    writes neither its sku nor its offer, so no half-written chain is left behind. Any other
+    failure raises, as before.
+    """
+    try:
+        seed_offer_currency_and_market(product_key, row_dict, seed_offer_amount(row_dict))
+    except SeedOfferCurrencyRefused as refused:
+        print(f"REFUSED currency for product_key={product_key}: {refused}", file=sys.stderr)
+        return "refused_currency"
+    await _upsert_canonical_sku_for_mirror_row(product_key, row_dict, merchant_id=merchant_id)
+    outcome = await _upsert_canonical_offer_for_mirror_row(product_key, row_dict, merchant_id=merchant_id)
+    return "frozen_market_mismatch" if outcome == MIRROR_OFFER_FROZEN_MARKET_MISMATCH else "written"
+
+
 async def _upsert_canonical_offer_for_mirror_row(
     product_key: str,
     row_dict: Dict[str, Any],
     merchant_id: str = MERCHANT_ID,
-) -> None:
+) -> str:
     """Phase 7d: write the canonical offer row carrying price + currency
     + availability. This is the field that fixes the "all prices zero"
     bug observed in chat-mode canonical_chain results — once Path B
@@ -772,7 +821,7 @@ async def _upsert_canonical_offer_for_mirror_row(
     `price_amount` from external_product_seeds is mapped 1:1 to all
     three pricing columns (no spread between list/effective/best on
     this path — the seed has only the displayed retailer price)."""
-    await _shared_upsert_offer(product_key, row_dict, merchant_id=merchant_id)
+    return await _shared_upsert_offer(product_key, row_dict, merchant_id=merchant_id)
 
 
 def _compute_mirror_lifecycle_stage(
@@ -1326,7 +1375,35 @@ def _seller_domain_for_row(row_dict: Dict[str, Any]) -> str:
     return ""
 
 
-async def _apply(limit: int) -> Dict[str, Any]:
+def _source_domain_for_row(row_dict: Dict[str, Any]) -> Optional[str]:
+    """The mirror row's `catalog_products.source_domain`: the first PLAUSIBLE host of the seed's
+    domain, canonical_url, destination_url -- each tried on its own, in the mirror offer writer's
+    order (`services.external_offer_dual_write`), and canonical before destination as the cart-link
+    loader reads the seed's page -- EXACTLY as spelled (lower case, `www.` kept). `plausible_domain`
+    is that writer's gate for a permanent write: a junk domain ('N/A') is skipped, never written, and
+    never shadows a good page host. None when no field is a host. The mirror never wrote this column
+    before 2026-10-14 (2,927 live mirror rows had it NULL, so the cart-link lane, which finds a
+    product by its source_domain, could not see them); `scripts/backfill_catalog_source_domain.py`
+    fills the old rows by the same rule."""
+    for candidate in (
+        row_dict.get("domain"),
+        row_dict.get("canonical_url"),
+        row_dict.get("destination_url"),
+    ):
+        raw = str(candidate or "").strip()
+        if not raw or any(ch.isspace() for ch in raw):
+            continue
+        try:
+            host = urlsplit(raw if "://" in raw else "//" + raw).hostname
+        except ValueError:
+            continue
+        host = (host or "").rstrip(".")
+        if plausible_domain(host):
+            return host
+    return None
+
+
+async def _apply(limit: int, *, seed_id: Optional[str] = None) -> Dict[str, Any]:
     """Returns ``{"inserted": int, "vertical_guard": dict}``.
 
     (Was annotated ``-> int`` while returning this dict — every caller already
@@ -1345,7 +1422,11 @@ async def _apply(limit: int) -> Dict[str, Any]:
     rows_unresolved_vertical = 0
 
     limit_clause = ""
+    seed_clause = ""
     values: Dict[str, Any] = {}
+    if seed_id is not None:
+        seed_clause = "WHERE id = :seed_id"
+        values["seed_id"] = seed_id
     if limit > 0:
         limit_clause = "LIMIT :limit"
         values["limit"] = limit
@@ -1376,12 +1457,18 @@ async def _apply(limit: int) -> Dict[str, Any]:
           mirrored_product_type,
           mirrored_category
         FROM missing
+        {seed_clause}
         ORDER BY updated_at DESC NULLS LAST, id ASC
         {limit_clause}
         """,
         values,
     )
     inserted = 0
+    # Seeds whose chain was refused for want of a currency (or market) they can vouch for: counted
+    # apart from a failed write, which is a defect, where a refusal is the seed's shape.
+    chain_refused_currency = 0
+    # Seeds whose offer the writer left stale because the stored row is declared for another market.
+    chain_frozen_market_mismatch = 0
     for row in rows or []:
         row_dict = dict(row)
         external_product_id = str(row_dict.get("external_product_id") or "")
@@ -1458,6 +1545,7 @@ async def _apply(limit: int) -> Dict[str, Any]:
                     "source_domain": row_dict.get("domain"),
                     "product_key": product_key,
                 },
+                variants=_seed_variants(row_dict.get("seed_data")),
             )
             if ident.get("action") == _IDENTITY_SKIP:
                 skipped_brand_guard += 1
@@ -1643,6 +1731,7 @@ async def _apply(limit: int) -> Dict[str, Any]:
               category_confidence,
               category_label_source,
               canonical_url,
+              source_domain,
               image_url,
               product_payload,
               freshness_json,
@@ -1680,6 +1769,7 @@ async def _apply(limit: int) -> Dict[str, Any]:
               :category_confidence,
               :category_label_source,
               :canonical_url,
+              :source_domain,
               :image_url,
               CAST(:product_payload AS jsonb),
               CAST(:freshness_json AS jsonb),
@@ -1726,6 +1816,7 @@ async def _apply(limit: int) -> Dict[str, Any]:
                 "category_confidence": category_meta.get("category_confidence"),
                 "category_label_source": category_meta.get("category_label_source"),
                 "canonical_url": row_dict.get("destination_url"),
+                "source_domain": _source_domain_for_row(row_dict),
                 "image_url": row_dict.get("image_url"),
                 "product_payload": json.dumps(product_payload, ensure_ascii=False, default=_json_default),
                 "freshness_json": json.dumps(freshness_json, ensure_ascii=False, default=_json_default),
@@ -1777,12 +1868,13 @@ async def _apply(limit: int) -> Dict[str, Any]:
         product_key_for_chain = product_key
         if product_key_for_chain:
             try:
-                await _upsert_canonical_sku_for_mirror_row(
+                chain = await _write_mirror_chain(
                     product_key_for_chain, row_dict, merchant_id=seller_merchant_id
                 )
-                await _upsert_canonical_offer_for_mirror_row(
-                    product_key_for_chain, row_dict, merchant_id=seller_merchant_id
-                )
+                if chain == "refused_currency":
+                    chain_refused_currency += 1
+                elif chain == "frozen_market_mismatch":
+                    chain_frozen_market_mismatch += 1
             except Exception as exc:
                 # Don't break the whole apply if one row's chain fails
                 # — log and continue. The next --apply pass will retry
@@ -1874,7 +1966,8 @@ async def _apply(limit: int) -> Dict[str, Any]:
             "(set MIRROR_UNRESOLVED_VERTICAL_FAIL_THRESHOLD to adjust).",
             file=sys.stderr,
         )
-    return {"inserted": inserted, "vertical_guard": guard}
+    return {"inserted": inserted, "vertical_guard": guard, "chain_refused_currency": chain_refused_currency,
+            "chain_frozen_market_mismatch": chain_frozen_market_mismatch}
 
 
 def _render_markdown(report: Dict[str, Any]) -> str:
@@ -1916,6 +2009,8 @@ def _render_markdown(report: Dict[str, Any]) -> str:
         "legacy_external_seed_catalog_rows",
         "catalog_products_visible_quality_with_sig",
         "inserted_catalog_products",
+        "chain_refused_currency",
+        "chain_frozen_market_mismatch",
         "post_apply_missing_catalog_products",
         "post_apply_catalog_products_total",
         "post_apply_catalog_products_with_sig",
@@ -1987,6 +2082,11 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
             report["totals"] = {
                 **before_totals,
                 "inserted_catalog_products": inserted,
+                # Seeds whose chain was refused for want of a currency they can vouch for
+                # (services/seed_offer_currency): not failures, but a count worth watching.
+                "chain_refused_currency": apply_result.get("chain_refused_currency", 0),
+                # Mirror offers left stale because the stored row is declared for another market: rows to re-stamp.
+                "chain_frozen_market_mismatch": apply_result.get("chain_frozen_market_mismatch", 0),
                 "post_apply_missing_catalog_products": after_totals.get("missing_catalog_products"),
                 "post_apply_catalog_products_total": after_totals.get("catalog_products_total"),
                 "post_apply_catalog_products_with_sig": after_totals.get("catalog_products_with_sig"),

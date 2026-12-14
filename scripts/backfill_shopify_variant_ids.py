@@ -152,6 +152,7 @@ if str(ROOT) not in sys.path:
 
 from db.database import database  # noqa: E402
 from db.reap_agentic_ledger import amount_minor_or_none  # noqa: E402
+from services.crawl_identity import DECLARED_USER_AGENT  # noqa: E402
 from services.shopify_presentment import (  # noqa: E402
     market_currency,
     market_read_currency,
@@ -172,7 +173,7 @@ from services.shopify_variant_identity import (  # noqa: E402
 
 # Matches services/external_offers_service.DEFAULT_UA: a probe that identifies itself the
 # same way the crawler does keeps "does this domain block us" answerable from one signal.
-USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or "Mozilla/5.0 (compatible; PivotaBot/1.0; +https://pivota.cc)"
+USER_AGENT = os.getenv("EXTERNAL_OFFER_USER_AGENT") or DECLARED_USER_AGENT
 
 GLOBAL_MIN_INTERVAL_S = float(os.getenv("VARIANT_BACKFILL_GLOBAL_INTERVAL_S", "1.0"))
 PER_DOMAIN_MIN_GAP_S = float(os.getenv("VARIANT_BACKFILL_DOMAIN_GAP_S", "3.0"))

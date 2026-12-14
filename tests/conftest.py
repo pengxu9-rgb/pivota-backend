@@ -39,6 +39,11 @@ os.environ.setdefault(
     os.path.join(tempfile.gettempdir(), f"mvp_events_test_{os.getpid()}.jsonl"),
 )
 
+# The purchase door refuses every NEW idempotency key without its fingerprint key
+# (services/purchase_request_fingerprint, 503 request_fingerprint_unavailable). A test-only
+# value, so every route test exercises the keyed path; tests of the unset case delete it.
+os.environ.setdefault("PURCHASE_REQUEST_HASH_KEY", "test-only-purchase-request-hash-key-not-a-secret")
+
 
 import pytest
 

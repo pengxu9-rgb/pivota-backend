@@ -16,6 +16,7 @@ from sqlalchemy import and_, desc, func, or_, select
 
 from db.database import database
 from db.outbound_links import outbound_link_rules, outbound_click_events, outbound_link_allowed_domains
+from services.synthetic_call import is_synthetic_call
 from services.commerce_attribution_service import (
     PVT_CLICK_ID,
     PVT_PRODUCT_ID,
@@ -91,7 +92,10 @@ def normalize_tool(tool: Optional[str]) -> str:
 
 
 def normalize_market(market: Optional[str]) -> str:
-    m = str(market or "").strip().upper()
+    # ABSENT (None / blank) serves as US, by design (see MARKET PROVENANCE below). A SENT value is kept: only an
+    # ASCII value is upper-cased, since case mapping reads a look-alike ('ſg') as a real market ('SG').
+    m = str(market or "").strip()
+    m = m.upper() if m.isascii() else m
     return m or "US"
 
 
@@ -127,6 +131,16 @@ def normalize_market(market: Optional[str]) -> str:
 # ---------------------------------------------------------------------------------------------
 
 TOKEN_MARKET_OBSERVED_KEY = "market_observed"
+
+#: Set (to 1) on every link minted inside our own eval traffic (services/synthetic_call.py), and only
+#: there, so every other token is byte-identical to before. Signed with the rest of the token, so
+#: nothing a caller sends can set it. A followed /r (and /impression) carrying it writes nothing and
+#: builds no warm-handoff cart. It is a top-level key, never in `ctx`, which the click rows copy.
+TOKEN_SYNTHETIC_KEY = "syn"
+
+
+def token_is_synthetic(payload: Dict[str, Any]) -> bool:
+    return isinstance(payload, dict) and payload.get(TOKEN_SYNTHETIC_KEY) == 1
 
 # THE ONE NORMALISER now lives in the leaf `utils.market_code` so the fact store, the sweep, the
 # ops route and the Reap rail can bind the SAME function without importing this module. It is
@@ -283,6 +297,12 @@ def _append_query_fragment(url: str, fragment: str) -> str:
         return url
     sep = "&" if "?" in url else "?"
     return f"{url}{sep}{fragment}"
+
+
+def append_shopify_cart_country(url: str, country: str) -> str:
+    """Pin a cart permalink's checkout market: ``country=<CC>`` (see build_shopify_cart_permalink).
+    The one spelling every cart lane uses."""
+    return _append_query_fragment(url, f"{SHOPIFY_CART_COUNTRY_PARAM}={country.upper()}")
 
 
 def append_shopify_cart_click_attribute(
@@ -481,10 +501,84 @@ def build_shopify_cart_permalink(
         return None
     url = append_shopify_cart_click_attribute(base, click_id)
     if country is not None:
-        url = _append_query_fragment(url, f"{SHOPIFY_CART_COUNTRY_PARAM}={country.upper()}")
+        url = append_shopify_cart_country(url, country)
     if buyer is not None:
         url = _append_query_fragment(url, _cart_prefill_query(buyer))
     return url
+
+
+# WooCommerce checkout link (WooCommerce >= 10.0, woocommerce/woocommerce#58140):
+#   https://<store>/checkout-link/?products=<id>:<qty>&...
+# The store empties the visitor's cart, adds the product, and redirects to its checkout page,
+# passing every other query parameter through (CheckoutLink.php: "Preserve the query string--pass
+# it to the checkout page", minus products/coupon/checkout-link/session). So the utm_* below land
+# on /checkout, where WooCommerce core Order Attribution (8.5+) records them on the order as
+# `_wc_order_attribution_utm_*` meta: `utm_content` carries OUR click id, the order-side join that
+# services/woocommerce_conversion_poller.extract_click_id_from_wc_order already reads.
+WOO_CHECKOUT_LINK_PATH = "/checkout-link/"
+WOO_CHECKOUT_LINK_UTM_SOURCE = "pivota"
+WOO_CHECKOUT_LINK_UTM_MEDIUM = "agent"
+WOO_CHECKOUT_LINK_MAX_QUANTITY = 99
+# A WooCommerce post id: a positive integer, ASCII digits only (str.isdigit would accept "١٢").
+_WOO_PRODUCT_ID = re.compile(r"[1-9][0-9]{0,19}")
+# The shape new_click_id() mints. It must match the poller's _CLICK_ID_RE, or an order this link
+# produced could never be joined back to its click (pinned by a test against the real poller).
+_WOO_CLICK_ID = re.compile(r"clk_[A-Za-z0-9_-]{6,64}")
+# A DNS name with a letter TLD: no IP literal, no `localhost`, nothing `normalize_shop_host` could
+# have cut down from a URL with userinfo or a path into a different host.
+_WOO_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def build_woo_checkout_link(
+    *,
+    shop_domain: Optional[str],
+    product_id: Optional[str],
+    click_id: Optional[str],
+    quantity: int = 1,
+) -> Optional[str]:
+    """A WooCommerce checkout link for one product, carrying our click id; None when one cannot
+    be built.
+
+    `product_id` is the id WooCommerce adds to the cart: a simple product's id, or the concrete
+    VARIATION id of a variable product. A variable parent, or a variation with an "Any" attribute,
+    does not reach checkout (since 11.3 the store redirects to the product page to choose options),
+    so the caller must pass a variation it has proven; this function cannot tell the two apart.
+
+    Refused (None), never repaired: a shop domain that is not a bare DNS name (a scheme, path,
+    port, userinfo, IP literal or `localhost` is refused, not stripped); a product id that is not a positive ASCII integer; a
+    quantity that is not an int in 1..99 (bool refused; the same range the A2A ledger stores); a
+    click id that is not our minted ``clk_...`` shape, because without it the order cannot be
+    attributed. Unlike the Shopify permalink, a bad quantity is not clamped to 1: a purchase link
+    must buy what was asked or nothing.
+
+    Limits the caller owns: the link assumes WordPress pretty permalinks and WooCommerce at the
+    host root (a subdirectory install serves `/checkout-link/` under its own path); a store below
+    WooCommerce 10.0 has no checkout-link route. Prove both before handing the link to a buyer.
+    The link carries no buyer data.
+    """
+    raw_host = shop_domain.strip().lower() if isinstance(shop_domain, str) else ""
+    host = normalize_shop_host(raw_host)
+    # The bare host only: a scheme, path, port or userinfo is refused, not stripped, because a
+    # path may be a subdirectory install whose checkout-link lives under it.
+    if not host or host != raw_host.rstrip(".") or not _WOO_HOST.fullmatch(host):
+        return None
+    pid = product_id.strip() if isinstance(product_id, str) else ""
+    if not _WOO_PRODUCT_ID.fullmatch(pid):
+        return None
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        return None
+    if not 1 <= quantity <= WOO_CHECKOUT_LINK_MAX_QUANTITY:
+        return None
+    cid = click_id.strip() if isinstance(click_id, str) else ""
+    if not _WOO_CLICK_ID.fullmatch(cid):
+        return None
+    query = (
+        f"products={pid}:{quantity}"
+        f"&utm_source={WOO_CHECKOUT_LINK_UTM_SOURCE}"
+        f"&utm_medium={WOO_CHECKOUT_LINK_UTM_MEDIUM}"
+        f"&utm_content={cid}"
+    )
+    return f"https://{host}{WOO_CHECKOUT_LINK_PATH}?{query}"
 
 
 # Query values a redacted cart/checkout URL may keep. Everything else is replaced: a hop in
@@ -567,10 +661,12 @@ def url_hash(url: str) -> str:
 
 def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 3600) -> str:
     now = _now_ts()
+    payload = _with_seller_ctx(payload)
     body = {
         "v": 0,
         "t": "redirect",
         **payload,
+        **({TOKEN_SYNTHETIC_KEY: 1} if is_synthetic_call() else {}),
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
@@ -578,6 +674,23 @@ def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 360
     sig = hmac.new(_signing_secret().encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
     return f"{payload_b64}.{sig_b64}"
+
+
+def _with_seller_ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """ADR-033 P4: a NEW link carries its seller, so `/r` can find it even when the destination is an affiliate
+    tracking host. A ctx that names no seller domain gets the destination's registrable domain (never an
+    affiliate host's); the merchant id and the brand ride in the ctx where the minter knows them (`merchant_id`,
+    `seller_brand`). The payload is returned untouched with SELLER_EXCLUSION and SELLER_LINK_FIELDS both off.
+    Old tokens keep working: `/r` falls back to the merchant id, seller_ref and the destination host."""
+    from services.seller_admission.exclusion_check import TOKEN_SELLER_DOMAIN_KEY, token_seller_ctx
+
+    ctx = payload.get("ctx")
+    if not isinstance(ctx, dict) or ctx.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    extra = token_seller_ctx(destination_url=str(payload.get("dest") or "") or None)
+    if not extra.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    return {**payload, "ctx": {**ctx, TOKEN_SELLER_DOMAIN_KEY: extra[TOKEN_SELLER_DOMAIN_KEY]}}
 
 
 def parse_redirect_token_verified(token: str) -> tuple[Dict[str, Any], bool]:
@@ -728,7 +841,9 @@ def is_domain_allowed_for_market_domains(*, destination_url: str, allowed_domain
 
 
 def _normalize_market_key(market: str) -> str:
-    return str(market or "").strip().upper() or "US"
+    # The serving market's own rule (normalize_market): ASCII-first, so a look-alike ('ſg') no longer keys SG's
+    # allowlist the way upcasing first did; absent still keys US. One rule, one default, not a second copy.
+    return normalize_market(market)
 
 
 async def _fetch_allowed_domains_for_market(cache_market: str) -> List[str]:
@@ -790,14 +905,34 @@ async def get_active_allowed_domains_for_market(*, market: str) -> list[str]:
     return list(await get_allowed_domains_for_market(market=market))
 
 
+#: Why a destination is not allowed for a market the allowlist cannot key: one the market registry does not list.
+ALLOWLIST_MARKET_UNKNOWN_REASON = "allowlist_market_unknown"
+
+
+def allowlist_market_refusal(market: Any) -> Optional[str]:
+    """Why no destination may be allowed for `market`, or None when the allowlist can key it.
+
+    An empty allowlist allows every domain (backward compatible, for a market with no rows yet). That reading is
+    only safe for a market the registry lists: a look-alike ('ſg', kept as sent by _normalize_market_key), a
+    three-letter code or a code no registry entry names keys its OWN empty allowlist, so it allowed every domain
+    (the employee seed preview answered `domain_allowed: true` under 'ſg'). Absent and blank still key US."""
+    from services import market_registry
+
+    key = _normalize_market_key(market)
+    return None if market_registry.market_or_none(key) is not None else ALLOWLIST_MARKET_UNKNOWN_REASON
+
+
 async def _is_domain_allowed(*, market: str, destination_url: str) -> bool:
     """
     Backward compatible:
     - If allowlist is empty for this market, allow everything.
     - If allowlist has at least 1 active entry, enforce it.
+    - A market the registry does not list allows nothing (allowlist_market_refusal); absent reads as US.
     """
     dest_domain = url_domain(destination_url).strip().lower()
     if not dest_domain:
+        return False
+    if allowlist_market_refusal(market) is not None:
         return False
 
     allowed = await get_allowed_domains_for_market(market=market)
@@ -877,8 +1012,23 @@ async def resolve_outbound_link(input: Dict[str, Any], request_base_url: str) ->
     dest_with_utm = apply_utm(dest, utm_template, tokens)
     dest_with_tracking = apply_pvt_params(dest_with_utm, attribution)
 
+    # A rule filed under a market key the registry does not list allows no destination (POST /api/links/resolve
+    # answers matched:false with this reason); a listed market's allowlist is enforced as before.
+    if allowlist_market_refusal(market) is not None:
+        raise ValueError(ALLOWLIST_MARKET_UNKNOWN_REASON)
     if not await _is_domain_allowed(market=market, destination_url=dest_with_tracking):
         raise ValueError("DOMAIN_NOT_ALLOWED")
+
+    # ADR-033 P4 (S6 "the rule-based outbound link resolver"): no link for an excluded seller (POST /api/links/resolve
+    # answers matched:false with this reason). Nothing is read with SELLER_EXCLUSION off; unreadable serves (counted).
+    from services.seller_admission import exclusion_check as _sx
+
+    _seller_merchant = str(context.get("merchantId") or context.get("merchant_id") or "").strip() or None
+    if any(await _sx.excluded_flags(
+        [_sx.SellerRef(domain=dest, brand=brand), _sx.SellerRef(merchant_id=_seller_merchant, brand=brand)],
+        surface="outbound_link_rule",
+    )):
+        raise ValueError("SELLER_EXCLUDED")
 
     token_payload = {
         "market": market,
@@ -936,6 +1086,60 @@ async def resolve_outbound_link(input: Dict[str, Any], request_base_url: str) ->
     )
 
 
+# O-08: a click or impression row that fails to write used to vanish (`except: pass`), so "0 clicks"
+# could not be told from "every write failed". Each failure is now logged through the "pivota"
+# logger (the one prod keeps) as `outbound_click_write_failed`, counted per process here, and on
+# the Prometheus counter outbound_click_write_failed_total. The redirect still answers. The log
+# carries the exception TYPE only: a database error message can echo the row, and the row holds
+# the buyer's IP and user agent.
+_CLICK_WRITE_FAILURES: Dict[str, int] = {}
+
+
+def click_write_failure_counts() -> Dict[str, int]:
+    """Failures since process start, keyed '<table>:<event_type>'."""
+    return dict(_CLICK_WRITE_FAILURES)
+
+
+def note_click_write_failure(table: str, event_type: str, exc: BaseException) -> None:
+    key = f"{table}:{event_type or 'unknown'}"
+    _CLICK_WRITE_FAILURES[key] = _CLICK_WRITE_FAILURES.get(key, 0) + 1
+    try:
+        from observability.reliability_metrics import record_outbound_click_write_failed
+
+        record_outbound_click_write_failed(table=table, event_type=event_type or "unknown")
+    except Exception:  # noqa: BLE001 — accounting must never break the redirect
+        pass
+    try:
+        from utils.logger import logger as operator_logger
+
+        operator_logger.warning(
+            "outbound_click_write_failed table=%s event_type=%s error_type=%s process_total=%d",
+            table, event_type or "unknown", type(exc).__name__, _CLICK_WRITE_FAILURES[key],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _stamped_click_context(ctx: Dict[str, Any], token_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """O-07: the click row's context, stamped when the click is test traffic (services.test_traffic).
+    A real click, or TEST_TRAFFIC_STAMP_ENABLED off: unchanged except that stamp keys a token's ctx
+    carried are dropped."""
+    from services import test_traffic
+
+    test_traffic.strip_caller_markers(ctx)
+    merchant_id = (
+        token_payload.get("merchantId")
+        or token_payload.get("merchant_id")
+        or ctx.get("merchantId")
+        or ctx.get("merchant_id")
+    )
+    reasons = test_traffic.classify_test_traffic(
+        merchant_ids=[merchant_id],
+        synthetic_link=token_is_synthetic(token_payload),
+    )
+    return test_traffic.stamp(ctx, reasons)
+
+
 async def log_outbound_event(*, token_payload: Dict[str, Any], request_meta: Dict[str, Any], event_type: str) -> None:
     """
     Best-effort outbound telemetry.
@@ -962,15 +1166,15 @@ async def log_outbound_event(*, token_payload: Dict[str, Any], request_meta: Dic
         "kind": str(ctx2.get("kind") or "") or None,
         "dest_domain": url_domain(dest) or None,
         "destination_url": dest or None,
-        "context": ctx2 or None,
+        "context": _stamped_click_context(ctx2, token_payload) or None,
         "user_agent": request_meta.get("user_agent"),
         "ip": request_meta.get("ip"),
     }
     try:
         await database.execute(outbound_click_events.insert(), row)
-    except Exception:
-        # Best-effort: never break redirect or callers.
-        pass
+    except Exception as exc:
+        # Best-effort: never break redirect or callers — but never silently (O-08).
+        note_click_write_failure("outbound_click_events", event_type, exc)
     try:
         await record_surface_event(
             token_payload={
@@ -980,7 +1184,8 @@ async def log_outbound_event(*, token_payload: Dict[str, Any], request_meta: Dic
             request_meta=request_meta,
             event_type=event_type,
         )
-    except Exception:
+    except Exception as exc:
+        note_click_write_failure("surface_click_events", event_type, exc)
         return
 
 

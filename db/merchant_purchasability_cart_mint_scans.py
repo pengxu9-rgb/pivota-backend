@@ -3,13 +3,15 @@
 WHY THIS EXISTS (2026-09-28). The sweep's cart-mint lane (jobs/merchant_purchasability_sweep.
 `_cart_mint_lane`) pages every active seed — ~23.8k rows with their `seed_data` — through the
 cart minter. The sweep runs 21 times a day on the 2-vCPU prod primary, where database load
-already caused serving timeouts on 2026-09-26/27. Peng asked for the scan to run at most once a
+already caused serving timeouts on 2026-09-26/27. The owner asked for the scan to run at most once a
 day and for the other runs to read its result. The job is a fresh process every hour, so the
 result has to live in the database; this table is that cache.
 
 One row per ATTEMPT, complete or not, so the job can tell "scanned today" from "tried and
 failed an hour ago" (see the policy in the sweep module). `hosts` is the lane's result as JSON
 TEXT — `[[host, market, seeds], ...]`, a few KB — so the same SQL runs on SQLite and Postgres.
+The sweep's WARM-CLICK lane, computed by the same scan, rides in the same array as TAGGED
+4-element entries `[host, market, seeds, "warm-click"]` (see `_row`), so it needed no DDL.
 Rows are pruned after `RETENTION_DAYS`.
 
 Migrations do not self-apply in prod; `ensure_table()` runs the same CREATE at first use, exactly
@@ -32,6 +34,14 @@ logger = logging.getLogger(__name__)
 
 TABLE = "merchant_purchasability_cart_mint_scans"
 RETENTION_DAYS = 14
+#: The tag on a warm-click lane entry in `hosts`, and on the one entry carrying that lane's seed
+#: count (`["", "", seeds, WARM_CLICK_SEEDS_TAG]`; the table has no column for it). See `_row`.
+WARM_CLICK_TAG = "warm-click"
+WARM_CLICK_SEEDS_TAG = "warm-click-seeds"
+#: The tag on one entry per SWEEP DIAL the scanning run used (`[name, "", value, SWEEP_DIAL_TAG]`), so a
+#: read-only consumer of this row (services/freshness_clock_check.py, on another service) judges with
+#: the JOB's dials and not its own environment's. A reader that predates the tag ignores the entries.
+SWEEP_DIAL_TAG = "sweep-dial"
 
 _DDL_READY = False
 _DDL_LOCK = asyncio.Lock()
@@ -124,6 +134,22 @@ def _row(record: Any) -> Dict[str, Any]:
         (str(h[0]), str(h[1])): int(h[2])
         for h in hosts if isinstance(h, list) and len(h) == 3
     }
+    # THE WARM-CLICK LANE, as tagged 4-element entries. A reader that predates the lane keeps only
+    # 3-element entries, so an older image reads a row written here correctly; a row an older
+    # image wrote simply carries no warm-click entries, and the lane fills at the next scan.
+    row["warm_hosts"] = {
+        (str(h[0]), str(h[1])): int(h[2])
+        for h in hosts if isinstance(h, list) and len(h) == 4 and h[3] == WARM_CLICK_TAG
+    }
+    row["warm_seeds"] = next(
+        (int(h[2]) for h in hosts if isinstance(h, list) and len(h) == 4 and h[3] == WARM_CLICK_SEEDS_TAG), 0
+    )
+    row["dials"] = {
+        str(h[0]): int(h[2])
+        for h in hosts
+        if isinstance(h, list) and len(h) == 4 and h[3] == SWEEP_DIAL_TAG and isinstance(h[2], int)
+        and not isinstance(h[2], bool)
+    }
     return row
 
 
@@ -149,11 +175,23 @@ async def record(
     cart_seeds: int,
     elapsed_ms: int,
     hosts: Dict[Tuple[str, str], int],
+    warm_hosts: Optional[Dict[Tuple[str, str], int]] = None,
+    warm_seeds: int = 0,
+    dials: Optional[Dict[str, int]] = None,
 ) -> None:
-    """Write one scan, then prune rows past retention. RAISES if the insert did not land."""
+    """Write one scan, then prune rows past retention. RAISES if the insert did not land.
+
+    `warm_hosts` (the warm-click lane) is stored next to the cart hosts as tagged entries, and
+    `dials` (the sweep dials the scanning run used) as one `SWEEP_DIAL_TAG` entry each."""
     from db.database import database
 
-    payload = json.dumps(sorted([host, market, int(seeds)] for (host, market), seeds in hosts.items()))
+    payload = json.dumps(
+        sorted([host, market, int(seeds)] for (host, market), seeds in hosts.items())
+        + sorted([host, market, int(seeds), WARM_CLICK_TAG]
+                 for (host, market), seeds in (warm_hosts or {}).items())
+        + ([["", "", int(warm_seeds), WARM_CLICK_SEEDS_TAG]] if warm_hosts or warm_seeds else [])
+        + sorted([str(name), "", int(value), SWEEP_DIAL_TAG] for name, value in (dials or {}).items())
+    )
     landed = await database.fetch_one(_INSERT_SQL, {
         "scan_id": scan_id, "scanned_at": scanned_at, "complete": bool(complete),
         "reason": reason or None, "seeds_scanned": int(seeds_scanned),
@@ -173,4 +211,4 @@ def _reset_for_tests() -> None:
     _DDL_READY = False
 
 
-__all__: List[str] = ["TABLE", "RETENTION_DAYS", "ensure_table", "latest", "record"]
+__all__: List[str] = ["TABLE", "RETENTION_DAYS", "WARM_CLICK_TAG", "WARM_CLICK_SEEDS_TAG", "ensure_table", "latest", "record"]

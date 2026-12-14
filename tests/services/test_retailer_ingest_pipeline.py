@@ -5,6 +5,7 @@ apply, a mislabelled row holds the store, a throttled crawl is retried later (ne
 a capped crawl and a partial apply stop for a human, and an apply re-runs every check first.
 """
 from datetime import datetime, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 
 import json
@@ -18,11 +19,18 @@ from services.retailer_ingest import pipeline
 _REAL_RECORDS_FOR_BRAND = feed.records_for_brand
 
 
+def _shopify_ids(handle):
+    # Keep fixtures stable across hash seeds and in distinct, 13-digit ranges.
+    suffix = int(sha256(handle.encode()).hexdigest()[:12], 16) % 10**12
+    return 10**12 + suffix, 2 * 10**12 + suffix
+
+
 def record(title, ptype, handle, body="<p>A lip colour for soft, velvet lips.</p>", currency="USD"):
+    product_id, variant_id = _shopify_ids(handle)
     return feed.shopify_product_to_record(
-        {"id": abs(hash(handle)) % 10**9, "vendor": "3CE", "title": title, "handle": handle,
+        {"id": product_id, "vendor": "3CE", "title": title, "handle": handle,
          "product_type": ptype, "body_html": body, "images": [{"src": "https://cdn.example/i.jpg"}],
-         "variants": [{"id": abs(hash(handle + "v")) % 10**12, "price": "20.00", "available": True,
+         "variants": [{"id": variant_id, "price": "20.00", "available": True,
                        "sku": handle}]},
         domain="k-touch.us", category_path="beauty", brand_override="3CE", currency=currency,
         source_role="retailer", retailer_name="k-touch.us", emit_native_variants=True,
@@ -206,6 +214,13 @@ def env(monkeypatch):
     return state
 
 
+def run_flags(env):
+    """The latest run's flags, as an assert MESSAGE (be#2641 CI): a stage that was HELD instead of
+    reaching `apply_due` / `done` names the BLOCK rule that held it, instead of a bare status diff."""
+    runs = list(env.ledger.runs.values()) if env.ledger.runs else []
+    return runs[-1].get("flags") if runs else None
+
+
 def job(status="queued", **options):
     return {"id": "rij_1", "domain": "k-touch.us", "brand": "3CE", "status": status, "attempts": 0,
             "max_attempts": 6, "options": {"vendors": ["3CE"], "require_currency": "USD", **options}}
@@ -213,7 +228,7 @@ def job(status="queued", **options):
 
 async def test_a_clean_dry_run_advances_to_apply(env):
     out = await pipeline.run_stage(job(), db=env.db)
-    assert out["status"] == "apply_due" and out["outcome"] == "clean"
+    assert out["status"] == "apply_due" and out["outcome"] == "clean", run_flags(env)
     assert env.ledger.transitions[-1]["status"] == "apply_due"
     assert env.applied == []  # a dry run never writes
 
@@ -314,7 +329,7 @@ async def test_a_row_backend_recall_cannot_see_is_noted_but_never_fails_the_job(
                 for k in values["keys"]]
     env.db.fetch_all = fetch_all
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert (out["status"], out["outcome"]) == ("done", "applied")
+    assert (out["status"], out["outcome"]) == ("done", "applied"), run_flags(env)
     readback = list(env.ledger.runs.values())[-1]["readback"]
     assert readback["problems"] == []
     assert bool(readback["notes"]) is noted
@@ -329,7 +344,7 @@ async def test_a_row_backend_recall_cannot_see_is_noted_but_never_fails_the_job(
 async def test_a_readback_problem_fails_the_job_after_apply(env):
     env.readback_rows = []  # the gate said it landed; the catalog has none of it
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert out["status"] == "failed" and out["outcome"] == "readback_failed"
+    assert out["status"] == "failed" and out["outcome"] == "readback_failed", run_flags(env)
     run = list(env.ledger.runs.values())[-1]
     assert run["readback"]["problems"][0]["problem"] == "not in catalog_products"
 
@@ -345,6 +360,17 @@ async def test_a_record_in_another_currency_stops_the_stage(env):
     env.rows = [TINT + ("<p>Soft velvet lips.</p>", "SGD")]
     out = await pipeline.run_stage(job(), db=env.db)
     assert out["status"] == "failed" and out["outcome"] == "currency_unproven"
+
+
+async def test_a_crawl_presented_in_another_currency_stops_the_stage(env):
+    """ADR-026 4.4 (P0): the store presented the crawl a currency other than its /meta.json one, so the read
+    is held: a terminal outcome naming the presented currency, no apply, no retry."""
+    env.crawl_error = feed.PresentedCurrencyMismatch(
+        "store.example: /products.json was presented in QAR ... but /meta.json proved USD")
+    out = await pipeline.run_stage(job(), db=env.db)
+    assert out["status"] == "failed" and out["outcome"] == "presented_currency_mismatch"
+    assert env.applied == []
+    assert "QAR" in list(env.ledger.runs.values())[-1]["error"]
 
 
 async def test_a_cancel_while_the_crawl_ran_is_not_overwritten(env):
@@ -475,7 +501,7 @@ async def test_a_busy_write_lock_writes_nothing_and_returns_the_job_to_apply_due
     assert await other_apply.fetchval(_TRY)
     before = datetime.now(timezone.utc)
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert out["outcome"] == "write_lock_busy" and out["status"] == "apply_due"
+    assert out["outcome"] == "write_lock_busy" and out["status"] == "apply_due", run_flags(env)
     assert env.locked_during_apply == [] and env.applied == []  # apply_ingest_plan never called
     t = env.ledger.transitions[-1]
     assert t["status"] == "apply_due" and t["expected_status"] == "apply_due" and not t["count_attempt"]
@@ -602,7 +628,7 @@ async def test_a_busy_lock_never_runs_the_block_and_closes_its_session():
 
 async def test_no_time_left_for_the_write_means_no_marker_no_write_and_back_to_apply_due(env):
     out = await pipeline.run_stage(job("apply_due"), db=env.db, time_left_s=pipeline.WRITE_MARGIN_S - 1)
-    assert out["outcome"] == "write_lock_busy" and out["status"] == "apply_due"
+    assert out["outcome"] == "write_lock_busy" and out["status"] == "apply_due", run_flags(env)
     assert "no time left" in out["reason"]
     assert env.ledger.events == [] and env.applied == []          # never marked, never written
     assert env.ledger.lock_server.sessions == []                   # never even waited for the lock
@@ -636,7 +662,7 @@ async def test_a_lock_connection_failure_is_retried_not_failed(env, where):
     else:
         env.ledger.lock_server.try_error = OSError("connection reset")
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert out["outcome"] == "write_lock_unavailable" and out["status"] == "apply_due"
+    assert out["outcome"] == "write_lock_unavailable" and out["status"] == "apply_due", run_flags(env)
     assert ("ConnectionRefusedError" if where == "connect" else "OSError") in out["reason"]
     assert env.ledger.events == [] and env.applied == []
     t = env.ledger.transitions[-1]
@@ -729,7 +755,7 @@ async def test_invalid_options_are_refused_before_any_crawl(env, options):
 
 async def test_a_null_option_is_an_absent_one(env):
     out = await pipeline.run_stage(job(exclude_handles=None, accepted_flags=None), db=env.db)
-    assert out["status"] == "apply_due"
+    assert out["status"] == "apply_due", run_flags(env)
 
 
 async def test_an_exclusion_the_merchant_delisted_can_be_accepted(env):
@@ -787,7 +813,7 @@ def oy(env, monkeypatch):
 
 async def test_a_feed_job_dry_runs_clean_from_the_feed_not_the_storefront(oy):
     out = await pipeline.run_stage(feed_job(), db=oy.db)
-    assert out["status"] == "apply_due" and out["outcome"] == "clean"
+    assert out["status"] == "apply_due" and out["outcome"] == "clean", run_flags(oy)
     run = list(oy.ledger.runs.values())[-1]
     assert run["checks"]["crawl"]["source"] == "affiliate_feed:example_network"
     assert run["checks"]["crawl"]["rows_kept"] == 2 and run["checks"]["crawl"]["sku_links_collapsed"] == 0
@@ -801,6 +827,21 @@ async def test_a_feed_job_applies_one_listing_per_product(oy):
     assert len(plan["pdps"]) == 2
     assert {o["source_ref"] for o in plan["offers"]} == {
         "https://invl.example-network.com/c/GA1", "https://invl.example-network.com/c/GA2"}
+
+
+async def test_a_feed_job_never_vouches_for_its_prices(oy, monkeypatch):
+    """An affiliate feed's prices are as old as the file: its apply never dates them
+    (`apply_ingest_plan(price_read=False)`; catalog_offers.price_checked_at, migration 246)."""
+    from services.catalog_enrichment_agent import apply as apply_mod
+    seen = []
+    fake = apply_mod.apply_ingest_plan
+
+    async def spy(plan, **kw):
+        seen.append(kw.get("price_read"))
+        return await fake(plan, **kw)
+    monkeypatch.setattr(apply_mod, "apply_ingest_plan", spy)
+    out = await pipeline.run_stage(feed_job("apply_due"), db=oy.db)
+    assert out["status"] == "done" and seen == [False]
 
 
 @pytest.mark.parametrize("code", [429, 503])
@@ -884,7 +925,7 @@ async def test_an_olive_young_product_can_be_excluded_by_its_product_id(oy):
 async def test_a_resolved_category_pass_records_each_row_it_left_out_and_why(env):
     env.rows = [TINT, LIPSTICK_NO_TYPE]  # no merchant type and no lip-title evidence: cannot be placed
     out = await pipeline.run_stage(job(only_resolved_category=True), db=env.db)
-    assert out["status"] == "apply_due"
+    assert out["status"] == "apply_due", run_flags(env)
     checks = list(env.ledger.runs.values())[-1]["checks"]
     assert checks["kept"] == 1 and checks["left_out"]["count"] == 1
     assert checks["left_out"]["by_reason"] == {"category_unresolved": 1}
@@ -981,10 +1022,11 @@ async def test_a_brand_official_cohort_applies_with_brand_authority(env, monkeyp
     """The brand's own store: offers carry the brand's merchant identity and brand-official INCI
     authority, not a reseller's -- the same records Lane A (onboard_curated_brands.py) writes."""
     def official(title, ptype, handle, body="<p>Ingredients: Water, Glycerin, Dimethicone</p>"):
+        product_id, variant_id = _shopify_ids(handle)
         return feed.shopify_product_to_record(
-            {"id": abs(hash(handle)) % 10**9, "vendor": "3CE", "title": title, "handle": handle,
+            {"id": product_id, "vendor": "3CE", "title": title, "handle": handle,
              "product_type": ptype, "body_html": body, "images": [{"src": "https://cdn.example/i.jpg"}],
-             "variants": [{"id": abs(hash(handle + "v")) % 10**12, "price": "20.00", "available": True,
+             "variants": [{"id": variant_id, "price": "20.00", "available": True,
                            "sku": handle}]},
             domain="k-touch.us", category_path="beauty", brand_override="3CE", currency="USD",
             source_role="brand_official", emit_native_variants=True)
@@ -1030,7 +1072,7 @@ async def test_a_brand_store_named_for_the_brand_needs_no_approval(env):
     j = job(source_role="brand_official")
     j["domain"] = "3ce.com"
     out = await pipeline.run_stage(j, db=env.db)
-    assert out["status"] == "apply_due"
+    assert out["status"] == "apply_due", run_flags(env)
 
 
 async def test_a_known_retailer_can_never_be_a_brand_official_store(env):
@@ -1055,10 +1097,11 @@ async def test_naming_the_store_as_the_brand_cannot_write_another_brands_rows(en
     """Review round 2: brand="K-Touch" owns k-touch.us, but the records' brand is their vendor (3CE),
     whose canonical keys they would overwrite. Every written brand must own the host."""
     def official(title, ptype, handle):
+        product_id, variant_id = _shopify_ids(handle)
         return feed.shopify_product_to_record(
-            {"id": abs(hash(handle)) % 10**9, "vendor": "3CE", "title": title, "handle": handle,
+            {"id": product_id, "vendor": "3CE", "title": title, "handle": handle,
              "product_type": ptype, "body_html": "<p>x</p>", "images": [{"src": "https://cdn.example/i.jpg"}],
-             "variants": [{"id": abs(hash(handle + "v")) % 10**12, "price": "20.00", "available": True, "sku": handle}]},
+             "variants": [{"id": variant_id, "price": "20.00", "available": True, "sku": handle}]},
             domain="k-touch.us", category_path="beauty", brand_override="K-Touch", currency="USD",
             source_role="brand_official", emit_native_variants=True)
 
@@ -1099,7 +1142,7 @@ async def test_a_multi_brand_cohort_crawls_once_and_keeps_every_vendor_as_its_br
             scanned_products=2, pages=1)
     monkeypatch.setattr(feed, "records_for_brand", fetch)
     opts = {"multi_brand": True, "vendors": ["3CE", "rom&nd"], "brands": {"3CE": "3CE", "rom&nd": "rom&nd"}}
-    assert (await pipeline.run_stage({**job(**opts), "brand": "k-touch.us (2 brands)"}, db=env.db))["status"] == "apply_due"
+    assert (await pipeline.run_stage({**job(**opts), "brand": "k-touch.us (2 brands)"}, db=env.db))["status"] == "apply_due", run_flags(env)
     out = await pipeline.run_stage({**job("apply_due", **opts), "brand": "k-touch.us (2 brands)"}, db=env.db)
     assert out["status"] == "done", env.ledger.runs
     assert seen[0]["brand"] is None and sorted(seen[0]["only_vendors"]) == ["3ce", "rom&nd"]
@@ -1144,9 +1187,19 @@ async def test_multi_brand_writes_each_vendors_canonical_spelling(env, monkeypat
 
     async def locale(domain, **kw):
         return {"currency": "USD"}
+    # The real records_for_brand runs GTIN recovery for variants with no barcode, which fetched
+    # each product's .js page (and robots.txt) from the store's real host. Scripted as "no GTIN
+    # on the page", and recorded.
+    gtin_fetches = []
+
+    async def fetch_missing_gtins(product, *, domain, client, deadline=None, hosts=None):
+        gtin_fetches.append((domain, product.get("handle")))
+        return {}, 0
+
     monkeypatch.setattr(feed, "fetch_shopify_products", fetch_products)
     monkeypatch.setattr(feed, "fetch_shopify_shop_locale", locale)
     monkeypatch.setattr(feed, "records_for_brand", _REAL_RECORDS_FOR_BRAND)
+    monkeypatch.setattr(feed, "_fetch_missing_variant_gtins", fetch_missing_gtins)
     opts = dict(multi_brand=True, max_pdp_inci_fetches=0, vendors=["Dr. Jart+", "3CE"],
                 brands={"Dr. Jart+": "Dr.Jart+", "3CE": "3ce"})
     first = await pipeline.run_stage({**job(**opts), "brand": "store (2 brands)"}, db=env.db)
@@ -1155,6 +1208,8 @@ async def test_multi_brand_writes_each_vendors_canonical_spelling(env, monkeypat
     assert out["status"] == "done", env.ledger.runs
     # Both vendors are outside spelling families, so the operator mappings reach the crawl.
     assert sorted(p["brand"] for p in env.applied[-1]["pdps"]) == ["3ce", "Dr.Jart+"]
+    # Each crawl (dry run, then apply) tried GTIN recovery once per barcode-less product.
+    assert sorted(gtin_fetches) == sorted([("k-touch.us", "ampoule"), ("k-touch.us", "cicapair")] * 2)
 
 
 @pytest.mark.parametrize("options", [
@@ -1250,7 +1305,7 @@ async def test_a_row_the_index_refused_on_content_is_noted_and_the_store_still_a
     env.rows = [TINT, ("3CE - Velvet Lip Tint Rose 4g", "LIP TINT", "velvet-lip-tint-rose")]
     env.db.fetch_all = _rows([None, blocker])
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert (out["status"], out["outcome"]) == ("done", "applied")
+    assert (out["status"], out["outcome"]) == ("done", "applied"), run_flags(env)
     run = list(env.ledger.runs.values())[-1]
     assert run["readback"]["problems"] == []
     [note] = run["readback"]["notes"]
@@ -1267,7 +1322,7 @@ async def test_any_other_reason_a_row_is_not_served_still_fails_the_store(env, b
                  "offers_in_currency": 1, "offers_in_market": 1} for k in values["keys"]]
     env.db.fetch_all = fetch_all
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert (out["status"], out["outcome"]) == ("failed", "readback_failed")
+    assert (out["status"], out["outcome"]) == ("failed", "readback_failed"), run_flags(env)
     problem = list(env.ledger.runs.values())[-1]["readback"]["problems"][0]["problem"]
     assert problem.startswith("not serving-eligible")
 
@@ -1288,7 +1343,7 @@ async def test_a_content_refusal_that_may_mask_a_lost_write_still_fails(env, evi
     env.rows = [TINT, ("3CE - Velvet Lip Tint Rose 4g", "LIP TINT", "velvet-lip-tint-rose")]  # both carry an image
     env.db.fetch_all = _rows([None, "low_quality"], **evidence)
     out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert (out["status"], out["outcome"]) == ("failed", "readback_failed")
+    assert (out["status"], out["outcome"]) == ("failed", "readback_failed"), run_flags(env)
 
 
 async def test_a_product_the_store_publishes_without_an_image_is_still_only_a_note(env):
@@ -1304,7 +1359,7 @@ async def test_a_product_the_store_publishes_without_an_image_is_still_only_a_no
     import unittest.mock as um
     with um.patch.object(cbf, "shopify_product_to_record", side_effect=without_image):
         out = await pipeline.run_stage(job("apply_due"), db=env.db)
-    assert (out["status"], out["outcome"]) == ("done", "applied")
+    assert (out["status"], out["outcome"]) == ("done", "applied"), run_flags(env)
 
 
 
@@ -1329,16 +1384,17 @@ async def test_the_readback_reads_each_products_own_row_not_the_shared_index_fla
     assert set(seen["values"]["resolved_scopes"]) == set(_RESOLVED_PDP_SCOPES)
 
 
-# ------------------------------------------------------------------ refile_to_sets (Peng 2026-09-25)
+# ------------------------------------------------------------------ refile_to_sets (the owner 2026-09-25)
 # A bundle of different products on a single-product shelf is RE-FILED to the gift-set shelf, not
 # excluded: shoppers look for gift sets, and the harm was the shelf.
 
 def product(title, ptype, handle, price="20.00"):
+    product_id, variant_id = _shopify_ids(handle)
     return feed.shopify_product_to_record(
-        {"id": abs(hash(handle)) % 10**9, "vendor": "3CE", "title": title, "handle": handle,
+        {"id": product_id, "vendor": "3CE", "title": title, "handle": handle,
          "product_type": ptype, "body_html": "<p>A hydrating cream for the face.</p>",
          "images": [{"src": "https://cdn.example/i.jpg"}],
-         "variants": [{"id": abs(hash(handle + "v")) % 10**12, "price": price, "available": True, "sku": handle}]},
+         "variants": [{"id": variant_id, "price": price, "available": True, "sku": handle}]},
         domain="k-touch.us", category_path="beauty", brand_override="3CE", currency="USD",
         source_role="retailer", retailer_name="k-touch.us", emit_native_variants=True,
     )
@@ -1595,3 +1651,71 @@ def test_family_without_options_brands_writes_canonical(host, vendor, canonical)
         domain=host, category_path="beauty/skincare", currency="USD", source_role="retailer", retailer_name=host,
     )
     assert row["pdp"]["brand"] == canonical
+
+
+# --- options.hold_after_dry_run (2026-11-24): a person reads the dry run before any write -------------------
+
+def _block_keys(env):
+    return sorted(f["key"] for f in list(env.ledger.runs.values())[-1]["flags"] if f["severity"] == "block")
+
+
+async def test_hold_after_dry_run_holds_a_clean_dry_run_through_the_ordinary_held_path(env):
+    out = await pipeline.run_stage(job(hold_after_dry_run=True), db=env.db)
+    # outcome "held" is what the drain's summary line carries: the held alert filter matches it
+    assert out == {"job_id": "rij_1", "stage": "dry_run", "outcome": "held", "status": "held"}, run_flags(env)
+    run = list(env.ledger.runs.values())[-1]
+    assert run["outcome"] == "held" and _block_keys(env) == [pipeline.REVIEW_REQUESTED]
+    [flag] = [f for f in run["flags"] if f["key"] == pipeline.REVIEW_REQUESTED]
+    assert flag["acceptable"] is True and flag["rule"] == pipeline.REVIEW_REQUESTED
+    t = env.ledger.transitions[-1]
+    assert t["status"] == "held" and "review_requested" in t["reason"]
+    assert env.applied == []
+
+
+async def test_an_approval_that_accepts_review_requested_lets_the_apply_pass(env):
+    out = await pipeline.run_stage(job("apply_due", hold_after_dry_run=True,
+                                       accepted_flags=[pipeline.REVIEW_REQUESTED]), db=env.db)
+    assert out["status"] == "done" and out["outcome"] == "applied", run_flags(env)
+    assert len(env.applied) == 1
+
+
+async def test_an_approval_that_does_not_accept_review_requested_is_held_again_at_apply(env):
+    # approve() without accepted_flags still moves held -> apply_due; the apply re-runs _check and holds
+    out = await pipeline.run_stage(job("apply_due", hold_after_dry_run=True), db=env.db)
+    assert out["status"] == "held" and env.applied == []
+    assert _block_keys(env) == [pipeline.REVIEW_REQUESTED]
+    # accepting some OTHER key does not release it either
+    out = await pipeline.run_stage(job("apply_due", hold_after_dry_run=True, accepted_flags=["something_else"]),
+                                   db=env.db)
+    assert out["status"] == "held" and env.applied == []
+
+
+async def test_a_flagged_dry_run_with_the_option_is_held_with_both_flags(env):
+    env.rows = [TINT, TONE_UP]
+    await pipeline.run_stage(job(), db=env.db)
+    row_keys = _block_keys(env)
+    assert row_keys and pipeline.REVIEW_REQUESTED not in row_keys
+    out = await pipeline.run_stage(job(hold_after_dry_run=True), db=env.db)
+    assert out["status"] == "held"
+    assert _block_keys(env) == sorted(row_keys + [pipeline.REVIEW_REQUESTED])
+    # accepting only review_requested leaves the row flag holding the apply
+    out = await pipeline.run_stage(job("apply_due", hold_after_dry_run=True,
+                                       accepted_flags=[pipeline.REVIEW_REQUESTED]), db=env.db)
+    assert out["status"] == "held" and env.applied == []
+    out = await pipeline.run_stage(job("apply_due", hold_after_dry_run=True,
+                                       accepted_flags=[pipeline.REVIEW_REQUESTED, *row_keys]), db=env.db)
+    assert out["status"] == "done"
+
+
+@pytest.mark.parametrize("rows", [["TINT"], ["TINT", "TONE_UP"]])
+async def test_without_the_option_nothing_changes(env, rows):
+    env.rows = [globals()[r] for r in rows]
+
+    async def outcome(**opts):
+        env.ledger.runs.clear(); env.ledger.transitions.clear()
+        out = await pipeline.run_stage(job(**opts), db=env.db)
+        run = list(env.ledger.runs.values())[-1]
+        return out, json.dumps(run["flags"], sort_keys=True, default=str), env.ledger.transitions[-1]["status"]
+    absent = await outcome()
+    assert await outcome(hold_after_dry_run=False) == absent
+    assert pipeline.REVIEW_REQUESTED not in absent[1]

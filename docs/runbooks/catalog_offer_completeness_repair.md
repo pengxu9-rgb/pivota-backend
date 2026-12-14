@@ -5,10 +5,26 @@ price/cart proof, enable checkout, lift a withdrawal, or promote readiness.
 
 ## Targets and review
 
-All commands default to staging and dry-run. Production requires explicit
-`--environment production`, `PIVOTA_ENV=production`, and the current runtime
-catalog database at `10.25.0.2/pivota_08220842_Zsqlgz`. Staging is pinned to
-`10.122.0.3/pivota`. DSN target overrides and server identity mismatches are refused.
+All commands default to staging and dry-run. The target database is named by the
+job env, never on the command line or in this repo (it is public):
+`EXPECTED_DB_PRIVATE_HOST` (the Cloud SQL private IP, in normalized text) and
+`EXPECTED_DB_NAME`. Either unset or malformed refuses; the `DATABASE_URL` host and
+database must equal them, and so must the server's own `inet_server_addr()` and
+`current_database()` once connected. Production also requires explicit
+`--environment production` and `PIVOTA_ENV=production`; its target is
+`<prod-sql-private-ip>` / `<prod-db-name>`, staging's is `<staging-sql-private-ip>` /
+`pivota` (values: infra/gcp/README.md, Private addresses). DSN target overrides and
+server identity mismatches are refused.
+
+Run each command as a one-off job that mounts the target by secret NAME, so no value
+is typed or logged (the `EXPECTED_DB_PRIVATE_HOST` / `EXPECTED_DB_NAME` secrets exist
+in each project; see infra/gcp/README.md):
+
+```sh
+ENV_VARS=PIVOTA_ENV=production,DB_STATEMENT_TIMEOUT_SECONDS=30,DB_COMMAND_TIMEOUT_SECONDS=600 \
+SECRETS=DATABASE_URL=DATABASE_URL:latest,EXPECTED_DB_PRIVATE_HOST=EXPECTED_DB_PRIVATE_HOST:latest,EXPECTED_DB_NAME=EXPECTED_DB_NAME:latest \
+  scripts/ops/run_oneoff_job.sh scripts/repair_missing_variant_offers.py --environment production --manifest
+```
 
 Run the desired command without `--apply`, review its complete manifest, and
 record `plan_sha256`. Apply only after independent adversarial review and green

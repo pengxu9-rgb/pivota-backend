@@ -13,7 +13,7 @@ which satisfied every `require_admin` / `ADMIN_ROLES` check in the codebase.
 `main._guard_legacy_inmemory_auth_routes()` fails startup if they come back.
 """
 
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Any, Dict, Optional
@@ -33,6 +33,9 @@ from utils.auth import (
     get_current_user as shared_get_current_user,
     verify_password as verify_bcrypt_password,
 )
+from services.signin_attempt_limit import proven
+from services.signin_guard import sign_in_guarded
+from utils.password_check import bcrypt_check
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 security = HTTPBearer()
@@ -194,8 +197,17 @@ def require_employee(current_user: dict = Depends(verify_jwt_token)):
     return current_user
 
 @router.post("/signin")
-async def signin(login_data: UserLogin):
+async def signin_limited(login_data: UserLogin, request: Request):
+    """Legacy signin, behind the shared attempt limit. See signin()."""
+    return await sign_in_guarded(
+        request, account=normalize_email(login_data.email), password=login_data.password,
+        sign_in=lambda attempt: signin(login_data, attempt))
+
+
+async def signin(login_data: UserLogin, attempt=None):
     """
+    The sign-in itself, uncounted: signin_limited is the route.
+
     Legacy signin endpoint kept for backward compatibility with older frontends.
 
     Supports:
@@ -292,14 +304,24 @@ async def signin(login_data: UserLogin):
             except Exception:
                 user_row = None
 
-        if user_row and user_row.get("password_hash") and verify_bcrypt_password(
-            login_data.password,
-            user_row["password_hash"],
-        ):
+        # One bcrypt for every address, real or not.
+        if await bcrypt_check(
+            login_data.password, (user_row or {}).get("password_hash"), verify_bcrypt_password
+        ) and user_row:
+            proven(attempt)
             if user_row.get("active") is False:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Account has been deactivated",
+                )
+
+            if str(user_row.get("role") or "").strip().lower() == "agent":
+                # This lane mints no agent_id claim, and a claim-less agent token is
+                # no agent anywhere: the developer portal signs in through
+                # /agent/account/login, which links the agent and carries the claim.
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Agent accounts sign in at POST /agent/account/login",
                 )
 
             merchant_id = user_row.get("merchant_id")
@@ -391,14 +413,22 @@ async def signin(login_data: UserLogin):
                         }
                     )
                     agent_api_key = api_key
+                    token_payload["agent_id"] = normalized_email
                     print(f"✅ Auto-created agent record for {normalized_email}")
                 else:
                     # Return existing API key
                     agent_api_key = existing_agent["api_key"]
+                    token_payload["agent_id"] = str(existing_agent["agent_id"])
             except Exception as e:
                 # Don't fail login if agent creation fails
                 print(f"⚠️ Could not create agent record: {e}")
         
+        if acct["role"] == "agent" and not token_payload.get("agent_id"):
+            # Never a claim-less agent token (it names no agent).
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Demo agent record unavailable",
+            )
         token = jwt.encode(token_payload, require_jwt_secret(), algorithm=JWT_ALGORITHM)
         
         user_data = {

@@ -3,7 +3,7 @@ Configuration settings for Pivota Infrastructure
 """
 import logging
 import os
-from typing import Optional
+from typing import Mapping, Optional
 from urllib.parse import urlparse
 from pydantic_settings import BaseSettings
 
@@ -47,12 +47,15 @@ def _is_legacy_public_api_host(value: str) -> bool:
     return host in LEGACY_PUBLIC_API_HOSTS
 
 
-def resolve_public_api_base_url() -> str:
+def resolve_public_api_base_url(env: Optional[Mapping[str, str]] = None) -> str:
+    """``env`` defaults to os.environ (every caller); the sandbox guard passes its own mapping so it
+    checks the exact URL this returns there (SF2)."""
+    source = os.environ if env is None else env
     for candidate in (
-        os.getenv("PUBLIC_API_BASE_URL"),
-        os.getenv("PUBLIC_BASE_URL"),
-        os.getenv("APP_URL"),
-        os.getenv("BASE_URL"),
+        source.get("PUBLIC_API_BASE_URL"),
+        source.get("PUBLIC_BASE_URL"),
+        source.get("APP_URL"),
+        source.get("BASE_URL"),
         DEFAULT_PUBLIC_API_BASE_URL,
     ):
         normalized = _normalize_public_url(candidate)
@@ -63,6 +66,20 @@ def resolve_public_api_base_url() -> str:
         ):
             return normalized
     return DEFAULT_PUBLIC_API_BASE_URL
+
+def _deal_flag(name: str) -> bool:
+    """A deal-lane flag (ADR-027): on only for "true", any case. Everything else, garbage included, is off."""
+    return (os.getenv(name) or "").strip().lower() == "true"
+
+
+def _deal_int(name: str, *, default: int, low: int, high: int) -> int:
+    """A deal-lane limit: `default` unless the env holds an integer within [low, high]."""
+    try:
+        value = int((os.getenv(name) or "").strip())
+    except ValueError:
+        return default
+    return value if low <= value <= high else default
+
 
 class Settings(BaseSettings):
     """Application settings"""
@@ -566,10 +583,112 @@ class Settings(BaseSettings):
     outbound_warm_handoff_rollout_pct: int = int(
         os.getenv("OUTBOUND_WARM_HANDOFF_ROLLOUT_PCT", "0") or "0"
     )
+    # FACT-DRIVEN ELIGIBILITY (default OFF). When on, a host OUTSIDE the brand allowlist is also
+    # warm-eligible if its token was minted with `warm_fact: human_handoff`: offers.resolve asked
+    # db.merchant_purchasability.human_handoff_allowed for that cold link's host and the buyer's
+    # market and got a fresh yes. The stamp is written only while this flag is on and rides inside
+    # the HMAC, so turning it on cannot falsify a `cart_prefilled: false` already sent, and turning
+    # it off only narrows. See services/outbound_warm_handoff.WARM_FACT_KEY.
+    outbound_warm_handoff_fact_eligible: bool = (
+        os.getenv("OUTBOUND_WARM_HANDOFF_FACT_ELIGIBLE", "false").strip().lower() == "true"
+    )
     # Hard ceiling on the gateway resolve call — a shopper is waiting on the 302.
     outbound_warm_handoff_timeout_seconds: float = float(
         os.getenv("OUTBOUND_WARM_HANDOFF_TIMEOUT_SECONDS", "2.5") or "2.5"
     )
+
+    # ---- Deal lane (docs/adr/ADR-027-best-effective-price-from-checkout-verified-deals.md) ----
+    # Checkout-verified deals: storage in db/deal_lane.py. Every flag is DEFAULT OFF and each stops its
+    # own part alone. Nothing reads them yet. These are properties, not fields, so BaseSettings never
+    # parses them: a value it would reject would otherwise fail Settings() at import and take down web
+    # and every job. Only "true" (any case) turns a flag on; anything else is off. A limit that is not
+    # an integer, or is outside its bounds, falls back to its default. Each is read from the env on
+    # every access and has no setter: tests change one with monkeypatch.setenv, not setattr.
+    # D7 kill switches. A stop row for a market acts as if the first three were off there.
+    @property
+    def deal_lane_emit_enabled(self) -> bool:
+        return _deal_flag("DEAL_LANE_EMIT_ENABLED")
+
+    @property
+    def deal_lane_ranking_enabled(self) -> bool:
+        return _deal_flag("DEAL_LANE_RANKING_ENABLED")
+
+    # `/r` appends `discount=` (or, on the network lane, switches to the coded link).
+    @property
+    def deal_lane_discount_param_enabled(self) -> bool:
+        return _deal_flag("DEAL_LANE_DISCOUNT_PARAM_ENABLED")
+
+    @property
+    def deal_verify_job_enabled(self) -> bool:
+        return _deal_flag("DEAL_VERIFY_JOB_ENABLED")
+
+    # D3 testing scope. Non-connected stores with no program relationship: off until Q2's separate
+    # approval. Joined programs' feed codes: off until Q13's permission rows exist (Phase 2).
+    @property
+    def deal_verify_nonconnected_enabled(self) -> bool:
+        return _deal_flag("DEAL_VERIFY_NONCONNECTED_ENABLED")
+
+    @property
+    def deal_verify_program_enabled(self) -> bool:
+        return _deal_flag("DEAL_VERIFY_PROGRAM_ENABLED")
+
+    # D3 hard limits: reference carts per host per UTC day (counted in deal_verify_host_daily_carts),
+    # and the life of a verification, whose 24h is a ceiling, never a promise.
+    @property
+    def deal_verify_max_carts_per_host_per_day(self) -> int:
+        return _deal_int("DEAL_VERIFY_MAX_CARTS_PER_HOST_PER_DAY", default=20, low=1, high=100)
+
+    @property
+    def deal_verify_ttl_hours(self) -> int:
+        return _deal_int("DEAL_VERIFY_TTL_HOURS", default=24, low=1, high=24)
+
+    # The crawled-code verifier (services/deal_code_verifier.py), a step at the end of each refresh run: at most this
+    # many reference carts per run, over all hosts (one per host per run).
+    @property
+    def deal_verify_max_carts_per_run(self) -> int:
+        return _deal_int("DEAL_VERIFY_MAX_CARTS_PER_RUN", default=10, low=1, high=200)
+
+    # The gateway's internal verify route (gw#2552) and its X-Internal-Key. A key shorter than the route's own minimum
+    # (43 characters) keeps the verifier off, as the route keeps itself dark with one. NO default URL: unset (or not
+    # https) keeps the verifier off, so a staging job can never send its key to the prod gateway (review P3-9).
+    # Prod: https://gateway.pivota.cc/internal/ucp/discount-code/verify.
+    @property
+    def deal_verify_route_url(self) -> str:
+        return (os.getenv("DEAL_VERIFY_ROUTE_URL") or "").strip()
+
+    @property
+    def deal_verify_internal_key(self) -> str:
+        return (os.getenv("DEAL_VERIFY_INTERNAL_KEY") or "").strip()
+
+    # Shadow capture of merchant-published codes from store pages the refresh already downloads
+    # (services/deal_code_capture.py): counts and logs, writes nothing. Set on the refresh job only.
+    @property
+    def deal_code_capture_shadow(self) -> bool:
+        return _deal_flag("DEAL_CODE_CAPTURE_SHADOW")
+
+    # Record what the shadow capture finds in observed_store_offers (services/deal_code_capture_writer.py), as
+    # unverified merchant_published rows. Only acts while DEAL_CODE_CAPTURE_SHADOW is on too (capture runs only
+    # then). Writing is storage, not testing: nothing is verified or served from it.
+    @property
+    def deal_code_capture_write(self) -> bool:
+        return _deal_flag("DEAL_CODE_CAPTURE_WRITE")
+
+    # ---- Affiliate sub-ID on the `/r` click-out (ADR-025 D2; services/affiliate_subid.py) ----
+    # `/r` writes our click id into the affiliate network's sub-ID parameter on a
+    # destination whose host is a mapped network, so a network commission report can be joined back
+    # to the click. DEFAULT OFF: off, `/r` is byte-identical to before. Read from the env on every
+    # access (a property, like the deal-lane flags): tests use monkeypatch.setenv, not setattr.
+    @property
+    def affiliate_subid_click_id_enabled(self) -> bool:
+        return _deal_flag("AFFILIATE_SUBID_CLICK_ID_ENABLED")
+
+    # Optional JSON object {"<host suffix>": "<param name>" | {"param": ..., "form": "hex"|"clk"} | null}
+    # merged over the code's map, so ops can add (or, with null, remove) a network without a deploy.
+    # Parsed and validated in services/affiliate_subid.subid_param_map; anything malformed, or a
+    # parameter that carries the destination or an id (SUBID_PARAM_DENYLIST), is ignored, never raised.
+    @property
+    def affiliate_subid_params_json(self) -> str:
+        return os.getenv("AFFILIATE_SUBID_PARAMS_JSON") or ""
 
     # ---- Capability-based checkout gate (Fix Plan A, option (ii)) ----
     # Lets a protocol-capable merchant (a row in pcs_merchant_capabilities) create an

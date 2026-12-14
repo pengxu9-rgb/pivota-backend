@@ -40,7 +40,7 @@ from sqlalchemy import (
     UniqueConstraint, and_, func, or_,
     select as sa_select,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID, insert as pg_insert
 from sqlalchemy.sql import expression
 
 from db._ddl_guard import apply_ddl_statements
@@ -108,6 +108,7 @@ FINDING_FIRST_PARTY_INDEXING_GAP = "first_party_pdp_indexing_gap"
 FINDING_NO_KOL_ENDORSEMENTS = "no_kol_endorsements_detected"
 FINDING_CORPORATE_OWNERSHIP_KNOWN = "corporate_ownership_known"
 FINDING_BASELINE_REFERENCE_AVAILABLE = "baseline_reference_available"
+FINDING_CONSUMER_RECOMMENDATION_REVIEW = "consumer_recommendation_review"
 
 # Free-form finding types are accepted; the taxonomy above documents
 # the ones with synthesis-layer handlers. Other types still insert
@@ -376,7 +377,7 @@ evidence_items = Table(
     # paired with partial unique index for ON CONFLICT DO NOTHING.
     Column("idempotency_key", Text, nullable=True),
     Column("expires_at", DateTime(timezone=True), nullable=True),
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index("idx_evidence_items_audit_run", "audit_run_id", "created_at"),
     Index("idx_evidence_items_type", "evidence_type", "audit_run_id"),
     extend_existing=True,
@@ -395,12 +396,12 @@ execution_routes = Table(
     Column("claimed_at", DateTime(timezone=True), nullable=True),
     Column("profile_fingerprint", Text, nullable=True),
     Column("last_audit_run_id", UUID(as_uuid=False), nullable=True),
-    Column("first_detected_at", DateTime(timezone=True), nullable=False),
+    Column("first_detected_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("last_verified_at", DateTime(timezone=True), nullable=True),
     Column("expires_at", DateTime(timezone=True), nullable=True),
     Column("is_active", Boolean, nullable=False, server_default="true"),
-    Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     UniqueConstraint(
         "normalized_domain", "route_kind", "endpoint_normalized",
         name="uq_execution_routes_domain_kind_endpoint",
@@ -423,7 +424,7 @@ readiness_findings = Table(
     Column("confidence", Integer, nullable=True),
     Column("short_summary", Text, nullable=True),
     Column("idempotency_key", Text, nullable=True),  # P5.8.1
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index("idx_findings_audit_run", "audit_run_id", "created_at"),
     Index("idx_findings_type", "finding_type", "audit_run_id"),
     extend_existing=True,
@@ -449,7 +450,7 @@ action_plan_items = Table(
     Column("depends_on", ARRAY(UUID(as_uuid=False)), nullable=True),
     Column("materialized_task_id", UUID(as_uuid=False), nullable=True),
     Column("idempotency_key", Text, nullable=True),  # P5.8.1
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Index(
         "idx_actions_audit_run",
         "audit_run_id", "severity", "created_at",
@@ -471,7 +472,7 @@ verification_runs = Table(
     Column("evidence_jsonb", JSONB, nullable=True),
     Column("error_message", Text, nullable=True),
     Column("last_checked_at", DateTime(timezone=True), nullable=True),
-    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("completed_at", DateTime(timezone=True), nullable=True),
     # P5.1: durable work-queue columns. See db/migrations/
     # 087_verification_runs_durability.sql for column commentary.
@@ -495,7 +496,7 @@ report_projections = Table(
     Column("audience", Text, nullable=False),
     Column("payload_jsonb", JSONB, nullable=False),
     Column("builder_version", Text, nullable=False),
-    Column("built_at", DateTime(timezone=True), nullable=False),
+    Column("built_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     UniqueConstraint(
         "audit_run_id", "audience",
         name="uq_report_projections_audit_audience",
@@ -545,7 +546,7 @@ citation_observations = Table(
         "is_primary_destination", Boolean, nullable=False,
         server_default=expression.false(),
     ),
-    Column("observed_at", DateTime(timezone=True), nullable=False),
+    Column("observed_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("idempotency_key", Text, nullable=False),
     extend_existing=True,
 )
@@ -1916,7 +1917,10 @@ async def list_findings_for_run(
     try:
         rows = await database.fetch_all(
             readiness_findings.select()
-            .where(readiness_findings.c.audit_run_id == audit_run_id)
+            .where(
+                readiness_findings.c.audit_run_id == audit_run_id,
+                readiness_findings.c.finding_type != FINDING_CONSUMER_RECOMMENDATION_REVIEW,
+            )
             .order_by(readiness_findings.c.created_at)
         )
     except Exception as exc:  # noqa: BLE001
@@ -1926,6 +1930,42 @@ async def list_findings_for_run(
         )
         return []
     return [dict(r) for r in (rows or [])]
+
+
+async def list_review_findings(*, audit_run_id: str, merchant_id: str) -> List[Dict[str, Any]]:
+    """Read run-scoped staff reviews without exposing other findings."""
+    await ensure_audit_evidence_tables()
+    findings = readiness_findings
+    rows = await database.fetch_all(findings.select().where(
+        findings.c.audit_run_id == audit_run_id,
+        findings.c.merchant_id == merchant_id,
+        findings.c.finding_type == FINDING_CONSUMER_RECOMMENDATION_REVIEW,
+    ))
+    return [dict(row) for row in rows]
+
+
+async def upsert_review_finding(*, audit_run_id: str, merchant_id: str,
+                                product_key: str, observation_id: str, payload: Dict[str, Any]) -> str:
+    """Allow staff corrections without rewriting the underlying audit or duplicating a review."""
+    await ensure_audit_evidence_tables()
+    findings = readiness_findings
+    finding_type = FINDING_CONSUMER_RECOMMENDATION_REVIEW
+    statement = pg_insert(findings).values(
+        finding_id=str(uuid.uuid4()), audit_run_id=audit_run_id, merchant_id=merchant_id,
+        product_key=product_key, finding_type=finding_type, severity="low",
+        payload_jsonb=_json_safe(payload), created_at=_now_utc(), idempotency_key=f"{finding_type}:{observation_id}",
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[findings.c.audit_run_id, findings.c.idempotency_key],
+        index_where=findings.c.idempotency_key.isnot(None),
+        set_={"payload_jsonb": statement.excluded.payload_jsonb},
+        where=(findings.c.merchant_id == merchant_id) & (findings.c.finding_type == finding_type)
+              & (findings.c.product_key == product_key),
+    ).returning(findings.c.finding_id)
+    row = await database.fetch_one(statement)
+    if row is None:
+        raise ValueError("Existing review identity conflicts with the audit observation.")
+    return str(row["finding_id"])
 
 
 async def list_actions_for_run(

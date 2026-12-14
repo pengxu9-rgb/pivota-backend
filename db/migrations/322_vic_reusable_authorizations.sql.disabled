@@ -1,0 +1,79 @@
+-- HAND-APPLIED ONLY. Outside the boot runner, subject to separate approval.
+-- No funding credentials here. References are private, opaque vault aliases.
+-- Rollback down/322_vic_reusable_authorizations_down.sql refuses nonempty ledgers.
+-- schema-guard-exempt: new tables only.
+
+-- @part 1-ledgers transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.vic_authorizations (
+    authorization_id VARCHAR(36) PRIMARY KEY NOT NULL,
+    agent_id VARCHAR(128) NOT NULL,
+    owner_hash VARCHAR(64) NOT NULL CHECK (length(owner_hash) = 64),
+    card_ref VARCHAR(64) NOT NULL CHECK (length(card_ref) = 64),
+    consent_digest VARCHAR(64) NOT NULL UNIQUE CHECK (length(consent_digest) = 64),
+    merchant VARCHAR(253) NOT NULL,
+    currency VARCHAR(3) NOT NULL CHECK (currency = 'USD'),
+    limit_minor BIGINT NOT NULL CHECK (limit_minor BETWEEN 1 AND 9007199254740991),
+    issued_minor BIGINT NOT NULL DEFAULT 0 CHECK (issued_minor >= 0),
+    reserved_minor BIGINT NOT NULL CHECK (reserved_minor >= 0),
+    expires_at BIGINT NOT NULL,
+    state VARCHAR(16) NOT NULL CHECK (state IN ('pending','active','declined','revoking','revoked')),
+    authorization_ref VARCHAR(38) UNIQUE,
+    created_at BIGINT NOT NULL CHECK (created_at > 0 AND created_at < expires_at),
+    updated_at BIGINT NOT NULL CHECK (updated_at >= created_at),
+    CHECK (issued_minor <= limit_minor - reserved_minor),
+    CHECK (state <> 'active' OR authorization_ref IS NOT NULL),
+    CHECK (state NOT IN ('revoked','declined') OR reserved_minor = 0)
+);
+
+CREATE TABLE IF NOT EXISTS public.vic_operations (
+    operation_id VARCHAR(36) PRIMARY KEY NOT NULL,
+    authorization_id VARCHAR(36) NOT NULL REFERENCES public.vic_authorizations (authorization_id),
+    kind VARCHAR(8) NOT NULL CHECK (kind IN ('create','draw','revoke')),
+    purchase_id VARCHAR(27) UNIQUE,
+    rail_purchase_id VARCHAR(27) UNIQUE,
+    review_id VARCHAR(36) UNIQUE,
+    facts_digest VARCHAR(64),
+    amount_minor BIGINT,
+    review_expires_at BIGINT,
+    status VARCHAR(16) NOT NULL CHECK (status IN ('sending','unknown','challenge','issued','declined','revoked')),
+    credential_ref VARCHAR(38) UNIQUE,
+    challenge_ref VARCHAR(38),
+    created_at BIGINT NOT NULL CHECK (created_at > 0),
+    updated_at BIGINT NOT NULL CHECK (updated_at >= created_at),
+    CHECK ((status = 'issued') = (credential_ref IS NOT NULL)),
+    CHECK ((status = 'challenge') = (challenge_ref IS NOT NULL)),
+    CHECK ((kind = 'revoke' AND purchase_id IS NULL AND rail_purchase_id IS NULL AND review_id IS NULL
+            AND facts_digest IS NULL AND amount_minor IS NULL AND review_expires_at IS NULL
+            AND status IN ('sending','unknown','revoked'))
+        OR (kind <> 'revoke' AND purchase_id IS NOT NULL AND rail_purchase_id IS NOT NULL AND review_id IS NOT NULL
+            AND facts_digest IS NOT NULL AND length(facts_digest) = 64 AND amount_minor IS NOT NULL
+            AND amount_minor > 0 AND review_expires_at IS NOT NULL AND review_expires_at > created_at
+            AND status <> 'revoked'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS vic_one_lifecycle_action
+    ON public.vic_operations (authorization_id, kind) WHERE kind IN ('create','revoke');
+CREATE INDEX IF NOT EXISTS vic_operations_pending
+    ON public.vic_operations (status, updated_at) WHERE status IN ('sending','unknown','challenge');
+
+-- Reapplying over an incomplete ledger must not silently lose replay protection.
+DO $shape$
+BEGIN
+    IF (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.vic_authorizations'::regclass AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (authorization_id)', 'UNIQUE (consent_digest)', 'UNIQUE (authorization_ref)'
+           )) <> 3 OR
+       (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.vic_operations'::regclass AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (operation_id)', 'UNIQUE (purchase_id)', 'UNIQUE (rail_purchase_id)',
+               'UNIQUE (review_id)', 'UNIQUE (credential_ref)'
+           )) <> 5 THEN
+        RAISE EXCEPTION '322 refused: missing uniqueness guarantees';
+    END IF;
+END
+$shape$;

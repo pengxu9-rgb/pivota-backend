@@ -40,6 +40,7 @@ every refusal asserted here would be vacuous.
 from __future__ import annotations
 
 import ast
+import contextlib
 import datetime
 from pathlib import Path
 from typing import Any, Dict, List
@@ -159,11 +160,44 @@ def cleanup_db_spy(monkeypatch) -> _DatabaseSpy:
     return spy
 
 
+class _EmployeesSpy(_DatabaseSpy):
+    """employees_security's writes run their guard first (routes.employees_security._guard_change), in one
+    transaction: an advisory lock, the caller's own employees row (found by the token's email), then the target's
+    row. Those reads are answered as an active caller whose row has the token's role (the tokens here are
+    "<role>@example.com") and an ordinary active employee as the target, so an admitted role reaches the write.
+    Every other read is answered as before."""
+
+    def __init__(self, mod: Any) -> None:
+        super().__init__()
+        self._mod = mod
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        self.calls.append("transaction")
+        yield
+
+    async def fetch_all(self, query: Any = None, values: Any = None, **kw: Any) -> List[Dict[str, Any]]:
+        if query == self._mod._CALLER_SQL:
+            self.calls.append("guard:caller")
+            return [{"role": str((values or {}).get("email", "")).split("@")[0], "active": True}]
+        return await super().fetch_all(query, values, **kw)
+
+    async def fetch_one(self, query: Any = None, values: Any = None, **kw: Any) -> Any:
+        if query == self._mod._GUARD_LOCK_SQL:
+            self.calls.append("guard:lock")
+            return {"locked": True}
+        if query == self._mod._GUARD_TARGET_SQL:
+            self.calls.append("guard:target")
+            return {"employee_id": (values or {}).get("employee_id"), "email": "someone.else@example.com",
+                    "role": "employee", "active": True}
+        return await super().fetch_one(query, values, **kw)
+
+
 @pytest.fixture
 def audit_db_spy(monkeypatch) -> _DatabaseSpy:
     from routes import employees_security as mod
 
-    spy = _DatabaseSpy()
+    spy = _EmployeesSpy(mod)
     monkeypatch.setattr(mod, "database", spy)
     return spy
 
@@ -937,6 +971,8 @@ def test_admin_roles_can_deactivate_an_employee(client, audit_db_spy, role):
 
     assert resp.status_code != 403, f"{role} was refused: {resp.text}"
     assert audit_db_spy.calls, f"{role} never reached the handler body"
+    # Past the guard, to the deactivating UPDATE itself.
+    assert "execute" in audit_db_spy.calls, f"{role} never reached the write: {audit_db_spy.calls}"
 
 
 @pytest.fixture

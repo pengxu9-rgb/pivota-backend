@@ -41,10 +41,19 @@ import os
 import re
 import time
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from db.database import database
 from services.offer_seller_identity import host_from_url, is_known_retailer
+from services.seed_offer_currency import (
+    SEED_PROJECTED_OFFER_SOURCE_SYSTEMS,
+    SeedOfferCurrencyRefused,
+    currency_code,
+    seed_currency_of,
+    seed_currency_sql,
+    seed_offer_market,
+    snapshot_currency_of,
+)
 from services.storefront_currency import normalize_domain, plausible_domain
 
 logger = logging.getLogger(__name__)
@@ -65,9 +74,9 @@ OFFER_READINESS_TIER = "referral_only"
 OFFER_MODE = "redirect"
 
 # THE WRITER'S OWN VOCABULARY, exported so a consumer never has to guess it. `sync_offer_for_seed`
-# returns exactly one of: no_seed_id, disabled, seed_missing, no_external_product_id,
-# no_mirror_product, synced, error -- and, for an attached seed with no mirror
-# (`sync_attached_listing_offers`): no_listing_offer, listing_offer_suppressed,
+# returns exactly one of: no_seed_id, disabled, seed_missing, seed_draft, seed_not_active, no_external_product_id,
+# no_mirror_product, synced, frozen_market_mismatch, refused_currency, error -- and, for an attached seed with no mirror
+# (`sync_attached_listing_offers`): no_listing_offer, listing_offer_suppressed, refused_currency,
 # ambiguous_listing_seller, currency_not_read, listing_offer_not_written. Only `synced` means a row was written; its
 # `target` says which (`mirror` or `attached`).
 #
@@ -82,9 +91,29 @@ OFFER_SYNC_ERROR_STATUSES = frozenset({"error"})
 # canonical for the listing it reads (none, or every one suppressed by a human or a quarantine). A night of these is the shape of the catalogue, not a failed write, so
 # the batch leaves them out of "a projection that should have written wrote nothing" -- on 09-27
 # `no_mirror_product` 2,220/2,220 failed the job while every one of them was this.
+#
+# `refused_currency` (2026-10-19) is one too: the seed states no currency (or market) it can vouch for
+# its amount in (services/seed_offer_currency), so the writer writes nothing rather than a default.
+# That is the seed's shape, not a failed write: 1,254 active seeds on 10-19, every night until a
+# read agrees with the column.
+#
+# `frozen_market_mismatch` (2026-11-04): the mirror's stored offer is declared for another market than the one the
+# writer now declares (stamped before it declared the currency's market), so the upsert's guard leaves it stale. The
+# fix is a re-stamp of those rows, not a retry, so a night of them does not fail the batch; it is counted on its own
+# (`projections_frozen_market_mismatch`).
 OFFER_SYNC_STRUCTURAL_SKIP_STATUSES = frozenset(
-    {"no_mirror_product", "no_listing_offer", "listing_offer_suppressed"}
+    {"no_mirror_product", "no_listing_offer", "listing_offer_suppressed", "refused_currency", "frozen_market_mismatch"}
 )
+#: routes/employee_products.NEW_EMPLOYEE_SEED_STATUS, restated so this service does not import a route module.
+#: A draft's `seed_draft` answer is deliberately NOT in the structural set above: the batch refresh reads only
+#: active seeds, and the employee routes gate the projection before calling, so it never reaches a batch count.
+SEED_DRAFT_STATUS = "draft"
+#: The one status that is served. Any other (`draft`, `disabled`, `inactive`, `paused`, or one this file has never
+#: heard of) is not served, so no writer may put its price on a served offer row (review BD-2). A blank status reads
+#: `active`, as routes/employee_products._seed_status_of reads it; the column is NOT NULL DEFAULT 'active'.
+SEED_SERVED_STATUS = "active"
+#: What `sync_offer_for_seed` answers for a non-served seed that is not a draft (a draft answers `seed_draft`).
+SEED_NOT_SERVED_SYNC_STATUS = "seed_not_active"
 OFFER_CHANNEL = "external_referral"
 OFFER_SOURCE_SYSTEM = "external_product_seeds_mirror_v1"
 OFFER_PRICE_CONFIDENCE = Decimal("0.6")
@@ -280,6 +309,7 @@ MIRROR_OFFER_UPSERT_SQL = """
         WHERE catalog_offers.suppressed_at IS NULL AND catalog_offers.suppression_reason IS NULL
           AND catalog_offers.market=EXCLUDED.market
           AND NOT (COALESCE(catalog_offers.offer_payload,CAST('{}' AS jsonb)) ? 'price_repair')
+        RETURNING catalog_offers.offer_id
 """
 MIRROR_OFFER_UPSERT_SQL_WITHOUT_PRICE_CHECK = _without_price_check(MIRROR_OFFER_UPSERT_SQL, (
     ("offer_payload, price_checked_at)", "offer_payload)"),
@@ -290,13 +320,135 @@ MIRROR_OFFER_UPSERT_SQL_WITHOUT_PRICE_CHECK = _without_price_check(MIRROR_OFFER_
 ))
 
 
+def seed_offer_currency_and_market(
+    product_key: str, row_dict: Dict[str, Any], amount: Optional[float]
+) -> Tuple[Optional[str], str]:
+    """The currency and market the mirror offer is written with: the seed's own, never a default.
+
+    The owner 2026-10-19: a market or currency is never defaulted. This writer used to bind
+    `price_currency or "USD"` and `market or "US"`; prod 2026-10-19 still serves USD mirror offers
+    stamped that way on seeds priced in SGD (nourwish.com, 23 serving products). So:
+
+      * no market on the seed: refused (the column's DEFAULT 'US' is not a declaration);
+      * an amount with no currency: refused, never labelled USD;
+      * an amount whose column currency disagrees with the page read (snapshot.price_currency): refused.
+        Either can be the wrong one (services/seed_offer_currency), so the amount has no known unit.
+
+    A refusal raises SeedOfferCurrencyRefused (a ValueError: every caller already logs and skips per
+    row; sync_offer_for_seed reports it as `refused_currency`). Nothing is written, and the offer
+    already stored is left alone. The readers (gateway search, agent_pdp_view) refuse a projected
+    offer whose currency is not the seed's. A seed with no amount writes an unpriced offer, carrying
+    the seed's currency only when its column and page read agree (or one is stated alone).
+
+    THE MARKET is the one the currency prices (seed_offer_market), never the seed's own `market`,
+    which is the 'US' serving partition for SG, JP and AU stores too: copied onto the offer, it
+    stamped JPY, SGD and AUD offers market 'US'. EUR (several markets) is refused. A USD seed writes
+    market 'US', as before.
+
+    Public so the mirror's chain write can run it BEFORE its canonical-sku upsert, and a refused seed
+    leaves no half-written chain behind.
+    """
+    if not str(row_dict.get("market") or "").strip():
+        raise SeedOfferCurrencyRefused(
+            f"external_offer_dual_write: refusing offer write with no seed market (product_key={product_key})"
+        )
+    if amount is None:
+        currency = seed_currency_of(row_dict)
+        return currency, _offer_market(product_key, row_dict, currency)
+    # Normalised as the readers read it (currency_code: SQL's upper(trim()), spaces only), so the
+    # writer never stores a code the readers would read differently (PR controller review of #2657).
+    column = currency_code(row_dict.get("price_currency"))
+    if not column:
+        raise SeedOfferCurrencyRefused(
+            f"external_offer_dual_write: refusing a priced offer with no seed currency (product_key={product_key})"
+        )
+    page = snapshot_currency_of(row_dict)
+    if page and page != column:
+        raise SeedOfferCurrencyRefused(
+            f"external_offer_dual_write: refusing offer write: seed price_currency {column} disagrees "
+            f"with its page read {page} (product_key={product_key})"
+        )
+    currency = seed_currency_of(row_dict)
+    if currency is None:
+        # A seed_data or snapshot that is not an object hides the page read (or, on the sync path, the
+        # projected seed_currency says the seed states none): the readers withhold any offer
+        # projected off it, so the writer does not write one (seed_offer_currency).
+        raise SeedOfferCurrencyRefused(
+            f"external_offer_dual_write: refusing offer write: the seed's payload hides its page read "
+            f"(product_key={product_key})"
+        )
+    return currency, _offer_market(product_key, row_dict, currency)
+
+
+def _offer_market(product_key: str, row_dict: Dict[str, Any], currency: Optional[str]) -> str:
+    try:
+        return seed_offer_market(row_dict, currency)
+    except ValueError as exc:
+        raise SeedOfferCurrencyRefused(f"external_offer_dual_write: {exc} (product_key={product_key})") from None
+
+
+def seed_offer_amount(row_dict: Dict[str, Any]) -> Optional[float]:
+    raw_price = row_dict.get("price_amount")
+    try:
+        return float(raw_price) if raw_price is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+# What `upsert_catalog_offer_from_seed_row` did to the mirror offer row.
+MIRROR_OFFER_WRITTEN = "written"
+# The stored row is declared for another market than the one this write declares (a row stamped before the
+# writer declared the currency's market, 2026-11-04): the upsert's guard leaves it untouched, so its price,
+# stock and price_checked_at go stale until the row is re-stamped. Never a write.
+MIRROR_OFFER_FROZEN_MARKET_MISMATCH = "frozen_market_mismatch"
+# The stored row is held by another rule of the guard (suppressed, or under a price repair), or no row was
+# proposed at all (its product or SKU is not live): left as it was.
+MIRROR_OFFER_HELD = "held"
+
+# The guard's holds, as the upsert states them: the row suppressed or under a price repair, or its product or SKU
+# not live (the INSERT ... WHERE EXISTS then proposes no row, so nothing conflicts and nothing is written).
+_UNWRITTEN_MIRROR_OFFER_SQL = """
+SELECT co.market,
+       (co.suppressed_at IS NOT NULL OR co.suppression_reason IS NOT NULL
+        OR COALESCE(co.offer_payload, CAST('{}' AS jsonb)) ? 'price_repair'
+        OR NOT EXISTS (SELECT 1 FROM catalog_products p JOIN catalog_skus s ON s.product_key = p.product_key
+                       WHERE p.product_key = co.product_key AND s.sku_key = co.sku_key
+                         AND p.suppressed_at IS NULL AND p.suppression_reason IS NULL
+                         AND s.suppressed_at IS NULL AND s.suppression_reason IS NULL)) AS held
+FROM catalog_offers co WHERE co.offer_id = :offer_id
+"""
+
+
+async def _unwritten_mirror_offer_outcome(offer_id: str, market: str) -> str:
+    """Why the upsert's guard left the stored row alone: one of its holds, or else a market mismatch.
+
+    The holds come FIRST: a suppressed (or price-repaired) row the old writer also stamped 'US' would never be
+    refreshed by a re-stamp either, so it is not one to re-stamp, and counting it frozen would inflate that
+    count (PR controller review of #2701).
+
+    Read after the upsert, not with it: a re-stamp that commits between the two statements makes one report
+    `held` where the guard saw a mismatch. A transaction around both would close that, but this runs from
+    seed_data_writer under callers that gather on one shared connection (databases 0.7: interleaved
+    BEGIN/SAVEPOINT), so the outcome stays a separate read; the next refresh reports the row correctly.
+    """
+    stored = await database.fetch_one(_UNWRITTEN_MIRROR_OFFER_SQL, {"offer_id": offer_id})
+    if not stored:
+        return MIRROR_OFFER_HELD
+    stored = dict(stored)
+    if stored.get("held"):
+        return MIRROR_OFFER_HELD
+    if str(stored.get("market") or "") != market:
+        return MIRROR_OFFER_FROZEN_MARKET_MISMATCH
+    return MIRROR_OFFER_HELD
+
+
 async def upsert_catalog_offer_from_seed_row(
     product_key: str,
     row_dict: Dict[str, Any],
     *,
     merchant_id: str,
     price_read: bool = False,
-) -> None:
+) -> str:
     """Write / refresh the canonical offer row carrying price + currency +
     availability for one external seed. `price_amount` is mapped 1:1 to all
     three pricing columns (the seed carries only the displayed retailer price).
@@ -313,6 +465,10 @@ async def upsert_catalog_offer_from_seed_row(
     just read from the served page (see `sync_offer_for_seed`), and only then is
     `price_checked_at` stamped. Otherwise the row keeps its stamp, and migration
     246's trigger forgets it if this write moves the price.
+
+    Returns what happened to the row: MIRROR_OFFER_WRITTEN (inserted or refreshed),
+    MIRROR_OFFER_FROZEN_MARKET_MISMATCH (the stored row is declared for another market, so the guard left
+    it stale) or MIRROR_OFFER_HELD (suppressed, or under a price repair).
     """
     if not merchant_id or merchant_id == "external_seed":
         raise ValueError(
@@ -345,18 +501,16 @@ async def upsert_catalog_offer_from_seed_row(
     else:
         offer_type_value = None
         is_first_party_value = False
-    raw_price = row_dict.get("price_amount")
-    try:
-        list_price_value = float(raw_price) if raw_price is not None else None
-    except (TypeError, ValueError):
-        list_price_value = None
+    list_price_value = seed_offer_amount(row_dict)
+    currency_value, market_value = seed_offer_currency_and_market(product_key, row_dict, list_price_value)
     offer_payload = {
         "source": OFFER_SOURCE_SYSTEM,
         "destination_url": row_dict.get("destination_url"),
         "canonical_url": row_dict.get("canonical_url"),
         "domain": row_dict.get("domain"),
         "external_seed_id": row_dict.get("id"),
-        "market": row_dict.get("market"),
+        # The market the row is declared for, as the column says; the seed's own partition stays on the seed.
+        "market": market_value,
     }
     # source_domain makes the offer visible to the domain-keyed machinery
     # (scripts/audit_offer_currency.py's scan keys on this column, and the
@@ -380,7 +534,9 @@ async def upsert_catalog_offer_from_seed_row(
             source_domain_value = host
             break
     with_check = await price_check_column_present()
-    await database.execute(
+    # RETURNING, because `execute` reports no row count: a row the ON CONFLICT guard leaves alone
+    # returns nothing, and is not a write.
+    written_row = await database.fetch_one(
         MIRROR_OFFER_UPSERT_SQL if with_check else MIRROR_OFFER_UPSERT_SQL_WITHOUT_PRICE_CHECK,
         {
             "offer_id": offer_id,
@@ -396,8 +552,8 @@ async def upsert_catalog_offer_from_seed_row(
             "channel": OFFER_CHANNEL,
             "availability": row_dict.get("availability"),
             "inventory_quantity": None,
-            "currency": row_dict.get("price_currency") or "USD",
-            "market": row_dict.get("market") or "US",
+            "currency": currency_value,
+            "market": market_value,
             "list_price": list_price_value,
             "merchant_effective_price": list_price_value,
             "estimated_best_price": list_price_value,
@@ -414,6 +570,9 @@ async def upsert_catalog_offer_from_seed_row(
             **({"price_read": bool(price_read)} if with_check else {}),
         },
     )
+    outcome = (
+        MIRROR_OFFER_WRITTEN if written_row else await _unwritten_mirror_offer_outcome(offer_id, market_value)
+    )
 
     # Repair newly priced variants without overwriting existing supply or stamping freshness.
     from services.catalog_variant_offer_projection import (
@@ -425,15 +584,22 @@ async def upsert_catalog_offer_from_seed_row(
         or as_json(row_dict.get("snapshot_variants"))
     ):
         await project_missing_variant_offers(product_key, apply=True, db=database)
+    return outcome
 
 
 _SEED_OFFER_COLUMNS = (
-    "id, external_product_id, destination_url, canonical_url, domain, "
+    "id, status, external_product_id, destination_url, canonical_url, domain, "
     "price_amount, price_currency, availability, market, attached_product_key, "
     # Only what the attached lane reads of seed_data, never the whole document.
     "seed_data -> 'variants' AS seed_variants, "
     "seed_data -> 'snapshot' -> 'variants' AS snapshot_variants, "
-    "seed_data -> 'snapshot' -> 'variant_refresh' ->> 'status' AS variant_refresh_status"
+    "seed_data -> 'snapshot' -> 'variant_refresh' ->> 'status' AS variant_refresh_status, "
+    # The page-read currency the offer writer checks the column against (services/seed_offer_currency).
+    "seed_data -> 'snapshot' ->> 'price_currency' AS snapshot_price_currency, "
+    # ...and the seed's currency AS THE READERS COMPUTE IT. Only the SQL sees a snapshot or seed_data
+    # stored as a JSON string, array, number or boolean (the projection above flattens it to NULL), so
+    # without this the sync wrote offers that every reader then withholds (PR controller, #2652).
+    f"{seed_currency_sql('external_product_seeds')} AS seed_currency"
 )
 
 # ── the attached lane ────────────────────────────────────────────────────────────────────────────
@@ -488,6 +654,60 @@ _SEED_OFFER_COLUMNS = (
 # (R = EXTERNAL_OFFER_PROJECTION_MAX_PRICE_RATIO, default 3) is refused, counted and logged for a
 # human. An employee's edit is not bounded: correcting exactly such a 100x row is what it is for.
 ATTACHED_PRICE_SOURCES = frozenset({"refresh", "employee_edit"})
+# Where the attached lane records WHICH of those vouched for a price it dated: an offer_payload key
+# holding "refresh" (the served page was re-read from the origin) or "employee_edit" (a person set the
+# price). price_checked_at alone cannot say, and a reader that needs a storefront READ (a crawl), not
+# just a vouched price, tells the two apart by this key. Additive: nothing reads it to serve a price.
+# The ingest offer upsert keeps it across a write that read no price (services/catalog_enrichment_agent
+# /apply._OFFER_UPSERT_SQL) and drops it with a write that did (its own crawl dated the price).
+# ATTACHED LANE ONLY: the mirror lane (MIRROR_OFFER_UPSERT_SQL) also dates an employee's price but writes
+# no marker, and hand-run scripts that replace the whole offer_payload ON CONFLICT drop it while keeping
+# the date. A reader that must tell a crawl from an edit can rely on the marker only for this lane.
+PRICE_READ_SOURCE_KEY = "price_read_source"
+
+# STOCK, FROM THE SAME READ (dark: EXTERNAL_OFFER_ATTACHED_AVAILABILITY_WRITE_ENABLED, default OFF). The refresh
+# re-reads the page's own stock statement (JSON-LD `offers.availability`, normalised to in_stock / out_of_stock,
+# `unknown` when the page states none) and writes it to the SEED; the listing's offer rows kept whatever their
+# ingest wrote, so a listing ingested as `unknown` stayed `unknown` while its price was re-read every run, and the
+# gateway's own-offer money (canonicalPdpOwnMoney) needs `in_stock`: the listing was served and never purchasable.
+# With the flag on, a REFRESH that read a stock statement this run (`availability_stated`, passed by the refresh
+# only then) writes it onto the listing's PRODUCT-LEVEL row (`<pk>::canonical`) together with the price it
+# already writes there. Never from the seed column (a builder defaults it to in_stock when nothing was stated),
+# never `unknown`, never on a variant row (the product-level statement is not each variant's), never from an
+# employee edit, and never on a row whose price this run does not write.
+ATTACHED_AVAILABILITY_WRITE_ENV = "EXTERNAL_OFFER_ATTACHED_AVAILABILITY_WRITE_ENABLED"
+STATED_AVAILABILITIES = frozenset({"in_stock", "out_of_stock"})
+# Every row this lane gives a stock carries offer_payload.availability_read = {source, value, previous, at}:
+# `previous` is the stock the row had before this lane wrote it (kept across this lane's own re-writes, reset
+# to the row's current stock when another writer changed it since). A rollback finds exactly these rows and
+# restores `previous`, ONLY where the stock still equals `value` (AVAILABILITY_ROLLBACK_SQL); turning the flag
+# off alone leaves them. LIMIT: a foreign writer that set the SAME value since is indistinguishable from this
+# lane's write and is rolled back with it (`at` cannot tell them apart: this lane's own price-only writes move
+# updated_at without touching the marker).
+# scripts/backfill_variant_identity_skus copies a marked row's stock into the variant rows it inserts and
+# marks them too (source `variant_backfill`, `previous` = the marked row's own `previous`), so the rollback
+# reaches those as well and restores what they would have inherited without this lane.
+AVAILABILITY_ROLLBACK_SQL = (
+    "UPDATE catalog_offers SET availability = offer_payload -> 'availability_read' ->> 'previous', "
+    "offer_payload = offer_payload - 'availability_read', updated_at = NOW() "
+    "WHERE offer_payload ? 'availability_read' "
+    "AND availability = offer_payload -> 'availability_read' ->> 'value' "
+    # A marker with no usable `previous` (hand-made; the lane and the backfill never write one) is skipped, not
+    # restored: `availability` is NOT NULL, so restoring it would abort the whole statement (be#2811 review P3-2).
+    "AND offer_payload -> 'availability_read' ->> 'previous' IS NOT NULL"
+)
+AVAILABILITY_READ_KEY = "availability_read"
+
+
+def attached_availability_write_enabled() -> bool:
+    """Dark launch: only an explicit truthy value turns it on."""
+    return os.getenv(ATTACHED_AVAILABILITY_WRITE_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def stated_availability(value: Any) -> Optional[str]:
+    """`in_stock` / `out_of_stock` as the refresh stated it, else None (no statement, `unknown`, anything else)."""
+    token = str(value or "").strip().lower()
+    return token if token in STATED_AVAILABILITIES else None
 
 
 def price_was_read(source: Optional[str], currency_read: bool) -> bool:
@@ -511,7 +731,7 @@ def max_price_ratio() -> float:
 
 
 ATTACHED_LISTING_OFFERS_SQL = """
-SELECT o.offer_id, o.sku_key, o.merchant_id, o.currency, o.source_ref,
+SELECT o.offer_id, o.sku_key, o.merchant_id, o.currency, o.market, o.source_ref, o.source_system,
        o.list_price, o.merchant_effective_price,
        o.offer_payload ->> 'destination_url' AS payload_destination_url,
        o.offer_payload ->> 'external_seed_id' AS payload_seed_id,
@@ -535,8 +755,39 @@ UPDATE catalog_offers
 SET list_price = :price,
     merchant_effective_price = :price,
     estimated_best_price = :price,
+    -- The page's own stock statement, only when the plan carries one (attached_availability_write_enabled)
+    -- AND the payload can carry its marker (AVAILABILITY_READ_KEY, below): a stock this lane wrote is always
+    -- findable. NULL keeps the row's availability, which is every write with the flag off.
+    availability = CASE
+        WHEN CAST(:availability AS VARCHAR) IS NOT NULL
+             AND (offer_payload IS NULL OR jsonb_typeof(offer_payload) = 'object')
+        THEN CAST(:availability AS VARCHAR)
+        ELSE availability
+    END,
     -- Every write this lane makes is a vouched read (ATTACHED_PRICE_SOURCES), so it dates the price.
     price_checked_at = NOW(),
+    -- ...and says WHO vouched for it (PRICE_READ_SOURCE_KEY): `refresh` or `employee_edit`. Only on an
+    -- object (or absent) payload: jsonb_set raises on a scalar or an array, which would fail the whole
+    -- write, so any other shape passes through untouched while the price and its date still update.
+    offer_payload = CASE
+        WHEN offer_payload IS NULL OR jsonb_typeof(offer_payload) = 'object'
+        THEN jsonb_set(COALESCE(offer_payload, CAST('{}' AS jsonb)), '{price_read_source}',
+                       to_jsonb(CAST(:read_source AS text)))
+             -- AVAILABILITY_READ_KEY: only on a write that carries a stock. `previous` is the stock a rollback
+             -- restores: see the CASE below for when it is kept and when it resets.
+             || CASE WHEN CAST(:availability AS VARCHAR) IS NULL THEN CAST('{}' AS jsonb)
+                ELSE jsonb_build_object('availability_read', jsonb_build_object(
+                    'source', CAST(:read_source AS text),
+                    'value', CAST(:availability AS VARCHAR),
+                    -- Kept only while the row's stock is still the one this lane last wrote: a writer that
+                    -- changed the stock and left the marker made the row's CURRENT stock the one to restore.
+                    'previous', CASE WHEN offer_payload -> 'availability_read' ->> 'value' = availability
+                                     THEN offer_payload -> 'availability_read' -> 'previous'
+                                     ELSE to_jsonb(availability) END,
+                    'at', to_jsonb(NOW())))
+                END
+        ELSE offer_payload
+    END,
     updated_at = NOW()
 WHERE offer_id = :offer_id
   AND upper(trim(coalesce(currency, ''))) = :currency
@@ -549,7 +800,10 @@ WHERE offer_id = :offer_id
     AND p.suppressed_at IS NULL AND p.suppression_reason IS NULL
     AND to_jsonb(sk) = CAST(:read_sku AS jsonb)
     AND to_jsonb(p) = CAST(:read_product AS jsonb))
-RETURNING offer_id
+-- `stock_written`: this write carried a stock and the row took it. RETURNING sees the new row, and the stock is
+-- written exactly when the payload can hold its marker, i.e. is an object after the write.
+RETURNING offer_id,
+    (CAST(:availability AS VARCHAR) IS NOT NULL AND jsonb_typeof(offer_payload) = 'object') AS stock_written
 """
 ATTACHED_LISTING_OFFER_UPDATE_SQL_WITHOUT_PRICE_CHECK = _without_price_check(ATTACHED_LISTING_OFFER_UPDATE_SQL, (
     ("    -- Every write this lane makes is a vouched read (ATTACHED_PRICE_SOURCES), so it dates the price.\n"
@@ -612,23 +866,60 @@ def _current_price(offer: Dict[str, Any]) -> Optional[float]:
     return None
 
 
-def _attached_variant_id(value: Any) -> str:
+def _seed_page_urls(seed: Dict[str, Any]) -> Tuple[str, ...]:
+    """The URLs of the seed's own product page, the served one first: what a link-shaped id is read against."""
+    return tuple(str(u).strip() for u in (seed.get("destination_url"), seed.get("canonical_url")) if u and str(u).strip())
+
+
+_GID_VARIANT = re.compile(r"gid://shopify/ProductVariant/([0-9]+)")
+
+
+def _attached_variant_id(value: Any, page_urls: Tuple[str, ...] = ()) -> str:
+    """ONE spelling for a variant id: the digits of a `gid://shopify/ProductVariant/<N>` id (the whole value), and
+    the `?variant=` digits of a link-shaped id (the JSON-LD `@id` a seed often stores,
+    "/products/<handle>?variant=<N>#offer"). Anything else as written.
+
+    A LINK COUNTS ONLY ON THE SEED'S OWN PRODUCT, by the extractor's own rule (`_offer_shopify_variant_id`: read
+    against the served URL, on the product of its served or canonical URL, www-insensitive, digits only). A
+    `?variant=` on another product's link -- a related product, a bundle component -- names that product's
+    variant, and is left as written, so it stays `variant_not_on_seed` rather than matching by accident.
+    """
+    from services.handover_variant_identity import url_named_variant_id
+
     text = str(value or "").strip()
-    match = re.fullmatch(r"gid://shopify/ProductVariant/([0-9]+)", text)
+    if not text:
+        return ""
+    if "variant=" in text:
+        from urllib.parse import parse_qs, urlparse
+
+        from services.external_offers_service import _offer_shopify_variant_id
+
+        try:
+            query = parse_qs(urlparse(text).query, keep_blank_values=True)
+        except ValueError:
+            return text
+        # A subscription plan's link prices the plan, not the variant: it names no variant here.
+        if any(key.lower() in ("selling_plan", "selling_plan_id") for key in query) or not url_named_variant_id(text):
+            return text
+        return (_offer_shopify_variant_id({"url": text}, {}, page_urls) if page_urls else None) or text
+    match = _GID_VARIANT.fullmatch(text)
     return match.group(1) if match else text
 
 
 def plan_attached_listing_offer_writes(
     seed: Dict[str, Any], offers: list, *, source: str = "refresh", currency_read: bool = False,
-    max_ratio: Optional[float] = None,
+    max_ratio: Optional[float] = None, availability_stated: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Pure: which of the canonical's offer rows take which price. No IO, so every refusal is
     testable on the rows the SELECT returns.
 
-    Returns {"status", "writes": [{offer_id, price, currency}], "skips": {reason: n},
+    `availability_stated`: the stock the REFRESH read on the page this run (the caller passes it only with
+    ATTACHED_AVAILABILITY_WRITE_ENV on). It rides on the product-level row's write only.
+
+    Returns {"status", "writes": [{offer_id, price, currency[, availability]}], "skips": {reason: n},
     "refused": [row detail for review]}. Status is `no_listing_offer` / `listing_offer_suppressed`
-    (nothing this seed may write: structural), `ambiguous_listing_seller`, `currency_not_read`,
-    or `planned` (possibly with zero writes; the caller reports why).
+    / `refused_currency` (nothing this seed may write: structural), `ambiguous_listing_seller`,
+    `currency_not_read`, or `planned` (possibly with zero writes; the caller reports why).
     """
     from services.catalog_enrichment_agent.ingestion import variant_own_price
 
@@ -647,62 +938,115 @@ def plan_attached_listing_offer_writes(
     if source == "refresh" and not currency_read:
         # The page named no currency and the reader filled in the market's. Not a reading.
         return {"status": "currency_not_read", "writes": [], "skips": {}, "refused": []}
+    # A SEED WITH NO COLUMN CURRENCY WRITES NOTHING, as on main (every row was a currency_mismatch
+    # there). Kept explicit: seed_currency_of would otherwise take a lone page read and start writing
+    # seeds this lane never wrote (PR controller review of #2657, M1).
+    currency = currency_code(seed.get("price_currency"))
+    if not currency:
+        return {"status": "refused_currency", "writes": [], "skips": {}, "refused": []}
+    # A SEED THAT STATES NO CURRENCY OF ITS OWN: its column (USD) and page read (AUD) disagree, or its
+    # payload hides the page read (seed_currency_of carries the SQL's answer on the sync path).
+    #   * Its SEED-PROJECTED rows, which every reader withholds, are never re-priced (#2657).
+    #   * A READ (`refresh`, and any source but an employee edit) re-prices nothing: no amount it holds can
+    #     be vouched for in any currency (the owner 2026-10-22). The nightly refresh already projects only a
+    #     read in the column's currency, so this is a guard against a read that reaches here anyway (a
+    #     whitespace-only disagreement, a concurrent write), not a change to tonight's writes.
+    #   * An explicit EMPLOYEE EDIT (`employee_edit`) is a person vouching for the column's currency and
+    #     amount: it re-prices and stamps the listing rows another writer owns as on main, attributed
+    #     `price_read_source = employee_edit` (the owner 2026-10-22). Otherwise a human has no way to correct
+    #     such a listing (setting the column to the page's currency turns every row into a mismatch).
+    # Refused rows are NOT suppressed: they keep their last price and their price_checked_at ages.
+    seed_states_currency = seed_currency_of(seed) is not None
+    if not seed_states_currency and source != "employee_edit":
+        return {"status": "refused_currency", "writes": [], "skips": {"refused_currency": len(live)}, "refused": []}
 
     ratio = max_ratio if max_ratio is not None else max_price_ratio()
-    currency = str(seed.get("price_currency") or "").strip().upper()
     all_variants_re_read = (
         source == "refresh" and str(seed.get("variant_refresh_status") or "") == "all_re_read"
     )
     variant_prices: Dict[str, Optional[float]] = {}
     variant_refusals: Dict[str, str] = {}
+    page_urls = _seed_page_urls(seed)
+    # Per id: the spellings that named it, its price, and whether one entry alone may vouch for it.
+    spellings_of: Dict[str, set] = {}
+    # Per id named by an entry that names two: that entry's price (None when it states none).
+    conflicted: Dict[str, list] = {}
     for variant in _served_seed_variants(seed):
-        ids = {_attached_variant_id(variant.get(k)) for k in ("variant_id", "id", "shopify_variant_id") if variant.get(k)}
+        raws = {str(variant.get(k)).strip() for k in ("variant_id", "id", "shopify_variant_id") if variant.get(k)}
+        ids = {_attached_variant_id(raw, page_urls) for raw in raws}
         if len(ids) > 1:
+            # This ENTRY names two variants: it vouches for neither. A separate entry for one of them still counts,
+            # unless this one prices that id differently or states no price (judged below).
+            entry_price = _positive_price(variant_own_price(variant))
             for vid in ids:
-                variant_refusals[vid] = "variant_identity_conflict"
+                conflicted.setdefault(vid, []).append(entry_price)
             continue
         vid = next(iter(ids), "")
         if not vid:
             continue
-        if vid in variant_prices:
-            variant_refusals[vid] = "ambiguous_variant_identity"
-            continue
-        own_currencies = {str(variant.get(k)).strip().upper() for k in ("price_currency", "currency")
+        refusal = None
+        own_currencies = {currency_code(variant.get(k)) for k in ("price_currency", "currency")
                           if variant.get(k)}
         if own_currencies and own_currencies != {currency}:
-            variant_refusals[vid] = "variant_currency_mismatch"
+            refusal = "variant_currency_mismatch"
         price = _positive_price(variant_own_price(variant))
         aliases = [_positive_price(variant_own_price({k: variant[k], "currency": currency}))
                    for k in ("price_amount", "price", "list_price") if variant.get(k) not in (None, "")]
         if price is not None and any(p is None or round(p, 2) != round(price, 2) for p in aliases):
-            variant_refusals[vid] = "variant_price_alias_conflict"
+            refusal = "variant_price_alias_conflict"
+        if vid in spellings_of:
+            # A second entry for one id. The same id SPELLED TWO WAYS (its link and its bare digits) at the same
+            # price is one entry; written twice alike, or at another price, it is ambiguous, as it always was.
+            earlier = variant_prices.get(vid)
+            same_price = (price is None and earlier is None) or (
+                price is not None and earlier is not None and round(price, 2) == round(earlier, 2))
+            if (raws & spellings_of[vid]) or not same_price or refusal or vid in variant_refusals:
+                variant_refusals[vid] = "ambiguous_variant_identity"
+            spellings_of[vid] |= raws
+            continue
+        spellings_of[vid] = set(raws)
+        if refusal:
+            variant_refusals[vid] = refusal
         variant_prices[vid] = price
+    for vid, prices in conflicted.items():
+        if vid in variant_refusals:
+            continue
+        clean = variant_prices.get(vid)
+        if vid not in spellings_of or clean is None or any(
+            p is None or round(p, 2) != round(clean, 2) for p in prices
+        ):
+            variant_refusals[vid] = "variant_identity_conflict"
 
     writes = []
     refused = []
     skips: Dict[str, int] = {}
+    stock = stated_availability(availability_stated) if source == "refresh" else None
 
     def _skip(reason: str) -> None:
         skips[reason] = skips.get(reason, 0) + 1
 
     for offer in live:
+        if not seed_states_currency and str(offer.get("source_system") or "") in SEED_PROJECTED_OFFER_SOURCE_SYSTEMS:
+            _skip("refused_currency")
+            continue
         if offer.get("price_repaired"):
             # A generic listing read cannot supersede reviewed native-variant evidence.
             _skip("reviewed_price_repair")
             continue
-        if not currency or str(offer.get("currency") or "").strip().upper() != currency:
+        if currency_code(offer.get("currency")) != currency:
             _skip("currency_mismatch")
             continue
-        if offer.get("sku_currency") and str(offer["sku_currency"]).strip().upper() != currency:
+        if offer.get("sku_currency") and currency_code(offer["sku_currency"]) != currency:
             _skip("sku_currency_mismatch")
             continue
-        if offer.get("sku_key") == f"{product_key}{SKU_SUFFIX}":
+        product_level = offer.get("sku_key") == f"{product_key}{SKU_SUFFIX}"
+        if product_level:
             price = _positive_price(seed.get("price_amount"))
             if price is None:
                 _skip("no_seed_price")
                 continue
         else:
-            vid = _attached_variant_id(offer.get("source_variant_id"))
+            vid = _attached_variant_id(offer.get("source_variant_id"), page_urls)
             if vid in variant_refusals:
                 _skip(variant_refusals[vid])
                 continue
@@ -722,7 +1066,13 @@ def plan_attached_listing_offer_writes(
             refused.append({"offer_id": offer["offer_id"], "sku_key": offer.get("sku_key"),
                             "current": current, "read": price, "currency": currency})
             continue
-        writes.append({"offer_id": offer["offer_id"], "price": price, "currency": currency})
+        write = {"offer_id": offer["offer_id"], "price": price, "currency": currency}
+        if product_level and stock is not None:
+            write["availability"] = stock
+        writes.append(write)
+    if not writes and skips and set(skips) == {"refused_currency"}:
+        # Every live row was one the readers withhold: the seed itself is refused, and counted so.
+        return {"status": "refused_currency", "writes": [], "skips": skips, "refused": refused}
     return {"status": "planned", "writes": writes, "skips": skips, "refused": refused}
 
 
@@ -735,25 +1085,172 @@ def _positive_price(value: Any) -> Optional[float]:
 
 
 async def sync_attached_listing_offers(
-    seed: Dict[str, Any], *, source: str, currency_read: bool = False
+    seed: Dict[str, Any], *, source: str, currency_read: bool = False, availability_stated: Optional[str] = None
 ) -> Dict[str, Any]:
     """Write a seed's vouched price onto its listing's offer rows on the attached canonical.
 
     `synced` (target `attached`) when at least one row was written. Otherwise the plan's status,
     or `listing_offer_not_written` with the per-row reasons. Raises nothing the caller does not
     already catch (`sync_offer_for_seed`)."""
-    seed_id = seed.get("id")
+    if source not in ATTACHED_PRICE_SOURCES:
+        # jsonb_set is strict: a NULL marker would null the whole payload. Refuse anything else up front.
+        raise ValueError(f"attached listing lane: unknown price source {source!r}")
     product_key = str(seed.get("attached_product_key") or "")
     rows = await database.fetch_all(ATTACHED_LISTING_OFFERS_SQL, {"product_key": product_key})
+    rows = [dict(r) for r in rows or []]
+    stated = availability_stated if attached_availability_write_enabled() else None
     plan = plan_attached_listing_offer_writes(
-        seed, [dict(r) for r in rows or []], source=source, currency_read=currency_read
+        seed, rows, source=source, currency_read=currency_read, availability_stated=stated,
     )
-    if plan["status"] == "currency_not_read":
+    result = await _price_listing_rows(seed, product_key, rows, plan, source=source, target="attached")
+    if source == "refresh" and stated_availability(stated) and not result.get("availability_written"):
+        # The page stated a stock and no product-level row took it (no such row, its price was refused, the
+        # row changed since the read): counted, so a run that writes none says so.
+        result["availability_skipped"] = 1
+    return result
+
+
+# ── the mirror's variant rows ────────────────────────────────────────────────────────────────────
+#
+# THE GAP (2026-10-31). A seed WITH a mirror product took only the mirror's product-level row
+# (`upsert_catalog_offer_from_seed_row`, sku `<pk>::canonical`). The mirror product also carries
+# VARIANT rows -- `scripts/backfill_variant_identity_skus` (sku `<pk>::v:<vid>`, source_ref = the
+# listing URL), `catalog_variant_offer_projection` (same shape, payload external_seed_id) and the
+# mirror's own older per-variant rows (source_variant_id `<source_product_id>:<vid>`, source_ref =
+# the seed id) -- and the PDP prices a variant from the row keyed by its `source_variant_id`. Nothing
+# re-priced those: the attached lane runs only when there is no mirror. Measured on prod 2026-10-31:
+# 7,882 variant rows on 4,236 live mirror products, 7,881 never price-checked, and 1,055 differing
+# from a crawl of the same variant made after the row was written (552 by >10%, 554 serving content
+# keys). In a 146-variant sample checked against the stores' live prices, 17 of 46 misses were this:
+# the product-level row held the store's price, the variant row a 09-08 price.
+#
+# THE RULE IS THE ATTACHED LANE'S (`plan_attached_listing_offer_writes`): only this listing's rows, one
+# seller, the row's own currency, a variant's own price matched on the merchant's variant id, only when
+# the refresh re-read every stored variant, inside the ratio band, never over a reviewed price repair.
+# PLUS TWO CHECKS the mirror upsert makes and the planner cannot see here (PR controller review of
+# #2684): the product-level row, which carries the mirror's seller, is not in the planner's input, so
+# (1) a row under any seller but the MIRROR's is never written (`mirror_other_seller`), and (2) a row
+# in another market than the one the mirror upsert writes is never written (`mirror_market_mismatch`;
+# the upsert refuses the same pair, `catalog_offers.market = EXCLUDED.market`). The product-level row
+# itself (by sku AND by the mirror's offer id) is left to the upsert, which owns it, and only a
+# `refresh` asks: an employee edit moves no variant row (the variants in the seed are not its claim).
+# `scripts/ops/plan_mirror_variant_reprice.py` runs this exact planner read-only over every mirror.
+MIRROR_VARIANT_REPRICE_ENV = "EXTERNAL_OFFER_MIRROR_VARIANT_REPRICE_ENABLED"
+
+
+def mirror_variant_reprice_enabled() -> bool:
+    """Kill switch, default ON: the lane's rules are the attached lane's, which is live."""
+    return os.getenv(MIRROR_VARIANT_REPRICE_ENV, "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _native_variant_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The row with `source_variant_id` as the merchant's own id.
+
+    The mirror's older per-variant SKUs spell it `<source_product_id>:<vid>`; the planner matches the
+    bare id. Only that exact prefix, and only onto a merchant-issued id (8+ digits), the rule
+    `catalog_variant_price_repair.resolve_native_variant` applies to the same rows. Anything else is
+    left as written, so it stays `variant_not_on_seed` rather than matching by accident."""
+    vid = str(row.get("source_variant_id") or "")
+    product = _json_value(row.get("read_product")) or {}
+    prefix = str(product.get("source_product_id") or "") + ":" if isinstance(product, dict) else ":"
+    if prefix != ":" and vid.startswith(prefix) and re.fullmatch(r"[0-9]{8,}", vid[len(prefix):]):
+        return {**row, "source_variant_id": vid[len(prefix):]}
+    return row
+
+
+# The mirror lane's own row skips, kept apart from the attached lane's buckets in every report.
+MIRROR_VARIANT_SKIP_PREFIX = "mirror_variants_"
+
+
+def plan_mirror_variant_writes(
+    seed: Dict[str, Any], product_key: str, merchant_id: str, rows: list, *, currency_read: bool
+) -> Dict[str, Any]:
+    """Pure: which of a mirror product's variant rows take which price from this refresh.
+
+    `rows` are ATTACHED_LISTING_OFFERS_SQL's for the mirror product. Returns the attached planner's
+    shape ({"status", "writes", "skips", "refused"}) plus `rows` (the rows planned, as matched), or
+    status `no_variant_offer` when the mirror has no row besides its product-level one. No IO."""
+    canonical_sku = derive_mirror_sku_key(product_key)
+    canonical_offer = derive_mirror_offer_id(product_key)
+    variant_rows = [r for r in rows if r["sku_key"] != canonical_sku and r["offer_id"] != canonical_offer]
+    if not variant_rows:
+        return {"status": "no_variant_offer", "writes": [], "skips": {}, "refused": [], "rows": []}
+    # The market the mirror upsert writes (raises SeedOfferCurrencyRefused as the upsert does; the
+    # caller runs this only after the upsert accepted the seed).
+    _, market = seed_offer_currency_and_market(product_key, seed, seed_offer_amount(seed))
+    skips: Dict[str, int] = {}
+    candidates = []
+    for row in variant_rows:
+        if str(row.get("merchant_id") or "") != merchant_id:
+            skips["mirror_other_seller"] = skips.get("mirror_other_seller", 0) + 1
+        elif str(row.get("market") or "").strip().upper() != market:
+            skips["mirror_market_mismatch"] = skips.get("mirror_market_mismatch", 0) + 1
+        else:
+            candidates.append(_native_variant_row(row))
+    if not candidates:
+        return {"status": "planned", "writes": [], "skips": skips, "refused": [], "rows": []}
+    plan = plan_attached_listing_offer_writes(
+        {**seed, "attached_product_key": product_key}, candidates, source="refresh", currency_read=currency_read
+    )
+    merged = dict(plan.get("skips") or {})
+    for reason, n in skips.items():
+        merged[reason] = merged.get(reason, 0) + n
+    return {**plan, "skips": merged, "rows": candidates}
+
+
+async def sync_mirror_variant_offers(
+    seed: Dict[str, Any], product_key: str, merchant_id: str, *, currency_read: bool,
+    progress: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """Re-price the variant rows on a seed's mirror product from a refresh's re-read.
+
+    `synced` when at least one row was written, `no_variant_offer` when the mirror has no variant
+    row, otherwise the plan's status or `listing_offer_not_written`, with the per-row reasons.
+    `progress["written"]` counts rows as they land, so a caller that catches a failure mid-way can
+    still report what was written."""
+    rows = [dict(r) for r in await database.fetch_all(ATTACHED_LISTING_OFFERS_SQL, {"product_key": product_key}) or []]
+    plan = plan_mirror_variant_writes(seed, product_key, merchant_id, rows, currency_read=currency_read)
+    if plan["status"] == "no_variant_offer":
+        return {"seed_id": seed.get("id"), "status": "no_variant_offer", "product_key": product_key}
+    return await _price_listing_rows(
+        {**seed, "attached_product_key": product_key}, product_key, plan.pop("rows"), plan,
+        source="refresh", target="mirror_variants", progress=progress,
+    )
+
+
+def _returned_flag(row: Any, key: str) -> bool:
+    """A boolean the UPDATE's RETURNING named; False when the row does not carry it."""
+    try:
+        return bool(row[key])
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+async def _price_listing_rows(
+    seed: Dict[str, Any], product_key: str, rows: list, plan: Dict[str, Any], *, source: str,
+    target: str, progress: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """Write one listing's planned rows (`plan_attached_listing_offer_writes`' shape), logging refusals."""
+    seed_id = seed.get("id")
+    if plan["status"] in ("currency_not_read", "refused_currency"):
         logger.warning({
             "event": "external_offer_attached_refused",
-            "reason": "currency_not_read",
+            "reason": plan["status"],
             "seed_id": seed_id,
             "product_key": product_key,
+            "target": target,
+            "rows_refused": int((plan.get("skips") or {}).get("refused_currency") or 0),
+        })
+    elif plan["skips"].get("refused_currency"):
+        # An employee edit of a seed that states no currency: its seed-projected rows were refused
+        # beside rows that still write, so the seed reports `synced`. Logged so they are seen.
+        logger.warning({
+            "event": "external_offer_attached_refused",
+            "reason": "refused_currency",
+            "seed_id": seed_id,
+            "product_key": product_key,
+            "target": target,
+            "rows_refused": plan["skips"]["refused_currency"],
         })
     for refused in plan.get("refused") or []:
         # WARNING, not INFO: prod drops module-logger INFO. One line per refused row, for review.
@@ -762,11 +1259,18 @@ async def sync_attached_listing_offers(
             "reason": "price_ratio_out_of_bounds",
             "seed_id": seed_id,
             "product_key": product_key,
+            "target": target,
             **refused,
         })
     if plan["status"] != "planned":
-        return {"seed_id": seed_id, "status": plan["status"], "product_key": product_key}
+        result = {"seed_id": seed_id, "status": plan["status"], "product_key": product_key}
+        # The mirror lane reports its pre-plan skips (another seller, another market) even when nothing
+        # was planned; the attached lane's unwritten statuses are reported as they always were.
+        if target != "attached" and plan.get("skips"):
+            result["offer_skips"] = dict(plan["skips"])
+        return result
     written = 0
+    stock_written: Dict[str, int] = {}
     skips = dict(plan["skips"])
     update_sql = (
         ATTACHED_LISTING_OFFER_UPDATE_SQL
@@ -775,27 +1279,37 @@ async def sync_attached_listing_offers(
     )
     for write in plan["writes"]:
         read = next(o for o in rows if o["offer_id"] == write["offer_id"])
-        values = {**write, **{key: read[key] for key in ("read_offer", "read_sku", "read_product")}}
+        values = {"availability": None, **write, **{key: read[key] for key in ("read_offer", "read_sku", "read_product")},
+                  "read_source": source}
         # RETURNING, because `execute` reports no row count: a row the guard no longer matches
         # (currency moved, offer suppressed since the read) is a skip, not a write.
-        if await database.fetch_one(update_sql, values):
+        row = await database.fetch_one(update_sql, values)
+        if row:
             written += 1
+            if write.get("availability") and _returned_flag(row, "stock_written"):
+                stock_written[write["availability"]] = stock_written.get(write["availability"], 0) + 1
+            if progress is not None:
+                progress["written"] = written
         else:
             skips["changed_since_read"] = skips.get("changed_since_read", 0) + 1
     result = {
         "seed_id": seed_id,
         "product_key": product_key,
-        "target": "attached",
+        "target": target,
         "offers_written": written,
         "offer_skips": skips,
     }
+    if stock_written:
+        # Offer rows given the page's stock (ATTACHED_AVAILABILITY_WRITE_ENV), by value: the run summary's count.
+        result["availability_written"] = dict(stock_written)
     if written:
         return {**result, "status": "synced"}
     return {**result, "status": "listing_offer_not_written"}
 
 
 async def sync_offer_for_seed(
-    seed_id: str, *, attached_price_source: Optional[str] = None, currency_read: bool = False
+    seed_id: str, *, attached_price_source: Optional[str] = None, currency_read: bool = False,
+    availability_stated: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Re-project one external seed's catalog_offers row from its current state.
 
@@ -803,14 +1317,17 @@ async def sync_offer_for_seed(
     must not break them. No-op (skipped) when the flag is off, the seed is gone,
     it has no external_product_id, or it has neither a mirror product (the
     materialization job owns product creation) nor an attached canonical. A seed
-    with a mirror upserts the mirror's offer; an attached seed without one prices
-    its listing's existing rows on the canonical (`sync_attached_listing_offers`).
+    with a mirror upserts the mirror's offer and, on a `refresh`, re-prices the
+    mirror's variant rows (`sync_mirror_variant_offers`, reported as `variant_status`
+    beside the mirror's `synced`); an attached seed without one prices its
+    listing's existing rows on the canonical (`sync_attached_listing_offers`).
     Returns a small status dict.
 
     `attached_price_source` is the caller vouching that the seed's price is
     CURRENT, and how: `refresh` (re-read from the served page this run;
     `currency_read` says the page named the currency) or `employee_edit` (an
-    employee set the price). See ATTACHED_PRICE_SOURCES. The attached lane
+    employee set the price). See ATTACHED_PRICE_SOURCES. `availability_stated` is the stock
+    the refresh read on the page this run (ATTACHED_AVAILABILITY_WRITE_ENV). The attached lane
     stamps the listing's rows `updated_at` and `price_checked_at` with NOW(), and
     the mirror upsert stamps `price_checked_at` on the same vouching
     (`price_was_read`). A caller that merely
@@ -831,6 +1348,14 @@ async def sync_offer_for_seed(
         if not row:
             return {"seed_id": seed_id, "status": "seed_missing"}
         seed = dict(row)
+        seed_status = str(seed.get("status") or "").strip().lower() or SEED_SERVED_STATUS
+        if seed_status != SEED_SERVED_STATUS:
+            # FIX_PLAN D-11 / review BD-2: ONLY A SERVED SEED PROJECTS. A draft, or a seed someone took down
+            # (disabled, inactive, paused), is not served, so no writer may put its price on a served offer row
+            # (the seed_data writer and the reconciler reach here too, not only the employee edit).
+            if seed_status == SEED_DRAFT_STATUS:
+                return {"seed_id": seed_id, "status": "seed_draft"}
+            return {"seed_id": seed_id, "status": SEED_NOT_SERVED_SYNC_STATUS, "seed_status": seed_status}
         external_product_id = seed.get("external_product_id")
         if not external_product_id:
             return {"seed_id": seed_id, "status": "no_external_product_id"}
@@ -842,18 +1367,55 @@ async def sync_offer_for_seed(
                 # products): there is no mirror to upsert, but the canonical carries this
                 # listing's offer rows, and those are what the PDP reads.
                 return await sync_attached_listing_offers(
-                    seed, source=attached_price_source, currency_read=currency_read
+                    seed, source=attached_price_source, currency_read=currency_read,
+                    availability_stated=availability_stated,
                 )
             # The mirror hasn't materialized this seed's product yet (or under a
             # different provenance); the batch job owns product creation. Skip.
             return {"seed_id": seed_id, "status": "no_mirror_product"}
 
         product_key = mirror["product_key"]
-        await upsert_catalog_offer_from_seed_row(
-            product_key, seed, merchant_id=mirror["merchant_id"],
-            price_read=price_was_read(attached_price_source, currency_read),
-        )
-        return {"seed_id": seed_id, "status": "synced", "product_key": product_key, "target": "mirror"}
+        try:
+            outcome = await upsert_catalog_offer_from_seed_row(
+                product_key, seed, merchant_id=mirror["merchant_id"],
+                price_read=price_was_read(attached_price_source, currency_read),
+            )
+        except SeedOfferCurrencyRefused as refused:
+            # Not a failure: the seed states no currency (or market) for its amount, so nothing is
+            # written. Its own status, so refresh counters and readiness can tell it from an exception.
+            logger.warning({"event": "external_offer_dual_write_refused_currency", "seed_id": seed_id, "reason": str(refused)})
+            return {"seed_id": seed_id, "status": "refused_currency", "product_key": product_key, "error": str(refused)}
+        if outcome == MIRROR_OFFER_FROZEN_MARKET_MISMATCH:
+            # The stored row is declared for another market: nothing was written, so it is not `synced`.
+            logger.warning({"event": "external_offer_dual_write_frozen_market_mismatch", "seed_id": seed_id,
+                            "product_key": product_key})
+        status = "frozen_market_mismatch" if outcome == MIRROR_OFFER_FROZEN_MARKET_MISMATCH else "synced"
+        result = {"seed_id": seed_id, "status": status, "product_key": product_key, "target": "mirror"}
+        if attached_price_source == "refresh" and mirror_variant_reprice_enabled():
+            # The variant rows the PDP prices from (see `sync_mirror_variant_offers`). The mirror row
+            # is already written, so a failure here is reported beside it, never instead of it.
+            progress = {"written": 0}
+            try:
+                variants = await sync_mirror_variant_offers(
+                    seed, product_key, mirror["merchant_id"], currency_read=currency_read, progress=progress
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning({
+                    "event": "external_offer_mirror_variants_failed",
+                    "seed_id": seed_id,
+                    "product_key": product_key,
+                    "rows_written_before_failure": progress["written"],
+                    "error": str(exc)[:300],
+                })
+                variants = {"status": "error", "offers_written": progress["written"]}
+            result["variant_status"] = variants.get("status")
+            result["variant_offers_written"] = int(variants.get("offers_written") or 0)
+            if variants.get("offer_skips"):
+                # Own buckets: the attached lane's `variant_not_re_read` and this lane's never sum.
+                result["offer_skips"] = {
+                    MIRROR_VARIANT_SKIP_PREFIX + reason: n for reason, n in variants["offer_skips"].items()
+                }
+        return result
     except Exception as exc:  # noqa: BLE001
         logger.warning({
             "event": "external_offer_dual_write_failed",

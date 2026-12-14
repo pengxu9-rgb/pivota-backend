@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from scripts.repair_missing_variant_offers import TARGETS,validate_target
+from scripts.repair_missing_variant_offers import ENVIRONMENTS,expected_target,validate_target
 CONTRACT='withdraw-invalid-catalog-links-v1'
 
 async def run(environment,apply=False,expected_hash=None):
@@ -15,7 +15,7 @@ async def run(environment,apply=False,expected_hash=None):
     await database.connect()
     try:
         identity=await database.fetch_one('SELECT current_database() AS db,host(inet_server_addr()) AS addr')
-        if (identity['addr'],identity['db'])!=TARGETS[environment]:
+        if (identity['addr'],identity['db'])!=expected_target():
             raise RuntimeError('catalog_server_target_refused')
         async with database.transaction():
             await database.execute("SET LOCAL statement_timeout='10000'")
@@ -25,7 +25,7 @@ async def run(environment,apply=False,expected_hash=None):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--environment',choices=sorted(TARGETS),default='staging')
+    p.add_argument('--environment',choices=sorted(ENVIRONMENTS),default='staging')
     p.add_argument('--apply',action='store_true')
     p.add_argument('--expect-contract')
     p.add_argument('--expect-plan-sha256')

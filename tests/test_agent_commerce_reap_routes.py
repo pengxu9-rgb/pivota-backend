@@ -269,12 +269,22 @@ async def _db():
     had_seed_table = await database.fetch_one(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'external_product_seeds'"
     ) is not None
+    # A table ANOTHER suite left behind may be narrower than these tests write (the sweep runs every file in
+    # one database, in collection order: #2605's resume tests met one without `attached_variant_id`). Set it
+    # aside for this test and put it back after, so neither suite sees the other's shape.
+    stashed_seed_table = False
+    if had_seed_table:
+        columns = {row["name"] for row in await database.fetch_all("PRAGMA table_info(external_product_seeds)")}
+        if not _SEED_TABLE_COLUMNS <= columns:
+            await database.execute(f"DROP TABLE IF EXISTS {_SEED_TABLE_STASH}")
+            await database.execute(f"ALTER TABLE external_product_seeds RENAME TO {_SEED_TABLE_STASH}")
+            stashed_seed_table, had_seed_table = True, False
     if not had_seed_table:
         await database.execute(
             "CREATE TABLE external_product_seeds ("
             "id TEXT PRIMARY KEY, status TEXT, domain TEXT, market TEXT, "
             "destination_url TEXT, canonical_url TEXT, attached_product_key TEXT, attached_variant_id TEXT, "
-            "seed_data TEXT)"
+            "seed_data TEXT, price_currency TEXT)"
         )
 
     for table in CATALOG_TABLES + ("buyer_identity_links", "shop_users"):
@@ -290,6 +300,16 @@ async def _db():
         )
         if not had_seed_table:
             await database.execute("DROP TABLE external_product_seeds")
+        if stashed_seed_table:
+            await database.execute(f"ALTER TABLE {_SEED_TABLE_STASH} RENAME TO external_product_seeds")
+
+
+#: The seed-table columns these tests write; a table left behind without one of them is set aside.
+_SEED_TABLE_COLUMNS = frozenset({
+    "id", "status", "domain", "market", "destination_url", "canonical_url",
+    "attached_product_key", "attached_variant_id", "seed_data", "price_currency",
+})
+_SEED_TABLE_STASH = "external_product_seeds__stashed_by_reap_routes"
 
 
 @pytest.fixture(autouse=True)
@@ -631,6 +651,27 @@ async def test_cart_link_needs_a_fresh_tierb_verdict_before_minting_a_buyer(clie
         assert _error(response) == "merchant_not_eligible"
     assert await database.fetch_val("SELECT COUNT(*) FROM buyer_identity_links") == 0
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+async def test_opted_in_reap_cart_keeps_the_winning_offer(client, monkeypatch):
+    for sql in (REPO_ROOT / "db/migrations/320_offer_trace.sql").read_text().split(";"):
+        if sql.strip():
+            await database.execute(sql)
+    await _seed_tierb_shopify_item()
+    await _seed_tierb_verdict()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_AGENT_IDS", AGENT)
+    trace = {"request_id": str(uuid.uuid4()), "action_id": str(uuid.uuid4()), "entry_mode": "external_link"}
+    request = _body(item_source="cart_link", offer_trace=trace)
+    created = await client.post(f"{BASE}/purchases", json=request)
+    assert created.status_code == 202, created.text
+    pid = created.json()["purchase_id"]
+    assert (await client.post(f"{BASE}/purchases", json=request)).json()["purchase_id"] == pid
+    rows = await database.fetch_all(
+        "SELECT * FROM offer_checkout_bindings WHERE rail='reap' AND rail_purchase_id=:id", {"id":pid})
+    assert len(rows) == 1 and rows[0]["request_id"] == trace["request_id"]
+    assert rows[0]["variant_id"] == "50041364447509" and rows[0]["unit_minor"] == 4250
 
 
 async def test_cart_link_route_builds_server_priced_item_and_owned_click(client, monkeypatch):
@@ -1294,6 +1335,269 @@ async def test_a_purchase_opens_and_the_response_says_so(client):
     assert row["market_country"] == "US"
     assert row["agent_id"] == AGENT
     assert row["agent_user_ref_hash"] == hash_agent_user_ref(USER_REF)
+
+
+async def _agent_purchase_parents(purchase_id: str) -> list:
+    return [
+        dict(r) for r in await database.fetch_all(
+            "SELECT * FROM agent_purchases WHERE rail = 'reap' AND rail_purchase_id = :i",
+            {"i": purchase_id},
+        )
+    ]
+
+
+async def test_an_opened_purchase_gets_its_rail_neutral_parent_when_the_ledger_is_on(
+    client, monkeypatch
+):
+    """Payment orchestration P0: the parent is written after the create commits, copied from the
+    committed row, and the 202 the agent sees is unchanged."""
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    purchase_id = resp.json()["purchase_id"]
+    assert set(resp.json()) == {
+        "purchase_id", "status", "poll_after_seconds", "checkout_dispatch_state",
+        "contact_reentry_required",
+    }
+    [parent] = await _agent_purchase_parents(purchase_id)
+    assert parent["id"].startswith("pp_")
+    assert parent["executor"] == "rail_managed"
+    assert parent["agent_id"] == AGENT
+    assert parent["agent_user_ref_hash"] == hash_agent_user_ref(USER_REF)
+
+
+async def test_no_parent_is_written_while_the_ledger_is_off(client, monkeypatch):
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.delenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, raising=False)
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    assert await _agent_purchase_parents(resp.json()["purchase_id"]) == []
+
+
+async def test_a_failing_ledger_never_fails_or_rolls_back_the_purchase(client, monkeypatch):
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+
+    async def _boom(*a, **k):
+        raise RuntimeError("agent_purchases unavailable")
+
+    monkeypatch.setattr(agent_purchase_ledger, "ensure_reap_parent", _boom)
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    row = await _purchase_row(resp.json()["purchase_id"])
+    assert row["state"] == "resolving"
+
+
+async def test_a_stalled_ledger_write_cannot_hold_the_202(client, monkeypatch):
+    import asyncio
+    import time
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    monkeypatch.setattr(routes_reap, "_RECORD_PARENT_TIMEOUT_S", 0.05)
+
+    async def _stall(*a, **k):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(agent_purchase_ledger, "ensure_reap_parent", _stall)
+    await _seed_all()
+    started = time.monotonic()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    assert time.monotonic() - started < 5
+
+
+def _plan(parent: dict) -> dict:
+    raw = parent["routing_plan"]
+    return json.loads(raw) if isinstance(raw, str) else dict(raw)
+
+
+def _with_request_state(inner, **state):
+    """The app, with `state` already on the request's server-side state when the route runs: what the
+    rail-neutral route leaves there before it hands a request to this one."""
+
+    async def _app(scope, receive, send):
+        if scope["type"] == "http":
+            scope.setdefault("state", {}).update(state)
+        await inner(scope, receive, send)
+
+    return _app
+
+
+async def test_an_agent_that_calls_this_route_itself_is_recorded_as_the_decider(client, monkeypatch):
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    [parent] = await _agent_purchase_parents(resp.json()["purchase_id"])
+    assert _plan(parent) == {"rail": "reap", "executor": "rail_managed", "basis": "agent_selected_rail"}
+
+
+async def test_a_request_the_router_handed_over_records_the_routers_decision(client, monkeypatch):
+    """The value on the request state is the one the router really makes (`decision_record` of a real
+    `choose_rail` answer), not a hand-built look-alike."""
+    import db.agent_purchase_ledger as agent_purchase_ledger
+    from services.payment_orchestration import router as rail_router
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    choice = rail_router.choose_rail(
+        agent_id=AGENT, merchant_domain="brand.example", market_country="US", item_source="cart_link",
+        currency="USD", worker_alive=True)
+    assert choice.rail == "reap" and choice.dropped  # the other rail is off here, and says so
+    client._app = _with_request_state(
+        client._app, purchase_routing=rail_router.decision_record(choice, market_country="US"))
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    [parent] = await _agent_purchase_parents(resp.json()["purchase_id"])
+    assert _plan(parent) == {
+        "rail": "reap", "executor": "rail_managed", "basis": "orchestrator_selected_rail",
+        "dropped": dict(choice.dropped), "policy": rail_router.POLICY_VERSION, "market": "US",
+    }
+
+
+@pytest.mark.parametrize("left_on_state", [
+    None, "orchestrator_selected_rail", ["basis"], {}, {"dropped": {"a2a": "x"}}, {"basis": 7},
+])
+async def test_anything_else_on_the_request_state_is_ignored_and_never_fails_the_purchase(
+    client, monkeypatch, left_on_state
+):
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    client._app = _with_request_state(client._app, purchase_routing=left_on_state)
+    await _seed_all()
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert resp.status_code == 202
+    [parent] = await _agent_purchase_parents(resp.json()["purchase_id"])
+    assert _plan(parent) == {"rail": "reap", "executor": "rail_managed", "basis": "agent_selected_rail"}
+
+
+async def _lose_the_key_race(client, monkeypatch, same_body, *, loser_was_routed: bool):
+    """Send `same_body` again as a request whose replay read misses once (the race): it opens its own row,
+    loses the key claim and answers with the earlier request's purchase. Returns its response."""
+    from services.payment_orchestration import router as rail_router
+
+    real_replay, misses = routes_reap._replayed_purchase_id, []
+
+    async def _miss_once(**kwargs):
+        if not misses:
+            misses.append(1)
+            return None
+        return await real_replay(**kwargs)
+
+    monkeypatch.setattr(routes_reap, "_replayed_purchase_id", _miss_once)
+    if loser_was_routed:
+        choice = rail_router.choose_rail(
+            agent_id=AGENT, merchant_domain="brand.example", market_country="US", item_source="cart_link",
+            currency="USD", worker_alive=True)
+        client._app = _with_request_state(
+            client._app, purchase_routing=rail_router.decision_record(choice, market_country="US"))
+    response = await client.post(f"{BASE}/purchases", json=same_body)
+    assert response.status_code == 202 and misses == [1], response.text
+    return response
+
+
+@pytest.mark.parametrize("loser_was_routed", [True, False])
+async def test_a_request_that_lost_its_key_gives_the_winner_a_neutral_parent_when_it_has_none(
+    client, monkeypatch, loser_was_routed
+):
+    """The winner's own parent write FAILED. The loser is then its only second chance (nothing scheduled
+    heals a parent, and no parent means no events), so it writes one: `backfill`, never its own decision."""
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    await _seed_all()
+    same_body = _body()  # one key, one body, sent twice
+    real_ensure, calls = agent_purchase_ledger.ensure_reap_parent, []
+
+    async def _fail_first(rail_purchase_id, **kwargs):
+        calls.append((rail_purchase_id, dict(kwargs)))
+        if len(calls) == 1:
+            raise RuntimeError("agent_purchases unavailable")
+        return await real_ensure(rail_purchase_id, **kwargs)
+
+    monkeypatch.setattr(agent_purchase_ledger, "ensure_reap_parent", _fail_first)
+    first = await client.post(f"{BASE}/purchases", json=same_body)
+    assert first.status_code == 202, first.text
+    winner = first.json()["purchase_id"]
+    assert await _agent_purchase_parents(winner) == []
+
+    second = await _lose_the_key_race(client, monkeypatch, same_body, loser_was_routed=loser_was_routed)
+    assert second.json()["purchase_id"] == winner
+    [loser] = await database.fetch_all(
+        "SELECT id, state, refusal_reason FROM reap_agentic_purchases WHERE id <> :w", {"w": winner})
+    assert (loser["state"], loser["refusal_reason"]) == ("refused", "duplicate_idempotency_key")
+    # By purchase id, not "the table has one row": other files' parents can be in this table.
+    [parent] = await _agent_purchase_parents(winner)
+    assert _plan(parent) == {"rail": "reap", "executor": "rail_managed", "basis": "backfill"}
+    assert await _agent_purchase_parents(loser["id"]) == []
+    # The loser's call carried the neutral plan only: none of its own decision's keys.
+    assert calls[1] == (winner, {"basis": "backfill"})
+
+
+@pytest.mark.parametrize("winner_was_routed", [True, False])
+async def test_a_request_that_lost_its_key_cannot_change_the_parent_the_winner_wrote(
+    client, monkeypatch, winner_was_routed
+):
+    import db.agent_purchase_ledger as agent_purchase_ledger
+    from services.payment_orchestration import router as rail_router
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    await _seed_all()
+    same_body = _body()
+    plain_app = client._app
+    if winner_was_routed:
+        choice = rail_router.choose_rail(
+            agent_id=AGENT, merchant_domain="brand.example", market_country="US", item_source="cart_link",
+            currency="USD", worker_alive=True)
+        client._app = _with_request_state(
+            plain_app, purchase_routing=rail_router.decision_record(choice, market_country="US"))
+    first = await client.post(f"{BASE}/purchases", json=same_body)
+    winner = first.json()["purchase_id"]
+    [written] = await _agent_purchase_parents(winner)
+    assert _plan(written)["basis"] == ("orchestrator_selected_rail" if winner_was_routed else "agent_selected_rail")
+
+    client._app = plain_app
+    second = await _lose_the_key_race(client, monkeypatch, same_body, loser_was_routed=not winner_was_routed)
+    assert second.json()["purchase_id"] == winner
+    [after] = await _agent_purchase_parents(winner)
+    assert (after["id"], _plan(after)) == (written["id"], _plan(written))
+
+
+def test_only_the_decisions_own_keys_are_taken_from_the_request_state():
+    from types import SimpleNamespace
+
+    handed = {"basis": "buyer_selected_rail", "dropped": {"a2a": "not_selected"}, "policy": "env_v1",
+              "market": "US", "rail_purchase_id": "rp_other", "id": "pp_other"}
+    request = SimpleNamespace(state=SimpleNamespace(purchase_routing=handed))
+    assert routes_reap._handed_routing(request) == {
+        "basis": "buyer_selected_rail", "dropped": {"a2a": "not_selected"}, "policy": "env_v1", "market": "US"}
+    assert routes_reap._handed_routing(SimpleNamespace()) == {}
+
+
+async def test_a_caller_cannot_put_a_decision_on_the_request_state(client, monkeypatch):
+    """Nothing a caller sends lands on `request.state`: not a header, not a query value, not a body key."""
+    import db.agent_purchase_ledger as agent_purchase_ledger
+
+    monkeypatch.setenv(agent_purchase_ledger.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "1")
+    await _seed_all()
+    claim = {"basis": "orchestrator_selected_rail", "dropped": {"a2a": "claimed"}, "policy": "env_v1", "market": "US"}
+    resp = await client.post(
+        f"{BASE}/purchases?purchase_routing=orchestrator_selected_rail",
+        json=_body(), headers={"purchase-routing": json.dumps(claim), "x-purchase-routing": json.dumps(claim)},
+    )
+    assert resp.status_code == 202
+    [parent] = await _agent_purchase_parents(resp.json()["purchase_id"])
+    assert _plan(parent) == {"rail": "reap", "executor": "rail_managed", "basis": "agent_selected_rail"}
 
 
 async def test_the_price_is_our_catalogs_and_the_request_cannot_move_it(client):
@@ -3346,6 +3650,127 @@ async def test_the_priced_sku_is_the_lowest_one_with_an_offer(client, monkeypatc
     assert resp.status_code == 202, resp.text
 
 
+# ── a buyer-selected `variant_id`: the route resolves the catalog's own sku ─────────────────────
+#
+# Measured on prod 2026-10-13: a door that SPELLED the sku key for a selected variant (`<pk>::v::<n>` for a
+# mirror row, `<pk>::v:<n>` else) missed 878 of 6,336 variants on the Tier B domains (row_not_found): the
+# catalog spells one variant `::sku_<hash>`, `::v:<n>`, `::v::<n>` or `::v:retailer-<hash>`.
+
+
+def _variant_body(**over) -> Dict[str, Any]:
+    return _live_body(**{"variant_id": LIVE_VARIANT, **over})
+
+
+@pytest.mark.parametrize("skus,offers_on", [
+    (LIVE_STAGING_SKUS, None),                      # only the crawl lane's `::sku_<hash>` (the staging trial)
+    (LIVE_PROD_SKUS, None),                         # `::sku_<hash>` AND `::v:<n>`, both priced alike
+    (LIVE_PROD_SKUS, [LIVE_SKU_PROMOTED]),          # only the `::v:<n>` spelling carries an offer
+    (LIVE_PROD_SKUS, [LIVE_SKU_CRAWL]),             # only the `::sku_<hash>` spelling carries an offer
+], ids=["sku-only", "two-spellings", "v-priced", "sku-priced"])
+async def test_a_selected_variant_id_is_bought_whatever_the_catalog_calls_its_sku(client, monkeypatch, skus, offers_on):
+    await _seed_live_mirror(skus=skus, offers_on=offers_on)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_variant_body())
+    assert resp.status_code == 202, resp.text
+    purchase = await _purchase_row(resp.json()["purchase_id"])
+    assert f"https://{LIVE_DOMAIN}/cart/{LIVE_VARIANT}:1?" in purchase["cart_url"]
+    assert (purchase["our_price_minor"], purchase["currency"]) == (1399, "USD")
+
+
+async def test_spellings_of_the_selected_variant_that_disagree_on_price_are_refused(client, monkeypatch):
+    await _seed_live_mirror()
+    await database.execute("UPDATE catalog_offers SET merchant_effective_price = '12.99' WHERE sku_key = :s",
+                           {"s": LIVE_SKU_PROMOTED})
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_variant_body())
+    assert resp.status_code == 409 and _error(resp) == "row_price_ambiguous"
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+async def test_a_selected_variant_id_no_sku_names_is_refused_and_writes_nothing(client, monkeypatch):
+    await _seed_live_mirror()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_variant_body(variant_id="49819267309999"))
+    assert resp.status_code == 409 and _error(resp) == "row_variant_unverified"
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchase_keys") == 0
+
+
+@pytest.mark.parametrize("over", [
+    {"variant_key": LIVE_SKU_CRAWL},                 # two selectors
+    {"item_source": "reap_variant"},                 # a cart-link selector on the variant lane
+    {"variant_id": "0123"}, {"variant_id": 49819267301653}, {"variant_id": "4981926730165x"},
+])
+async def test_a_variant_id_that_is_not_one_clean_cart_link_selector_is_invalid(client, monkeypatch, over):
+    await _seed_live_mirror()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_variant_body(**over))
+    assert resp.status_code == 400 and _error(resp) == "invalid_request"
+
+
+async def test_a_variant_id_attempt_replays_and_recovers_by_what_was_sent(client, monkeypatch):
+    await _seed_live_mirror()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    body = _variant_body(idempotency_key="k-variant-id")
+    first = await client.post(f"{BASE}/purchases", json=body)
+    assert first.status_code == 202, first.text
+    again = await client.post(f"{BASE}/purchases", json=body)
+    assert again.status_code == 202 and again.json()["purchase_id"] == first.json()["purchase_id"]
+    recovered = await client.post(f"{BASE}/purchases/recover", json=body)
+    assert recovered.status_code == 200 and recovered.json()["id"] == first.json()["purchase_id"]
+    # The same key for the same variant SPELLED as a sku key is a different body: never the same attempt.
+    keyed = await client.post(f"{BASE}/purchases", json=_live_body(idempotency_key="k-variant-id", variant_key=LIVE_SKU_CRAWL))
+    assert keyed.status_code == 409 and _error(keyed) == "idempotency_conflict"
+    # Nor is a `variant_key` that happens to be the bare digits: the fingerprint marks which selector it holds.
+    bare = await client.post(f"{BASE}/purchases", json=_live_body(idempotency_key="k-variant-id", variant_key=LIVE_VARIANT))
+    assert bare.status_code == 409 and _error(bare) == "idempotency_conflict"
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
+
+
+async def test_a_selected_variant_whose_sku_is_another_listings_is_refused_as_prepare_refuses_it(client, monkeypatch):
+    # Review of #2605 (reproduced): a Shopify product with a sku another merchant's lane wrote, naming variant 999,
+    # carrying an offer by the product's own seller. Selecting 999 must not mint judydoll-style /cart/999.
+    await _seed_catalog()
+    await database.execute("UPDATE catalog_skus SET source_variant_id = '41000000000001' WHERE sku_key = :s", {"s": SKU_KEY})
+    foreign = f"{PRODUCT_KEY}::v:retailer-abc"
+    await database.execute(
+        "INSERT INTO catalog_skus (sku_key, product_key, merchant_id, platform, source_product_id, source_variant_id, title, currency) "
+        "VALUES (:sk, :pk, 'merch_other', 'shopify', '1001', '999', 'Other', 'USD')", {"sk": foreign, "pk": PRODUCT_KEY})
+    await database.execute(
+        "INSERT INTO catalog_offers (offer_id, sku_key, product_key, merchant_id, currency, merchant_effective_price) "
+        "VALUES ('off_foreign', :sk, :pk, 'm_brand', 'USD', '42.50')", {"sk": foreign, "pk": PRODUCT_KEY})
+    await database.execute("INSERT INTO tierb_cart_link_eligibility (shop_domain, market, verdict, checked_at) "
+                           "VALUES (:d, 'US', 'ELIGIBLE', CURRENT_TIMESTAMP)", {"d": DOMAIN})
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_body(item_source="cart_link", variant_key=None, variant_id="999"))
+    assert resp.status_code == 409 and _error(resp) == "row_variant_unverified", resp.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+async def test_a_placeholder_only_mirror_buys_only_the_variant_its_storefront_proof_names(client, monkeypatch):
+    # No real sku: the no-key path proves the variant from the seed; a selection of ANY other id is refused,
+    # never answered with the proven one (the check that the loaded variant IS the selected one).
+    await _seed_live_mirror(skus=LIVE_STAGING_SKUS[:1])
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    wrong = await client.post(f"{BASE}/purchases", json=_variant_body(variant_id="49819267309999"))
+    assert wrong.status_code == 409 and _error(wrong) == "row_variant_unverified", wrong.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+    right = await client.post(f"{BASE}/purchases", json=_variant_body())
+    assert right.status_code == 202, right.text
+    assert f"/cart/{LIVE_VARIANT}:1?" in (await _purchase_row(right.json()["purchase_id"]))["cart_url"]
+
+
+async def test_the_only_variant_selected_by_id_is_priced_as_without_a_selection(client, monkeypatch):
+    # A one-variant mirror whose only offer is on its `::canonical` placeholder (sole live variant): bought with
+    # no key, so it must be bought with its own id too -- a named sku would never read the placeholder's price.
+    await _seed_live_mirror(skus=LIVE_STAGING_SKUS, offers_on=[LIVE_SKU_CANONICAL])
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    resp = await client.post(f"{BASE}/purchases", json=_variant_body())
+    assert resp.status_code == 202, resp.text
+    row = await _purchase_row(resp.json()["purchase_id"])
+    assert f"/cart/{LIVE_VARIANT}:1?" in row["cart_url"] and row["our_price_minor"] == 1399
+
+
 def test_the_cart_sku_choice_rule_accepts_and_refuses_by_distinct_variant():
     choose = routes_reap._cart_sku_choice
     rows = lambda pairs: [{"sku_key": k, "source_variant_id": v} for k, v in pairs]  # noqa: E731
@@ -3401,7 +3826,7 @@ async def test_a_mirror_row_with_no_fresh_storefront_proof_is_refused(client, mo
     assert resp.status_code == 409 and _error(resp) == "row_variant_unverified"
 
 
-# ── option 1: a MULTI-variant product whose seed NAMES one variant (Peng, 2026-09-29) ────────
+# ── option 1: a MULTI-variant product whose seed NAMES one variant (the owner, 2026-09-29) ────────
 #
 # The live judydoll row as it really is: 8 shades on the storefront (tests/fixtures/judydoll_*
 # products_js), a seed naming 07 BURGUNDY INK (tests/fixtures/judydoll_*_seed, staging), and the
@@ -3817,11 +4242,13 @@ KRAVE_PLACEHOLDER = f"{KRAVE_PK}::canonical"
 KRAVE_REAL = f"{KRAVE_PK}::sku_3c1f0e9a7b2d4c6e8f01"
 
 
-async def _seed_krave_mirror(*, offers, market="US", live_variant_count=1, real_sku=True):
+async def _seed_krave_mirror(*, offers, market="US", live_variant_count=1, real_sku=True,
+                             seed_currency=None, page_currency=None):
     """`offers`: [(sku_key, merchant_id, price)] -- USD, in_stock, market 'US' (the mirror writer's
     column default) -- or [(sku_key, merchant_id, price, {column: value})] to override any of
     currency / market / availability / suppression_reason / suppressed_at. `market` is the seed's
-    and the Tier B verdict's; the buyer's market is the shipping country (`_krave_body`)."""
+    and the Tier B verdict's; the buyer's market is the shipping country (`_krave_body`).
+    `seed_currency` / `page_currency`: the seed's price_currency column and snapshot.price_currency."""
     await database.execute(
         "INSERT INTO catalog_products (product_key, merchant_id, platform, source_product_id, title, "
         "brand, category, product_type, source_domain, source_system, source_ref, seller_ref, "
@@ -3840,12 +4267,13 @@ async def _seed_krave_mirror(*, offers, market="US", live_variant_count=1, real_
         )
     for i, (sku_key, merchant_id, price, *extra) in enumerate(offers):
         cols = {"currency": "USD", "market": "US", "availability": "in_stock",
-                "suppression_reason": None, "suppressed_at": None, **(extra[0] if extra else {})}
+                "suppression_reason": None, "suppressed_at": None, "source_system": None,
+                **(extra[0] if extra else {})}
         await database.execute(
             "INSERT INTO catalog_offers (offer_id, sku_key, product_key, merchant_id, currency, market, "
-            "merchant_effective_price, availability, suppression_reason, suppressed_at) VALUES "
-            "(:oid, :sk, :pk, :m, :currency, :market, :p, :availability, :suppression_reason, "
-            ":suppressed_at)",
+            "merchant_effective_price, availability, suppression_reason, suppressed_at, source_system) "
+            "VALUES (:oid, :sk, :pk, :m, :currency, :market, :p, :availability, :suppression_reason, "
+            ":suppressed_at, :source_system)",
             {"oid": f"off_krave_{i}", "sk": sku_key, "pk": KRAVE_PK, "m": merchant_id, "p": price,
              **cols},
         )
@@ -3860,13 +4288,15 @@ async def _seed_krave_mirror(*, offers, market="US", live_variant_count=1, real_
             "checked_at": datetime.now(timezone.utc).isoformat(),
         },
     }}
+    if page_currency is not None:
+        seed["snapshot"]["price_currency"] = page_currency
     await database.execute(
         "INSERT INTO external_product_seeds (id, status, domain, market, destination_url, "
-        "canonical_url, attached_product_key, attached_variant_id, seed_data) VALUES "
-        "(:id, 'active', :d, :mk, :dest, NULL, :pk, NULL, :sd)",
+        "canonical_url, attached_product_key, attached_variant_id, seed_data, price_currency) VALUES "
+        "(:id, 'active', :d, :mk, :dest, NULL, :pk, NULL, :sd, :ccy)",
         {"id": KRAVE_SEED, "d": KRAVE_DOMAIN, "mk": market,
          "dest": f"https://{KRAVE_DOMAIN}/products/24-carrot-retinal", "pk": KRAVE_PK,
-         "sd": json.dumps(seed)},
+         "sd": json.dumps(seed), "ccy": seed_currency},
     )
     await database.execute(
         "INSERT INTO tierb_cart_link_eligibility (shop_domain, market, verdict, checked_at) "
@@ -3980,6 +4410,54 @@ async def test_a_mirror_row_placeholder_price_refusals(client, monkeypatch, offe
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
+# ── an offer copied off a seed is a price only in that seed's currency (the owner 2026-10-19) ──────
+#
+# US search served SKINTIFIC's set at USD 23.56: 20 offers the variant backfill copied off
+# seed_data.variants, after the seed was re-read in AUD. This route reads the seller's offers
+# cheapest first, so the copy would have been the cart's price. services/seed_offer_currency.
+
+_BACKFILL = {"source_system": "variant_identity_backfill_v1"}
+_MIRRORED = {"source_system": "external_product_seeds_mirror_v1"}
+_MARKETS_READ = {"source_system": "shopify_markets_us_localization"}
+
+
+@pytest.mark.parametrize("seed_currency,page_currency,offers,expected", [
+    # skintific: the variant's USD 23.56 copy on a seed re-read in AUD; the mirror's AUD offer is
+    # no US price -> nothing prices the cart.
+    ("AUD", "AUD", [(KRAVE_REAL, KRAVE_MERCHANT, "23.56", _BACKFILL),
+                    (KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "56.00", {"currency": "AUD", **_MIRRORED})],
+     "row_unpriced"),
+    # ... and with the store's own Shopify-Markets US read beside it, that read is the price
+    # although the copy is cheaper.
+    ("AUD", "AUD", [(KRAVE_REAL, KRAVE_MERCHANT, "23.56", _BACKFILL),
+                    (KRAVE_REAL, KRAVE_MERCHANT, "39.00", _MARKETS_READ)], 3900),
+    # nourwish: the mirror stamped USD on an SGD seed.
+    ("SGD", "SGD", [(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "20.00", _MIRRORED)], "row_unpriced"),
+    # the column says USD (the writers' old default); the page was read in QAR.
+    ("USD", "QAR", [(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "28.00", _MIRRORED)], "row_unpriced"),
+    # the placeholder's copies must agree only among the ones that are prices
+    ("USD", "USD", [(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "28.00", _MIRRORED),
+                    (KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "30.00", _MIRRORED)], "row_price_ambiguous"),
+    # control: a USD seed's USD copies are its price
+    ("USD", "USD", [(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "28.00", _MIRRORED)], 2800),
+    ("USD", None, [(KRAVE_REAL, KRAVE_MERCHANT, "26.00", _BACKFILL)], 2600),
+])
+async def test_a_seed_copy_prices_the_cart_only_in_its_seeds_currency(
+    client, monkeypatch, seed_currency, page_currency, offers, expected
+):
+    await _seed_krave_mirror(offers=offers, seed_currency=seed_currency, page_currency=page_currency)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    price = expected if isinstance(expected, int) else None
+    resp = await client.post(f"{BASE}/purchases", json=_krave_body(minor=price))
+    if price is None:
+        assert resp.status_code == 409 and _error(resp) == expected, resp.text
+        assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+        return
+    assert resp.status_code == 202, resp.text
+    purchase = await _purchase_row(resp.json()["purchase_id"])
+    assert purchase["our_price_minor"] == price and purchase["currency"] == "USD"
+
+
 @pytest.mark.parametrize("live_variant_count,offers,expected", [
     # control: the stubbed proof below changes nothing when the count is one
     (1, [(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "28.00")], 202),
@@ -4012,29 +4490,24 @@ async def test_a_multi_variant_proof_never_prices_from_the_placeholder(
         assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
-@pytest.mark.parametrize("live_variant_count,expected", [
-    (1, 202), (2, "row_unpriced"), (3, "row_unpriced"), ("1", "row_unpriced"),
-])
-async def test_a_named_placeholder_meets_the_same_live_variant_gate(
-    client, monkeypatch, live_variant_count, expected
+@pytest.mark.parametrize("live_variant_count", [1, 2, 3, "1"])
+async def test_a_create_naming_the_placeholder_is_refused_whatever_the_live_variant_count(
+    client, monkeypatch, live_variant_count
 ):
-    """NAMING the placeholder is not a way around the gate (review of #2457): a placeholder-only
-    row, the caller naming `<pk>::canonical`, is priced from it only under one live variant. The
-    proof reader is stubbed as in the unnamed test above."""
+    """NAMING the placeholder is refused outright (#2608 review, superseding the live-variant gate of
+    #2457 for a create): `<pk>::canonical` names no variant, so nothing at create would hold the
+    purchase to the one the caller saw -- review probe T1 bought a moved proof's variant at the old
+    price. Refused before the catalog is read, so the count never matters. The proof reader is
+    stubbed as in the unnamed test above."""
     await _seed_krave_mirror(offers=[(KRAVE_PLACEHOLDER, KRAVE_MERCHANT, "28.00")],
                              live_variant_count=live_variant_count, real_sku=False)
-    # #2459 renamed the route's authority call; the stub is the SOLE-scope answer it replaced.
     monkeypatch.setattr(routes_reap, "verified_cart_variant_id",
                         lambda *a, **k: ProvenCartVariant(KRAVE_VARIANT, "sole_variant"))
     monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
     resp = await client.post(f"{BASE}/purchases",
                              json={**_krave_body(), "variant_key": KRAVE_PLACEHOLDER})
-    if expected == 202:
-        assert resp.status_code == 202, resp.text
-        assert (await _purchase_row(resp.json()["purchase_id"]))["our_price_minor"] == 2800
-    else:
-        assert resp.status_code == 409 and _error(resp) == expected, resp.text
-        assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+    assert resp.status_code == 409 and _error(resp) == "row_variant_unverified", resp.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
 async def test_a_named_real_mirror_sku_with_no_offer_is_not_priced_from_the_placeholder(client, monkeypatch):
@@ -4234,7 +4707,7 @@ async def test_an_aged_key_cannot_be_overwritten_at_the_sql_write_seam(client):
     before = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys"))
     landed = await routes_reap._write_idempotency_key(
         agent_id=AGENT, agent_user_ref_hash=hash_agent_user_ref(USER_REF),
-        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="x"*64)
+        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="h2:"+"f"*61)
     assert landed is False
     assert dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys")) == before
 
@@ -4461,6 +4934,186 @@ async def test_create_only_pause_precedes_buyer_writes_and_preserves_read_recove
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
 
 
+# ── a retry while create is off ──────────────────────────────────────────────────────────────
+#
+# A same-key, same-body retry of an attempt that EXISTS is answered with that attempt whatever the
+# create dials say now. A refusal there tells the client nothing was opened, and a client that acts
+# on it (sends the buyer to another route, mints a new key) can buy twice. Only NEW attempts, and
+# every request that names no existing purchase, get the dark 404.
+
+#: Every way create is off for a NEW attempt. `cart_link_off` is the cart-link lane's own dial.
+_CREATE_OFF = {
+    "create_off": {"REAP_AGENTIC_CREATE_ENABLED": "0"},
+    "pilot_scope_malformed": {"REAP_AGENTIC_PILOT_SCOPE": "not-json"},
+    "rail_off": {"REAP_AGENTIC_ENABLED": "0"},
+    "unconfigured": {"REAP_API_KEY": None},
+    "cart_link_off": {"REAP_AGENTIC_CART_LINK_ENABLED": "0"},
+}
+_CREATE_OFF_CASES = [(lane, how) for lane in ("reap_variant", "cart_link") for how in _CREATE_OFF
+                     if how != "cart_link_off" or lane == "cart_link"]
+
+
+def _turn_create_off(monkeypatch, how: str) -> None:
+    for name, value in _CREATE_OFF[how].items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+async def _rail_rows() -> Dict[str, Any]:
+    """Every row a create (or a replay's consent write) can touch, in full."""
+    out: Dict[str, Any] = {}
+    for table in ("reap_agentic_purchases", "reap_agentic_purchase_keys", "reap_agentic_buyer_refs",
+                  "buyer_identity_links"):
+        out[table] = sorted((sorted(dict(r).items()) for r in await database.fetch_all(f"SELECT * FROM {table}")),
+                            key=repr)
+    return out
+
+
+def _forbid_create_writes(monkeypatch) -> None:
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("a request while create is off reached a create write")
+    for seam in ("_buyer_id_for", "_record_consent", "_claim_idempotency_key", "_write_idempotency_key"):
+        monkeypatch.setattr(routes_reap, seam, forbidden)
+
+
+@pytest.mark.parametrize("lane,how", _CREATE_OFF_CASES)
+async def test_a_retry_while_create_is_off_replays_the_existing_purchase_and_writes_nothing(
+        client, monkeypatch, lane, how):
+    await _seed_atomic_request_lane(monkeypatch, lane)
+    body = _body(item_source=lane, idempotency_key="retry-while-create-off")
+    created = await client.post(f"{BASE}/purchases", json=body)
+    assert created.status_code == 202, created.text
+    normal = await client.post(f"{BASE}/purchases", json=body)
+    assert normal.status_code == 202 and normal.json()["purchase_id"] == created.json()["purchase_id"]
+    _turn_create_off(monkeypatch, how)
+    before = await _rail_rows()
+    _forbid_create_writes(monkeypatch)
+
+    replay = await client.post(f"{BASE}/purchases", json=body)
+
+    assert replay.status_code == 202, replay.text
+    assert replay.json() == normal.json(), "the same answer a replay gets with create on"
+    assert await _rail_rows() == before
+
+
+@pytest.mark.parametrize("lane,how", _CREATE_OFF_CASES)
+async def test_a_money_less_retry_while_create_is_off_still_replays(client, monkeypatch, lane, how):
+    """The read-only legacy replay (a key sent before the money pair was required) too."""
+    await _seed_atomic_request_lane(monkeypatch, lane)
+    body = _body(item_source=lane, idempotency_key="legacy-retry-while-off")
+    created = await client.post(f"{BASE}/purchases", json=body)
+    assert created.status_code == 202, created.text
+    legacy = _legacy(body)
+    await database.execute(
+        "UPDATE reap_agentic_purchase_keys SET request_hash = :h WHERE idempotency_key = :k",
+        {"h": _legacy_request_hash(body), "k": "legacy-retry-while-off"})
+    _turn_create_off(monkeypatch, how)
+    before = await _rail_rows()
+    _forbid_create_writes(monkeypatch)
+    replay = await client.post(f"{BASE}/purchases", json=legacy)
+    assert replay.status_code == 202 and replay.json()["purchase_id"] == created.json()["purchase_id"], replay.text
+    assert await _rail_rows() == before
+
+
+@pytest.mark.parametrize("how", ["create_off", "rail_off"])
+async def test_a_changed_body_under_an_existing_key_while_create_is_off_is_the_conflict_naming_it(
+        client, monkeypatch, how):
+    await _seed_all()
+    body = _body(idempotency_key="conflict-while-off")
+    pid = (await client.post(f"{BASE}/purchases", json=body)).json()["purchase_id"]
+    _turn_create_off(monkeypatch, how)
+    _forbid_create_writes(monkeypatch)
+    resp = await client.post(f"{BASE}/purchases", json={**body, "quantity": 2})
+    assert resp.status_code == 409 and _error(resp) == "idempotency_conflict", resp.text
+    assert (resp.json()["detail"]["purchase_id"], resp.json()["detail"]["rail"]) == (pid, "reap")
+
+
+#: The cart-link lane's dial can only be read once the body names the lane, so a body that does not
+#: parse, or a request with no end user, answers as it always has with only that dial off.
+_BEFORE_THE_LANE_IS_KNOWN = ("not_json", "no_agent_user")
+
+#: The caller's OWN key, mapped to no purchase: a refusal tombstone, an operator's retirement marker,
+#: and a changed body under a tombstoned key (a conflict that names no purchase). With create on each
+#: answers its 409 (`test_an_own_key_naming_no_purchase_answers_its_409_with_create_on`); with create
+#: off each is the dark 404, because none of them is a purchase a client could lose track of.
+_OWN_KEY_NAMING_NO_PURCHASE = {
+    "own_tombstone": ("merchant_not_eligible", "merchant_not_eligible"),
+    "own_retired_attempt": ("attempt_retired:" + "a" * 32, "attempt_retired"),
+    "changed_body_on_own_tombstone": ("merchant_not_eligible", "idempotency_conflict"),
+}
+
+
+async def _own_key_naming_no_purchase(kind: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """Plant the caller's own key for `kind` and return the retry body that reaches it."""
+    marker, _ = _OWN_KEY_NAMING_NO_PURCHASE[kind]
+    await _plant_legacy_tombstone(body, reason=marker)
+    # A tombstone is keyed under the money-less fingerprint; the body WITH money is a different
+    # request under the same key.
+    return body if kind == "changed_body_on_own_tombstone" else _legacy(body)
+
+
+@pytest.mark.parametrize("kind", sorted(_OWN_KEY_NAMING_NO_PURCHASE))
+async def test_an_own_key_naming_no_purchase_answers_its_409_with_create_on(client, monkeypatch, kind):
+    """The control for the dark-404 cases below: these setups are real, and create on answers them."""
+    await _seed_atomic_request_lane(monkeypatch, "cart_link")
+    retry = await _own_key_naming_no_purchase(kind, _body(item_source="cart_link"))
+    resp = await client.post(f"{BASE}/purchases", json=retry)
+    assert resp.status_code == 409 and _error(resp) == _OWN_KEY_NAMING_NO_PURCHASE[kind][1], resp.text
+    assert "purchase_id" not in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("how,kind", [
+    (how, kind) for how in sorted(_CREATE_OFF)
+    for kind in ("new_key", "no_consent", "blank_key", "money_less_new", "key_of_another_buyer",
+                 "key_without_its_purchase") + tuple(sorted(_OWN_KEY_NAMING_NO_PURCHASE))
+    + _BEFORE_THE_LANE_IS_KNOWN
+    if how != "cart_link_off" or kind not in _BEFORE_THE_LANE_IS_KNOWN
+])
+async def test_while_create_is_off_a_request_naming_no_existing_purchase_is_the_dark_404(
+        client, monkeypatch, how, kind):
+    """THE DARK-RAIL RULE STILL HOLDS: with create off, every request that does not name one of the
+    caller's own purchases is the same 404, so a malformed body is no probe for whether the rail is
+    there (a 400 or 401 here would be), and nothing is written."""
+    await _seed_atomic_request_lane(monkeypatch, "cart_link")
+    existing = _body(item_source="cart_link", idempotency_key="someone-elses-key")
+    CALLER.agent_user_ref = OTHER_USER_REF
+    assert (await client.post(f"{BASE}/purchases", json=existing)).status_code == 202
+    CALLER.agent_user_ref = USER_REF
+    body = _body(item_source="cart_link")
+    if kind == "key_without_its_purchase":
+        # The caller's own key, whose purchase is not visible to them any more.
+        orphan = await client.post(f"{BASE}/purchases", json=body)
+        assert orphan.status_code == 202, orphan.text
+        await database.execute("DELETE FROM reap_agentic_purchases WHERE id = :i", {"i": orphan.json()["purchase_id"]})
+    own_retry = (await _own_key_naming_no_purchase(kind, body)
+                 if kind in _OWN_KEY_NAMING_NO_PURCHASE else None)
+    _turn_create_off(monkeypatch, how)
+    before = await _rail_rows()
+    _forbid_create_writes(monkeypatch)
+    kwargs: Dict[str, Any] = {"json": body}
+    if kind == "no_consent":
+        body["buyer"].pop("consent_version")
+    elif kind == "blank_key":
+        body["idempotency_key"] = " "
+    elif kind == "money_less_new":
+        kwargs["json"] = _legacy(body)
+    elif kind == "not_json":
+        kwargs = {"content": b"not json", "headers": {"content-type": "application/json"}}
+    elif kind == "no_agent_user":
+        CALLER.agent_user_ref = None
+    elif kind == "key_of_another_buyer":
+        kwargs["json"] = existing
+    elif own_retry is not None:
+        kwargs["json"] = own_retry
+
+    resp = await client.post(f"{BASE}/purchases", **kwargs)
+
+    assert resp.status_code == 404 and _error(resp) == "not_available_on_this_rail", resp.text
+    assert await _rail_rows() == before
+
+
 @pytest.mark.parametrize("field,value", [
     ("agent_ids", "other-agent"), ("merchant_domains", "other.example"),
     ("markets", "CA"), ("product_keys", "other-product"), ("quantities", 2),
@@ -4565,6 +5218,112 @@ async def test_two_selected_mirror_sizes_have_independent_proofs_and_prices(clie
     assert f'/cart/{ids[choice]}:1?' in row['cart_url']
 
 
+KRAVE_SECOND = "42199434526795"
+KRAVE_SECOND_KEY = f"{KRAVE_PK}::v::{KRAVE_SECOND}"
+KRAVE_SIZES = [KRAVE_VARIANT, KRAVE_SECOND]
+KRAVE_SIZE_MINOR = [1600, 2700]
+
+
+async def _seed_krave_two_sizes(*, first_spellings=(), offers=None):
+    """KraveBeauty 24 Carrot Retinal with TWO sizes, each spelled by another writer (`::sku_<hash>` 16.00 USD,
+    `::v::<n>` 27.00 USD) and each with its own buyer-selected proof. `first_spellings`: extra skus naming the
+    FIRST size, `(sku_key, price or None)`."""
+    from scripts.backfill_shopify_variant_ids import build_selected_variant_proofs
+    base = [(KRAVE_REAL, KRAVE_MERCHANT, "16.00"), (KRAVE_SECOND_KEY, KRAVE_MERCHANT, "27.00")]
+    await _seed_krave_mirror(offers=offers if offers is not None else base
+                             + [(key, KRAVE_MERCHANT, price) for key, price in first_spellings if price])
+    for key, vid in [(KRAVE_SECOND_KEY, KRAVE_SECOND)] + [(key, KRAVE_VARIANT) for key, _ in first_spellings]:
+        await database.execute(
+            "INSERT INTO catalog_skus (sku_key,product_key,merchant_id,platform,source_product_id,source_variant_id,title,currency) "
+            "VALUES (:sk,:pk,:m,'external_seed',:ext,:vid,'Pack','USD')",
+            {"sk": key, "pk": KRAVE_PK, "m": KRAVE_MERCHANT, "ext": KRAVE_EXT, "vid": vid})
+    variants = [{"shopify_variant_id": vid, "variant_id": vid} for vid in KRAVE_SIZES]
+    payload = {"handle": "24-carrot-retinal", "variants": [
+        {"id": int(vid), "available": True, "title": title, "price": price}
+        for vid, title, price in zip(KRAVE_SIZES, ["1 Pack", "2 Pack"], KRAVE_SIZE_MINOR)]}
+    seed = {"snapshot": {"brand": "KraveBeauty", "variants": variants, "storefront_platform": "shopify",
+                         "storefront_platform_source": "products_js_v1",
+                         "shopify_cart_variant_proofs": build_selected_variant_proofs(
+                             variants, payload, js_url=f"https://{KRAVE_DOMAIN}/products/24-carrot-retinal.js",
+                             checked_at=datetime.now(timezone.utc))}}
+    await database.execute("UPDATE external_product_seeds SET seed_data=:data WHERE id=:id",
+                           {"data": json.dumps(seed), "id": KRAVE_SEED})
+
+
+def _krave_size_body(choice: int, **over) -> Dict[str, Any]:
+    return {**_krave_body(minor=KRAVE_SIZE_MINOR[choice]), "variant_key": None, "variant_id": KRAVE_SIZES[choice], **over}
+
+
+@pytest.mark.parametrize("choice", [0, 1])
+async def test_a_selected_variant_id_picks_that_size_of_a_multi_variant_mirror(client, monkeypatch, choice):
+    # The two sizes are spelled by two writers (`::sku_<hash>` and `::v::<n>`): the door sends only the storefront
+    # id, and the route finds each one's own sku, proof and price. Without the selector this is ambiguous.
+    await _seed_krave_two_sizes()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    body = _krave_size_body(choice)
+    response = await client.post(f"{BASE}/purchases", json=body)
+    assert response.status_code == 202, response.text
+    row = await _purchase_row(response.json()["purchase_id"])
+    assert row["our_price_minor"] == KRAVE_SIZE_MINOR[choice]
+    assert f"/cart/{KRAVE_SIZES[choice]}:1?" in row["cart_url"]
+    # The other size under the same key is a different attempt -- at the SAME shown price too: the
+    # fingerprint holds the selected id, not just the money it was shown at.
+    for price in (KRAVE_SIZE_MINOR[1 - choice], KRAVE_SIZE_MINOR[choice]):
+        other = await client.post(f"{BASE}/purchases", json={**body, "variant_id": KRAVE_SIZES[1 - choice],
+                                                              "expected_unit_price_minor": price})
+        assert other.status_code == 409 and _error(other) == "idempotency_conflict", (price, other.text)
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
+
+
+async def test_two_spellings_of_a_selected_size_buy_the_priced_one(client, monkeypatch):
+    promoted = f"{KRAVE_PK}::v:{KRAVE_VARIANT}"  # sorts after `::sku_…`; the crawl spelling carries no offer here
+    await _seed_krave_two_sizes(first_spellings=[(promoted, "16.00")],
+                                offers=[(promoted, KRAVE_MERCHANT, "16.00"), (KRAVE_SECOND_KEY, KRAVE_MERCHANT, "27.00")])
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    response = await client.post(f"{BASE}/purchases", json=_krave_size_body(0))
+    assert response.status_code == 202, response.text
+    row = await _purchase_row(response.json()["purchase_id"])
+    assert (row["our_price_minor"], f"/cart/{KRAVE_VARIANT}:1?" in row["cart_url"]) == (1600, True)
+
+
+async def test_a_spelling_refused_for_anything_but_a_missing_offer_refuses_the_selection(client, monkeypatch):
+    # Only `row_unpriced` is passed over: a spelling that fails the seller / proof gates is a refusal of the
+    # selection, even though another spelling of the same size would load.
+    promoted = f"{KRAVE_PK}::v:{KRAVE_VARIANT}"
+    await _seed_krave_two_sizes(first_spellings=[(promoted, "16.00")])
+    real = routes_reap._load_cart_link_item
+
+    async def _gated(**kw):
+        if kw.get("variant_key") == KRAVE_REAL:
+            raise svc.PurchaseRefused("seller_identity_unverified", "test: this spelling fails the seller gate")
+        return await real(**kw)
+
+    monkeypatch.setattr(routes_reap, "_load_cart_link_item", _gated)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    response = await client.post(f"{BASE}/purchases", json=_krave_size_body(0))
+    assert response.status_code == 409 and _error(response) == "seller_identity_unverified", response.text
+    assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
+
+
+async def test_more_spellings_of_one_size_than_the_cap_are_ambiguous_and_load_none(client, monkeypatch):
+    # The catalog's identity index allows one sku per (merchant, platform, product, source_variant_id), so a real
+    # variant has only a few spellings (bare, `gid://`, `ext_…:<n>`); the cap is lowered to show it holds.
+    monkeypatch.setattr(routes_reap, "_MAX_VARIANT_SPELLINGS", 1)
+    await _seed_krave_two_sizes(first_spellings=[(f"{KRAVE_PK}::v:{KRAVE_VARIANT}", "16.00")])
+    loads = []
+    real = routes_reap._load_cart_link_item
+
+    async def _counted(**kw):
+        loads.append(kw.get("variant_key"))
+        return await real(**kw)
+
+    monkeypatch.setattr(routes_reap, "_load_cart_link_item", _counted)
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    response = await client.post(f"{BASE}/purchases", json=_krave_size_body(0))
+    assert response.status_code == 409 and _error(response) == "row_variant_ambiguous", response.text
+    assert loads == []
+
+
 @pytest.mark.parametrize("field,value", [("variant_keys", ["other-sku"]), ("currency", "EUR"), ("max_total_minor", 4249)])
 async def test_full_pilot_resolved_scope_precedes_identity_and_consent(client, monkeypatch, field, value):
     await _seed_all()
@@ -4614,3 +5373,152 @@ async def test_full_production_pilot_admits_resolved_primary_route_and_replays(c
     replayed = await client.post(f"{BASE}/purchases", json=body)
     assert replayed.status_code == 202 and replayed.json()["purchase_id"] == purchase["id"], replayed.text
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
+
+
+# ── ADR-030 D11: Reap's checkout agent runs only where the run condition holds (step 2b, PR C) ──
+
+
+class _RunConditionReads:
+    """Stand-ins for the two record reads (the readers' own suites own what they read), recording
+    every call. `fact` and `clear` are the answers."""
+
+    def __init__(self, monkeypatch, *, fact: Optional[bool] = True, clear: Optional[bool] = True):
+        import db.merchant_agent_checkout_facts as checkout_facts
+        import db.partner_agent_merchant_blocks as agent_blocks
+
+        self.fact, self.clear, self.calls = fact, clear, []
+
+        async def _fact(domain):
+            self.calls.append(("fact", domain))
+            return self.fact
+
+        async def _clear(rail, domain):
+            self.calls.append(("clear", rail, domain))
+            return self.clear
+
+        monkeypatch.setattr(checkout_facts, "run_condition_answer", _fact)
+        monkeypatch.setattr(agent_blocks, "clear_answer", _clear)
+
+
+async def _seed_lane(lane: str, monkeypatch) -> Dict[str, Any]:
+    """A request that opens a purchase on that lane, and its fixtures."""
+    if lane == "cart_link":
+        await _seed_tierb_shopify_item()
+        await _seed_tierb_verdict()
+        monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+        return _body(item_source="cart_link")
+    await _seed_catalog()
+    await _seed_eligibility()
+    return _body()
+
+
+async def _reap_writes() -> Dict[str, int]:
+    return {table: await database.fetch_val(f"SELECT COUNT(*) FROM {table}") for table in (
+        "reap_agentic_purchases", "reap_agentic_purchase_keys", "reap_agentic_buyer_refs", "buyer_identity_links")}
+
+
+@pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
+@pytest.mark.parametrize("unmet", ["no_fact", "open_block", "fact_unreadable", "block_unreadable"])
+async def test_reaps_agent_is_refused_where_the_run_condition_fails_with_the_lanes_own_code(
+    client, monkeypatch, lane, unmet
+):
+    """The existing `merchant_not_eligible`, never a code of its own, and nothing is written: no buyer,
+    no key, no purchase. On the cart-link lane it is answered before the catalog read. A record that cannot
+    be read is refused the same way: Reap's purchases are never re-checked after create."""
+    request = await _seed_lane(lane, monkeypatch)
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap")
+    reads = _RunConditionReads(
+        monkeypatch, fact={"no_fact": False, "fact_unreadable": None}.get(unmet, True),
+        clear={"open_block": False, "block_unreadable": None}.get(unmet, True))
+    loaded = []
+    real_load = routes_reap._load_cart_link_item
+
+    async def _load(**kw):
+        loaded.append(1)
+        return await real_load(**kw)
+
+    monkeypatch.setattr(routes_reap, "_load_cart_link_item", _load)
+    resp = await client.post(f"{BASE}/purchases", json=request)
+    assert resp.status_code == 409 and _error(resp) == "merchant_not_eligible", resp.text
+    for word in ("fact", "block", "challenge", "protocol", "run_condition"):
+        assert word not in resp.text
+    assert await _reap_writes() == {name: 0 for name in await _reap_writes()}
+    assert loaded == []
+    # The fact first; with a definite no there the challenge record is not asked.
+    expected = [("fact", DOMAIN)] if unmet == "no_fact" else [("fact", DOMAIN), ("clear", "reap", DOMAIN)]
+    assert reads.calls == expected
+
+
+@pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
+async def test_reaps_agent_runs_where_the_run_condition_holds(client, monkeypatch, lane):
+    request = await _seed_lane(lane, monkeypatch)
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap,a2a")
+    reads = _RunConditionReads(monkeypatch)
+    resp = await client.post(f"{BASE}/purchases", json=request)
+    assert resp.status_code == 202, resp.text
+    assert reads.calls == [("fact", DOMAIN), ("clear", "reap", DOMAIN)]
+
+
+@pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
+@pytest.mark.parametrize("rails", [None, "", "a2a", "reap_rail", "all"])
+async def test_nothing_is_read_for_reap_unless_its_rail_is_listed(client, monkeypatch, lane, rails):
+    request = await _seed_lane(lane, monkeypatch)
+    if rails is not None:
+        monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", rails)
+    reads = _RunConditionReads(monkeypatch, fact=False, clear=False)
+    resp = await client.post(f"{BASE}/purchases", json=request)
+    assert resp.status_code == 202, resp.text
+    assert reads.calls == []
+
+
+@pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
+async def test_a_retry_of_an_open_purchase_is_never_refused_by_the_run_condition(client, monkeypatch, lane):
+    """Create only: the key lookup answers first, and the replay reads nothing."""
+    request = await _seed_lane(lane, monkeypatch)
+    first = await client.post(f"{BASE}/purchases", json=request)
+    assert first.status_code == 202, first.text
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap")
+    reads = _RunConditionReads(monkeypatch, fact=False, clear=False)
+    again = await client.post(f"{BASE}/purchases", json=request)
+    assert again.status_code == 202 and again.json()["purchase_id"] == first.json()["purchase_id"]
+    assert reads.calls == []
+
+
+@pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
+async def test_the_resume_door_is_never_refused_by_the_run_condition(client, monkeypatch, lane):
+    """Owner, 2026-11-24, "create only": a purchase opened before the filter went on (or before its
+    merchant stopped meeting the condition) resumes, and the resume reads neither record."""
+    request = await _seed_lane(lane, monkeypatch)
+    created = await client.post(f"{BASE}/purchases", json=request)
+    assert created.status_code == 202, created.text
+    pid = created.json()["purchase_id"]
+    aged = "clock_timestamp()-INTERVAL '1000 seconds'" if IS_POSTGRES else "datetime('now','-1000 seconds')"
+    await database.execute(f"UPDATE reap_agentic_purchases SET created_at={aged} WHERE id=:id", {"id": pid})
+    assert await ledger.scrub_reconciling_purchase_pii() == [pid]
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap,a2a")
+    reads = _RunConditionReads(monkeypatch, fact=False, clear=False)
+    resumed = await client.post(f"{BASE}/purchases/{pid}/resume", json=request)
+    assert resumed.status_code == 200, resumed.text
+    assert (await ledger.get_purchase_internal(pid))["contact_revision"] == 1
+    assert reads.calls == []
+
+
+async def test_the_run_condition_is_read_by_the_host_the_request_names(client, monkeypatch):
+    """The census stores its fact under the host it was given; both readers fold it themselves."""
+    await _seed_catalog()
+    await _seed_eligibility()
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap")
+    reads = _RunConditionReads(monkeypatch)
+    resp = await client.post(f"{BASE}/purchases", json=_body(merchant_domain="WWW.Brand.example"))
+    assert resp.status_code == 202, resp.text
+    assert reads.calls == [("fact", "www.brand.example"), ("clear", "reap", "www.brand.example")]
+
+
+async def test_an_operators_off_and_the_lanes_own_eligibility_answer_before_the_run_condition(client, monkeypatch):
+    """Their answers stand (`merchant_disabled` stays distinct), and the records are not read."""
+    await _seed_catalog()
+    await _seed_eligibility(enabled=False)
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap")
+    reads = _RunConditionReads(monkeypatch, fact=False)
+    resp = await client.post(f"{BASE}/purchases", json=_body())
+    assert _error(resp) == "merchant_disabled" and reads.calls == []

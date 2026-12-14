@@ -29,6 +29,9 @@ class FakeDb:
     pivota-backend (``fetch_one``, ``fetch_all``, ``execute``).
     """
 
+    # The upserter reads the dialect from db.url (migration 310's preview gate).
+    url = type("FakeUrl", (), {"dialect": "sqlite"})()
+
     def __init__(self, *, joined_rows=None, quarantines=None):
         self._joined_rows = joined_rows or []
         self._quarantines = quarantines or []

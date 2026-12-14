@@ -10,7 +10,6 @@ before payment and never places an order.
 
 from __future__ import annotations
 
-import hashlib
 import os
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
@@ -27,13 +26,17 @@ from db.audit_evidence import (
     has_in_flight_verification_for_route,
     upsert_execution_route,
 )
-from db.database import database
 from db.merchant_audit_runs import (
     record_audit_run_completed,
     record_audit_run_started,
 )
 from routes.store_audit_public_intake import normalize_store_domain
 from services.brand_claim_service import merchant_owns_domain
+from services.store_audit_probe_identity import (
+    SUBJECT_TYPE_STORE_READINESS,
+    probe_product_key as _product_identity,
+    store_readiness_idempotency_key,
+)
 from utils.auth import get_current_merchant
 
 router = APIRouter(
@@ -41,7 +44,6 @@ router = APIRouter(
     tags=["store-readiness"],
 )
 
-SUBJECT_TYPE_STORE_READINESS = "store_readiness"
 STEP_NAMES = (
     "storefront_access", "product_search", "product_detail",
     "add_to_cart", "shipping_address", "checkout",
@@ -106,29 +108,6 @@ def _target(value: str) -> tuple[str, str]:
     # variant tokens and analytics parameters out of worker claims.
     clean = f"https://{parsed.hostname.lower()}{parsed.path or '/'}"
     return domain, clean
-
-
-async def _product_identity(*, merchant_id: str, url: str) -> str:
-    try:
-        row = await database.fetch_one(
-            """
-            SELECT product_key
-              FROM catalog_products
-             WHERE merchant_id = :merchant_id
-               AND canonical_url IS NOT NULL
-               AND split_part(canonical_url, '?', 1) = :url
-               AND suppression_reason IS NULL
-             ORDER BY updated_at DESC NULLS LAST
-             LIMIT 1
-            """,
-            {"merchant_id": merchant_id, "url": url},
-        )
-    except Exception:  # noqa: BLE001 - URL audits do not require catalog sync
-        row = None
-    if row and row.get("product_key"):
-        return str(row["product_key"])
-    digest = hashlib.sha256(f"{merchant_id}|{url}".encode()).hexdigest()[:24]
-    return f"url_probe:{digest}"
 
 
 def _empty_steps(status_value: StepStatus = "not_run") -> List[StoreReadinessStep]:
@@ -261,7 +240,7 @@ async def run_store_readiness(
         audit_run_id=run_id, merchant_id=merchant_id, product_key=product_key,
         execution_route_id=route_id,
         verifier_id=VERIFIER_COMMERCE_CHECKOUT_PROBE,
-        max_retries=1, idempotency_key=f"store_readiness:{run_id}",
+        max_retries=1, idempotency_key=store_readiness_idempotency_key(run_id),
     )
     if not verify_id:
         await record_audit_run_completed(

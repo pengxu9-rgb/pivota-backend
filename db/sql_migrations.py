@@ -111,6 +111,32 @@ def list_migration_files(base_dir: Optional[str] = None) -> List[str]:
     return sorted(glob.glob(os.path.join(migrations_dir(base_dir), "*.sql")))
 
 
+# A ``*.sql.disabled`` file whose FIRST line starts with this marker is not retired:
+# it is schema that production gets by hand, in a one-off job, because applying it
+# from the boot runner would be unsafe (260: ACCESS EXCLUSIVE on the hottest table
+# behind multi-second reads; 261: an index that must follow 260's backfill). The
+# boot runner still never reads it -- only `list_migration_files` decides that --
+# but the test fixtures that rebuild production's schema from the migrations DO
+# apply it, in version order with the active files, so SQL written against those columns is
+# planned against the schema production actually has.
+HAND_APPLIED_MARKER = "-- HAND-APPLIED ONLY"
+
+
+def is_hand_applied_migration(path: str) -> bool:
+    """True for a ``*.sql.disabled`` file that opens with HAND_APPLIED_MARKER."""
+    if not path.endswith(".sql.disabled"):
+        return False
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.readline().startswith(HAND_APPLIED_MARKER)
+
+
+def list_hand_applied_migration_files(base_dir: Optional[str] = None) -> List[str]:
+    """Hand-applied migrations (see HAND_APPLIED_MARKER), in filename order.
+    Disjoint from `list_migration_files` by construction: a different glob."""
+    candidates = sorted(glob.glob(os.path.join(migrations_dir(base_dir), "*.sql.disabled")))
+    return [path for path in candidates if is_hand_applied_migration(path)]
+
+
 def _checksum(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -191,6 +217,39 @@ def split_statements(body: str) -> List[str]:
         i += 1
     statements.append("".join(buf))
     return [st for st in (raw.strip() for raw in statements) if st and not _is_only_comments(st)]
+
+
+#: A hand-applied file may be cut into PARTS that a one-off runs one at a time: a line `-- @part <name> <mode>`
+#: opens one. `transaction`: its statements run in one transaction (a `SET LOCAL lock_timeout` in it then bounds
+#: every lock wait). `autocommit`: statement by statement outside any transaction, as CREATE INDEX CONCURRENTLY
+#: needs. 307_seller_exclusion_mark.sql.disabled is the first such file.
+PART_MODES = ("transaction", "autocommit")
+_PART_LINE = re.compile(r"^-- @part (\S+) (\S+)[ \t]*$", re.MULTILINE)
+
+
+def split_parts(body: str) -> List[Tuple[str, str, List[str]]]:
+    """A file's parts, in file order: (name, mode, statements). Raises ValueError on an unknown mode, a repeated
+    name, a part with no statement, or a statement before the first part (a file with parts is ALL parts)."""
+    marks = list(_PART_LINE.finditer(body))
+    if not marks:
+        raise ValueError("no `-- @part <name> <mode>` line")
+    if split_statements(body[: marks[0].start()]):
+        raise ValueError("a statement comes before the first part")
+    parts: List[Tuple[str, str, List[str]]] = []
+    seen = set()
+    for i, mark in enumerate(marks):
+        name, mode = mark.group(1), mark.group(2)
+        if mode not in PART_MODES:
+            raise ValueError(f"part {name}: unknown mode {mode!r}")
+        if name in seen:
+            raise ValueError(f"part {name} appears twice")
+        seen.add(name)
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        statements = split_statements(body[mark.end(): end])
+        if not statements:
+            raise ValueError(f"part {name} has no statement")
+        parts.append((name, mode, statements))
+    return parts
 
 
 def _is_only_comments(statement: str) -> bool:

@@ -5,16 +5,21 @@ Agent 管理数据库模型
 
 from sqlalchemy import Table, Column, Integer, String, Text, DateTime, JSON, Boolean, Numeric
 from sqlalchemy.sql import func
-from datetime import datetime, timedelta
-from typing import Optional, Dict, Any, List
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Dict, Any, List, Tuple
 from collections import OrderedDict
+import asyncio
+import contextvars
+import logging
 import secrets
 import hashlib
 import json
 import os
 import time
+import unicodedata
 
 from db.database import metadata, database, IS_POSTGRES
+from services.synthetic_call import is_synthetic_call
 from utils.transient_errors import is_asyncpg_busy_error
 
 _AGENT_AUTH_CACHE_MAX_ENTRIES = max(
@@ -44,6 +49,38 @@ _AGENT_AUTH_KEY_TABLE_CACHE_TTL_SECONDS = max(
 )
 _AGENT_AUTH_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _AGENT_AUTH_KEY_TABLE_CACHE: Dict[str, Any] = {"table": None, "expires_at": 0.0}
+
+# A key's "last used" time (api_keys.last_used / agent_api_keys.last_used_at) was read by the
+# developer and employee portals but written by nothing, so every key read "Never". It is now stamped
+# when a key-table lookup admits an active agent's key, OFF the request path: get_agent_by_key only
+# drops a (table, hash, time) item into a bounded in-process queue (put_nowait, O(1), never awaits),
+# and one drainer task, started by the app lifespan in a fresh context (its own DB connection, not
+# the lifespan's), writes them under lock_timeout / statement_timeout and an overall deadline. With
+# no drainer (scripts, tests, a process that never started it) nothing is queued or written.
+# At most once per window per key per process (the memo), and the UPDATE's own WHERE skips a row
+# another instance stamped in the window. Precision: "within about this many seconds".
+_KEY_LAST_USED_STAMP_SECONDS = max(
+    60,
+    min(86400, int(os.getenv("AGENT_KEY_LAST_USED_STAMP_SECONDS", "300") or 300)),
+)
+_KEY_LAST_USED_MEMO_MAX_ENTRIES = 20000
+_KEY_LAST_USED_MEMO: "OrderedDict[str, float]" = OrderedDict()
+_KEY_LAST_USED_QUEUE_MAX = 2000
+# A drop (queue full) or a skipped write is retried at the next lookup after the window.
+_KEY_LAST_USED_WRITE_DEADLINE_SECONDS = 5.0
+_key_last_used_queue: "Optional[asyncio.Queue]" = None
+_key_last_used_dropped = 0
+# Drops are logged at most once per this many seconds, with the running total.
+_KEY_LAST_USED_DROP_LOG_SECONDS = 60.0
+_key_last_used_drop_logged_at: Optional[float] = None
+# The drainer is restarted if it ever ends without a shutdown, at most this many times per window;
+# past that, stamping stops (queue None) with one ERROR rather than restarting in a tight loop.
+_KEY_LAST_USED_MAX_RESTARTS = 5
+_KEY_LAST_USED_RESTART_WINDOW_SECONDS = 600.0
+_key_last_used_restarts: List[float] = []
+_key_last_used_task: "Optional[asyncio.Task]" = None
+# WARNING and above: prod's root logger is at WARNING, so INFO from a module logger is dropped.
+_key_last_used_logger = logging.getLogger("db.agents.key_last_used")
 
 
 class AgentAuthLookupTransientError(RuntimeError):
@@ -110,6 +147,18 @@ def _get_cached_agent_auth(cache_key: str) -> tuple[bool, Optional[Dict[str, Any
     if not isinstance(cached_agent, dict):
         return True, None
     return True, dict(cached_agent)
+
+
+def agent_auth_cache_has(api_key: str) -> bool:
+    """True when get_agent_by_key would answer this key from the auth cache, without a query.
+
+    Read only: nothing is evicted, refreshed or reordered, and a found and a not-found entry
+    both count. For a caller that must decide whether a lookup is worth a query before it
+    makes one; the answer itself still comes from get_agent_by_key."""
+    entry = _AGENT_AUTH_CACHE.get(_agent_auth_cache_key(api_key))
+    if not isinstance(entry, dict):
+        return False
+    return float(entry.get("expires_at") or 0) > time.monotonic()
 
 
 def _put_cached_agent_auth(cache_key: str, agent: Optional[Dict[str, Any]]) -> None:
@@ -461,6 +510,173 @@ _LEGACY_API_KEY_LOOKUP_SQL = (
 )
 
 
+# Only an ACTIVE key row is stamped (a revoked key that still resolved through a race is not).
+_KEY_LAST_USED_SQL = {
+    "api_keys": (
+        "UPDATE api_keys SET last_used = :now WHERE key_hash = :key_hash AND status = 'active' "
+        "AND (last_used IS NULL OR last_used < :cutoff)"
+    ),
+    "agent_api_keys": (
+        "UPDATE agent_api_keys SET last_used_at = :now WHERE key_hash = :key_hash "
+        "AND COALESCE(is_active, TRUE) = TRUE AND (last_used_at IS NULL OR last_used_at < :cutoff)"
+    ),
+}
+
+
+def _enqueue_key_last_used(*, source: str, api_key: str, key_hash_sha256: str, agent: Dict[str, Any]) -> None:
+    """Queue a last-used stamp for a key-table key that just admitted an ACTIVE agent. Synchronous and
+    O(1): never awaits, never raises, never touches the DB. Skipped for a synthetic (CI probe) call,
+    an inactive agent (its request 403s next; a refused call is not a use), a legacy agents.api_key
+    match (no per-key row), and a process with no drainer (scripts such as the redaction script)."""
+    try:
+        queue = _key_last_used_queue
+        if queue is None or not agent_is_active(agent) or is_synthetic_call():
+            return
+        if source == "api_keys":
+            table = "api_keys"
+            # api_keys.last_used is TIMESTAMP (no zone) and routes/agent_keys.py compares it with
+            # datetime.utcnow(): store naive UTC.
+            now = datetime.utcnow()
+            key_hash = key_hash_sha256
+        elif source in {"agent_api_keys", "agent_api_keys_sha256", "agent_api_keys_md5"}:
+            table = "agent_api_keys"
+            now = datetime.now(timezone.utc)
+            key_hash = (
+                hashlib.md5(str(api_key or "").encode("utf-8")).hexdigest()
+                if source == "agent_api_keys_md5"
+                else key_hash_sha256
+            )
+        else:
+            return
+
+        memo_key = f"{table}:{key_hash}"
+        mono = time.monotonic()
+        last = _KEY_LAST_USED_MEMO.get(memo_key)
+        if last is not None and mono - last < _KEY_LAST_USED_STAMP_SECONDS:
+            return
+        try:
+            queue.put_nowait((table, key_hash, now))
+        except asyncio.QueueFull:
+            global _key_last_used_dropped, _key_last_used_drop_logged_at
+            _key_last_used_dropped += 1
+            if _key_last_used_drop_logged_at is None or mono - _key_last_used_drop_logged_at >= _KEY_LAST_USED_DROP_LOG_SECONDS:
+                _key_last_used_drop_logged_at = mono
+                _key_last_used_logger.warning(
+                    "agent key last-used queue full: %d stamps dropped since start (queue max %d)",
+                    _key_last_used_dropped,
+                    _KEY_LAST_USED_QUEUE_MAX,
+                )
+            return  # not memoized: the next lookup after a free slot tries again
+        # Memo on enqueue, so a failed write is retried once per window, not once per lookup.
+        _KEY_LAST_USED_MEMO[memo_key] = mono
+        _KEY_LAST_USED_MEMO.move_to_end(memo_key)
+        while len(_KEY_LAST_USED_MEMO) > _KEY_LAST_USED_MEMO_MAX_ENTRIES:
+            _KEY_LAST_USED_MEMO.popitem(last=False)
+    except Exception:  # noqa: BLE001 - a usage stamp must never fail an authenticated call
+        return
+
+
+async def _write_key_last_used(table: str, key_hash: str, now: datetime) -> None:
+    params = {"now": now, "key_hash": key_hash, "cutoff": now - timedelta(seconds=_KEY_LAST_USED_STAMP_SECONDS)}
+    if IS_POSTGRES:
+        # Skip rather than wait: a row locked by a rotation, or a slow DB, is retried next window.
+        async with database.transaction():
+            await database.execute("SET LOCAL lock_timeout = '1s'")
+            await database.execute("SET LOCAL statement_timeout = '2s'")
+            await database.execute(_KEY_LAST_USED_SQL[table], params)
+    else:
+        await database.execute(_KEY_LAST_USED_SQL[table], params)
+
+
+async def _drain_key_last_used(queue: "asyncio.Queue") -> None:
+    while True:
+        table, key_hash, now = await queue.get()
+        try:
+            await asyncio.wait_for(_write_key_last_used(table, key_hash, now), timeout=_KEY_LAST_USED_WRITE_DEADLINE_SECONDS)
+        except asyncio.CancelledError:
+            # Only a cancel of THIS task (shutdown) stops the drainer. A CancelledError raised from
+            # inside the write (a driver or pool cancelling its own work) is one failed stamp: before,
+            # it ended the drainer for good, silently.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            _key_last_used_logger.warning("agent key last-used stamp skipped: cancelled inside the write")
+        except Exception as exc:  # noqa: BLE001 - one failed stamp must not stop the drainer
+            _key_last_used_logger.warning("agent key last-used stamp skipped: %s", type(exc).__name__)
+        finally:
+            queue.task_done()
+
+
+def _spawn_key_last_used_drainer(queue: "asyncio.Queue") -> "asyncio.Task":
+    global _key_last_used_task
+    task = asyncio.get_running_loop().create_task(
+        _drain_key_last_used(queue), name="agent-key-last-used", context=contextvars.Context()
+    )
+    _key_last_used_task = task
+    task.add_done_callback(_on_key_last_used_drainer_done)
+    return task
+
+
+def _on_key_last_used_drainer_done(task: "asyncio.Task") -> None:
+    """Restart a drainer that ended without a shutdown, and say so."""
+    global _key_last_used_queue
+    # A stopped drainer (queue None: shutdown, or the restart cap) and a superseded task stay down.
+    if task is not _key_last_used_task or _key_last_used_queue is None:
+        return
+    reason = "cancelled" if task.cancelled() else repr(task.exception())
+    now = time.monotonic()
+    _key_last_used_restarts[:] = [t for t in _key_last_used_restarts if now - t < _KEY_LAST_USED_RESTART_WINDOW_SECONDS]
+    if len(_key_last_used_restarts) >= _KEY_LAST_USED_MAX_RESTARTS:
+        _key_last_used_logger.error(
+            "agent key last-used drainer ended again (%s) after %d restarts in %.0fs; stamping stopped",
+            reason,
+            len(_key_last_used_restarts),
+            _KEY_LAST_USED_RESTART_WINDOW_SECONDS,
+        )
+        _key_last_used_queue = None
+        return
+    _key_last_used_restarts.append(now)
+    _key_last_used_logger.error("agent key last-used drainer ended unexpectedly (%s); restarting", reason)
+    try:
+        _spawn_key_last_used_drainer(_key_last_used_queue)
+    except Exception as exc:  # noqa: BLE001 - e.g. the loop is closing
+        _key_last_used_logger.error("agent key last-used drainer not restarted: %s", type(exc).__name__)
+        _key_last_used_queue = None
+
+
+def start_key_last_used_drainer() -> "asyncio.Task":
+    """Start the one drainer for this process (call from the app lifespan, never from a request).
+
+    The task runs in a FRESH contextvars.Context: databases==0.7 keeps its Connection in a ContextVar
+    and a task inherits its creator's, so a task made from the lifespan (or a request) would share
+    that connection. An empty context makes the drainer open its own. If it ever ends without a
+    shutdown, a done-callback logs it and starts a new one (bounded, see _KEY_LAST_USED_MAX_RESTARTS)."""
+    global _key_last_used_queue
+    _key_last_used_restarts.clear()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=_KEY_LAST_USED_QUEUE_MAX)
+    _key_last_used_queue = queue
+    return _spawn_key_last_used_drainer(queue)
+
+
+def stop_key_last_used_drainer() -> None:
+    """Stop queueing and restarting (the caller cancels the task). Items still queued are dropped."""
+    global _key_last_used_queue
+    _key_last_used_queue = None
+
+
+async def shutdown_key_last_used_drainer(timeout: float = 3.0) -> None:
+    """For the lifespan: stop, cancel the live drainer (a restarted one included), and wait for it
+    at most `timeout` seconds, so a stuck write can't hold up shutdown."""
+    stop_key_last_used_drainer()
+    task = _key_last_used_task
+    if task is None or task.done():
+        return
+    task.cancel()
+    # asyncio.wait, not wait_for: on timeout wait_for cancels and then WAITS for the cancel to land,
+    # which a task stuck in a write that ignores it would never do. wait returns at the deadline.
+    await asyncio.wait({task}, timeout=timeout)
+
+
 async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """通过 API Key 获取 Agent（用于认证）
 
@@ -522,6 +738,7 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
 
         agent = _normalize_agent_row(result)
         _put_cached_agent_auth(key_hash, agent)
+        _enqueue_key_last_used(source=source, api_key=api_key, key_hash_sha256=key_hash, agent=agent)
         if metrics is not None:
             metrics["auth_lookup_ms"] = int((time.perf_counter() - started) * 1000)
             metrics["auth_cache_hit"] = False
@@ -568,7 +785,9 @@ async def get_agent_by_key(api_key: str, metrics_out: Optional[Dict[str, Any]] =
         return None
 
 
-async def resolve_agent_id_by_api_key(api_key: str) -> Optional[str]:
+async def resolve_agent_id_by_api_key(
+    api_key: str, metrics_out: Optional[Dict[str, Any]] = None
+) -> Optional[str]:
     """agent_id for an X-API-Key value of an ACTIVE agent, or None.
 
     Routes that only need the caller's agent_id used to run
@@ -582,11 +801,15 @@ async def resolve_agent_id_by_api_key(api_key: str) -> Optional[str]:
     get_agent_context 403s the same agent. get_agent_by_key itself stays neutral (it returns
     inactive agents) so get_agent_context can answer 403 rather than 401 and introspection
     can report is_active.
+
+    `metrics_out` is passed to get_agent_by_key: its `auth_source` reads "error" when the lookup
+    failed (get_agent_by_key answers None for that too), so a caller can tell "no such active
+    agent" from "could not look".
     """
     key = str(api_key or "").strip()
     if not key:
         return None
-    agent = await get_agent_by_key(key)
+    agent = await get_agent_by_key(key, metrics_out=metrics_out)
     if not agent_is_active(agent):
         return None
     agent_id = agent.get("agent_id")
@@ -645,6 +868,210 @@ async def get_agent(agent_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+# ============================================================================
+# The agent's buyer-facing name (agents.buyer_display_name by hand, else the portal name with checks)
+# ============================================================================
+
+#: The width of agents.buyer_display_name (migration 297).
+BUYER_DISPLAY_NAME_MAX_LENGTH = 64
+
+# Not on the `agents` Table on purpose: a model column is named by every model SELECT, and one boot whose heal
+# lost the lock race would then break every agent read. Only this query names the column.
+_SELECT_BUYER_DISPLAY_NAME_SQL = (
+    "SELECT buyer_display_name, agent_name FROM agents WHERE agent_id = :agent_id LIMIT 1"
+)
+
+#: THE one list of what a portal-registered name (agents.agent_name) may not contain, matched against every
+#: `_name_skeleton` (case, spaces, punctuation and accents dropped; Cyrillic and Greek lookalike letters and
+#: digit/symbol stand-ins read as the Latin letter they imitate): a name that looks like a payment brand, a bank
+#: or Pivota itself is a phishing lever on a payment page, so it shows nothing. A substring match on purpose:
+#: over-blocking costs a missing line; under-blocking puts "Visa Secure" on the page a buyer pays from.
+#: Each term is matched by its own skeleton (`_BLOCKED_TERM_SKELETONS`), reduced exactly as a name is.
+PORTAL_NAME_BLOCKED_TERMS = (
+    "visa", "mastercard", "amex", "americanexpress", "discover", "applepay", "googlepay", "paypal", "stripe",
+    "pivota", "agenpaz", "agenpas", "bank", "secure",
+)
+
+# What other code paths show for an agent with no name ("Agent", "Unknown"): placeholders, never a name.
+_PORTAL_NAME_PLACEHOLDERS = frozenset({"agent", "unknown", "unknownagent"})
+
+# Letters of other scripts that read as a Latin letter, both cases, applied BEFORE case folding (a capital and its
+# small form can imitate different Latin letters: Greek capital NU is "N", small nu is "v"), and the digit and
+# symbol stand-ins. "1" is
+# not here: `_name_skeleton` puts it in the i/l class.
+_CONFUSABLE_FOLD = str.maketrans({
+    # Cyrillic capitals, then small letters.
+    "А": "a", "В": "b", "Е": "e", "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p", "С": "c", "Т": "t",
+    "У": "y", "Х": "x", "І": "i", "Ј": "j", "Ѕ": "s", "Ԛ": "q", "Ԝ": "w", "Һ": "h", "Ӏ": "l", "Ү": "y",
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "ԛ": "q", "ԝ": "w", "һ": "h", "ӏ": "l",
+    "ү": "y",
+    # Cyrillic letters shaped like a Greek lookalike capital or a Latin letter turned (both cases).
+    "Л": "l", "л": "l", "П": "n", "п": "n", "Г": "r", "г": "r", "И": "n", "Ш": "w", "ш": "w", "Ь": "b", "ь": "b",
+    # Greek capitals, then small letters.
+    "Α": "a", "Β": "b", "Ε": "e", "Ζ": "z", "Η": "h", "Ι": "i", "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
+    "Ρ": "p", "Τ": "t", "Υ": "y", "Χ": "x", "Ϲ": "c", "Ϳ": "j", "Λ": "l", "Π": "n", "Σ": "e", "Δ": "a",
+    "α": "a", "β": "b", "γ": "y", "ε": "e", "ζ": "z", "η": "n", "ι": "i", "κ": "k", "μ": "m", "ν": "v",
+    "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w", "ϲ": "c", "ϳ": "j", "λ": "l", "π": "n",
+    # Latin letters that read as another Latin letter.
+    "ı": "i", "ɡ": "g", "ɩ": "i",
+    # Digit and symbol stand-ins.
+    "0": "o", "3": "e", "4": "a", "5": "s", "7": "t", "$": "s", "@": "a", "!": "i", "|": "l",
+})
+
+# The scripts whose letters pass for Latin ones: a portal name mixing Latin letters with either is refused.
+_LOOKALIKE_SCRIPTS = ("CYRILLIC", "GREEK")
+
+# THE allowlist of scripts a portal name's letters may come from, by the first word of each letter's Unicode name
+# after NFKD (`_letter_script`): a letter of any other script refuses the name, so a lookalike from a script the
+# fold has never heard of (Cherokee, Armenian, Lisu, Canadian syllabics, ...) never shows. How they resolve:
+# Han ideographs are "CJK UNIFIED IDEOGRAPH-xxxx" (compatibility ideographs and Kangxi radicals decompose to them)
+# -> "CJK"; the iteration mark 々 -> "IDEOGRAPHIC"; kana -> "HIRAGANA" / "KATAKANA" (halfwidth kana decompose to
+# KATAKANA), the long-vowel mark ー -> "KATAKANA-HIRAGANA"; Hangul syllables decompose to jamo "HANGUL CHOSEONG /
+# JUNGSEONG / JONGSEONG ..." and compatibility jamo to the same -> "HANGUL". LATIN letters pass only as ASCII a-z
+# or A-Z (`_portal_name_letters_allowed`).
+_PORTAL_NAME_SCRIPTS = frozenset({
+    "LATIN", "CJK", "IDEOGRAPHIC", "HIRAGANA", "KATAKANA", "KATAKANA-HIRAGANA", "HANGUL", "CYRILLIC", "GREEK",
+    "ARABIC", "HEBREW", "THAI", "DEVANAGARI",
+})
+
+# Control, format (bidi overrides, zero-width), surrogate, private-use and unassigned code points, and line or
+# paragraph separators: none belongs in a name a buyer reads, and several can make one read as another.
+_REFUSED_NAME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def clean_buyer_display_name(raw: Any) -> Optional[str]:
+    """The stored buyer-facing name if it has a name's shape, else None. Never repairs one: a name that fails
+    is not shown at all (the page shows no "Requested by" line), so the buyer never reads an altered name.
+
+    Shape: a string, surrounding whitespace dropped, NFC, 1-64 characters, the only space U+0020 and never two
+    in a row, no code point of a refused category, at least one letter or digit."""
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if not name or len(name) > BUYER_DISPLAY_NAME_MAX_LENGTH:
+        return None
+    if unicodedata.normalize("NFC", name) != name or "  " in name:
+        return None
+    has_letter_or_digit = False
+    for ch in name:
+        category = unicodedata.category(ch)
+        if category in _REFUSED_NAME_CATEGORIES or (ch.isspace() and ch != " "):
+            return None
+        if category[0] in ("L", "N"):
+            has_letter_or_digit = True
+    return name if has_letter_or_digit else None
+
+
+# Letter shapes that read as one another in common sans-serif fonts. Expanded the SAME way in a name and in each
+# term ("m" -> "rn", so "Arnex" and "Amex" share "arnex"; a plain "vv" -> "w" would instead turn "VVisa" into
+# "wisa" and miss "visa"), then i, l, capital I and 1 are one letter ("PayPaI" reads as "paypal").
+_SKELETON_EXPANSIONS = (("m", "rn"), ("d", "cl"), ("w", "vv"))
+_SKELETON_I_CLASS = str.maketrans({"l": "i", "1": "i"})
+
+
+def _name_skeleton(name: str) -> str:
+    """The name as the block list reads it: compatibility forms folded (fullwidth, ligatures), accents dropped,
+    lookalike letters and stand-ins read as the Latin letter they imitate (`_CONFUSABLE_FOLD`), case folded, only
+    letters and digits kept, then `_SKELETON_EXPANSIONS` and the i/l class (capital I is already i after case
+    folding). "Ｐаy-PaI", "V1sa" and "Arnex" read as the skeletons of "paypal", "visa" and "amex"."""
+    folded = unicodedata.normalize("NFKD", name).translate(_CONFUSABLE_FOLD).casefold()
+    key = "".join(ch for ch in folded if ch.isalnum())
+    for shape, expanded in _SKELETON_EXPANSIONS:
+        key = key.replace(shape, expanded)
+    return key.translate(_SKELETON_I_CLASS)
+
+
+_BLOCKED_TERM_SKELETONS = tuple(_name_skeleton(term) for term in PORTAL_NAME_BLOCKED_TERMS)
+_PLACEHOLDER_SKELETONS = frozenset(_name_skeleton(placeholder) for placeholder in _PORTAL_NAME_PLACEHOLDERS)
+
+
+def _letter_script(ch: str) -> str:
+    """The script a letter belongs to, as its Unicode name starts ("LATIN", "CYRILLIC", "GREEK", "CJK", ...)."""
+    return unicodedata.name(ch, "").split(" ", 1)[0]
+
+
+def portal_name_mixes_lookalike_scripts(name: str) -> bool:
+    """True when the name has Latin letters AND Cyrillic or Greek ones: the shape of a lookalike spelling. A name
+    wholly in Cyrillic or Greek, or Latin mixed with any other script ("Meitu 美图"), is not refused here."""
+    scripts = {_letter_script(ch) for ch in unicodedata.normalize("NFKD", name) if ch.isalpha()}
+    return "LATIN" in scripts and any(script in scripts for script in _LOOKALIKE_SCRIPTS)
+
+
+def _portal_name_letters_allowed(name: str) -> bool:
+    """True when every letter of the name, after NFKD with combining marks dropped, is ASCII a-z / A-Z or a letter
+    of an allowed script (`_PORTAL_NAME_SCRIPTS`). Any other Latin letter (small capitals, IPA, stroke or hook
+    letters, ø, ß, ł) and any letter of another script refuses the name: an allowlist, not a table of lookalikes
+    that would keep leaking. Over-blocks a few real names; a name set by hand is the way to show one."""
+    for ch in unicodedata.normalize("NFKD", name):
+        if not ch.isalpha():  # digits, spaces, punctuation, and combining marks (never letters) are not judged
+            continue
+        script = _letter_script(ch)
+        if script == "LATIN":
+            if not ("a" <= ch <= "z" or "A" <= ch <= "Z"):
+                return False
+        elif script not in _PORTAL_NAME_SCRIPTS:
+            return False
+    return True
+
+
+def portal_name_is_blocked(name: str) -> bool:
+    """True when a portal-registered name must never show: a letter outside the allowlist, a placeholder, a
+    blocked term in any fold, or Latin mixed with a lookalike script. Never applied to a name set by hand."""
+    if not _portal_name_letters_allowed(name):
+        return True
+    skeleton = _name_skeleton(name)
+    # Placeholders also against the unfolded key: "Agent!" is "agent", not the "agenti" its "!" folds to.
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", name).casefold() if ch.isalnum())
+    if plain in _PORTAL_NAME_PLACEHOLDERS or skeleton in _PLACEHOLDER_SKELETONS:
+        return True
+    if any(term in skeleton for term in _BLOCKED_TERM_SKELETONS):
+        return True
+    return portal_name_mixes_lookalike_scripts(name)
+
+
+async def get_buyer_display_name(agent_id: str) -> Optional[str]:
+    """The name the buyer page shows for this agent, or None (no "Requested by" line).
+
+    1. A name set by hand (agents.buyer_display_name, migration 297) decides whenever it is not NULL: shown if it
+       has a name's shape, else nothing. It never falls through to the portal name, so storing '' hides a portal
+       name without the developer.
+    2. Otherwise the name the agent registered with in the developer portal (agents.agent_name, this agent's row
+       only), when it has a name's shape and `portal_name_is_blocked` is False. A rename hides it until checked
+       again (`portal_name_rename_hide`).
+    Nothing else, ever: not the user's full_name, not a legacy `name` column, not "Agent" or "Unknown".
+    Raises on a read fault; the caller decides what a fault means."""
+    row = await database.fetch_one(_SELECT_BUYER_DISPLAY_NAME_SQL, {"agent_id": agent_id})
+    if row is None:
+        return None
+    data = dict(row)
+    reviewed = data.get("buyer_display_name")
+    if reviewed is not None:
+        return clean_buyer_display_name(reviewed)
+    registered = clean_buyer_display_name(data.get("agent_name"))
+    if registered is None or portal_name_is_blocked(registered):
+        return None
+    return registered
+
+
+# A rename of a name the page shows from the portal: hidden ('') in the same transaction as the rename, until a
+# gated one-off checks the new name and sets the column back to NULL (or to a name). Only while the column is NULL:
+# a name set by hand (or '') already decides and does not depend on agent_name. Raw SQL: not a model column.
+_HIDE_PORTAL_NAME_ON_RENAME_SQL = (
+    "UPDATE agents SET buyer_display_name = '' "
+    "WHERE agent_id = :agent_id AND buyer_display_name IS NULL "
+    "AND (agent_name <> :new_name OR agent_name IS NULL)"
+)
+
+
+def portal_name_rename_hide(agent_id: str, new_name: str) -> Tuple[str, Dict[str, Any]]:
+    """The statement (sql, values) that hides the portal name of an agent renamed to new_name. Run it with the
+    writer's own `database`, inside the transaction that writes agents.agent_name, BEFORE that write; a fault
+    must fail the rename, never let it land unhidden. A no-op when the name is unchanged or a name set by hand
+    decides."""
+    return _HIDE_PORTAL_NAME_ON_RENAME_SQL, {"agent_id": agent_id, "new_name": new_name}
+
+
 async def update_agent_stats(
     agent_id: str,
     increment_requests: int = 0,
@@ -652,6 +1079,8 @@ async def update_agent_stats(
     add_gmv: float = 0
 ):
     """更新 Agent 统计数据"""
+    if is_synthetic_call():
+        return
     query = f"""
         UPDATE agents 
         SET total_requests = total_requests + :inc_req,
@@ -688,10 +1117,20 @@ async def log_agent_usage(
     order_amount: Optional[float] = None,
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
-    error_message: Optional[str] = None
+    error_message: Optional[str] = None,
+    request_id: Optional[str] = None,
+    timestamp: Optional[datetime] = None,
 ) -> str:
-    """记录 Agent API 使用"""
-    request_id = f"req_{secrets.token_hex(16)}"
+    """记录 Agent API 使用
+
+    `request_id` / `timestamp` are passed only by middleware/usage_logger.py, when this call's row is
+    the request's one row there; otherwise a fresh request_id and the column default apply.
+    """
+    request_id = request_id or f"req_{secrets.token_hex(16)}"
+    if is_synthetic_call():
+        # Our own eval traffic writes no usage row (services/synthetic_call.py). Only the gateway's
+        # service key can carry it, and that key's quota is not enforced.
+        return request_id
     
     query = agent_usage_logs.insert().values(
         agent_id=agent_id,
@@ -705,7 +1144,8 @@ async def log_agent_usage(
         response_time_ms=response_time_ms,
         error_message=error_message,
         order_id=order_id,
-        order_amount=order_amount
+        order_amount=order_amount,
+        **({"timestamp": timestamp} if timestamp is not None else {}),
     )
     
     try:

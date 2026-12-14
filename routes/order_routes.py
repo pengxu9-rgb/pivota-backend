@@ -25,7 +25,8 @@ from models.order import (
     OrderListResponse, OrderItem, OrderStatus
 )
 from db.orders import (
-    create_order, get_order, get_orders_by_merchant, get_orders_by_customer,
+    OrderQuoteAlreadyClaimed, OrderQuoteClaimUnavailable,
+    create_order, read_quote_claim_holder, get_order, get_orders_by_merchant, get_orders_by_customer,
     update_order_status, update_payment_info, mark_order_paid, 
     update_fulfillment_info, mark_order_shipped, get_order_stats, update_order as update_order_row
 )
@@ -36,6 +37,7 @@ from db.products import log_order_event
 from db.database import database, IS_POSTGRES
 from db.merchant_order_sync_jobs import enqueue_merchant_order_create
 from utils.auth import require_admin, require_admin_or_key, get_current_user
+from utils.tenant_scope import assert_merchant_scope
 from adapters.psp_adapter import get_psp_adapter
 from adapters.multi_psp_orchestrator import create_payment_with_failover
 from utils.logger import logger
@@ -116,6 +118,10 @@ from utils.database_readiness import (
     DatabaseUnavailableError,
     database_unavailable_http_exception,
     ensure_database_ready,
+)
+from utils.transient_errors import (
+    ORDER_QUOTE_GUARD_UNAVAILABLE,
+    order_existence_unknown_http_exception_fields,
 )
 
 
@@ -288,6 +294,23 @@ async def _bg_consume_quote_best_effort(
         await quote_service.consume_quote_best_effort(quote_id, order_id=order_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning("background consume_quote_best_effort failed: %s", str(exc)[:200])
+
+
+class OrderForQuoteExists(HTTPException):
+    """409 QUOTE_CONSUMED: the one-order-per-quote guard refused the insert because this agent's
+    quote already has its order (`order_id`). This call wrote nothing. Agent order create catches
+    it and answers with that order when the caller may replay it."""
+
+    def __init__(self, order_id: str):
+        super().__init__(
+            status_code=409,
+            detail={
+                "error": "QUOTE_CONSUMED",
+                "message": "Quote already consumed",
+                "details": {"order_id": order_id},
+            },
+        )
+        self.order_id = order_id
 
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -563,7 +586,20 @@ async def _merchant_active_psp_is_test_mode(merchant_id: Optional[str]) -> bool:
 # canary writes them itself through db.orders.create_order. Order metadata on the create endpoint
 # is caller-supplied (the agent gateway forwards it verbatim), so an honoured caller value would
 # let any API caller get a PAID order that is never pushed to the merchant.
-_SERVER_ONLY_ORDER_METADATA_KEYS = ("ops_canary", "skip_platform_order_creation")
+_SERVER_ONLY_ORDER_METADATA_KEYS = (
+    "ops_canary",
+    "skip_platform_order_creation",
+    # O-07 (W3 F2): the test-processor grant marker services.test_traffic reads. Server-written
+    # only, by _apply_server_granted_test_psp_stamp; a caller value would take a live order out
+    # of billing.
+    "test_psp_probe_granted",
+    # The order's Pivota-account owner and that owner's pairwise ref for the agent, copied into the
+    # orders.buyer_id / agent_scoped_buyer_ref columns below. Only the buyer's own save
+    # (routes.buyer_api.save_from_checkout) writes them; nothing sets them before create. A caller
+    # value put an order into that account's /buyer/v1/orders, across partners.
+    "buyer_id",
+    "agent_scoped_buyer_ref",
+)
 
 
 def _strip_server_only_order_metadata(metadata: Dict[str, Any], *, merchant_id: Optional[str]) -> None:
@@ -621,6 +657,13 @@ async def _apply_server_granted_test_psp_stamp(
     # caller could otherwise forge "server_allowlist" on an order the server refused to stamp and
     # make an incident review unable to tell the two apart.
     metadata["test_psp_surfaces_granted_by"] = "server_allowlist"
+    # O-07 (W3 F2): the unforgeable marker that this order can only be paid on a test processor
+    # (the caller's copy was stripped as a server-only key). Written only while stamping is on, so
+    # with TEST_TRAFFIC_STAMP_ENABLED off a granted order's metadata is unchanged.
+    from services import test_traffic
+
+    if test_traffic.stamp_enabled():
+        metadata[test_traffic.TEST_PSP_GRANT_KEY] = True
     logger.warning(
         "[OrderRoutes] test-PSP bypass GRANTED server-side merchant=%s "
         "(ALLOW_TEST_PSP_PROBE on, merchant allowlisted, all active processors normalise to test)",
@@ -3671,6 +3714,18 @@ async def create_new_order(
         # It is NOT the only way to create an order in this codebase, and this
         # gate does not claim to be. See the PR for the paths that reach a
         # charge without passing here.
+        #
+        # Read first, before the merchant refusal (and before any write): does this caller's quote
+        # already hold its order? Then that is the answer (agent order create replays it to its
+        # owner, or the 409 QUOTE_CONSUMED stands), never a refusal that says nothing was ordered.
+        # The claim itself is taken later, inside create_order. A read that fails is the 503.
+        quote_holder = await read_quote_claim_holder(
+            agent_id=order_request.metadata.get("agent_id") if isinstance(order_request.metadata, dict) else None,
+            quote_id=order_request.quote_id,
+        )
+        if quote_holder:
+            raise OrderForQuoteExists(quote_holder)
+
         merchant_status = str(merchant.get("status") or "").strip().lower()
         if merchant_status in SUPPRESSED_ONBOARDING_STATUSES:
             raise HTTPException(
@@ -4122,7 +4177,24 @@ async def create_new_order(
                 status_code=500,
                 detail="Failed to determine complete PSP configuration"
             )
-        
+
+        # Managed onboarding (D-09): a PSP connection alone never makes a
+        # merchant transactable. The PSP connect doors accept a merchant still
+        # pending staff review (and do not validate the key), and the
+        # suppressed-status check above admits every status but rejected and
+        # deleted. An order charged through the merchant's own PSP therefore
+        # needs a staff-approved merchant. The capability-deferred lane books no
+        # charge against a merchant PSP and keeps its own gate.
+        if psp_type != CAPABILITY_DEFERRED_PSP_PROVIDER and merchant_status != "approved":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "MERCHANT_NOT_ACCEPTING_ORDERS",
+                    "message": "This merchant is not currently able to accept orders.",
+                    "merchant_id": order_request.merchant_id,
+                },
+            )
+
         logger.info(f"✅ PSP determined: {psp_type} (ID: {psp_id_value})")
 
         requested_psp_mode = "stripe_checkout" if (order_request.preferred_psp or "").lower() == "stripe_checkout" else None
@@ -4825,6 +4897,14 @@ async def create_new_order(
         )
     except DatabaseUnavailableError:
         raise database_unavailable_http_exception()
+    except OrderQuoteAlreadyClaimed as claimed:
+        # The database guard: this quote already has its order. Not a failure of this service.
+        raise OrderForQuoteExists(claimed.order_id) from claimed
+    except OrderQuoteClaimUnavailable as guard_unavailable:
+        # The guard could not say whether the quote has an order: refuse, retriably. No row written.
+        raise HTTPException(
+            **order_existence_unknown_http_exception_fields(ORDER_QUOTE_GUARD_UNAVAILABLE)
+        ) from guard_unavailable
     except HTTPException:
         raise
     except Exception as e:
@@ -5575,9 +5655,12 @@ async def get_merchant_orders(
     status: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
-    current_user: dict = Depends(get_current_user)  # Allow authenticated users
+    current_user: dict = Depends(get_current_user)
 ):
     """获取商户的订单列表"""
+    # Admin, or the merchant itself. Was any authenticated account -- buyer
+    # emails and shipping addresses for every merchant.
+    assert_merchant_scope(current_user, merchant_id)
     orders_list = await get_orders_by_merchant(merchant_id, status, limit, offset)
     
     return OrderListResponse(
@@ -6375,13 +6458,13 @@ async def _create_shopify_order_impl(order_id: str) -> bool:
         # Shopify staff notification subjects are often customized to render the buyer identity using
         # `customer.*` and/or `billing_address.*`. If a last name is blank, Liquid templates may apply
         # a fallback like `{{ last_name | default: first_name }}` which can render duplicated names
-        # (e.g. "peng peng"). We avoid this by using an invisible last name placeholder for single-token names.
+        # (e.g. "jane jane"). We avoid this by using an invisible last name placeholder for single-token names.
         # NOTE: \u200b (ZWSP) may still be treated as "blank" by some template filters; use
         # a non-whitespace invisible character to prevent Liquid `default`/`blank` fallbacks.
         INVISIBLE_LAST_NAME = "\u2060"  # word joiner
         parts = full_name.split()
         normalized_parts = [p for p in parts if p.strip()]
-        # If the name is duplicated (e.g. "peng peng"), treat it as a single-token input.
+        # If the name is duplicated (e.g. "jane jane"), treat it as a single-token input.
         all_same = bool(normalized_parts) and len({p.lower() for p in normalized_parts}) == 1
         include_name_field = False
         if not normalized_parts:

@@ -41,12 +41,11 @@ import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlparse
-from urllib.robotparser import RobotFileParser
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 
-from services import crawl_ip_throttle
+from services import crawl_global_pacer, crawl_identity, crawl_ip_throttle, robots_rules
 
 ROBOTS_TRANSPORT_FACTORY = ContextVar("robots_transport_factory", default=None)
 
@@ -146,10 +145,17 @@ class _DomainState:
 
 
 _STATE: Dict[str, _DomainState] = {}
-# host -> (expires_at_monotonic, parser or None, crawl_delay or None). A None parser is a
-# positive cache of "asked, nothing to obey" — without it a site with no robots.txt would be
-# re-asked on every single fetch.
-_ROBOTS: Dict[str, Tuple[float, Optional[RobotFileParser], Optional[float]]] = {}
+# host -> Cloudflare challenges (`cf-mitigated: challenge`, at ANY status) answered in a row. Kept
+# apart from `_DomainState.consecutive_blocks`, which counts 429/503 only and drives the backoff:
+# a 403 challenge is not a pacing signal (waiting does not lift it), so it must not move the backoff,
+# but a batch needs the streak to stop asking (controller review of be#2640, 2026-10-17: ichibanm
+# answered 239 requests with a 403 challenge and was never stopped).
+_CHALLENGE_STREAK: Dict[str, int] = {}
+# host -> (expires_at_monotonic, robots.txt or None). None is a positive cache of "asked, nothing
+# to obey" — without it a site with no robots.txt would be re-asked on every single fetch. What the
+# file says depends on the agent asking, and lanes with different agents share this cache, so the
+# text is kept and read for each agent's names (`robots_rules.RobotsFile.for_names`).
+_ROBOTS: Dict[str, Tuple[float, Optional[robots_rules.RobotsFile]]] = {}
 # host -> the future of the fetch currently in flight, plus the loop those futures belong to.
 # Cleared whenever the running loop changes; see the note in _load_robots.
 _ROBOTS_INFLIGHT: Dict[str, "asyncio.Future[None]"] = {}
@@ -179,13 +185,55 @@ def reset_for_tests() -> None:
     """Drop all pacing and robots state. Tests only."""
     global _ROBOTS_INFLIGHT_LOOP
     _STATE.clear()
+    _CHALLENGE_STREAK.clear()
     _ROBOTS.clear()
     _ROBOTS_INFLIGHT.clear()
     _ROBOTS_INFLIGHT_LOOP = None
 
 
-async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFileParser], Optional[float]]:
-    """Fetch + parse robots.txt for `host`, TTL-cached.
+def _names(user_agent: str) -> Tuple[str, ...]:
+    """The names robots.txt groups may address a request carrying `user_agent` (its FULL
+    User-Agent) by: for our crawler PivotaAgent and PivotaBot, the name it had before; for any other
+    lane its own product token (`crawl_identity.robots_tokens`).
+
+    THE RULE (`services.robots_rules`, shared with the census job): every group naming ANY of these
+    names binds, groups naming one name are merged, and a path is allowed only if each binding name's
+    rules allow it (longest match wins); the `*` group decides only when no group names any of them.
+    So a PivotaBot-only Disallow still blocks, a PivotaAgent Disallow blocks, a PivotaAgent Allow
+    beside a PivotaBot Disallow BLOCKS (the PivotaBot line was written for this crawler and nothing
+    on the site withdrew it), and `*` Disallow with our Allow allows. `Crawl-delay` is the largest
+    any binding group asks for. Names are compared exactly (versions such as `/1.0` cut off).
+    """
+    return crawl_identity.robots_tokens(user_agent)
+
+
+def _crawl_delay(robots: Optional[robots_rules.RobotsFile], user_agent: str) -> Optional[float]:
+    """The largest `Crawl-delay` any group binding `user_agent` asks for (`_names`), else None."""
+    if robots is None:
+        return None
+    try:
+        raw_delay = robots_rules.crawl_delay(robots.for_names(_names(user_agent)), _names(user_agent))
+        delay = float(raw_delay) if raw_delay is not None else None
+    except Exception:  # noqa: BLE001 - a malformed Crawl-delay (or too many rules) is not a reason to stop
+        return None
+    # NaN would defeat the `Crawl-delay` cap in `await_slot` silently (every comparison against it
+    # is False, so it would slip past the ceiling check and then poison `next_allowed` -- `start +
+    # nan` is nan, and `max(now, nan)` is nan forever after) for every later caller on this host.
+    # `inf` deliberately does NOT get this treatment — it is a finite question with an answer, and
+    # the cap refuses it. The reader only accepts digits, so neither value can actually reach here;
+    # this is a guard on a value parsed from a file that is not ours, not a fix for an observed bug.
+    if delay is None or math.isnan(delay):
+        return None
+    return delay
+
+
+async def _load_robots(
+    host: str, user_agent: str
+) -> Tuple[Optional[robots_rules.RobotsFile], Optional[float]]:
+    """Fetch robots.txt for `host`, TTL-cached; the file and `user_agent`'s Crawl-delay.
+
+    `user_agent` is the FULL User-Agent: the robots fetch sends it, and groups are matched on its
+    names (`_names`).
 
     SINGLE-FLIGHTED, and it has to be. "Two concurrent first-callers may both fetch" was the
     original reasoning and it was wrong at the shape that matters: the audit routes fan out with
@@ -207,7 +255,7 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
     now = time.monotonic()
     cached = _ROBOTS.get(host)
     if cached and cached[0] > now:
-        return cached[1], cached[2]
+        return cached[1], _crawl_delay(cached[1], user_agent)
 
     loop = asyncio.get_running_loop()
     if _ROBOTS_INFLIGHT_LOOP is not loop:
@@ -224,17 +272,20 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
             pass
         again = _ROBOTS.get(host)
         if again:
-            return again[1], again[2]
+            return again[1], _crawl_delay(again[1], user_agent)
         return None, None
 
     leader = loop.create_future()
     _ROBOTS_INFLIGHT[host] = leader
 
     ttl = _f("CRAWL_ROBOTS_TTL_SECONDS", _ROBOTS_TTL_DEFAULT)
-    parser: Optional[RobotFileParser] = None
-    delay: Optional[float] = None
+    parser: Optional[robots_rules.RobotsFile] = None
     cancelled = False
     try:
+        # THE ROBOTS FETCH IS AN ORIGIN REQUEST TOO, and a new host's first: with a run's global
+        # pacer installed (`services.crawl_global_pacer`) it takes a slot like any page fetch. A
+        # no-op otherwise.
+        await crawl_global_pacer.acquire(host)
         timeout = _f("CRAWL_ROBOTS_TIMEOUT_SECONDS", _ROBOTS_TIMEOUT_DEFAULT)
         # `follow_redirects` is LOAD-BEARING, not incidental: 7 of 17 domains in the live cohort
         # serve robots.txt via at least one redirect, and without this the 3xx falls past the
@@ -242,36 +293,40 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
         # dark for 41% of the cohort. `max_redirects` is capped because httpx applies `timeout`
         # PER HOP, so the default 20 would make this fetch's worst case ~20x the nominal timeout
         # on a request path that has no auth in front of it.
+        #
+        # EVERY HOP PAYS (review M2, 2026-10-17): the global pacer's request hook takes a slot for
+        # each redirect hop after the first and admits a hop onto another host as a new host. A
+        # no-op with no pacer installed. The hop cap stays `_MAX_ROBOTS_REDIRECTS` (3, under the
+        # pacer's 5).
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
-            max_redirects=_MAX_ROBOTS_REDIRECTS,
             headers={"User-Agent": user_agent},
+            # `per_host=False`: a robots hop cannot wait on `await_slot`, which loads robots itself.
+            **crawl_global_pacer.redirect_client_kwargs(_MAX_ROBOTS_REDIRECTS, per_host=False),
             **({"transport": ROBOTS_TRANSPORT_FACTORY.get()(), "trust_env": False}
                if ROBOTS_TRANSPORT_FACTORY.get() else {}),
         ) as client:
             resp = await client.get(f"https://{host}/robots.txt")
+        # A ROBOTS ANSWER IS AN ORIGIN ANSWER (review L2). It used to reach neither the host's
+        # backoff nor the IP breaker, so a robots.txt 429 or Cloudflare challenge -- often a new
+        # host's FIRST answer -- was invisible to both. Keyed on the host asked, like the gate.
+        # `clears=False`: a robots 200/404 says nothing about the PAGES, so it must not wipe a
+        # backoff a page 429 armed (the robots cache expiring mid-backoff would otherwise end it).
+        note_response(
+            f"https://{host}/robots.txt", resp.status_code,
+            retry_after=resp.headers.get("retry-after"), headers=resp.headers, clears=False,
+        )
         if resp.status_code == 200:
-            parser = RobotFileParser()
             # Size-capped for the same reason `MAX_BODY_BYTES` caps the page fetch: an unbounded
             # `resp.text` here is memory an unauthenticated caller can ask a third party to spend.
-            parser.parse(resp.text[:_MAX_ROBOTS_BYTES].splitlines())
-            try:
-                raw_delay = parser.crawl_delay(user_agent)
-                delay = float(raw_delay) if raw_delay is not None else None
-                # NaN would defeat the `Crawl-delay` cap in `await_slot` silently: every
-                # comparison against it is False, so it would slip past the ceiling check and
-                # then poison `next_allowed` (`start + nan` is nan, and `max(now, nan)` is nan
-                # forever after) for every later caller on this host. `inf` deliberately does
-                # NOT get this treatment — it is a finite question with an answer, and the cap
-                # refuses it. Today's stdlib parser gates on `isdigit()` so neither value can
-                # actually reach here; this is a guard on a value that is not ours, not a fix
-                # for an observed bug.
-                if delay is not None and math.isnan(delay):
-                    delay = None
-            except Exception:  # noqa: BLE001 - a malformed Crawl-delay is not a reason to stop
-                delay = None
+            parser = robots_rules.RobotsFile(resp.text[:_MAX_ROBOTS_BYTES])
         # Any non-200 (404 = no robots, 5xx = could not ask) caches as "nothing to obey".
+    except crawl_global_pacer.GlobalPaceStopped:
+        # NOT "robots unavailable": nothing was asked, so nothing may be cached for a TTL. Handled
+        # like a cancellation, and it propagates so the page fetch is not sent either.
+        cancelled = True
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.info("robots.txt unavailable for %s (%s); proceeding without restrictions", host, exc)
     except asyncio.CancelledError:
@@ -289,15 +344,23 @@ async def _load_robots(host: str, user_agent: str) -> Tuple[Optional[RobotFilePa
         # only part skipped on cancellation — the release is not.
         if not cancelled:
             _bounded(_ROBOTS)
-            _ROBOTS[host] = (now + ttl, parser, delay)
+            _ROBOTS[host] = (now + ttl, parser)
         if not leader.done():
             leader.set_result(None)
         _ROBOTS_INFLIGHT.pop(host, None)
-    return parser, delay
+    return parser, _crawl_delay(parser, user_agent)
 
 
 async def robots_allows(url: str, *, user_agent: str) -> bool:
-    """Is `url` — the FULL path, not the site root — crawlable for `user_agent`?"""
+    """Is `url` — the FULL path, not the site root — crawlable for `user_agent`?
+
+    `user_agent` is the request's full User-Agent; the groups that bind it, and the rule when
+    several do, are `_names`'s.
+
+    A file with more than `robots_rules.MAX_RULES` rules for our names (and `*`) is not evaluated
+    and allows NOTHING, as in the census job: reading only part of it could allow what the rest
+    forbids. Any other failure to read it is an outage, not a refusal, and allows.
+    """
     if not _robots_enabled():
         return True
     host = host_of(url)
@@ -307,9 +370,15 @@ async def robots_allows(url: str, *, user_agent: str) -> bool:
     if parser is None:
         return True
     try:
-        # The full URL, so a `Disallow: /products/` is actually consulted for a product page.
-        # The old helper asked about `base + "/"` and therefore never saw path rules at all.
-        return bool(parser.can_fetch(user_agent, url))
+        # The full path (and query), so a `Disallow: /products/` is actually consulted for a
+        # product page. The old helper asked about `base + "/"` and therefore never saw path rules.
+        parts = urlsplit(str(url))
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        names = _names(user_agent)
+        return robots_rules.allows(parser.for_names(names), names, path)
+    except robots_rules.TooManyRules:
+        logger.info("robots.txt for %s has more rules than we read; not crawling it", host)
+        return False
     except Exception:  # noqa: BLE001
         return True
 
@@ -425,6 +494,13 @@ async def await_slot(url: str, *, user_agent: str, max_wait: Optional[float] = N
     delay = start - now
     if delay > 0:
         await asyncio.sleep(delay)
+    # THE RUN'S GLOBAL PACER (`services.crawl_global_pacer`), when one is installed: the IP's total
+    # rate and its new-hosts-per-minute cap, AFTER the host's own slot so no global slot is spent
+    # while the host interval is still running. A no-op with none installed, so every other lane
+    # runs exactly as before. Like the shared Shopify slot below, a wait here moves the host's
+    # next slot with it: the host interval is measured from when the request really starts.
+    if await crawl_global_pacer.acquire(host) > 0:
+        state.next_allowed = max(state.next_allowed, time.monotonic() + interval)
     if edge is not None and unbounded:
         # AN UNBOUNDED CALLER (every batch job) takes the shared slot AFTER its host slot, so no
         # shared slot is spent while the host's own interval is still running. It can never be
@@ -441,8 +517,12 @@ def note_response(
     *,
     retry_after: Optional[str] = None,
     headers: Any = None,
+    clears: bool = True,
 ) -> None:
     """Feed a response back in so the next request to this host is paced accordingly.
+
+    `clears=False` (the robots.txt fetch) records a 429/503 and feeds the breaker like any answer,
+    but a non-block answer does not reset the host's streak or backoff.
 
     `headers` is optional and never changes the pacing. When given it is (a) forwarded to any
     installed `crawl_ip_throttle` breaker, for every status, and (b) on a 429/503 its allowlisted
@@ -454,6 +534,26 @@ def note_response(
         return
     if headers is not None:
         crawl_ip_throttle.observe_response(host, status_code, headers)
+        challenged = crawl_ip_throttle.is_challenge(crawl_ip_throttle.capture_throttle_headers(headers))
+        if challenged:
+            _bounded(_CHALLENGE_STREAK)
+            _CHALLENGE_STREAK[host] = _CHALLENGE_STREAK.get(host, 0) + 1
+        elif clears:
+            # Any other answer from the host's pages breaks the streak; a robots.txt answer
+            # (`clears=False`) says nothing about the pages and leaves it alone.
+            _CHALLENGE_STREAK.pop(host, None)
+        if status_code not in (429, 503) and challenged:
+            # A CHALLENGE THAT IS NOT A 429 (Cloudflare answers 403 + `cf-mitigated: challenge`)
+            # left no line at all before 2026-10-17, so the 3-hosts-in-120 s challenge rule had no
+            # per-host, per-night baseline to be calibrated from (review M5). One WARNING per
+            # challenged response, host only, the same shape as the backoff line below.
+            logger.warning(
+                "crawl challenge: %s returned %s [%s]", host, status_code,
+                crawl_ip_throttle.format_throttle_headers(crawl_ip_throttle.capture_throttle_headers(headers)),
+            )
+    if not clears and status_code not in (429, 503):
+        # Nothing to record for the pacing state, and no state to create for it.
+        return
     # Bounded here too, not only in await_slot: note_response CREATES state, and a caller that
     # only ever records responses (or one whose requests are all refused) would otherwise grow
     # this cache past the ceiling without await_slot ever running.
@@ -492,6 +592,13 @@ def note_response(
         "crawl backoff: %s returned %s (consecutive=%d), holding %.1fs%s",
         host, status_code, state.consecutive_blocks, wait, f" [{diag}]" if diag else "",
     )
+
+
+def consecutive_challenges(host: str) -> int:
+    """How many Cloudflare challenges in a row this host has answered, at any status, as
+    `note_response` counts them (only calls that pass the response headers). Read-only, keyed by
+    `host_of(url)`. 0 for a host with no streak."""
+    return int(_CHALLENGE_STREAK.get(str(host or "").strip().lower(), 0))
 
 
 def consecutive_blocks(host: str) -> int:

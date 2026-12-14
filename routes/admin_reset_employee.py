@@ -19,7 +19,7 @@ then to 401.
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from db.database import database
 from utils.auth import require_admin_or_key
 import hashlib
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/admin/employees", tags=["admin-employee-mgmt"])
 
 class ResetPasswordRequest(BaseModel):
     email: str
-    new_password: str = "Admin123!"
+    new_password: str = Field(..., min_length=12, max_length=72)
 
 @router.post("/reset-password")
 async def reset_employee_password(

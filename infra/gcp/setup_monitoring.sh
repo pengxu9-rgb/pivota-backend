@@ -344,6 +344,65 @@ upsert_log_metric reap_agentic_poll_contact \
   "Reap precheckout purchases held after buyer contact retention elapsed" \
   "$REAP_POLL_CONTACT_FILTER"
 
+# The A2A rail's worker holds a checkout for a human when money MAY have moved
+# (services/payment_orchestration/a2a_rail_worker: _hold_before_paying and _checkout_hold). It writes
+# `a2a_rail_worker: checkout held for a human purchase=<id> code=<code>` ONCE, when the hold is written;
+# every later tick parks the row unread and writes nothing like it. So one line = one new hold.
+# The same line, after the hold was written, for a write left pending by a step that crashed (`_hold_crashed_write`, the card
+# consent wait's unrecorded answer included) and for an answer that reported money moving (`_park_money_result`). When that write
+# raised, was cut or found the claim gone the line ends ` unconfirmed` (and is written again at the next look, if there is one).
+# The purchase id stays in the log line only; neither the metric nor the policy carries it.
+A2A_CHECKOUT_HELD_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"a2a_rail_worker: checkout held for a human "'
+upsert_log_metric a2a_rail_checkout_held \
+  "A2A rail checkouts held for a human (one line per new hold; money may have moved)" \
+  "$A2A_CHECKOUT_HELD_FILTER"
+
+# The purchase EVENTS job (jobs/agent_purchase_events.py -> services/payment_orchestration/purchase_events.py), a scheduler
+# job on the worker that tells an agent its purchase moved. Nothing pages for it today: every failure below is a WARNING
+# through the module logger (the bare message on stderr, as for the Reap lines above), the run still counts as ok, and its
+# counts line is a module INFO that prod drops.
+#   FAILING    a candidate read that failed (`<rail> candidate read failed`), the consent-wait read that fell back to the
+#              plain one (`a2a candidate read without the consent waits`), a purchase whose judgement raised (`detect failed
+#              purchase=`), the whole detect raising (`detect failed error_type=`), and the A2A parent heal failing (`a2a
+#              parent heal failed`). One line alone is noise (a tick is 30 s by default); the policy needs 10 in 10 minutes.
+#   ABANDONED  `hand-over failed ... now=abandoned`: the event reached its attempt ceiling and will never be sent. One line
+#              is one lost push; it pages alone. `now=released` (a retry later) is not counted.
+#   RUNNER     the scheduler runner saying this job's run blew its deadline or would not unwind (the Reap filter's shape:
+#              repr() quotes the id, hence the `.` either side). `wrapper cancelled` is a deploy landing mid-run, not a
+#              failure. APScheduler's own `Job "..." raised an exception` is NOT matched, as for the Reap poller: the
+#              cancel at every shutdown writes it too.
+APE_FAILING_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"agent_purchase_events: " AND (textPayload:" candidate read failed " OR textPayload:" candidate read without the consent waits " OR textPayload:"agent_purchase_events: detect failed " OR textPayload:" parent heal failed ")'
+APE_ABANDONED_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"agent_purchase_events: hand-over failed " AND textPayload:" now=abandoned"'
+APE_RUNNER_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload=~"scheduler job .agent_purchase_events." AND NOT textPayload:"wrapper cancelled"'
+upsert_log_metric agent_purchase_events_failing \
+  "Purchase events job: a failed candidate read, a failed judgement or detect, or a failed A2A parent heal" \
+  "$APE_FAILING_FILTER"
+upsert_log_metric agent_purchase_events_abandoned \
+  "Purchase events job: an event given up on after its last hand-over attempt (one line = one lost push)" \
+  "$APE_ABANDONED_FILTER"
+upsert_log_metric agent_purchase_events_runner \
+  "Purchase events job: the scheduler runner cancelled a run at its deadline or could not unwind it" \
+  "$APE_RUNNER_FILTER"
+
+# The A2A rail's poller (jobs/a2a_rail_purchase_poll.py -> a2a_rail_worker.run_tick). Its counts line is a WARNING but a
+# quiet tick prints nothing, so it can carry a FAILING metric only, not a "went silent" one (silence is seen by the create
+# route's stale heartbeat, which refuses new A2A purchases; nothing pages for it).
+#   FAILING    one purchase's step raised (`step failed purchase=`), a sweep or the orphan-token pass failed, the
+#              heartbeat write failed (the create route then refuses new purchases), or the runner's deadline / zombie
+#              line for this job (`wrapper cancelled` excluded, as above).
+#   MONEY      the transport's own line for an answer that carried a money-result card (services/payment_orchestration/
+#              a2a_rail.py `_done`): "nothing may act on this answer". The worker parks such a purchase for a human and
+#              the held-checkout alert pages for it when the hold is written; this one counts the ANSWER itself, so a
+#              money-shaped answer on any action, the ones no hold follows included, is seen.
+A2A_POLL_FAILING_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND ((textPayload:"a2a_rail_worker: step failed " OR textPayload=~"a2a_rail_worker: [a-z_]+ sweep failed " OR textPayload:"a2a_rail_worker: orphan token pass failed " OR textPayload:"a2a_rail_purchase_poll: heartbeat write failed ") OR (textPayload=~"scheduler job .a2a_rail_purchase_poll." AND NOT textPayload:"wrapper cancelled"))'
+A2A_MONEY_RESULT_FILTER='resource.type="cloud_run_revision" AND resource.labels.service_name="worker" AND textPayload:"a2a_rail: a money-result card came back on "'
+upsert_log_metric a2a_rail_poll_failing \
+  "A2A rail poller failures: a step that raised, a failed sweep or orphan pass, a failed heartbeat, or its run deadline" \
+  "$A2A_POLL_FAILING_FILTER"
+upsert_log_metric a2a_rail_money_result \
+  "A2A rail answers that carried a money-result card (the transport's line; nothing may act on such an answer)" \
+  "$A2A_MONEY_RESULT_FILTER"
+
 echo "== alert policies"
 # Two replies used to be read as good news, and both now ABORT where the run previously went on:
 #   * an ERROR DOCUMENT from the list. `d.get("alertPolicies", [])` over {"error": ...} is an empty
@@ -406,15 +465,26 @@ for p in d.get("alertPolicies", []):
   echo "   $1"
 }
 
-policy() { # DISPLAY_NAME DOC FILTER ALIGNER REDUCER GROUPBY COMPARISON THRESHOLD ALIGN_PERIOD DURATION AUTOCLOSE
+# RENOTIFY (optional twelfth argument, e.g. 3600s): the same notificationChannelStrategy as
+# promql_policy's RENOTIFY below. Omitted, the JSON is byte for byte what it was before the
+# argument existed (tests/test_reap_rail_alerts.py pins the rendered bodies by digest).
+policy() { # DISPLAY_NAME DOC FILTER ALIGNER REDUCER GROUPBY COMPARISON THRESHOLD ALIGN_PERIOD DURATION AUTOCLOSE [RENOTIFY]
   python3 -c '
 import json, sys
+args = sys.argv[1:]
+channel = args.pop()
+if len(args) not in (11, 12):
+    sys.exit("policy: expected 11 arguments plus an optional RENOTIFY, got %d" % len(args))
 (name, doc, filt, aligner, reducer, groupby, comparison,
- threshold, align_period, duration, autoclose, channel) = sys.argv[1:13]
+ threshold, align_period, duration, autoclose) = args[:11]
 agg = {"alignmentPeriod": align_period, "perSeriesAligner": aligner,
        "crossSeriesReducer": reducer}
 if groupby:
     agg["groupByFields"] = groupby.split(",")
+strategy = {"autoClose": autoclose}
+if len(args) == 12:
+    strategy["notificationChannelStrategy"] = [
+        {"notificationChannelNames": [channel], "renotifyInterval": args[11]}]
 print(json.dumps({
   "displayName": name,
   "documentation": {"content": doc, "mimeType": "text/markdown"},
@@ -429,7 +499,7 @@ print(json.dumps({
       "duration": duration,
       "trigger": {"count": 1}}}],
   "notificationChannels": [channel],
-  "alertStrategy": {"autoClose": autoclose}}))' "$@" "$CHANNEL"
+  "alertStrategy": strategy}))' "$@" "$CHANNEL"
 }
 
 # RENOTIFY (optional, e.g. 3600s) re-sends the notification for an incident that is still open:
@@ -443,11 +513,22 @@ print(json.dumps({
 # metric this script created seconds ago may not have one yet; with the check off the policy is
 # accepted, evaluates to nothing until the metric exists, and to data after. Use it only for a
 # metric this script creates, and keep the name under test: the API will no longer catch a typo.
-promql_policy() { # DISPLAY_NAME CONDITION_NAME DOC QUERY DURATION EVAL_INTERVAL AUTOCLOSE [RENOTIFY [NEW_METRIC]]
+# Optional trailing SEVERITY= and SUBJECT= arguments affect only the policy that opts in.
+# A subject can name the labels retained by a PromQL aggregation instead of relying on the
+# default resource display name (which is missing for an ungrouped PromQL sum).
+promql_policy() { # DISPLAY_NAME CONDITION_NAME DOC QUERY DURATION EVAL_INTERVAL AUTOCLOSE [RENOTIFY [NEW_METRIC]] [SEVERITY=...] [SUBJECT=...]
   python3 -c '
 import json, sys
 args = sys.argv[1:]
 channel = args.pop()
+metadata = {}
+while args and args[-1].startswith(("SEVERITY=", "SUBJECT=")):
+    key, value = args.pop().split("=", 1)
+    if key in metadata or not value:
+        sys.exit("promql_policy: duplicate or empty " + key)
+    metadata[key] = value
+if "SEVERITY" in metadata and metadata["SEVERITY"] not in {"WARNING", "ERROR", "CRITICAL"}:
+    sys.exit("promql_policy: unsupported severity " + repr(metadata["SEVERITY"]))
 (name, condition_name, doc, query, duration, evaluation_interval, autoclose) = args[:7]
 condition = {"query": query, "duration": duration, "evaluationInterval": evaluation_interval}
 strategy = {"autoClose": autoclose}
@@ -458,7 +539,7 @@ if len(args) > 8:
     if args[8] != "NEW_METRIC":
         sys.exit("promql_policy: the ninth argument can only be NEW_METRIC, got " + repr(args[8]))
     condition["disableMetricValidation"] = True
-print(json.dumps({
+body = {
   "displayName": name,
   "documentation": {"content": doc, "mimeType": "text/markdown"},
   "combiner": "OR",
@@ -466,7 +547,12 @@ print(json.dumps({
     "displayName": condition_name,
     "conditionPrometheusQueryLanguage": condition}],
   "notificationChannels": [channel],
-  "alertStrategy": strategy}))' "$@" "$CHANNEL"
+  "alertStrategy": strategy}
+if "SEVERITY" in metadata:
+    body["severity"] = metadata["SEVERITY"]
+if "SUBJECT" in metadata:
+    body["documentation"]["subject"] = metadata["SUBJECT"]
+print(json.dumps(body))' "$@" "$CHANNEL"
 }
 
 # A policy over a log metric THIS RUN may have created seconds ago. Monitoring rejects such a
@@ -555,29 +641,125 @@ upsert "prod: TLS certificate expiring" "$(policy \
   ALIGN_MIN REDUCE_MIN resource.label.host COMPARISON_LT 14 3600s 3600s 86400s)"
 fi
 
-# Preserve the 2026-09-25 hand-edited ratio: absolute error rate does not track changing traffic.
-# upsert deletes/re-creates by displayName, so reconciling a new policy must not revert this one.
+# Preserve the 1% ratio and 10-minute windows as traffic changes. Retain LB/backend identity on
+# BOTH sides of the ratio: a project-wide sum hid which backend failed and let healthy backends
+# dilute it. On 2026-10-27 that also produced a notification "on __missing__" with no severity.
+# Keep edge failures with an unassigned backend in scope; do not filter backend_target_name.
 upsert "prod: load balancer 5xx" "$(promql_policy \
   "prod: load balancer 5xx" \
   "LB 5xx ratio > 1% over 10m" \
-  "The external load balancer is returning 5xx. This is the user-visible symptom of most backend failures - a revision that will not start, database saturation, or an unhandled exception." \
-  'sum(rate(loadbalancing_googleapis_com:https_request_count{monitored_resource="https_lb_rule",response_code_class="500"}[10m])) / sum(rate(loadbalancing_googleapis_com:https_request_count{monitored_resource="https_lb_rule"}[10m])) > 0.01' \
-  600s 60s 3600s)"
+  'The external load balancer/backend is returning more than 1% 5xx over a rolling 10-minute window, sustained for 10 minutes. Project: ${metric_or_resource.label.project_id}; forwarding rule: ${metric_or_resource.label.forwarding_rule_name}; backend: ${metric_or_resource.label.backend_target_name}. Inspect load-balancer request logs and the corresponding service request/error logs. A revision that will not start, database saturation, or an unhandled exception can cause this user-visible failure. An unassigned backend can indicate an edge routing failure.' \
+  'sum by (project_id, forwarding_rule_name, backend_target_name) (rate(loadbalancing_googleapis_com:https_request_count{monitored_resource="https_lb_rule",response_code_class="500"}[10m])) / sum by (project_id, forwarding_rule_name, backend_target_name) (rate(loadbalancing_googleapis_com:https_request_count{monitored_resource="https_lb_rule"}[10m])) > 0.01' \
+  600s 60s 3600s SEVERITY=ERROR \
+  'SUBJECT=LB 5xx >1%: ${metric_or_resource.label.project_id} / ${metric_or_resource.label.forwarding_rule_name} / ${metric_or_resource.label.backend_target_name}')"
 
+# ONE FAILED TASK ATTEMPT OPENS AN INCIDENT: DURATION 0s, not 300s. completed_task_attempt_count is
+# a sparse per-attempt DELTA: a failed attempt is ONE 5-minute aligned point of 1, then explicit 0s.
+# A 300s duration asks that lone point to hold the condition true for a full 300s, which it does only
+# on the boundary - sometimes, not reliably. relgraph-sync failed BOTH attempts every night from
+# 2026-10-22 to 2026-10-31 (and 2026-10-02 to 2026-10-08 before that) and nobody was paged. The
+# drain and Reap policies above already use 0s for the same reason: a sparse count writes no run of
+# points for a duration timer to watch.
+#
+# AD HOC JOBS ARE EXCLUDED; every other failed execution pages. With 0s, a one-off that exits non-zero
+# ON PURPOSE (a GATE_CLOSED, a refused migration, an exit-3/4/5 verdict) or on a typo would page too:
+# 2026-10-03..11-02 that was 62 of 201 failed 5-minute windows, across 47 ad hoc jobs. An ad hoc job
+# is owned by whoever launched it and watched by them; nobody else can act on its failure. Excluded:
+#   .+-[0-9]+         a name ending in a number: scripts/ops/run_oneoff_job.sh's $JOB_PREFIX-$$-$RANDOM
+#                     (oneoff-43396-3521, census-seeds-43121-1210), deploy_worker.sh's
+#                     verify-worker-$$-$RANDOM, restore_to_cloudsql.sh's killconns-$$ and verify-import-$$,
+#                     and hand-named runs like reap-iconic-catalog-<hash>-1004210000. 44 jobs, 43 windows.
+#   .+-20YYMMDD[hhmmss][-...]  a job named for its launch date, by hand: krave-schema-256-ro-20261004-prod
+#                     and verify-lb-ck-20261027-<hash> are the two the rule above misses; in the last week
+#                     also sgc-census*-2026103108... and deal-census-adr027-20261029115547 (no failures).
+#   oneoff-           run_oneoff_job.sh's default JOB_PREFIX (all 11 seen also end in a number).
+#   verify-           ad hoc verification jobs (3 seen, all also caught above).
+#   eval-             eval-sql-runner, the eval-clone SQL runner, whose gates exit non-zero. 1 job, 17 windows.
+# Read back 2026-11-02 (timeSeries.list, read-only): Monitoring accepts this exact filter; of the 61
+# jobs with a failed attempt in the 30 days it keeps 14 - all 13 scheduled ones that failed - and drops
+# 47 (every one ad hoc, none with a Cloud Scheduler trigger). One one-off name fits none of these and
+# still pages (relgraph-health-<hash>, 1 window in 30 days).
+# A NEW SCHEDULED JOB MUST NOT be named like these: ending in -<digits>, carrying a -20YYMMDD date, or
+# starting with oneoff-, verify- or eval- would make its failures silent.
+# tests/test_monitoring_policy_snapshot.py checks every literal job name infra/gcp/ and scripts/ create,
+# schedule or execute, and the triggers live in prod on 2026-11-02, against the exclusions; and checks
+# that the templated ad hoc names there (killconns-$$, verify-import-$$, ...) ARE excluded.
+#
+# ONE INCIDENT PER FAILED EXECUTION, about. A first attempt that fails and is retried is recorded as
+# result="retried", not "failed" (read back for relgraph-sync 2026-10-31: attempt 0 retried at 11:11Z,
+# attempt 1 failed at 11:42Z), so only the LAST attempt counts here, and a retry that succeeds pages
+# nothing. In the 30 days to 2026-11-02 every failing job had at most one failed attempt per 5 minutes,
+# so with these exclusions prod would have had 136 incidents, ~4.5 a day: 90 from the three scheduled
+# jobs that failed every day (external-seed-sentinel-nongrowth, store-audit-commerce-reprobe-enqueue,
+# store-audit-ucp-reprobe-enqueue), relgraph-sync 19, the rest 1-5 each. The incident closes when the
+# 300s window rolls past the failed point (~5 minutes): one email per failed execution, plus its close.
+# RENOTIFY 3600s is for a job that keeps failing (reviews-invitation-send runs every minute: the
+# window never empties and the incident stays open), so one missed email is not the only page.
+#
+# STAGING TOO: environment_policy_body() renames this same body to "staging: Cloud Run job failing", so
+# the next `setup_monitoring.sh staging` gives staging the same 0s, renotify and exclusions, paging the
+# staging channel (by default whoever runs the script). Its 7 failed attempts in the same 30 days were
+# all ad hoc and excluded: 0 incidents.
+#
+# A job that fails and then stays SILENT - never runs again - is invisible here; for relgraph-sync
+# that is "prod: relgraph-sync has not succeeded in a day" at the end of this file.
 upsert "prod: Cloud Run job failing" "$(policy \
   "prod: Cloud Run job failing" \
-  "A scheduled Cloud Run job task is failing. reviews-invitation-send runs every minute and relgraph-sync daily; a persistent failure in either is otherwise completely silent. For retailer-ingest-drain, a failure here is an UNEXPECTED exception (the run is recorded as outcome=error in retailer_ingest_runs); stages that end held or failed exit 0 and page through their own retailer-ingest policies instead." \
-  'metric.type="run.googleapis.com/job/completed_task_attempt_count" AND resource.type="cloud_run_job" AND metric.label.result="failed"' \
-  ALIGN_SUM REDUCE_SUM resource.label.job_name COMPARISON_GT 0 300s 300s 3600s)"
+  "A Cloud Run job task attempt FAILED (one failed attempt opens this; the job is named in the incident). Ad hoc jobs are not watched (names ending -<digits>, as scripts/ops/run_oneoff_job.sh makes them, names carrying a -20YYMMDD launch date, or names starting oneoff-, verify- or eval-): whoever launched one owns its failure. reviews-invitation-send runs every minute and relgraph-sync daily; a persistent failure in either is otherwise completely silent - relgraph-sync failed every night from 2026-10-22 to 2026-10-31 without a page, when this policy needed the failure to hold for 5 minutes. Only an execution's LAST attempt counts (a retried attempt is result=retried), so a failed execution opens one incident and a retry that succeeds opens none. The incident closes about 5 minutes after the failed attempt; while a job keeps failing it stays open and repeats hourly. Read the execution's logs: \`gcloud run jobs executions list --job JOB --region us-west1\`. For retailer-ingest-drain, a failure here is an UNEXPECTED exception (the run is recorded as outcome=error in retailer_ingest_runs); stages that end held or failed exit 0 and page through their own retailer-ingest policies instead." \
+  'metric.type="run.googleapis.com/job/completed_task_attempt_count" AND resource.type="cloud_run_job" AND metric.label.result="failed" AND NOT resource.label.job_name = monitoring.regex.full_match(".+-[0-9]+") AND NOT resource.label.job_name = monitoring.regex.full_match(".+-20[0-9]{6}([0-9]{6})?(-.+)?") AND NOT resource.label.job_name = starts_with("oneoff-") AND NOT resource.label.job_name = starts_with("verify-") AND NOT resource.label.job_name = starts_with("eval-")' \
+  ALIGN_SUM REDUCE_SUM resource.label.job_name COMPARISON_GT 0 300s 0s 3600s 3600s)"
 
 # A 300s alignment covers several 60s samples; empty windows must not reset the duration timer.
-# This is continuous job occupancy (running_executions > 0 for 2h), not per-execution age: one wedged
+# This is continuous job occupancy (running_executions > 0 for 5h), not per-execution age: one wedged
 # run or runs chained back to back both fire it; two short overlapping runs do not.
-upsert "prod: relgraph-sync running over two hours" "$(policy \
-  "prod: relgraph-sync running over two hours" \
-  "relgraph-sync has running executions continuously for two hours. Today's daily run takes ~37 minutes (build ~8, sequential review ~29); the inner step timeout is 45 minutes. Task timeout is 14400s with max-retries 1, so a wedged task can remain alive well after the expected run. It fires on continuous occupancy of two hours or more, whether one wedged run or runs chained back to back; two short overlapping runs do not trip it. Sampling/visibility lag can delay the alert several minutes." \
+# FIVE HOURS since 2026-10-20 (was two; the owner): the nightly reviews up to 10,000 labels at concurrency
+# 12 (setup_scheduler.sh relgraph_sync_env). Measured 2026-10-20: 3,000 at 16 in ~37 minutes after a
+# ~31-minute build, so 10,000 at 12 is ~3.0-4.0 h a normal night and four hours left ~40 minutes of
+# margin. Five still warns an hour before the 21600s task timeout ends a wedged attempt.
+upsert "prod: relgraph-sync running over five hours" "$(policy \
+  "prod: relgraph-sync running over five hours" \
+  "relgraph-sync has running executions continuously for five hours. The daily run reviews up to 10,000 labels at concurrency 12 and takes ~3.0-4.0 hours (build ~30 minutes, review ~2.5-3.5 hours); the inner step timeout is 300 minutes. Task timeout is 21600s with max-retries 1, so a wedged task can remain alive well after the expected run. It fires on continuous occupancy of five hours or more, whether one wedged run or runs chained back to back; two short overlapping runs do not trip it. Sampling/visibility lag can delay the alert several minutes." \
   'metric.type="run.googleapis.com/job/running_executions" AND resource.type="cloud_run_job" AND resource.label.job_name="relgraph-sync"' \
-  ALIGN_MAX REDUCE_SUM resource.label.job_name COMPARISON_GT 0 300s 7200s 14400s)"
+  ALIGN_MAX REDUCE_SUM resource.label.job_name COMPARISON_GT 0 300s 18000s 18000s)"
+
+# RETIRED NAMES. upsert() replaces a policy by displayName, so a renamed policy would leave its old
+# one live and firing. Each old name is deleted here, after its successor above has been written, and
+# the run then re-lists to prove it: the old name gone, exactly one successor live. The listing goes
+# into a variable, NOT the for-list: a command substitution that fails in a for-list is just an empty
+# list, so a listing error would retire nothing and report success (2026-10-20 review).
+retire_policy() { # OLD_DISPLAY_NAME SUCCESSOR_DISPLAY_NAME
+  set -- "$(environment_policy_name "$1")" "$(environment_policy_name "$2")"
+  local olds old resp
+  olds="$(api GET alertPolicies | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict) or "error" in d:
+    sys.exit("list policies FAILED: " + json.dumps(d)[:200])
+for p in d.get("alertPolicies", []):
+    if p.get("displayName") == sys.argv[1]:
+        print(p["name"])
+' "$1")" || { echo "!! retire $1: listing alert policies FAILED; nothing retired" >&2; exit 1; }
+  for old in $olds; do
+    resp="$(api DELETE "${old#projects/*/}")"
+    check "$resp" "retire $1"
+    echo "   retired $1"
+  done
+  api GET alertPolicies | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict) or "error" in d:
+    sys.exit("retire check: list policies FAILED: " + json.dumps(d)[:200])
+names = [p.get("displayName") for p in d.get("alertPolicies", [])]
+if sys.argv[1] in names:
+    sys.exit("retire check FAILED: " + sys.argv[1] + " is still live")
+if names.count(sys.argv[2]) != 1:
+    sys.exit("retire check FAILED: expected one " + sys.argv[2] + ", found %d" % names.count(sys.argv[2]))
+' "$1" "$2"
+  echo "   checked: $1 absent, $2 live"
+}
+retire_policy "prod: relgraph-sync running over two hours" "prod: relgraph-sync running over five hours"
+# The four-hour name lived only in this change's review (never reconciled); retired in case a run wrote it.
+retire_policy "prod: relgraph-sync running over four hours" "prod: relgraph-sync running over five hours"
 
 upsert "prod: Cloud SQL connections high" "$(policy \
   "prod: Cloud SQL connections high" \
@@ -585,7 +767,13 @@ upsert "prod: Cloud SQL connections high" "$(policy \
   'metric.type="cloudsql.googleapis.com/database/postgresql/num_backends" AND resource.type="cloudsql_database"' \
   ALIGN_MAX REDUCE_SUM "" COMPARISON_GT 240 300s 300s 3600s)"
 
-upsert "prod: database pool exhausted" "$(policy \
+# EVERY POLICY OVER A LOG METRIC THIS SCRIPT CREATES goes through `upsert_on_new_metric`, from here
+# down: Monitoring takes up to 10 minutes to see a new log metric, and plain `upsert` aborts the run
+# on "Cannot find metric(s)" (2026-10-08, the purchasability policy below). In prod these three
+# metrics are long-standing, but a brand-new project's first run would abort right here, before every
+# policy after it. The waiting writer retries, defers past its budget, and creates before it deletes.
+# tests/test_reap_rail_alerts.py holds the rule from the filters: no plain `upsert` reads a user metric.
+upsert_on_new_metric "prod: database pool exhausted" "$(policy \
   "prod: database pool exhausted" \
   "The backend cannot get a connection from its own pool (PoolCheckoutTimeout). Check Cloud SQL num_backends FIRST: if it is low - it was 28/300 on 2026-08-28 - the database is fine and the application is leaking pool slots, so restarting the revision restores service while the leak is found. There is no liveness probe on the web service, so a wedged instance is never recycled on its own." \
   'metric.type="logging.googleapis.com/user/pool_checkout_timeout" AND resource.type="cloud_run_revision"' \
@@ -600,13 +788,13 @@ upsert "prod: database pool exhausted" "$(policy \
 # approved or cancelled. It also closes if the trigger is PAUSED - no executions, no lines - so a
 # disarmed drain with a held store is silent: check the ledger before disarming.
 # FAILED is a one-off event and keeps the 300s window.
-upsert "prod: retailer ingest held for review" "$(policy \
+upsert_on_new_metric "prod: retailer ingest held for review" "$(policy \
   "prod: retailer ingest held for review" \
   "At least one retailer ingest job is HELD: a BLOCK flag stopped the store and nothing is written until someone decides. This stays open while any job is held. Read the flags: \`SELECT id, domain, brand, status_reason FROM retailer_ingest_jobs WHERE status = 'held'\` and the job's latest retailer_ingest_runs row (checks, flags). Then approve (optionally excluding handles or accepting flag keys) or cancel it via db/retailer_ingest.py approve()/cancel()." \
   'metric.type="logging.googleapis.com/user/retailer_ingest_drain_held" AND resource.type="cloud_run_job"' \
   ALIGN_SUM REDUCE_SUM resource.label.job_name COMPARISON_GT 0 3600s 0s 3600s)"
 
-upsert "prod: retailer ingest job failed" "$(policy \
+upsert_on_new_metric "prod: retailer ingest job failed" "$(policy \
   "prod: retailer ingest job failed" \
   "A retailer-ingest-drain stage left a job FAILED: crawl capped or failed, currency unproven, retry budget spent, apply refused (MAY BE PARTIAL), or the apply gate / read-back disagreed. The execution itself exited 0, so the Cloud Run job-failing policy does not fire for this. Read \`SELECT id, domain, brand, status_reason FROM retailer_ingest_jobs WHERE status = 'failed' ORDER BY updated_at DESC\` and the job's latest retailer_ingest_runs row." \
   'metric.type="logging.googleapis.com/user/retailer_ingest_drain_failed" AND resource.type="cloud_run_job"' \
@@ -615,7 +803,11 @@ upsert "prod: retailer ingest job failed" "$(policy \
 # ONE INCIDENT PER THROTTLE WINDOW, not one per hour: aligned over 7200 s, twice the sweep's hourly
 # cadence, so while every run trips the sum never drops to 0 between runs (the same reasoning as
 # "held for review" above, at the sweep's cadence). It closes ~2 h after the last tripped run.
-upsert "prod: purchasability sweep IP-throttled" "$(policy \
+# `upsert_on_new_metric`, NOT `upsert`: its log metric is created by THIS script (above), and
+# Monitoring takes up to 10 minutes to see a new metric. With plain `upsert` the first prod run
+# (2026-10-08) aborted here with "Cannot find metric(s)", before the five Reap policies below; this
+# defers the policy instead, and creates before it deletes, so a re-run can never leave it missing.
+upsert_on_new_metric "prod: purchasability sweep IP-throttled" "$(policy \
   "prod: purchasability sweep IP-throttled" \
   "The hourly merchant-purchasability-sweep stopped itself: enough distinct Shopify stores throttled the crawl egress (429 / 503 + Retry-After / Cloudflare challenge) that it stopped contacting merchants. The execution exited 0 on purpose. Nothing is demoted by a throttle, but a positive window is only RENEWED by a positive check: a throttle longer than the 72 h TTL ages every merchant to browse_only, and with MERCHANT_PURCHASABILITY_ENFORCE on, the Reap rail then refuses them. A fresh NAT IP did not help on 2026-10-07. Read the job's IP_THROTTLE lines and docs/runbooks/merchant_purchasability.md, \"An IP throttle stops the run\"." \
   'metric.type="logging.googleapis.com/user/merchant_purchasability_sweep_ip_throttled" AND resource.type="cloud_run_job"' \
@@ -691,6 +883,114 @@ upsert_on_new_metric "prod: Reap buyer contact retention blocked" "$(policy \
   "The poller counted contact_retention_blocked >= 1: a resolving, needs_enrollment or quoting purchase whose buyer contact the retention cap (REAP_AGENTIC_CONTACT_MAX_AGE_SECONDS) erased. The purchase and its payment evidence remain, and it makes no new quote or checkout. Usually the buyer has not come back yet. Its owner view says contact_reentry_required=true, and only the buyer's own agent can restore contact: POST /agent/v2/commerce/reap/purchases/{purchase_id}/resume with the identical original request, which needs the create gate on. If nobody resumes within REAP_AGENTIC_CONTACT_REENTRY_WINDOW_SECONDS (default 86400, 24 h), measured from contact_purged_at (when the contact was erased), the poller ends a row with no dispatch evidence as contact_reentry_lapsed (needs_enrollment to expired, resolving or quoting to failed) and it leaves this count. A row whose checkout dispatch is unresolved (dispatch_started, or legacy unknown) cannot be resumed; in quoting it is also counted as checkout needs human, so work it there. Do not copy old PII, edit the row, blindly retry or create a replacement. Runbook: docs/runbooks/reap_agentic_purchase.md, Contact-paused purchases." \
   'metric.type="logging.googleapis.com/user/reap_agentic_poll_contact" AND resource.type="cloud_run_revision"' \
   ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+upsert_on_new_metric "prod: A2A checkout held for a human" "$(policy \
+  "prod: A2A checkout held for a human" \
+  "An A2A rail checkout was held for a human: the worker logged 'a2a_rail_worker: checkout held for a human' (the purchase and its hold code are in that log line). Money MAY have moved, so the worker never retries, confirms again, cancels or fails it, and the buyer's AgenPaz page says it is checking with the store until a human ends it. 1) List the held checkouts: python -m jobs.a2a_rail_operator list-held, a read-only production one-off through the one-off gate. A line that ends unconfirmed, or a purchase the list does not show: its hold may not have been written and the worker may be going on with it. Look at that purchase at once; after a card request or a card read, turn the token dial off first (A2A_RAIL_TOKEN_STEP_ENABLED on the worker). 2) Code checkout_payment_reached_declined (the provider answered payment-reached, success false, no order id): the same day, the owner asks the provider for a written statement for THIS checkout. It must name our checkout task id or our external order reference, and say that the payment was declined, that no authorization was approved or captured, and that no order exists at the merchant. It must be dated at least 1 hour after the hold. Close it within one business day of the provider's reply, and never more than 7 days after it: python -m jobs.a2a_rail_operator close-declined, preview first, then --apply with the fence the preview printed, each a production one-off with the owner's go for that purchase (the go names the purchase, the statement's reference and whether --lookup runs). A2A_RAIL_OPERATOR_CLOSE_DECLINED_ENABLED is set only in that one-off's env, never on a service. Never re-run an apply: if its result is unclear, read the row with a preview instead. 3) Any other hold code (checkout_payment_reached_unconfirmed, a setup or confirm whose answer was never seen, and the rest): do not close, fail or retry it. It needs the provider's evidence and a bound lookup (close-declined --legacy-unconfirmed), or it stays held; resolve-held refuses every payment-reached hold. 4) A late order or a reversed authorization after a close: write an incident note, and the owner contacts the merchant and the provider; nothing is written to the ledger by hand. Runbook: docs/agent_purchases_routes.md, Held A2A checkouts (operator path) and A provider-confirmed decline (close-declined)." \
+  'metric.type="logging.googleapis.com/user/a2a_rail_checkout_held" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+# The purchase events job and the A2A poller (metrics above). FAILING needs 10 lines in 10 minutes (about 5 minutes of
+# ticks that all fail); every other one pages on its first line. DURATION 0s, as everywhere here: a log counter writes no
+# points between matching lines.
+upsert_on_new_metric "prod: purchase events job failing" "$(policy \
+  "prod: purchase events job failing" \
+  "The purchase events job (agent_purchase_events, worker service) logged at least 10 failures in 10 minutes: a candidate read that failed, the A2A consent-wait read falling back, a purchase whose judgement raised, or the A2A parent heal failing. While it lasts, agents are told late, or not at all, that their purchase moved: a settled purchase is told once the job recovers if that is inside its lookback (72 h by default), but a buyer-must-act moment (a card page, an approval page) is lost once its page expires. No money moves through this job and get_order still answers. Read the lines: worker service logs, textPayload containing agent_purchase_events (exception TYPES and purchase ids only). One purchase failing on every tick is also listed there by id; candidates are read oldest first, 200 per rail, so enough such rows hide every newer purchase. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_failing" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 9 600s 0s 3600s)"
+
+upsert_on_new_metric "prod: purchase event given up" "$(policy \
+  "prod: purchase event given up" \
+  "The purchase events job gave up on an event after its last hand-over attempt: the worker logged 'agent_purchase_events: hand-over failed ... now=abandoned' (the event id is in that line). That agent will never receive that push; get_order still answers for the purchase. Look at the agent's webhook destination and the delivery attempts for that event before anything else; an event is not re-sent by hand. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_abandoned" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+upsert_on_new_metric "prod: purchase events job past its deadline" "$(policy \
+  "prod: purchase events job past its deadline" \
+  "The scheduler runner cancelled a run of agent_purchase_events at its run deadline, or a cancelled run would not unwind (the runner's 'scheduler job ... agent_purchase_events' line). A deploy landing mid-run does not count. Read /__scheduler_health and the worker's lines just before it: a slow candidate read or a hanging webhook send are the usual causes. Runbook: docs/agent_purchases_routes.md, Webhook events (purchase.*)." \
+  'metric.type="logging.googleapis.com/user/agent_purchase_events_runner" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+upsert_on_new_metric "prod: A2A purchase poller failing" "$(policy \
+  "prod: A2A purchase poller failing" \
+  "The A2A rail's poller (a2a_rail_purchase_poll, worker service) logged a failure: a purchase's step raised (a2a_rail_worker: step failed, with the purchase id and the exception type), a sweep or the orphan-token pass failed, the heartbeat write failed (the create route then refuses new A2A purchases until it is fresh again), or the scheduler cancelled its run at the deadline. A step that raised is retried on the next tick; one that keeps raising is the same purchase in every line. Do not edit the row, and never retry a checkout by hand: a held checkout pages through its own alert. Runbook: docs/agent_purchases_routes.md." \
+  'metric.type="logging.googleapis.com/user/a2a_rail_poll_failing" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 300s 0s 3600s)"
+
+upsert_on_new_metric "prod: A2A money-result answer" "$(policy \
+  "prod: A2A money-result answer" \
+  "The A2A rail answered with a money-result card ('a2a_rail: a money-result card came back on <component>#<action>'): an answer that says money moved. Nothing acts on such an answer; the worker parks the purchase for a human, and the held-checkout alert also pages when the hold is written. Look at the worker's lines next to it for the purchase id, then follow the held-checkout runbook (list-held first). If no hold follows, the answer came on an action no hold covers: turn the token dial off first (A2A_RAIL_TOKEN_STEP_ENABLED on the worker), then ask the provider about that conversation. Runbook: docs/agent_purchases_routes.md, Held A2A checkouts (operator path)." \
+  'metric.type="logging.googleapis.com/user/a2a_rail_money_result" AND resource.type="cloud_run_revision"' \
+  ALIGN_SUM REDUCE_SUM resource.label.service_name COMPARISON_GT 0 900s 0s 3600s)"
+
+# LAST, after every other policy and retirement, on purpose: hour() in a PromQL ALERT condition was
+# checked only through the read-only query API, not by a policy create. If the create refuses it, check()
+# aborts the run here - with every other policy already reconciled - instead of leaving the ones after it
+# unwritten. (A deferred new-metric policy's NOT CREATED notice below is then not printed; re-run.)
+#
+# "Did YESTERDAY'S relgraph-sync run succeed?", asked every minute from 00:00Z to 10:00Z. The policies
+# "Cloud Run job failing" and "running over five hours" see a job that fails or runs long; neither sees a job that does not RUN - scheduler
+# paused or deleted, trigger auth broken, job deleted - and a job-failing incident closes about 5
+# minutes after its failure, so one missed email is the only trace of a failed night. This one stays
+# open through the morning, every morning after a night with no success.
+#
+# THE QUERY: the count of SUCCEEDED executions of relgraph-sync over the last 24h is 0, and the UTC
+# hour is before 10.
+#   * `or vector(0)`: a DELTA metric has no samples at all in a window with no completions (zeros
+#     are written only next to a completion), so the sum is an EMPTY vector, not 0, and `== 0` alone
+#     could never fire. Read back 2026-11-02 (PromQL query API, read-only): the bare sum answered an
+#     empty vector at 2026-10-23T00:05Z and 2026-10-28T05:00Z. `or vector(0)` turns "no series" -
+#     job never ran, job deleted, metric gone - into 0, which fires.
+#   * sum_over_time, not increase()/rate(): the same per-minute DELTA samples as the Reap heartbeat
+#     ("went silent", above; see its note); increase() reads every drop to 0 as a counter reset.
+#   * result="succeeded" is the label value Cloud Run writes (read back 2026-11-02: "succeeded" and
+#     "failed" are the two series for relgraph-sync).
+#
+# WHY A TIME-OF-DAY GATE AND NOT A ~26h WINDOW. A normal night finishes 11:00-14:30Z, so two
+# consecutive successes can be ~27h apart (more when a retry succeeds); a "no success in the last W
+# hours" check without a gate needs W plus its duration over that to never fire on a normal night. The platform caps the reach
+# at 25h ("the sum of your retest window, alignment period, and any time shift caused by using the
+# offset modifier must be at most 25 hours", monitoring/promql/promql-in-alerting), so that design
+# is impossible. With the gate the question is exact instead:
+#   - the run starts 10:37Z (setup_scheduler.sh: sched relgraph-sync-cron "37 10 * * *"), and with
+#     --task-timeout 21600s and --max-retries 1 its LAST possible success is ~22:40Z the same day
+#     (live config read back 2026-11-02: timeoutSeconds 21600, maxRetries 1, cron "37 10 * * *" UTC);
+#   - so for any time T from 00:00Z to 10:00Z, the window [T-24h, T] starts between 00:00Z and
+#     10:00Z the day before: it holds ALL of yesterday's run (from 10:37Z) and NONE of the day
+#     before's (which ended by ~22:40Z two days back). 0 successes in it means yesterday's run did
+#     not succeed. Reach: 24h + 300s duration = 24h05m, under the 25h cap.
+#   tests/test_monitoring_policy_snapshot.py pins the cron, timeout and retries this leans on.
+#
+# BACKTEST, 2026-09-22..2026-11-02 (query_range over this exact query, read-only): it fires the
+# morning after every night with no successful execution - 09-28/29/30, 10-03..10-09 and
+# 10-23..11-01 - and on no other morning.
+#
+# WHAT IT CANNOT DO.
+#   * It fires at ~00:05Z, up to ~12h after the failure; "Cloud Run job failing" is the fast page.
+#   * It CLOSES at 10:00Z every day, fixed or not (the gate ends), and the close sends a "resolved"
+#     email. If the next run fails too, it re-opens at ~00:05Z the next day. A closed incident is not
+#     a successful run: check the execution list.
+#   * Any successful relgraph-sync execution in the window counts, a manual one included, so a manual
+#     success at 08:00Z hides a failed scheduled run the night before.
+#   * A run that exits 0 having done nothing useful is a success here. NOTHING covers that today:
+#     relgraph-health (infra/gcp/setup_relgraph_health_job.sh) checks the graph once it is armed;
+#     relgraph-health-cron had no live trigger in prod (read back 2026-11-02).
+#   * A deliberate pause of relgraph-sync-cron fires it every morning: snooze it for the pause.
+#   * It is prod only: setup_scheduler.sh creates every trigger paused by default (PAUSED=1), and
+#     over a paused staging trigger this would page every morning.
+#   * Moving the cron outside ~10:00-11:50Z (it must start after the gate closes and be able to end
+#     by midnight), or raising the timeout or retries so a run can succeed after midnight, breaks the
+#     arithmetic above; the pinning test fails first.
+# RENOTIFY 14400s: open 00:05-10:00Z, so ~3 emails per failed night (00:05, 04:05, 08:05).
+if [ "$ENV" = prod ]; then
+upsert "prod: relgraph-sync has not succeeded in a day" "$(promql_policy \
+  "prod: relgraph-sync has not succeeded in a day" \
+  "no succeeded relgraph-sync execution in the 24h before a 00:00-10:00Z check" \
+  "relgraph-sync (daily at 10:37Z) has had NO successful execution in the last 24 hours: yesterday's run failed both attempts or never started (scheduler paused or deleted, trigger auth broken, job deleted). A normal run succeeds by about 14:30Z. This is checked from 00:00Z to 10:00Z only: it opens at ~00:05Z, repeats every 4 hours, and closes at 10:00Z WHETHER OR NOT the job was fixed; it re-opens the next morning if that night fails too. A manual successful run counts. Read \`gcloud run jobs executions list --job relgraph-sync --region us-west1 --project pivota-prod\` and the failed execution's logs; also check \`gcloud scheduler jobs describe relgraph-sync-cron --location us-west1 --project pivota-prod\` (state, last attempt status). For a deliberate pause, snooze this policy." \
+  '((sum(sum_over_time(run_googleapis_com:job_completed_execution_count{monitored_resource="cloud_run_job",job_name="relgraph-sync",result="succeeded"}[24h])) or vector(0)) == 0) and on() (hour() < 10)' \
+  300s 60s 3600s 14400s \
+  'SUBJECT=relgraph-sync: no successful run in the last 24 hours')"
+fi
 
 echo
 echo "channel : $ALERT_EMAIL"

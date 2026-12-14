@@ -19,15 +19,17 @@ from fastapi import (
     FastAPI, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect,
     Request, Response, status,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from middleware.cors import TieredCORSMiddleware, resolve_trusted_origins
 from middleware.rate_limiter import RateLimitMiddleware
 from middleware.usage_logger import UsageLoggerMiddleware
+from middleware.synthetic_call import SyntheticCallMiddleware
 from middleware.structured_logging import (
     StructuredLoggingMiddleware,
     install_uvicorn_access_log_redaction,
 )
-from middleware.error_handler import ErrorHandlerMiddleware
+from middleware.error_handler import ErrorHandlerMiddleware, request_validation_exception_handler
 from middleware.ap2_security import AP2SecurityMiddleware
 from middleware.security_headers import SecurityHeadersMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -44,6 +46,7 @@ import db.canonical_commerce  # noqa: F401  (register canonical commerce tables 
 import db.commerce_interactions  # noqa: F401  (register canonical interaction ledger tables in metadata)
 import db.merchant_collector_tokens  # noqa: F401  (register collector token registry tables in metadata)
 import db.commerce_attribution  # noqa: F401  (register commerce attribution tables in metadata)
+import db.deal_lane  # noqa: F401  (register the deal lane's tables in metadata; ADR-027, nothing reads them yet)
 import db.agent_share  # noqa: F401  (register agent share rate + ledger tables in metadata)
 import db.agent_oauth_clients  # noqa: F401  (register the provisioned OAuth client -> agent table in metadata)
 import db.gmv_invoice_credits  # noqa: F401  (register the GMV invoice credit table in metadata)
@@ -143,6 +146,12 @@ from routes.crawl_identity import router as crawl_identity_router  # Web Bot Aut
 from routes.agent_account import router as agent_account_router  # Agent account management
 from routes.agent_commerce import router as agent_commerce_router
 from routes.agent_commerce_reap import router as agent_commerce_reap_router
+from routes.agent_commerce_purchases import router as agent_commerce_purchases_router
+from routes.offer_trace import router as offer_trace_router
+from routes.agent_storefront_handoffs import router as agent_storefront_handoffs_router
+from routes.identity_lane_intake import router as identity_lane_intake_router
+from routes.agent_internal_merchant_facts import router as agent_internal_merchant_facts_router
+from routes.agent_storefront_referrals import router as agent_storefront_referrals_router
 from routes.reap_return import router as reap_return_router
 from routes.admin_api import router as admin_api_router
 from routes.admin_partner_cohort import router as admin_partner_cohort_router
@@ -246,6 +255,7 @@ from routes.admin_agents_debug import router as admin_agents_debug_router
 from routes.agent_health import router as agent_health_router
 from routes.photos import router as photos_router, start_photo_cleanup_loop
 from routes.admin_usage_debug import router as admin_usage_debug_router
+from routes.admin_click_reporting import router as admin_click_reporting_router
 from routes.agent_analytics import router as agent_analytics_router
 # Debug routers - only import if DEBUG_MODE is enabled
 DEBUG_MODE = os.getenv("DEBUG_MODE", "false").lower() == "true"
@@ -269,6 +279,11 @@ from routes.admin_cleanup_duplicates import router as admin_cleanup_duplicates_r
 from routes.admin_data_consistency import router as admin_data_consistency_router
 from routes.admin_merchant_canonicalize import router as admin_merchant_canonicalize_router
 from routes.admin_merchant_reset import router as admin_merchant_reset_router
+from routes.admin_merchant_is_test import router as admin_merchant_is_test_router
+from routes.admin_seller_exclusions import SellerExclusionsDarkMiddleware, router as admin_seller_exclusions_router
+from routes.admin_seller_hold_clear import SellerHoldClearDarkMiddleware, router as admin_seller_hold_clear_router
+from routes.internal_seller_admission import SellerLiveAdmissionDarkMiddleware, router as internal_seller_admission_router
+from services.seller_admission.agent_admission import attestation_payload as seller_admission_attestation_payload
 from routes.admin_shopify_health import router as admin_shopify_health_router
 from routes.admin_amazon_oauth import router as admin_amazon_oauth_router
 from routes.admin_amazon_orders import router as admin_amazon_orders_router
@@ -282,7 +297,14 @@ from routes.platform_connector_prefix import (
 )
 from routes.admin_cleanup_all_test_data import router as admin_cleanup_all_router
 from routes.admin_debug_shopify_token import router as admin_debug_shopify_token_router
+from routes.employee_agent_activity import router as employee_agent_activity_router
+from routes.employee_orders import router as employee_orders_router
+from routes.employee_rails import router as employee_rails_router
 from routes.employee_agent_mgmt import router as employee_agent_mgmt_router
+from routes.employee_cps_deals import CpsDarkMiddleware, router as employee_cps_deals_router
+from routes.employee_affiliate_programs import RegistryDarkMiddleware
+from middleware.install_session_guard import InstallSessionGuardMiddleware
+from routes.employee_affiliate_programs import router as employee_affiliate_programs_router
 from routes.employee_products import router as employee_products_router
 from routes.employee_pdp_governance import router as employee_pdp_governance_router
 from routes.employee_content import router as employee_content_router
@@ -373,9 +395,11 @@ from routes.agent_recommendations import router as agent_recommendations_router
 from routes.fix_orders_table import router as fix_orders_table_router
 from routes.agent_metrics import router as agent_metrics_router
 from routes.agent_keys import router as agent_keys_router
+from routes.agent_sandbox import router as agent_sandbox_router
 from routes.agent_identity_issuers import router as agent_identity_issuers_router, internal_router as agent_identity_issuers_internal_router
 from routes.payment_grant_issuers import router as payment_grant_issuers_router, internal_router as payment_grant_issuers_internal_router
 from routes.agent_webhooks import router as agent_webhooks_router
+from routes.agent_portal_orders import router as agent_portal_orders_router
 from routes.init_agent_key import router as init_agent_key_router
 from routes.merchant_products import router as merchant_products_router
 from routes.merchant_citations import router as merchant_citations_router
@@ -399,6 +423,11 @@ from routes.store_audit_public_intake import router as store_audit_public_intake
 from routes.store_audit_public_intake import claim_router as store_audit_claim_router
 from routes.store_readiness import router as store_readiness_router
 from routes.agent_internal_products import router as agent_internal_products_router
+from routes.agent_internal_decision_slates import router as agent_internal_decision_slates_router
+from routes.identity_request_judge import router as identity_request_judge_router
+import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
+import routes.agent_internal_shop_pay_login as agent_internal_shop_pay_login
+import routes.agent_internal_shop_pay_checkout as agent_internal_shop_pay_checkout
 from routes.subject_resolve import router as subject_resolve_router
 from routes.accounts_orders_api import router as accounts_orders_router
 from routes.buyer_api import router as buyer_router
@@ -409,6 +438,7 @@ from routes.outbound_links import router as outbound_links_router
 from routes.attribution_conversions import router as attribution_conversions_router
 from routes.merchant_events import router as merchant_events_router
 from routes.cafe24_integration import router as cafe24_integration_router
+from routes.magento_payment_acceptance import router as magento_payment_acceptance_router
 from routes.magento_integration import router as magento_integration_router
 from routes.adobe_commerce_events import router as adobe_commerce_events_router
 from routes.cafe24_webhooks import router as cafe24_webhooks_router
@@ -427,6 +457,7 @@ from routes.ap2_trusted_issuers_admin import router as ap2_trusted_issuers_admin
 from routes.external_offers import router as external_offers_router
 from routes.prometheus_metrics import router as prometheus_metrics_router
 from routes.employee_reviews import router as employee_reviews_router
+from routes.employee_shopify_orders import router as employee_shopify_orders_router
 from routes.readiness_internal import router as readiness_internal_router
 from routes.buyer_reviews import router as buyer_reviews_router
 from routes.questions_api import router as questions_router
@@ -448,12 +479,15 @@ from config.platform import (
     deployment_id as platform_deployment_id,
     git_branch as platform_git_branch,
     is_production,
+    is_sandbox,
     platform_metadata,
     raw_environment_label,
     require_platform_env,
     service_id as platform_service_id,
     service_name as platform_service_name,
 )
+from config.sandbox_guard import enforce_sandbox_guard
+from utils.login_otp import refuse_fixed_code_in_production
 from config.settings import settings
 from services.agent_governance import agent_governance, governance_runtime_contract
 
@@ -589,6 +623,24 @@ def _runtime_build_payload() -> dict:
     }
 
 
+# The affiliate program registry is dark until AFFILIATE_PROGRAM_REGISTRY_ENABLED=true: with it off, every
+# request under /employee/affiliate-programs gets an absent path's 404 before routing, so no 405 (wrong
+# method) or 400 (bad body) shows the surface exists. See routes/employee_affiliate_programs.py.
+# Registered FIRST, so it is the innermost middleware: its 404 leaves through every other middleware
+# (headers, logging, CORS) exactly like the router's 404 for a path that does not exist.
+app.add_middleware(RegistryDarkMiddleware)
+# The same for the ADR-033 seller exclusion routes while SELLER_EXCLUSION_WRITE is off (routes/admin_seller_exclusions.py).
+app.add_middleware(SellerExclusionsDarkMiddleware)
+# And for ADR-033's seller clear and agent admission routes while their dials are off (routes/dark_prefix.py).
+app.add_middleware(SellerHoldClearDarkMiddleware)
+app.add_middleware(SellerLiveAdmissionDarkMiddleware)
+# And for the CPS deals routes while CPS_DEALS_ENABLED is off (routes/employee_cps_deals.py).
+app.add_middleware(CpsDarkMiddleware)
+# A Shopify install session (POST /integrations/shopify/session: no users row, 1 h) gets a 403 on
+# sensitive routes until the installer finishes setup. Inner like the dark guards above, so its 403
+# leaves through CORS and the headers middleware like any route's own answer.
+app.add_middleware(InstallSessionGuardMiddleware)
+
 @app.middleware("http")
 async def add_service_version_headers(request: Request, call_next):
     response = await call_next(request)
@@ -697,6 +749,7 @@ def _settings_contract_payload() -> dict:
 def _runtime_contracts_payload() -> dict:
     return {
         "agent_governance": governance_runtime_contract(agent_governance),
+        "seller_admission_record": seller_admission_attestation_payload(),
         "canonical_mutating_routes": {
             "agent_v1_orders_create": {
                 "path": "/agent/v1/orders/create",
@@ -791,8 +844,11 @@ def docs_viewer_allowed(x_admin_key: Optional[str]) -> bool:
 
     It also fails closed when no key is configured at all - an empty expected value must never match
     an empty header.
+
+    The partner sandbox is guarded like production (S6): outside partners reach it, so the full
+    internal map is not theirs to read there either.
     """
-    if not is_production():
+    if not is_production() and not is_sandbox():
         return True
     expected = (os.getenv("ADMIN_API_KEY") or os.getenv("PROMOTIONS_ADMIN_KEY") or "").strip()
     supplied = (x_admin_key or "").strip()
@@ -809,9 +865,10 @@ async def require_docs_ui_enabled() -> None:
     X-ADMIN-KEY header to that fetch - so an admin-gated Swagger page in production renders
     "Failed to load API definition". Serving a page that cannot work is worse than not serving
     one: it reads as a broken API rather than a deliberate closure, and it still advertises that
-    the surface exists. Admins read the spec with curl and the key.
+    the surface exists. Admins read the spec with curl and the key. The partner sandbox serves
+    none either (S6), for the same reason docs_viewer_allowed guards it.
     """
-    if is_production():
+    if is_production() or is_sandbox():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
@@ -928,6 +985,23 @@ async def startup_event():
     # accepted requests but no worker tick ever drained the queue.
     # Log the exception with traceback so the boot-time failure is
     # visible in logs while preserving the best-effort contract.
+    # The effective CRAWL_FRESH switch and N, once per boot at WARNING (web and
+    # worker both run this startup), so a flip can be verified from the logs.
+    try:
+        from config.platform import service_name as _crawl_fresh_service_name
+        from services.catalog_row_trust_upserter import log_crawl_fresh_config
+        log_crawl_fresh_config(_crawl_fresh_service_name() or "web")
+    except Exception:  # noqa: BLE001 -- a log line never blocks boot
+        pass
+    # The AgenPas consent gate's state, once per boot at WARNING on web AND worker: the gate is decided by the
+    # process that builds or sends a body (the worker sends purchase.* webhooks), so a mismatch shows here.
+    try:
+        from config.platform import service_name as _consent_service_name
+        from services.payment_orchestration.purchase_consent import log_boot_state
+        log_boot_state(_consent_service_name() or "web")
+    except Exception:  # noqa: BLE001 -- a log line never blocks boot
+        pass
+
     try:
         from services.audit_scheduler import start_scheduler
         await start_scheduler()
@@ -986,8 +1060,15 @@ app.add_middleware(
 # Add structured logging middleware (logs all requests in JSON format)
 app.add_middleware(StructuredLoggingMiddleware)
 
+# Our own eval traffic (services/synthetic_call.py). Registered after the usage logger and the rate
+# limiter, so it wraps them: the verdict is set before anything they write after call_next.
+app.add_middleware(SyntheticCallMiddleware)
+
 # Add unified error handler middleware (formats errors + includes request id)
 app.add_middleware(ErrorHandlerMiddleware)
+# FastAPI's own 422 handler echoes the input and 500s when it holds a lone surrogate ("\ud800"),
+# which UTF-8 cannot encode; this one returns the same 422 with the echo made encodable.
+app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
 
 # Security response headers on EVERY response, including the ones other middleware generate.
 #
@@ -1157,6 +1238,34 @@ app.include_router(agent_commerce_router)  # Agent v2 commerce execute contract
 # when a dial is on is a router whose mounting is itself untested, and the dial is read per
 # request so flipping it must not need a redeploy.
 app.include_router(agent_commerce_reap_router)
+# GET /agent/v2/commerce/purchases[/{id}]: the rail-neutral purchase read (payment orchestration
+# P0). Read-only; dark (404) unless AGENT_PURCHASE_LEDGER_ENABLED, read per request.
+app.include_router(agent_commerce_purchases_router)
+if is_sandbox():
+    from routes.sandbox_checkout_examples import router as sandbox_checkout_examples_router
+    app.include_router(sandbox_checkout_examples_router)
+app.include_router(offer_trace_router)
+# POST /agent/v2/storefront-handoffs[/read]: the UCP storefront hand-off record (FIX_PLAN O-02), written
+# and read by the gateway for the partner it vouches for. Dark (404) unless
+# UCP_STOREFRONT_HANDOFF_RECORD_ENABLED, read per request.
+app.include_router(agent_storefront_handoffs_router)
+# POST /internal/identity/v1/lane-intake and /lane-pointers: the write-back of live get_offers (ADR-032
+# Amendment 1 item 7) -- the door pointers and our match decisions, in their own table (migration 305;
+# no existing reader reads it), and their read-back. Service callers only. Dark (404) unless
+# IDENTITY_LANE_INTAKE is shadow or on, read per request; a seller the catalog found is kept only with
+# IDENTITY_LANE_INTAKE_CATALOG_FOUND=on (waits for ADR-031 open dependency 1). Contract: lane-intake is
+# called only after the answer is sent; on any non-200 from lane-pointers the gateway shows no live-judged
+# candidate (fails closed) and never fails get_offers.
+app.include_router(identity_lane_intake_router)
+# POST /internal/agent/merchant-facts/door-read: the gateway's request-time read of a seller's UCP door,
+# re-parsed here and kept as its own fact (migration 302; the run condition does not read it). Service
+# callers only. Answers {"written": false, "reason": "disabled"} unless MERCHANT_FACT_REQUEST_WRITE=on,
+# read per request.
+app.include_router(agent_internal_merchant_facts_router)
+# POST /agent/v2/storefront-cart-referrals: one referral (a click row and its tracking members) for a
+# store cart the gateway's checkout door builds. Dark (the unknown-path 404) unless
+# UCP_STOREFRONT_CART_REFERRAL_ENABLED, read per request.
+app.include_router(agent_storefront_referrals_router)
 # GET/HEAD /reap/return: the static page Reap's hosted checkout sends the buyer's browser back to
 # (the rail's default returnUrl is https://api.pivota.cc/reap/return). Public and NOT dialled:
 # a buyer mid-purchase must never land on a 404 because an operator turned the rail off. It
@@ -1175,6 +1284,10 @@ app.include_router(admin_cleanup_duplicates_router)  # Admin cleanup for duplica
 app.include_router(admin_data_consistency_router)  # Admin data consistency check and fix
 app.include_router(admin_merchant_canonicalize_router)  # Admin merchant canonicalization
 app.include_router(admin_merchant_reset_router)  # Admin merchant reset
+app.include_router(admin_merchant_is_test_router)  # Admin merchant is_test fact (staff set/clear + audit)
+app.include_router(admin_seller_exclusions_router)  # ADR-033 seller exclusions (dark: SELLER_EXCLUSION_WRITE)
+app.include_router(admin_seller_hold_clear_router)  # ADR-033: a person clears a whole seller (dark: SELLER_HOLD_CLEAR_WRITE)
+app.include_router(internal_seller_admission_router)  # ADR-033 Am1 agent admission, service caller only (dark: SELLER_ADMISSION_AGENT)
 app.include_router(admin_shopify_health_router)  # Admin Shopify health check
 if settings.enable_amazon_sp_api:
     app.include_router(admin_amazon_oauth_router)  # Amazon SP-API OAuth (admin-only)
@@ -1205,7 +1318,16 @@ app.include_router(admin_cleanup_all_router)  # Admin cleanup all test data
 app.include_router(admin_debug_shopify_token_router)  # Admin debug Shopify token
 # Employee agent management (stable /employee/agents/* endpoints used by Employee Portal)
 app.include_router(employee_agent_mgmt_router)
+# Per-agent purchase activity for staff. Dark: EMPLOYEE_AGENT_ACTIVITY_ENABLED (404 while off).
+app.include_router(employee_agent_activity_router)
+app.include_router(employee_orders_router)
+# The last 24 h on each rail (UCP, VIC, Agent Pay, the MCP door), for staff. Dark: EMPLOYEE_RAILS_ENABLED.
+app.include_router(employee_rails_router)
+# Affiliate program registry (developer earnings, manual stage). Dark: AFFILIATE_PROGRAM_REGISTRY_ENABLED.
+app.include_router(employee_affiliate_programs_router)
 app.include_router(employee_settlement_router)
+# Direct CPS deals, their domains and terms (employee portal Phase 4a). Dark: CPS_DEALS_ENABLED (404 while off).
+app.include_router(employee_cps_deals_router)
 app.include_router(employee_content_router)
 app.include_router(admin_fix_agents_router)  # Admin fix agents data
 app.include_router(admin_fix_agent_metrics_router)  # Admin fix agent metrics
@@ -1324,6 +1446,7 @@ app.include_router(
     include_in_schema=False,
 )
 app.include_router(employee_reviews_router)  # Employee Reviews Center (imports/governance)
+app.include_router(employee_shopify_orders_router)
 app.include_router(buyer_reviews_router)  # Buyer Reviews (submission; default disabled)
 app.include_router(questions_router)  # Buyer Questions (UGC)
 app.include_router(reviews_invitation_issuer_router)  # Internal: mint invitation_token from paid orders
@@ -1347,6 +1470,7 @@ app.include_router(outbound_links_router)  # Outbound links (resolve + redirect 
 app.include_router(attribution_conversions_router)  # Non-custodial conversion-report / receipt-ingest API (#1482)
 app.include_router(merchant_events_router)  # Platform-neutral Agent Commerce event ingestion
 app.include_router(cafe24_integration_router)  # Cafe24 OAuth/manual connection and catalog adapter
+app.include_router(magento_payment_acceptance_router)
 app.include_router(magento_integration_router)  # Magento/Adobe Commerce native REST catalog adapter
 app.include_router(adobe_commerce_events_router)  # Signed Adobe I/O order/payment/refund events
 app.include_router(cafe24_webhooks_router)  # Cafe24 Data Bridge + order lifecycle events
@@ -1372,6 +1496,7 @@ app.include_router(admin_agents_debug_router)  # Admin agents debug
 app.include_router(agent_health_router)  # Agent health check
 app.include_router(photos_router)  # Selfie uploads + QC (presign/confirm/qc)
 app.include_router(admin_usage_debug_router)  # Admin usage logs debug
+app.include_router(admin_click_reporting_router)  # Staff: click-outs issued vs clicked (O-08)
 app.include_router(agent_analytics_router)  # Agent analytics (funnel, queries)
 if DEBUG_MODE:
     app.include_router(agent_debug_router)  # Agent debug endpoints (TEMP)
@@ -1402,8 +1527,8 @@ app.include_router(after_sales_cases_router)  # After-sales Case API (refund/ret
 app.include_router(agent_recommendations_router)  # Agent recommendations (proxy to internal service)
 app.include_router(agent_events_router)  # Agent events (click tracking etc.)
 app.include_router(card_rail_outcomes_router)  # POST /agent/v1/outcomes — handoff results
-app.include_router(agent_cards_router)  # POST /agent/v1/cards — Reap rail card minting (503 unless AGENT_CARD_ISSUANCE_ENABLED)
-app.include_router(reap_webhooks_router)  # POST /webhooks/reap — issuer reconciliation (503 unless REAP_WEBHOOK_SECRET); POST /webhooks/reap/authorize — live external authorization (503 unless REAP_EXTERNAL_AUTH_ENABLED + REAP_AUTH_WEBHOOK_SECRET)
+app.include_router(agent_cards_router)  # POST /agent/v1/cards — Reap rail card minting (404 in production whatever the env; elsewhere 503 unless AGENT_CARD_ISSUANCE_ENABLED)
+app.include_router(reap_webhooks_router)  # 404 in production whatever the env. Elsewhere: POST /webhooks/reap — issuer reconciliation (503 unless REAP_WEBHOOK_SECRET); POST /webhooks/reap/authorize — live external authorization (503 unless REAP_EXTERNAL_AUTH_ENABLED + REAP_AUTH_WEBHOOK_SECRET)
 app.include_router(agent_shop_gateway_router)  # Agent shopping gateway (/agent/shop/v1/invoke)
 app.include_router(agent_internal_auth_router)  # Internal auth introspection (/agent/internal/auth/introspect)
 app.include_router(store_audit_probe_internal_router)  # Store Audit UCP worker receipt (flag + key gated)
@@ -1414,6 +1539,14 @@ app.include_router(store_audit_public_intake_router)  # Public store-audit intak
 app.include_router(store_audit_claim_router)  # AUTHENTICATED claim of an anonymous funnel run (same flag; not under /public/*)
 app.include_router(store_readiness_router)  # Merchant-triggered storefront journey: search -> PDP -> cart -> address -> checkout
 app.include_router(agent_internal_products_router)  # Thin internal search primitive (/agent/internal/products/search)
+app.include_router(agent_internal_decision_slates_router)  # Gateway-served slates into the decision ledger (/agent/internal/decision-slates)
+# POST /internal/identity/v1/judge: the same-product judge (vetoes, then a matcher and a sceptic on two
+# models) the gateway calls during get_offers. Service callers only. 404 {"error": "judge_off"} unless
+# IDENTITY_REQUEST_JUDGE is shadow or on, read per call (ADR-032 Amendments 1 and 2).
+app.include_router(identity_request_judge_router)
+agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
+agent_internal_shop_pay_login.mount(app)  # Shop Pay rail sign-in for the AgenPas gateway (ADR-036 D4); registered only with SHOP_PAY_LOGIN_ENABLED on at startup
+agent_internal_shop_pay_checkout.mount(app)  # Shop Pay rail review + Pay tap for the AgenPas gateway (ADR-036); registered only with SHOP_PAY_CHECKOUT_ROUTES_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management
 app.include_router(fulfillment_api_router)  # Fulfillment tracking for agents
 app.include_router(refund_api_router)  # Refund processing
@@ -1421,11 +1554,13 @@ app.include_router(agent_docs_router)  # Agent developer docs
 app.include_router(fix_orders_table_router)  # Fix orders table structure
 app.include_router(agent_metrics_router)  # Agent API metrics and monitoring
 app.include_router(agent_keys_router)  # Agent API key management
+app.include_router(agent_sandbox_router)  # Developer portal's sandbox (/agents/me/sandbox/*): dark unless PORTAL_SANDBOX_PROVISION_ENABLED is exactly "true"
 app.include_router(agent_identity_issuers_router)  # Federated buyer identity: per-agent user-token issuers (portal self-serve)
 app.include_router(agent_identity_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/identity-issuers)
 app.include_router(payment_grant_issuers_router)  # Which PSPs may authorize money — ADMIN-only registration (Antom lane)
 app.include_router(payment_grant_issuers_internal_router)  # Internal registry the gateway polls (/agent/internal/payment-issuers)
 app.include_router(agent_webhooks_router)  # Agent webhook management and deliveries
+app.include_router(agent_portal_orders_router)  # Developer portal: order list + timeline by portal session
 app.include_router(init_agent_key_router)  # Initialize test agent key
 app.include_router(merchant_products_router)  # Merchant product optimization APIs
 app.include_router(merchant_citations_router)  # Merchant citation observations (get-cited proof loop, B⑤)
@@ -2127,6 +2262,12 @@ async def app_lifespan(_app: FastAPI):
     # CLOUD_RUN_JOB/CLOUD_RUN_EXECUTION for a job -- and no RAILWAY_*) resolve
     # "development" and pass straight through.
     resolved_env = require_platform_env()
+    # The partner sandbox (PIVOTA_ENV=sandbox) refuses to serve unless its settings prove it cannot
+    # move real money, fetch a store's site or reach prod (config/sandbox_guard.py). A no-op that
+    # reads nothing else in every other environment. Web and worker both boot through here.
+    enforce_sandbox_guard()
+    # Production refuses DEV_MODE (utils/login_otp.py).
+    refuse_fixed_code_in_production()
     # Again, idempotently: a deployment that hands uvicorn its own
     # `--log-config` reconfigures logging AFTER this module was imported, and
     # `dictConfig` on a named logger drops handlers. It does not drop filters,
@@ -2136,6 +2277,28 @@ async def app_lifespan(_app: FastAPI):
     install_uvicorn_access_log_redaction()
     logger.info("🌍 Platform: %s", platform_metadata())
     logger.info("🌍 Resolved environment: %s", resolved_env)
+    # S-29: a deployed host whose agent_user_ref hash keys are missing or misconfigured says so at
+    # boot, not only on its first hash: a WARNING while the dedicated key is unset, one ERROR in
+    # production for a refused dedicated key (including one set without the legacy copy), and the
+    # copy check `legacy_copy_matches_token_key=yes|no` while a copy is mounted. Never fatal.
+    try:
+        from db.buyer_vault import (
+            report_legacy_copy_matches_token_key,
+            report_missing_buyer_identity_hash_secret,
+        )
+
+        report_missing_buyer_identity_hash_secret(force=True)
+        report_legacy_copy_matches_token_key()
+    except Exception:  # noqa: BLE001 - a log line must never stop the boot
+        pass
+    # The purchase door's request-fingerprint key: one ERROR, by name only, when PURCHASE_REQUEST_HASH_KEY is
+    # unset or too short (every new purchase key is then a 503 request_fingerprint_unavailable). Never fatal.
+    try:
+        from services.purchase_request_fingerprint import report_key_at_boot
+
+        report_key_at_boot()
+    except Exception:  # noqa: BLE001 - a log line must never stop the boot
+        pass
 
     await startup_event()
     await startup()
@@ -2147,15 +2310,58 @@ async def app_lifespan(_app: FastAPI):
     # purpose: during the 2026-08-05/06 incident every scheduler job was
     # wedged, and a repair mechanism must not share fate with what it repairs.
     reconnect_supervisor = asyncio.create_task(run_database_reconnect_supervisor())
+    # OFFERS_RESOLVE_GROUP_SEED_SIBLINGS=shadow only: a detached loop that refreshes the shadow's key
+    # set on its own TTL and logs `offers_resolve_group_shadow_cache`, so the shadow proves it is armed
+    # with no offers traffic. None (nothing started) in every other mode. Never blocks startup.
+    group_shadow_armer = None
+    try:
+        from routes.agent_shop_gateway import start_group_shadow_arming
+
+        group_shadow_armer = start_group_shadow_arming()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("group shadow arming not started: %s", exc)
+    # API key "last used" stamps, off the auth path: get_agent_by_key only queues them, and this one
+    # drainer writes them (db.agents). Started here, never from a request.
+    key_last_used_drainer = None
+    try:
+        from db.agents import start_key_last_used_drainer
+
+        key_last_used_drainer = start_key_last_used_drainer()
+    except Exception as exc:  # noqa: BLE001 - a usage stamp must never stop the boot
+        logger.warning("agent key last-used drainer not started: %s", exc)
+    # Google's certs for the gateway identity checks, fetched once on a daemon thread when either check is configured,
+    # so the first purchase after a deploy verifies from a warm cache with no network wait
+    # (utils/purchase_gateway_channel.py). Never blocks or fails the boot.
+    try:
+        from utils.purchase_gateway_channel import prewarm_at_start
+
+        prewarm_at_start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gateway identity certs pre-warm not started: %s", type(exc).__name__)
     try:
         yield
     finally:
+        if key_last_used_drainer is not None:
+            from db.agents import shutdown_key_last_used_drainer
+
+            # Bounded (3 s): a stuck stamp write must not hold up the DB shutdown below.
+            with suppress(asyncio.CancelledError, Exception):
+                await shutdown_key_last_used_drainer(timeout=3.0)
         reconnect_supervisor.cancel()
         # Suppress Exception too, not only CancelledError: anything else
         # escaping this await propagates out of the finally and SKIPS
         # shutdown()/shutdown_event() entirely (review round 20).
         with suppress(asyncio.CancelledError, Exception):
             await reconnect_supervisor
+        if group_shadow_armer is not None:
+            group_shadow_armer.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await group_shadow_armer
+        # The request-path identity judge's shared httpx client (services/identity_request_judge).
+        with suppress(asyncio.CancelledError, Exception):
+            from services.identity_request_judge import aclose_shared_clients
+
+            await aclose_shared_clients()
         # ORDER IS LOAD-BEARING, and it was the wrong way round.
         #
         # `shutdown()` is `database.disconnect()`, which closes the asyncpg pool.

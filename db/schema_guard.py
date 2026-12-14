@@ -150,6 +150,20 @@ def guarded_ddl(table: str, needed: str, ddl: str) -> str:
     (a SQL boolean over the catalog) is true, under a transaction-local
     lock_timeout.
 
+    The lock_timeout is the block's FIRST statement, before the check: `needed`
+    can itself take a relation lock (pg_get_constraintdef on a CHECK takes
+    ACCESS SHARE on the table), and that check runs on every boot, so with the
+    timeout set only inside the branch a no-op boot could wait without bound
+    behind an ACCESS EXCLUSIVE holder or a queued ALTER. Transaction-local, and
+    the caller's own value is put back as the block's LAST statement: run alone
+    the setting ends with the statement, and run inside a caller's
+    `database.transaction()` the caller keeps its own lock_timeout for the rest
+    of that transaction (when the block fails, that transaction is aborted
+    anyway). Still, a guarded heal belongs outside any transaction (its DDL locks
+    last until the caller commits): tests/test_schema_guard_ddl_guard.py
+    (no_guarded_ddl_runs_inside_a_callers_transaction) fails on any call, or any
+    function that runs one, inside a transaction block.
+
     `ddl` is kept verbatim and may be several statements: they run in one
     transaction, so a DROP + ADD CONSTRAINT pair is never seen half-done and
     takes the table's lock once.
@@ -158,13 +172,32 @@ def guarded_ddl(table: str, needed: str, ddl: str) -> str:
         raise ValueError("guarded_ddl: the statement carries the block's own quote tag")
     return f"""
         DO $guard$
+        DECLARE guard_lock_timeout_was text := current_setting('lock_timeout');
         BEGIN
+            PERFORM set_config('lock_timeout', '{HEAL_LOCK_TIMEOUT}', true);
             IF to_regclass('{table}') IS NOT NULL AND ({needed}) THEN
-                PERFORM set_config('lock_timeout', '{HEAL_LOCK_TIMEOUT}', true);
                 {ddl.strip()}
             END IF;
+            PERFORM set_config('lock_timeout', guard_lock_timeout_was, true);
         END $guard$;
         """
+
+
+async def heal_still_needed(needed: str) -> bool:
+    """A heal's guard read on its own, with no DDL: what `guarded_ddl` would act on. For production, where a boot
+    only reads whether a hand-applied migration is in place and never builds it (its kit applies it, under its own
+    go: a deploy or a flag flip never takes a table lock for it).
+
+    Read under the heal lock_timeout in its own transaction (`needed` may call pg_get_constraintdef, which takes
+    ACCESS SHARE, so it could otherwise wait behind the kit's own ALTER). A lock timeout or any other failure
+    answers True: not known to be in place, so the caller treats it as missing (fail closed)."""
+    try:
+        async with database.transaction():
+            await database.execute(text(f"SET LOCAL lock_timeout = '{HEAL_LOCK_TIMEOUT}'"))
+            return bool(await database.fetch_val(text(f"SELECT ({needed}) AS needed")))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("schema guard: could not read a heal's guard, treated as needed: %s", exc)
+        return True
 
 
 def column_is_not_null(table: str, column: str) -> str:
@@ -336,6 +369,65 @@ def guarded_index(sql: str) -> str:
         END $index$;
         """
 
+
+async def _heal_unbuildable_reap_schema() -> None:
+    """Migrations 272 and 273, which production deploys skip: the unbuildable-reap audit
+    table and the funnel links' content_key index. Its own function so a test can run it
+    against a real database; called from ensure_required_schema_light."""
+    # mig 272: the audit of deleted unbuildable view rows
+    # (services/agent_pdp_view_assembler.delete_agent_pdp_view_if_unbuildable).
+    # The delete fails closed while this table is missing, so a deferred heal
+    # deletes nothing; its own try so it never abandons the heals after it.
+    try:
+        await database.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS agent_pdp_view_unbuildable_reap_audit (
+                    audit_id            BIGSERIAL PRIMARY KEY,
+                    content_key         TEXT NOT NULL,
+                    pivota_signature_id TEXT,
+                    reason              TEXT NOT NULL,
+                    run_id              TEXT NOT NULL,
+                    refresh_source      TEXT,
+                    funnel_link_count   INTEGER NOT NULL DEFAULT 0,
+                    funnel_link_ids     JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    row_snapshot        JSONB NOT NULL,
+                    deleted_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    restored_at         TIMESTAMPTZ,
+                    attempts            INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at     TIMESTAMPTZ
+                );
+                """
+            )
+        )
+        await _ensure_index(
+            "CREATE INDEX IF NOT EXISTS idx_agent_pdp_view_unbuildable_reap_audit_pending "
+            "ON agent_pdp_view_unbuildable_reap_audit (content_key) WHERE restored_at IS NULL;"
+        )
+        await _ensure_index(
+            "CREATE INDEX IF NOT EXISTS idx_agent_pdp_view_unbuildable_reap_audit_run "
+            "ON agent_pdp_view_unbuildable_reap_audit (run_id);"
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("schema guard: unbuildable reap audit heal deferred to next boot: %s", exc)
+    # The backoff columns came after the table's first shape: a database that ran an earlier
+    # build of this code has the table without them, and CREATE TABLE IF NOT EXISTS leaves it so.
+    # Without them every restore pass fails on its queue read.
+    await _heal_add_columns(
+        "ALTER TABLE IF EXISTS agent_pdp_view_unbuildable_reap_audit "
+        "ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0, "
+        "ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;"
+    )
+    # mig 273: the funnel links' content_key FK had no index (see the migration).
+    # Plain build here, behind the heal lock_timeout: the migration carries the
+    # CONCURRENTLY form, which a guard transaction cannot run. Small table.
+    try:
+        await _ensure_index(
+            "CREATE INDEX IF NOT EXISTS idx_agent_decision_funnel_links_content_key "
+            "ON agent_decision_funnel_links (content_key) WHERE content_key IS NOT NULL;"
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("schema guard: funnel-link content_key index deferred to next boot: %s", exc)
 
 async def _ensure_index(sql: str) -> None:
     try:
@@ -558,6 +650,13 @@ REQUIRED_SCHEMA: Sequence[RequiredTableColumns] = (
             "destination_http_status",
             "destination_verdict",
             "destination_failure_streak",
+            # Migration 266. When the streak last stepped on a corroborated dead
+            # observation: the retirement gap is measured from here, because
+            # destination_checked_at is re-stamped by uncorroborated refresh observations.
+            "destination_corroborated_dead_at",
+            # Migration 279. When the current run of 404/410 answers began: the unconfirmed-dead
+            # hide's 24h gap is measured from here, for the same reason as 266.
+            "destination_dead_404_since",
             # Content freshness (migration 202). Written ONLY by the success path of
             # _refresh_external_seed_by_id, so the refresh queue can order by "when did
             # we last re-read this PRICE" instead of `updated_at`, which an attach, a
@@ -567,6 +666,14 @@ REQUIRED_SCHEMA: Sequence[RequiredTableColumns] = (
             # FRESHNESS signal (advances only on a fetch that reached the origin).
             "last_crawled_at",
             "last_crawl_attempt_at",
+        },
+    ),
+    RequiredTableColumns(
+        table="merchant_onboarding",
+        columns={
+            # Migration 282. The staff-set test-merchant fact the admin route writes and
+            # services/test_merchant_policy reads behind MERCHANT_IS_TEST_FILTER_ENABLED.
+            "is_test",
         },
     ),
     RequiredTableColumns(
@@ -1179,6 +1286,52 @@ async def ensure_required_schema_light() -> None:
                 await ensure_price_witness_schema()
             except Exception as exc:
                 logger.warning("schema_guard: Reap price witness schema unavailable (%s)", type(exc).__name__)
+            # mig 264: the rail-neutral purchase ledger (payment orchestration P0). Its own try:
+            # it is written only behind AGENT_PURCHASE_LEDGER_ENABLED, never inside a rail's
+            # transaction, and a failure here must not starve what follows. The DDL lives in
+            # db/agent_purchase_ledger._CREATE_TABLE_PG (dialect split there).
+            try:
+                from db.agent_purchase_ledger import ensure_agent_purchase_schema
+                await ensure_agent_purchase_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchases (mig 264) unavailable (%s)", type(exc).__name__)
+            # mig 265: durable purchase events for agent platforms (payment orchestration P1). Own try:
+            # written only behind AGENT_PURCHASE_WEBHOOKS_ENABLED; DDL in db/agent_purchase_events.
+            try:
+                from db.agent_purchase_events import ensure_agent_purchase_events_schema
+                await ensure_agent_purchase_events_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchase_events (mig 265) unavailable (%s)", type(exc).__name__)
+            # mig 268: the A2A token rail's ledger (payment orchestration P2). Own try: written only by
+            # that rail's dark worker; DDL in db/a2a_rail_ledger (dialect split there).
+            try:
+                from db.a2a_rail_ledger import ensure_a2a_rail_schema
+                await ensure_a2a_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: a2a rail ledger (mig 268) unavailable (%s)", type(exc).__name__)
+            # mig 316: the Shop Pay rail's ledger (ADR-036). Own try: written only by that rail's dark worker and
+            # door; DDL in db/shop_pay_rail_ledger (dialect split there).
+            try:
+                from db.shop_pay_rail_ledger import ensure_shop_pay_rail_schema
+                await ensure_shop_pay_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: shop pay rail ledger (mig 316) unavailable (%s)", type(exc).__name__)
+            # mig 289 + 293: the buyer's AgenPas terms/privacy consents (293 widens the step CHECK with
+            # 'shipping_address', on a table an earlier boot built, under the heal lock_timeout). Own try:
+            # written only behind AGENPAS_CONSENT_WRITE_ENABLED and read only behind AGENPAS_CONSENT_GATE (a
+            # failed read there withholds the page: fail closed); DDL in db/agent_purchase_consents.
+            try:
+                from db.agent_purchase_consents import ensure_agent_purchase_consents_schema
+                await ensure_agent_purchase_consents_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchase_consents (mig 289/293) unavailable (%s)", type(exc).__name__)
+            # mig 291: the affiliate program registry (developer earnings, manual stage). Own try: read and
+            # written only behind AFFILIATE_PROGRAM_REGISTRY_ENABLED; DDL in db/affiliate_programs (dialect split there).
+            try:
+                from db.affiliate_programs import ensure_affiliate_programs_schema
+                await ensure_affiliate_programs_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: affiliate_programs (mig 291) unavailable (%s)", type(exc).__name__)
             # mig 252: AT MOST ONE PENDING ENROLLMENT PER BUYER.
             # db/migrations/252_reap_agentic_enrollments_one_pending.sql is the
             # same index. Two purchases of one buyer, each in 'resolving' in one
@@ -1205,6 +1358,13 @@ async def ensure_required_schema_light() -> None:
             # mig 254: durable malformed expiry provenance, independently healed.
             try:
                 await _heal_add_columns("ALTER TABLE IF EXISTS reap_agentic_enrollments ADD COLUMN IF NOT EXISTS hosted_url_expiry_invalid BOOLEAN NOT NULL DEFAULT FALSE;")
+            except Exception:  # noqa: BLE001
+                pass
+            # mig 297: the agent's buyer-facing name, reviewed by Pivota and set by hand (NULL = no name shown).
+            # Its own try. agents is read on every authenticated request: the guarded heal takes the lock only
+            # while the column is missing, under the heal lock_timeout (a busy table = one retry next boot).
+            try:
+                await _heal_add_columns("ALTER TABLE IF EXISTS agents ADD COLUMN IF NOT EXISTS buyer_display_name VARCHAR(64);")
             except Exception:  # noqa: BLE001
                 pass
             # mig 225: the resolver's three hint columns.
@@ -2426,6 +2586,16 @@ async def ensure_required_schema_light() -> None:
                   ADD COLUMN IF NOT EXISTS operating_mode VARCHAR(32) NOT NULL DEFAULT 'storefront';
                 """
             )
+            # mig 282: the staff-set test-merchant fact. Read only behind
+            # MERCHANT_IS_TEST_FILTER_ENABLED (services/test_merchant_policy), written only by
+            # POST /admin/merchants/{merchant_id}/is-test. Not in the SQLAlchemy model, so
+            # merchant_onboarding.select() never names it and a boot without it breaks no read.
+            await _heal_add_columns(
+                """
+                ALTER TABLE IF EXISTS merchant_onboarding
+                  ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE;
+                """
+            )
             # P0-3: DB-enforced audit idempotency (migration 144).
             # Partial UNIQUE index scoped to active stages closes the
             # check-then-insert race in POST /api/audits. The enqueue
@@ -2918,6 +3088,22 @@ async def ensure_required_schema_light() -> None:
                   ADD COLUMN IF NOT EXISTS destination_failure_streak INTEGER NOT NULL DEFAULT 0;
                 """
             )
+            # Migration 266: the clock the retirement gap is measured from. The writer
+            # SELECTs it on every observation, so a database without it fails every sweep.
+            await _heal_add_columns(
+                """
+                ALTER TABLE IF EXISTS external_product_seeds
+                  ADD COLUMN IF NOT EXISTS destination_corroborated_dead_at TIMESTAMPTZ;
+                """
+            )
+            # Migration 279: the hard-404 run clock. The writer SELECTs and UPDATEs it on every
+            # observation, so a database without it fails every refresh and sweep observation.
+            await _heal_add_columns(
+                """
+                ALTER TABLE IF EXISTS external_product_seeds
+                  ADD COLUMN IF NOT EXISTS destination_dead_404_since TIMESTAMPTZ;
+                """
+            )
             await database.execute(
                 text(
                     """
@@ -3173,6 +3359,26 @@ async def ensure_required_schema_light() -> None:
                 "ADD COLUMN IF NOT EXISTS rating_value NUMERIC, "
                 "ADD COLUMN IF NOT EXISTS rating_count INTEGER;"
             )
+            # mig 263: per-currency price summary on the served view, and the
+            # stamp tying it to the write that produced it
+            # (services/agent_pdp_view_assembler.build_market_prices). Nullable,
+            # written only while AGENT_PDP_VIEW_MARKET_PRICES is on; readers use
+            # the summary only while its stamp equals refreshed_at.
+            await _heal_add_columns(
+                "ALTER TABLE IF EXISTS agent_pdp_view "
+                "ADD COLUMN IF NOT EXISTS market_prices JSONB, "
+                "ADD COLUMN IF NOT EXISTS market_prices_refreshed_at TIMESTAMPTZ;"
+            )
+            # mig 269: how many sellers price the product
+            # (services/agent_pdp_view_assembler.count_sellers). Nullable; the
+            # writer names it only once probed present, and readers select it
+            # through to_jsonb (seller_count_sql), so a deferred heal fails nothing.
+            # Not on the db.catalog Table -- see the probe in the assembler.
+            await _heal_add_columns(
+                "ALTER TABLE IF EXISTS agent_pdp_view "
+                "ADD COLUMN IF NOT EXISTS seller_count INTEGER;"
+            )
+            await _heal_unbuildable_reap_schema()
             # mig 181: ONE canonical URL per content_key. 474 content_keys
             # carry >1 sitemap-eligible renderable sig; every sibling serves
             # identical content under a self-referential canonical tag. The
@@ -3902,6 +4108,52 @@ async def ensure_required_schema_light() -> None:
                 await ensure_price_witness_schema()
             except Exception as exc:
                 logger.warning("schema_guard: Reap price witness schema unavailable (%s)", type(exc).__name__)
+            # mig 264: the rail-neutral purchase ledger (payment orchestration P0). Its own try:
+            # it is written only behind AGENT_PURCHASE_LEDGER_ENABLED, never inside a rail's
+            # transaction, and a failure here must not starve what follows. The DDL lives in
+            # db/agent_purchase_ledger._CREATE_TABLE_PG (dialect split there).
+            try:
+                from db.agent_purchase_ledger import ensure_agent_purchase_schema
+                await ensure_agent_purchase_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchases (mig 264) unavailable (%s)", type(exc).__name__)
+            # mig 265: durable purchase events for agent platforms (payment orchestration P1). Own try:
+            # written only behind AGENT_PURCHASE_WEBHOOKS_ENABLED; DDL in db/agent_purchase_events.
+            try:
+                from db.agent_purchase_events import ensure_agent_purchase_events_schema
+                await ensure_agent_purchase_events_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchase_events (mig 265) unavailable (%s)", type(exc).__name__)
+            # mig 268: the A2A token rail's ledger (payment orchestration P2). Own try: written only by
+            # that rail's dark worker; DDL in db/a2a_rail_ledger (dialect split there).
+            try:
+                from db.a2a_rail_ledger import ensure_a2a_rail_schema
+                await ensure_a2a_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: a2a rail ledger (mig 268) unavailable (%s)", type(exc).__name__)
+            # mig 316: the Shop Pay rail's ledger (ADR-036). Own try: written only by that rail's dark worker and
+            # door; DDL in db/shop_pay_rail_ledger (dialect split there).
+            try:
+                from db.shop_pay_rail_ledger import ensure_shop_pay_rail_schema
+                await ensure_shop_pay_rail_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: shop pay rail ledger (mig 316) unavailable (%s)", type(exc).__name__)
+            # mig 289 + 293: the buyer's AgenPas terms/privacy consents (293 widens the step CHECK with
+            # 'shipping_address', on a table an earlier boot built, under the heal lock_timeout). Own try:
+            # written only behind AGENPAS_CONSENT_WRITE_ENABLED and read only behind AGENPAS_CONSENT_GATE (a
+            # failed read there withholds the page: fail closed); DDL in db/agent_purchase_consents.
+            try:
+                from db.agent_purchase_consents import ensure_agent_purchase_consents_schema
+                await ensure_agent_purchase_consents_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: agent_purchase_consents (mig 289/293) unavailable (%s)", type(exc).__name__)
+            # mig 291: the affiliate program registry (developer earnings, manual stage). Own try: read and
+            # written only behind AFFILIATE_PROGRAM_REGISTRY_ENABLED; DDL in db/affiliate_programs (dialect split there).
+            try:
+                from db.affiliate_programs import ensure_affiliate_programs_schema
+                await ensure_affiliate_programs_schema()
+            except Exception as exc:
+                logger.warning("schema_guard: affiliate_programs (mig 291) unavailable (%s)", type(exc).__name__)
             # mig 252: at most one PENDING enrollment per buyer, SQLite twin of
             # the Postgres block above (same index, same reason, same own try:
             # it fails on a database that already holds two pending rows for one
@@ -3920,6 +4172,11 @@ async def ensure_required_schema_light() -> None:
             # mig 254: SQLite twin; duplicate column is the idempotent no-op.
             try:
                 await database.execute(text("ALTER TABLE reap_agentic_enrollments ADD COLUMN hosted_url_expiry_invalid BOOLEAN NOT NULL DEFAULT FALSE;"))
+            except Exception:  # noqa: BLE001
+                pass
+            # mig 297: SQLite twin; a duplicate column (or no agents table) is the idempotent no-op.
+            try:
+                await database.execute(text("ALTER TABLE agents ADD COLUMN buyer_display_name VARCHAR(64);"))
             except Exception:  # noqa: BLE001
                 pass
             # mig 225: the resolver's three hint columns, SQLite twin.
@@ -4268,6 +4525,16 @@ async def ensure_required_schema_light() -> None:
                 )
             except Exception:  # noqa: BLE001
                 pass
+            # mig 276 (ADR-027), SQLite ONLY: a local database created before the click Table named
+            # these. Postgres gets them by hand (276 is .sql.disabled and schema-guard-exempt), never
+            # here: a boot-time ALTER would race ACCESS EXCLUSIVE on the table `/r` writes per click.
+            for _deal_column in ("discount_code VARCHAR(255)", "discount_carried BOOLEAN"):
+                try:
+                    await database.execute(
+                        text(f"ALTER TABLE surface_click_events ADD COLUMN {_deal_column}")
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             # Self-heal EVERY table in REQUIRED_SCHEMA, not a hardcoded subset:
             # /health fails closed on any missing required column, so a spec
             # entry without a matching heal here leaves a fresh sqlite dev/test
@@ -4296,6 +4563,8 @@ async def ensure_required_schema_light() -> None:
                 # `COALESCE(m.indexable, TRUE) IS TRUE` then dropped all of them
                 # from cross-merchant recall.
                 ("catalog_merchants", "indexable"): "BOOLEAN NOT NULL DEFAULT TRUE",
+                # migration 282: every merchant is real until staff say otherwise.
+                ("merchant_onboarding", "is_test"): "BOOLEAN NOT NULL DEFAULT FALSE",
                 ("merchant_credit_balance", "purchased_credits"): "NUMERIC DEFAULT 0",
                 ("merchant_credit_balance", "overage_pending_credits"): "NUMERIC DEFAULT 0",
                 ("merchant_credit_balance", "overage_charged_credits"): "NUMERIC DEFAULT 0",

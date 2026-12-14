@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 
 from sqlalchemy import Table, Column, Integer, String, Text, DateTime, JSON, Numeric, Boolean
 from sqlalchemy.sql import func
@@ -16,11 +17,16 @@ from sqlalchemy import text
 
 from db.database import IS_POSTGRES, metadata, database
 from db.schema_guard import (
+    _is_unique_violation,
     column_is_not_null,
     column_type_differs,
     guarded_add_columns,
     guarded_ddl,
 )
+
+from utils.agent_identity import INTERNAL_TRUSTED_AGENT_PREFIX, caller_identity, is_internal_trusted_identity
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================================
@@ -97,6 +103,212 @@ orders = Table(
 
 
 # ============================================================================
+# One order per quote, per agent
+# ============================================================================
+#
+# A quote backs at most one order for the agent that holds it. The row here is that promise, and
+# its primary key is what keeps it under concurrency: two creates for one (agent, quote) cannot
+# both insert it, on any isolation level, because a unique index is checked against rows other
+# transactions have written, not against a snapshot. A "does an order for this quote exist?" read
+# before the insert cannot give that: under READ COMMITTED two creates each read "no" and both
+# insert.
+#
+# The row names the ONE order id the quote may use, and `orders.order_id` is a primary key too. So
+# whoever writes the order writes it under that id, and at most one such write can succeed. That
+# is why claim and order need no shared transaction: a claim whose order was never written (the
+# process died between the two statements) is finished by the next create for that quote, under
+# the id the claim already names, and never blocks the quote.
+#
+# A new, empty table: no row written before it existed can violate it, so creating it cannot fail
+# on old data. `metadata.create_all` builds it at boot; db/migrations/284 is the record. Until it
+# exists `create_order` writes the order without it and says so at WARNING on every such order.
+# Rows are never deleted: a cancelled or soft-deleted order still used its quote.
+
+ORDER_QUOTE_CLAIMS_TABLE = "order_quote_claims"
+
+order_quote_claims = Table(
+    ORDER_QUOTE_CLAIMS_TABLE,
+    metadata,
+    # The CALLER the order's agent acts as (utils.agent_identity.caller_identity): the agent id,
+    # one shared value for every internal trusted key, and '' for an order created with a quote
+    # and no agent (the admin create route).
+    Column("agent_id", String(255), primary_key=True),
+    Column("quote_id", String(255), primary_key=True),
+    Column("order_id", String(50), nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+)
+
+# Module-level constants, identical on both dialects (the SQL prepare gate plans them).
+_QUOTE_CLAIM_INSERT_SQL = (
+    "INSERT INTO order_quote_claims (agent_id, quote_id, order_id) "
+    "VALUES (:agent_id, :quote_id, :order_id) "
+    "ON CONFLICT (agent_id, quote_id) DO NOTHING"
+)
+_QUOTE_CLAIM_SELECT_SQL = (
+    "SELECT order_id FROM order_quote_claims WHERE agent_id = :agent_id AND quote_id = :quote_id"
+)
+# Soft-deleted rows count: the question is whether the id is taken, not whether the order shows.
+_QUOTE_CLAIM_ORDER_EXISTS_SQL = "SELECT order_id FROM orders WHERE order_id = :order_id"
+# Read only, before any write: the order that already holds a claim (the claim AND its row).
+_QUOTE_CLAIM_HOLDER_SQL = (
+    "SELECT c.order_id FROM order_quote_claims c JOIN orders o ON o.order_id = c.order_id "
+    "WHERE c.agent_id = :agent_id AND c.quote_id = :quote_id"
+)
+
+
+class OrderQuoteAlreadyClaimed(Exception):
+    """This agent's quote already has its order. Nothing was written by this call."""
+
+    def __init__(self, order_id: str):
+        super().__init__(f"an order already exists for this quote: {order_id}")
+        self.order_id = order_id
+
+
+class OrderQuoteClaimUnavailable(Exception):
+    """The one-order-per-quote guard could not be read or written, so it is not known whether the
+    quote already has an order. No order was written by this call. Retriable."""
+
+
+def _quote_claim_key(order_data: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """(agent, quote) of an order about to be written, or None for an order with no quote.
+
+    Read from the row itself, from the same places the replay lookup reads
+    (`metadata.pricing_quote.quote_id`, `agent_id`), so the guard and the lookup cannot disagree
+    about which order belongs to which quote.
+
+    The agent is the caller it acts as, by the SAME rule quote ownership uses
+    (`caller_identity`): ownership lets every internal trusted key use a quote any of them
+    previewed, so they must share its one claim too. Keyed by the raw id, a create under one key
+    and a resend under another (a key rotation) each took a claim and each wrote an order.
+    """
+    md = order_data.get("metadata")
+    pricing_quote = md.get("pricing_quote") if isinstance(md, dict) else None
+    quote_id = str((pricing_quote.get("quote_id") if isinstance(pricing_quote, dict) else "") or "").strip()
+    if not quote_id:
+        return None
+    return {"agent_id": caller_identity(order_data.get("agent_id")), "quote_id": quote_id}
+
+
+_SQLITE_NO_CLAIMS_TABLE = f"no such table: {ORDER_QUOTE_CLAIMS_TABLE}"
+
+
+def _is_missing_quote_claims_table(exc: BaseException) -> bool:
+    """True only when the claim INSERT failed because the claims TABLE does not exist.
+
+    PostgreSQL: decided by the error's class and SQLSTATE, never by its text. asyncpg raises
+    `UndefinedTableError` with `sqlstate` 42P01 (the `databases` layer passes it through
+    unwrapped); psycopg2, the sync driver, carries the same code as `pgcode`. The text is NOT
+    read, because "does not exist" is also how PostgreSQL words a missing COLUMN of this table
+    (42703), a missing function, a missing schema: none of those is an absent table, and each
+    must refuse the order (the caller turns every other error into "cannot tell"). The undefined
+    table must also be named as this one (`relation "order_quote_claims" does not exist`): an
+    undefined table elsewhere in the statement's reach is not the guard's table missing.
+
+    SQLite has no error codes for this, so there it is the one exact message of an
+    `OperationalError`: "no such table: order_quote_claims".
+    """
+    seen, candidates = set(), [exc]
+    while candidates:
+        current = candidates.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        undefined_table = (
+            getattr(current, "sqlstate", None) == "42P01"
+            or getattr(current, "pgcode", None) == "42P01"
+            or type(current).__name__ == "UndefinedTableError"
+        )
+        # The undefined table must be THIS one: a statement can reach another table (a trigger, a
+        # rule, a view added later), and an absent table there is not the guard's table missing.
+        if undefined_table and f'"{ORDER_QUOTE_CLAIMS_TABLE}"' in str(current):
+            return True
+        if type(current).__name__ == "OperationalError" and str(current).strip().lower() == _SQLITE_NO_CLAIMS_TABLE:
+            return True
+        candidates.extend((current.__cause__, current.__context__, getattr(current, "orig", None)))
+    return False
+
+
+async def _claim_quote_for_order(claim_key: Dict[str, str], order_id: str) -> Optional[str]:
+    """Claim the quote for `order_id`. Returns the order id the order MUST be written under, or
+    None when the claims table does not exist yet (the order is then written unguarded).
+
+    Raises OrderQuoteAlreadyClaimed when the quote's order is already written, and
+    OrderQuoteClaimUnavailable when that could not be told. Either way nothing else was written.
+    """
+    try:
+        await database.execute(_QUOTE_CLAIM_INSERT_SQL, {**claim_key, "order_id": order_id})
+    except Exception as exc:
+        if _is_missing_quote_claims_table(exc):
+            logger.warning(
+                "[orders] one-order-per-quote guard is OFF: table %s does not exist. Order %s is "
+                "written without it (quote %s). Create the table (db/migrations/284) or restart "
+                "the service so boot creates it.",
+                ORDER_QUOTE_CLAIMS_TABLE,
+                order_id,
+                claim_key["quote_id"],
+            )
+            return None
+        logger.warning(
+            "[orders] one-order-per-quote guard could not claim quote %s: %s; no order written",
+            claim_key["quote_id"],
+            type(exc).__name__,
+        )
+        raise OrderQuoteClaimUnavailable(str(exc)) from exc
+    try:
+        claim = await database.fetch_one(_QUOTE_CLAIM_SELECT_SQL, claim_key)
+        claimed_order_id = str((claim["order_id"] if claim else "") or "").strip()
+        if not claimed_order_id:
+            raise RuntimeError("quote claim row is missing after it was written")
+        if claimed_order_id == order_id:
+            return order_id
+        holder = await database.fetch_one(_QUOTE_CLAIM_ORDER_EXISTS_SQL, {"order_id": claimed_order_id})
+    except Exception as exc:
+        logger.warning(
+            "[orders] one-order-per-quote guard could not be read for quote %s: %s; no order written",
+            claim_key["quote_id"],
+            type(exc).__name__,
+        )
+        raise OrderQuoteClaimUnavailable(str(exc)) from exc
+    if holder:
+        raise OrderQuoteAlreadyClaimed(claimed_order_id)
+    # An earlier create claimed the quote and its order row is not there: it died before writing
+    # it, or is about to. Write the order under THAT id; the primary key lets one of us through.
+    logger.warning(
+        "[orders] quote %s was claimed for order %s, which was never written; writing it now",
+        claim_key["quote_id"],
+        claimed_order_id,
+    )
+    return claimed_order_id
+
+
+async def read_quote_claim_holder(*, agent_id: Optional[str], quote_id: Optional[str]) -> Optional[str]:
+    """READ ONLY. The order that already holds this caller's quote, under the key the claim is taken
+    with (`_quote_claim_key`: the caller the agent acts as, and the quote id), or None: no quote, no
+    claim, a claim whose order row was never written (the create then writes it under that id), or
+    no claims table yet.
+
+    Raises OrderQuoteClaimUnavailable when it could not be read, so a caller can never read "could
+    not tell" as "no order". Lets a create answer the quote's order before any refusal of its own.
+    """
+    quote_id = str(quote_id or "").strip()
+    if not quote_id:
+        return None
+    claim_key = {"agent_id": caller_identity(agent_id), "quote_id": quote_id}
+    try:
+        row = await database.fetch_one(_QUOTE_CLAIM_HOLDER_SQL, claim_key)
+    except Exception as exc:
+        if _is_missing_quote_claims_table(exc):
+            return None
+        logger.warning(
+            "[orders] one-order-per-quote guard could not be read for quote %s: %s; no order written",
+            quote_id,
+            type(exc).__name__,
+        )
+        raise OrderQuoteClaimUnavailable(str(exc)) from exc
+    return str((row["order_id"] if row else "") or "").strip() or None
+
+
+# ============================================================================
 # CRUD 操作
 # ============================================================================
 
@@ -161,6 +373,26 @@ async def _heal_orders(sql: str) -> None:
     for statement in guarded_add_columns(sql):
         await database.execute(statement)
 
+def _stamp_test_traffic(order_data: Dict[str, Any], is_test_merchant_ids: Optional[set] = None) -> None:
+    """O-07: stamp a test order's metadata at write (services.test_traffic). Every order create
+    reaches the table through create_order, so this is the one place. A caller-supplied stamp is
+    removed whatever the flag (the money reads exclude stamped rows); with
+    TEST_TRAFFIC_STAMP_ENABLED off nothing is added, and a real order is never touched.
+    `is_test_merchant_ids` is create_order's write-time primary-key answer (M-05)."""
+    from services import test_traffic
+
+    md = order_data.get("metadata")
+    if isinstance(md, dict):
+        test_traffic.strip_caller_markers(md)
+    reasons = test_traffic.classify_test_traffic(
+        merchant_ids=[order_data.get("merchant_id")],
+        server_metadata=md if isinstance(md, dict) else None,
+        is_test_merchant_ids=is_test_merchant_ids,
+    )
+    if reasons and test_traffic.stamp_enabled():
+        order_data["metadata"] = test_traffic.stamp(md if isinstance(md, dict) else None, reasons)
+
+
 async def create_order(order_data: Dict[str, Any]) -> str:
     """创建新订单"""
     order_id = f"ORD_{secrets.token_hex(8).upper()}"
@@ -168,12 +400,34 @@ async def create_order(order_data: Dict[str, Any]) -> str:
     order_data["status"] = "pending"
     order_data["payment_status"] = "unpaid"
     order_data["is_deleted"] = False  # Explicitly set for PostgreSQL
-    
+    # M-05: the merchant's is_test, read by primary key now, never from a cache that may be stale
+    # (None, with no read, unless both the stamp and the is_test filter flags are on; never raises;
+    # a failure or timeout is "not test").
+    from services.test_traffic import read_is_test_merchant_ids
+
+    is_test_ids = await read_is_test_merchant_ids([order_data.get("merchant_id")])
+    _stamp_test_traffic(order_data, is_test_ids)
+
+    # One order per quote, per agent: claim the quote BEFORE the order is written. See
+    # `order_quote_claims` above. With the claim held, a primary-key refusal of the insert means
+    # the quote's order is already there (written by an earlier attempt of this create whose
+    # answer was lost, or by a concurrent create that finished the same claim).
+    quote_claim_held = False
+    claim_key = _quote_claim_key(order_data)
+    if claim_key is not None:
+        claimed_order_id = await _claim_quote_for_order(claim_key, order_id)
+        if claimed_order_id is not None:
+            quote_claim_held = True
+            order_id = claimed_order_id
+            order_data["order_id"] = order_id
+
     query = orders.insert().values(**order_data)
     try:
         await database.execute(query)
         return order_id
     except Exception as e:
+        if quote_claim_held and _is_unique_violation(e):
+            raise OrderQuoteAlreadyClaimed(order_id) from e
         # Auto-migrate missing columns on production DBs, then retry once
         err = str(e)
         try:
@@ -268,6 +522,8 @@ async def create_order(order_data: Dict[str, Any]) -> str:
             await database.execute(query)
             return order_id
         except Exception as mig_err:
+            if quote_claim_held and _is_unique_violation(mig_err):
+                raise OrderQuoteAlreadyClaimed(order_id) from mig_err
             # Surface original error if migration fails
             raise mig_err
 
@@ -302,10 +558,12 @@ async def get_order(order_id: str) -> Optional[Dict[str, Any]]:
 async def find_replayable_order_for_create(
     *,
     merchant_id: str,
+    agent_id: Optional[str],
     idempotency_key: Optional[str] = None,
     quote_id: Optional[str] = None,
     agent_session_id: Optional[str] = None,
     preferred_psp: Optional[str] = None,
+    intent_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Find the most recent order that is safe to replay for order-create recovery.
@@ -314,10 +572,37 @@ async def find_replayable_order_for_create(
     1. metadata.idempotency_key
     2. metadata.pricing_quote.quote_id
     3. agent_session_id
+
+    Every lookup is scoped to the calling agent (`orders.agent_id`). Keys are chosen by the caller,
+    and every agent reaches the same merchants, so a key another agent used must never hand this
+    caller that agent's order: it simply does not match, and the caller gets a fresh create. With no
+    agent there is nothing to scope by, so nothing replays. `intent_id` (a checkout token's session)
+    narrows it further to the orders created under that token.
+
+    The QUOTE lookup alone matches "the calling agent" as the caller it acts as (`caller_identity`),
+    the rule quote ownership and the quote claim use: an internal trusted key finds an order ANY
+    internal trusted key made for that quote, because they are one caller for a quote (the
+    service's own credential, across a key rotation), and the claim already makes that order the
+    quote's only one. The idempotency-key and session lookups match the raw agent id, as orders
+    are owned: an internal key replays only its own orders by key or session. Every other agent
+    matches its own id exactly in all three, as before.
     """
     merchant_id = str(merchant_id or "").strip()
     if not merchant_id:
         return None
+    agent_id = str(agent_id or "").strip()
+    if not agent_id:
+        return None
+    intent_id = str(intent_id or "").strip() or None
+    intent_clause = "\n                  AND metadata ->> 'intent_id' = :intent_id" if intent_id else ""
+    # An exact match, or for the shared internal identity a match on its literal prefix (substr,
+    # not LIKE: the prefix contains `_`, which LIKE reads as "any character").
+    exact_values: Dict[str, Any] = {"agent_id": agent_id}
+    exact_clause = "agent_id = :agent_id"
+    quote_values, quote_clause = exact_values, exact_clause
+    if is_internal_trusted_identity(caller_identity(agent_id)):
+        quote_values = {"agent_id": INTERNAL_TRUSTED_AGENT_PREFIX, "agent_prefix_len": len(INTERNAL_TRUSTED_AGENT_PREFIX)}
+        quote_clause = "substr(agent_id, 1, :agent_prefix_len) = :agent_id"
 
     def _normalize_preferred_psp(value: Optional[str]) -> Optional[str]:
         normalized = str(value or "").strip().lower()
@@ -342,59 +627,65 @@ async def find_replayable_order_for_create(
     if idempotency_key:
         candidate_queries.append(
             (
-                """
+                f"""
                 SELECT *
                 FROM orders
                 WHERE merchant_id = :merchant_id
+                  AND {exact_clause}
                   AND COALESCE(is_deleted, FALSE) = FALSE
-                  AND metadata ->> 'idempotency_key' = :match_value
+                  AND metadata ->> 'idempotency_key' = :match_value{intent_clause}
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
                 str(idempotency_key).strip(),
                 "idempotency_key",
+                exact_values,
             )
         )
     if quote_id:
         candidate_queries.append(
             (
-                """
+                f"""
                 SELECT *
                 FROM orders
                 WHERE merchant_id = :merchant_id
+                  AND {quote_clause}
                   AND COALESCE(is_deleted, FALSE) = FALSE
-                  AND metadata -> 'pricing_quote' ->> 'quote_id' = :match_value
+                  AND metadata -> 'pricing_quote' ->> 'quote_id' = :match_value{intent_clause}
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
                 str(quote_id).strip(),
                 "quote_id",
+                quote_values,
             )
         )
     if agent_session_id:
         candidate_queries.append(
             (
-                """
+                f"""
                 SELECT *
                 FROM orders
                 WHERE merchant_id = :merchant_id
+                  AND {exact_clause}
                   AND COALESCE(is_deleted, FALSE) = FALSE
-                  AND agent_session_id = :match_value
+                  AND agent_session_id = :match_value{intent_clause}
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
                 str(agent_session_id).strip(),
                 "agent_session_id",
+                exact_values,
             )
         )
 
-    for query, match_value, replay_scope in candidate_queries:
+    for query, match_value, replay_scope, agent_values in candidate_queries:
         if not match_value:
             continue
-        row = await database.fetch_one(
-            query,
-            {"merchant_id": merchant_id, "match_value": match_value},
-        )
+        values = {"merchant_id": merchant_id, **agent_values, "match_value": match_value}
+        if intent_id:
+            values["intent_id"] = intent_id
+        row = await database.fetch_one(query, values)
         if row:
             row_dict = dict(row)
             if replay_scope != "idempotency_key" and not _replay_matches_preferred_psp(
@@ -623,6 +914,49 @@ async def update_payment_info(
     result = await database.execute(query)
     # Handle None result from PostgreSQL
     return result is not None and result > 0
+
+
+async def update_payment_info_unless_cancelled(
+    order_id: str,
+    payment_intent_id: str,
+    client_secret: str,
+    payment_status: str = "processing",
+    psp_used: Optional[str] = None,
+) -> bool:
+    """`update_payment_info`, as ONE conditional UPDATE that refuses a cancelled order (FIX_PLAN C-11,
+    CHECKOUT_CANCEL_UPSTREAM_ENABLED; routes/agent_payment_sdk.py create_payment).
+
+    True when THIS call wrote the payment surface. False when the order is cancelled (or gone): nothing is written,
+    so a cancel that committed while the PSP object was being created is never overwritten with a live reference
+    and "processing". RETURNING, not the rowcount (unreliable under the `databases` driver), reports the outcome;
+    the cancel side (services/checkout_cancel_upstream.py) is the same kind of conditional UPDATE, so the two
+    serialise on the row.
+    """
+    safe_secret = client_secret
+    try:
+        if client_secret and len(str(client_secret)) > 480:
+            await _ensure_client_secret_storage_allows_long_values()
+            safe_secret = str(client_secret)
+    except Exception:
+        safe_secret = client_secret
+
+    update_values = {
+        "payment_intent_id": payment_intent_id,
+        "client_secret": safe_secret,
+        "payment_status": payment_status,
+        "updated_at": datetime.now(),
+    }
+    if psp_used:
+        update_values["psp_used"] = psp_used
+
+    query = (
+        orders.update()
+        .where(orders.c.order_id == order_id)
+        .where(func.lower(func.coalesce(orders.c.status, "")) != "cancelled")
+        .values(**update_values)
+        .returning(orders.c.order_id)
+    )
+    return await database.fetch_one(query) is not None
 
 
 async def mark_order_paid(order_id: str) -> bool:

@@ -57,6 +57,13 @@
 # `WEB_BOT_AUTH=off` removes both. UNSET KEEPS what the jobs have now, like the gate: --set-env-vars
 # and --set-secrets replace everything, so a flag set by hand would be wiped by the next re-run.
 #
+# SCOPE (`--only`): each job KEEPS the `--only <domain>` list its current definition carries -- a
+# plain re-run, --enable and --disable alike. On 2026-10-08 an --enable silently replaced a mirror
+# job limited to `--only judydoll.com` with the full 42-store pass; this is the fix. To change it:
+# `MIRROR_ONLY=a.com,b.com` / `ENRICHMENT_ONLY=...` sets the list, `=all` removes it (every store
+# on the lane's list). The wrapper refuses a domain not on its lane's list at run time (exit 2).
+# A job whose current args cannot be read refuses, writing nothing.
+#
 # --max-retries 0: a failed execution is not re-run automatically. A re-run re-crawls every store
 # (another burst on the crawl address); the next day's run is soon enough, or a human decides.
 #
@@ -88,6 +95,10 @@
 #   * tierb-cart-link-eligibility      03:30, 1800 s, retries 0 -> 03:30-04:00.
 #   * external-referral-refresh        LIVE prod only (no script in this repo): 05:15, 3600 s,
 #                                      retries 0 -> 05:15-06:15.
+#   * relgraph-sync                    LIVE prod Cloud Scheduler relgraph-sync-cron `37 10 * * *`. Its
+#                                      build/recall SQL takes pivota-pg to 0.5-0.6 CPU; 10:30-11:20 is
+#                                      reserved for it daily (2026-10-14), and its review phase runs on
+#                                      to ~12:10. A mirror pass started at 10:13 ran straight into it.
 # The every-5 / every-10 minute lanes (store-audit probes, retailer-ingest-drain) and the hourly
 # merchant-purchasability-sweep (:07-:27) cannot be avoided by a run longer than 40 minutes, only
 # not coincided with: both start minutes are off the multiples of 5 and off :07. The two jobs here
@@ -109,14 +120,15 @@
 #     wrapper already isolates a store's crash, commits each 250-product page as it ends, stores a
 #     cursor per store, and prints its partial report on the timeout's SIGTERM.
 #     Daily against a 72 h proof: two missed days of margin.
-#   mirror      10:13 daily. Budget 10800 s, task timeout 15000 s -> worst case over by 14:23.
+#   mirror      13:13 daily (was 10:13 until 2026-10-14: a full 42-store pass is ~2 h, which put
+#     it inside relgraph's window). Budget 10800 s, task timeout 15000 s -> worst case over by 17:23.
 #     MEASURED (prod census, read-only, 2026-09-30, the backfill's own eligibility SQL): 2,092
 #     candidate seeds over the 42 Tier B domains (34 with any; fentybeauty.com 724, paulmitchell.com
 #     243, mixsoon.us 197, tonymoly.us 185, then <= 73 each; 0 hold a proof today). One .js per
 #     candidate at 3.0 s per store (stores are walked one at a time) is 6,276 s, plus ~125 writer
 #     calls (25 candidates a page) x the 3 s inter-call gap = ~6,650 s. THE SHARED 2 req/s DOES NOT LENGTHEN IT: this lane
 #     sends 0.33 req/s, under even the pacer's fail-open local rate (a quarter of 2 = 0.5 req/s), and
-#     between 10:13 and 14:23 only the hourly purchasability sweep (1.5 s pacing, 0.67 req/s) shares
+#     between 13:13 and 17:23 only the hourly purchasability sweep (1.5 s pacing, 0.67 req/s) shares
 #     the edge budget: 1.0 req/s of 2. The 10,800 s budget is 1.62x the measured need, which also
 #     absorbs an average edge wait of up to ~2 s per request. If the budget cuts the pass (exit 4),
 #     the cut store resumes from its stored cursor, stalest stores first; exit 4 on consecutive days
@@ -152,11 +164,24 @@ case "${WEB_BOT_AUTH:-}" in
   ""|on|off) ;;
   *) echo "WEB_BOT_AUTH must be on, off or unset (got '$WEB_BOT_AUTH')" >&2; exit 2 ;;
 esac
+# The WHOLE value is matched, anchored, before anything splits it: `read` keeps only a value's first
+# line, so validating per piece after a split let `$'\njudydoll.com'` through as an empty scope (=
+# every store) while the log printed judydoll.com. A newline or any whitespace now fails here.
+DOMAIN_PART='[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+'
+SCOPE_RE="^${DOMAIN_PART}(,${DOMAIN_PART})*\$"
+for scope_var in MIRROR_ONLY ENRICHMENT_ONLY; do
+  scope_val="${!scope_var:-}"
+  case "$scope_val" in
+    ""|all) ;;
+    *) [[ "$scope_val" =~ $SCOPE_RE ]] \
+         || { echo "$scope_var must be 'all' or comma-separated lowercase domains, no spaces (got '$scope_val')" >&2; exit 2; } ;;
+  esac
+done
 
 GCLOUD="${GCLOUD:-gcloud}"; REGION=us-west1; SHARED=pivota-shared
 SUBNET=pivota-crawl
 MIRROR_JOB=reap-cart-proof-mirror
-MIRROR_SCHEDULE="13 10 * * *"
+MIRROR_SCHEDULE="13 13 * * *"
 MIRROR_BUDGET_SECONDS=10800
 MIRROR_TASK_TIMEOUT=15000s
 ENRICHMENT_JOB=reap-cart-proof-enrichment
@@ -202,6 +227,30 @@ try:
     env = json.load(sys.stdin)["spec"]["template"]["spec"]["template"]["spec"]["containers"][0].get("env") or []
     values = [e.get("value") for e in env if e.get("name") == "CRAWL_WEB_BOT_AUTH_ENABLED"]
     print("true" if values and str(values[0]).strip().lower() in ("1", "true", "yes", "on") else "false")
+except Exception:
+    print("unknown")
+'
+}
+job_only(){ # job -> absent | unknown | none | <comma-separated --only domains> (from the job's current args)
+  local json
+  json=$("$GCLOUD" run jobs describe "$1" --region "$REGION" --format=json 2>/dev/null) || { echo absent; return 0; }
+  printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    args = json.load(sys.stdin)["spec"]["template"]["spec"]["template"]["spec"]["containers"][0].get("args") or []
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise ValueError
+    only = []
+    for i, a in enumerate(args):
+        if a == "--only":
+            only.append(args[i + 1])
+        elif a.startswith("--only="):
+            only.append(a[len("--only="):])
+    import re
+    part = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+    if any(not re.fullmatch(part, d, re.IGNORECASE) for d in only):
+        raise ValueError
+    print(",".join(only) if only else "none")
 except Exception:
     print("unknown")
 '
@@ -284,12 +333,47 @@ sys.exit(0 if ok else 1)
 ' || { echo "REFUSING: $SA has no roles/secretmanager.secretAccessor on WEB_BOT_AUTH_PRIVATE_KEY (docs/runbooks/crawl_identity.md step 3). Nothing was changed." >&2; exit 1; }
 fi
 echo "== web bot auth: signed=$SIGNED (WEB_BOT_AUTH=${WEB_BOT_AUTH:-unset, kept})"
+scope_for(){ # job requested-value var current -> "" (every store) | comma list; fails on an unreadable scope
+  local job="$1" requested="$2" current="$4"
+  case "$requested" in
+    all) echo ""; return 0 ;;
+    ?*) echo "$requested"; return 0 ;;
+  esac
+  case "$current" in
+    unknown) echo "REFUSING: could not read $job's current --only args. Nothing was changed. Set ${3}=all or a domain list." >&2; return 1 ;;
+    absent|none) echo "" ;;
+    *) echo "$current" ;;
+  esac
+}
+# Each job's current scope is read ONCE, and that one read is what is kept.
+ENRICHMENT_CURRENT=$(job_only "$ENRICHMENT_JOB")
+MIRROR_CURRENT=$(job_only "$MIRROR_JOB")
+ENRICHMENT_SCOPE=$(scope_for "$ENRICHMENT_JOB" "${ENRICHMENT_ONLY:-}" ENRICHMENT_ONLY "$ENRICHMENT_CURRENT") || exit 1
+MIRROR_SCOPE=$(scope_for "$MIRROR_JOB" "${MIRROR_ONLY:-}" MIRROR_ONLY "$MIRROR_CURRENT") || exit 1
+# A failed `describe` reads as "absent" (no scope). If that job EXISTS, the read failed rather than
+# the job being missing, and writing the full pass would silently widen it. Checked for BOTH jobs
+# before either is written, against the scope read itself (not a second read).
+# Existence is recorded HERE, once per job, and mkproofjob takes create/update from this record, so a
+# job that read as missing is CREATED (which fails loudly if it exists) and never silently updated
+# with a scope that was not read.
+ENRICHMENT_VERB=create; have "$GCLOUD" run jobs describe "$ENRICHMENT_JOB" --region "$REGION" && ENRICHMENT_VERB=update
+MIRROR_VERB=create; have "$GCLOUD" run jobs describe "$MIRROR_JOB" --region "$REGION" && MIRROR_VERB=update
+for pair in "$ENRICHMENT_JOB:${ENRICHMENT_ONLY:-}:ENRICHMENT_ONLY:$ENRICHMENT_VERB:$ENRICHMENT_CURRENT" \
+            "$MIRROR_JOB:${MIRROR_ONLY:-}:MIRROR_ONLY:$MIRROR_VERB:$MIRROR_CURRENT"; do
+  IFS=: read -r pjob preq pvar pverb pcur <<< "$pair"
+  if [ -z "$preq" ] && [ "$pcur" = absent ] && [ "$pverb" = update ]; then
+    echo "REFUSING: $pjob read as missing, then exists. Its --only scope was not read. Nothing was changed. Re-run, or set $pvar." >&2
+    exit 1
+  fi
+done
+echo "== scope: $ENRICHMENT_JOB only=${ENRICHMENT_SCOPE:-all stores} (ENRICHMENT_ONLY=${ENRICHMENT_ONLY:-unset, kept})"
+echo "== scope: $MIRROR_JOB only=${MIRROR_SCOPE:-all stores} (MIRROR_ONLY=${MIRROR_ONLY:-unset, kept})"
 if [ "$REQUEST" = disable ]; then
   echo "!!!!!!!! DISARMING $ENRICHMENT_JOB AND $MIRROR_JOB: triggers paused, REAP_CART_PROOF_APPLY=false !!!!!!!!"
 fi
 
-mkproofjob(){ # job lane budget-seconds task-timeout
-  local job="$1" lane="$2" budget="$3" timeout="$4"
+mkproofjob(){ # job lane budget-seconds task-timeout scope create|update
+  local job="$1" lane="$2" budget="$3" timeout="$4" scope="$5" verb="$6"
   # PIVOTA_ENV is required (a Job inherits nothing; see scripts/ops/run_oneoff_job.sh).
   local env_vars="PIVOTA_ENV=$PIVOTA_ENV,PIVOTA_SERVICE_NAME=$job,PIVOTA_COMMIT_SHA=$BACKEND_TAG"
   env_vars="$env_vars,DB_POOL_MIN_SIZE=1,DB_POOL_MAX_SIZE=2"
@@ -301,8 +385,12 @@ mkproofjob(){ # job lane budget-seconds task-timeout
     env_vars="$env_vars,CRAWL_WEB_BOT_AUTH_ENABLED=true"
     secrets="$secrets,WEB_BOT_AUTH_PRIVATE_KEY=WEB_BOT_AUTH_PRIVATE_KEY:latest"
   fi
-  echo "== job: $job (lane $lane, subnet $SUBNET, apply $ENABLED)"
-  local verb=create; have "$GCLOUD" run jobs describe "$job" --region "$REGION" && verb=update
+  local args="-m,jobs.reap_cart_proof_refresh,$lane,--on-crawl-egress,--budget-seconds,$budget"
+  if [ -n "$scope" ]; then
+    local d; IFS=, read -r -a scope_domains <<< "$scope"
+    for d in "${scope_domains[@]}"; do args="$args,--only,$d"; done
+  fi
+  echo "== job: $job (lane $lane, subnet $SUBNET, apply $ENABLED, only ${scope:-all stores})"
   # --args= in the EQUALS form: the value starts with a dash, and `--args "-m,..."` is parsed by
   # gcloud as a second flag ("argument --args: expected one argument") — #2367.
   "$GCLOUD" run jobs "$verb" "$job" --region "$REGION" --image "$BACKEND_IMAGE" --service-account "$SA" \
@@ -311,7 +399,7 @@ mkproofjob(){ # job lane budget-seconds task-timeout
     --labels "env=$ENV,managed-by=infra-gcp,lane=reap-cart-proof" \
     --set-secrets "$secrets" \
     --set-env-vars "$env_vars" \
-    --command python --args="-m,jobs.reap_cart_proof_refresh,$lane,--on-crawl-egress,--budget-seconds,$budget" \
+    --command python --args="$args" \
     --quiet
 }
 
@@ -348,8 +436,8 @@ if [ "$ENABLED" = false ]; then
     if [ "$(trigger_state "$job")" != absent ]; then settrigger "$job"; fi
   done
 fi
-mkproofjob "$ENRICHMENT_JOB" enrichment "$ENRICHMENT_BUDGET_SECONDS" "$ENRICHMENT_TASK_TIMEOUT"
-mkproofjob "$MIRROR_JOB" mirror "$MIRROR_BUDGET_SECONDS" "$MIRROR_TASK_TIMEOUT"
+mkproofjob "$ENRICHMENT_JOB" enrichment "$ENRICHMENT_BUDGET_SECONDS" "$ENRICHMENT_TASK_TIMEOUT" "$ENRICHMENT_SCOPE" "$ENRICHMENT_VERB"
+mkproofjob "$MIRROR_JOB" mirror "$MIRROR_BUDGET_SECONDS" "$MIRROR_TASK_TIMEOUT" "$MIRROR_SCOPE" "$MIRROR_VERB"
 mktrigger "$ENRICHMENT_JOB" "$ENRICHMENT_SCHEDULE"
 mktrigger "$MIRROR_JOB" "$MIRROR_SCHEDULE"
 # A trigger CREATED above starts ENABLED: set both explicitly, last.
@@ -357,7 +445,7 @@ settrigger "$ENRICHMENT_JOB"
 settrigger "$MIRROR_JOB"
 
 if [ "$ENABLED" = true ]; then
-  echo "ARMED: $ENRICHMENT_JOB daily at 06:41 UTC and $MIRROR_JOB daily at 10:13 UTC, writing."
+  echo "ARMED: $ENRICHMENT_JOB daily at 06:41 UTC and $MIRROR_JOB daily at 13:13 UTC, writing."
 else
   echo "DARK: both triggers are paused and REAP_CART_PROOF_APPLY=false on both jobs (a hand"
   echo "execution is a DRY RUN: it fetches, writes nothing). Arm with --enable."

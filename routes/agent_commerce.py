@@ -201,6 +201,12 @@ def _build_payment_action_from_order(order: Dict[str, Any]) -> Dict[str, Any]:
 def _ensure_order_access(order: Optional[Dict[str, Any]], context: AgentContext) -> Dict[str, Any]:
     if not order:
         raise HTTPException(status_code=404, detail="Checkout not found")
+    # ONLY THE AGENT THAT CREATED THE CHECKOUT. Merchant access alone let any key with an unrestricted
+    # merchant scope read, pay for, return or refund another agent's checkout by id. Not found, so the id
+    # is not confirmed to a caller that does not own it.
+    owner = str(order.get("agent_id") or "").strip()
+    if not owner or owner != str(getattr(context, "agent_id", "") or "").strip():
+        raise HTTPException(status_code=404, detail="Checkout not found")
     merchant_id = str(order.get("merchant_id") or "").strip()
     if not merchant_id or not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
@@ -216,6 +222,18 @@ async def create_commerce_checkout(
 ):
     if not context.can_access_merchant(body.merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
+    # ADR-033 P4: no checkout for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). Before any readiness or catalog read.
+    # Nothing is read with SELLER_EXCLUSION off.
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        await _sx.require_seller_not_excluded(
+            merchant_id=body.merchant_id, surface="agent_commerce_checkouts",
+            brands=_sx.connected_item_brands(body.merchant_id, body.items),
+        )
+    except _sx.SellerRefused as exc:
+        raise _sx.http_exception(exc) from None
 
     readiness = await _ensure_execute_ready(body.merchant_id)
     store = await get_primary_store(body.merchant_id) or {}
@@ -415,6 +433,10 @@ async def create_checkout_refund(
     context: AgentContext = Depends(get_agent_context),
 ):
     order = _ensure_order_access(await get_order(checkout_id), context)
+    # D-03 (2026-11-08): the merchant makes refunds; an agent's call never executes one.
+    from services.agent_refund_policy import refuse_agent_refund_execution
+
+    refuse_agent_refund_execution()
     response = await process_refund_route(
         order_id=checkout_id,
         refund_request=RefundRequest(

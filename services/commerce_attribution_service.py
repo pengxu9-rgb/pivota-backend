@@ -23,6 +23,7 @@ from observability.reliability_metrics import (
 from services.commerce_interaction_service import record_commerce_event_best_effort
 from services.commerce_ledger_provenance import ledger_provenance
 from services.commerce_order_ref import pivota_order_ref
+from services import payment_method_names, test_traffic
 from services.gmv_aggregation_service import recompute_days_for_edges
 from services.canonical_commerce_service import (
     make_canonical_product_id,
@@ -73,7 +74,7 @@ def new_click_id() -> str:
 _CLICK_COLUMN_MAX = {
     "click_id": 64, "merchant_id": 50, "surface": 64, "commerce_surface": 64,
     "canonical_product_id": 64, "canonical_variant_id": 64, "source_channel": 128,
-    "agent_id": 64, "dest_domain": 256,
+    "agent_id": 64, "dest_domain": 256, "discount_code": 255,
 }
 
 #: What traffic taxonomy writes when it has no agent. Stored as NULL here: the funnel reads
@@ -101,6 +102,9 @@ class IssuedClick:
     #: The link that carries this click, as handed to the caller. NOT stored: a lane that mints
     #: before it decides what to serve uses it to record only the clicks it actually served.
     link: Optional[str] = None
+    #: ADR-027: the deal-lane code this link may carry. `/r` appends it only if its click-time
+    #: re-check passes, and records whether it did (discount_carried). Never a buyer-typed code.
+    discount_code: Optional[str] = None
 
 
 def _fits(column: str, value: Any) -> Optional[str]:
@@ -124,6 +128,16 @@ def _insert_ignoring_existing_click(rows: List[Dict[str, Any]]):
     return stmt.on_conflict_do_nothing(index_elements=["click_id"])
 
 
+def _issued_context(click: IssuedClick) -> Optional[Dict[str, Any]]:
+    """The click's context, stamped when it is test traffic (O-07; services.test_traffic).
+    Unchanged for a real click or with TEST_TRAFFIC_STAMP_ENABLED off; the stamp keys of a
+    caller-built context are dropped either way."""
+    context = dict(click.context) if click.context else None
+    test_traffic.strip_caller_markers(context)
+    reasons = test_traffic.classify_test_traffic(merchant_ids=[click.merchant_id])
+    return test_traffic.stamp(context, reasons)
+
+
 def _issued_row(click: IssuedClick, now: datetime) -> Optional[Dict[str, Any]]:
     click_id = _fits("click_id", click.click_id)
     if click_id is None:
@@ -140,7 +154,8 @@ def _issued_row(click: IssuedClick, now: datetime) -> Optional[Dict[str, Any]]:
         "agent_id": _issued_agent_id(click.agent_id),
         "destination_url": str(click.destination_url or "").strip() or None,
         "dest_domain": _fits("dest_domain", click.dest_domain),
-        "context": dict(click.context) if click.context else None,
+        "context": _issued_context(click),
+        "discount_code": _fits("discount_code", click.discount_code),
         "impression_count": 0,
         "click_count": 0,
         "issued_at": now,
@@ -477,6 +492,14 @@ async def record_surface_event(
     fill["user_agent"] = common_values["user_agent"]
     fill["ip"] = common_values["ip"]
     fill["updated_at"] = now
+    # ADR-027 D7: `/r` says whether it appended the deal-lane code on THIS click. Once any click
+    # carried it, the row stays TRUE (an order may carry the code); FALSE only fills a gap.
+    if event_type == "click" and isinstance(token_payload.get("discount_carried"), bool):
+        fill["discount_carried"] = (
+            True
+            if token_payload["discount_carried"]
+            else func.coalesce(surface_click_events.c.discount_carried, False)
+        )
     await database.execute(
         surface_click_events.update().where(surface_click_events.c.click_id == click_id).values(**fill)
     )
@@ -609,6 +632,8 @@ async def upsert_order_attribution_edge(
     # metadata so a caller can't tag its own edge out of GMV billing.
     payload.pop("inferred", None)
     payload.pop("inferred_via", None)
+    # Same reason for the O-07 test-traffic stamp: the money reads exclude a stamped edge.
+    test_traffic.strip_caller_markers(payload)
     inferred = False
     if not has_attribution_signal(payload):
         # Fallback (#1481): before dropping a token-less order, try to recover the
@@ -675,6 +700,17 @@ async def upsert_order_attribution_edge(
         },
         "updated_at": now,
     }
+    # M-05: the merchant's is_test, read by primary key now (None, with no read, unless both flags
+    # are on; a failure or timeout is "not test").
+    is_test_ids = await test_traffic.read_is_test_merchant_ids([merchant_id])
+    # O-07: stamp a test order's edge (services.test_traffic) so GMV, statements and outcomes skip
+    # it. Off (TEST_TRAFFIC_STAMP_ENABLED unset) or a real order: the metadata is unchanged.
+    test_traffic.stamp(
+        values["metadata"],
+        test_traffic.classify_test_traffic(
+            merchant_ids=[merchant_id], server_metadata=payload, is_test_merchant_ids=is_test_ids
+        ),
+    )
     interaction_event = await record_commerce_event_best_effort(
         event_type="order.created",
         metadata={
@@ -1406,8 +1442,17 @@ async def close_external_order_conversion(
     converting_shop_domain: Optional[str] = None,
     is_self_report: bool = False,
     trusted_partner_provenance: Optional[Mapping[str, Any]] = None,
+    payment_methods: Optional[Sequence[str]] = None,
+    payment_gateways: Optional[Sequence[str]] = None,
+    shopify_receipt_source: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Materialize a `converted` external attribution edge from an orders/paid webhook.
+
+    ``payment_methods`` / ``payment_gateways``: what the shopper paid with, as the store's order
+    says, from `services.payment_method_names` (the caller reads it off the order it holds).
+    Re-checked here (`payment_method_names.clean`) and written to ``metadata.payment_methods`` /
+    ``metadata.payment_gateways`` only when non-empty: names from a fixed list and short machine
+    gateway ids, never card or payer data. First close wins, like the rest of the edge.
 
     - Binds the edge to the original click by looking up ``surface_click_events``
       (merchant-scoped) so the conversion carries the product/surface it came from.
@@ -1522,10 +1567,13 @@ async def close_external_order_conversion(
 
     # The edge's conversion SUBJECT (merchant_id on the edge) is the SELLER
     # (seller_ref) when the click is seller-keyed, else the converting store's own
-    # tenant merchant (== today's behavior). SELF seeds have
+    # tenant merchant (== today's behavior). An ANCHORED self seed has
     # seller_ref==anchor==converting merchant, so the subject — and therefore the
     # (merchant_id, external_order_id) idempotency key + the deterministic edge
-    # keys — is UNCHANGED. CROSS seeds re-subject to seller_ref; a replay under the
+    # keys — is UNCHANGED. A self seed from a drain-verified brand storefront has
+    # NO anchor: its seller_ref is the brand's observed seller (merch_obs_), and it
+    # re-subjects exactly like a CROSS seed. Re-subjecting keys on seller_ref, not
+    # on seed_kind. CROSS seeds re-subject to seller_ref; a replay under the
     # same seller stays idempotent because click_id → seller_ref is stable, so the
     # subject is stable across redeliveries. A DIFFERENT converting store replaying
     # the same (seller, order) collides on the same guard (still one edge).
@@ -1557,6 +1605,11 @@ async def close_external_order_conversion(
             for k in ("id", "name", "order_number", "financial_status")
             if note_attrs_or_payload.get(k) is not None
         }
+    paid_with, paid_gateways = payment_method_names.clean(payment_methods, payment_gateways)
+    if paid_with:
+        metadata["payment_methods"] = paid_with
+    if paid_gateways:
+        metadata["payment_gateways"] = paid_gateways
     # This is a separate INTERNAL argument: Shopify note attributes are merchant/buyer supplied
     # and must never be able to assert partner provenance by choosing JSON keys.
     if trusted_partner_provenance:
@@ -1684,6 +1737,21 @@ async def close_external_order_conversion(
             # else: click_matched is False → T2-3 already excludes this edge; we do NOT
             #       double-guard with seller_mismatch, only stamp the converting domain.
 
+    if (shopify_receipt_source and not is_self_report and trusted_partner_provenance is None
+            and click_matched and click_seller_ref == merchant_id and converting_host):
+        from services.purchase_item_evidence import project
+
+        item = project(
+            source=shopify_receipt_source, merchant_id=merchant_id, shop=converting_host,
+            click=click_row, order=note_attrs_or_payload, external_id=external_order_id,
+            gross=gross_amount_cents, currency=currency,
+        )
+        if item:
+            metadata["shopify_paid_item_v1"] = item
+
+    # M-05: both merchants' is_test, read by primary key now (None, with no read, unless both flags
+    # are on; a failure or timeout is "not test").
+    is_test_ids = await test_traffic.read_is_test_merchant_ids([subject_merchant_id, merchant_id])
     values = {
         "edge_id": edge_id,
         # ADR-009 D3: the edge SUBJECT is the seller (seller_ref) when seller-keyed,
@@ -1713,7 +1781,18 @@ async def close_external_order_conversion(
             int(gross_amount_cents) if gross_amount_cents is not None else None
         ),
         "currency": currency,
-        "metadata": json.dumps(metadata),
+        "metadata": json.dumps(
+            # O-07: a rig merchant's conversion, or a Shopify test order (`test: true` on the
+            # Shopify-signed payload — never read from a self-report), is stamped test traffic.
+            test_traffic.stamp(
+                metadata,
+                test_traffic.classify_test_traffic(
+                    merchant_ids=[subject_merchant_id, merchant_id],
+                    shopify_order=None if is_self_report else note_attrs_or_payload,
+                    is_test_merchant_ids=is_test_ids,
+                ),
+            )
+        ),
         "now": now,
     }
 

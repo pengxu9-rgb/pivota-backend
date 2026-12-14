@@ -7,8 +7,9 @@ content-key catalogue endpoints below, whose offers come from
 ``catalog_offers``.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Literal, Optional, Tuple
 import asyncio
+import copy
 import csv
 import io
 import json
@@ -16,34 +17,46 @@ import hashlib
 import logging
 import time
 import math
+import os
 import re
+import unicodedata
 from urllib.parse import urlparse
 from urllib.parse import parse_qsl, urlencode, urlunparse
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi.security import HTTPAuthorizationCredentials
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import uuid
 
 from db._ddl_guard import apply_ddl_statements
 from db.schema_guard import guarded_statements, is_lock_timeout
+import db.database as _db_core
 from db.database import database
 from db.products import products_cache
 from db.product_enrichment import get_enrichment, upsert_enrichment
 from models.standard_product import StandardProduct
-from utils.auth import get_current_employee, require_employee_permissions
+from utils import gateway_oidc_auth
+from utils.auth import EMPLOYEE_STAFF_ROLES, get_current_employee, optional_security, require_employee_permissions
 
+from services import crawl_global_pacer
 from services import external_seed_destination_liveness as destination_liveness
+from services import market_registry
 from services import seed_served_url
 from services.external_offers_service import (
+    IMAGE_URLS_SCOPE_DECLARED,
     ExternalOfferUnavailable,
+    _normalize_url as _normalize_offer_url,
     resolve_external_offer,
     seed_variants_from_evidence,
 )
+from services.outbound_warm_handoff import extract_product_handle
 from services.outbound_links_service import (
     DEFAULT_DISCLOSURE_TEXT,
     DEFAULT_UTM_TEMPLATE,
     _is_domain_allowed,
+    allowlist_market_refusal,
     apply_utm,
     make_redirect_token,
     request_market_observed,
@@ -63,6 +76,7 @@ from services.external_seed_audit import (
     summarize_audit_results,
 )
 from services.external_referral_readiness import (
+    EXTERNAL_REFERRAL_STALE_DAYS,
     fetch_merchant_referral_inventory,
     filter_referral_inventory_rows,
     get_merchant_referral_domains,
@@ -76,8 +90,10 @@ from services.pci_kb_scope_review import (
     filter_queue_items,
     summarize_filtered_queue,
 )
-from db.reviews_center import product_reviews
+from db.reviews_center import employee_audit_logs, product_reviews
+from services.region_pricing import foreign_seed_currencies, seed_storable_currencies
 from services.reviews_service import GLOBAL_IMPORT_MERCHANT_ID, build_product_key, build_sku_key
+from services.seed_serving import seed_row_market
 from utils.availability_vocabulary import IN_STOCK, OUT_OF_STOCK, normalize_availability
 
 router = APIRouter(prefix="/employee/products", tags=["employee-products"])
@@ -397,6 +413,10 @@ async def _ensure_external_seeds_table() -> None:
         "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_http_status INTEGER;",
         "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_verdict TEXT;",
         "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_failure_streak INTEGER NOT NULL DEFAULT 0;",
+        # Migration 266 / schema_guard: the retirement gap's clock, read on every observation.
+        "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_corroborated_dead_at TIMESTAMPTZ;",
+        # Migration 279 / schema_guard: the hard-404 run clock, read and written on every observation.
+        "ALTER TABLE external_product_seeds ADD COLUMN IF NOT EXISTS destination_dead_404_since TIMESTAMPTZ;",
     ]):
         deferred |= not await _execute_heal(statement)
     # The CHECK and the two partial indexes travel WITH the columns. Migration 199 and
@@ -672,11 +692,9 @@ async def _execute_seed_data_stmt(query: str, values: Dict[str, Any]) -> None:
     except Exception as exc:
         msg = str(exc)
         seed_data = values.get("seed_data")
-        if (
-            not _SEED_DATA_FORCE_TEXT
-            and isinstance(seed_data, dict)
-            and ("expected str" in msg or "got dict" in msg or "query argument" in msg)
-        ):
+        # NOT gated on the flag: a concurrent call that built its dict payload before another call flipped the
+        # flag fails the same way and must be retried too (two concurrent publishes hit exactly that).
+        if isinstance(seed_data, dict) and ("expected str" in msg or "got dict" in msg or "query argument" in msg):
             _SEED_DATA_FORCE_TEXT = True
             retry_values = dict(values)
             retry_values["seed_data"] = json.dumps(seed_data or {})
@@ -848,6 +866,197 @@ def _distinct_variant_ids(variants: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
+# The EXTENDED shade fold's stamp on a seed variant whose "url" is the listing it was taken from
+# (ingestion.SEED_VARIANT_URL_SOURCE; spelled here so this route imports no ingestion code, as
+# routes/agent_shop_gateway does; a test pins the two). Other writers store a variant "url" too
+# (a ?variant= link on the seed's own page), so a bare url protects nothing.
+_FOLD_URL_SOURCE = "shade_fold_listing"
+
+
+def _is_protected_seed_variant(variant: Dict[str, Any]) -> bool:
+    """A stored variant a WRITER vouched for: the drain's `merchant_issued` provenance, or the shade
+    fold's own listing url. Bare digits are not enough -- the extractor names a read variant by its
+    `sku`, `productID` or `gtin13`, so a page read stores digits too, and freezing those would stop
+    the refresh correcting its own earlier read."""
+    return (
+        variant.get("variant_id_provenance") == "merchant_issued"
+        or variant.get("url_source") == _FOLD_URL_SOURCE
+    )
+
+
+def _writer_stamps(variant: Dict[str, Any]) -> Dict[str, Any]:
+    """The protected variant's stamps a page read cannot reproduce, and nothing else."""
+    out: Dict[str, Any] = {}
+    if variant.get("variant_id_provenance") == "merchant_issued":
+        out["variant_id_provenance"] = "merchant_issued"
+    if variant.get("url_source") == _FOLD_URL_SOURCE and variant.get("url"):
+        out.update(url=variant["url"], url_source=_FOLD_URL_SOURCE)
+    return out
+
+
+def _variant_identity_keys(variant: Dict[str, Any]) -> set:
+    native = _native_refresh_variant_ids(variant)
+    if native:
+        return native
+    raw = variant.get("variant_id") or variant.get("variantId") or variant.get("id")
+    return {str(raw).strip()} if raw not in (None, "") and str(raw).strip() else set()
+
+
+def _incoming_keeps_protected_variants(
+    *, existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
+) -> bool:
+    """True unless replacing `existing` with `incoming` would drop a protected variant.
+
+    A page read names variants by whatever its JSON-LD carries: the merchant SKU code, or the
+    offer `@id` (`/products/<handle>?variant=<id>#offer`). The retailer-ingest drain stores the
+    merchant's own Shopify ids, and the SKUs, offers and gateway PDP are keyed by them. Measured
+    2026-10-13: the nightly refresh replaced such seeds with the page's ids because the page also
+    lists a product-level offer (one id more), and the PDP then matched none of its SKUs and
+    served no price. Each protected variant must reappear in `incoming` under the same id.
+
+    A protected variant with NO id cannot be named by any read, so it does not count: holding the
+    list for it would refuse every replacement forever, and since no read can re-price it the
+    refresh would also call the seed stale every night."""
+    protected = [_variant_identity_keys(v) for v in existing if _is_protected_seed_variant(v)]
+    if not protected:
+        return True
+    incoming_keys = set().union(*(_variant_identity_keys(v) for v in incoming)) if incoming else set()
+    # A nameless variant's empty key set is a subset of any read's: it never holds the list.
+    return all(keys <= incoming_keys for keys in protected)
+
+
+def _adopt_seed_variants(
+    *, existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """`incoming`, with each protected stored variant's stamps carried onto the incoming variant of
+    the same id (a page read never carries them, and dropping them would demote the id). Price,
+    stock and currency always come from the read."""
+    stamps: Dict[str, Dict[str, Any]] = {}
+    for v in existing:
+        if _is_protected_seed_variant(v):
+            for key in _variant_identity_keys(v):
+                stamps[key] = _writer_stamps(v)
+    out: List[Dict[str, Any]] = []
+    for v in incoming:
+        carried = next((stamps[k] for k in _variant_identity_keys(v) if k in stamps), None)
+        out.append({**v, **carried} if carried else v)
+    return out
+
+
+def _stated_variant_currencies(variants: List[Dict[str, Any]]) -> set:
+    return {
+        str(v.get(k)).strip().upper()
+        for v in variants or []
+        if isinstance(v, dict)
+        for k in ("price_currency", "currency")
+        if v.get(k) and str(v.get(k)).strip()
+    }
+
+
+def _foreign_variant_currencies(
+    *, existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]], row_currency: Optional[str]
+) -> List[str]:
+    """The currencies `incoming` (a page read's variants) states that this seed may not adopt.
+
+    A page read's variants carry the currency the PAGE was served in, and a store can geo-serve
+    another market's page to the crawler. Probed 2026-10-13: a US/USD seed that read a CAD-priced
+    page stored CAD variant prices. The offer dual-write refused the offer, but the seed kept them,
+    and the builders price offers from its variants. The rule is region_pricing's
+    `foreign_seed_currencies`: the row's currency holds when it is storable, else the stored
+    variants' currencies do."""
+    return foreign_seed_currencies(
+        _stated_variant_currencies(incoming), row=row_currency, stored=_stated_variant_currencies(existing)
+    )
+
+
+def _foreign_refresh_variant_currencies(
+    *, existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]], row_currency: Optional[str]
+) -> List[str]:
+    """The refresh's stricter form: a scraped read never moves a seed off its ROW currency.
+
+    The refresh refuses a row currency change (`skipped_currency_mismatch`, below), because a misread
+    currency is likelier than a merchant changing one: a KRW row read as "USD" would otherwise be
+    restated as $22,000. Variants follow the row, or the two disagree after the refresh (row CAD,
+    variants USD). So a row with a currency takes only reads in it, and only when it is storable: a
+    CAD row (a create from a geo-served page) takes nothing, or its first refresh would store the
+    CAD variants the create refused. A row with none falls to the shared rule, held to its stored
+    variants. Changing a seed's currency is left to an employee's re-create, which applies the
+    full rule."""
+    row = str(row_currency or "").strip().upper()
+    if not row:
+        return _foreign_variant_currencies(existing=existing, incoming=incoming, row_currency=None)
+    return sorted(_stated_variant_currencies(incoming) - ({row} & seed_storable_currencies()))
+
+
+def _read_heals_stored_currency(*, existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]) -> bool:
+    """True when a read the currency gate admitted should REPLACE stored variants priced in another
+    currency, though it is no richer than them.
+
+    The adoption rules replace a list only with a richer read, and the reconcile never re-prices
+    across currencies, so variants an earlier read left in CAD stayed CAD under a USD read of the
+    same sizes. The read must name every stored variant: replacing a list it does not cover would
+    drop sizes (a stored variant with no id is never covered), and #2601's protected variants are
+    among those it must name."""
+    read_currencies = _stated_variant_currencies(incoming)
+    if not read_currencies or not (_stated_variant_currencies(existing) - read_currencies):
+        return False
+    named = set().union(*(_variant_identity_keys(v) for v in incoming))
+    # A stored variant with no id cannot be named by any read, so the read does not cover it.
+    return all((keys := _variant_identity_keys(v)) and keys <= named for v in existing)
+
+
+def _refuse_unstorable_employee_variants(
+    variants: Optional[List[Dict[str, Any]]],
+    *,
+    stored_variants: List[Dict[str, Any]],
+    row_currency: Optional[str],
+) -> None:
+    """An employee may set a seed's variants by hand, and may change its currency so (the sticky
+    rule binds a scraped read, not a person), but may not BRING IN a currency no seed may store, nor
+    a second one. The preview hands the UI the page read's variants, so a geo-served read could
+    otherwise round-trip through the form.
+
+    Only a currency the seed does not already hold counts. Both portal editors send the whole stored
+    list back on every save, so refusing what is already stored would make a seed priced in GBP, or
+    left in CAD by an earlier read, uneditable: even disabling it would fail.
+
+    A seed's currency is its ROW's: the nightly refresh holds variants to it and heals variants priced
+    otherwise. An employee moving the variants to another currency moves `price_currency` with them."""
+    stated = _stated_variant_currencies(variants or [])
+    held = _stated_variant_currencies(stored_variants) | {str(row_currency or "").strip().upper()}
+    brought = stated - held
+    if not brought:
+        return
+    refused = sorted(brought) if len(stated) > 1 else sorted(brought - seed_storable_currencies())
+    if refused:
+        raise HTTPException(status_code=422, detail=f"VARIANT_CURRENCY_NOT_STORABLE:{','.join(refused)}")
+
+
+def _variant_adoption_refusal(foreign_currencies: List[str]) -> Optional[Dict[str, Any]]:
+    return {"reason": "currency_not_the_seeds", "currencies": foreign_currencies} if foreign_currencies else None
+
+
+def _would_replace_selected_shopify_variant(
+    seed_data: Dict[str, Any], incoming: List[Dict[str, Any]]
+) -> bool:
+    """A page can list many SKUs for one selected, storefront-stamped listing.
+
+    Keep its single stored option unless the read names only that same variant. This
+    guards automatic list replacement, not explicit edits or price/stock reconciliation.
+    """
+    from services.shopify_variant_identity import sole_stamped_variant_id
+
+    stored = _seed_variants(seed_data)
+    if len(stored) != 1:
+        return False
+    selected = sole_stamped_variant_id(seed_data)
+    if not selected or str(seed_data.get("selected_variant_id") or "") != selected:
+        return False
+    if _variant_identity_keys(stored[0]) != {selected}:
+        return False
+    return len(incoming) != 1 or _variant_identity_keys(incoming[0]) != {selected}
+
+
 def _should_overwrite_seed_variants(
     *,
     existing: List[Dict[str, Any]],
@@ -858,6 +1067,8 @@ def _should_overwrite_seed_variants(
         return False
     if not existing:
         return True
+    if not _incoming_keeps_protected_variants(existing=existing, incoming=incoming):
+        return False
 
     existing_score = _best_variant_title_score(existing, product_title)
     incoming_score = _best_variant_title_score(incoming, product_title)
@@ -900,6 +1111,250 @@ def _seed_variant_description_map(variants: List[Dict[str, Any]]) -> Dict[str, s
     return out
 
 
+# `description_source` values (see services.external_offers_service._extract_from_html) whose text
+# the refresh never stores as a seed's description: og/meta description tags are SEO copy.
+_REFUSED_DESCRIPTION_SOURCES = frozenset({"meta"})
+
+# Who wrote `seed_data.image_urls`. The refresh stamps a gallery it writes as a page read; a
+# gallery any other writer stamped (e.g. the drain's "storefront_products_json") is never replaced
+# by a page read. Unstamped galleries (written before the stamp) follow the page-read rule.
+SEED_IMAGE_URLS_SOURCE_KEY = "image_urls_source"
+SEED_IMAGE_URLS_SOURCE_PAGE_READ = "page_read"
+# A gallery an employee set (PATCH, or seed creation's own `image_urls`): no page read replaces it.
+SEED_IMAGE_URLS_SOURCE_EMPLOYEE = "employee"
+# Where a seed's stored description came from, when a page read wrote it ("jsonld" | "page_long" |
+# "meta" | "unknown"). "meta"/"unknown" text is fill-only: real copy from a later read replaces it.
+SEED_DESCRIPTION_SOURCE_KEY = "description_source"
+_FILL_ONLY_DESCRIPTION_SOURCES = {"meta", "unknown"}
+# Copy an employee supplied (creation body, CSV import): never upgraded by a page read.
+SEED_DESCRIPTION_SOURCE_EMPLOYEE = "employee"
+# Who wrote the seed's title. An untitled creation takes the page's name, which on a page with several priced
+# products is the name of the node that priced it (a component on a bundle page, be#2746 review P2-A). Only a
+# title a person typed may name a pricing node for the ambiguous-price guard.
+SEED_TITLE_SOURCE_KEY = "title_source"
+SEED_TITLE_SOURCE_EMPLOYEE = "employee"
+SEED_TITLE_SOURCE_PAGE = "page"
+
+
+def _title_key(value: Any) -> str:
+    """A title's comparison key: NFKC, casefolded, letters, marks and digits only, in every script (a CJK, Hangul or
+    Thai title keeps its characters; the ASCII-only key made every non-Latin title "", review P3-3). "" for none."""
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] in ("L", "M", "N"))
+
+
+def _same_title(a: Any, b: Any) -> bool:
+    """Both titles present and equal by `_title_key`. A missing title is unknown, never equal."""
+    key = _title_key(a)
+    return bool(key) and key == _title_key(b)
+
+
+def _title_keys_without_brand(value: Any, brands: Iterable[Any]) -> set:
+    """`_title_key(value)`, plus the same key with a brand cut from its start, its end, or both. Empty keys never."""
+    key = _title_key(value)
+    if not key:
+        return set()
+    out = {key}
+    for brand in brands:
+        if isinstance(brand, dict):
+            brand = brand.get("name")
+        cut = _title_key(brand) if isinstance(brand, str) else ""
+        if not cut:
+            continue
+        head = key[len(cut):] if key.startswith(cut) else key        # the prefix cut, if there is one
+        both = head[: -len(cut)] if head.endswith(cut) else head      # then the suffix
+        out |= {k for k in (head, both) if k}
+    return out
+
+
+def _same_title_but_brand(a: Any, b: Any, brands: Iterable[Any] = ()) -> bool:
+    """`_same_title`, where a brand prefix or suffix on either side does not count as a difference (review be#2764
+    P3-B): the guard's matcher drops brand words, so cutting the brand from a prefilled page name is not typing a
+    title. A missing title is unknown, never equal."""
+    brands = tuple(brands)
+    return bool(_title_keys_without_brand(a, brands) & _title_keys_without_brand(b, brands))
+
+
+def _guard_title_and_origin(title: Any, seed_data: Any) -> Tuple[Optional[str], str]:
+    """(the title the ambiguous-price guard may name a pricing node by, where it came from).
+
+    Only a row stamped `employee` vouches for its title. Every other row is decided by url alone, which can only
+    refuse more:
+      * `page`: an untitled creation stored the page's name, which on a bundle page is the pricing component's own;
+      * an UNSTAMPED row (written before the stamp, or by another writer) cannot tell a typed title from one copied
+        from the page (review P2-D): its stored `snapshot.title` is rewritten by every page fetch, a bot-challenge
+        page or a page without JSON-LD included, so comparing against it fails open after one such night.
+    The origin is for the decision log only (no title text): employee | page | legacy_equal | legacy_differs |
+    unknown_stamp | none. `legacy_differs` is the unstamped row whose title is not its stored page name: the one a
+    person may have typed, which this rule now decides by url (what shadow sizes).
+    """
+    text = str(title or "").strip()
+    if not text:
+        return None, "none"
+    data = seed_data if isinstance(seed_data, dict) else {}
+    source = data.get(SEED_TITLE_SOURCE_KEY)
+    if source == SEED_TITLE_SOURCE_EMPLOYEE:
+        return text, "employee"
+    if source == SEED_TITLE_SOURCE_PAGE:
+        return None, "page"
+    if source is not None:
+        return None, "unknown_stamp"
+    snapshot = data.get("snapshot") if isinstance(data.get("snapshot"), dict) else {}
+    return None, ("legacy_equal" if _same_title(text, snapshot.get("title")) else "legacy_differs")
+
+
+def _seed_title_a_person_typed(title: Any, seed_data: Any) -> Optional[str]:
+    """The seed's title when a person typed it (the row is stamped `employee`), else None: the guard then decides by
+    url alone. See `_guard_title_and_origin`."""
+    return _guard_title_and_origin(title, seed_data)[0]
+
+
+def _title_source_at_creation(
+    body_title: Any,
+    *,
+    page_names: Iterable[Any],
+    existing_seed_data: Any = None,
+    existing_title: Any = None,
+    title_from_row: bool = False,
+    brands: Iterable[Any] = (),
+) -> str:
+    """Who wrote the title a creation stores: `employee` or `page`. Titles compare by `_same_title_but_brand`.
+
+    * A re-create re-sending the row's own title keeps who wrote it: `employee` only when the row is already stamped
+      so, else the page's (be#2764 review P3-A: this read may have no name, or a challenge page's, to compare with,
+      and an unstamped or `page` row's title was not typed).
+    * A body title equal to the page's own name (this read's snapshot title, or its pricing node's name) is the
+      page's: the portal pre-fills the create form from `/external-seeds/preview`, which returns that name (review
+      P2-C). It is then decided by url alone, which can only refuse.
+    * An untitled re-create that keeps the row's title (this read gave no name) keeps the row's `employee` stamp
+      (review P3-4); else the title is the page's.
+    """
+    existing = existing_seed_data if isinstance(existing_seed_data, dict) else {}
+    typed_before = existing.get(SEED_TITLE_SOURCE_KEY) == SEED_TITLE_SOURCE_EMPLOYEE
+    brands = tuple(brands)
+    text = str(body_title or "").strip()
+    if not text:
+        return SEED_TITLE_SOURCE_EMPLOYEE if (title_from_row and typed_before) else SEED_TITLE_SOURCE_PAGE
+    if _same_title_but_brand(text, existing_title, brands):
+        return SEED_TITLE_SOURCE_EMPLOYEE if typed_before else SEED_TITLE_SOURCE_PAGE
+    if any(_same_title_but_brand(text, name, brands) for name in page_names):
+        return SEED_TITLE_SOURCE_PAGE
+    return SEED_TITLE_SOURCE_EMPLOYEE
+
+
+def _page_variant_key(variant: Any) -> Optional[Tuple[str, Optional[float], str]]:
+    """(variant id, price, currency) as the preview shows it and the portal copies it; None without an id."""
+    if not isinstance(variant, dict):
+        return None
+    vid = str(variant.get("variant_id") or "").strip()
+    if not vid:
+        return None
+    amount = _as_price(variant.get("price_amount"))
+    return vid, (round(amount, 2) if amount is not None else None), str(variant.get("price_currency") or "").strip().upper()
+
+
+def _body_values_from_the_page(
+    *,
+    body_price_amount: Any,
+    body_price_currency: Any,
+    body_variants: Any,
+    page_price_amount: Any,
+    page_price_currency: Any,
+    evidence: Any,
+) -> List[str]:
+    """Which body values a refused creation got from the page (be#2764 review P2-E): `price` and / or `variants`.
+
+    The portal pre-fills the price, its currency and the variants from `/external-seeds/preview`, which shows the
+    page's pricing node and `evidence.variants` unguarded (on a bundle page: a component, and the components).
+    * `price`: the body amount is the refused node's price, with no currency or the node's own.
+    * `variants`: every body variant (id, price, currency) is one of the page's `evidence.variants` (the portal
+      copies them, and may drop some). A variant a person added or repriced makes the whole list theirs.
+    A value a person typed differently stands. Never raises (anything odd: not the page's)."""
+    out: List[str] = []
+    try:
+        amount, page_amount = _as_price(body_price_amount), _as_price(page_price_amount)
+        currency = str(body_price_currency or "").strip().upper()
+        if (amount is not None and page_amount is not None and abs(amount - page_amount) < 0.005
+                and currency in ("", str(page_price_currency or "").strip().upper())):
+            out.append("price")
+        raw = evidence.get("variants") if isinstance(evidence, dict) else None
+        page_keys = {k for k in (_page_variant_key(v) for v in (raw if isinstance(raw, list) else [])) if k}
+        if isinstance(body_variants, list) and body_variants and page_keys:
+            keys = [_page_variant_key(v) for v in body_variants]
+            if all(k is not None and k in page_keys for k in keys):
+                out.append("variants")
+    except Exception:  # noqa: BLE001 - never cost a creation
+        return out
+    return out
+
+
+def _snapshot_evidence_content(evidence: Any) -> Dict[str, Any]:
+    """The gallery and description a page read may give a seed, by where they came from.
+
+    - `image_urls` is the read's gallery only when the snapshot marks it as the images the page
+      DECLARES as the product's (`image_urls_scope`). A snapshot written before the extractor
+      split them holds every image the page rendered -- nav tiles, banners, Instagram posts --
+      and gives no gallery; `gallery_declared` says which.
+    - `description` is the page's real copy (JSON-LD or its long-description block), with its
+      `description_source`. og/meta description text (SEO copy), or text whose source a snapshot
+      from before the split never recorded, is never `description`: it is `fill_only_description`,
+      which may fill a seed that has NO description and nothing else (the owner 2026-10-15), and
+      `description_refused_source` names why ("meta" | "unknown").
+    - `meta_description` is the page's own meta text, so a seed already storing that exact SEO
+      line can be upgraded to real copy.
+    One function for the refresh, seed creation and the creation preview, so all three store
+    (or show) the same thing."""
+    out: Dict[str, Any] = {
+        "image_urls": [],
+        "gallery_declared": False,
+        "description": None,
+        "description_source": None,
+        "fill_only_description": None,
+        "description_refused_source": None,
+        "meta_description": None,
+    }
+    if not isinstance(evidence, dict):
+        return out
+    out["gallery_declared"] = evidence.get("image_urls_scope") == IMAGE_URLS_SCOPE_DECLARED
+    raw_images = evidence.get("image_urls") or evidence.get("imageUrls") or evidence.get("images")
+    if out["gallery_declared"] and isinstance(raw_images, list):
+        cleaned = [str(u).strip() for u in raw_images if isinstance(u, str) and str(u).strip()]
+        out["image_urls"] = _dedupe_seed_image_urls(cleaned, limit=20)
+    raw_meta = evidence.get("meta_description")
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        out["meta_description"] = raw_meta.strip()
+    raw_desc = evidence.get("description")
+    if isinstance(raw_desc, str) and raw_desc.strip():
+        source = str(evidence.get("description_source") or "").strip() or None
+        if source is None or source in _REFUSED_DESCRIPTION_SOURCES:
+            refused = source or "unknown"
+            out["description_refused_source"] = refused
+            out["fill_only_description"] = raw_desc.strip()
+            if refused in _REFUSED_DESCRIPTION_SOURCES and not out["meta_description"]:
+                out["meta_description"] = raw_desc.strip()
+        else:
+            out["description"] = raw_desc.strip()
+            out["description_source"] = source
+    return out
+
+
+def _seed_description_is_upgradable(seed_data: Dict[str, Any], meta_description: Optional[str]) -> bool:
+    """May a page read's real copy replace the seed's stored description? Only SEO copy a page read
+    put there -- tagged fill-only, or exactly the page's own meta line -- and never an employee's
+    own description (`manual_overrides.description`)."""
+    existing = str(seed_data.get("description") or "").strip()
+    if not existing:
+        return False
+    if _ensure_json_obj(seed_data.get("manual_overrides")).get("description"):
+        return False
+    source = seed_data.get(SEED_DESCRIPTION_SOURCE_KEY)
+    if source == SEED_DESCRIPTION_SOURCE_EMPLOYEE:
+        return False
+    if source in _FILL_ONLY_DESCRIPTION_SOURCES:
+        return True
+    return bool(meta_description) and existing == meta_description
+
+
 def _should_replace_localized_copy(
     *,
     existing_text: Optional[str],
@@ -940,6 +1395,8 @@ def _should_replace_seed_variant_content(
     refreshed_canonical_url: Optional[str],
 ) -> bool:
     if not incoming:
+        return False
+    if not _incoming_keeps_protected_variants(existing=existing, incoming=incoming):
         return False
     existing_map = _seed_variant_description_map(existing)
     incoming_map = _seed_variant_description_map(incoming)
@@ -1391,8 +1848,38 @@ def _seed_merchant_display_name(seed_data: Dict[str, Any], domain: Optional[str]
 
 
 def _normalize_market(market: Optional[str]) -> str:
-    m = str(market or "").strip().upper()
+    # Absent (None / blank) reads as US, as before. Only an ASCII value is upper-cased: case mapping reads a
+    # look-alike ('ſg') as a real market ('SG'); a non-ASCII value stays as sent and matches no market.
+    m = str(market or "").strip()
+    m = m.upper() if m.isascii() else m
     return m or "US"
+
+
+def _seed_market_refusal(market: Optional[str]) -> Optional[str]:
+    """Why a seed may not be filed under `market`, or None when it may.
+
+    The seed writers (create, storefront backfill, CSV import, edit) file a seed under the market the
+    request DECLARES, and only one the market registry lets us ingest (ADR-026 decision 2: an `off`
+    market is unknown to ingestion; an unlisted one raises). A missing market is refused, never read as
+    US, and a market is never inferred from a currency (ADR-026 decision 1): the storefront backfill
+    used to file EUR-priced seeds under a market no registry lists."""
+    code = market_registry.normalize_market(market)
+    if not code:
+        return "MARKET_REQUIRED"
+    entry = market_registry.market_or_none(code)
+    if entry is None:
+        return f"UNKNOWN_MARKET:{market_registry.market_echo(code)}"
+    if not entry["ingest"]:
+        return f"MARKET_NOT_INGESTED:{code}"
+    return None
+
+
+def _declared_seed_market(market: Optional[str]) -> str:
+    """The declared seed market, normalized; a 400 for any market `_seed_market_refusal` refuses."""
+    refusal = _seed_market_refusal(market)
+    if refusal is not None:
+        raise HTTPException(status_code=400, detail=refusal)
+    return market_registry.normalize_market(market)
 
 
 def _normalize_tool(tool: Optional[str]) -> str:
@@ -1550,6 +2037,33 @@ def _seed_id() -> str:
     return f"eps_{uuid.uuid4().hex[:24]}"
 
 
+async def _redirect_url_or_market_refusal(
+    *,
+    request: Request,
+    market: str,
+    tool: str,
+    destination_url: str,
+    utm_template: Optional[str],
+    ctx: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """The redirect URL for a STORED row, or (None, reason) when its market is one the allowlist cannot key.
+
+    The read lanes (one seed, a product's external links and offers) and refresh mint for rows already stored, some
+    under '*' or a legacy partition the registry does not list (services.outbound_links_service.
+    allowlist_market_refusal). Such a row gets no link and a named reason; the rest of the answer is unaffected, and
+    refresh never answers 400 after its write. A domain the market's allowlist does not list is refused as before."""
+    refusal = allowlist_market_refusal(market)
+    if refusal is not None:
+        return None, refusal
+    return await _make_redirect_url(
+        request=request, market=market, tool=tool, destination_url=destination_url, utm_template=utm_template, ctx=ctx,
+    ), None
+
+
+def _redirect_refused_fields(reason: Optional[str]) -> Dict[str, Any]:
+    return {"redirect_refused_reason": reason} if reason else {}
+
+
 async def _make_redirect_url(
     *,
     request: Request,
@@ -1575,6 +2089,482 @@ async def _make_redirect_url(
         }
     )
     return f"{_request_base_url(request)}/r?token={token}"
+
+
+#: The status a NEW seed made through `POST /external-seeds` starts in (FIX_PLAN D-11). Every serving read
+#: keys on `status = 'active'`, so a draft is stored, listable (`GET /external-seeds?status=draft`) and
+#: editable, and is served only once someone publishes it: `PATCH /external-seeds/{id}` with
+#: `{"status": "active"}`. A create that lands on an existing seed for the same destination updates that
+#: row and leaves its status alone, so a live seed stays live.
+NEW_EMPLOYEE_SEED_STATUS = "draft"
+
+#: The statuses `PATCH /external-seeds/{id}` may set. `active` is served; the rest are not. A save that sends
+#: back the row's own stored status is always accepted, so a row in a status outside this set stays editable.
+SEED_STATUSES_SETTABLE = frozenset({"active", NEW_EMPLOYEE_SEED_STATUS, "disabled", "inactive", "paused"})
+
+#: The statuses the product page's External links panel lists: the served links and the drafts awaiting publish.
+_LISTED_LINK_STATUSES_SQL = f"('active', '{NEW_EMPLOYEE_SEED_STATUS}')"
+
+
+def _seed_status_of(row: Optional[Dict[str, Any]]) -> str:
+    """A row's status as every serving read compares it: trimmed, lower-cased; a blank one reads `active`."""
+    return str((row or {}).get("status") or "").strip().lower() or "active"
+
+
+def _settable_seed_status(requested: Any, *, current: str) -> str:
+    """The status a PATCH may write, or a 400. An empty string is refused, never read as `active`."""
+    value = str(requested if requested is not None else "").strip().lower()
+    if not value:
+        raise HTTPException(status_code=400, detail="SEED_STATUS_REQUIRED")
+    if value == current or value in SEED_STATUSES_SETTABLE:
+        return value
+    raise HTTPException(status_code=400, detail=f"INVALID_SEED_STATUS:{value}")
+
+
+def _is_active_seed_unique_violation(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}"
+    return "idx_external_product_seeds_active_unique" in text or (
+        "UniqueViolation" in text and "external_product_seeds" in text
+    )
+
+
+#: Who may PUBLISH a seed or APPROVE a draft (owner rule, 2026-11-08): the staff roles. `outsourced` staff may create
+#: and edit drafts, and reject one, but never put a seed in front of buyers.
+SEED_PUBLISH_ROLES = frozenset(EMPLOYEE_STAFF_ROLES)
+
+#: The identity keys of an authenticated employee, most stable first. A creator stamp and a self-approval check both
+#: read these, never a display name.
+_ACTOR_ID_KEYS = ("employee_id", "employeeId", "sub", "user_id", "id")
+
+
+def _normalize_actor_part(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _seed_creator_stamp(current_user: Optional[Dict[str, Any]]) -> Optional[str]:
+    """What a staff create door writes to `created_by_employee_id`: `<id>|<email>`, normalized.
+
+    Both parts, so a later token that carries only one of them (no employee_id, or a changed id claim) still
+    matches. `|` never occurs in an id or an email. None only for an actor with no identity at all, which
+    get_current_user never returns (it requires `sub` and `email`).
+    """
+    user = current_user or {}
+    primary = next((_normalize_actor_part(user.get(k)) for k in _ACTOR_ID_KEYS if _normalize_actor_part(user.get(k))), "")
+    email = _normalize_actor_part(user.get("email"))
+    parts = [part for part in dict.fromkeys((primary, email)) if part]
+    return "|".join(parts) or None
+
+
+def _actor_identities(current_user: Optional[Dict[str, Any]]) -> set:
+    user = current_user or {}
+    return {_normalize_actor_part(user.get(k)) for k in (*_ACTOR_ID_KEYS, "email")} - {""}
+
+
+def _creator_identities(created_by: Any) -> set:
+    """The identities a stored creator names. Reads a stamp (`<id>|<email>`) and the single id or email older rows
+    hold alike."""
+    return {_normalize_actor_part(part) for part in str(created_by or "").split("|")} - {""}
+
+
+def _seed_publish_refusal(*, created_by: Any, actor: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Why this actor may not publish this seed, or None. The role first, then the creator: NOBODY publishes or
+    approves a seed they created, admins included. A seed with no recorded creator is not refused (see
+    `_authorize_seed_publish`)."""
+    role = _normalize_actor_part((actor or {}).get("role"))
+    if role not in SEED_PUBLISH_ROLES:
+        return {"error": "SEED_PUBLISH_ROLE_FORBIDDEN", "role": role or None}
+    if _creator_identities(created_by) & _actor_identities(actor):
+        return {"error": "SEED_SELF_APPROVAL_FORBIDDEN"}
+    return None
+
+
+def _authorize_seed_publish(*, seed_id: str, created_by: Any, actor: Optional[Dict[str, Any]]) -> None:
+    """403 unless this actor may publish this seed. Called by `_publish_seed` itself, so no door can skip it."""
+    refusal = _seed_publish_refusal(created_by=created_by, actor=actor)
+    if refusal is not None:
+        raise HTTPException(status_code=403, detail={**refusal, "seed_id": seed_id})
+    if not _creator_identities(created_by):
+        # A legacy seed, from before every create door stamped its creator: allowed, and said so.
+        logger.warning({
+            "event": "external_seed_publish_unstamped_creator",
+            "seed_id": seed_id,
+            "actor": next((_normalize_actor_part((actor or {}).get(k)) for k in _ACTOR_ID_KEYS
+                           if _normalize_actor_part((actor or {}).get(k))), None),
+            "actor_role": _normalize_actor_part((actor or {}).get("role")) or None,
+        })
+
+
+def _seed_publish_permission(row: Optional[Dict[str, Any]], current_user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the portal shows on a seed: may this viewer publish or approve it, and if not, why."""
+    created_by = (row or {}).get("created_by_employee_id")
+    refusal = _seed_publish_refusal(created_by=created_by, actor=current_user)
+    return {
+        "may_publish": refusal is None,
+        "reason": refusal["error"] if refusal else None,
+        "created_by_viewer": bool(_creator_identities(created_by) & _actor_identities(current_user)),
+    }
+
+
+#: The seed_data key on a REVISION draft: the live seed it replaces (review P2-2). A content edit to a LIVE seed never
+#: changes the live seed; it is saved as a new draft carrying this key, which goes through approval like any draft,
+#: and publishing it supersedes the live seed it names (`_publish_seed`).
+SEED_REVISION_OF_KEY = "revision_of"
+#: Set on a revision whose edit changed the price: approving it vouches for that price as an employee edit, as an
+#: in-place price edit of a live seed used to (the attached lane then reprices the canonical's listing rows).
+SEED_REVISION_PRICE_EDITED_KEY = "revision_price_edited"
+
+#: The one way an UPDATE writes `created_by_employee_id`: appending a content editor (`_merge_seed_authors`). The
+#: column is the seed's AUTHORS: its creator first, then everyone who changed its content (review P2-1), and nobody
+#: among them may publish or approve it.
+_AUTHORS_SET_CLAUSE = "created_by_employee_id = :created_by_employee_id"
+
+
+def _merge_seed_authors(stored: Any, stamp: Optional[str]) -> Optional[str]:
+    """`stored` with `stamp`'s parts appended where they are new: the creator stays first, nothing is dropped."""
+    parts = [part.strip() for part in str(stored or "").split("|") if part.strip()]
+    seen = {_normalize_actor_part(part) for part in parts}
+    for part in str(stamp or "").split("|"):
+        if part.strip() and _normalize_actor_part(part) not in seen:
+            parts.append(part.strip())
+            seen.add(_normalize_actor_part(part))
+    return "|".join(parts) or None
+
+
+def _norm_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _seed_content_fingerprint(row: Dict[str, Any], seed_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What a seed shows a buyer, as the employee editor reads it (`GET /external-seeds/{id}`).
+
+    A save is a CONTENT EDIT only when this changes, so an editor that sends every field back unchanged (the portal
+    does) edits nothing, and a reviewer who only flips the status stays a reviewer. Notes and the status are not
+    content. Effective values (row column or seed_data, as the reads pick them), so a value moving from one to the
+    other is not an edit.
+    """
+    sd = seed_data or {}
+    product = sd.get("product") if isinstance(sd.get("product"), dict) else {}
+    price = _seed_primary_price(row, sd)
+    return {
+        "market": _norm_text(row.get("market")).upper(),
+        "tool": _norm_text(row.get("tool")),
+        "destination_url": _norm_text(row.get("destination_url")),
+        "canonical_url": _norm_text(row.get("canonical_url")),
+        "attached_product_key": _norm_text(row.get("attached_product_key")),
+        "attached_variant_id": _norm_text(row.get("attached_variant_id")) or "∅",
+        "title": _norm_text(sd.get("title") or row.get("title")),
+        "description": _norm_text(sd.get("description")),
+        "image_url": _norm_text(sd.get("image_url") or row.get("image_url")),
+        "image_urls": [_norm_text(u) for u in (sd.get("image_urls") or []) if _norm_text(u)],
+        "price_amount": _as_price(row.get("price_amount")),
+        "price_currency": _norm_text(row.get("price_currency")).upper(),
+        "primary_price": (_as_price(price.get("amount")), _norm_text(price.get("currency")).upper()),
+        "availability": _norm_text(sd.get("availability") or row.get("availability")),
+        "variants": json.dumps(_seed_variants(sd), sort_keys=True, default=str),
+        "product_id": _norm_text(sd.get("product_id") or product.get("product_id")),
+        "brand": _norm_text(sd.get("brand") or product.get("brand")),
+        "category": _norm_text(sd.get("category") or product.get("category")),
+        "utm_template": _norm_text(row.get("utm_template") or sd.get("utm_template")),
+        "partner_type": _norm_text(row.get("partner_type") or sd.get("partner_type")),
+        "disclosure_text": _norm_text(row.get("disclosure_text") or sd.get("disclosure_text") or DEFAULT_DISCLOSURE_TEXT),
+        "merchant_display_name": _norm_text(_seed_merchant_display_name(sd, row.get("domain"))),
+    }
+
+
+_SEED_PRICE_FINGERPRINT_KEYS = ("price_amount", "price_currency", "primary_price")
+
+
+def _seed_review_version(row: Dict[str, Any]) -> str:
+    # Use the columns carried by a revision and the raw reviewed payload.
+    columns = (*_SEED_REVISION_COLUMNS, "id", "status", "created_by_employee_id", "updated_at")
+    snapshot = {key: row.get(key) for key in columns}
+    snapshot["seed_data"] = _ensure_json_obj(row.get("seed_data"))
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _require_seed_review_version(row: Dict[str, Any], expected_version: Optional[str]) -> None:
+    if expected_version is not None and _seed_review_version(row) != expected_version:
+        raise HTTPException(status_code=409, detail={"error": "SEED_VERSION_CHANGED", "seed_id": row.get("id")})
+
+
+async def _lock_seed_snapshot(seed_id: str, expected_version: str) -> Dict[str, Any]:
+    row = await database.fetch_one(
+        "SELECT * FROM external_product_seeds WHERE id = :id"
+        + (" FOR UPDATE" if _seed_publish_locks_enabled() else ""),
+        {"id": seed_id},
+    )
+    if not row:
+        raise HTTPException(status_code=409, detail={"error": "SEED_VERSION_CHANGED", "seed_id": seed_id})
+    snapshot = dict(row)
+    _require_seed_review_version(snapshot, expected_version)
+    return snapshot
+
+
+async def _write_seed_against_snapshot(
+    row: Dict[str, Any], update_sql: str, update_values: Dict[str, Any],
+    *, publish_urls: Optional[Iterable[Optional[str]]] = None,
+    after_update: Optional[Callable[[], Awaitable[None]]] = None,
+) -> None:
+    # An editor that read a draft before it was published must reload before writing.
+    async with database.transaction():
+        if publish_urls is not None:
+            await _lock_seed_publish_destination(market=row.get("market"), tool=row.get("tool"), urls=publish_urls)
+        await _lock_seed_snapshot(str(row["id"]), _seed_review_version(row))
+        await _execute_seed_data_stmt(update_sql, update_values)
+        if after_update is not None:
+            await after_update()
+
+
+def _seed_price_changed(
+    before_row: Dict[str, Any], before_seed_data: Optional[Dict[str, Any]],
+    after_row: Dict[str, Any], after_seed_data: Optional[Dict[str, Any]],
+) -> bool:
+    before = _seed_content_fingerprint(before_row, before_seed_data)
+    after = _seed_content_fingerprint(after_row, after_seed_data)
+    return any(before[k] != after[k] for k in _SEED_PRICE_FINGERPRINT_KEYS)
+
+
+def _published_price_source(seed_data: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The price vouching a PUBLISH projects with: an employee edit only for a revision whose edit moved the price."""
+    return "employee_edit" if (seed_data or {}).get(SEED_REVISION_PRICE_EDITED_KEY) else None
+
+
+def _seed_content_changed(
+    before_row: Dict[str, Any], before_seed_data: Optional[Dict[str, Any]],
+    after_row: Dict[str, Any], after_seed_data: Optional[Dict[str, Any]],
+) -> bool:
+    return _seed_content_fingerprint(before_row, before_seed_data) != _seed_content_fingerprint(after_row, after_seed_data)
+
+
+#: What a revision copies from the live seed it revises, before the edit's own values.
+_SEED_REVISION_COLUMNS = (
+    "external_product_id", "market", "tool", "utm_template", "partner_type", "disclosure_text",
+    "destination_url", "canonical_url", "domain", "title", "image_url", "price_amount", "price_currency",
+    "availability", "notes", "attached_product_key", "attached_variant_id", "seller_ref", "seed_kind",
+)
+
+
+async def _insert_seed_revision(
+    *, live_row: Dict[str, Any], values: Dict[str, Any], seed_data: Dict[str, Any], created_by: Optional[str],
+    price_edited: bool,
+) -> str:
+    """Save a content edit of a LIVE seed as a new DRAFT that revises it (review P2-2); the live seed is untouched.
+
+    The draft is the edit's: its author is the editor (so they cannot approve it), it carries `revision_of`, and its
+    approval supersedes the live seed in the same publish transaction. Returns the draft's id.
+    """
+    revision_id = _seed_id()
+    revision_data = dict(seed_data)
+    revision_data[SEED_REVISION_OF_KEY] = str(live_row.get("id"))
+    if price_edited:
+        revision_data[SEED_REVISION_PRICE_EDITED_KEY] = True
+    else:
+        revision_data.pop(SEED_REVISION_PRICE_EDITED_KEY, None)
+    columns = {c: (values[c] if c in values else live_row.get(c)) for c in _SEED_REVISION_COLUMNS}
+    # The seller-of-record (ADR-009 D3) is the live seed's: a revision is the same listing, not a new seller.
+    await _execute_seed_data_stmt(
+        """
+        INSERT INTO external_product_seeds (
+          id, external_product_id, market, tool, utm_template, partner_type, disclosure_text,
+          destination_url, canonical_url, domain, title, image_url, price_amount, price_currency,
+          availability, notes, attached_product_key, attached_variant_id, seller_ref, seed_kind,
+          seed_data, status, created_by_employee_id, created_at, updated_at
+        ) VALUES (
+          :id, :external_product_id, :market, :tool, :utm_template, :partner_type, :disclosure_text,
+          :destination_url, :canonical_url, :domain, :title, :image_url, :price_amount, :price_currency,
+          :availability, :notes, :attached_product_key, :attached_variant_id, :seller_ref, :seed_kind,
+          :seed_data, :status, :created_by_employee_id, NOW(), NOW()
+        )
+        """,
+        {
+            **columns,
+            "id": revision_id,
+            "seed_data": _seed_data_payload(revision_data),
+            "status": NEW_EMPLOYEE_SEED_STATUS,
+            "created_by_employee_id": created_by,
+        },
+    )
+    return revision_id
+
+
+def _seed_publish_locks_enabled() -> bool:
+    """The publish lock is a Postgres advisory lock; SQLite (tests, local dev) serializes its writers anyway."""
+    return bool(_db_core.IS_POSTGRES)
+
+
+def _seed_publish_lock_keys(*, market: Any, tool: Any, urls: Iterable[Optional[str]]) -> List[str]:
+    """One key per URL the publish supersedes on, in a fixed order so two publishes never deadlock.
+
+    The supersede matches `destination_url IN (:match_url, :dest)` within a (market, tool), so two publishes
+    whose URL sets share one URL can each take the other's row down: they share that URL's key and run one
+    after the other. A hash collision between unrelated keys only makes two publishes wait for each other.
+    """
+    return sorted({f"external_seed_publish|{market or ''}|{tool or ''}|{url}" for url in urls if url})
+
+
+async def _lock_seed_publish_destination(*, market: Any, tool: Any, urls: Iterable[Optional[str]]) -> None:
+    """Take the destination's publish lock for the rest of the CURRENT transaction (review BD-1)."""
+    if not _seed_publish_locks_enabled():
+        return
+    for key in _seed_publish_lock_keys(market=market, tool=tool, urls=urls):
+        await database.execute("SELECT pg_advisory_xact_lock(hashtext(:lock_key))", {"lock_key": key})
+
+
+async def _require_live_revision_base(*, seed_id: str, revision_of: str) -> None:
+    """409 `REVISION_BASE_NOT_LIVE` unless the seed this revision replaces is live NOW (review P2-B).
+
+    A revision is an edit of what was live when it was made. If that seed has since been taken down, or replaced by
+    a newer revision, publishing the old revision would undo the takedown (or silently drop the newer content), so
+    it is refused; the reviewer republishes the base, or edits again from what is live. Runs inside the publish
+    transaction, after the lock (two approvals of revisions of one seed run one after the other: the second finds
+    its base superseded). On Postgres the base row is also locked until the commit, so a takedown racing this
+    approval through ANY door either lands first (and this is the 409) or waits and lands after the publish; it never
+    slips between this check and the supersede.
+    """
+    base = await database.fetch_one(
+        "SELECT id, status FROM external_product_seeds WHERE id = :revision_of"
+        + (" FOR UPDATE" if _seed_publish_locks_enabled() else ""),
+        {"revision_of": revision_of},
+    )
+    base_status = str(dict(base).get("status") or "").strip().lower() if base else None
+    if base_status != "active":
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "REVISION_BASE_NOT_LIVE", "seed_id": seed_id, "revision_of": revision_of,
+                    "base_status": base_status},
+        )
+
+
+async def _publish_seed(
+    *,
+    seed_id: str,
+    market: Any,
+    tool: Any,
+    external_product_id: Any,
+    destination_url: Optional[str],
+    canonical_url: Optional[str],
+    update_sql: str,
+    update_values: Dict[str, Any],
+    actor: Optional[Dict[str, Any]],
+    created_by: Any,
+    expected_version: str,
+    revision_of: Optional[str] = None,
+    after_update: Optional[Callable[[], Awaitable[None]]] = None,
+) -> None:
+    """THE PUBLISH STEP: a seed that was not served becomes served. Every door that turns a seed `active` runs
+    this one function: `PATCH /external-seeds/{id}` with `status=active`, an audit-queue APPROVE of a draft, and a
+    CSV upsert whose `status` column says `active` for an existing seed that is not live.
+
+    It does what a create of a live seed does, in ONE transaction, under the destination's lock:
+      1. the per-destination advisory lock, so two publishes for one destination run one after the other (two
+         drafts with DIFFERENT ids for one URL would otherwise both go live: under READ COMMITTED each supersede
+         misses the other's uncommitted row, and the active-unique index keys on the id, not the destination);
+      2. the conflict check: a live seed that holds this (market, tool, external_product_id) for ANOTHER
+         destination is a clear 409 naming it;
+      3. the supersede: the other live seeds of THIS destination are disabled;
+      4. the row's own UPDATE (`update_sql`, which must write `status = 'active'`).
+    A 409 or any failure rolls all of it back. An active-unique collision is a 409, never an unhandled 500.
+    Before any of it, `_authorize_seed_publish`: only a staff role publishes, and never one of the seed's authors
+    (its creator or a content editor; 403). A REVISION draft (`revision_of`) also supersedes the live seed it revises,
+    by id, wherever that seed points, and that seed is not a conflict for it.
+    The target is locked after the destination lock. The authorization and update both use that verified version.
+    A revision publishes only while the seed it revises is still live (`_require_live_revision_base`; 409).
+    The caller projects the published seed afterwards (`_project_published_seed`); a projection is a mirror,
+    best-effort and post-commit.
+    """
+    _authorize_seed_publish(seed_id=seed_id, created_by=created_by, actor=actor)
+    match_url = canonical_url or destination_url
+    revised = str(revision_of or "").strip()
+    try:
+        async with database.transaction():
+            await _lock_seed_publish_destination(
+                market=market, tool=tool,
+                urls=(match_url, destination_url, *((f"revision_of:{revised}",) if revised else ())),
+            )
+            await _lock_seed_snapshot(seed_id, expected_version)
+            if revised:
+                await _require_live_revision_base(seed_id=seed_id, revision_of=revised)
+            holder = await database.fetch_one(
+                """
+                SELECT id
+                FROM external_product_seeds
+                WHERE status = 'active'
+                  AND id <> :id
+                  AND market = :market
+                  AND tool = :tool
+                  AND external_product_id = :external_product_id
+                  AND destination_url NOT IN (:match_url, :dest)
+                  -- The live seed a revision replaces is superseded below, not a conflict.
+                  AND id <> :revision_of
+                LIMIT 1
+                """,
+                {
+                    "id": seed_id,
+                    "market": market,
+                    "tool": tool,
+                    "external_product_id": external_product_id,
+                    "match_url": match_url,
+                    "dest": destination_url,
+                    "revision_of": revised,
+                },
+            )
+            if holder:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "SEED_ACTIVE_CONFLICT", "conflicting_seed_id": dict(holder).get("id")},
+                )
+            await database.execute(
+                """
+                UPDATE external_product_seeds
+                SET status = 'disabled',
+                    notes = COALESCE(notes, '') || :note,
+                    updated_at = NOW()
+                WHERE id <> :id
+                  AND status = 'active'
+                  AND (
+                    (market = :market
+                     AND tool = :tool
+                     -- As create: only seeds for THIS destination, never one matched through a canonical.
+                     AND destination_url IN (:match_url, :dest))
+                    -- A revision replaces the live seed it revises (only one holding its product id).
+                    OR (id = :revision_of AND external_product_id = :external_product_id)
+                  )
+                """,
+                {
+                    "id": seed_id,
+                    "market": market,
+                    "tool": tool,
+                    "match_url": match_url,
+                    "dest": destination_url,
+                    "revision_of": revised,
+                    "external_product_id": external_product_id,
+                    "note": f" superseded_by:{seed_id}",
+                },
+            )
+            await _execute_seed_data_stmt(update_sql, update_values)
+            if after_update is not None:
+                await after_update()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if _is_active_seed_unique_violation(exc):
+            raise HTTPException(status_code=409, detail={"error": "SEED_ACTIVE_CONFLICT"}) from exc
+        raise
+
+
+async def _project_published_seed(seed_id: str, *, price_source: Optional[str]) -> Dict[str, Any]:
+    """Project a seed that is (now) served onto the surfaces a buyer reads; best-effort and post-write.
+
+    The projection is a mirror: failing to mirror must never fail the authorized write that came before it.
+    """
+    try:
+        return await _project_refreshed_seed_to_serving_surfaces(seed_id, price_source=price_source)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "employee seed publish/edit: serving-surface projection failed for seed_id=%r",
+            seed_id, exc_info=True,
+        )
+        return {}
 
 
 class CreateExternalSeedRequest(BaseModel):
@@ -1604,6 +2594,7 @@ class CreateExternalSeedRequest(BaseModel):
 
 class UpdateExternalSeedRequest(BaseModel):
     status: Optional[str] = None
+    review_version: Optional[str] = Field(default=None, min_length=64, max_length=64)
     notes: Optional[str] = None
     market: Optional[str] = None
     tool: Optional[str] = None
@@ -1614,6 +2605,9 @@ class UpdateExternalSeedRequest(BaseModel):
     description: Optional[str] = None
     image_url: Optional[str] = None
     image_urls: Optional[List[str]] = None
+    # Who `image_urls` comes from: an employee (the default) or a page read (the ops refresh
+    # script). A page read never replaces a gallery another writer stamped.
+    image_urls_source: Optional[Literal["employee", "page_read"]] = None
     product_id: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
@@ -1648,6 +2642,8 @@ class BackfillStorefrontExternalSeedsRequest(BaseModel):
 
 class ExternalSeedsCsvImportResponse(BaseModel):
     created: int
+    # Of `created`, how many are drafts (not served until published; FIX_PLAN D-11).
+    createdAsDraft: int = 0
     updated: int = 0
     errors: List[str] = Field(default_factory=list)
     # Rows that imported but with a value changed on the way in (a canonical_url that was not the
@@ -1723,14 +2719,6 @@ def _normalize_seed_availability(raw: Any) -> Optional[str]:
     if canonical is not None:
         return canonical
     return s.lower().replace(" ", "_")
-
-
-_CURRENCY_TO_REFERRAL_MARKET = {
-    "USD": "US",
-    "SGD": "SG",
-    "JPY": "JP",
-    "EUR": "EU-DE",
-}
 
 
 def _extract_storefront_handle(product_data: Dict[str, Any]) -> Optional[str]:
@@ -1849,27 +2837,15 @@ def _build_storefront_seed_variants(
     ]
 
 
-def _infer_storefront_referral_market(candidates: List[Dict[str, Any]], explicit_market: Optional[str]) -> str:
-    if explicit_market:
-        return _normalize_market(explicit_market)
-    counts: Dict[str, int] = {}
-    for candidate in candidates:
-        currency = str(candidate.get("price_currency") or "").strip().upper()
-        market = _CURRENCY_TO_REFERRAL_MARKET.get(currency)
-        if not market:
-            continue
-        counts[market] = int(counts.get(market) or 0) + 1
-    if not counts:
-        return "US"
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
-
-
 async def _fetch_storefront_referral_seed_candidates(
     *,
     merchant_id: str,
     limit: int,
-    market: Optional[str],
+    market: str,
 ) -> Dict[str, Any]:
+    """`market` is the caller's DECLARED market (`_declared_seed_market`), stamped on every candidate.
+    It is never read off the candidates' currency (ADR-026 decision 1)."""
+    market = _declared_seed_market(market)
     matched_domains = await get_merchant_referral_domains(merchant_id)
     primary_domain = matched_domains[0] if matched_domains else None
     if not primary_domain:
@@ -1877,7 +2853,7 @@ async def _fetch_storefront_referral_seed_candidates(
             "merchant_id": merchant_id,
             "matched_domains": matched_domains,
             "primary_domain": None,
-            "market": _normalize_market(market),
+            "market": market,
             "candidates": [],
         }
 
@@ -1957,16 +2933,15 @@ async def _fetch_storefront_referral_seed_candidates(
         if len(candidates) >= int(limit or 50):
             break
 
-    resolved_market = _infer_storefront_referral_market(candidates, market)
     for candidate in candidates:
-        candidate["market"] = resolved_market
+        candidate["market"] = market
         candidate["external_product_id"] = _stable_external_product_id(candidate["storefront_url"])
 
     return {
         "merchant_id": merchant_id,
         "matched_domains": matched_domains,
         "primary_domain": primary_domain,
-        "market": resolved_market,
+        "market": market,
         "candidates": candidates,
     }
 
@@ -1996,37 +2971,47 @@ async def _derive_seed_seller_columns(
     )
 
 
-async def _upsert_storefront_referral_seed_candidate(
-    candidate: Dict[str, Any],
-    *,
-    employee_id: Optional[str],
-) -> Dict[str, Any]:
-    attached_product_key = str(candidate.get("attached_product_key") or "").strip()
-    storefront_url = str(candidate.get("storefront_url") or "").strip()
-    external_product_id = str(candidate.get("external_product_id") or "").strip()
-    market = _normalize_market(candidate.get("market"))
-    tool = "*"
-
-    existing_row = await database.fetch_one(
+async def _existing_storefront_referral_seed(candidate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The seed a storefront backfill candidate would update, matched by product key or URL in ANY market
+    partition: a live one first, else a draft an earlier backfill created (so a re-run edits that draft
+    instead of adding another); None when the backfill would create one."""
+    row = await database.fetch_one(
         """
         SELECT *
         FROM external_product_seeds
-        WHERE status = 'active'
+        WHERE status IN ('active', :draft_status)
           AND (
             attached_product_key = :attached_product_key
             OR external_product_id = :external_product_id
             OR canonical_url = :canonical_url
             OR destination_url = :canonical_url
           )
-        ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+        ORDER BY (status = 'active') DESC, updated_at DESC NULLS LAST, created_at DESC NULLS LAST
         LIMIT 1
         """,
         {
-            "attached_product_key": attached_product_key,
-            "external_product_id": external_product_id,
-            "canonical_url": storefront_url,
+            "draft_status": NEW_EMPLOYEE_SEED_STATUS,
+            "attached_product_key": str(candidate.get("attached_product_key") or "").strip(),
+            "external_product_id": str(candidate.get("external_product_id") or "").strip(),
+            "canonical_url": str(candidate.get("storefront_url") or "").strip(),
         },
     )
+    return dict(row) if row else None
+
+
+async def _upsert_storefront_referral_seed_candidate(
+    candidate: Dict[str, Any],
+    *,
+    employee_id: Optional[str],
+    created_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    attached_product_key = str(candidate.get("attached_product_key") or "").strip()
+    storefront_url = str(candidate.get("storefront_url") or "").strip()
+    external_product_id = str(candidate.get("external_product_id") or "").strip()
+    market = _declared_seed_market(candidate.get("market"))
+    tool = "*"
+
+    existing_row = await _existing_storefront_referral_seed(candidate)
 
     seed_data = {
         "external_product_id": external_product_id,
@@ -2100,7 +3085,6 @@ async def _upsert_storefront_referral_seed_candidate(
         "availability": candidate.get("availability"),
         "seed_data": _seed_data_payload(seed_data),
         "notes": "storefront_seed_backfill",
-        "created_by_employee_id": str(employee_id) if employee_id else None,
         "attached_product_key": attached_product_key,
         "attached_variant_id": None,
     }
@@ -2120,11 +3104,13 @@ async def _upsert_storefront_referral_seed_candidate(
                     "title": row.get("title") or candidate.get("title"),
                 }
 
+        # The row keeps the market it is filed under: a backfill refreshes a seed, it never re-files
+        # one (the existing row is matched by product key or URL in ANY market). Moving a seed to
+        # another market partition is a reviewed repair, not a side effect of re-running a backfill.
         await _execute_seed_data_stmt(
             """
             UPDATE external_product_seeds
             SET external_product_id = :external_product_id,
-                market = :market,
                 tool = :tool,
                 utm_template = :utm_template,
                 partner_type = :partner_type,
@@ -2139,21 +3125,25 @@ async def _upsert_storefront_referral_seed_candidate(
                 availability = :availability,
                 seed_data = :seed_data,
                 notes = :notes,
-                created_by_employee_id = :created_by_employee_id,
                 attached_product_key = :attached_product_key,
                 attached_variant_id = :attached_variant_id,
                 updated_at = NOW()
             WHERE id = :id
             """,
             {
-                **values,
+                **{k: v for k, v in values.items() if k != "market"},
                 "id": row.get("id"),
             },
         )
         seed_id = str(row.get("id") or "").strip()
+        market = str(row.get("market") or "")
         action = "updated"
+        seed_status = _seed_status_of(row)
     else:
         seed_id = _seed_id()
+        # FIX_PLAN D-11: an employee-run backfill creates DRAFTS, served once published, like every other
+        # employee create door.
+        seed_status = NEW_EMPLOYEE_SEED_STATUS
         # ADR-009 D3: a storefront seed's destination IS the merchant's own store
         # → derive resolves SELF (seller_ref = the anchor merchant). NULL only if
         # unmintable (logged loudly). New-row derivation only; the UPDATE branch
@@ -2178,44 +3168,51 @@ async def _upsert_storefront_referral_seed_candidate(
               :destination_url, :canonical_url, :domain, :title, :image_url,
               :price_amount, :price_currency, :availability,
               :seed_data,
-              'active', :notes, :created_by_employee_id, :attached_product_key, :attached_variant_id,
+              :status, :notes, :created_by_employee_id, :attached_product_key, :attached_variant_id,
               :seller_ref, :seed_kind
             )
             """,
             {
                 **values,
                 "id": seed_id,
+                "status": seed_status,
+                # Who created it: the run's actor when the route passed one, else the employee id it always had.
+                "created_by_employee_id": created_by or (str(employee_id) if employee_id else None),
                 "seller_ref": seller_ref,
                 "seed_kind": seed_kind,
             },
         )
         action = "created"
 
-    await database.execute(
-        """
-        UPDATE external_product_seeds
-        SET status = 'disabled',
-            notes = COALESCE(notes, '') || :note,
-            updated_at = NOW()
-        WHERE id <> :id
-          AND status = 'active'
-          AND (
-            attached_product_key = :attached_product_key
-            OR canonical_url = :canonical_url
-            OR destination_url = :canonical_url
-          )
-        """,
-        {
-            "id": seed_id,
-            "attached_product_key": attached_product_key,
-            "canonical_url": storefront_url,
-            "note": f" superseded_by:{seed_id}",
-        },
-    )
+    # Only a LIVE seed supersedes: a draft is not served, so it must not take a served seed down.
+    if seed_status == "active":
+        await database.execute(
+            """
+            UPDATE external_product_seeds
+            SET status = 'disabled',
+                notes = COALESCE(notes, '') || :note,
+                updated_at = NOW()
+            WHERE id <> :id
+              AND status = 'active'
+              AND (
+                attached_product_key = :attached_product_key
+                OR canonical_url = :canonical_url
+                OR destination_url = :canonical_url
+              )
+            """,
+            {
+                "id": seed_id,
+                "attached_product_key": attached_product_key,
+                "canonical_url": storefront_url,
+                "note": f" superseded_by:{seed_id}",
+            },
+        )
 
     return {
         "action": action,
+        "status": seed_status,
         "seed_id": seed_id,
+        "market": market,
         "external_product_id": external_product_id,
         "attached_product_key": attached_product_key,
         "canonical_url": storefront_url,
@@ -2228,7 +3225,7 @@ async def _run_external_seed_import_task(
     task_id: str,
     csv_text: str,
     current_user: dict,
-    market: str,
+    market: Optional[str],
     tool: str,
     mode: str,
 ) -> None:
@@ -2257,6 +3254,7 @@ async def _run_external_seed_import_task(
         stats = {
             "duration_ms": duration_ms,
             "created": result.created,
+            "created_as_draft": result.createdAsDraft,
             "updated": result.updated,
             "errors_count": len(result.errors or []),
             "seed_ids_count": len(result.seedIds or []),
@@ -2332,6 +3330,8 @@ async def get_external_seed_import_task(
             "tool": data.get("tool"),
             "mode": data.get("mode"),
             "created": int(data.get("created_count") or 0),
+            # Of `created`, the drafts (the task table has no column for it; it rides in `stats`).
+            "createdAsDraft": int(_ensure_json_obj(data.get("stats")).get("created_as_draft") or 0),
             "updated": int(data.get("updated_count") or 0),
             "errors": [str(x) for x in _ensure_json_list(data.get("errors")) if str(x)],
             "warnings": [str(x) for x in _ensure_json_list(_ensure_json_obj(data.get("stats")).get("warnings")) if str(x)],
@@ -2350,11 +3350,17 @@ async def import_external_seeds_csv(
     req: Request,
     background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_employee),
-    market: str = Query("US"),
+    # The market for rows that carry no `market` column. Optional (a sheet may declare every row's),
+    # never defaulted: a row with neither is refused (`_seed_market_refusal`).
+    market: Optional[str] = Query(None),
     tool: str = Query("*"),
     mode: str = Query("upsert"),
     async_import: bool = Query(False, alias="async"),
 ) -> ExternalSeedsCsvImportResponse:
+    if str(market or "").strip():
+        market = _declared_seed_market(market)
+    else:
+        market = None
     raw = await req.body()
     text = raw.decode("utf-8", errors="replace")
     if not text.strip():
@@ -2380,7 +3386,8 @@ async def import_external_seeds_csv(
             """,
             {
                 "id": task_id,
-                "market": _normalize_market(market),
+                # NOT NULL column; '' = no sheet-wide market (every row declares its own).
+                "market": market or "",
                 "tool": _normalize_tool(tool),
                 "mode": str(mode or "upsert").strip().lower(),
                 "created_by_employee_id": created_by,
@@ -2413,7 +3420,7 @@ async def _import_external_seeds_csv_text(
     *,
     text: str,
     current_user: dict,
-    market: str,
+    market: Optional[str],
     tool: str,
     mode: str,
 ) -> ExternalSeedsCsvImportResponse:
@@ -2428,14 +3435,17 @@ async def _import_external_seeds_csv_text(
       - market, tool, title, image_url, price_amount, price_currency, availability
       - utm_template, partner_type, disclosure_text, notes
       - attached_product_key, attached_variant_id
-      - status (active|disabled)
+      - status (active|disabled): applied to an EXISTING seed. A NEW seed is created as a draft (or
+        disabled when the column says so) and is served only once published (FIX_PLAN D-11). `active` on an
+        existing seed that is not live publishes it through `_publish_seed`, the same checked step as a PATCH.
     """
     await _ensure_external_seeds_table()
 
     if not text.strip():
         raise HTTPException(status_code=400, detail="EMPTY_CSV")
 
-    default_market = _normalize_market(market)
+    # No US fallback: a row files under its own `market` column or this declared one, else it is refused.
+    default_market = market_registry.normalize_market(market)
     default_tool = _normalize_tool(tool)
     mode_norm = str(mode or "upsert").strip().lower()
     if mode_norm not in ("create", "upsert"):
@@ -2450,19 +3460,25 @@ async def _import_external_seeds_csv_text(
     )
 
     created = 0
+    created_as_draft = 0
     updated = 0
     errors: List[str] = []
     warnings: List[str] = []
     seed_ids: List[str] = []
 
     employee_id = current_user.get("employee_id") or current_user.get("employeeId")
-    created_by = str(current_user.get("email") or employee_id or "")
+    # The creator of every seed this import CREATES (a stable identity, never a display name). An update keeps the
+    # row's creator: `created_by_employee_id` is who created the seed, the self-approval check reads it.
+    created_by = _seed_creator_stamp(current_user)
 
     if is_catalog_export:
         # Catalog-style import (one row per variant, grouped into a single seed per Product URL).
         # Example: Tom Ford export CSV.
         groups: Dict[str, Dict[str, Any]] = {}
         group_meta: Dict[str, Dict[str, Any]] = {}
+        # Products with a variant row whose market was refused: the whole product is held, since
+        # importing only the rows that did declare a market would file it with variants missing.
+        market_refused_product_urls: set[str] = set()
 
         for idx, row in enumerate(reader, start=2):
             try:
@@ -2473,7 +3489,11 @@ async def _import_external_seeds_csv_text(
                     raise ValueError("MISSING_PRODUCT_URL")
                 product_url = _normalize_seed_url_for_id(_require_http_url(product_url_raw))
 
-                row_market = _normalize_market(nrow.get("market") or default_market)
+                row_market_refusal = _seed_market_refusal(nrow.get("market") or default_market)
+                if row_market_refusal is not None:
+                    market_refused_product_urls.add(product_url)
+                    raise ValueError(row_market_refusal)
+                row_market = market_registry.normalize_market(nrow.get("market") or default_market)
                 row_tool = _normalize_tool(nrow.get("tool") or default_tool)
 
                 product_title = str(nrow.get("product_title") or nrow.get("title") or "").strip() or None
@@ -2592,6 +3612,8 @@ async def _import_external_seeds_csv_text(
 
                 if not external_product_id or not dest:
                     raise ValueError("INVALID_GROUP")
+                if dest in market_refused_product_urls:
+                    raise ValueError(f"VARIANT_ROW_MARKET_REFUSED:{dest}")
 
                 # Deduplicate + sort variants so primary price is stable (min price first).
                 seen_variant_ids: set[str] = set()
@@ -2684,7 +3706,8 @@ async def _import_external_seeds_csv_text(
                 if existing_row:
                     existing = dict(existing_row)
                     seed_id = str(existing.get("id"))
-                    seed_data = _ensure_json_obj(existing.get("seed_data"))
+                    before_seed_data = _ensure_json_obj(existing.get("seed_data"))
+                    seed_data = copy.deepcopy(before_seed_data)
                     seed_data["external_product_id"] = seed_data.get("external_product_id") or external_product_id
                     seed_data["source"] = seed_data.get("source") or "employee_seed_csv_catalog"
                     if title is not None:
@@ -2693,10 +3716,12 @@ async def _import_external_seeds_csv_text(
                         seed_data["brand"] = brand
                     if description is not None:
                         seed_data["description"] = description
+                        seed_data[SEED_DESCRIPTION_SOURCE_KEY] = SEED_DESCRIPTION_SOURCE_EMPLOYEE
                     if image_url is not None:
                         seed_data["image_url"] = image_url
                     if image_urls:
                         seed_data["image_urls"] = image_urls
+                        seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = SEED_IMAGE_URLS_SOURCE_EMPLOYEE
                     if availability is not None:
                         seed_data["availability"] = availability
                     if variants:
@@ -2712,7 +3737,6 @@ async def _import_external_seeds_csv_text(
                         "canonical_url": canonical_url_update,
                         "domain": domain_update,
                         "seed_data": _seed_data_payload(seed_data),
-                        "created_by_employee_id": str(employee_id) if employee_id else None,
                     }
                     set_clauses = [
                         "external_product_id = :external_product_id",
@@ -2721,7 +3745,6 @@ async def _import_external_seeds_csv_text(
                         "domain = :domain",
                         "seed_data = :seed_data",
                         "updated_at = NOW()",
-                        "created_by_employee_id = :created_by_employee_id",
                     ]
 
                     if title is not None:
@@ -2740,7 +3763,30 @@ async def _import_external_seeds_csv_text(
                         update_values["availability"] = availability
                         set_clauses.append("availability = :availability")
 
-                    await _execute_seed_data_stmt(
+                    # A CONTENT EDIT (review P2-1/P2-2), as a PATCH: the importer becomes an author, and a LIVE seed
+                    # is not rewritten: the row is saved as a revision draft awaiting another reviewer.
+                    after_row = {**existing, **{k: v for k, v in update_values.items() if k not in ("id", "seed_data")}}
+                    content_changed = _seed_content_changed(existing, before_seed_data, after_row, seed_data)
+                    authors = _merge_seed_authors(existing.get("created_by_employee_id"), created_by) if content_changed else (
+                        existing.get("created_by_employee_id"))
+                    if content_changed and _seed_status_of(existing) == "active" and True:
+                        revision_id = await _insert_seed_revision(
+                            live_row=existing, values=update_values, seed_data=seed_data, created_by=created_by,
+                            price_edited=_seed_price_changed(existing, before_seed_data, after_row, seed_data),
+                        )
+                        warnings.append(
+                            f"Group {group_key}: seed {seed_id} is live; the change was saved as revision draft {revision_id}, "
+                            "not served until another reviewer approves it"
+                        )
+                        updated += 1
+                        seed_ids.append(revision_id)
+                        continue
+                    if content_changed:
+                        update_values["created_by_employee_id"] = authors
+                        set_clauses.append(_AUTHORS_SET_CLAUSE)
+
+                    await _write_seed_against_snapshot(
+                        existing,
                         f"UPDATE external_product_seeds SET {', '.join(set_clauses)} WHERE id = :id",
                         update_values,
                     )
@@ -2754,8 +3800,10 @@ async def _import_external_seeds_csv_text(
                     "title": title,
                     "brand": brand,
                     "description": description,
+                    **({SEED_DESCRIPTION_SOURCE_KEY: SEED_DESCRIPTION_SOURCE_EMPLOYEE} if description else {}),
                     "image_url": image_url,
                     "image_urls": image_urls,
+                    **({SEED_IMAGE_URLS_SOURCE_KEY: SEED_IMAGE_URLS_SOURCE_EMPLOYEE} if image_urls else {}),
                     "availability": availability,
                     "variants": variants,
                     "disclosure_text": DEFAULT_DISCLOSURE_TEXT,
@@ -2808,7 +3856,8 @@ async def _import_external_seeds_csv_text(
                         "price_currency": price_currency,
                         "availability": availability,
                         "seed_data": _seed_data_payload(seed_data),
-                        "status": "active",
+                        # FIX_PLAN D-11: a NEW imported seed is a draft until someone publishes it.
+                        "status": NEW_EMPLOYEE_SEED_STATUS,
                         "notes": None,
                         "created_by_employee_id": created_by,
                         "attached_product_key": None,
@@ -2818,6 +3867,7 @@ async def _import_external_seeds_csv_text(
                     },
                 )
                 created += 1
+                created_as_draft += 1
                 seed_ids.append(seed_id)
             except HTTPException as exc:
                 errors.append(f"Group {group_key}: {exc.detail}")
@@ -2831,7 +3881,7 @@ async def _import_external_seeds_csv_text(
                     raise ValueError("MISSING_DESTINATION_URL")
                 dest = _normalize_seed_url_for_id(_require_http_url(destination_url))
 
-                row_market = _normalize_market(row.get("market") or default_market)
+                row_market = _declared_seed_market(row.get("market") or default_market)
                 row_tool = _normalize_tool(row.get("tool") or default_tool)
 
                 title = str(row.get("title") or "").strip() or None
@@ -2927,7 +3977,8 @@ async def _import_external_seeds_csv_text(
                 if existing_row:
                     existing = dict(existing_row)
                     seed_id = str(existing.get("id"))
-                    seed_data = _ensure_json_obj(existing.get("seed_data"))
+                    before_seed_data = _ensure_json_obj(existing.get("seed_data"))
+                    seed_data = copy.deepcopy(before_seed_data)
                     seed_data["external_product_id"] = seed_data.get("external_product_id") or external_product_id
                     seed_data["source"] = seed_data.get("source") or "employee_seed_csv"
 
@@ -2935,6 +3986,7 @@ async def _import_external_seeds_csv_text(
                         seed_data["title"] = title
                     if description is not None:
                         seed_data["description"] = description
+                        seed_data[SEED_DESCRIPTION_SOURCE_KEY] = SEED_DESCRIPTION_SOURCE_EMPLOYEE
                     if image_url is not None:
                         seed_data["image_url"] = image_url
                     if availability is not None:
@@ -2961,7 +4013,6 @@ async def _import_external_seeds_csv_text(
                         "canonical_url": canonical_url_update,
                         "domain": domain_update,
                         "seed_data": _seed_data_payload(seed_data),
-                        "created_by_employee_id": str(employee_id) if employee_id else None,
                     }
                     set_clauses = [
                         "external_product_id = :external_product_id",
@@ -2970,7 +4021,6 @@ async def _import_external_seeds_csv_text(
                         "domain = :domain",
                         "seed_data = :seed_data",
                         "updated_at = NOW()",
-                        "created_by_employee_id = :created_by_employee_id",
                     ]
 
                     if title is not None:
@@ -3011,10 +4061,52 @@ async def _import_external_seeds_csv_text(
                         update_values["attached_variant_id"] = attached_variant_id or "∅"
                         set_clauses.append("attached_variant_id = :attached_variant_id")
 
-                    await _execute_seed_data_stmt(
-                        f"UPDATE external_product_seeds SET {', '.join(set_clauses)} WHERE id = :id",
-                        update_values,
-                    )
+                    # A CONTENT EDIT (review P2-1/P2-2), as a PATCH: the importer becomes an author, and a LIVE seed
+                    # is not rewritten: the row is saved as a revision draft awaiting another reviewer.
+                    after_row = {**existing, **{k: v for k, v in update_values.items() if k not in ("id", "seed_data")}}
+                    content_changed = _seed_content_changed(existing, before_seed_data, after_row, seed_data)
+                    authors = _merge_seed_authors(existing.get("created_by_employee_id"), created_by) if content_changed else (
+                        existing.get("created_by_employee_id"))
+                    if content_changed and _seed_status_of(existing) == "active" and status != "disabled":
+                        revision_id = await _insert_seed_revision(
+                            live_row=existing, values=update_values, seed_data=seed_data, created_by=created_by,
+                            price_edited=_seed_price_changed(existing, before_seed_data, after_row, seed_data),
+                        )
+                        warnings.append(
+                            f"Row {idx}: seed {seed_id} is live; the change was saved as revision draft {revision_id}, "
+                            "not served until another reviewer approves it"
+                        )
+                        updated += 1
+                        seed_ids.append(revision_id)
+                        continue
+                    if content_changed:
+                        update_values["created_by_employee_id"] = authors
+                        set_clauses.append(_AUTHORS_SET_CLAUSE)
+
+                    update_sql = f"UPDATE external_product_seeds SET {', '.join(set_clauses)} WHERE id = :id"
+                    if status == "active" and _seed_status_of(existing) != "active":
+                        # A PUBLISH (review BD-3): an `active` column on a seed that is not served (a draft, or one
+                        # taken down) runs the one publish step, as `PATCH status=active` does: the destination
+                        # lock, the 409 conflict check and the supersede, in one transaction with this UPDATE.
+                        # A 409 is this row's error and changes nothing; a published seed is then projected.
+                        await _publish_seed(
+                            seed_id=seed_id,
+                            market=existing.get("market"),
+                            tool=existing.get("tool"),
+                            external_product_id=update_values["external_product_id"],
+                            destination_url=dest,
+                            canonical_url=canonical_url_update,
+                            update_sql=update_sql,
+                            update_values=update_values,
+                            actor=current_user,
+                            # The authors AFTER this row: an importer who rewrote the seed may not publish it.
+                            created_by=authors,
+                            expected_version=_seed_review_version(existing),
+                            revision_of=seed_data.get(SEED_REVISION_OF_KEY),
+                        )
+                        await _project_published_seed(seed_id, price_source=_published_price_source(seed_data))
+                    else:
+                        await _write_seed_against_snapshot(existing, update_sql, update_values)
                     updated += 1
                     seed_ids.append(seed_id)
                     continue
@@ -3025,6 +4117,7 @@ async def _import_external_seeds_csv_text(
                     "external_product_id": external_product_id,
                     "title": title,
                     "description": description,
+                    **({SEED_DESCRIPTION_SOURCE_KEY: SEED_DESCRIPTION_SOURCE_EMPLOYEE} if description else {}),
                     "image_url": image_url,
                     "availability": availability,
                     "utm_template": utm_template,
@@ -3081,7 +4174,9 @@ async def _import_external_seeds_csv_text(
                         "price_currency": price_currency,
                         "availability": availability,
                         "seed_data": _seed_data_payload(seed_data),
-                        "status": status if status in ("active", "disabled") else "active",
+                        # FIX_PLAN D-11: a NEW imported seed is a draft until someone publishes it. A
+                        # `status` column may still file it `disabled`; `active` does not skip review.
+                        "status": "disabled" if status == "disabled" else NEW_EMPLOYEE_SEED_STATUS,
                         "notes": notes,
                         "created_by_employee_id": created_by,
                         "attached_product_key": attached_product_key,
@@ -3091,6 +4186,8 @@ async def _import_external_seeds_csv_text(
                     },
                 )
                 created += 1
+                if status != "disabled":
+                    created_as_draft += 1
                 seed_ids.append(seed_id)
             except HTTPException as exc:
                 errors.append(f"Row {idx}: {exc.detail}")
@@ -3098,7 +4195,12 @@ async def _import_external_seeds_csv_text(
                 errors.append(f"Row {idx}: {str(exc)}")
 
     return ExternalSeedsCsvImportResponse(
-        created=created, updated=updated, errors=errors, warnings=warnings, seedIds=seed_ids
+        created=created,
+        createdAsDraft=created_as_draft,
+        updated=updated,
+        errors=errors,
+        warnings=warnings,
+        seedIds=seed_ids,
     )
 
 
@@ -3109,6 +4211,9 @@ async def preview_external_seed(
 ):
     market = _normalize_market(body.market)
     dest = _require_http_url(body.destination_url)
+    # A market the allowlist cannot key allows no domain, named, on every answer below (allowlist_market_refusal).
+    domain_refusal = allowlist_market_refusal(market)
+    domain_refusal_fields = {"domain_allowed_reason": domain_refusal} if domain_refusal else {}
 
     snapshot = None
     try:
@@ -3135,7 +4240,8 @@ async def preview_external_seed(
                 "price_currency": None,
                 "availability": None,
                 "variants": [],
-                "domain_allowed": True,
+                "domain_allowed": domain_refusal is None,
+                **domain_refusal_fields,
             },
         }
 
@@ -3151,6 +4257,8 @@ async def preview_external_seed(
         domain_allowed = await _is_domain_allowed(market=market, destination_url=canonical_url)
     except Exception:
         domain_allowed = True
+    if domain_refusal:
+        domain_allowed = False
 
     variants = []
     image_urls: list[str] = []
@@ -3160,15 +4268,37 @@ async def preview_external_seed(
         raw_variants = evidence.get("variants")
         if isinstance(raw_variants, list):
             variants = raw_variants
-        raw_images = evidence.get("image_urls") or evidence.get("images")
-        if isinstance(raw_images, list):
-            image_urls = [str(u).strip() for u in raw_images if isinstance(u, str) and str(u).strip()]
-        raw_desc = evidence.get("description")
-        if isinstance(raw_desc, str) and raw_desc.strip():
-            description = raw_desc.strip()
+        content = _snapshot_evidence_content(evidence)
+        image_urls = content["image_urls"]
+        description = content["description"]
+
+    # THE PREVIEW FEEDS WRITERS: the portal's create form pre-fills its price and variants from it, and the ops
+    # `sync-variants` mode PATCHes its variants (be#2764 review P2-E). With EXTERNAL_SEED_AMBIGUOUS_PRICE_GUARD
+    # `on`, a page whose pricing node does not name the served URL shows no price and no variants, as creation
+    # would store none. The preview has no typed title, so it decides by url alone (a creation whose typed title
+    # names the node still takes the page's price and variants itself). `shadow` only reports. Never raises.
+    price_amount = getattr(snapshot, "price_amount", None)
+    price_currency = getattr(snapshot, "price_currency", None)
+    ambiguous_price: Optional[Dict[str, Any]] = None
+    ambiguous_mode = destination_liveness.ambiguous_price_guard_mode()
+    if ambiguous_mode != "off":
+        try:
+            decision = destination_liveness.ambiguous_price_decision(
+                evidence=evidence, requested_url=_normalize_offer_url(str(dest)), seed_title=None
+            )
+        except Exception:  # noqa: BLE001 - the preview is best-effort
+            decision = None
+        if decision is not None:
+            refused = bool(decision.get("refusal")) and ambiguous_mode == "on"
+            ambiguous_price = {"mode": ambiguous_mode, "refused": refused,
+                               **{k: decision.get(k) for k in ("refusal", "priced_identities", "url_relation")}}
+            if refused:
+                price_amount = price_currency = None
+                variants = []
 
     return {
         "status": "success",
+        **({"ambiguous_price": ambiguous_price} if ambiguous_price is not None else {}),
         "preview": {
             "url": dest,
             "canonical_url": canonical_url,
@@ -3179,13 +4309,29 @@ async def preview_external_seed(
             "description": description,
             "image_url": getattr(snapshot, "image_url", None),
             "image_urls": image_urls,
-            "price_amount": getattr(snapshot, "price_amount", None),
-            "price_currency": getattr(snapshot, "price_currency", None),
+            "price_amount": price_amount,
+            "price_currency": price_currency,
             "availability": getattr(snapshot, "availability", None),
             "variants": variants,
             "domain_allowed": domain_allowed,
+            **domain_refusal_fields,
         },
     }
+
+
+#: What the audit queue lists by default: the served seeds AND the drafts awaiting review (owner decision ED-2: an
+#: APPROVE verdict on a draft publishes it). `?status=` takes one status or a comma-separated list.
+AUDIT_QUEUE_DEFAULT_STATUSES = ("active", NEW_EMPLOYEE_SEED_STATUS)
+
+
+def _audit_queue_statuses(status: Optional[str]) -> List[str]:
+    """`?status=` as a de-duplicated list, trimmed and lower-cased; blank means the default (live + drafts)."""
+    out: List[str] = []
+    for part in str(status or "").split(","):
+        value = part.strip().lower()
+        if value and value not in out:
+            out.append(value)
+    return out or list(AUDIT_QUEUE_DEFAULT_STATUSES)
 
 
 def _build_external_seed_audit_where_clauses(
@@ -3197,8 +4343,15 @@ def _build_external_seed_audit_where_clauses(
     market: Optional[str],
     seed_id: Optional[str],
 ) -> tuple[list[str], Dict[str, Any]]:
-    where = ["status = :status"]
-    values: Dict[str, Any] = {"status": status}
+    statuses = _audit_queue_statuses(status)
+    values: Dict[str, Any] = {}
+    if len(statuses) == 1:
+        where = ["status = :status"]
+        values["status"] = statuses[0]
+    else:
+        names = [f"status_{i}" for i in range(len(statuses))]
+        where = [f"status IN ({', '.join(':' + n for n in names)})"]
+        values.update(dict(zip(names, statuses)))
 
     if attached is True:
         where.append("attached_product_key IS NOT NULL")
@@ -3268,6 +4421,7 @@ async def _fetch_external_seed_rows_for_audit(
           seed_data,
           status, notes, created_by_employee_id,
           attached_product_key, attached_variant_id,
+          seller_ref, seed_kind,
           created_at, updated_at
         FROM external_product_seeds
         WHERE {" AND ".join(where)}
@@ -3279,7 +4433,9 @@ async def _fetch_external_seed_rows_for_audit(
     return [dict(row) for row in rows]
 
 
-def _build_external_seed_audit_response_item(row: Dict[str, Any]) -> Dict[str, Any]:
+def _build_external_seed_audit_response_item(
+    row: Dict[str, Any], current_user: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     audit_result = audit_external_seed_row(row)
     item = build_external_seed_audit_item(row, audit_result)
     seed = item.get("seed") or {}
@@ -3287,6 +4443,11 @@ def _build_external_seed_audit_response_item(row: Dict[str, Any]) -> Dict[str, A
         seed["created_at"] = _to_iso(row.get("created_at"))
     if row.get("updated_at"):
         seed["updated_at"] = _to_iso(row.get("updated_at"))
+    # May THIS viewer approve it (their role, and not their own seed)? The portal hides the approve control if not.
+    item["publish_permission"] = _seed_publish_permission(row, current_user)
+    item["revision_of"] = _ensure_json_obj(row.get("seed_data")).get(SEED_REVISION_OF_KEY)
+    if _seed_status_of(row) == NEW_EMPLOYEE_SEED_STATUS:
+        item["review_version"] = _seed_review_version(row)
     return item
 
 
@@ -3421,7 +4582,7 @@ async def _delete_employee_pci_kb_scope_review_row(sku_key: str) -> None:
 async def list_external_seed_audit_queue(
     q: Optional[str] = Query(default=None),
     attached: Optional[bool] = Query(default=None),
-    status: str = Query(default="active"),
+    status: str = Query(default=",".join(AUDIT_QUEUE_DEFAULT_STATUSES)),
     merchant_id: Optional[str] = Query(default=None),
     domain: Optional[str] = Query(default=None),
     market: Optional[str] = Query(default=None),
@@ -3434,9 +4595,18 @@ async def list_external_seed_audit_queue(
 ):
     await _ensure_external_seeds_table()
     if merchant_id:
-        inventory = await fetch_merchant_referral_inventory(merchant_id=merchant_id, status=status)
+        # The merchant inventory reads one status at a time; the queue's statuses are read in turn, in order.
+        inventory_rows: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for one_status in _audit_queue_statuses(status):
+            inventory = await fetch_merchant_referral_inventory(merchant_id=merchant_id, status=one_status)
+            for inv_row in inventory["rows"]:
+                inv_id = str(inv_row.get("id") or "")
+                if inv_id and inv_id not in seen_ids:
+                    seen_ids.add(inv_id)
+                    inventory_rows.append(inv_row)
         rows = filter_referral_inventory_rows(
-            inventory["rows"],
+            inventory_rows,
             q=q,
             attached=attached,
             domain=domain,
@@ -3463,11 +4633,13 @@ async def list_external_seed_audit_queue(
             result,
             severity=severity or "",
             anomaly_type=anomaly_type or "",
-            flagged_only=bool(flagged_only),
+            # A draft awaits a verdict whether or not the machine audit flagged it, so `flagged_only` never
+            # hides one (an explicit severity / anomaly filter still applies).
+            flagged_only=bool(flagged_only) and _seed_status_of(row) != NEW_EMPLOYEE_SEED_STATUS,
         )
     ]
 
-    items = [_build_external_seed_audit_response_item(row) for row, _ in filtered_pairs]
+    items = [_build_external_seed_audit_response_item(row, current_user) for row, _ in filtered_pairs]
     items.sort(key=audit_item_sort_key)
 
     return {
@@ -3517,11 +4689,408 @@ async def get_external_seed_audit(
             raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
         rows = [dict(row)]
 
-    item = _build_external_seed_audit_response_item(rows[0])
+    item = _build_external_seed_audit_response_item(rows[0], current_user)
     return {
         "status": "success",
         "item": item,
     }
+
+
+class ExternalSeedAuditVerdictRequest(BaseModel):
+    verdict: Literal["approve", "reject"]
+    reason: Optional[str] = Field(default=None, max_length=500)
+    review_version: Optional[str] = Field(default=None, min_length=64, max_length=64)
+
+
+_SEED_REVIEW_TARGET_TYPE = "external_seed"
+_SEED_REVIEW_ACTIONS = {"approve": "external_seed.review.approve", "reject": "external_seed.review.reject"}
+
+
+@router.get("/external-seeds/{seed_id}/review-events")
+async def list_external_seed_review_events(
+    seed_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: dict = Depends(get_current_employee),
+):
+    """Read explicit audit-queue verdicts for this seed, newest first."""
+    log = employee_audit_logs
+    rows = await database.fetch_all(
+        log.select().where(
+            log.c.target_type == _SEED_REVIEW_TARGET_TYPE,
+            log.c.target_id == seed_id,
+            log.c.action.in_(tuple(_SEED_REVIEW_ACTIONS.values())),
+        ).order_by(log.c.created_at.desc(), log.c.id.desc()).limit(limit)
+    )
+    return {
+        "status": "success",
+        "items": [
+            {
+                "id": row["id"],
+                "actor_employee_id": row["actor_employee_id"],
+                "action": row["action"],
+                "reason": row["reason"],
+                "before": _ensure_json_obj(row["before_json"]),
+                "after": _ensure_json_obj(row["after_json"]),
+                "created_at": _to_iso(row["created_at"]),
+            }
+            for row in rows
+        ],
+    }
+
+
+async def _store_seed_review_event(
+    *, before: Dict[str, Any], verdict: str, reason: Optional[str], actor: Dict[str, Any],
+) -> None:
+    """Persist the locked before/after pair in the verdict's transaction."""
+    seed_id = str(before["id"])
+    row = await database.fetch_one("SELECT * FROM external_product_seeds WHERE id = :id", {"id": seed_id})
+    if row is None:
+        raise RuntimeError("seed disappeared during audit verdict")
+    after = dict(row)
+    actor_ids = (_norm_text(actor.get(key)) for key in _ACTOR_ID_KEYS)
+    actor_id = next((value for value in actor_ids if value and "@" not in value), None)
+    await database.execute(
+        employee_audit_logs.insert().values(
+            actor_employee_id=actor_id,
+            actor_email=actor.get("email"),
+            action=_SEED_REVIEW_ACTIONS[verdict],
+            target_type=_SEED_REVIEW_TARGET_TYPE,
+            target_id=seed_id,
+            reason=(reason or "").strip() or None,
+            before_json={"status": _seed_status_of(before), "review_version": _seed_review_version(before)},
+            after_json={"status": _seed_status_of(after), "review_version": _seed_review_version(after)},
+        )
+    )
+
+
+def _audit_verdict_note(verdict: str, *, reviewer: str, reason: Optional[str]) -> str:
+    """The trace a verdict leaves on the seed's notes: who decided what, and why when they said."""
+    note = f" audit_{verdict}:{reviewer or 'unknown'}"
+    cleaned = " ".join(str(reason or "").split())[:200]
+    return f"{note} ({cleaned})" if cleaned else note
+
+
+@router.post("/external-seeds/{seed_id}/audit-verdict")
+async def record_external_seed_audit_verdict(
+    seed_id: str,
+    body: ExternalSeedAuditVerdictRequest,
+    current_user: dict = Depends(get_current_employee),
+):
+    """The audit queue's verdict on a DRAFT (owner decision ED-2).
+
+    * `approve` publishes the draft through `_publish_seed`, the same step as `PATCH status=active`: the
+      destination lock, the 409 `SEED_ACTIVE_CONFLICT` check, the supersede of the destination's other live seeds
+      in one transaction; then the seed is projected. A 409 changes nothing. Approving a seed that is already
+      live is a no-op success.
+      A REVISION draft whose live seed was taken down or replaced since is a 409 `REVISION_BASE_NOT_LIVE`.
+    * `reject` keeps the draft a draft (not served, not projected) and records the verdict on its notes.
+
+    Any other seed (disabled, paused, ...) is a 409 `SEED_NOT_A_DRAFT`: a verdict never brings a seed someone took
+    down back to life, and a live seed is taken down with `PATCH status=disabled`.
+    """
+    await _ensure_external_seeds_table()
+    row = await database.fetch_one("SELECT * FROM external_product_seeds WHERE id = :id", {"id": seed_id})
+    if not row:
+        raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
+    row = dict(row)
+    current_status = _seed_status_of(row)
+    verdict = body.verdict
+
+    if verdict == "approve":
+        # The role is the approver's whatever the seed's state; the creator check runs in `_publish_seed`.
+        role = _normalize_actor_part(current_user.get("role"))
+        if role not in SEED_PUBLISH_ROLES:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "SEED_PUBLISH_ROLE_FORBIDDEN", "role": role or None, "seed_id": seed_id},
+            )
+    _require_seed_review_version(row, body.review_version)
+    if verdict == "approve" and current_status == "active":
+        return {"status": "success", "verdict": verdict, "seed_status": "active", "published": False, "projected": {}}
+    if current_status != NEW_EMPLOYEE_SEED_STATUS:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "SEED_NOT_A_DRAFT", "seed_status": current_status, "verdict": verdict},
+        )
+
+    note = _audit_verdict_note(verdict, reviewer=_employee_id_from_user(current_user), reason=body.reason)
+
+    async def record_review() -> None:
+        await _store_seed_review_event(before=row, verdict=verdict, reason=body.reason, actor=current_user)
+
+    if verdict == "reject":
+        await _write_seed_against_snapshot(
+            row,
+            "UPDATE external_product_seeds SET notes = COALESCE(notes, '') || :note, updated_at = NOW() "
+            "WHERE id = :id",
+            {"id": seed_id, "note": note},
+            after_update=record_review,
+        )
+        return {
+            "status": "success", "verdict": verdict, "seed_status": current_status, "published": False,
+            "projected": {},
+        }
+
+    # The identity a PATCH publish would give it: the stored id, else the seed_data's, else the URL's.
+    external_product_id = (
+        row.get("external_product_id")
+        or _ensure_json_obj(row.get("seed_data")).get("external_product_id")
+        or _stable_external_product_id(row.get("canonical_url") or row.get("destination_url") or "")
+    )
+    await _publish_seed(
+        seed_id=seed_id,
+        market=row.get("market"),
+        tool=row.get("tool"),
+        external_product_id=external_product_id,
+        destination_url=row.get("destination_url"),
+        canonical_url=row.get("canonical_url"),
+        update_sql=(
+            "UPDATE external_product_seeds SET status = 'active', external_product_id = :external_product_id, "
+            "notes = COALESCE(notes, '') || :note, updated_at = NOW() WHERE id = :id"
+        ),
+        update_values={"id": seed_id, "external_product_id": external_product_id, "note": note},
+        actor=current_user,
+        created_by=row.get("created_by_employee_id"),
+        expected_version=_seed_review_version(row),
+        revision_of=_ensure_json_obj(row.get("seed_data")).get(SEED_REVISION_OF_KEY),
+        after_update=record_review,
+    )
+    # As a PATCH publish: projected; the price is vouched for only when the draft is a revision that moved it.
+    projected = await _project_published_seed(
+        seed_id, price_source=_published_price_source(_ensure_json_obj(row.get("seed_data")))
+    )
+    return {"status": "success", "verdict": verdict, "seed_status": "active", "published": True, "projected": projected}
+
+
+@router.get("/external-seeds/{seed_id}/projection")
+async def get_external_seed_projection(
+    seed_id: str,
+    review_version: str = Query(..., min_length=64, max_length=64),
+    current_user: dict = Depends(get_current_employee),
+):
+    """Read back catalog coverage for the specific version the caller inspected."""
+    from services.external_seed_projection_readback import read_external_seed_projection
+
+    async with database.transaction():
+        row = await _lock_seed_snapshot(seed_id, review_version)
+        projection = await read_external_seed_projection(
+            database, seed_id=seed_id, market=seed_row_market(row), seller_ref=row.get("seller_ref"),
+            status=_seed_status_of(row), variants=_seed_variants(_ensure_json_obj(row.get("seed_data"))),
+            destination_url=row.get("destination_url"),
+        )
+    return {"seed_id": seed_id, "review_version": review_version, "projection": projection}
+
+
+class MachineSeedReviewRequest(BaseModel):
+    request_id: uuid.UUID
+    review_version: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+    class Config:
+        extra = "forbid"
+
+
+async def _machine_seed_reviewer(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security),
+) -> str:
+    if os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_ENABLED") != "true" or not _seed_publish_locks_enabled():
+        raise HTTPException(status_code=404, detail="SEED_MACHINE_REVIEW_DISABLED")
+    audience = (os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_AUDIENCE") or "").strip()
+    email = (os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_SERVICE_ACCOUNT") or "").strip().lower()
+    subject = (os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_SERVICE_SUBJECT") or "").strip()
+    if not audience or not email.endswith(".iam.gserviceaccount.com") or not subject.isascii() or not subject.isdigit():
+        raise HTTPException(status_code=503, detail="SEED_MACHINE_REVIEW_UNCONFIGURED")
+    if audience == gateway_oidc_auth.configured_audience() or email in gateway_oidc_auth.configured_service_accounts():
+        raise HTTPException(status_code=503, detail="SEED_MACHINE_REVIEW_UNCONFIGURED")
+    if not credentials:
+        raise HTTPException(status_code=401, detail="SEED_MACHINE_REVIEW_IDENTITY_REQUIRED")
+    try:
+        principal = await asyncio.wait_for(
+            run_in_threadpool(
+                gateway_oidc_auth.verify_google_service_identity, credentials.credentials,
+                audience=audience, allowed={email},
+            ),
+            timeout=gateway_oidc_auth.VERIFY_TIMEOUT_SECONDS,
+        )
+    except (gateway_oidc_auth._Refused, asyncio.TimeoutError):
+        raise HTTPException(status_code=401, detail="SEED_MACHINE_REVIEW_IDENTITY_REQUIRED") from None
+    if principal.get("sub") != subject:
+        raise HTTPException(status_code=401, detail="SEED_MACHINE_REVIEW_IDENTITY_REQUIRED")
+    return f"{email}:{subject}"
+
+
+def _machine_review_replay(
+    receipt: Optional[Dict[str, Any]], *, seed_id: str, review_version: str, reviewer_identity: str,
+) -> Optional[Dict[str, Any]]:
+    if receipt is None:
+        return None
+    if (receipt["seed_id"], receipt["review_version"], receipt["reviewer_identity"]) != (
+        seed_id, review_version, reviewer_identity,
+    ):
+        raise HTTPException(status_code=409, detail="SEED_MACHINE_REVIEW_REQUEST_CONFLICT")
+    return receipt
+
+
+@router.post("/external-seeds/{seed_id}/machine-review")
+async def run_external_seed_machine_review(
+    seed_id: str,
+    body: MachineSeedReviewRequest,
+    reviewer_identity: str = Depends(_machine_seed_reviewer),
+):
+    from services import external_seed_review_pilot as pilot
+    from services.external_seed_machine_review_ledger import load_machine_review, append_machine_review
+
+    listing = pilot.machine_review_listing(seed_id)
+    if not listing:
+        raise HTTPException(status_code=404, detail="SEED_MACHINE_REVIEW_OUT_OF_SCOPE")
+    request_id = str(body.request_id)
+    replay_key = {"seed_id": seed_id, "review_version": body.review_version, "reviewer_identity": reviewer_identity}
+    replay = _machine_review_replay(await load_machine_review(database, request_id), **replay_key)
+    if replay:
+        return replay
+    raw = await database.fetch_one("SELECT * FROM external_product_seeds WHERE id = :id", {"id": seed_id})
+    if not raw:
+        raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
+    row = dict(raw)
+    _require_seed_review_version(row, body.review_version)
+    if row.get("external_product_id") != _stable_external_product_id(listing.url) or not pilot.draft_matches_listing(
+        row, _ensure_json_obj(row.get("seed_data")), listing,
+    ):
+        raise HTTPException(status_code=409, detail="SEED_MACHINE_REVIEW_SCOPE_CHANGED")
+
+    # External calls happen before the write transaction. Receipts are produced on this server.
+    try:
+        evidence = await asyncio.wait_for(pilot.capture_shopify_evidence(listing), timeout=25)
+    except asyncio.TimeoutError:
+        evidence = {"reason": "storefront_read_timeout"}
+    review = await pilot.adjudicate(seed_id, body.review_version, listing, evidence) if evidence.get("sources") else {}
+    decision = {"evidence": evidence, "review": review.get("result"), "receipts": review.get("receipts", {})}
+    evidence_digest = review.get("evidence_digest") or hashlib.sha256(
+        json.dumps(evidence, sort_keys=True).encode(),
+    ).hexdigest()
+    destination_allowed = bool(review.get("eligible")) and await _is_domain_allowed(
+        market="US", destination_url=listing.url,
+    )
+
+    async with database.transaction():
+        await database.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(:lock_key))",
+            {"lock_key": f"external_seed_machine_review|{request_id}"},
+        )
+        replay = _machine_review_replay(await load_machine_review(database, request_id), **replay_key)
+        if replay:
+            return replay
+        await _lock_seed_publish_destination(market="US", tool="*", urls=listing.listing_urls)
+        row = await _lock_seed_snapshot(seed_id, body.review_version)
+        if not pilot.draft_matches_listing(row, _ensure_json_obj(row.get("seed_data")), listing):
+            raise HTTPException(status_code=409, detail="SEED_MACHINE_REVIEW_SCOPE_CHANGED")
+
+        reason = evidence.get("reason")
+        if not reason and not review.get("eligible"):
+            reason = "model_review_held"
+        if not reason and not (
+            timedelta(0) <= datetime.now(timezone.utc) - datetime.fromisoformat(evidence["captured_at"])
+            <= pilot.EVIDENCE_MAX_AGE
+        ):
+            reason = "storefront_evidence_expired"
+        if not reason and not destination_allowed:
+            reason = "outbound_destination_not_allowed"
+        if not reason:
+            findings = audit_external_seed_row(row)["findings"]
+            blockers = [finding["anomaly_type"] for finding in findings if finding.get("severity") in ("blocker", "review")]
+            if blockers:
+                decision["audit_finding_codes"] = blockers
+                reason = "seed_rule_audit_held"
+        if not reason:
+            seller = await database.fetch_one(
+                """
+                SELECT merchant_id FROM catalog_merchants
+                WHERE merchant_id = :id AND source_ref = :domain AND status = 'observed'
+                FOR SHARE
+                """,
+                {"id": listing.seller_ref, "domain": listing.seller_host},
+            )
+            if seller is None:
+                reason = "observed_seller_changed"
+        if not reason:
+            conflict = await database.fetch_one(
+                """
+                SELECT id FROM external_product_seeds
+                WHERE status = 'active' AND id <> :id AND market = 'US' AND tool = '*'
+                  AND (destination_url = ANY(CAST(:urls AS text[]))
+                    OR canonical_url = ANY(CAST(:urls AS text[]))
+                    OR external_product_id = ANY(CAST(:product_ids AS text[])))
+                LIMIT 1
+                """,
+                {"id": seed_id, "urls": list(listing.listing_urls),
+                 "product_ids": [_stable_external_product_id(url) for url in listing.listing_urls]},
+            )
+            if conflict is not None:
+                reason = "active_seed_conflict"
+        if not reason and listing is pilot.SCOPED_LISTING:
+            native_id, gtin, *_ = listing.variants[0]
+            duplicate = await database.fetch_val(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM catalog_skus s JOIN catalog_products p USING (product_key)
+                    WHERE s.suppressed_at IS NULL AND p.suppressed_at IS NULL
+                      AND (s.barcode = ANY(CAST(:barcodes AS text[]))
+                        OR (s.merchant_id = :seller AND s.source_variant_id = :variant))
+                )
+                """,
+                {"barcodes": [gtin.zfill(n) for n in (12, 13, 14)],
+                 "seller": listing.seller_ref, "variant": native_id},
+            )
+            if duplicate:
+                reason = "existing_catalog_variant_conflict"
+        if not reason and (
+            not listing.machine_activation_allowed
+            or os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_ACTIVATION_ENABLED") != "true"
+        ):
+            reason = "observe_only"
+        if not reason and os.getenv("EXTERNAL_SEED_MACHINE_REVIEW_ACTIVATION_VERSION") != body.review_version:
+            reason = "activation_version_not_pinned"
+        if not reason:
+            audit = employee_audit_logs
+            prior_rejection = await database.fetch_one(
+                audit.select().with_only_columns(audit.c.id).where(
+                    audit.c.target_type == _SEED_REVIEW_TARGET_TYPE,
+                    audit.c.target_id == seed_id,
+                    audit.c.action == _SEED_REVIEW_ACTIONS["reject"],
+                ).limit(1)
+            )
+            if prior_rejection is not None:
+                reason = "employee_rejection_recorded"
+
+        active_version = None
+        if reason:
+            decision["hold_reason"] = reason
+        else:
+            # The machine scope is one draft. A conflicting live seed is never superseded here.
+            try:
+                activated = await database.fetch_one(
+                    """
+                    UPDATE external_product_seeds
+                    SET status = 'active', updated_at = NOW()
+                    WHERE id = :id AND status = 'draft'
+                    RETURNING *
+                    """,
+                    {"id": seed_id},
+                )
+            except Exception as exc:
+                if _is_active_seed_unique_violation(exc):
+                    raise HTTPException(status_code=409, detail="SEED_ACTIVE_CONFLICT") from exc
+                raise
+            if activated is None:
+                raise HTTPException(status_code=409, detail="SEED_VERSION_CHANGED")
+            active_version = _seed_review_version(dict(activated))
+        receipt = await append_machine_review(
+            database, request_id=request_id, **replay_key, policy_version=listing.policy_version,
+            evidence_digest=evidence_digest, outcome="hold" if reason else "activated",
+            decision=decision, active_review_version=active_version,
+        )
+    if active_version:
+        await _project_published_seed(seed_id, price_source=None)
+    return receipt
 
 
 @router.post("/external-seeds/backfill-storefront")
@@ -3533,14 +5102,32 @@ async def backfill_storefront_external_seeds(
     merchant_id = str(body.merchant_id or "").strip()
     if not merchant_id:
         raise HTTPException(status_code=400, detail="MERCHANT_ID_REQUIRED")
+    # Declared, never read off the storefront's prices (ADR-026 decision 1).
+    market = _declared_seed_market(body.market)
 
     candidate_bundle = await _fetch_storefront_referral_seed_candidates(
         merchant_id=merchant_id,
         limit=body.limit,
-        market=body.market,
+        market=market,
     )
     candidates = list(candidate_bundle.get("candidates") or [])
     if body.dry_run:
+        preview_items: List[Dict[str, Any]] = []
+        for candidate in candidates[:20]:
+            existing = await _existing_storefront_referral_seed(candidate)
+            preview_items.append(
+                {
+                    "action": "preview",
+                    # An existing seed keeps the market it is filed under (the real run never
+                    # re-files it); only a new one takes the declared market.
+                    "market": str(existing.get("market") or "") if existing else market,
+                    "existing_seed_id": existing.get("id") if existing else None,
+                    "attached_product_key": candidate.get("attached_product_key"),
+                    "canonical_url": candidate.get("storefront_url"),
+                    "title": candidate.get("title"),
+                    "external_product_id": candidate.get("external_product_id"),
+                }
+            )
         return {
             "status": "success",
             "merchant_id": merchant_id,
@@ -3552,31 +5139,31 @@ async def backfill_storefront_external_seeds(
             "created": 0,
             "updated": 0,
             "skipped": 0,
-            "items": [
-                {
-                    "action": "preview",
-                    "attached_product_key": candidate.get("attached_product_key"),
-                    "canonical_url": candidate.get("storefront_url"),
-                    "title": candidate.get("title"),
-                    "external_product_id": candidate.get("external_product_id"),
-                }
-                for candidate in candidates[:20]
-            ],
+            "items": preview_items,
         }
 
     employee_id = _employee_id_from_user(current_user)
     created = 0
     updated = 0
     skipped = 0
+    # Of `created` / `updated`, the seeds that are drafts: stored, not served until approved (FIX_PLAN D-11), so the
+    # portal can say "N drafts created" instead of letting a draft-only run look like a run that made nothing usable.
+    created_as_draft = 0
+    updated_as_draft = 0
     items: List[Dict[str, Any]] = []
     for candidate in candidates:
-        result = await _upsert_storefront_referral_seed_candidate(candidate, employee_id=employee_id)
+        result = await _upsert_storefront_referral_seed_candidate(
+            candidate, employee_id=employee_id, created_by=_seed_creator_stamp(current_user)
+        )
         items.append(result)
         action = str(result.get("action") or "")
+        is_draft = _seed_status_of(result) == NEW_EMPLOYEE_SEED_STATUS
         if action == "created":
             created += 1
+            created_as_draft += int(is_draft)
         elif action == "updated":
             updated += 1
+            updated_as_draft += int(is_draft)
         else:
             skipped += 1
 
@@ -3589,7 +5176,9 @@ async def backfill_storefront_external_seeds(
         "dry_run": False,
         "candidate_count": len(candidates),
         "created": created,
+        "created_as_draft": created_as_draft,
         "updated": updated,
+        "updated_as_draft": updated_as_draft,
         "skipped": skipped,
         "items": items[:20],
     }
@@ -3878,7 +5467,7 @@ async def create_external_seed(
     current_user: dict = Depends(get_current_employee),
 ):
     await _ensure_external_seeds_table()
-    market = _normalize_market(body.market)
+    market = _declared_seed_market(body.market)
     tool = _normalize_tool(body.tool)
     dest = _require_http_url(body.destination_url)
 
@@ -3912,15 +5501,12 @@ async def create_external_seed(
     snap_image_urls: list[str] = []
     snap_description: Optional[str] = None
     snap_variants: Optional[List[Dict[str, Any]]] = None
+    content = _snapshot_evidence_content(None)
     evidence = getattr(snapshot, "evidence", None) if snapshot else None
     if isinstance(evidence, dict):
-        raw_images = evidence.get("image_urls") or evidence.get("imageUrls") or evidence.get("images")
-        if isinstance(raw_images, list):
-            snap_image_urls = [str(u).strip() for u in raw_images if isinstance(u, str) and str(u).strip()]
-            snap_image_urls = _dedupe_seed_image_urls(snap_image_urls, limit=20)
-        raw_desc = evidence.get("description")
-        if isinstance(raw_desc, str) and raw_desc.strip():
-            snap_description = raw_desc.strip()
+        content = _snapshot_evidence_content(evidence)
+        snap_image_urls = content["image_urls"]
+        snap_description = content["description"]
         snap_variants = seed_variants_from_evidence(evidence)
 
     match_url = canonical_url or dest
@@ -3929,18 +5515,26 @@ async def create_external_seed(
     # `reset_unreadable_canonical_urls.py` runs; matching on that canonical alone would rewrite
     # the other shade's seed. Candidates are found broadly, then kept only if their
     # `destination_url` is this destination (`_same_destination`).
+    # A DRAFT for this destination is a candidate too, after every live one, so saving the same new seed
+    # twice edits one draft instead of leaving two to publish.
     candidate_rows = await database.fetch_all(
         """
         SELECT *
         FROM external_product_seeds
-        WHERE status = 'active'
+        WHERE status IN ('active', :draft_status)
           AND market = :market
           AND tool = :tool
           AND (canonical_url IN (:match_url, :dest) OR destination_url IN (:match_url, :dest))
-        ORDER BY updated_at DESC, created_at DESC
+        ORDER BY (status = 'active') DESC, updated_at DESC, created_at DESC
         LIMIT 20
         """,
-        {"market": market, "tool": tool, "match_url": match_url, "dest": dest},
+        {
+            "market": market,
+            "tool": tool,
+            "match_url": match_url,
+            "dest": dest,
+            "draft_status": NEW_EMPLOYEE_SEED_STATUS,
+        },
     )
     existing_row = next(
         (r for r in candidate_rows if _same_destination(dest, dict(r).get("destination_url"))),
@@ -3950,6 +5544,11 @@ async def create_external_seed(
     # Merge: employee-provided fields override snapshot-derived values.
     title = (body.title or "").strip() or snap_title
     description = (body.description or "").strip() or snap_description
+    # Where `description` came from, and SEO copy that may only fill an empty one (the owner 2026-10-15).
+    description_origin = (
+        SEED_DESCRIPTION_SOURCE_EMPLOYEE if (body.description or "").strip() else (content["description_source"] if snap_description else None)
+    )
+    fill_only_description = content["fill_only_description"]
     image_url = (body.image_url or "").strip() or snap_image_url
     if not image_url and body.image_urls:
         cleaned = [str(u).strip() for u in body.image_urls if isinstance(u, str) and str(u).strip()]
@@ -3960,15 +5559,138 @@ async def create_external_seed(
         image_url = snap_image_urls[0]
     price_amount = body.price_amount if body.price_amount is not None else snap_price_amount
     price_currency = (body.price_currency or "").strip() or snap_price_currency
+    # A PAGE READ IN ANOTHER MARKET'S CURRENCY IS NOT THIS SEED'S PRICE. A store can geo-serve
+    # another market's page to the crawler, so a seed created from a CAD read stored a CAD row
+    # price. The rule is `foreign_seed_currencies` (region_pricing), shared with variant adoption
+    # and the refresh: a served or acquisition market's currency only, and a re-created seed keeps
+    # the storable currency it is already priced in. It never compares against `market`, which is
+    # a read partition, not the seed's currency (ADR-026). On refusal neither the snapshot's amount
+    # nor its currency is taken; a field the employee stated in the body stands (not validated, by
+    # the owner's decision). A re-create then keeps the row's stored values (below); a new seed
+    # leaves them NULL.
+    existing_dict = dict(existing_row) if existing_row else {}
+    snapshot_price_refused: Optional[Dict[str, Any]] = None
+    refused_currencies = foreign_seed_currencies(
+        [snap_price_currency],
+        row=existing_dict.get("price_currency"),
+        stored=_stated_variant_currencies(_seed_variants(_ensure_json_obj(existing_dict.get("seed_data")))),
+    )
+    if refused_currencies:
+        if body.price_amount is None:
+            price_amount = None
+        if not (body.price_currency or "").strip():
+            price_currency = None
+        snapshot_price_refused = {
+            "reason": "currency_not_storable_for_this_seed",
+            "currencies": refused_currencies,
+            "snapshot_price": {"amount": snap_price_amount, "currency": snap_price_currency},
+        }
+    # WHO WROTE THE TITLE (`_title_source_at_creation`), decided before the guard: only a title a person typed may
+    # name the pricing node, and a body title that is the page's own name (the portal pre-fills it from the preview,
+    # review P2-C) is the page's.
+    existing_title_seed_data = _ensure_json_obj(existing_dict.get("seed_data"))
+    existing_title = existing_title_seed_data.get("title") or existing_dict.get("title")
+    body_title = (body.title or "").strip()
+    title_from_row = bool(existing_row) and not body_title and not snap_title and bool(existing_title)
+    page_identity = evidence.get("jsonld_identity") if isinstance(evidence, dict) else None
+    title_source = _title_source_at_creation(
+        body_title,
+        # The page's own name: the snapshot's title (what the preview showed) and its pricing node's name.
+        page_names=(snap_title, page_identity.get("name") if isinstance(page_identity, dict) else None),
+        existing_seed_data=existing_title_seed_data,
+        existing_title=existing_title,
+        title_from_row=title_from_row,
+        brands=(body.brand, existing_title_seed_data.get("brand"),
+                page_identity.get("brand") if isinstance(page_identity, dict) else None),
+    )
+    typed_title: Optional[str] = None
+    if title_source == SEED_TITLE_SOURCE_EMPLOYEE:
+        typed_title = body_title or (str(existing_title).strip() if title_from_row else "") or None
+    # A PAGE WITH SEVERAL PRICED PRODUCTS PRICES ITSELF AS WHICHEVER SCORED BEST, which on a bundle page was a
+    # COMPONENT: served bundle cards were created at one component's price (2026-11-07). With
+    # EXTERNAL_SEED_AMBIGUOUS_PRICE_GUARD `on`, a pricing node that does not name this seed's product
+    # (`destination_liveness.ambiguous_price_decision`) gives the seed neither its price nor its variants (the snapshot
+    # keeps no price either); a field the employee stated stands. `shadow` only logs the decision.
+    # The body's variants, unless a refusal finds they are the page's (`_body_values_from_the_page`).
+    body_variants = body.variants
+    ambiguous_mode = destination_liveness.ambiguous_price_guard_mode()
+    ambiguous_refused_at_create = False
+    if ambiguous_mode != "off" and snapshot is not None and snapshot_price_refused is None:
+        try:
+            requested_for_guard: Optional[str] = _normalize_offer_url(str(dest))
+        except ValueError:
+            requested_for_guard = None
+        try:
+            decision = destination_liveness.ambiguous_price_decision(
+                evidence=evidence,
+                requested_url=requested_for_guard,
+                # ONLY A TITLE A PERSON TYPED: `title` falls back to the page's, which is the pricing node's name, so
+                # the node would name itself. With no typed title the page is decided by its urls alone.
+                seed_title=typed_title,
+                # As G4 does: the stated brand, else the one this seed already stores.
+                seed_brand=(body.brand or "").strip()
+                or _ensure_json_obj(existing_dict.get("seed_data")).get("brand")
+                or None,
+            ) if requested_for_guard else None
+        except Exception:  # noqa: BLE001 - the guard must never cost a creation
+            logger.warning("ambiguous-price guard raised at creation; priced as without it", exc_info=True)
+            decision = None
+        if decision is not None and decision.get("refusal"):
+            # A PREFILLED PRICE OR VARIANT LIST IS THE PAGE'S, not the employee's (be#2764 review P2-E): the portal
+            # copies the preview's, which on a bundle page are a component's price and the components.
+            page_values = _body_values_from_the_page(
+                body_price_amount=body.price_amount,
+                body_price_currency=body.price_currency,
+                body_variants=body.variants,
+                page_price_amount=snap_price_amount,
+                page_price_currency=snap_price_currency,
+                evidence=evidence,
+            )
+            _log_ambiguous_price_at_create(ambiguous_mode, {
+                **decision,
+                "title_from": title_source if (body_title or snap_title or title_from_row) else "none",
+                "page_values": page_values,
+            })
+            if ambiguous_mode == "on":
+                ambiguous_refused_at_create = True
+                # The AMOUNT is what is ambiguous, never the currency (the currency check above passed): an amount
+                # the employee stated keeps the page's currency beside it, so no amount is stored without one.
+                price_is_the_pages = "price" in page_values
+                if body.price_amount is None or price_is_the_pages:
+                    price_amount = None
+                    if not (body.price_currency or "").strip() or price_is_the_pages:
+                        price_currency = None
+                if "variants" in page_values:
+                    body_variants = None
+                snapshot_price_refused = {
+                    "reason": "ambiguous_product",
+                    "refusal": decision.get("refusal"),
+                    "priced_identities": decision.get("priced_identities"),
+                    "snapshot_price": {"amount": snap_price_amount, "currency": snap_price_currency},
+                    # Body values found to be the page's, and so not stored.
+                    "body_values_from_the_page": page_values,
+                }
+                snap_price_amount = None
+                snap_price_currency = None
+                snap_variants = None
     availability = (body.availability or "").strip() or snap_availability
     utm_template = (body.utm_template or "").strip() or None
     partner_type = (body.partner_type or "").strip() or None
     disclosure_text = (body.disclosure_text or "").strip() or DEFAULT_DISCLOSURE_TEXT
 
+    held_row = dict(existing_row) if existing_row else {}
+    _refuse_unstorable_employee_variants(
+        body_variants,
+        stored_variants=_seed_variants(_ensure_json_obj(held_row.get("seed_data"))),
+        row_currency=held_row.get("price_currency"),
+    )
+    variant_adoption_refused: Optional[Dict[str, Any]] = None
+
     if existing_row:
         row = dict(existing_row)
         seed_id = row.get("id")
         existing_seed_data = _ensure_json_obj(row.get("seed_data"))
+        before_seed_data = copy.deepcopy(existing_seed_data)
         # `destination_url` is rewritten to `dest` below, so the canonical beside it has to be
         # `dest` too -- the row's old canonical is kept only when it still is.
         canonical_url = _canonical_for_destination(dest, page_canonical_url, row.get("canonical_url"))
@@ -3997,7 +5719,7 @@ async def create_external_seed(
         market = market or row.get("market")
         tool = tool or row.get("tool")
 
-        seed_data = dict(existing_seed_data)
+        seed_data = copy.deepcopy(existing_seed_data)
         external_product_id = (
             row.get("external_product_id")
             or seed_data.get("external_product_id")
@@ -4013,13 +5735,27 @@ async def create_external_seed(
         if body.category is not None:
             seed_data["category"] = (body.category or "").strip() or None
         seed_data["title"] = title
-        seed_data["description"] = description
+        seed_data[SEED_TITLE_SOURCE_KEY] = title_source
+        if description and (
+            description_origin == SEED_DESCRIPTION_SOURCE_EMPLOYEE
+            or not str(seed_data.get("description") or "").strip()
+            or _seed_description_is_upgradable(seed_data, content["meta_description"])
+        ):
+            seed_data["description"] = description
+            seed_data[SEED_DESCRIPTION_SOURCE_KEY] = description_origin
+        elif not str(seed_data.get("description") or "").strip() and fill_only_description:
+            seed_data["description"] = fill_only_description
+            seed_data[SEED_DESCRIPTION_SOURCE_KEY] = content["description_refused_source"]
+        # (A read with no usable copy never wipes the seed's own description.)
         seed_data["image_url"] = image_url
         if body.image_urls is not None:
             cleaned = [str(u).strip() for u in body.image_urls if isinstance(u, str) and str(u).strip()]
             seed_data["image_urls"] = _dedupe_seed_image_urls(cleaned, limit=20)
-        elif snap_image_urls:
+            seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = SEED_IMAGE_URLS_SOURCE_EMPLOYEE
+        elif snap_image_urls and seed_data.get(SEED_IMAGE_URLS_SOURCE_KEY) in (None, SEED_IMAGE_URLS_SOURCE_PAGE_READ):
+            # As the refresh: never over a gallery another writer stamped.
             seed_data["image_urls"] = snap_image_urls
+            seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = SEED_IMAGE_URLS_SOURCE_PAGE_READ
         seed_data["availability"] = availability
         seed_data["utm_template"] = utm_template
         seed_data["partner_type"] = partner_type
@@ -4038,93 +5774,139 @@ async def create_external_seed(
                 "availability": snap_availability,
             }
         )
+        if ambiguous_refused_at_create:
+            # A re-create keeps the row's stored price (it is the one this page cannot vouch for): the stamp an earlier
+            # read left would vouch for it, so it goes, as the refresh's refusal does.
+            seed_data["snapshot"].pop("extracted_at", None)
         if snap_description:
             seed_data["snapshot"]["description"] = snap_description
-        if body.variants is not None and body.variants:
-            seed_data["variants"] = body.variants
-        elif snap_variants:
+            seed_data["snapshot"].pop("description_refused_source", None)
+        elif content["description_refused_source"]:
+            # The page's only copy is SEO (or unknown) text: an older snapshot's SEO line must not
+            # stay `snapshot.description`, which the gateway serves first (review of #2621).
+            seed_data["snapshot"]["description"] = None
+            seed_data["snapshot"]["description_refused_source"] = content["description_refused_source"]
+        if body_variants is not None and body_variants:
+            seed_data["variants"] = body_variants
+        elif snap_variants and not _would_replace_selected_shopify_variant(seed_data, snap_variants):
             existing_variants = _seed_variants(seed_data)
-            if _should_overwrite_seed_variants(existing=existing_variants, incoming=snap_variants, product_title=title):
-                seed_data["variants"] = snap_variants
+            variant_adoption_refused = _variant_adoption_refusal(
+                _foreign_variant_currencies(
+                    existing=existing_variants, incoming=snap_variants, row_currency=row.get("price_currency")
+                )
+            )
+            if variant_adoption_refused:
+                pass
+            elif _should_overwrite_seed_variants(existing=existing_variants, incoming=snap_variants, product_title=title):
+                seed_data["variants"] = _adopt_seed_variants(existing=existing_variants, incoming=snap_variants)
+            elif _read_heals_stored_currency(existing=existing_variants, incoming=snap_variants):
+                seed_data["variants"] = _adopt_seed_variants(existing=existing_variants, incoming=snap_variants)
             elif not existing_variants:
                 seed_data["variants"] = snap_variants
 
         match_url = canonical_url or dest
+        update_values = {
+            "id": seed_id,
+            "external_product_id": external_product_id,
+            "market": market,
+            "tool": tool,
+            "utm_template": utm_template,
+            "partner_type": partner_type,
+            "disclosure_text": disclosure_text,
+            "destination_url": dest,
+            "canonical_url": canonical_url,
+            "domain": domain,
+            "title": title,
+            "image_url": image_url,
+            "price_amount": price_amount,
+            "price_currency": price_currency,
+            "availability": availability,
+            "seed_data": _seed_data_payload(seed_data),
+            "notes": notes,
+            "attached_product_key": attached_product_key,
+            "attached_variant_id": attached_variant_id,
+        }
+        # A CONTENT EDIT (review P2-1/P2-2), as a PATCH: the re-creator becomes an author, and a LIVE seed is not
+        # rewritten: the change is saved as a revision draft awaiting another reviewer's approval.
+        recreate_stamp = _seed_creator_stamp(current_user)
+        after_row = {**row, **{k: v for k, v in update_values.items() if k not in ("id", "seed_data")}}
+        content_changed = _seed_content_changed(row, before_seed_data, after_row, seed_data)
+        revision_of_live: Optional[str] = None
+        if content_changed and _seed_status_of(row) == "active":
+            revision_of_live = str(seed_id)
+            seed_id = await _insert_seed_revision(
+                live_row=row, values=update_values, seed_data=seed_data, created_by=recreate_stamp,
+                price_edited=_seed_price_changed(row, before_seed_data, after_row, seed_data),
+            )
+            seed_status = NEW_EMPLOYEE_SEED_STATUS
+        else:
+            seed_status = _seed_status_of(row)
+            authors_clause = ""
+            if content_changed:
+                update_values["created_by_employee_id"] = _merge_seed_authors(
+                    row.get("created_by_employee_id"), recreate_stamp
+                )
+                authors_clause = f"\n                    {_AUTHORS_SET_CLAUSE},"
 
-        await _execute_seed_data_stmt(
-            """
-            UPDATE external_product_seeds
-            SET external_product_id = :external_product_id,
-                market = :market,
-                tool = :tool,
-                utm_template = :utm_template,
-                partner_type = :partner_type,
-                disclosure_text = :disclosure_text,
-                destination_url = :destination_url,
-                canonical_url = :canonical_url,
-                domain = :domain,
-                title = :title,
-                image_url = :image_url,
-                price_amount = :price_amount,
-                price_currency = :price_currency,
-                availability = :availability,
-                seed_data = :seed_data,
-                notes = :notes,
-                created_by_employee_id = :created_by_employee_id,
-                attached_product_key = :attached_product_key,
-                attached_variant_id = :attached_variant_id,
-                updated_at = NOW()
-            WHERE id = :id
-            """,
-            {
-                "id": seed_id,
-                "external_product_id": external_product_id,
-                "market": market,
-                "tool": tool,
-                "utm_template": utm_template,
-                "partner_type": partner_type,
-                "disclosure_text": disclosure_text,
-                "destination_url": dest,
-                "canonical_url": canonical_url,
-                "domain": domain,
-                "title": title,
-                "image_url": image_url,
-                "price_amount": price_amount,
-                "price_currency": price_currency,
-                "availability": availability,
-                "seed_data": _seed_data_payload(seed_data),
-                "notes": notes,
-                "created_by_employee_id": str(employee_id) if employee_id else None,
-                "attached_product_key": attached_product_key,
-                "attached_variant_id": attached_variant_id,
-            },
-        )
-        await database.execute(
-            """
-            UPDATE external_product_seeds
-            SET status = 'disabled',
-                notes = COALESCE(notes, '') || :note,
-                updated_at = NOW()
-            WHERE id <> :id
-              AND status = 'active'
-              AND market = :market
-              AND tool = :tool
-              -- Only seeds for THIS destination; never one matched through a canonical
-              -- (a poisoned canonical would disable another shade's seed).
-              AND destination_url IN (:match_url, :dest)
-            """,
-            {
-                "id": seed_id,
-                "market": market,
-                "tool": tool,
-                "match_url": match_url,
-                "dest": dest,
-                "note": f" superseded_by:{seed_id}",
-            },
-        )
+            async def supersede_live_duplicates() -> None:
+                await database.execute(
+                    """
+                    UPDATE external_product_seeds
+                    SET status = 'disabled',
+                        notes = COALESCE(notes, '') || :note,
+                        updated_at = NOW()
+                    WHERE id <> :id
+                      AND status = 'active'
+                      AND market = :market
+                      AND tool = :tool
+                      -- Only match this destination, even if a different listing shares a canonical.
+                      AND destination_url IN (:match_url, :dest)
+                    """,
+                    {"id": seed_id, "market": market, "tool": tool, "match_url": match_url,
+                     "dest": dest, "note": f" superseded_by:{seed_id}"},
+                )
+
+            # Superseding peers requires the same destination lock as publication.
+            # Hold it through the snapshot check, update and supersede.
+            supersedes = seed_status == "active"
+            await _write_seed_against_snapshot(
+                row,
+                f"""
+                UPDATE external_product_seeds
+                SET external_product_id = :external_product_id,
+                    market = :market,
+                    tool = :tool,
+                    utm_template = :utm_template,
+                    partner_type = :partner_type,
+                    disclosure_text = :disclosure_text,
+                    destination_url = :destination_url,
+                    canonical_url = :canonical_url,
+                    domain = :domain,
+                    title = :title,
+                    image_url = :image_url,
+                    price_amount = :price_amount,
+                    price_currency = :price_currency,
+                    availability = :availability,
+                    seed_data = :seed_data,
+                    notes = :notes,{authors_clause}
+                    attached_product_key = :attached_product_key,
+                    attached_variant_id = :attached_variant_id,
+                    updated_at = NOW()
+                WHERE id = :id
+                """,
+                update_values,
+                publish_urls=(match_url, dest) if supersedes else None,
+                after_update=supersede_live_duplicates if supersedes else None,
+            )
     else:
+        revision_of_live = None
         seed_id = _seed_id()
+        seed_status = NEW_EMPLOYEE_SEED_STATUS
         external_product_id = _stable_external_product_id(match_url)
+        if snap_variants and not body_variants:
+            variant_adoption_refused = _variant_adoption_refusal(
+                _foreign_variant_currencies(existing=[], incoming=snap_variants, row_currency=None)
+            )
         seed_data: Dict[str, Any] = {
             "external_product_id": external_product_id,
             "merchant_display_name": (body.merchant_display_name or "").strip() or None,
@@ -4132,13 +5914,24 @@ async def create_external_seed(
             "brand": (body.brand or "").strip() or None,
             "category": (body.category or "").strip() or None,
             "title": title,
-            "description": description,
+            SEED_TITLE_SOURCE_KEY: title_source,
+            "description": description or fill_only_description,
+            **(
+                {SEED_DESCRIPTION_SOURCE_KEY: description_origin if description else content["description_refused_source"]}
+                if (description or fill_only_description)
+                else {}
+            ),
             "image_url": image_url,
             "image_urls": [str(u).strip() for u in (body.image_urls or []) if isinstance(u, str) and str(u).strip()]
             if body.image_urls is not None
             else snap_image_urls,
+            **(
+                {SEED_IMAGE_URLS_SOURCE_KEY: SEED_IMAGE_URLS_SOURCE_EMPLOYEE}
+                if body.image_urls is not None
+                else ({SEED_IMAGE_URLS_SOURCE_KEY: SEED_IMAGE_URLS_SOURCE_PAGE_READ} if snap_image_urls else {})
+            ),
             "availability": availability,
-            "variants": body.variants or (snap_variants or []),
+            "variants": body_variants or ([] if variant_adoption_refused else (snap_variants or [])),
             "utm_template": utm_template,
             "partner_type": partner_type,
             "disclosure_text": disclosure_text,
@@ -4180,12 +5973,13 @@ async def create_external_seed(
               :destination_url, :canonical_url, :domain, :title, :image_url,
               :price_amount, :price_currency, :availability,
               :seed_data,
-              'active', :notes, :created_by_employee_id, :attached_product_key, :attached_variant_id,
+              :status, :notes, :created_by_employee_id, :attached_product_key, :attached_variant_id,
               :seller_ref, :seed_kind
             )
             """,
             {
                 "id": seed_id,
+                "status": seed_status,
                 "external_product_id": external_product_id,
                 "market": market,
                 "tool": tool,
@@ -4202,7 +5996,8 @@ async def create_external_seed(
                 "availability": availability,
                 "seed_data": _seed_data_payload(seed_data),
                 "notes": body.notes,
-                "created_by_employee_id": str(employee_id) if employee_id else None,
+                # Who created it (a stable identity): the self-approval check reads it, and no update rewrites it.
+                "created_by_employee_id": _seed_creator_stamp(current_user),
                 "attached_product_key": attached_product_key,
                 "attached_variant_id": attached_variant_id,
                 "seller_ref": seller_ref,
@@ -4227,6 +6022,10 @@ async def create_external_seed(
         "status": "success",
         "seed": {
             "id": seed_id,
+            # A new seed is a draft and is not served until it is published (NEW_EMPLOYEE_SEED_STATUS).
+            "status": seed_status,
+            # Set when this re-create changed a LIVE seed: the change is this draft, the live seed is untouched.
+            "revision_of": revision_of_live,
             "external_product_id": seed_data.get("external_product_id"),
             "market": market,
             "tool": tool,
@@ -4252,7 +6051,10 @@ async def create_external_seed(
             },
             "variants": _seed_variants(seed_data),
         },
+        "snapshot_price_refused": snapshot_price_refused,
         "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text},
+        # The page's variants, when they were priced in a currency this seed may not store.
+        "variant_adoption_refused": variant_adoption_refused,
     }
 
 
@@ -4336,7 +6138,7 @@ async def get_external_seed(
         or seed_data.get("external_product_id")
         or _stable_external_product_id(row.get("canonical_url") or row.get("destination_url") or "")
     )
-    redirect_url = await _make_redirect_url(
+    redirect_url, redirect_refused = await _redirect_url_or_market_refusal(
         request=request,
         market=row.get("market"),
         tool=row.get("tool"),
@@ -4382,8 +6184,13 @@ async def get_external_seed(
                 "brand": seed_data.get("brand") or seed_data.get("product", {}).get("brand"),
                 "category": seed_data.get("category") or seed_data.get("product", {}).get("category"),
             },
+            # May this viewer publish it? The editor disables `active` when not (their role, or their own seed).
+            "publish_permission": _seed_publish_permission(row, current_user),
+            "review_version": _seed_review_version(row),
+            # A revision draft names the live seed it replaces once approved.
+            "revision_of": seed_data.get(SEED_REVISION_OF_KEY),
         },
-        "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text},
+        "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text, **_redirect_refused_fields(redirect_refused)},
     }
 
 
@@ -4435,7 +6242,8 @@ async def update_external_seed(
     if not row:
         raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
     row = dict(row)
-    seed_data = _ensure_json_obj(row.get("seed_data"))
+    _require_seed_review_version(row, body.review_version)
+    seed_data = copy.deepcopy(_ensure_json_obj(row.get("seed_data")))
     external_product_id = (
         row.get("external_product_id")
         or seed_data.get("external_product_id")
@@ -4443,8 +6251,22 @@ async def update_external_seed(
     )
     seed_data["external_product_id"] = seed_data.get("external_product_id") or external_product_id
     seed_data.setdefault("snapshot", {})
+    # What the seed showed before this save (the edits below mutate `seed_data` in place).
+    before_seed_data = copy.deepcopy(seed_data)
 
     if body.title is not None:
+        # A TITLE IS TYPED ONLY WHEN THE PATCH CHANGES IT (review P2-B): both portal editors re-send the stored title
+        # on every save, whatever field was edited, so a re-sent title (`_same_title`) keeps the row's stamp, or its
+        # lack of one. "Stored" is either copy the editor may have loaded: the column or `seed_data.title` (a refresh
+        # fills only the latter). An empty title clears the stamp.
+        if not str(body.title).strip():
+            seed_data.pop(SEED_TITLE_SOURCE_KEY, None)
+        elif not any(
+            # A brand cut from, or added to, the stored title is not a change either (be#2764 review P3-B).
+            _same_title_but_brand(body.title, stored, (body.brand, seed_data.get("brand")))
+            for stored in (row.get("title"), seed_data.get("title"))
+        ):
+            seed_data[SEED_TITLE_SOURCE_KEY] = SEED_TITLE_SOURCE_EMPLOYEE
         seed_data["title"] = body.title
         seed_data["snapshot"]["title"] = body.title
     if body.description is not None:
@@ -4454,11 +6276,16 @@ async def update_external_seed(
     if body.image_url is not None:
         seed_data["image_url"] = body.image_url
         seed_data["snapshot"]["image_url"] = body.image_url
-    if body.image_urls is not None:
+    gallery_source = body.image_urls_source or SEED_IMAGE_URLS_SOURCE_EMPLOYEE
+    if body.image_urls is not None and not (
+        gallery_source == SEED_IMAGE_URLS_SOURCE_PAGE_READ
+        and seed_data.get(SEED_IMAGE_URLS_SOURCE_KEY) not in (None, SEED_IMAGE_URLS_SOURCE_PAGE_READ)
+    ):
         cleaned = [str(u).strip() for u in body.image_urls if isinstance(u, str) and str(u).strip()]
         deduped = _dedupe_seed_image_urls(cleaned, limit=20)
         seed_data["image_urls"] = deduped
         seed_data["snapshot"]["image_urls"] = deduped
+        seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = gallery_source
         if body.image_url is None and deduped:
             seed_data["image_url"] = deduped[0]
     if body.availability is not None:
@@ -4470,6 +6297,9 @@ async def update_external_seed(
     if body.category is not None:
         seed_data["category"] = body.category
     if body.variants is not None:
+        _refuse_unstorable_employee_variants(
+            body.variants, stored_variants=_seed_variants(seed_data), row_currency=row.get("price_currency")
+        )
         seed_data["variants"] = body.variants
     if body.utm_template is not None:
         seed_data["utm_template"] = (body.utm_template or "").strip() or None
@@ -4485,8 +6315,10 @@ async def update_external_seed(
         updates["external_product_id"] = external_product_id
         set_clauses.append("external_product_id = :external_product_id")
 
-    if body.market is not None:
-        updates["market"] = _normalize_market(body.market)
+    # Only a market CHANGE is guarded: the editors send the stored market back with every save, and
+    # a seed already filed under a market the guard refuses (pre-registry rows) must stay editable.
+    if body.market is not None and market_registry.normalize_market(body.market) != market_registry.normalize_market(row.get("market")):
+        updates["market"] = _declared_seed_market(body.market)
         set_clauses.append("market = :market")
     if body.tool is not None:
         updates["tool"] = _normalize_tool(body.tool)
@@ -4515,8 +6347,9 @@ async def update_external_seed(
     if body.notes is not None:
         updates["notes"] = body.notes
         set_clauses.append("notes = :notes")
+    current_status = _seed_status_of(row)
     if body.status is not None:
-        updates["status"] = str(body.status).strip() or "active"
+        updates["status"] = _settable_seed_status(body.status, current=current_status)
         set_clauses.append("status = :status")
     if body.merchant_display_name is not None:
         seed_data["merchant_display_name"] = (body.merchant_display_name or "").strip() or None
@@ -4552,14 +6385,55 @@ async def update_external_seed(
         updates["availability"] = body.availability
         set_clauses.append("availability = :availability")
 
+    # A CONTENT EDIT (review P2-1/P2-2): this save changes what the seed shows a buyer. The editor becomes one of the
+    # seed's authors, who may not publish or approve it; and a LIVE seed is never edited in place: the edit is saved
+    # as a revision draft that needs another reviewer's approval.
+    after_row = {**row, **{k: v for k, v in updates.items() if k not in ("id", "seed_data")}}
+    content_changed = _seed_content_changed(row, before_seed_data, after_row, seed_data)
+    editor_stamp = _seed_creator_stamp(current_user)
+    authors = _merge_seed_authors(row.get("created_by_employee_id"), editor_stamp) if content_changed else (
+        row.get("created_by_employee_id"))
+    if content_changed and current_status == "active" and updates.get("status", current_status) == "active":
+        revision_id = await _insert_seed_revision(
+            live_row=row, values=updates, seed_data=seed_data, created_by=editor_stamp,
+            price_edited=_seed_price_changed(row, before_seed_data, after_row, seed_data),
+        )
+        return {
+            "status": "success",
+            "projected": {},
+            "revision": {"seed_id": revision_id, "seed_status": NEW_EMPLOYEE_SEED_STATUS, "revision_of": seed_id},
+        }
+    if content_changed:
+        updates["created_by_employee_id"] = authors
+        set_clauses.append(_AUTHORS_SET_CLAUSE)
+
     updates["seed_data"] = _seed_data_payload(seed_data)
     set_clauses.append("seed_data = :seed_data")
     set_clauses.append("updated_at = NOW()")
 
-    await _execute_seed_data_stmt(
-        f"UPDATE external_product_seeds SET {', '.join(set_clauses)} WHERE id = :id",
-        updates,
-    )
+    final_status = updates.get("status", current_status)
+    # PUBLISH: a seed that was not served becomes served, through `_publish_seed`, the one publish step (the
+    # destination lock, the 409 conflict check and the supersede, in one transaction with this UPDATE).
+    publishing = final_status == "active" and current_status != "active"
+    update_sql = f"UPDATE external_product_seeds SET {', '.join(set_clauses)} WHERE id = :id"
+    if publishing:
+        await _publish_seed(
+            seed_id=seed_id,
+            market=updates.get("market", row.get("market")),
+            tool=updates.get("tool", row.get("tool")),
+            external_product_id=updates.get("external_product_id") or row.get("external_product_id"),
+            destination_url=next_destination_url,
+            canonical_url=next_canonical_url,
+            update_sql=update_sql,
+            update_values=updates,
+            actor=current_user,
+            # The authors AFTER this save: an editor who publishes in the same save is refused.
+            created_by=authors,
+            expected_version=_seed_review_version(row),
+            revision_of=seed_data.get(SEED_REVISION_OF_KEY),
+        )
+    else:
+        await _write_seed_against_snapshot(row, update_sql, updates)
 
     # An employee price edit has to reach the BUYER's surfaces, not just the seed.
     # `_refresh_external_seed_by_id` already projects after a re-read; this manual
@@ -4583,16 +6457,16 @@ async def update_external_seed(
         and str(updates["price_currency"] or "").strip().upper()
         != str(row_dict.get("price_currency") or "").strip().upper()
     )
-    if any(k in updates for k in ("price_amount", "price_currency", "availability")):
-        try:
-            projected = await _project_refreshed_seed_to_serving_surfaces(
-                seed_id, price_source="employee_edit" if price_edited else None
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "employee seed edit: serving-surface projection failed for seed_id=%r",
-                seed_id, exc_info=True,
-            )
+    # ONLY A SERVED SEED PROJECTS. A draft (or any non-active seed) is not served, so its price must not
+    # reach the canonical's live offers; publishing projects it, with no price vouching unless this same
+    # save edited the price.
+    if final_status == "active" and (
+        publishing or any(k in updates for k in ("price_amount", "price_currency", "availability"))
+    ):
+        projected = await _project_published_seed(
+            seed_id,
+            price_source=_published_price_source(seed_data) if publishing else ("employee_edit" if price_edited else None),
+        )
 
     return {"status": "success", "projected": projected}
 
@@ -4639,6 +6513,17 @@ def _read_the_served_product(
         and not observed.get("from_cache")
     )
     return observation, read
+
+
+def _snapshot_price_facts(
+    amount: Any, currency: Any, availability: Any, *, read: bool
+) -> Dict[str, Any]:
+    """The price and stock a refresh writes into `seed_data.snapshot`: the fetched ones on a read of
+    the served product, nothing otherwise, so the stored copies stand. They are the same claim as the
+    `price_amount` / `price_currency` / `availability` columns and follow the same rule."""
+    if not read:
+        return {}
+    return {"price_amount": amount, "price_currency": currency, "availability": availability}
 
 
 _canonical_for_destination = seed_served_url.canonical_for_destination
@@ -4689,6 +6574,9 @@ _PRICE_STATUSES_THAT_RE_READ_THE_STORED_PRICE = frozenset({"applied", "filled", 
 # "unknown" is the producer's way of saying it saw nothing (see the availability note in
 # `_refresh_external_seed_by_id`); it is not an observation and never overwrites a known state.
 _NO_AVAILABILITY_OBSERVATION = frozenset({"", "unknown"})
+# The refresh's availability statuses that mean the page STATED its stock this run (see the refresh's
+# availability block): what the attached offer lane may carry onto the listing's offer row.
+_AVAILABILITY_STATUSES_THAT_READ_A_STATEMENT = frozenset({"filled", "applied", "unchanged"})
 
 
 def _as_price(value: Any) -> Optional[float]:
@@ -4741,6 +6629,128 @@ def _seed_variant_identifiers(variant: Dict[str, Any]) -> List[str]:
     return out
 
 
+def _read_variant_link(read_variant: Dict[str, Any]) -> Optional[str]:
+    """The Shopify variant a READ variant's offer links to, if the extractor read one.
+
+    A Shopify storefront's JSON-LD names a size offer only by `@id`
+    "/products/<handle>?variant=<digits>#offer", so its key is that string, while the
+    retailer-ingest drain stores the merchant's numeric variant id; the extractor reads the digits
+    into `offer_shopify_variant_id` (`services/external_offers_service._offer_shopify_variant_id`,
+    only off a link to the page's own product). Matching on them is still exact equality on a
+    merchant-issued id. The link joins the MATCH only: the native-id guards in the reconcile still
+    see the read variant's key alone, so a digit-shaped `sku` beside a link is not "two ids".
+    """
+    linked = str(read_variant.get("offer_shopify_variant_id") or "").strip()
+    return linked or None
+
+
+def _variant_id_spellings(raw: Any) -> List[str]:
+    """The canonical spellings of ONE variant id: the `?variant=` digits a link-shaped id names
+    (`url_named_variant_id`; "" for a selling-plan link) and the bare digits of a `gid://` id
+    (`canonical_variant_id`). Empty for anything else -- a SKU or a barcode has no other spelling.
+
+    A LINK'S `?variant=` IS ITS SPELLING ONLY WHEN IT CANNOT BE ANOTHER STORE'S (delta review of
+    #2634). The link a seed stores is either relative -- the JSON-LD `@id` "/products/h?variant=N#offer"
+    of the seed's own page, so its own store -- or absolute, possibly on another host (a related
+    product, a marketplace copy); and the reconcile does not know the seed's host. So an absolute
+    link's digits count only when they have Shopify-variant length (8+ digits, like
+    `_native_refresh_variant_ids`): Shopify variant ids are global database ids, so a value that
+    long names one variant whatever host carries it, while a short `?variant=1001` on
+    other-store.com would match a SKU "1001" on this page by coincidence.
+    """
+    from services.handover_variant_identity import canonical_variant_id, url_named_variant_id
+
+    text = str(raw or "").strip()
+    named = url_named_variant_id(text)
+    relative = text.startswith("/") and not text.startswith("//")
+    if named and not relative and len(named) < 8:
+        named = ""
+    out: List[str] = []
+    for spelled in (named, canonical_variant_id(text)):
+        if spelled and spelled != text and spelled not in out:
+            out.append(spelled)
+    return out
+
+
+def _seed_variant_match_ids(variant: Dict[str, Any]) -> List[str]:
+    """`_seed_variant_identifiers` plus each one's canonical spellings (`_variant_id_spellings`).
+
+    Review of #2634. A stored list keyed by the JSON-LD `@id` link
+    ("/products/h?variant=111#offer") never met a read keyed by the bare digits "111" -- what the
+    extractor keys a url-only offer by, and what a fold of the two keeps -- so it was never re-read
+    again, nor was a list a repair re-keyed to the `@id` spelling. Each spelling is still an exact
+    id the stored entry names, and the reconcile's ambiguity rules apply to the union: a stored
+    entry whose spellings name two read offers names neither.
+    """
+    out = list(_seed_variant_identifiers(variant))
+    for ident in list(out):
+        for spelled in _variant_id_spellings(ident):
+            if spelled not in out:
+                out.append(spelled)
+    return out
+
+
+def _read_variant_bridges(read_variant: Dict[str, Any]) -> List[str]:
+    """Every id OTHER than its key that a read variant can be matched on: its link
+    (`_read_variant_link`), the `sku` the extractor keeps beside a folded entry's key, and the bare
+    digits of a `gid://` key. NOT the `?variant=` a link-shaped key spells: the extractor marks a
+    link's variant only when the link is on the page's OWN product (`offer_shopify_variant_id`),
+    and a `?variant=` on another product's link must not match. The `barcode` is a separate
+    bridge (`_read_variant_barcode`).
+
+    Review of #2634. The extractor keeps ONE entry for a variant the page lists twice (by its
+    link, and by a node carrying its SKU), keyed by the link. A seed adopted from an older read
+    stores the SKU as the variant's id, and matching on the key alone stopped re-reading it. Like
+    the link, these only FILL A GAP the keys leave, under the same uniqueness rules: still exact
+    equality on an identifier the page states.
+    """
+    out: List[str] = []
+    from services.outbound_links_service import extract_shopify_numeric_variant_id
+
+    key = _seed_variant_key(read_variant)
+    gid_digits = extract_shopify_numeric_variant_id(key)
+    for raw in (_read_variant_link(read_variant), read_variant.get("sku"), gid_digits if gid_digits != key else None):
+        if raw is None or isinstance(raw, (dict, list, bool)):
+            continue
+        text = str(raw).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _read_variant_barcode(read_variant: Dict[str, Any]) -> Optional[str]:
+    """The barcode the extractor keeps on a read variant (it is no longer ever the key), which a
+    seed adopted from an older read may store as the variant's id."""
+    raw = read_variant.get("barcode")
+    text = str(raw).strip() if raw is not None and not isinstance(raw, (dict, list, bool)) else ""
+    return text or None
+
+
+def _titles_agree(stored: Dict[str, Any], read: Dict[str, Any], product_title: Optional[str]) -> bool:
+    """May a BARCODE bridge pair these two? A barcode is not unique across a store's shades (a
+    shared barcode is a merchant's data error, but a common one): a stored shade missing from the
+    read must not take its sibling's price and stock through it. They agree when either title is
+    empty or just the product's name, or both name the same thing. Review of #2634."""
+    def norm(value: Any) -> str:
+        return " ".join(str(value or "").split()).casefold()
+
+    a, b, product = norm(stored.get("title")), norm(read.get("title")), norm(product_title)
+    return not a or not b or a == b or (bool(product) and product in (a, b))
+
+
+def _canonical_native_variant_ids(variant: Dict[str, Any]) -> set:
+    """`_native_refresh_variant_ids` plus the `?variant=` a link-shaped id names: the reconcile's
+    "is this the same native variant" checks must not miss a stored `@id` spelling of one."""
+    from services.handover_variant_identity import url_named_variant_id
+
+    out = set(_native_refresh_variant_ids(variant))
+    for key in ("variant_id", "id", "shopify_variant_id"):
+        named = url_named_variant_id(variant.get(key))
+        if named:
+            out.add(named)
+    return out
+
+
 def _seed_variant_stored_price(variant: Dict[str, Any]) -> Any:
     """The price the serving builders read off a stored variant, same precedence."""
     for key in ("price_amount", "price", "amount", "value", "list_price"):
@@ -4787,6 +6797,100 @@ def _page_names_one_value(census: Dict[str, Any]) -> bool:
     return max(int(census.get("offers") or 0), int(census.get("data_attr_skus") or 0)) <= 1
 
 
+def _read_offer_money(rv: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
+    """A read offer's own amount (rounded to cents) and stated currency; None where it states none."""
+    amount = _as_price(rv.get("price_amount"))
+    cur = str(rv.get("price_currency") or rv.get("currency") or "").strip().upper() or None
+    return (round(amount, 2) if amount is not None else None, cur)
+
+
+def _read_offer_money_disagrees(a: Tuple[Optional[float], Optional[str]], b: Tuple[Optional[float], Optional[str]]) -> bool:
+    """Two listings of one variant contradict when both state an amount, or both a currency, that differ.
+    A listing that states nothing does not contradict one that does."""
+    return (a[0] is not None and b[0] is not None and a[0] != b[0]) or (a[1] is not None and b[1] is not None and a[1] != b[1])
+
+
+def _pair_stored_variants_with_read(
+    stored: List[Dict[str, Any]], read_variants: List[Dict[str, Any]], product_title: Optional[str]
+) -> Tuple[List[Optional[int]], Dict[int, int], set]:
+    """Which read offer each stored variant re-reads: the pairing of `_reconcile_seed_variants_with_read`,
+    shared with the catalogue lane's big-move guard so both judge the same pairs.
+
+    Returns (`claims`: per stored variant, the position of its read offer or None; `claimants`: per read
+    position, how many stored variants name it; `read_barcodes`: the ids the page states as barcodes).
+    """
+    read_by_id: Dict[str, List[int]] = {}
+    read_by_link: Dict[str, List[int]] = {}
+    read_by_barcode: Dict[str, List[int]] = {}
+    for pos, rv in enumerate(read_variants):
+        key = _seed_variant_key(rv)
+        if key and not _POSITIONAL_OFFER_ID.match(key):
+            read_by_id.setdefault(key, []).append(pos)
+        for bridge in _read_variant_bridges(rv):
+            read_by_link.setdefault(bridge, []).append(pos)
+        barcode = _read_variant_barcode(rv)
+        if barcode:
+            read_by_barcode.setdefault(barcode, []).append(pos)
+    # An id the page itself states as a BARCODE is not a native variant id, wherever a stored
+    # variant carries it (a seed adopted from an older read stores it as `variant_id`).
+    read_barcodes = {str(rv["barcode"]).strip() for rv in read_variants if rv.get("barcode")}
+
+    # Which read offer each stored variant names, through ANY of its own identifiers. A read
+    # offer two stored variants both claim is ambiguous for both.
+    claims: List[Optional[int]] = []
+    claimants: Dict[int, int] = {}
+    for v in stored:
+        named = {
+            read_by_id[i][0]
+            for i in _seed_variant_match_ids(v)
+            if len(read_by_id.get(i) or []) == 1
+        }
+        pos = next(iter(named)) if len(named) == 1 else None
+        claims.append(pos)
+        if pos is not None:
+            claimants[pos] = claimants.get(pos, 0) + 1
+    # THE OFFER'S LINK ONLY FILLS A GAP the keys leave: a stored variant none of whose ids is any
+    # read key, matched to an offer no stored variant claimed by key. So a link can add a re-read
+    # and never take one away. Prod census 2026-10-14: pages listing one variant twice -- once
+    # by its link, once with the variant id as `sku` -- matched on the `sku` before; indexing the
+    # link beside the keys made that id two offers and dropped the re-read.
+    key_claimed = set(claimants)
+    for idx, v in enumerate(stored):
+        ids = _seed_variant_match_ids(v)
+        if claims[idx] is not None or any(i in read_by_id for i in ids):
+            continue
+        named = {
+            read_by_link[i][0]
+            for i in ids
+            if len(read_by_link.get(i) or []) == 1 and read_by_link[i][0] not in key_claimed
+        } | {
+            read_by_barcode[i][0]
+            for i in ids
+            if len(read_by_barcode.get(i) or []) == 1 and read_by_barcode[i][0] not in key_claimed
+            and _titles_agree(v, read_variants[read_by_barcode[i][0]], product_title)
+        }
+        if len(named) == 1:
+            claims[idx] = pos = next(iter(named))
+            claimants[pos] = claimants.get(pos, 0) + 1
+    # A PAGE THAT PRICES ONE VARIANT TWICE, AND DISAGREES WITH ITSELF, RE-READ NOTHING FOR IT (review
+    # of #2631). The prod shape above -- V50 by its link and by `sku=V50` -- usually repeats one price;
+    # when the two say 85 and 70, taking the key's 70 and stamping the seed fresh vouches for a price
+    # the page itself disputes. Before the link filled the siblings' gaps that was masked (they stayed
+    # not re-read, so the stamp popped). Agreeing listings keep the match.
+    for idx, v in enumerate(stored):
+        pos = claims[idx]
+        if pos is None:
+            continue
+        mine = _read_offer_money(read_variants[pos])
+        if any(
+            other != pos and _read_offer_money_disagrees(mine, _read_offer_money(read_variants[other]))
+            for i in _seed_variant_match_ids(v)
+            for other in (read_by_link.get(i) or []) + (read_by_barcode.get(i) or [])
+        ):
+            claims[idx] = None
+    return claims, claimants, read_barcodes
+
+
 def _reconcile_seed_variants_with_read(
     stored: List[Dict[str, Any]],
     read: List[Dict[str, Any]],
@@ -4795,6 +6899,8 @@ def _reconcile_seed_variants_with_read(
     product_currency: Optional[str],
     product_availability: Optional[str],
     census: Optional[Dict[str, Any]],
+    refused_currencies: Iterable[str] = (),
+    product_title: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Write what this refresh re-read into the STORED variants the builders serve.
 
@@ -4812,9 +6918,10 @@ def _reconcile_seed_variants_with_read(
     hands a `census` of the distinct offers; this function trusts nothing those do not vouch for.
 
     WHAT COUNTS AS A RE-READ of a stored variant, and nothing else does:
-      * an UNAMBIGUOUS identifier match (see `_seed_variant_identifiers`: one read variant
-        carries the id, no other stored variant claims it, and the extractor saw no other offer
-        under that id) to an offer that is not an AggregateOffer. Its price is taken only when
+      * an UNAMBIGUOUS identifier match (see `_seed_variant_identifiers`; failing any key
+        match, the offer's link, `_read_variant_link`: one read variant carries the id, no
+        other stored variant claims it, and the extractor saw no other offer under that id) to
+        an offer that is not an AggregateOffer. Its price is taken only when
         it is that offer's own `price` (not a range bound), positive, finite, and in a
         currency the offer itself states that matches the variant's; its stock whenever the
         page stated one;
@@ -4833,35 +6940,22 @@ def _reconcile_seed_variants_with_read(
     """
     from utils.crawled_price import parse_crawled_price, decimal_hint_from_currency
 
-    read_by_id: Dict[str, List[int]] = {}
     read_variants = [rv for rv in (read or []) if isinstance(rv, dict)] if isinstance(census, dict) else []
-    read_native = set().union(*(_native_refresh_variant_ids(rv) for rv in read_variants)) if read_variants else set()
+    read_native = set().union(*(_canonical_native_variant_ids(rv) for rv in read_variants)) if read_variants else set()
     read_currencies = {str(rv[k]).strip().upper() for rv in read_variants
                        for k in ("price_currency", "currency") if rv.get(k)}
-    for pos, rv in enumerate(read_variants):
-        key = _seed_variant_key(rv)
-        if key and not _POSITIONAL_OFFER_ID.match(key):
-            read_by_id.setdefault(key, []).append(pos)
-
-    # Which read offer each stored variant names, through ANY of its own identifiers. A read
-    # offer two stored variants both claim is ambiguous for both.
-    claims: List[Optional[int]] = []
-    claimants: Dict[int, int] = {}
-    for v in stored:
-        named = {
-            read_by_id[i][0]
-            for i in _seed_variant_identifiers(v)
-            if len(read_by_id.get(i) or []) == 1
-        }
-        pos = next(iter(named)) if len(named) == 1 else None
-        claims.append(pos)
-        if pos is not None:
-            claimants[pos] = claimants.get(pos, 0) + 1
+    claims, claimants, read_barcodes = _pair_stored_variants_with_read(stored, read_variants, product_title)
 
     product_cur = (str(product_currency or "").strip().upper() or None)
+    refused = {str(c).strip().upper() for c in refused_currencies or () if c}
     single = len(stored) == 1
+    # `plans_only`: every offer the page listed was a subscription plan, so `offers` is 0 and the
+    # product price is og:price -- some variant's -- not a value the page vouches is the only one.
+    # `orphan_plan_variants`: a dropped plan named a variant no remaining offer names, so the page
+    # sells more than its remaining offers; "one offer left" no longer means "one value".
     census_ok = isinstance(census, dict) and not (
         census.get("aggregate") or census.get("truncated") or census.get("data_attr_duplicate_ids")
+        or census.get("plans_only") or census.get("orphan_plan_variants")
     )
     single_takes_price = (
         single
@@ -4902,7 +6996,7 @@ def _reconcile_seed_variants_with_read(
         # An agreeing product price cannot override an explicit different native variant ID.
         # Normalize Shopify numeric/GID aliases; merchant SKU codes may still bridge a stored
         # numeric ID through the existing identifier match or the single-product fallback.
-        stored_native = _native_refresh_variant_ids(v)
+        stored_native = _canonical_native_variant_ids(v) - read_barcodes
         fallback_identity_ok = len(stored_native) <= 1 and not (
             stored_native and read_native and read_native != stored_native
         )
@@ -4910,6 +7004,8 @@ def _reconcile_seed_variants_with_read(
         read_codes = {_seed_variant_key(rv) for rv in read_variants
                       if _seed_variant_key(rv) and not _POSITIONAL_OFFER_ID.match(_seed_variant_key(rv))
                       and not _native_refresh_variant_ids(rv)}
+        # A SKU the extractor kept beside a folded entry's link key is a code the page states too.
+        read_codes |= {str(rv["sku"]).strip() for rv in read_variants if rv.get("sku")}
         if stored_codes and read_codes and not stored_codes.intersection(read_codes):
             fallback_identity_ok = False
         stored_currencies = {str(v[k]).strip().upper() for k in ("price_currency", "currency") if v.get(k)}
@@ -4924,7 +7020,7 @@ def _reconcile_seed_variants_with_read(
         pos = claims[idx]
         if pos is not None and claimants.get(pos) == 1:
             rv = read_variants[pos]
-            rv_native = _native_refresh_variant_ids(rv)
+            rv_native = _canonical_native_variant_ids(rv)
             per_variant = (
                 not rv.get("id_collided") and not rv.get("offer_aggregate")
                 and len(stored_native) <= 1 and len(rv_native) <= 1
@@ -4954,6 +7050,10 @@ def _reconcile_seed_variants_with_read(
             new_amount, new_cur = product_amount, product_cur
         if single_takes_availability and fallback_identity_ok and new_avail is None:
             new_avail = product_availability
+        # A price in a currency the refresh's gate refused is not taken, whichever arm read it: a
+        # stored variant that states no currency would otherwise take the read's CAD.
+        if new_amount is not None and str(new_cur or "").strip().upper() in refused:
+            new_amount, new_cur = None, None
 
         before = dict(v)
         if new_amount is not None:
@@ -5011,7 +7111,8 @@ def _reconcile_seed_variants_with_read(
 
 
 async def _project_refreshed_seed_to_serving_surfaces(
-    seed_id: str, *, price_source: Optional[str] = None, currency_read: bool = False
+    seed_id: str, *, price_source: Optional[str] = None, currency_read: bool = False,
+    availability_stated: Optional[str] = None,
 ) -> Dict[str, int]:
     """Push a freshly re-read seed onto the surfaces a BUYER reads.
 
@@ -5071,8 +7172,11 @@ async def _project_refreshed_seed_to_serving_surfaces(
         # `currency_read` saying the page named the currency) or `employee_edit` (the PATCH changed
         # the price). None -- an availability-only edit -- keeps the attached lane off, so a price
         # nobody re-read is never stamped fresh on the canonical's listing rows.
+        # `availability_stated`: the stock the refresh read on the page THIS run, or None (the attached lane
+        # writes it on the listing's product-level row only, behind EXTERNAL_OFFER_ATTACHED_AVAILABILITY_WRITE_ENABLED).
         outcome = await sync_offer_for_seed(
-            seed_id, attached_price_source=price_source, currency_read=currency_read
+            seed_id, attached_price_source=price_source, currency_read=currency_read,
+            availability_stated=availability_stated,
         )
         status = str((outcome or {}).get("status") or "").strip().lower()
         # Derived from the writer, never restated here. The first version guessed
@@ -5100,6 +7204,26 @@ async def _project_refreshed_seed_to_serving_surfaces(
         if isinstance(offer_skips, dict):
             for reason, n in offer_skips.items():
                 counts["offer_skip_" + str(reason)] = int(n or 0)
+        # A mirror write also re-prices the mirror's variant rows (`sync_mirror_variant_offers`).
+        # Its outcome rides beside the mirror's, never in place of it: a seed that wrote its mirror
+        # row stays `projected` whatever its variants did. The variant half reports as a write target,
+        # a row-level skip bucket (its reasons arrive already prefixed `mirror_variants_`), or -- when
+        # it raised -- an ERROR: counted in `errored`, which the run verdict reads, never folded into
+        # a skip histogram that keeps only its top 8.
+        # Stock the attached lane wrote from this read (EXTERNAL_OFFER_ATTACHED_AVAILABILITY_WRITE_ENABLED):
+        # rows by value, or 1 when the page stated a stock that no row took. Summed by the batch.
+        for value, n in ((outcome or {}).get("availability_written") or {}).items():
+            counts["stock_" + str(value)] = int(n or 0)
+        if (outcome or {}).get("availability_skipped"):
+            counts["stock_skipped"] = 1
+        variant_status = (outcome or {}).get("variant_status")
+        if variant_status == "synced":
+            counts["wrote_mirror_variants"] = 1
+        elif variant_status == "error":
+            counts["errored"] = 1
+            counts["mirror_variants_errored"] = 1
+        elif variant_status:
+            counts["offer_skip_mirror_variants_" + str(variant_status)] = 1
     except Exception as exc:  # noqa: BLE001 - a cache write must not break the source of truth
         counts["errored"] = 1
         logger.warning(
@@ -5156,8 +7280,261 @@ async def _stamp_crawl_attempt(seed_id: str) -> None:
     )
 
 
+def _catalogue_read_is_for(dest: Optional[str], catalogue_read: Any) -> bool:
+    """Is the batch's catalogue read about THIS destination (same host as asked, same handle)?
+
+    The batch plans the read from the destination it looked up before the row's turn came; a writer
+    that moved the row since would otherwise have another product's catalogue entry priced onto it."""
+    from services import crawl_politeness
+    from services.external_seed_catalogue_refresh import catalogue_handle
+
+    handle = catalogue_handle(dest)
+    return bool(handle) and handle == catalogue_read.handle and crawl_politeness.host_of(str(dest or "")) == catalogue_read.host
+
+
+def _served_variant_container(seed_data: Dict[str, Any]) -> Dict[str, Any]:
+    """THE LIST THE BUILDER SERVES, wherever it lives: the top-level `variants`, else `snapshot.variants`
+    (`routes/agent_api._seed_variants` and `services/external_seed_stock` fall back the same way)."""
+    snapshot = seed_data.get("snapshot") if isinstance(seed_data.get("snapshot"), dict) else {}
+    if not isinstance(seed_data.get("variants"), list) and isinstance(snapshot.get("variants"), list):
+        return snapshot
+    return seed_data
+
+
+def _served_variant_list(top_level: Any, snapshot_level: Any) -> List[Dict[str, Any]]:
+    """`_served_variant_container`'s list, for a caller that holds the two lists apart (the dry run's columns)."""
+    chosen = top_level if isinstance(top_level, list) else snapshot_level if isinstance(snapshot_level, list) else []
+    return [v for v in chosen if isinstance(v, dict)]
+
+
+def catalogue_price_move_guarded(
+    stored_amount: Any,
+    stored_currency: Any,
+    stored_variants: List[Dict[str, Any]],
+    snapshot: Any,
+    *,
+    url: Any,
+    product_title: Optional[str] = None,
+    ratio_limit: Optional[float] = None,
+) -> bool:
+    """Whether the catalogue's reading of a seed moved a price past the lane's ratio, either way, from what is
+    stored (`services.external_seed_catalogue_refresh.max_price_ratio`).
+
+    Judged on the pairs the reconcile itself would write (`_pair_stored_variants_with_read`, over the list the
+    builder serves, each stored price read with the serving precedence `_seed_variant_stored_price`):
+      * the variant the catalogue priced the row with (the URL's `?variant=`, else the first in stock, as the
+        lane chooses it), against the stored variant the reconcile pairs with it, or against the row's own
+        price when none is paired or the paired one carries no comparable price;
+      * every other paired variant, against its read.
+    One past the ratio is enough. Only positive prices are compared, and only in the catalogue's currency (a
+    row or variant in another is left to the refresh, which refuses it; one naming none is compared, since the
+    refresh takes the catalogue's). A catalogue variant no stored variant pairs with is not judged: there is
+    nothing stored to move from, and the reconcile writes nothing to it either.
+    """
+    from services import external_seed_catalogue_refresh as catalogue_lane
+
+    limit = ratio_limit if ratio_limit is not None else catalogue_lane.max_price_ratio()
+    incoming_cur = str(getattr(snapshot, "price_currency", None) or "").strip().upper()
+    evidence = getattr(snapshot, "evidence", None)
+    read = [rv for rv in (evidence.get("variants") or []) if isinstance(rv, dict)] if isinstance(evidence, dict) else []
+
+    def same_currency(currency: Any) -> bool:
+        cur = str(currency or "").strip().upper()
+        return not cur or not incoming_cur or cur == incoming_cur
+
+    def positive(value: Any) -> Optional[float]:
+        amount = None if isinstance(value, bool) else _as_price(value)
+        return amount if amount is not None and amount > 0 else None
+
+    def moved(stored: Optional[float], incoming: Optional[float]) -> bool:
+        if stored is None or incoming is None:
+            return False
+        ratio = incoming / stored
+        return ratio > limit or ratio < 1.0 / limit
+
+    def stored_price_of(v: Dict[str, Any]) -> Optional[float]:
+        if not same_currency(v.get("currency") or v.get("price_currency")):
+            return None
+        return positive(_seed_variant_stored_price(v))
+
+    def read_price_of(rv: Dict[str, Any]) -> Optional[float]:
+        if not same_currency(rv.get("price_currency") or rv.get("currency")):
+            return None
+        return positive(rv.get("price_amount"))
+
+    stored = [v for v in stored_variants or [] if isinstance(v, dict)]
+    claims, claimants, _ = _pair_stored_variants_with_read(stored, read, product_title) if read else ([], {}, set())
+    # A read offer two stored variants both name is ambiguous for both: the reconcile re-reads neither.
+    paired = {pos: idx for idx, pos in enumerate(claims) if pos is not None and claimants.get(pos) == 1}
+
+    selected_id = catalogue_lane.url_variant_id(url)
+    chosen = catalogue_lane._selected(read, selected_id) if read and selected_id is not None else None
+    chosen_pos = next((pos for pos, rv in enumerate(read) if rv is chosen), None)
+    headline_in = positive(getattr(snapshot, "price_amount", None))
+    # The paired twin's price, else (no twin, or a twin with no comparable price) the row's own.
+    headline_stored = stored_price_of(stored[paired[chosen_pos]]) if chosen_pos in paired else None
+    if headline_stored is None:
+        headline_stored = positive(stored_amount) if same_currency(stored_currency) else None
+    if moved(headline_stored, headline_in):
+        return True
+    return any(moved(stored_price_of(stored[idx]), read_price_of(read[pos])) for pos, idx in paired.items())
+
+
+def _catalogue_price_move_guarded(row: Dict[str, Any], catalogue_read: Any) -> bool:
+    """`catalogue_price_move_guarded` for a stored row, over the list its builder serves."""
+    seed_data = _ensure_json_obj(row.get("seed_data"))
+    return catalogue_price_move_guarded(
+        row.get("price_amount"),
+        row.get("price_currency"),
+        [v for v in (_served_variant_container(seed_data).get("variants") or []) if isinstance(v, dict)],
+        getattr(catalogue_read, "snapshot", None),
+        url=row.get("destination_url"),
+        # The title the reconcile is handed: the seed's, else the read's.
+        product_title=seed_data.get("title") or getattr(getattr(catalogue_read, "snapshot", None), "title", None),
+    )
+
+
+def _catalogue_page_read_due(row: Dict[str, Any]) -> Optional[str]:
+    """Why this row must have its PAGE read even though the batch handed it a catalogue read, or None
+    (`services.external_seed_catalogue_refresh.page_read_due`, on the row as it is at its turn)."""
+    from services import external_seed_catalogue_refresh as catalogue_lane
+
+    return catalogue_lane.page_read_due(
+        row, now=datetime.now(timezone.utc), max_age_days=catalogue_lane.page_max_age_days()
+    )
+
+
+def _refresh_read_outcome(
+    row: Dict[str, Any], dest: Optional[str], observed: Dict[str, Any], catalogue_read: Any
+) -> Tuple[Optional["destination_liveness.DestinationObservation"], bool]:
+    """`_read_the_served_product`, or its catalogue twin: a catalogue entry for the served URL's handle
+    is a reading of that product (the sweep's `listed in products.json`), with no HTTP status to judge."""
+    if catalogue_read is None:
+        return _read_the_served_product(row, dest, observed)
+    if not _same_destination(dest, destination_liveness.destination_of(row)):
+        return None, False
+    return catalogue_read.observation, True
+
+
+def _handleless_read_outcome(
+    row: Dict[str, Any],
+    dest: Optional[str],
+    observed: Dict[str, Any],
+    observation: Optional["destination_liveness.DestinationObservation"],
+    read: bool,
+    *,
+    evidence: Any,
+    price_amount: Any,
+    price_currency: Any,
+    mode: str,
+) -> Tuple[Optional["destination_liveness.DestinationObservation"], bool, Optional[Dict[str, Any]]]:
+    """(observation, read, what the handle-less read rule decided) for a page fetch of the served URL.
+
+    A served URL with no product handle is never a read under `_read_the_served_product` (`classify_destination`
+    cannot say which product a `/shop/<x>.html` is). `destination_liveness.classify_handleless_read` lets the page
+    say it, behind `EXTERNAL_SEED_HANDLELESS_READ` (`mode`, passed in: the refresh reads the env, the preview
+    takes a flag). ONE function for the refresh and its preview
+    (`scripts/ops/refresh_seeds_with_unverified_variants.py --simulate`), as `_read_the_served_product` is.
+
+    Nothing to decide -- `off`, a fetch that already read the product, no observation of the served URL, or a URL
+    that names a handle -- returns the inputs and None. Otherwise the decision's observation and read (`today`'s,
+    unchanged, on any refusal and in `shadow`) and {mode, would_read, refusal[, segment][, identity_by]}.
+    The CONTENT gate (`page_read_is_the_product`) never comes here: a handle-less read refreshes price, stock and
+    variants, never the copy or the gallery.
+    """
+    if mode not in ("shadow", "on") or read or observation is None:
+        return observation, read, None
+    if not dest or extract_product_handle(str(dest)):
+        return observation, read, None
+    try:
+        requested = _normalize_offer_url(str(dest))
+    except ValueError:
+        return observation, read, None
+    seed_data = _ensure_json_obj(row.get("seed_data"))
+    try:
+        decision = destination_liveness.classify_handleless_read(
+            requested_url=requested,
+            observed=observed,
+            evidence=evidence,
+            today=observation,
+            mode=mode,
+            seed_title=row.get("title"),
+            seed_brand=seed_data.get("brand"),
+            fresh_amount=price_amount,
+            fresh_currency=price_currency,
+            stored_amount=row.get("price_amount"),
+            stored_currency=row.get("price_currency"),
+        )
+    except Exception:  # noqa: BLE001 - THE RULE MUST NEVER COST A ROW ITS REFRESH
+        # A raise here would fail the row before its UPDATE, so it would head the queue every night. Today's
+        # observation and no read, as for any refusal; counted as `refused:error`.
+        logger.warning("handle-less read rule raised for seed_id=%r; kept today's observation",
+                       row.get("id"), exc_info=True)
+        decision = destination_liveness.HandlelessDecision(observation, False, False, "error")
+    info: Dict[str, Any] = {"mode": mode, "would_read": decision.would_read, "refusal": decision.refusal}
+    if decision.segment:
+        info["segment"] = decision.segment
+    if decision.identity_by:
+        info["identity_by"] = decision.identity_by
+    if mode == "shadow":
+        # SHADOW ONLY: the evidence a reviewer needs before `on` (title dice, price ratio), which the batch logs
+        # as one HANDLELESS_DECISION line per row. Never read by a guard; `on` and `off` carry nothing new.
+        info["detail"] = destination_liveness.handleless_decision_detail(
+            evidence=evidence,
+            seed_title=row.get("title"),
+            seed_brand=seed_data.get("brand"),
+            fresh_amount=price_amount,
+            fresh_currency=price_currency,
+            stored_amount=row.get("price_amount"),
+            stored_currency=row.get("price_currency"),
+        )
+    return decision.observation, decision.read, info
+
+
+def _handleless_read_variants(variants: Optional[List[Dict[str, Any]]], evidence: Any) -> List[Dict[str, Any]]:
+    """The page variants a handle-less read may use: only the pricing product's own (`jsonld_identity.variant_ids`,
+    its offers and its group's `hasVariant` subtree). Anything else the page lists -- a data-attribute payload, an
+    unpriced widget -- may be another product's. None listed: none used."""
+    identity = evidence.get("jsonld_identity") if isinstance(evidence, dict) else None
+    ids = {str(v) for v in (identity.get("variant_ids") or [])} if isinstance(identity, dict) else set()
+    return [v for v in (variants or []) if isinstance(v, dict) and str(v.get("variant_id") or "").strip() in ids]
+
+
+def _log_ambiguous_price_at_create(mode: str, decision: Dict[str, Any]) -> None:
+    """One `AMBIGUOUS_PRICE_CREATE {json}` line through the `pivota` logger (the one prod keeps at INFO): the mode and
+    the decision only, no URL or title. Never raises."""
+    try:
+        from utils.logger import logger as pivota_log
+
+        line = {k: decision.get(k) for k in (
+            "refusal", "priced_identities", "url_relation", "title_dice", "title_from", "page_values")}
+        line["mode"] = mode
+        pivota_log.info("AMBIGUOUS_PRICE_CREATE " + json.dumps(line, separators=(",", ":"), sort_keys=True, default=str))
+    except Exception:  # noqa: BLE001 - reporting must never cost a creation
+        return
+
+
+def _content_stale_for_serving(seed_data: Dict[str, Any]) -> bool:
+    """The row's stored `snapshot.extracted_at` is missing or older than the readiness gate's stale window."""
+    snapshot = seed_data.get("snapshot") if isinstance(seed_data.get("snapshot"), dict) else {}
+    raw = snapshot.get("extracted_at")
+    try:
+        stamped = datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+    except ValueError:
+        stamped = None
+    if stamped is None:
+        return True
+    if stamped.tzinfo is None:
+        stamped = stamped.replace(tzinfo=timezone.utc)
+    return stamped < datetime.now(timezone.utc) - timedelta(days=EXTERNAL_REFERRAL_STALE_DAYS)
+
+
 async def _refresh_external_seed_by_id(
-    seed_id: str, *, max_wait: Optional[float] = None
+    seed_id: str,
+    *,
+    max_wait: Optional[float] = None,
+    catalogue_read: Any = None,
+    page_read_column: bool = False,
 ) -> Dict[str, Any]:
     """Re-read one seed's price/availability from the origin.
 
@@ -5168,6 +7545,19 @@ async def _refresh_external_seed_by_id(
     which is most of the backoff curve, and every remaining row on that host burns in
     milliseconds looking like the host was down. Passing it per-call rather than reading an
     env var keeps one function honest for both.
+
+    `catalogue_read` (a `services.external_seed_catalogue_refresh.SeedCatalogueRead`, the batch's
+    catalogue price lane) REPLACES THE PAGE FETCH, nothing after it: the snapshot it carries was
+    built from the store's `/products.json` entry for this seed's handle, in a page read's shape, and
+    goes through the same price, currency, variant, freshness, liveness and projection rules. It
+    reads no copy and no images, so those are left exactly as stored; nor does it write the
+    `external_offer_snapshots` cache, which holds the last page read. A read planned for another
+    destination than the row now has is ignored, and the page is read as before.
+
+    `page_read_column` says the batch found `last_page_read_at` (migration 274, by hand): only then is
+    it written -- NOW() by a page read of the served product, the page read it replaces by a catalogue
+    read -- and only then is a catalogue read taken, since one that could not carry the page read
+    forward would make the seed look page-read tonight (`catalogue_lane.page_read_due`).
     """
     await _ensure_external_seeds_table()
     row = await database.fetch_one("SELECT * FROM external_product_seeds WHERE id = :id", {"id": seed_id})
@@ -5206,15 +7596,33 @@ async def _refresh_external_seed_by_id(
     # See docs/external-seed-dead-pdp-link-audit.md §4.2 and §5.2.
     snapshot = None
     observed: Dict[str, Any] = {}
+    catalogue_fallback: Optional[str] = None
+    if catalogue_read is not None and not page_read_column:
+        catalogue_read, catalogue_fallback = None, "no_page_read_column"
+    if catalogue_read is not None and not _catalogue_read_is_for(dest, catalogue_read):
+        catalogue_read, catalogue_fallback = None, "not_this_destination"
+    if catalogue_read is not None:
+        due = _catalogue_page_read_due(row)
+        if due:
+            catalogue_read, catalogue_fallback = None, f"page_read_due:{due}"
+    if catalogue_read is not None and _catalogue_price_move_guarded(row, catalogue_read):
+        # A BIG MOVE IS CHECKED ON THE PAGE. Past the lane's ratio either way, the catalogue cannot tell an
+        # end of sale from another size or variant: the seed is read as without the lane.
+        catalogue_read, catalogue_fallback = None, "price_move_guarded"
+    content_read = catalogue_read is None
     try:
-        snapshot = await resolve_external_offer(
-            market=market,
-            url=dest,
-            force_refresh=True,
-            raise_on_unavailable=True,
-            observed=observed,
-            max_wait=max_wait,
-        )
+        if catalogue_read is not None:
+            # Read in bulk by the batch, from this host's catalogue: nothing is fetched for this URL.
+            snapshot = catalogue_read.snapshot
+        else:
+            snapshot = await resolve_external_offer(
+                market=market,
+                url=dest,
+                force_refresh=True,
+                raise_on_unavailable=True,
+                observed=observed,
+                max_wait=max_wait,
+            )
     except ExternalOfferUnavailable as exc:
         if not _same_destination(dest, destination_liveness.destination_of(row)):
             # See the note at the success path: a verdict about a URL we do not serve is worse
@@ -5225,6 +7633,7 @@ async def _refresh_external_seed_by_id(
                 "error": f"destination_unavailable: http {exc.status_code}",
                 "domain": report_host or None,
                 "destination_refresh": {"status": "not_observed", "reason": "not_the_served_url"},
+                **({"catalogue_fallback": catalogue_fallback} if catalogue_fallback else {}),
             }
         observation = destination_liveness.classify_destination(
             requested_url=dest,
@@ -5248,7 +7657,14 @@ async def _refresh_external_seed_by_id(
             "error": f"destination_unavailable: http {exc.status_code}",
             "domain": report_host or None,
             "destination_refresh": destination_refresh,
+            **({"catalogue_fallback": catalogue_fallback} if catalogue_fallback else {}),
         }
+    except crawl_global_pacer.GlobalPaceStopped:
+        # NOT AN ATTEMPT (review M1, 2026-10-17): the run's global pacer refused to send the request
+        # (the IP breaker's final trip, or the budget ending). Stamping it would push a row nobody
+        # read behind every other row; it propagates unstamped, and the batch counts it with the
+        # rows it deferred (`skipped_for_ip_throttle` / `skipped_for_budget`).
+        raise
     except Exception as exc:
         # We never reached the origin (timeout, TLS, DNS, robots). That is NOT evidence about
         # the product, so no observation is recorded and the failure streak does not move.
@@ -5257,7 +7673,85 @@ async def _refresh_external_seed_by_id(
             "status": "degraded",
             "error": f"snapshot_failed: {str(exc)[:200]}",
             "domain": report_host or None,
+            **({"catalogue_fallback": catalogue_fallback} if catalogue_fallback else {}),
         }
+
+    # ONE DECISION, made before anything is written: did this fetch read the product we serve?
+    # Everything below that states a price or stock derives from it: the price, currency and
+    # availability columns, their copies in `seed_data.snapshot` and `seed_data.availability`, the
+    # adoption of the page's variants, the variant reconcile, the freshness stamps, the projection,
+    # the catalogue lane's `read_source` and the liveness observation. The price block used to run
+    # BEFORE this was known and wrote the fetched page's price whatever it was -- a canonical naming
+    # another product, a 200 redirect onto another handle, a 200 bot challenge, a cached fallback, a
+    # URL with no product handle -- and the serving lanes read `price_amount` (and a stored variant's
+    # price ahead of it) first. The page's COPY (the snapshot's title, copy, image, gallery and canonical, the
+    # curated fills and the row's title / image_url fills) follows the content gate instead (`page_read_is_the_product`,
+    # below): a fetch that is not a read of the served product writes none of it.
+    # Deriving "did we read it" twice is the twin-implementation drift this file keeps paying for.
+    #
+    # REACHING THIS LINE IS NOT EVIDENCE OF A FETCH. `resolve_external_offer` honours
+    # `raise_on_unavailable` only in its `except ExternalOfferUnavailable` arm; a timeout, a
+    # TLS/DNS error, a `RobotsDisallowed` (a bare RuntimeError) or a failure inside the
+    # extractor all land in its generic `except Exception`, which returns the CACHED snapshot.
+    # The success path then runs normally. `observed["status_code"]` is the only proof that
+    # anything actually left the process -- and `_same_destination` is the only proof it went
+    # to the URL we serve rather than a legacy `destination_url` we do not.
+    # (See `_read_the_served_product` for why a status code alone is not a reading.)
+    # `classify_destination` is pure, so deciding this early costs nothing.
+    served_url = destination_liveness.destination_of(row)
+    observation, read_the_served_product = _refresh_read_outcome(row, dest, observed, catalogue_read)
+    # A SERVED URL WITH NO PRODUCT HANDLE: the page may say which product it is (`_handleless_read_outcome`).
+    # Part of the same one decision, so every gate below follows it. A catalogue read never gets here (it is
+    # keyed by a handle).
+    handleless_read: Optional[Dict[str, Any]] = None
+    if catalogue_read is None:
+        observation, read_the_served_product, handleless_read = _handleless_read_outcome(
+            row,
+            dest,
+            observed,
+            observation,
+            read_the_served_product,
+            evidence=getattr(snapshot, "evidence", None) if snapshot else None,
+            price_amount=getattr(snapshot, "price_amount", None) if snapshot else None,
+            price_currency=getattr(snapshot, "price_currency", None) if snapshot else None,
+            mode=destination_liveness.handleless_read_mode(),
+        )
+    handleless_reads = bool(handleless_read) and read_the_served_product
+    # A PAGE WITH SEVERAL PRICED PRODUCTS (a bundle beside its components, a listing) prices the seed as whichever
+    # node scored best (`destination_liveness.ambiguous_price_decision`), which on a bundle page was a COMPONENT.
+    # `EXTERNAL_SEED_AMBIGUOUS_PRICE_GUARD`: `shadow` decides and reports (`ambiguous_price` below, counted per host
+    # by the batch) and changes nothing; `on` refuses a pricing node that does not name this seed's product: the page
+    # is then NOT a read of the served product (price, stock, variants and copy stand, as for any not-read page), while
+    # its liveness observation stands. `off` (the default) asks nothing. Only a page read is asked (a catalogue read
+    # is keyed by handle).
+    ambiguous_price: Optional[Dict[str, Any]] = None
+    ambiguous_refused = False
+    ambiguous_mode = destination_liveness.ambiguous_price_guard_mode()
+    if ambiguous_mode != "off" and read_the_served_product and catalogue_read is None and snapshot is not None:
+        try:
+            requested_for_guard: Optional[str] = _normalize_offer_url(str(dest)) if dest else None
+        except ValueError:
+            requested_for_guard = None
+        try:
+            # ONLY A TITLE A PERSON TYPED (review P2-A, P2-D): an untitled creation stored the pricing node's own name,
+            # so on a bundle page the component would name itself by title on the first refresh; an unstamped row
+            # cannot say who wrote its title (`_guard_title_and_origin`).
+            guard_title, title_from = _guard_title_and_origin(row.get("title"), _ensure_json_obj(row.get("seed_data")))
+            decision = destination_liveness.ambiguous_price_decision(
+                evidence=getattr(snapshot, "evidence", None),
+                requested_url=requested_for_guard,
+                final_url=observed.get("final_url") if isinstance(observed, dict) else None,
+                seed_title=guard_title,
+                seed_brand=_ensure_json_obj(row.get("seed_data")).get("brand"),
+            ) if requested_for_guard else None
+        except Exception:  # noqa: BLE001 - THE GUARD MUST NEVER COST A ROW ITS REFRESH
+            logger.warning("ambiguous-price guard raised for seed_id=%r; read as without it", seed_id, exc_info=True)
+            decision = None
+        if decision is not None:
+            ambiguous_price = {"mode": ambiguous_mode, **decision, "title_from": title_from}
+            if decision.get("refusal") and ambiguous_mode == "on":
+                ambiguous_refused = True
+                read_the_served_product = False
 
     canonical_url = getattr(snapshot, "canonical_url", None) if snapshot else None
     domain = getattr(snapshot, "domain", None) if snapshot else None
@@ -5267,19 +7761,30 @@ async def _refresh_external_seed_by_id(
     snap_price_currency = getattr(snapshot, "price_currency", None) if snapshot else None
     snap_availability = getattr(snapshot, "availability", None) if snapshot else None
 
-    snap_image_urls: list[str] = []
-    snap_description: Optional[str] = None
     snap_variants: Optional[List[Dict[str, Any]]] = None
     snap_variant_census: Optional[Dict[str, Any]] = None
+    # Gallery and copy by where they came from (`_snapshot_evidence_content`). An undeclared
+    # gallery (a snapshot from before the extractor split them) leaves the stored one as is; an
+    # og/meta description is refused, because the gateway serves `snapshot.description` AHEAD of
+    # the seed's own description and that hid the real copy (us.laneige.com Lip Sleeping Mask,
+    # 2026-10-14).
     evidence = getattr(snapshot, "evidence", None)
+    content = _snapshot_evidence_content(evidence)
+    # DID THIS FETCH READ THE PRODUCT PAGE WE SERVE? A bot challenge ("Just a moment..."), a 301
+    # onto a collection or another handle, or a cached snapshot returned after a failure all
+    # declare nothing about THIS product: none of them may clear a gallery, upgrade a description
+    # or fill one with SEO copy (final review of #2621). The same pure check the freshness stamp
+    # and liveness verdict below use. (A catalogue read fetched nothing for this URL: `observed` is
+    # empty, so it is never a read of the page's content.)
+    _, page_read_is_the_product = _read_the_served_product(row, dest, observed)
+    if ambiguous_refused:
+        # The page's copy and gallery are the pricing node's page too: not this seed's either.
+        page_read_is_the_product = False
+    gallery_declared = content["gallery_declared"]
+    snap_image_urls = content["image_urls"]
+    snap_description = content["description"]
+    description_refused_source = content["description_refused_source"]
     if isinstance(evidence, dict):
-        raw_images = evidence.get("image_urls") or evidence.get("images")
-        if isinstance(raw_images, list):
-            snap_image_urls = [str(u).strip() for u in raw_images if isinstance(u, str) and str(u).strip()]
-            snap_image_urls = _dedupe_seed_image_urls(snap_image_urls, limit=20)
-        raw_desc = evidence.get("description")
-        if isinstance(raw_desc, str) and raw_desc.strip():
-            snap_description = raw_desc.strip()
         raw_variants = evidence.get("variants")
         if isinstance(raw_variants, list) and raw_variants:
             snap_variants = [v for v in raw_variants if isinstance(v, dict)]
@@ -5288,6 +7793,10 @@ async def _refresh_external_seed_by_id(
     # The page's variants as a SEED would store them; `snap_variants` keeps the per-read
     # provenance marks the reconcile below reads.
     adoptable_variants = seed_variants_from_evidence(evidence)
+    if handleless_reads:
+        # A handle-less read adopts and re-reads ONLY the pricing product's own variants.
+        snap_variants = _handleless_read_variants(snap_variants, evidence)
+        adoptable_variants = _handleless_read_variants(adoptable_variants, evidence) or None
 
     seed_data = _ensure_json_obj(row.get("seed_data"))
     seed_data.setdefault("snapshot", {})
@@ -5315,51 +7824,144 @@ async def _refresh_external_seed_by_id(
             ),
             None,
         )
-    seed_data["snapshot"].update(
-        {
-            "canonical_url": canonical_url,
-            "domain": domain,
-            "title": snap_title,
-            "description": snap_description,
-            "image_url": snap_image_url,
-            "image_urls": snap_image_urls,
-            "price_amount": snap_price_amount,
-            "price_currency": snap_price_currency,
-            "availability": snap_availability,
-            # `snapshot.fetched_at` DOES NOT EXIST. ExternalOfferSnapshot's fields are
-            # (..., last_checked_at, evidence, override_*) -- so this getattr has always
-            # returned None and this key has always been written as null. Nothing read it,
-            # which is why it went unnoticed; `extracted_at` below is the field the
-            # `stale_snapshot` gate actually reads. Use the real field, falling back to now.
-            "refreshed_at": _to_iso(getattr(snapshot, "last_checked_at", None))
-            or _to_iso(datetime.now(timezone.utc)),
-        }
-    )
-    # Only overwrite curated fields if they are missing.
-    if _should_replace_localized_copy(
-        existing_text=seed_data.get("description"),
-        incoming_text=snap_description,
-        market=market,
-        previous_canonical_url=previous_canonical_url,
-        refreshed_canonical_url=canonical_url,
-    ):
-        seed_data["description"] = snap_description
-    if not seed_data.get("title"):
-        seed_data["title"] = snap_title
-    if not seed_data.get("description"):
-        if snap_description:
+    if not content_read:
+        # THE CATALOGUE LANE WRITES THE FACTS IT READ AND NOTHING ELSE: the stored snapshot's title,
+        # copy, image, gallery and canonical are the last page read's, and stay. `read_source` says
+        # which reader priced the row last (a page read removes it).
+        seed_data["snapshot"].update(
+            {
+                **_snapshot_price_facts(snap_price_amount, snap_price_currency, snap_availability,
+                                        read=read_the_served_product),
+                "refreshed_at": _to_iso(getattr(snapshot, "last_checked_at", None))
+                or _to_iso(datetime.now(timezone.utc)),
+                # Which reader priced the row last: only a reader that read it (a catalogue entry for another
+                # destination than the one we serve priced nothing here).
+                **({"read_source": evidence.get("read_source") if isinstance(evidence, dict) else None}
+                   if read_the_served_product else {}),
+            }
+        )
+    elif not page_read_is_the_product:
+        # A PAGE THAT IS NOT A READ OF THE SERVED PRODUCT WRITES NO COPY. A redirect onto another handle, a 200
+        # bot challenge, a cached fallback or a fetch that reached nothing answered this fetch: its title,
+        # copy, image and canonical are another page's, and the gateway serves `snapshot.description` AHEAD of the
+        # seed's own. Only what the catalogue lane writes is written: the price facts and the clock. A handle-less
+        # read (EXTERNAL_SEED_HANDLELESS_READ `on`) also lands here: it reads price, stock and variants, never the
+        # copy (its content gate is off by design), but it DID price the row, so `read_source` (which reader priced it
+        # last) is cleared as by any page read; a fetch that priced nothing leaves it.
+        if read_the_served_product:
+            seed_data["snapshot"].pop("read_source", None)
+        seed_data["snapshot"].update(
+            {
+                **_snapshot_price_facts(snap_price_amount, snap_price_currency, snap_availability,
+                                        read=read_the_served_product),
+                "refreshed_at": _to_iso(getattr(snapshot, "last_checked_at", None))
+                or _to_iso(datetime.now(timezone.utc)),
+            }
+        )
+    else:
+        seed_data["snapshot"].pop("read_source", None)
+        seed_data["snapshot"].update(
+            {
+                "canonical_url": canonical_url,
+                "domain": domain,
+                "title": snap_title,
+                "description": snap_description,
+                "image_url": snap_image_url,
+                **_snapshot_price_facts(snap_price_amount, snap_price_currency, snap_availability,
+                                        read=read_the_served_product),
+                # `snapshot.fetched_at` DOES NOT EXIST. ExternalOfferSnapshot's fields are
+                # (..., last_checked_at, evidence, override_*) -- so this getattr has always
+                # returned None and this key has always been written as null. Nothing read it,
+                # which is why it went unnoticed; `extracted_at` below is the field the
+                # `stale_snapshot` gate actually reads. Use the real field, falling back to now.
+                "refreshed_at": _to_iso(getattr(snapshot, "last_checked_at", None))
+                or _to_iso(datetime.now(timezone.utc)),
+            }
+        )
+        # A gallery is replaced only by a declared one; an undeclared read leaves the stored one as is.
+        if gallery_declared:
+            seed_data["snapshot"]["image_urls"] = snap_image_urls
+        if description_refused_source:
+            seed_data["snapshot"]["description_refused_source"] = description_refused_source
+        else:
+            seed_data["snapshot"].pop("description_refused_source", None)
+    # Only overwrite curated fields if they are missing. A page that is not a read of the served product (above)
+    # fills and replaces nothing either: an empty title, description or image would take another page's.
+    if not (content_read and not page_read_is_the_product):
+        if _should_replace_localized_copy(
+            existing_text=seed_data.get("description"),
+            incoming_text=snap_description,
+            market=market,
+            previous_canonical_url=previous_canonical_url,
+            refreshed_canonical_url=canonical_url,
+        ):
             seed_data["description"] = snap_description
-    if not seed_data.get("image_url"):
-        seed_data["image_url"] = snap_image_url
-    if snap_image_urls:
-        seed_data["image_urls"] = snap_image_urls
-    if not seed_data.get("availability"):
+        if not seed_data.get("title"):
+            seed_data["title"] = snap_title
+        if page_read_is_the_product and snap_description and _seed_description_is_upgradable(
+            seed_data, content["meta_description"]
+        ):
+            # SEO copy an earlier read stored, now that the page gives real copy (review of #2621).
+            seed_data["description"] = snap_description
+            seed_data[SEED_DESCRIPTION_SOURCE_KEY] = content["description_source"]
+        if not seed_data.get("description"):
+            if snap_description:
+                seed_data["description"] = snap_description
+                seed_data[SEED_DESCRIPTION_SOURCE_KEY] = content["description_source"]
+            elif page_read_is_the_product and content["fill_only_description"]:
+                # Nothing better on the page: SEO copy may fill an EMPTY description, tagged so real
+                # copy from a later read replaces it (the owner 2026-10-15). It never reaches
+                # `snapshot.description`, which the gateway serves ahead of the seed's own.
+                seed_data["description"] = content["fill_only_description"]
+                seed_data[SEED_DESCRIPTION_SOURCE_KEY] = content["description_refused_source"]
+        if not seed_data.get("image_url"):
+            seed_data["image_url"] = snap_image_url
+    # Declared only (`_snapshot_evidence_content` gives an undeclared read none), and never over a
+    # gallery another writer stamped: a storefront's own structured gallery (the drain's
+    # products.json `images[]`) is the product's, and a page read's one or two declared images
+    # would replace it.
+    if page_read_is_the_product and seed_data.get(SEED_IMAGE_URLS_SOURCE_KEY) in (
+        None, SEED_IMAGE_URLS_SOURCE_PAGE_READ
+    ):
+        if snap_image_urls:
+            seed_data["image_urls"] = snap_image_urls
+            seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = SEED_IMAGE_URLS_SOURCE_PAGE_READ
+        elif gallery_declared and seed_data.get("image_urls"):
+            # The page declares NO gallery: what the seed stores came from an older read of every
+            # image the page rendered (nav tiles, banners). Cleared, so it is corrected rather than
+            # kept forever; the seed's `image_url` stays (review of #2621).
+            seed_data["image_urls"] = []
+            seed_data[SEED_IMAGE_URLS_SOURCE_KEY] = SEED_IMAGE_URLS_SOURCE_PAGE_READ
+    if read_the_served_product and not seed_data.get("availability"):
         seed_data["availability"] = snap_availability
-    if adoptable_variants:
+    # The currencies the stored variants are priced in BEFORE this read is adopted (the adoption may
+    # replace them with the read's): an empty row currency below is filled only in one of them.
+    stored_variant_currencies = _stated_variant_currencies(_seed_variants(seed_data))
+    foreign_currencies = _foreign_refresh_variant_currencies(
+        existing=_seed_variants(seed_data), incoming=adoptable_variants or [], row_currency=row.get("price_currency")
+    )
+    # Keep the stored variants; the reconcile below is barred from these currencies too.
+    # Only a read adopts variants, so only a read can have that adoption refused.
+    variant_adoption_refused = (
+        _variant_adoption_refusal(foreign_currencies) if adoptable_variants and read_the_served_product else None
+    )
+    if variant_adoption_refused:
+        pass
+    elif not read_the_served_product:
+        # NOT A READ OF THE SERVED PRODUCT: its variants are another page's (a redirect onto another
+        # handle lists THAT product's sizes and prices), and `_seed_primary_price` serves a stored
+        # variant's price ahead of the column -- so adopting them would change the served price the
+        # column rule above just refused to change. The stored list stands.
+        pass
+    elif not content_read:
+        # A catalogue read RE-PRICES the stored variants (the reconcile below); it never replaces the
+        # list. Titles, images and links of a catalogue variant are not what a page read adopts.
+        pass
+    elif adoptable_variants and not _would_replace_selected_shopify_variant(seed_data, adoptable_variants):
         existing_variants = _seed_variants(seed_data)
         product_title = seed_data.get("title") or snap_title
         if _should_overwrite_seed_variants(existing=existing_variants, incoming=adoptable_variants, product_title=product_title):
-            seed_data["variants"] = adoptable_variants
+            seed_data["variants"] = _adopt_seed_variants(existing=existing_variants, incoming=adoptable_variants)
         elif _should_replace_seed_variant_content(
             existing=existing_variants,
             incoming=adoptable_variants,
@@ -5367,7 +7969,9 @@ async def _refresh_external_seed_by_id(
             previous_canonical_url=previous_canonical_url,
             refreshed_canonical_url=canonical_url,
         ):
-            seed_data["variants"] = adoptable_variants
+            seed_data["variants"] = _adopt_seed_variants(existing=existing_variants, incoming=adoptable_variants)
+        elif _read_heals_stored_currency(existing=existing_variants, incoming=adoptable_variants):
+            seed_data["variants"] = _adopt_seed_variants(existing=existing_variants, incoming=adoptable_variants)
         elif not existing_variants:
             seed_data["variants"] = adoptable_variants
 
@@ -5439,7 +8043,15 @@ async def _refresh_external_seed_by_id(
         if isinstance(price_read, dict) and price_read.get("status") not in (None, "", "parsed", "empty")
         else None
     )
-    if fresh_amount is None and unreadable_reason:
+    if not read_the_served_product:
+        # NOT A READ OF THE PRODUCT WE SERVE, so the page's price is not this seed's: it may be
+        # another product's (a canonical or a redirect naming another handle), a challenge page's,
+        # a cached copy's, or a page we cannot tell is the product (no handle in the URL). The
+        # stored pair stands. Counted apart from every other status, which describe a READ.
+        next_amount, next_currency = prev_amount, prev_currency
+        # Refused by the ambiguous-price guard (`on`): its own status, counted apart from `not_read`.
+        price_status = "skipped_ambiguous_product" if ambiguous_refused else "not_read"
+    elif fresh_amount is None and unreadable_reason:
         next_amount, next_currency = prev_amount, prev_currency
         price_status = "skipped_unreadable"
     elif fresh_amount is None:
@@ -5461,6 +8073,16 @@ async def _refresh_external_seed_by_id(
         next_amount, next_currency = prev_amount, prev_currency
         price_status = "skipped_incomplete_pair"
     elif prev_currency is not None and fresh_currency != prev_currency:
+        # A scraped read never redenominates a stored price, not even to heal a currency off the
+        # registry: a misread currency is far likelier than a merchant changing one (a KRW page
+        # once arrived as a USD amount). A seed stuck in such a currency heals on re-create.
+        next_amount, next_currency = prev_amount, prev_currency
+        price_status = "skipped_currency_mismatch"
+    elif prev_currency is None and foreign_seed_currencies([fresh_currency], stored=stored_variant_currencies):
+        # An empty row currency is filled only under the shared seed-currency rule
+        # (region_pricing.foreign_seed_currencies): a served or acquisition market's currency, and
+        # the one the stored variants are priced in when they state one. It used to fill from any
+        # read, so a geo-served CAD page priced a US-filed seed in CAD (reported `filled`).
         next_amount, next_currency = prev_amount, prev_currency
         price_status = "skipped_currency_mismatch"
     else:
@@ -5496,7 +8118,11 @@ async def _refresh_external_seed_by_id(
         else None
     )
     next_availability = fresh_availability or prev_availability
-    if fresh_availability is None:
+    if not read_the_served_product:
+        # Same rule as the price: a page that is not the served product says nothing about its stock.
+        next_availability = prev_availability
+        availability_status = "not_read"
+    elif fresh_availability is None:
         availability_status = "unavailable"
     elif prev_availability is None:
         availability_status = "filled"
@@ -5521,24 +8147,6 @@ async def _refresh_external_seed_by_id(
         "amount": next_amount,
         "currency": next_currency,
     }
-
-    # HOISTED so the stamp and the liveness observation below are gated on ONE decision.
-    # Deriving "did we reach the origin" twice is the twin-implementation drift this file
-    # keeps paying for, and here the two copies would disagree about whether a row is fresh.
-    #
-    # REACHING THIS LINE IS NOT EVIDENCE OF A FETCH. `resolve_external_offer` honours
-    # `raise_on_unavailable` only in its `except ExternalOfferUnavailable` arm; a timeout, a
-    # TLS/DNS error, a `RobotsDisallowed` (a bare RuntimeError) or a failure inside the
-    # extractor all land in its generic `except Exception`, which returns the CACHED snapshot.
-    # The success path then runs normally. `observed["status_code"]` is the only proof that
-    # anything actually left the process -- and `_same_destination` is the only proof it went
-    # to the URL we serve rather than a legacy `destination_url` we do not.
-    # ONE CLASSIFICATION, read three times: the freshness stamp, the staleness gate, and the
-    # liveness verdict below all derive from THIS (see `_read_the_served_product` for why a
-    # status code alone is not a reading). `classify_destination` is pure, so hoisting it costs
-    # nothing and removes the twin-implementation drift this file keeps paying for.
-    served_url = destination_liveness.destination_of(row)
-    observation, read_the_served_product = _read_the_served_product(row, dest, observed)
 
     # CLEAR THE BLOCKER THIS REFRESH IS THE RECOMMENDED FIX FOR.
     #
@@ -5576,12 +8184,7 @@ async def _refresh_external_seed_by_id(
         # THE LIST THE BUILDER SERVES, wherever it lives. `routes/agent_api._seed_variants` (and
         # `services/external_seed_stock`) fall back to `snapshot.variants` when the seed has no
         # top-level list; reconciling only the top level left that list stale AND stamped fresh.
-        served_container = (
-            seed_data["snapshot"]
-            if not isinstance(seed_data.get("variants"), list)
-            and isinstance(seed_data["snapshot"].get("variants"), list)
-            else seed_data
-        )
+        served_container = _served_variant_container(seed_data)
         reconciled, variant_refresh = _reconcile_seed_variants_with_read(
             [v for v in (served_container.get("variants") or []) if isinstance(v, dict)],
             snap_variants or [],
@@ -5589,6 +8192,8 @@ async def _refresh_external_seed_by_id(
             product_currency=next_currency,
             product_availability=fresh_availability,
             census=snap_variant_census,
+            refused_currencies=foreign_currencies,
+            product_title=seed_data.get("title") or snap_title,
         )
         if reconciled:
             served_container["variants"] = reconciled
@@ -5611,11 +8216,44 @@ async def _refresh_external_seed_by_id(
                 "at": _to_iso(datetime.now(timezone.utc)),
                 "replaced": variant_refresh["replaced"][:50],
             }
-    if read_the_served_product and price_re_read:
-        if variant_refresh.get("not_re_read_count"):
+    if catalogue_read is not None and variant_refresh.get("not_re_read_count"):
+        # A CATALOGUE READ THAT CANNOT RE-READ EVERY STORED VARIANT IS NOT USED. It would remove the
+        # `extracted_at` stamp below, and the lane would be back tomorrow and remove it again, so a row
+        # whose variants the catalogue cannot match (positional or SKU keys) would never be fresh.
+        # Nothing has been written yet: the page is read instead, in this call, as without the lane.
+        result = await _refresh_external_seed_by_id(seed_id, max_wait=max_wait, page_read_column=page_read_column)
+        result["catalogue_fallback"] = "not_all_re_read"
+        # What the discarded catalogue pass would have done, for the operator (never written).
+        result["catalogue_discarded"] = {
+            "price_refresh": price_refresh,
+            "not_re_read_count": variant_refresh.get("not_re_read_count"),
+        }
+        return result
+    if read_the_served_product:
+        if price_re_read and not variant_refresh.get("not_re_read_count"):
+            # A catalogue read is as fresh as its fetch, not as the row's turn in the queue.
+            seed_data["snapshot"]["extracted_at"] = _to_iso(
+                (getattr(snapshot, "last_checked_at", None) if not content_read else None)
+                or datetime.now(timezone.utc)
+            )
+        elif price_re_read or price_status.startswith("skipped_") or variant_refresh.get("not_re_read_count"):
+            # A price this run refused to take (a CAD read of a USD row is `skipped_currency_mismatch`),
+            # or a stored variant it did not re-read: the stamp an earlier refresh left behind would
+            # vouch for values nobody re-read tonight.
             seed_data["snapshot"].pop("extracted_at", None)
-        else:
-            seed_data["snapshot"]["extracted_at"] = _to_iso(datetime.now(timezone.utc))
+
+    if ambiguous_refused:
+        # A price this run refused as ANOTHER product's (`on`): the stamp an earlier read left would vouch for a
+        # stored price this page says may be a component's, as for any refused price above.
+        seed_data["snapshot"].pop("extracted_at", None)
+
+    if handleless_read is not None:
+        # NOTHING ABOUT THE DECISION IS WRITTEN TO THE ROW: `seed_data` reaches partner agents whole (the gateway's
+        # product builder keeps unknown keys), and refusal reasons are internal state. It is counted per host by the
+        # batch, from this result.
+        handleless_read["would_flip_healthy"] = bool(handleless_read.get("would_read")) and _content_stale_for_serving(
+            _ensure_json_obj(row.get("seed_data"))
+        )
 
     served_canonical, served_domain = _next_served_canonical(
         row,
@@ -5624,6 +8262,15 @@ async def _refresh_external_seed_by_id(
         domain,
         read_the_served_product=read_the_served_product,
     )
+    # THE PAGE READ THE CATALOGUE LANE DEFERS TO every `page_max_age_days()`. A catalogue read moves
+    # `last_crawled_at` without reading the page, so it hands the page read that column held (SET reads
+    # the row as it was before this statement) to `last_page_read_at`, where no other writer goes.
+    page_read_set = ""
+    if page_read_column and read_the_served_product:
+        page_read_set = (
+            ",\n            last_page_read_at = NOW()" if content_read
+            else ",\n            last_page_read_at = COALESCE(last_page_read_at, last_crawled_at)"
+        )
 
     await _execute_seed_data_stmt(
         """
@@ -5656,7 +8303,9 @@ async def _refresh_external_seed_by_id(
             last_crawled_at = CASE
                 WHEN CAST(:read_the_served_product AS BOOLEAN) THEN NOW()
                 ELSE last_crawled_at
-            END
+            END"""
+        + page_read_set
+        + """
         WHERE id = :id
         """,
         {
@@ -5665,8 +8314,10 @@ async def _refresh_external_seed_by_id(
             "read_canonical_url": row.get("canonical_url"),
             "canonical_url": served_canonical,
             "domain": served_domain,
-            "title": snap_title,
-            "image_url": snap_image_url,
+            # The row's columns fill an EMPTY title / image (COALESCE above) and serving falls back to them: only from
+            # a page that is the served product, as the copy above.
+            "title": None if (content_read and not page_read_is_the_product) else snap_title,
+            "image_url": None if (content_read and not page_read_is_the_product) else snap_image_url,
             "price_amount": next_amount,
             "price_currency": next_currency,
             "availability": next_availability,
@@ -5683,6 +8334,16 @@ async def _refresh_external_seed_by_id(
     # handle for perfectly live products, and a `redirected_off_product` verdict is one of the
     # two that can eventually retire a seed. A guess must never be able to do that.
     destination_refresh: Dict[str, Any] = {"status": "not_observed"}
+    if catalogue_read is not None:
+        # The sweep's rule for a handle its catalogue lists: an observation (live, no HTTP status),
+        # for the served URL only. Like every refresh observation it is never corroborated, so it
+        # can reset a streak and never advance one.
+        if observation is None:
+            destination_refresh = {"status": "not_observed", "reason": "not_the_served_url"}
+        else:
+            destination_refresh = await destination_liveness.record_destination_observation(
+                seed_id, observation
+            )
     # ONLY JUDGE THE URL WE ACTUALLY SERVE. This function fetches `destination_url`, but the
     # readiness gate and the sweep both resolve a seed to `canonical_url or destination_url`
     # — and this very function writes `canonical_url` from the fetched page a few lines up, so
@@ -5691,7 +8352,7 @@ async def _refresh_external_seed_by_id(
     # When they differ, the sweep observes the served URL; saying nothing here is correct.
     # `served_url` and `observation` are the HOISTED values from above; recomputing them here
     # is what would let the stamp and the verdict disagree.
-    if observed.get("status_code") is None:
+    elif observed.get("status_code") is None:
         # The fetch never reached the origin (or came from the snapshot cache), so there is
         # nothing to record. Distinct from the case below, and the drift report says which.
         destination_refresh = {"status": "not_observed", "reason": "no_origin_response"}
@@ -5717,7 +8378,13 @@ async def _refresh_external_seed_by_id(
     # of rows on 09-05) also yields `unchanged`, and projecting it would stamp
     # catalog_offers.updated_at = NOW() on a row nobody re-read — claiming a freshness we did not
     # earn, which is exactly what the projection exists to stop.
-    if read_the_served_product and price_status in _PRICE_STATUSES_THAT_RE_READ_THE_STORED_PRICE:
+    # ONLY A SERVED SEED PROJECTS (FIX_PLAN D-11): a refreshed draft, or any non-active seed, is re-read but
+    # its price is not put on the canonical's live offers; publishing projects it.
+    if (
+        read_the_served_product
+        and price_status in _PRICE_STATUSES_THAT_RE_READ_THE_STORED_PRICE
+        and _seed_status_of(row) == "active"
+    ):
         projection = await _project_refreshed_seed_to_serving_surfaces(
             seed_id,
             price_source="refresh",
@@ -5725,6 +8392,11 @@ async def _refresh_external_seed_by_id(
             # a reading, and the attached lane refuses it (external_offers_service).
             currency_read=isinstance(evidence, dict)
             and evidence.get("price_currency_source") == "page",
+            # Only a stock statement this run read (filled / applied / unchanged); `unavailable` (the page
+            # stated none) and `not_read` pass None, so the offer keeps its availability.
+            availability_stated=(
+                next_availability if availability_status in _AVAILABILITY_STATUSES_THAT_READ_A_STATEMENT else None
+            ),
         )
 
     return {
@@ -5740,6 +8412,8 @@ async def _refresh_external_seed_by_id(
         "seed_data": seed_data,
         # The page's title, when it was a variant's option label and was not written.
         "snapshot_title_refused": snapshot_title_refused,
+        # The page's variants, when they were priced in a currency this seed may not store.
+        "variant_adoption_refused": variant_adoption_refused,
         # DID THIS "SUCCESS" ACTUALLY CONTACT THE ORIGIN? Often not, and the status alone
         # cannot say. `resolve_external_offer` honours `raise_on_unavailable` ONLY in its
         # `except ExternalOfferUnavailable` arm; anything else — a timeout, TLS, robots, and
@@ -5753,6 +8427,10 @@ async def _refresh_external_seed_by_id(
         # hostile robots.txt voided every row reported exactly like a complete one. Same
         # reasoning as `stopped_early`/`skipped_for_budget` on the batch summary.
         "snapshot_from_cache": bool(observed.get("from_cache")),
+        # Which reader priced this row: a page read, or the batch's catalogue lane.
+        "read_source": "page" if catalogue_read is None else (getattr(snapshot, "evidence", None) or {}).get("read_source"),
+        # Why a catalogue read the batch handed over was not used (the page was read instead), or None.
+        "catalogue_fallback": catalogue_fallback,
         # Drift report. The batch runner sums these so "we re-crawled N seeds" can
         # be stated as "N re-crawled, M prices actually moved" — the difference is
         # the whole point of the refresh existing.
@@ -5760,6 +8438,12 @@ async def _refresh_external_seed_by_id(
         "availability_refresh": availability_refresh,
         "variant_refresh": variant_refresh,
         "destination_refresh": destination_refresh,
+        # What the handle-less read rule decided (`_handleless_read_outcome`), or None: the flag is off, or the
+        # served URL names a handle. The batch counts it once per row, from here.
+        "handleless_read": handleless_read,
+        # What the ambiguous-price guard decided (EXTERNAL_SEED_AMBIGUOUS_PRICE_GUARD shadow / on), only for a page
+        # with several priced products or a listing; absent otherwise, so `off` returns exactly what it did.
+        **({"ambiguous_price": ambiguous_price} if ambiguous_price is not None else {}),
         "attached_product_key": row.get("attached_product_key"),
         "attached_variant_id": row.get("attached_variant_id"),
         "disclosure_text": row.get("disclosure_text") or seed_data.get("disclosure_text") or DEFAULT_DISCLOSURE_TEXT,
@@ -5776,7 +8460,7 @@ async def refresh_external_seed(
     refreshed = await _refresh_external_seed_by_id(seed_id)
     if refreshed.get("status") == "degraded":
         return refreshed
-    redirect_url = await _make_redirect_url(
+    redirect_url, redirect_refused = await _redirect_url_or_market_refusal(
         request=request,
         market=refreshed["market"],
         tool=refreshed["tool"],
@@ -5794,6 +8478,7 @@ async def refresh_external_seed(
             "type": "redirect",
             "redirect_url": redirect_url,
             "disclosure_text": refreshed["disclosure_text"],
+            **_redirect_refused_fields(redirect_refused),
         },
     }
 
@@ -5801,6 +8486,56 @@ async def refresh_external_seed(
 class AttachSeedRequest(BaseModel):
     product_key: str = Field(..., min_length=3)
     variant_id: Optional[str] = None
+
+
+async def _set_seed_attachment(
+    *, seed_id: str, product_key: Optional[str], variant_id: Optional[str], current_user: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Attach a seed to a canonical product, or detach it (`product_key` None), under the approval rule (review P2-A).
+
+    Which product a seed's offer hangs on is CONTENT (`attached_product_key` is in `_seed_content_fingerprint`), so
+    this door follows the PATCH's rule and no role can put an attachment in front of buyers alone:
+      * a LIVE seed is never re-attached in place: the change is saved as a REVISION draft authored by the actor,
+        the live seed is untouched, and another staff reviewer's approval puts it live;
+      * any other seed (a draft, a disabled one) changes in place and the actor becomes one of its authors, who may
+        not publish or approve it;
+      * a call that changes nothing writes nothing, so it makes nobody an author.
+    """
+    row = await database.fetch_one("SELECT * FROM external_product_seeds WHERE id = :id", {"id": seed_id})
+    if not row:
+        raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
+    row = dict(row)
+    unchanged = (
+        _norm_text(row.get("attached_product_key")) == _norm_text(product_key)
+        and _norm_text(row.get("attached_variant_id")) == _norm_text(variant_id)
+    )
+    if unchanged:
+        return {"status": "success"}
+    values = {"attached_product_key": product_key, "attached_variant_id": variant_id}
+    editor_stamp = _seed_creator_stamp(current_user)
+    if _seed_status_of(row) == "active":
+        revision_id = await _insert_seed_revision(
+            live_row=row, values=values, seed_data=_ensure_json_obj(row.get("seed_data")), created_by=editor_stamp,
+            price_edited=False,
+        )
+        return {
+            "status": "success",
+            "revision": {"seed_id": revision_id, "seed_status": NEW_EMPLOYEE_SEED_STATUS, "revision_of": seed_id},
+        }
+    authors = _merge_seed_authors(row.get("created_by_employee_id"), editor_stamp)
+    await _write_seed_against_snapshot(
+        row,
+        f"""
+        UPDATE external_product_seeds
+        SET attached_product_key = :attached_product_key,
+            attached_variant_id = :attached_variant_id,
+            {_AUTHORS_SET_CLAUSE},
+            updated_at = NOW()
+        WHERE id = :id
+        """,
+        {**values, "created_by_employee_id": authors, "id": seed_id},
+    )
+    return {"status": "success"}
 
 
 @router.post("/external-seeds/{seed_id}/attach")
@@ -5814,17 +8549,7 @@ async def attach_external_seed(
     if pk.count("|") != 2:
         raise HTTPException(status_code=400, detail="INVALID_PRODUCT_KEY")
     vid = (body.variant_id or "").strip() or "∅"
-    await database.execute(
-        """
-        UPDATE external_product_seeds
-        SET attached_product_key = :pk,
-            attached_variant_id = :vid,
-            updated_at = NOW()
-        WHERE id = :id
-        """,
-        {"pk": pk, "vid": vid, "id": seed_id},
-    )
-    return {"status": "success"}
+    return await _set_seed_attachment(seed_id=seed_id, product_key=pk, variant_id=vid, current_user=current_user)
 
 
 @router.post("/external-seeds/{seed_id}/detach")
@@ -5833,20 +8558,7 @@ async def detach_external_seed(
     current_user: dict = Depends(get_current_employee),
 ):
     await _ensure_external_seeds_table()
-    row = await database.fetch_one("SELECT id FROM external_product_seeds WHERE id = :id", {"id": seed_id})
-    if not row:
-        raise HTTPException(status_code=404, detail="SEED_NOT_FOUND")
-    await database.execute(
-        """
-        UPDATE external_product_seeds
-        SET attached_product_key = NULL,
-            attached_variant_id = NULL,
-            updated_at = NOW()
-        WHERE id = :id
-        """,
-        {"id": seed_id},
-    )
-    return {"status": "success"}
+    return await _set_seed_attachment(seed_id=seed_id, product_key=None, variant_id=None, current_user=current_user)
 
 
 @router.get("/external-seeds/{seed_id}/resolve-subject")
@@ -5931,7 +8643,7 @@ async def list_attached_external_links(
     if _is_external_seed_product_key(merchant_id=merchant_id, platform=platform):
         values = {"external_product_id": platform_product_id, "pk": product_key, "limit": limit}
         where = (
-            "status = 'active' AND (external_product_id = :external_product_id OR (seed_data->>'external_product_id') = :external_product_id)"
+            f"status IN {_LISTED_LINK_STATUSES_SQL} AND (external_product_id = :external_product_id OR (seed_data->>'external_product_id') = :external_product_id)"
         )
         where += " AND (attached_product_key IS NULL OR attached_product_key = :pk)"
         if variant_id:
@@ -5944,7 +8656,7 @@ async def list_attached_external_links(
                        price_amount, price_currency, availability,
                        utm_template, partner_type, disclosure_text,
                        seed_data,
-                       notes, attached_variant_id, created_at
+                       notes, attached_variant_id, created_at, status
                 FROM external_product_seeds
                 WHERE {where}
                 ORDER BY created_at DESC
@@ -5953,7 +8665,7 @@ async def list_attached_external_links(
                 values,
             )
         except Exception:
-            where = "status = 'active' AND external_product_id = :external_product_id"
+            where = f"status IN {_LISTED_LINK_STATUSES_SQL} AND external_product_id = :external_product_id"
             where += " AND (attached_product_key IS NULL OR attached_product_key = :pk)"
             if variant_id:
                 where += " AND COALESCE(attached_variant_id, '∅') = :vid"
@@ -5963,7 +8675,7 @@ async def list_attached_external_links(
                        price_amount, price_currency, availability,
                        utm_template, partner_type, disclosure_text,
                        seed_data,
-                       notes, attached_variant_id, created_at
+                       notes, attached_variant_id, created_at, status
                 FROM external_product_seeds
                 WHERE {where}
                 ORDER BY created_at DESC
@@ -5973,7 +8685,7 @@ async def list_attached_external_links(
             )
     else:
         values = {"pk": product_key, "limit": limit}
-        where = "attached_product_key = :pk AND status = 'active'"
+        where = f"attached_product_key = :pk AND status IN {_LISTED_LINK_STATUSES_SQL}"
         if variant_id:
             values["vid"] = str(variant_id).strip()
             where += " AND attached_variant_id = :vid"
@@ -5984,7 +8696,7 @@ async def list_attached_external_links(
                    price_amount, price_currency, availability,
                    utm_template, partner_type, disclosure_text,
                    seed_data,
-                   notes, attached_variant_id, created_at
+                   notes, attached_variant_id, created_at, status
             FROM external_product_seeds
             WHERE {where}
             ORDER BY created_at DESC
@@ -5998,7 +8710,7 @@ async def list_attached_external_links(
         r = dict(r)
         seed_data = _ensure_json_obj(r.get("seed_data"))
         merchant_display_name = _seed_merchant_display_name(seed_data, r.get("domain"))
-        redirect_url = await _make_redirect_url(
+        redirect_url, redirect_refused = await _redirect_url_or_market_refusal(
             request=request,
             market=r.get("market"),
             tool=r.get("tool"),
@@ -6030,7 +8742,11 @@ async def list_attached_external_links(
                 "notes": r.get("notes"),
                 "attached_variant_id": r.get("attached_variant_id") or "∅",
                 "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
-                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text},
+                # A draft is listed so the link an employee just added does not vanish, and marked so the
+                # panel can say it is not served until it is published (NEW_EMPLOYEE_SEED_STATUS).
+                "status": _seed_status_of(r),
+                "is_draft": _seed_status_of(r) == NEW_EMPLOYEE_SEED_STATUS,
+                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text, **_redirect_refused_fields(redirect_refused)},
             }
         )
     return {"status": "success", "items": items}
@@ -6137,7 +8853,7 @@ async def _build_external_seed_offers(
     for r in rows:
         r = dict(r)
         seed_data = _ensure_json_obj(r.get("seed_data"))
-        redirect_url = await _make_redirect_url(
+        redirect_url, redirect_refused = await _redirect_url_or_market_refusal(
             request=request,
             market=r.get("market"),
             tool=r.get("tool"),
@@ -6170,7 +8886,7 @@ async def _build_external_seed_offers(
                 "availability": seed_data.get("availability") or r.get("availability"),
                 "variants_count": len(_seed_variants(seed_data)),
                 "attached_variant_id": r.get("attached_variant_id") or "∅",
-                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text},
+                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text, **_redirect_refused_fields(redirect_refused)},
             }
         )
     return offers
@@ -6196,7 +8912,7 @@ async def _build_external_seed_offers_for_external_product_id(
             continue
 
         seed_data = _ensure_json_obj(r.get("seed_data"))
-        redirect_url = await _make_redirect_url(
+        redirect_url, redirect_refused = await _redirect_url_or_market_refusal(
             request=request,
             market=r.get("market"),
             tool=r.get("tool"),
@@ -6232,7 +8948,7 @@ async def _build_external_seed_offers_for_external_product_id(
                 "notes": r.get("notes"),
                 "created_at": _to_iso(r.get("created_at")),
                 "updated_at": _to_iso(r.get("updated_at")),
-                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text},
+                "action": {"type": "redirect", "redirect_url": redirect_url, "disclosure_text": disclosure_text, **_redirect_refused_fields(redirect_refused)},
             }
         )
     return offers

@@ -43,6 +43,30 @@ class _FakeRequest:
         return self._body
 
 
+@pytest.fixture(autouse=True)
+async def _own_cart_link_claim_tables():
+    """This file builds the one real table the paid-order branch reads, and removes it afterwards.
+
+    The `orders/paid` branch closes through
+    `services.conversion_click_claims.close_merchant_conversion_with_claim`, which first asks
+    `reap_agentic_purchases` whether the click is a Reap cart-link click. It reads through its
+    OWN `database` import, so the `_FakeOrdersDB` patched onto `db.database` below does not
+    reach it. Nothing here created that table. The click-attribute test passed only when an
+    earlier file in the same process had run `db/schema_guard.ensure_required_schema_light`
+    (e.g. tests/test_a2a_rail_ledger.py, or any full-app startup) and left the table behind.
+    Alone, the read failed, the close was deferred (ClickClaimUnavailable), and the spy saw
+    no call.
+
+    The table has no SQLAlchemy model, so it is built by the production heal itself, not by
+    DDL written here, and no row is inserted: a click with no Reap purchase is the case this
+    file wants. `tests/schema_guard_tables` drops only what the heal created.
+    """
+    from tests.schema_guard_tables import schema_guard_tables
+
+    async with schema_guard_tables(required=["reap_agentic_purchases"]):
+        yield
+
+
 class _FakeOrdersDB:
     async def fetch_one(self, query: Any, values: Any = None):
         return None  # no Pivota orders row for an external purchase
@@ -231,3 +255,63 @@ async def test_invalid_hmac_in_production_rejects_and_never_closes(
         )
     assert exc.value.status_code == 401
     assert calls == []  # closure never reached — it is behind the HMAC gate
+
+
+@pytest.mark.asyncio
+async def test_orders_paid_passes_what_the_shopper_paid_with_and_no_card_data(monkeypatch):
+    calls: List[Dict[str, Any]] = []
+
+    async def close_spy(**kwargs: Any):
+        calls.append(kwargs)
+        return {"replayed": False}
+
+    async def log_spy(**kwargs: Any):
+        return None
+
+    _install_common_stubs(monkeypatch, stores=[], close_spy=close_spy, log_spy=log_spy)
+    body = json.loads(_paid_payload([{"name": "pivota_click_id", "value": "clk_live1"}]))
+    body["payment_gateway_names"] = ["gift_card", "shopify_payments"]
+    body["payment_details"] = {"credit_card_bin": "424242", "credit_card_number": "•••• 4242", "credit_card_name": "Kim Test"}
+    resp = await wr.handle_shopify_webhook(
+        merchant_id="merch_test",
+        request=_FakeRequest(json.dumps(body).encode()),
+        background_tasks=BackgroundTasks(),
+        x_shopify_hmac_sha256="whatever",
+        x_shopify_topic="orders/paid",
+        x_shopify_shop_domain="teststore.myshopify.com",
+    )
+    assert resp["status"] == "success"
+    assert len(calls) == 1
+    assert calls[0]["payment_methods"] == ["gift_card", "shopify_payments"]
+    assert calls[0]["payment_gateways"] == ["gift_card", "shopify_payments"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed", [True, False])
+async def test_receipt_projection_only_for_verified_shopify_payload(monkeypatch, signed):
+    import base64
+    import hashlib
+    import hmac
+
+    calls = []
+
+    async def close_spy(**kwargs):
+        calls.append(kwargs)
+
+    async def log_spy(**kwargs):
+        pass
+
+    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_ENABLED", "1")
+    monkeypatch.setenv("PURCHASE_ITEM_EVIDENCE_STORES", "merch_test=example-a.myshopify.com")
+    stores = [{"platform": "shopify", "domain": "example-a.myshopify.com",
+               "api_credentials": {"webhook_secret": "receipt-fixture"}}]
+    _install_common_stubs(monkeypatch, stores=stores, close_spy=close_spy, log_spy=log_spy)
+    payload = _paid_payload([{"name": "pivota_click_id", "value": "clk_live1"}])
+    signature = base64.b64encode(hmac.new(b"receipt-fixture", payload, hashlib.sha256).digest()).decode()
+    await wr.handle_shopify_webhook(
+        merchant_id="merch_test", request=_FakeRequest(payload), background_tasks=BackgroundTasks(),
+        x_shopify_hmac_sha256=signature if signed else "unverified",
+        x_shopify_topic="orders/paid", x_shopify_shop_domain="example-a.myshopify.com",
+    )
+    assert len(calls) == 1
+    assert calls[0].get("shopify_receipt_source") == ("webhook" if signed else None)

@@ -47,6 +47,12 @@ def pg_engine():
 
     engine = create_engine(DATABASE_URL)
     metadata.create_all(engine, checkfirst=True)
+    # The arm correlates each offer with its listing's seeds (services/seed_offer_currency), so the
+    # statement needs the seed table's columns even where this file plants no seed.
+    from tests.seed_offer_currency_tables import ensure_seed_currency_columns
+
+    with engine.begin() as conn:
+        ensure_seed_currency_columns(conn)
     yield engine
     engine.dispose()
 
@@ -116,7 +122,7 @@ def _seed(engine):
         ), {"sk": sku_key, "pk": _PK, "p": 12.00})
 
 
-def _resolve(product_id, limit=10):
+def _resolve(product_id, limit=10, *, merchant_id=None, market="US"):
     """Drive the REAL handler, so the SQL under test is the one the route sends."""
     from routes.agent_shop_gateway import OffersResolvePayload, _handle_offers_resolve
 
@@ -129,8 +135,9 @@ def _resolve(product_id, limit=10):
         await database.connect()
         try:
             return await _handle_offers_resolve(
-                OffersResolvePayload(product={"product_id": product_id}, limit=limit,
-                                     market="US", tool="*", commerce_surface="agent_api"),
+                OffersResolvePayload(product={"product_id": product_id,
+                                              **({"merchant_id": merchant_id} if merchant_id else {})},
+                                     limit=limit, market=market, tool="*", commerce_surface="agent_api"),
                 None, _BT(),
             )
         finally:
@@ -177,6 +184,40 @@ def test_the_arm_matches_by_content_key_and_product_key_too(pg_engine):
     for ident in ("ck_arm", _PK):
         res = _resolve(ident)
         assert (res.get("offers") or []), f"{ident} must resolve through the same arm"
+
+
+@pytest.mark.parametrize("cohort_name", ["cohort_a", "cohort_b", "cohort_b_bare", "no_cohort"])
+def test_a_marked_exact_listing_cannot_fall_back_to_any_generic_offer(pg_engine, monkeypatch, cohort_name):
+    from sqlalchemy import text
+
+    from services.exact_retailer_cohorts import (
+        COHORT_B_BARE_LISTING_KEY, EXACT_ONLY_LISTING_KEYS, RETAILER_COHORT_B, PROOF_KEY, RETAILER_COHORT_A, RETAILERS,
+    )
+
+    cohort = RETAILER_COHORT_A if cohort_name == "cohort_a" else RETAILER_COHORT_B
+    monkeypatch.delenv(cohort.flag, raising=False)
+    _seed(pg_engine)
+    key = COHORT_B_BARE_LISTING_KEY if cohort_name == "cohort_b_bare" else next(iter(cohort.listings))
+    if cohort_name == "no_cohort":
+        # A proof-bearing listing outside every cohort (e.g. cohort C on a runtime without its
+        # private manifest): the proof alone keeps it out of the generic arm.
+        key = "ext:retailer:" + "e" * 32
+        assert key not in RETAILERS and key not in EXACT_ONLY_LISTING_KEYS
+    with pg_engine.begin() as conn:
+        for table in ("catalog_offers", "catalog_skus", "catalog_products"):
+            conn.execute(text(f"UPDATE {table} SET product_key=:new WHERE product_key=:old"), {"new": key, "old": _PK})
+        if cohort_name in ("cohort_a", "no_cohort"):
+            conn.execute(text(
+                "UPDATE catalog_offers SET offer_payload=offer_payload || jsonb_build_object(CAST(:proof_key AS text), 'null'::jsonb), "
+                "suppressed_at=NOW() WHERE offer_id='of_retailer_cheap'"
+            ), {"proof_key": PROOF_KEY})
+    assert _resolve(_SIG)["offers"] == []
+    if cohort_name == "no_cohort":
+        # Positive control: the same listing without the proof serves through the generic arm.
+        with pg_engine.begin() as conn:
+            conn.execute(text("UPDATE catalog_offers SET offer_payload=offer_payload - CAST(:proof_key AS text) "
+                              "WHERE product_key=:key"), {"proof_key": PROOF_KEY, "key": key})
+        assert _resolve(_SIG)["offers"]
 
 
 def test_an_unknown_identity_returns_no_offers_and_says_so(pg_engine):
@@ -464,3 +505,76 @@ def test_every_catalog_link_served_is_issued_and_nothing_else_is(pg_engine):
     assert {r["click_id"] for r in rows} == served
     assert all(r["click_count"] == 0 and r["issued_at"] is not None for r in rows)
     assert all(r["agent_id"] is None for r in rows), "no caller key: the link is agent-less"
+
+
+# --- a merchant-scoped (merchant_id, source product id) ref -----------------------------------------
+#
+# Search hands out `canonical_product_ref` as (merchant_id, product_id = the listing's
+# source_product_id). The arm's statement matches only a signature, content_key or product_key, so the
+# handler first looks up the ONE live listing the merchant holds under that source id (a list bind
+# into `= ANY(...)`, which only Postgres proves) and adds its product_key. Made-up ids throughout.
+
+_SCOPED_HEX = "c0ffee00" * 4
+_SCOPED_SOURCE_ID = f"retailer:{_SCOPED_HEX}"
+_SCOPED_PK = f"ext:retailer:{_SCOPED_HEX}"
+
+
+def _seed_scoped_listing(engine):
+    """The arm's fixture, re-keyed as a retailer listing whose source_product_id is not its key."""
+    from sqlalchemy import text
+
+    _seed(engine)
+    with engine.begin() as conn:
+        for table in ("catalog_offers", "catalog_skus", "catalog_products"):
+            conn.execute(text(f"UPDATE {table} SET product_key=:new WHERE product_key=:old"),
+                         {"new": _SCOPED_PK, "old": _PK})
+        conn.execute(text("UPDATE catalog_products SET source_product_id=:sid WHERE product_key=:pk"),
+                     {"sid": _SCOPED_SOURCE_ID, "pk": _SCOPED_PK})
+
+
+@pytest.mark.parametrize("market", ["US", None, "SG", "GB", "DE", "ZZ"])
+def test_a_merchant_scoped_source_product_ref_reaches_its_listing_on_postgres(pg_engine, market):
+    _seed_scoped_listing(pg_engine)
+    scoped = _sourced(_resolve(_SCOPED_SOURCE_ID, merchant_id="m_arm", market=market))
+    # Exactly what the listing's own product_key answers, in every market cell.
+    assert scoped == _sourced(_resolve(_SCOPED_PK, market=market)), market
+    # The fixture's offers are US/USD: served for a US buyer or no stated market, never elsewhere.
+    if market in ("US", None):
+        assert scoped == {"of_retailer_cheap", "of_retailer_dear"}, market
+    else:
+        assert scoped == set(), market
+
+
+def test_a_merchant_scoped_ref_needs_the_listings_own_merchant_and_one_live_listing(pg_engine):
+    from sqlalchemy import text
+
+    twin_pk = f"ext:retailer:{'beef0000' * 4}"
+    _seed_scoped_listing(pg_engine)
+    # Without the lookup this ref finds nothing (the control the fix is measured against).
+    assert _sourced(_resolve(_SCOPED_SOURCE_ID)) == set(), "no merchant scope: no lookup"
+    assert _sourced(_resolve(_SCOPED_SOURCE_ID, merchant_id="m_not_the_seller")) == set()
+    # A second live listing the same ref also names: (merchant, platform, source_product_id) is unique
+    # (migration 058), so on one platform the only way is another alias of the ref, its bare suffix.
+    _seed_listing(pg_engine, twin_pk, "sig_scoped_twin", "ck_twin", "m_arm",
+                  "of_twin", 11.00, "https://twin.example.test/products/1")
+    with pg_engine.begin() as conn:
+        conn.execute(text("UPDATE catalog_products SET source_product_id=:sid WHERE product_key=:pk"),
+                     {"sid": _SCOPED_HEX, "pk": twin_pk})
+    assert _sourced(_resolve(_SCOPED_SOURCE_ID, merchant_id="m_arm")) == set(), "ambiguous: names nothing"
+    # Withdraw the twin: one live listing again, and it answers.
+    with pg_engine.begin() as conn:
+        conn.execute(text("UPDATE catalog_products SET suppressed_at=NOW(), suppression_reason='test_takedown'"
+                          " WHERE product_key=:pk"), {"pk": twin_pk})
+    assert _sourced(_resolve(_SCOPED_SOURCE_ID, merchant_id="m_arm")) == {"of_retailer_cheap", "of_retailer_dear"}
+
+
+def test_a_merchant_scoped_ref_on_a_platform_outside_the_lookup_set_is_not_widened(pg_engine):
+    from sqlalchemy import text
+
+    _seed_scoped_listing(pg_engine)
+    with pg_engine.begin() as conn:
+        conn.execute(text("UPDATE catalog_products SET platform='placeholder_platform' WHERE product_key=:pk"),
+                     {"pk": _SCOPED_PK})
+    assert _sourced(_resolve(_SCOPED_SOURCE_ID, merchant_id="m_arm")) == set()
+    # The listing's own key still answers, unscoped: only the scoped widening is bounded.
+    assert _sourced(_resolve(_SCOPED_PK)) == {"of_retailer_cheap", "of_retailer_dear"}

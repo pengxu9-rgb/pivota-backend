@@ -23,6 +23,7 @@ from db.agents import (
     update_agent_stats
 )
 from utils.logger import logger
+from utils.secret_fingerprint import secret_fingerprint
 from utils.transient_errors import db_busy_http_exception
 import os
 import base64
@@ -71,8 +72,12 @@ def _is_internal_trusted_api_key(api_key: Optional[str]) -> bool:
     candidate = str(api_key or "").strip()
     if not candidate or not _INTERNAL_TRUSTED_API_KEYS:
         return False
+    # Bytes, not str: a constant-time compare of two str raises TypeError on a non-ASCII
+    # character, and header values are decoded as latin-1, so one byte >= 0x80 in a key would
+    # raise out of every caller of this helper instead of being "not a trusted key".
+    candidate_bytes = candidate.encode("utf-8", "surrogatepass")
     for trusted_key in _INTERNAL_TRUSTED_API_KEYS:
-        if hmac.compare_digest(candidate, trusted_key):
+        if hmac.compare_digest(candidate_bytes, str(trusted_key).encode("utf-8", "surrogatepass")):
             return True
     return False
 
@@ -92,6 +97,25 @@ def _build_internal_trusted_agent(api_key: str) -> Dict[str, Any]:
 
 
 _AGENT_API_KEY_RE = re.compile(r"^ak_(live_)?[0-9a-f]{64}$")
+#: The partner sandbox's ONLY key shape (design N72GzumjqaW8h7SCE96jt7 step 5, mirrored from the
+#: gateway): the developer portal's test-environment keys. Accepted only under PIVOTA_ENV=sandbox,
+#: where live-shaped keys are refused; every other environment keeps _AGENT_API_KEY_RE unchanged.
+_SANDBOX_AGENT_API_KEY_RE = re.compile(r"^ak_test_[0-9a-f]{64}$")
+
+
+def agent_api_key_format_ok(api_key: str) -> bool:
+    """THE external agent-key format rule, for every reader (get_agent_context, the internal
+    introspect, the issuing-agent lookups, the gateway router's money gate).
+
+    Outside the sandbox: ``ak_<64 hex>`` or ``ak_live_<64 hex>``, exactly as before. Under
+    PIVOTA_ENV=sandbox: ``ak_test_<64 hex>`` only. A live key is refused there, so a prod key pasted
+    into a sandbox call fails on format before any lookup, and a test key stays refused everywhere
+    else."""
+    from config.platform import is_sandbox
+
+    if is_sandbox():
+        return bool(_SANDBOX_AGENT_API_KEY_RE.match(api_key))
+    return bool(_AGENT_API_KEY_RE.match(api_key))
 
 #: Agent identities that are PIVOTA'S OWN SERVICES, not agents a link can be issued to (ADR-025 D1).
 #: agent_982b1ea2df866206 ("Pivota Shopping") owns the gateway's PIVOTA_API_KEY: confirmed on
@@ -153,7 +177,7 @@ async def resolve_issuing_agent_id(api_key: Optional[str]) -> Optional[str]:
     candidate = str(api_key or "").strip()
     if not candidate or _is_internal_trusted_api_key(candidate):
         return None
-    if not _AGENT_API_KEY_RE.match(candidate):
+    if not agent_api_key_format_ok(candidate):
         return None
     try:
         agent = await get_agent_by_key(candidate)
@@ -200,7 +224,7 @@ async def _is_service_caller(api_key: Optional[str]) -> bool:
         return False
     if _is_internal_trusted_api_key(candidate):
         return True
-    if not _AGENT_API_KEY_RE.match(candidate):
+    if not agent_api_key_format_ok(candidate):
         return False
     try:
         agent = await get_agent_by_key(candidate)
@@ -284,6 +308,20 @@ class AgentContext:
         if self.allowed_merchants is None:
             return True  # null = 允许访问所有商户
         return merchant_id in self.allowed_merchants
+
+
+def has_no_merchant_scope(context: Any) -> bool:
+    """True when the agent's merchant allowlist is an EMPTY list: it may act for NO merchant.
+
+    `allowed_merchants` None means every merchant; a list means only those, and an empty list
+    means none (a new self-serve key starts there, routes/agent_account.py). Search lanes that
+    fall back to "all merchants" when no scope is named must ask this first, or `[]` reads as
+    "unrestricted" there while `can_access_merchant` reads it as "nothing".
+    """
+    allowed = getattr(context, "allowed_merchants", None)
+    if not isinstance(allowed, list):
+        return False
+    return not any(str(m or "").strip() for m in allowed)
 
 
 async def get_agent_context(
@@ -421,9 +459,8 @@ async def get_agent_context(
         return context
 
     # 2. 验证 API Key 格式（支持 ak_live_ 前缀）
-    # 严格校验：ak_<64hex> 或 ak_live_<64hex>
-    import re
-    if not re.match(r"^ak_(live_)?[0-9a-f]{64}$", api_key):
+    # 严格校验：ak_<64hex> 或 ak_live_<64hex>；PIVOTA_ENV=sandbox 下只接受 ak_test_<64hex>
+    if not agent_api_key_format_ok(api_key):
         raise HTTPException(
             status_code=401,
             detail="Invalid API Key format"
@@ -454,7 +491,7 @@ async def get_agent_context(
     except Exception:
         pass
     if not agent:
-        logger.warning(f"Invalid API key attempted: {api_key[:10]}...")
+        logger.warning(f"Invalid API key attempted: key={secret_fingerprint(api_key)}")
         raise HTTPException(
             status_code=401,
             detail="Invalid API Key"
@@ -644,21 +681,254 @@ async def _get_agent_context_from_checkout_token(request: Request, token: str) -
     # Attach raw token payload for downstream callers (best-effort; do not rely on it for PII).
     setattr(context, "checkout_token_payload", payload)
 
-    # Optional scope enforcement: when scopes include "checkout", allow only checkout-safe agent endpoints.
-    scopes = payload.get("scopes")
-    if isinstance(scopes, list) and "checkout" in scopes and "agent_api" not in scopes and "full" not in scopes:
-        path = str(getattr(request, "url", None).path if getattr(request, "url", None) else request.url.path)
-        allowed_prefixes = (
-            "/agent/v1/quotes/",
-            "/agent/v1/orders/",
-            "/agent/v1/payments",
-            "/agent/v1/buyers/merge",
-            "/agent/v1/checkout/prefill",
-        )
-        if not any(path.startswith(p) for p in allowed_prefixes):
-            raise HTTPException(status_code=403, detail="Checkout token not authorized for this endpoint")
+    await _enforce_checkout_token_route(request, payload)
+    await _refuse_checkout_token_of_cancelled_order(request, payload)
 
     return context
+
+
+# FIX_PLAN C-11 (CHECKOUT_CANCEL_UPSTREAM_ENABLED): the routes through which a hosted checkout page starts an order
+# or a payment. A token bound to an order that was canceled may no longer call them; its read routes (tracking,
+# prefill) and confirm-payment still answer, so the page can say why and a payment already made is still recorded.
+_CHECKOUT_TOKEN_START_ROUTES = frozenset(
+    {
+        ("POST", "/agent/v1/orders/create"),
+        ("POST", "/agent/v2/orders"),
+        ("POST", "/agent/v1/payments"),
+        ("POST", "/agent/v2/payments/checkout-sessions"),
+    }
+)
+
+
+async def _refuse_checkout_token_of_cancelled_order(request: Request, payload: Dict[str, Any]) -> None:
+    bound_order_id = str((payload or {}).get("order_id") or "").strip()
+    if not bound_order_id:
+        return
+    from services.checkout_cancel_upstream import checkout_cancel_upstream_enabled, is_cancelled_order
+
+    if not checkout_cancel_upstream_enabled():
+        return
+    method = str(getattr(request, "method", "") or "").upper()
+    if (method, _matched_route_template(request)) not in _CHECKOUT_TOKEN_START_ROUTES:
+        return
+    from db.orders import get_order
+
+    if is_cancelled_order(await get_order(bound_order_id)):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "CHECKOUT_CANCELED", "message": "This checkout was canceled and can no longer be paid."},
+        )
+
+
+# The exact routes a checkout token may call: what the hosted checkout page uses, and nothing else.
+# Matched on (method, route template), so a sibling route under the same prefix (the agent's order
+# list or events, refund, cancel, another order's detail) is refused. Each value says where the
+# route carries an order id: "path" is checked here against the token's own order; "body" is checked
+# by the handler once it has loaded the order (ensure_checkout_token_order_access); None carries none.
+# "catalog_group" / "catalog_product" are read-only catalog lookups, checked here against the products
+# the token's own checkout concerns (checkout_token_may_read_catalog).
+CHECKOUT_TOKEN_ROUTES: Dict[tuple, Optional[str]] = {
+    ("POST", "/agent/v1/quotes/preview"): None,
+    ("POST", "/agent/v1/orders/create"): None,
+    ("POST", "/agent/v1/orders/payment-offer-evidence"): "body",
+    ("POST", "/agent/v1/payments"): "body",
+    ("POST", "/agent/v1/orders/{order_id}/confirm-payment"): "path",
+    ("GET", "/agent/v1/orders/{order_id}/track"): "path",
+    ("GET", "/agent/v1/checkout/prefill"): None,
+    # The /agent/v2 equivalents the gateway's token-only invoke operations call (PIVOTA-Agent
+    # CHECKOUT_TOKEN_INVOKE_OPERATIONS: preview_quote, create_order, submit_payment, get_order_status).
+    # Same binding as their v1 twins. No search route: a token is not a catalog credential.
+    ("POST", "/agent/v2/quotes/preview"): None,
+    ("POST", "/agent/v2/orders"): None,
+    ("POST", "/agent/v2/payments/checkout-sessions"): "body",
+    ("GET", "/agent/v2/orders/{order_id}/tracking"): "path",
+    # The catalog reads the gateway's offer rewrite makes inside a token-lane preview_quote or
+    # create_order that carries an offer_id (PIVOTA-Agent rewriteCheckoutItemsForOfferSelection): the
+    # product group behind the offer and its members' product detail. Read-only, and only for a group
+    # that holds one of the token's own items, or a product of the token's merchant in such a group.
+    ("GET", "/agent/v1/product-groups/{product_group_id}"): "catalog_group",
+    ("GET", "/agent/v1/products/{merchant_id}/{product_id}"): "catalog_product",
+}
+
+_CHECKOUT_TOKEN_ROUTE_DENIED = "Checkout token not authorized for this endpoint"
+_CHECKOUT_TOKEN_ORDER_DENIED = "Checkout token not authorized for this order"
+_CHECKOUT_TOKEN_CATALOG_DENIED = "Checkout token not authorized for this product"
+# A token's items come from one checkout; bound the lookups a forged-looking claim could fan out to.
+_CHECKOUT_TOKEN_MAX_CATALOG_ITEMS = 25
+
+
+def _matched_route_template(request: Request) -> Optional[str]:
+    route = None
+    try:
+        route = request.scope.get("route")
+    except Exception:
+        route = None
+    template = getattr(route, "path_format", None) or getattr(route, "path", None)
+    return str(template) if template else None
+
+
+def checkout_token_may_use_order(payload: Any, order: Optional[Dict[str, Any]]) -> bool:
+    """Whether a checkout token is bound to this order.
+
+    The token belongs to one agent and one checkout session (its intent). The order must be that
+    agent's, and be either the order the intent was minted for (`order_id` claim) or one created
+    under this token (orders/create stamps the token's `intent_id` on it). No order, no binding.
+    """
+    if not isinstance(payload, dict) or not isinstance(order, dict):
+        return False
+    token_agent = str(payload.get("agent_id") or "").strip()
+    if not token_agent or str(order.get("agent_id") or "").strip() != token_agent:
+        return False
+    order_id = str(order.get("order_id") or "").strip()
+    bound_order_id = str(payload.get("order_id") or "").strip()
+    if bound_order_id and order_id == bound_order_id:
+        return True
+    token_intent = str(payload.get("intent_id") or "").strip()
+    if not token_intent:
+        return False
+    metadata = order.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except Exception:
+            metadata = None
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get("intent_id") or "").strip() == token_intent
+
+
+def ensure_checkout_token_order_access(context: Any, order: Optional[Dict[str, Any]]) -> None:
+    """403 when the caller is a checkout token and `order` is not the token's own (or missing).
+
+    API-key callers pass through unchanged. Handlers that take the order id in the body call this
+    right after loading the order, before any not-found answer, so a token cannot probe order ids.
+    """
+    payload = getattr(context, "checkout_token_payload", None)
+    if payload is None:
+        return
+    if not checkout_token_may_use_order(payload, order):
+        raise HTTPException(status_code=403, detail=_CHECKOUT_TOKEN_ORDER_DENIED)
+
+
+def _checkout_token_item_products(payload: Any) -> set:
+    """(merchant_id, product_id) of the token's own checkout items, limited to its merchant_ids."""
+    if not isinstance(payload, dict):
+        return set()
+    merchants = {
+        str(m or "").strip() for m in (payload.get("merchant_ids") or []) if str(m or "").strip()
+    } if isinstance(payload.get("merchant_ids"), list) else set()
+    pairs = set()
+    items = payload.get("items") if isinstance(payload.get("items"), list) else []
+    for item in items[:_CHECKOUT_TOKEN_MAX_CATALOG_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        merchant_id = str(item.get("merchant_id") or "").strip()
+        product_id = str(item.get("product_id") or "").strip()
+        if merchant_id and product_id and merchant_id in merchants:
+            pairs.add((merchant_id, product_id))
+    return pairs
+
+
+async def _checkout_token_item_group_ids(item_products: set) -> set:
+    """The product groups that hold one of the token's items. Any read failure binds nothing."""
+    from db.database import database
+
+    group_ids = set()
+    try:
+        for merchant_id, product_id in sorted(item_products):
+            rows = await database.fetch_all(
+                """
+                SELECT DISTINCT product_group_id
+                FROM product_group_members
+                WHERE merchant_id = :merchant_id AND platform_product_id = :product_id
+                """,
+                {"merchant_id": merchant_id, "product_id": product_id},
+            )
+            for row in rows or []:
+                group_id = str(dict(row).get("product_group_id") or "").strip()
+                if group_id:
+                    group_ids.add(group_id)
+    except Exception:
+        logger.warning("checkout token catalog binding: product group lookup failed", exc_info=True)
+        return set()
+    return group_ids
+
+
+async def checkout_token_may_read_catalog(payload: Any, kind: str, path_params: Dict[str, Any]) -> bool:
+    """Whether a checkout token may make this read-only catalog lookup.
+
+    catalog_group: the group holds one of the token's own items.
+    catalog_product: the product is one of the token's items, or a product of the token's merchant in
+    a group that holds one of them (the offer's other listings of the same product).
+    """
+    item_products = _checkout_token_item_products(payload)
+    if not item_products:
+        return False
+    if kind == "catalog_group":
+        group_id = str(path_params.get("product_group_id") or "").strip()
+        return bool(group_id) and group_id in await _checkout_token_item_group_ids(item_products)
+    if kind != "catalog_product":
+        return False
+    merchant_id = str(path_params.get("merchant_id") or "").strip()
+    product_id = str(path_params.get("product_id") or "").strip()
+    if not merchant_id or not product_id:
+        return False
+    if (merchant_id, product_id) in item_products:
+        return True
+    token_merchants = {m for m, _ in item_products}
+    if merchant_id not in token_merchants:
+        return False
+    group_ids = await _checkout_token_item_group_ids(item_products)
+    if not group_ids:
+        return False
+    from db.database import database
+
+    try:
+        for group_id in sorted(group_ids):
+            row = await database.fetch_one(
+                """
+                SELECT 1 AS hit
+                FROM product_group_members
+                WHERE product_group_id = :group_id
+                  AND merchant_id = :merchant_id
+                  AND platform_product_id = :product_id
+                LIMIT 1
+                """,
+                {"group_id": group_id, "merchant_id": merchant_id, "product_id": product_id},
+            )
+            if row:
+                return True
+    except Exception:
+        logger.warning("checkout token catalog binding: member lookup failed", exc_info=True)
+    return False
+
+
+async def _enforce_checkout_token_route(request: Request, payload: Dict[str, Any]) -> None:
+    """A checkout token reaches only CHECKOUT_TOKEN_ROUTES, and an order-id route only for its order.
+
+    Applies to every checkout token, whatever its `scopes` claim: the one minter
+    (routes.agent_checkout_intents) issues them for the hosted checkout page only.
+    """
+    method = str(getattr(request, "method", "") or "").upper()
+    template = _matched_route_template(request)
+    if not template or (method, template) not in CHECKOUT_TOKEN_ROUTES:
+        raise HTTPException(status_code=403, detail=_CHECKOUT_TOKEN_ROUTE_DENIED)
+    kind = CHECKOUT_TOKEN_ROUTES[(method, template)]
+    if kind in ("catalog_group", "catalog_product"):
+        path_params = getattr(request, "path_params", None) or {}
+        if not await checkout_token_may_read_catalog(payload, kind, path_params):
+            raise HTTPException(status_code=403, detail=_CHECKOUT_TOKEN_CATALOG_DENIED)
+        return
+    if kind != "path":
+        return
+    order_id = str((getattr(request, "path_params", None) or {}).get("order_id") or "").strip()
+    order = None
+    if order_id:
+        from db.orders import get_order
+
+        order = await get_order(order_id)
+    if not checkout_token_may_use_order(payload, order):
+        raise HTTPException(status_code=403, detail=_CHECKOUT_TOKEN_ORDER_DENIED)
 
 
 async def require_merchant_access(
@@ -692,15 +962,20 @@ async def log_agent_request(
     merchant_id: Optional[str] = None,
     order_id: Optional[str] = None,
     order_amount: Optional[float] = None,
-    error_message: Optional[str] = None
+    error_message: Optional[str] = None,
+    order_created: bool = False,
 ):
-    """记录 Agent 请求（通常在响应后调用）"""
+    """记录 Agent 请求（通常在响应后调用）
+
+    `order_id` is logged on the usage row for any order-scoped call (get_order, tracking,
+    confirm-payment). Only `order_created=True` — passed by the order CREATE route alone — adds to
+    agents.total_orders / total_gmv (O-07: reads were counting as orders).
+    """
     
     # 获取请求信息
     request = context.request
-    
-    # 记录使用日志
-    request_id = await log_agent_usage(
+
+    call = dict(
         agent_id=context.agent_id,
         endpoint=str(request.url.path),
         method=request.method,
@@ -711,13 +986,24 @@ async def log_agent_request(
         order_amount=order_amount,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
-        error_message=error_message
+        error_message=error_message,
     )
+
+    # ONE ROW PER REQUEST: under /agent/v1 UsageLoggerMiddleware writes the request's row, so this
+    # call adds its fields to that row instead of inserting a second one (middleware/usage_logger.py).
+    from middleware.usage_logger import usage_log_slot
+
+    slot = usage_log_slot(request)
+    if slot is not None:
+        request_id = slot.record_handler_call(call, writer=log_agent_usage)
+    else:
+        # 记录使用日志
+        request_id = await log_agent_usage(**call)
     
     context.request_id = request_id
     
-    # 如果创建了订单，更新统计
-    if order_id and status_code < 400:
+    # 如果创建了订单，更新统计 — a create only; a read of an existing order is not an order.
+    if order_created and order_id and status_code < 400:
         await update_agent_stats(
             context.agent_id,
             increment_orders=1,

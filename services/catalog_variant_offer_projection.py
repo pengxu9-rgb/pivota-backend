@@ -21,6 +21,7 @@ from services.catalog_offer_writer_guard import guard_catalog_offer_rows
 from services.catalog_offer_link_repair import plan_hash
 from services.variant_identity import MERCHANT_ISSUED, variant_id_provenance
 from services.offer_seller_identity import normalize_host
+from services.seed_offer_currency import seed_currency_of, seed_offer_market
 from services.seller_identity import resolve_seed_seller_identity
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,8 @@ WHERE product_key=:pk AND source_system=:src AND platform='external_seed'
 AND suppressed_at IS NULL AND suppression_reason IS NULL
 """
 SEED_SQL = """
-SELECT seed_data, seller_ref, domain, canonical_url, destination_url, market FROM external_product_seeds
+SELECT seed_data, seller_ref, domain, canonical_url, destination_url, market, price_currency
+FROM external_product_seeds
 WHERE attached_product_key=:pk AND status='active' AND id::text=:seed_id
 """
 SKUS_SQL = """
@@ -148,8 +150,13 @@ def seed_scope(product, seed):
         or declared not in (None, domain)
         or not listings
         or any(item is None or item[0] != domain for item in listings)
-        or not seed.get("market")
     ):
+        return None
+    # The market the mirror offer writer declares for this seed (seed_offer_market: its currency's
+    # market, never the seed's 'US' partition), so a template written by it matches.
+    try:
+        seed_market = seed_offer_market(seed, seed_currency_of(seed))
+    except ValueError:
         return None
     seller = str(seed.get("seller_ref") or "").strip()
     if not seller:
@@ -164,7 +171,7 @@ def seed_scope(product, seed):
             return None
     if seller != product["merchant_id"]:
         return None
-    return {"seed_listing_identities": set(listings), "seed_market": seed["market"]}
+    return {"seed_listing_identities": set(listings), "seed_market": seed_market}
 
 
 def own_availability(variant):
@@ -196,6 +203,7 @@ def own_availability(variant):
 def plan_offers(product, variants, skus, templates, existing):
     """Own-price projection. Ambiguous IDs or seller/market templates are refused."""
     counts = collections.Counter()
+    product_host = normalize_host(product.get("source_domain"))
     by_id = collections.defaultdict(list)
     for variant in variants:
         vid = str(variant.get("variant_id") or variant.get("id") or "").strip()
@@ -266,25 +274,17 @@ def plan_offers(product, variants, skus, templates, existing):
                 counts["destination_or_seller_mismatch"] += 1
                 continue
             destination = payload.get("destination_url") or payload.get("canonical_url")
-            try:
-                url = urlsplit(destination or "")
-                valid = (
-                    url.scheme == "https"
-                    and url.hostname == product.get("source_domain")
-                    and not url.username
-                    and not url.password
-                    and url.port in (None, 443)
-                    and bool(url.path)
-                )
-            except (ValueError, TypeError):
-                valid = False
+            destination_identity = listing_identity(destination)
+            # The mirror product keeps the page's `www.` spelling, legacy offer
+            # templates can store the bare host. Keep the exact HTTPS listing URL.
             if (
-                not valid
-                or template.get("source_domain") != product.get("source_domain")
+                not destination_identity
+                or destination_identity[0] != product_host
+                or normalize_host(template.get("source_domain")) != product_host
                 or ("seed_market" in product and market != product["seed_market"])
                 or (
                     "seed_listing_identities" in product
-                    and listing_identity(destination) not in product["seed_listing_identities"]
+                    and destination_identity not in product["seed_listing_identities"]
                 )
             ):
                 counts["destination_or_seller_mismatch"] += 1

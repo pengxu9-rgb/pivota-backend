@@ -41,6 +41,9 @@ from fastapi.testclient import TestClient
 import main
 from config.settings import settings
 from utils.auth import ADMIN_ROLES
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 # Roles that clear an admin gate somewhere in the codebase. ADMIN_ROLES covers
 # `require_admin`/`get_current_admin`; `employee`/`outsourced` clear
@@ -492,7 +495,7 @@ def test_an_unknown_future_role_fails_closed(client, register_db):
         (
             "post",
             "/admin/employees/reset-password",
-            {"email": "pwn@evil.example", "new_password": "Admin123!"},
+            {"email": "pwn@evil.example", "new_password": "a-chosen-long-one"},
         ),
         ("get", "/admin/employees/list", None),
     ],
@@ -551,7 +554,7 @@ def test_employee_break_glass_still_reachable_with_admin_key(client, monkeypatch
 
     res = client.post(
         "/admin/employees/reset-password",
-        json={"email": "ops@pivota.cc", "new_password": "Admin123!"},
+        json={"email": "ops@pivota.cc", "new_password": "a-chosen-long-one"},
         headers={"X-ADMIN-KEY": "break-glass-key"},
     )
     assert res.status_code == 200, res.text
@@ -565,7 +568,7 @@ def test_break_glass_header_fails_closed_when_no_key_is_configured(client, monke
 
     res = client.post(
         "/admin/employees/reset-password",
-        json={"email": "pwn@evil.example", "new_password": "Admin123!"},
+        json={"email": "pwn@evil.example", "new_password": "a-chosen-long-one"},
         headers={"X-ADMIN-KEY": ""},
     )
     assert res.status_code == 401, res.text

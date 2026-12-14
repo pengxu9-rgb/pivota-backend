@@ -4,7 +4,7 @@ Handles merchant registration, KYC, PSP setup, and API key issuance
 """
 
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, status, UploadFile, File, Form
 from pydantic import BaseModel, EmailStr, validator
 from typing import Optional, Dict, Any, List, Literal, Tuple
 from datetime import datetime, timedelta
@@ -30,8 +30,14 @@ from db.auth_identity import upsert_membership
 from db.database import database
 from readiness.summary import build_readiness_summary
 from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_employee, get_current_user, require_admin
+from utils.tenant_scope import assert_merchant_scope, is_scope_staff
 from routes.manage_integrations import sync_legacy_primary_store_fields
 from urllib.parse import urlparse
+from services.signin_guard import compare_counted, unencodable
+from utils.edge_client_ip import edge_client_ip
+from utils.logger import logger as pivota_logger
+from utils.password_check import encodable, hash_in_thread
+from utils.secret_fingerprint import secret_fingerprint
 # from utils.r2_storage import upload_file_to_r2, get_presigned_url  # R2 存储功能推迟实现
 from fastapi.responses import StreamingResponse
 import io
@@ -51,18 +57,44 @@ PUBLIC_MERGEABLE_ACCOUNT_ROLES = {"agent"}
 # URL-based auto-KYB); 'store_less' onboards a brand with no storefront URL.
 VALID_OPERATING_MODES = {"storefront", "store_less"}
 DEFAULT_OPERATING_MODE = "storefront"
-# Store-less signups are lenient auto-approved at LOW confidence, WITHOUT the
-# URL-based auto-KYB. Safe because downstream serving keeps their products
-# un-served until graduated/claimed.
+# Store-less signups skip the URL-based auto-KYB (there is no URL); this is the
+# triage confidence recorded for staff, not an approval.
 STORE_LESS_APPROVAL_CONFIDENCE = 0.2
-# Registration-first policy (founder decision 2026-07-22): EVERY signup whose
-# auto-KYB fails is approved at the same low-confidence floor store_less has
-# always used — no signup dead-ends in manual review / mandatory document
-# upload. Adds no exposure beyond store_less (anyone could already register
-# auto-approved with NO URL at all); document verification moves to the
-# dashboard lifecycle, and PSP connection still live-validates real
-# credentials before any transacting.
-APPROVAL_FLOOR_CONFIDENCE = STORE_LESS_APPROVAL_CONFIDENCE
+
+# Managed onboarding (founder decision D-09, 2026-11-08): NO signup is approved
+# automatically. The registration-first "approval floor" (2026-07-22) approved
+# every signup whose auto-KYB failed, the *.myshopify.com fast lane approved at
+# 0.96, and store-less signups approved at 0.2; each of those put an unreviewed
+# business_name into the partner merchant list. Every new signup now stays
+# `pending_verification` until staff approve it through the employee approval
+# routes below (`POST /merchant/onboarding/kyb/{id}` from the employee portal,
+# or `POST /merchant/onboarding/approve/{id}`). The automatic checks still run
+# and their findings and confidence are kept for the reviewer.
+
+
+def _held_for_staff_review(validation_result: Dict[str, Any]) -> Dict[str, Any]:
+    """The automatic check's findings, never its approval.
+
+    Whatever the check concluded (passed, failed, skipped or raised), the
+    signup is held for staff review. The 7-day KYB deadline is dropped: it was
+    written at signup and read nowhere.
+    """
+    return {
+        "approved": False,
+        "confidence_score": validation_result.get("confidence_score") or 0,
+        "validation_results": {
+            **(validation_result.get("validation_results") or {}),
+            "staff_review": {
+                "match": False,
+                "message": (
+                    "Pending review: Pivota staff review every new merchant "
+                    "before it is approved or listed to partners."
+                ),
+            },
+        },
+        "requires_full_kyb": True,
+        "full_kyb_deadline": None,
+    }
 
 
 class MerchantRegisterRequest(BaseModel):
@@ -122,12 +154,15 @@ def validate_stripe_key_sync(api_key: str) -> bool:
     """Validate Stripe API key by calling Stripe HTTP API (sync)."""
     # 1) 格式快速校验
     if not api_key or not (api_key.startswith("sk_test_") or api_key.startswith("sk_live_")):
-        print(f"🔒 Invalid Stripe key format: {api_key[:15] if api_key else 'empty'} (len={len(api_key) if api_key else 0})")
+        # Never characters of the key: a rejected value can still be a real secret
+        # pasted into the wrong field.
+        pivota_logger.warning(f"🔒 Invalid Stripe key format: key={secret_fingerprint(api_key)}")
         return False
 
     # 2) 真实请求 Stripe /v1/account 以验证密钥有效性
     try:
-        print(f"🔍 Validating Stripe key via HTTP: {api_key[:20]}...")
+        mode = "live" if api_key.startswith("sk_live_") else "test"
+        pivota_logger.info(f"🔍 Validating Stripe key via HTTP: mode={mode} key={secret_fingerprint(api_key)}")
         resp = httpx.get(
             "https://api.stripe.com/v1/account",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -222,6 +257,40 @@ async def get_user_auth_binding(contact_email: str) -> Optional[Dict[str, Any]]:
     return dict(record) if record else None
 
 
+async def refuse_signup_at_claimed_address(
+    contact_email: str,
+    *,
+    also_check_users_and_merchant_contacts: bool = False,
+) -> None:
+    """409 MERCHANT_SIGNIN_REQUIRED when a sign-up with no users row would take an address in use.
+
+    A public sign-up does not prove the mailbox, yet it creates the users row (and
+    sets the identity's password) at this address. If the address already names an
+    employee (any status), an agent owner, or an identity with a live merchant,
+    agent or employee membership, that row would let the caller sign in as that
+    principal (login used to promote a users row to staff at an employee's
+    address). Merchant onboarding has already checked the users table and the
+    merchant contacts; a caller that has not passes
+    `also_check_users_and_merchant_contacts=True`. The owner signs in, or resets
+    the password from the portal, which emails that mailbox.
+    """
+    from routes.auth import _email_claims_existing_tenant
+
+    if await _email_claims_existing_tenant(
+        normalize_contact_email(contact_email),
+        check_users_and_merchant_contacts=also_check_users_and_merchant_contacts,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=build_identity_conflict_detail(
+                code="MERCHANT_SIGNIN_REQUIRED",
+                message="Email already registered. Sign in or reset password to continue.",
+                current_role=None,
+                resolution="sign_in_or_reset_password",
+            ),
+        )
+
+
 async def sync_merchant_auth_membership(
     *,
     contact_email: str,
@@ -255,9 +324,7 @@ async def sync_merchant_auth_user(
     existing_user: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Create or update the merchant auth account tied to this onboarding record."""
-    from utils.auth import hash_password
-
-    password_hash = hash_password(password) if password else None
+    password_hash = await hash_in_thread(password) if password else None
 
     if existing_user:
         await database.execute(
@@ -312,16 +379,38 @@ async def sync_merchant_auth_user(
         credential_source="merchant_sync",
     )
 
-async def keep_converted_agent_memberships(email: str) -> List[str]:
-    """Keep agent-portal access for an agent account converted into a merchant.
+# A membership written this long before its users row still counts as that row's
+# (users.created_at is the database clock, membership timestamps the app's).
+_CONVERSION_MEMBERSHIP_CLOCK_SKEW = timedelta(seconds=60)
 
-    The conversion (resolve_public_merchant_identity_merge) verifies the agent's own
-    password, then sync_merchant_auth_user rewrites users.role to 'merchant' -- and
-    users holds one role per email, so the owner could no longer sign in to the
-    developer portal ("This login is for agents only"). The owner proved the agent is
-    theirs, so record that as an active agent membership per owned agent; agent login
-    admits a non-agent role only through a membership bound to that exact agent.
+
+async def keep_converted_agent_memberships(email: str) -> List[str]:
+    """Keep the agent-portal access an agent account converted into a merchant HAD.
+
+    The conversion (resolve_public_merchant_identity_merge) verifies the agent account's
+    own password, then sync_merchant_auth_user rewrites users.role to 'merchant' --
+    users holds one role per email, and agent login admits a non-agent role only
+    through an agent membership bound to that exact agent.
+
+    It used to WRITE an agent membership for every agent whose owner_email is this
+    address. That password proves only that the caller owns the users row, and
+    /api/auth/register creates that row with no mailbox proof: register an address
+    before staff create an agent for it, convert, and the agent was yours. Now only
+    the links this account already held are kept (re-affirmed): an active agent
+    membership for that agent, written after this users row existed -- which only the
+    agent's own registration, a password reset (mailbox proof) or an earlier linked
+    login writes. An owner_email match alone links nothing.
     """
+    from db.auth_identity import has_active_membership_for_entity
+
+    user = await database.fetch_one(
+        "SELECT created_at FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1",
+        {"email": email},
+    )
+    created_at = dict(user).get("created_at") if user else None
+    if not isinstance(created_at, datetime):
+        # Without the row's age no membership can be shown to be this account's.
+        return []
     rows = await database.fetch_all(
         "SELECT agent_id, agent_name FROM agents WHERE LOWER(owner_email) = LOWER(:email)",
         {"email": email},
@@ -329,16 +418,26 @@ async def keep_converted_agent_memberships(email: str) -> List[str]:
     kept: List[str] = []
     for row in rows:
         agent = dict(row)
+        agent_id = str(agent.get("agent_id") or "")
+        if not agent_id:
+            continue
+        if not await has_active_membership_for_entity(
+            email=email,
+            membership_type="agent",
+            entity_id=agent_id,
+            not_before=created_at - _CONVERSION_MEMBERSHIP_CLOCK_SKEW,
+        ):
+            continue
         await upsert_membership(
             email=email,
             membership_type="agent",
             role="agent",
-            entity_id=str(agent["agent_id"]),
+            entity_id=agent_id,
             status="active",
             full_name=agent.get("agent_name"),
             source="merchant_conversion_keeps_agent",
         )
-        kept.append(str(agent["agent_id"]))
+        kept.append(agent_id)
     return kept
 
 
@@ -347,6 +446,8 @@ async def resolve_public_merchant_identity_merge(
     existing_user: Optional[Dict[str, Any]],
     existing_onboarding: Optional[Dict[str, Any]],
     entered_password: Optional[str],
+    account: str = "",
+    address: str = "unknown",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     Decide whether a public merchant signup can reuse/convert an existing identity.
@@ -361,6 +462,24 @@ async def resolve_public_merchant_identity_merge(
 
     normalized_role = normalize_account_role(existing_user.get("role"))
     if normalized_role in {None, "merchant"}:
+        # Signup rewrites this row's password (sync_merchant_auth_user), so reusing
+        # it is a sign-in: without the current password anyone who knows the
+        # contact email (and the public store URL) would set a new password on
+        # someone else's merchant account.
+        if existing_user.get("password_hash"):
+            if not entered_password or not await compare_counted(
+                account=account or normalize_contact_email(existing_user.get("email") or ""), address=address,
+                password=entered_password, stored=existing_user.get("password_hash"),
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=build_identity_conflict_detail(
+                        code="MERCHANT_SIGNIN_REQUIRED",
+                        message="Email already registered. Sign in or reset password to continue.",
+                        current_role=normalized_role,
+                        resolution="sign_in_or_reset_password",
+                    ),
+                )
         return existing_user, None
 
     merchant_id = (
@@ -384,11 +503,9 @@ async def resolve_public_merchant_identity_merge(
         )
 
     if normalized_role in PUBLIC_MERGEABLE_ACCOUNT_ROLES:
-        from utils.auth import verify_password
-
-        if not entered_password or not verify_password(
-            entered_password,
-            str(existing_user.get("password_hash") or ""),
+        if not entered_password or not await compare_counted(
+            account=account or normalize_contact_email(existing_user.get("email") or ""), address=address,
+            password=entered_password, stored=existing_user.get("password_hash"),
         ):
             raise HTTPException(
                 status_code=409,
@@ -508,27 +625,30 @@ async def validate_psp_credentials(psp_type: str, api_key: str) -> tuple[bool, s
         return (False, f"Unsupported PSP type: {psp_type}")
 
 # ============================================================================
-# BACKGROUND TASKS
-# ============================================================================
-
-async def auto_approve_kyc(merchant_id: str):
-    """Simulate KYC verification - auto-approve after 5 seconds"""
-    await asyncio.sleep(5)  # Simulate review time
-    await update_kyc_status(merchant_id, "approved")
-    print(f"✅ Auto-approved KYC for merchant: {merchant_id}")
-
-# ============================================================================
 # ENDPOINTS
 # ============================================================================
 
 @router.post("/register", response_model=Dict[str, Any])
-async def register_merchant(
+async def register_merchant_limited(
+    request: Request,
     merchant_data: MerchantRegisterRequest,
     background_tasks: BackgroundTasks
 ):
+    """Register a merchant. A password compared on the way is a counted attempt. See register_merchant()."""
+    if not encodable(merchant_data.password):
+        raise unencodable()
+    return await register_merchant(merchant_data, background_tasks, edge_client_ip(request))
+
+
+async def register_merchant(
+    merchant_data: MerchantRegisterRequest,
+    background_tasks: BackgroundTasks,
+    address: str = "unknown",
+):
     """
-    Step 1: Register a new merchant with intelligent auto-approval
-    快速自动审批：验证 Store URL 和名称匹配后自动批准，允许立即连接PSP
+    Step 1: Register a new merchant. The merchant is created
+    `pending_verification` and waits for staff approval (managed onboarding,
+    D-09); the automatic checks run for triage only and never approve.
     """
     try:
         # Pre-flight connection check to avoid aborted transaction state
@@ -577,7 +697,27 @@ async def register_merchant(
             existing_user=existing_user,
             existing_onboarding=existing_onboarding,
             entered_password=merchant_data.password,
+            account=normalized_email,
+            address=address,
         )
+
+        if reuse_existing_onboarding and not existing_user:
+            # An onboarding row with this contact email but no login (staff
+            # onboarded it, or an earlier signup failed after the insert). Signup
+            # does not prove the mailbox, so it must not mint the login for it: the
+            # merchant-portal password reset does, and emails that mailbox.
+            raise HTTPException(
+                status_code=409,
+                detail=build_identity_conflict_detail(
+                    code="MERCHANT_SIGNIN_REQUIRED",
+                    message="Email already registered. Sign in or reset password to continue.",
+                    current_role=None,
+                    resolution="sign_in_or_reset_password",
+                ),
+            )
+
+        if not existing_user:
+            await refuse_signup_at_claimed_address(normalized_email)
 
         if existing_user and existing_user.get("merchant_id") and not reuse_existing_onboarding:
             linked_onboarding = await get_merchant_onboarding(existing_user["merchant_id"])
@@ -609,10 +749,10 @@ async def register_merchant(
 
             full_kyb_deadline = existing_onboarding.get("full_kyb_deadline")
             validation_result = {
-                "approved": bool(
-                    existing_onboarding.get("auto_approved")
-                    or existing_onboarding.get("status") == "approved"
-                ),
+                # The row's own status, not the old auto-approval flag: a
+                # recovered signup that is still pending review is not told
+                # it is approved (D-09).
+                "approved": existing_onboarding.get("status") == "approved",
                 "confidence_score": existing_onboarding.get("approval_confidence") or 0,
                 "validation_results": {
                     "recovery": {
@@ -627,26 +767,18 @@ async def register_merchant(
                 ),
             }
         elif is_store_less:
-            # Declared store-less brand: no storefront URL to dedupe or KYB against.
-            # Lenient auto-approve at LOW confidence WITHOUT URL-based auto-KYB.
-            # Safe because downstream serving keeps store_less products un-served
-            # until graduated/claimed.
+            # Declared store-less brand: no storefront URL to dedupe or KYB against,
+            # so the automatic check is skipped. Skipped is not approved.
             print("🏷️ Store-less onboarding: skipping store_url dup check + auto-KYB")
-            validation_result = {
-                "approved": True,
+            validation_result = _held_for_staff_review({
                 "confidence_score": STORE_LESS_APPROVAL_CONFIDENCE,
                 "validation_results": {
                     "store_less": {
                         "match": True,
-                        "message": (
-                            "Store-less brand auto-approved at low confidence; "
-                            "gated downstream until graduated/claimed."
-                        ),
+                        "message": "Store-less brand: no storefront URL to check automatically.",
                     }
                 },
-                "requires_full_kyb": True,
-                "full_kyb_deadline": (datetime.utcnow() + timedelta(days=7)).isoformat(),
-            }
+            })
 
             # 3. 创建商户记录（store_url=None, operating_mode='store_less'）
             merchant_dict = merchant_data.dict()
@@ -682,16 +814,14 @@ async def register_merchant(
                 # Shopify 域名快速通道：*.myshopify.com 直接视为可用平台域
                 parsed = urlparse(merchant_data.store_url if merchant_data.store_url.startswith(('http://','https://')) else ('https://' + merchant_data.store_url))
                 if parsed.netloc.endswith('.myshopify.com'):
-                    confidence = 0.96
+                    # A platform host proves nothing about who owns the shop:
+                    # recorded as a triage signal, never as an approval.
                     validation_result = {
-                        "approved": True,
-                        "confidence_score": confidence,
+                        "approved": False,
+                        "confidence_score": 0.96,
                         "validation_results": {
                             "url_validation": {"valid": True, "message": f"Known e-commerce platform detected: {parsed.netloc}"},
-                            "name_match": {"match": True, "message": "Trusted platform auto-approval", "score": 0.9},
                         },
-                        "requires_full_kyb": True,
-                        "full_kyb_deadline": (datetime.utcnow() + timedelta(days=7)).isoformat(),
                     }
                 else:
                     validation_result = await auto_kyb_pre_approval(
@@ -707,30 +837,9 @@ async def register_merchant(
                 # Continue without auto-approval
                 validation_result = {"approved": False, "confidence_score": 0, "validation_results": {}}
 
-            # Approval floor: no signup dead-ends in manual review just
-            # because auto-KYB could not verify the URL. Approve at the
-            # store_less low-confidence floor, keeping the original KYB
-            # findings on record and the 7-day full-KYB deadline.
-            if not validation_result.get("approved"):
-                print("🪜 Applying low-confidence approval floor (auto-KYB did not approve)")
-                validation_result = {
-                    "approved": True,
-                    "confidence_score": APPROVAL_FLOOR_CONFIDENCE,
-                    "validation_results": {
-                        **(validation_result.get("validation_results") or {}),
-                        "approval_floor": {
-                            "match": True,
-                            "message": (
-                                "Auto-approved at low confidence despite "
-                                "failed auto-KYB (registration-first policy); "
-                                "PSP connection still requires live "
-                                "credential validation."
-                            ),
-                        },
-                    },
-                    "requires_full_kyb": True,
-                    "full_kyb_deadline": (datetime.utcnow() + timedelta(days=7)).isoformat(),
-                }
+            # Managed onboarding: passed, failed or raised, the automatic
+            # check never approves. Its findings go to the staff reviewer.
+            validation_result = _held_for_staff_review(validation_result)
 
             # 3. 创建商户记录
             merchant_dict = merchant_data.dict()
@@ -772,30 +881,29 @@ async def register_merchant(
                 detail=f"Failed to create user account: {str(user_err)}"
             )
         
-        # 3. 如果自动批准，立即更新状态为 approved
-        if not reuse_existing_onboarding and validation_result["approved"]:
-            print(f"🎉 Auto-approving merchant {merchant_id}...")
-            await update_kyc_status(merchant_id, "approved")
-            # Update additional fields
-            query = merchant_onboarding.update().where(
-                merchant_onboarding.c.merchant_id == merchant_id
-            ).values(
-                auto_approved=True,
-                approval_confidence=validation_result["confidence_score"],
-                full_kyb_deadline=datetime.fromisoformat(validation_result["full_kyb_deadline"]) if validation_result.get("full_kyb_deadline") else None
+        # 3. A new signup is never approved here (managed onboarding, D-09). It
+        # stays `pending_verification` (create_merchant_onboarding's status)
+        # until staff approve it; the automatic check's confidence is kept so
+        # the reviewer can triage. `auto_approved` is written False rather than
+        # left to the column default, which the `databases` insert path does not
+        # apply.
+        if not reuse_existing_onboarding:
+            await database.execute(
+                merchant_onboarding.update()
+                .where(merchant_onboarding.c.merchant_id == merchant_id)
+                .values(
+                    auto_approved=False,
+                    approval_confidence=validation_result["confidence_score"],
+                )
             )
-            await database.execute(query)
-            print(f"✅ Merchant {merchant_id} auto-approved successfully")
-        
+
         # Build response
         response_message = (
             "Merchant account recovered. Continue onboarding in the portal."
             if reuse_existing_onboarding
             else (
-                "✅ Registration approved! You can now connect your PSP and start processing payments.\n"
-                "⚠️ Please complete full KYB documentation within 7 days."
-                if validation_result["approved"]
-                else "Registration received. Manual review required before PSP connection."
+                "Registration received and pending review. Pivota reviews every "
+                "new merchant before it is approved or listed to partners."
             )
         )
 
@@ -807,7 +915,7 @@ async def register_merchant(
             "confidence_score": validation_result["confidence_score"],
             "validation_details": validation_result["validation_results"],
             "full_kyb_deadline": validation_result.get("full_kyb_deadline"),
-            "next_step": "Connect PSP" if validation_result["approved"] else "Wait for admin approval",
+            "next_step": "Connect PSP" if validation_result["approved"] else "Wait for Pivota review",
             "login_email": normalized_email
         }
 
@@ -843,12 +951,14 @@ async def register_merchant(
                     # Remove password field as it's not in the merchant_onboarding table
                     merchant_dict.pop('password', None)
                     merchant_id = await create_merchant_onboarding(merchant_dict)
-                    background_tasks.add_task(auto_approve_kyc, merchant_id)
+                    # No background auto-approval: this retry used to approve
+                    # the merchant five seconds later, unreviewed.
                     return {
                         "status": "success",
-                        "message": "Merchant registered successfully. KYC verification in progress.",
+                        "message": "Registration received and pending review.",
                         "merchant_id": merchant_id,
-                        "next_step": "Upload KYC documents or wait for auto-verification"
+                        "auto_approved": False,
+                        "next_step": "Wait for Pivota review"
                     }
                 except Exception as retry_err:
                     print(f"⚠️ Retry after reconnect failed: {retry_err}")
@@ -866,10 +976,17 @@ async def register_merchant(
         )
 
 @router.post("/kyc/upload", response_model=Dict[str, Any])
-async def upload_kyc(kyc_data: KYCUploadRequest):
+async def upload_kyc(
+    kyc_data: KYCUploadRequest,
+    current_user: dict = Depends(get_current_user),
+):
     """
     Step 2: Upload KYC documents (simulated as JSON blob)
+
+    The merchant itself or staff. Was anonymous: anyone could overwrite any
+    merchant's KYB document record.
     """
+    assert_merchant_scope(current_user, kyc_data.merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     merchant = await get_merchant_onboarding(kyc_data.merchant_id)
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")
@@ -895,7 +1012,11 @@ async def update_kyb_status_alias(
     merchant = await get_merchant_onboarding(merchant_id)
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")
-    await update_kyc_status(merchant_id, kyb_update.status, kyb_update.reason)
+    # require_admin above: this is the employee portal's approval path, so an
+    # approval here is a staff approval.
+    await update_kyc_status(
+        merchant_id, kyb_update.status, kyb_update.reason, approved_by_staff=True
+    )
 
     # This alias writes the same column /approve and /reject do, so it owes the
     # same re-derivation. Without it an admin rejecting through /kyb blocked the
@@ -1024,10 +1145,14 @@ async def setup_psp(
     }
 
 @router.get("/status/{merchant_id}", response_model=Dict[str, Any])
-async def get_onboarding_status(merchant_id: str):
+async def get_onboarding_status(
+    merchant_id: str,
+    current_user: dict = Depends(get_current_user),
+):
     """
-    Get merchant onboarding status (KYC + PSP setup)
+    Get merchant onboarding status (KYC + PSP setup). The merchant itself or staff.
     """
+    assert_merchant_scope(current_user, merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     merchant = await get_merchant_onboarding(merchant_id)
     
     if not merchant:
@@ -1049,11 +1174,13 @@ async def get_onboarding_status(merchant_id: str):
 @router.get("/details/{merchant_id}", response_model=Dict[str, Any])
 async def get_onboarding_details(
     merchant_id: str,
-    current_user: dict = Depends(get_current_user)  # Allow all authenticated users
+    current_user: dict = Depends(get_current_user)
 ):
     """
-    Get full onboarding merchant details including KYB documents, stores, and PSPs
+    Get full onboarding merchant details including KYB documents, stores, and PSPs.
+    The merchant itself or staff (contact email, phone, KYB documents, PSPs).
     """
+    assert_merchant_scope(current_user, merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     merchant = await get_merchant_onboarding(merchant_id)
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")
@@ -1255,11 +1382,15 @@ async def admin_repair_primary_store(
 async def list_all_onboardings(
     status: Optional[str] = None,
     include_deleted: bool = False,
-    current_user: dict = Depends(get_current_user)  # Allow authenticated users (employee/admin/agent)
+    current_user: dict = Depends(get_current_user)
 ):
     """
-    Admin: List all merchant onboardings (filtered by status if provided)
+    Staff: List all merchant onboardings (filtered by status if provided).
+    Was open to any token, including self-registered merchants and agents --
+    the whole merchant roster with contact emails.
     """
+    if not is_scope_staff(current_user, EMPLOYEE_STAFF_ROLES):
+        raise HTTPException(status_code=403, detail="Staff access required")
     try:
         merchants = await get_all_merchant_onboardings(status, include_deleted=include_deleted)
 
@@ -1371,7 +1502,7 @@ async def manual_approve_kyc(
         raise HTTPException(status_code=404, detail="Merchant not found")
     
     # Clear rejection reason when approving
-    await update_kyc_status(merchant_id, "approved", rejection_reason=None)
+    await update_kyc_status(merchant_id, "approved", rejection_reason=None, approved_by_staff=True)
 
     # Symmetry with rejection: approving must let them serve again. Re-derived
     # from the stores, so a merchant with no active store stays inactive —
@@ -1517,12 +1648,15 @@ async def delete_onboarding_merchant_alias(
 async def upload_kyc_file(
     merchant_id: str,
     document_type: str = Form(...),
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Upload a KYB document for onboarding merchant (Phase 2) via multipart form.
     We only store metadata for now (no real file storage).
+    The merchant itself or staff; was anonymous.
     """
+    assert_merchant_scope(current_user, merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     merchant = await get_merchant_onboarding(merchant_id)
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")
@@ -1555,9 +1689,15 @@ async def upload_kyc_file(
 async def upload_kyc_files(
     merchant_id: str,
     files: list[UploadFile] = File(...),
-    document_type: str = Form("other")
+    document_type: str = Form("other"),
+    current_user: dict = Depends(get_current_user),
 ):
-    """Multipart 多文件上传（商户门户使用，无需鉴权）。上传到 R2 并存元数据。"""
+    """Multipart multi-file KYB upload (metadata only for now).
+
+    The merchant itself or staff. Was unauthenticated: anyone could attach
+    documents to any merchant's KYB file.
+    """
+    assert_merchant_scope(current_user, merchant_id, staff_roles=EMPLOYEE_STAFF_ROLES)
     merchant = await get_merchant_onboarding(merchant_id)
     if not merchant:
         raise HTTPException(status_code=404, detail="Merchant not found")

@@ -39,7 +39,8 @@ _COHORT_SQL = """
             WHEN crt.subject_key IS NULL THEN 'no_trust_row'
             WHEN crt.serving_reason_codes && ARRAY[
                 'ROW_TOMBSTONED','SOURCE_QUARANTINED',
-                'MERCHANT_STORE_INACTIVE','EXTERNAL_SEED_INACTIVE'
+                'MERCHANT_STORE_INACTIVE','EXTERNAL_SEED_INACTIVE',
+                'SELLER_EXCLUDED'
             ]::text[] THEN 'retired_by_design'
             WHEN crt.serving_decision = 'public' THEN 'public'
             WHEN crt.serving_decision = 'shadow' THEN 'identity_gated'

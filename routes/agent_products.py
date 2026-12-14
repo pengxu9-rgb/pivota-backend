@@ -6,6 +6,7 @@ Allows agents to view merchant products via hybrid query (cache or realtime)
 from services.product_query_service import get_products_hybrid, log_query_source
 from services.agent_product_service import get_agent_product_view
 import services.merchant_store_service as merchant_store_service
+from services.synthetic_call import is_synthetic_call
 from services.shopify_access_token_service import resolve_shopify_admin_access_token
 from services.agent_ranking_service import (
     AgentRankingFeatures,
@@ -60,6 +61,18 @@ def _variant_to_product_cache_key(*, merchant_id: str, platform: str, variant_id
     return f"agent_products:variant_to_product:{platform}:{merchant_id}:{variant_id}"
 
 
+async def _refuse_if_seller_excluded(merchant_id: str, product: Any) -> None:
+    """ADR-033 P4: a connected merchant a person excluded (for this product's brand, or every brand) has no product
+    detail here: 404, as for a product that is not found. Applied to the Redis copy on READ (it lives up to
+    PRODUCT_DETAILS_CACHE_TTL_SECONDS) and to each live path before it caches. Nothing is read with SELLER_EXCLUSION
+    off."""
+    from services.seller_admission import exclusion_check
+
+    excluded = await exclusion_check.connected_filter(surface="agent_product_details")
+    if excluded is not None and excluded(merchant_id, exclusion_check.product_brand(product or {})):
+        raise HTTPException(status_code=404, detail="Product not found")
+
+
 async def _redis_get_json(key: str) -> Optional[Dict[str, Any]]:
     client = get_redis_client()
     if client is None:
@@ -74,6 +87,8 @@ async def _redis_get_json(key: str) -> Optional[Dict[str, Any]]:
 
 
 async def _redis_set_json(key: str, value: Dict[str, Any], ttl_seconds: int) -> None:
+    if is_synthetic_call():  # our own eval traffic never writes a shared cache (services/synthetic_call.py)
+        return
     client = get_redis_client()
     if client is None:
         return None
@@ -882,6 +897,7 @@ async def get_product_details(
         )
         if cached and isinstance(cached, dict) and cached.get("status") == "success":
             product_payload = cached.get("product")
+            await _refuse_if_seller_excluded(merchant_id, product_payload)
             if isinstance(product_payload, dict):
                 await enrich_product_detail_with_payment_offers(
                     product_payload,
@@ -938,6 +954,8 @@ async def get_product_details(
                     status_code=404,
                     detail="Product is currently excluded from agent exposure",
                 )
+
+            await _refuse_if_seller_excluded(merchant_id, prod)
 
             product_id_out = str(prod.get("product_id") or prod.get("id") or product_id)
             title = prod.get("title") or prod.get("name") or ""
@@ -1029,7 +1047,10 @@ async def get_product_details(
             )
             return resp
 
-        # Shopify path: fetch fresh details from Shopify Admin API
+        # Shopify path: fetch fresh details from Shopify Admin API. Never for our own eval traffic, which
+        # makes no merchant call (services/synthetic_call.py): past the cache it is not found.
+        if is_synthetic_call():
+            raise HTTPException(status_code=404, detail="Product not found")
         shop_domain = store.get("domain") or store.get("shop_domain")
         if not shop_domain:
             raise HTTPException(
@@ -1184,6 +1205,7 @@ async def get_product_details(
                 else [],
             },
         }
+        await _refuse_if_seller_excluded(merchant_id, resp["product"])
         await _redis_set_json(
             _product_details_cache_key(merchant_id=merchant_id, platform="shopify", platform_product_id=str(product_id)),
             resp,
@@ -1251,6 +1273,15 @@ async def get_product_details_by_variant(
             merchant_id=merchant_id,
             product_id=variant_id,
             background_tasks=background_tasks,
+            # Called as a plain function: this route takes no market or payment context, so None, never the
+            # detail route's Query default object (which read as text in the payment context).
+            market=None,
+            psp=None,
+            payment_method_type=None,
+            card_network=None,
+            issuer_name=None,
+            wallet_type=None,
+            installment_provider=None,
             context=context,
         )
         if isinstance(resp, dict) and resp.get("status") == "success":
@@ -1258,26 +1289,6 @@ async def get_product_details_by_variant(
         return resp
 
     shop_domain = store.get("domain") or store.get("shop_domain")
-    access_token, _ = await resolve_shopify_admin_access_token(
-        shop_domain=shop_domain,
-        api_key_raw=store.get("api_key_raw") or store.get("api_key") or store.get("access_token"),
-        store_id=str(store.get("store_id") or "").strip() or None,
-    )
-
-    if not shop_domain:
-        raise HTTPException(
-            status_code=400,
-            detail="Store configuration incomplete - missing domain",
-            headers={"X-Error-Code": "INVALID_STORE_CONFIG"},
-        )
-
-    if not access_token:
-        raise HTTPException(
-            status_code=400,
-            detail="Store configuration incomplete - missing credentials",
-            headers={"X-Error-Code": "INVALID_STORE_CONFIG"},
-        )
-
     variant_key = _variant_to_product_cache_key(merchant_id=merchant_id, platform="shopify", variant_id=str(variant_id))
     cached_pid = None
     client = get_redis_client()
@@ -1286,8 +1297,36 @@ async def get_product_details_by_variant(
             cached_pid = await client.get(variant_key)
         except Exception:
             cached_pid = None
-
     product_id = str(cached_pid or "").strip() or None
+
+    # Our own eval traffic makes no Shopify call (services/synthetic_call.py), and that includes the token
+    # resolver, which may refresh the token (a client_credentials POST plus a merchant_stores UPDATE).
+    # Past the variant cache it is not found; on a hit get_product_details answers from its own cache.
+    synthetic = is_synthetic_call()
+    if synthetic and not product_id:
+        raise HTTPException(status_code=404, detail="Variant not found")
+    access_token = None
+    if not synthetic:
+        access_token, _ = await resolve_shopify_admin_access_token(
+            shop_domain=shop_domain,
+            api_key_raw=store.get("api_key_raw") or store.get("api_key") or store.get("access_token"),
+            store_id=str(store.get("store_id") or "").strip() or None,
+        )
+
+    if not shop_domain:
+        raise HTTPException(
+            status_code=400,
+            detail="Store configuration incomplete - missing domain",
+            headers={"X-Error-Code": "INVALID_STORE_CONFIG"},
+        )
+
+    if not access_token and not synthetic:
+        raise HTTPException(
+            status_code=400,
+            detail="Store configuration incomplete - missing credentials",
+            headers={"X-Error-Code": "INVALID_STORE_CONFIG"},
+        )
+
     if not product_id:
         url = f"https://{shop_domain}/admin/api/2025-10/variants/{variant_id}.json"
         headers = {
@@ -1313,6 +1352,15 @@ async def get_product_details_by_variant(
         merchant_id=merchant_id,
         product_id=product_id,
         background_tasks=background_tasks,
+        # Called as a plain function: this route takes no market or payment context, so None, never the
+        # detail route's Query default object (which read as text in the payment context).
+        market=None,
+        psp=None,
+        payment_method_type=None,
+        card_network=None,
+        issuer_name=None,
+        wallet_type=None,
+        installment_provider=None,
         context=context,
     )
 
@@ -1548,6 +1596,9 @@ async def get_product_recommendations(
         target_group_id = target_meta.get("group_id")
         target_price: Optional[float] = None
 
+        # ADR-033 P4: the target, and below every candidate, of an excluded connected merchant is not served.
+        await _refuse_if_seller_excluded(merchant_id, product_data)
+
         # Build a unified target card for response and scoring.
         target_card = _extract_product_card(
             merchant_id=merchant_id,
@@ -1623,6 +1674,12 @@ async def get_product_recommendations(
                     "is_primary": is_primary,
                 }
 
+        from services.seller_admission.exclusion_check import drop_excluded_cache_rows
+
+        primary_rows = await drop_excluded_cache_rows(
+            primary_rows, surface="recommendations", merchant_id=merchant_id)
+        secondary_rows = await drop_excluded_cache_rows(
+            secondary_rows, surface="recommendations", merchant_id=merchant_id)
         _ingest_rows(primary_rows, source="primary_group", is_primary=True)
         _ingest_rows(secondary_rows, source="secondary_facets", is_primary=False)
 

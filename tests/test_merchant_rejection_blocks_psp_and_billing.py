@@ -66,8 +66,9 @@ async def test_rejecting_clears_auto_approved(db):
 
 async def test_approving_does_not_resurrect_auto_approved(db):
     """An admin approving is a manual decision, not an automatic one. The gate
-    passes on status alone, so nothing needs auto_approved back."""
-    await mo.update_kyc_status("merch_1", "approved")
+    passes on status alone, so nothing needs auto_approved back. (Approval is
+    staff-only now: tests/test_managed_merchant_onboarding.py.)"""
+    await mo.update_kyc_status("merch_1", "approved", approved_by_staff=True)
 
     written = db.values[-1]
     assert written["status"] == "approved"
@@ -440,6 +441,16 @@ def test_psp_setup_route_executed(monkeypatch, status, auto_approved, expected):
         if hasattr(module, name):
             monkeypatch.setattr(module, name, fake_update)
 
+    # Past the gate the key is checked against the PSP's API. Unscripted, that sent this fake key
+    # to the real API on every run. Scripted as a key the PSP rejects, and recorded.
+    validated = []
+
+    def fake_validate(api_key):
+        validated.append(api_key)
+        return False
+
+    monkeypatch.setattr(module, "validate_stripe_key_sync", fake_validate)
+
     resp = client.post(
         "/merchant/onboarding/psp/setup",
         json={"merchant_id": "merch_a", "psp_type": "stripe", "psp_key": "sk_test_x"},
@@ -449,8 +460,10 @@ def test_psp_setup_route_executed(monkeypatch, status, auto_approved, expected):
             f"status={status} auto_approved={auto_approved} reached PSP setup"
         )
         assert "approved" in str(resp.json()).lower()
+        assert validated == [], "a merchant that is not approved had its key sent to the PSP"
     else:
         assert resp.status_code != 400 or "approved" not in str(resp.json()).lower()
+        assert validated == ["sk_test_x"]
 
 
 def test_rejecting_calls_the_serving_suppression(monkeypatch):

@@ -1,6 +1,7 @@
 fastapi==0.104.1
 uvicorn[standard]
 httpx<0.28
+idna>=3  # host normalisation in services/deal_code_capture_writer.py (UTS-46)
 python-dotenv
 stripe>=15,<16  # money path: bound the major so per-request stripe_version (SPT preview) cannot vanish
 SQLAlchemy==1.4.52
@@ -10,7 +11,7 @@ pydantic
 pydantic-settings
 alembic      # optional for migrations later
 aiosqlite    # required for sqlite async driver
-PyJWT        # for JWT token handling
+PyJWT>=2.10,<3  # JWT handling; services/buyer_access_token.py relies on 2.x aud/require/leeway semantics
 jinja2       # for HTML templates
 websockets   # for WebSocket support
 aiohttp      # for async HTTP requests in admin routes
@@ -21,6 +22,7 @@ supabase>=2.0.0  # for Supabase integration
 # test_scheduler_zombie_connection_terminate_postgres) fail on it. 0.31.0 is what production runs.
 # Move only with those two tests green on the new version.
 asyncpg==0.31.0  # for PostgreSQL async connections (Supabase)
+pglast==7.22  # PostgreSQL 17 parser; jobs/sandbox_schema_apply.py only, imported lazily (cp311 manylinux wheel)
 psycopg2-binary  # for PostgreSQL synchronous connections (Supabase)
 python-multipart  # for form data handling
 pypdf>=4.0  # lab-report (PDF) text extraction for evidence intake (pure-Python)

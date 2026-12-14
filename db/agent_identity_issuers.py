@@ -11,6 +11,12 @@ Consumers:
 - routes/agent_identity_issuers.py   portal self-serve CRUD (+ the internal registry read the
                                      gateway polls)
 - services/agent_user_jwt.py         REST-side verification for a specific agent
+- routes/sandbox_provision.py        the sandbox provision service's issuer.put / issuer.delete. That service
+                                     never runs DDL (its tables come from migrations and its role may not
+                                     CREATE), so it calls the ``*_rows`` variants below, which take the
+                                     database explicitly and never call ``ensure_agent_identity_issuers_table``,
+                                     and ``normalize_registration(..., resolve_host=False)`` (its pinned fetcher
+                                     resolves the host itself, once).
 """
 
 from __future__ import annotations
@@ -199,8 +205,11 @@ def _clean_str(value: Any, field: str, *, required: bool, max_len: int = 512) ->
     return s
 
 
-def normalize_registration(body: Dict[str, Any]) -> IssuerRegistration:
-    """Shape-validate a registration body. Pure; no network."""
+def normalize_registration(body: Dict[str, Any], *, resolve_host: bool = True) -> IssuerRegistration:
+    """Shape-validate a registration body. With ``resolve_host`` (the default) the JWKS host must also
+    resolve to public addresses only (``host_resolves_public_only``, a DNS lookup); a caller that fetches
+    through ``services.pinned_fetch`` passes False, because that fetch resolves once and checks every
+    address itself."""
     if not isinstance(body, dict):
         raise IssuerValidationError("body", "body must be a JSON object")
     issuer = _clean_str(body.get("issuer"), "issuer", required=True)
@@ -221,7 +230,7 @@ def normalize_registration(body: Dict[str, Any]) -> IssuerRegistration:
         raise IssuerValidationError("jwks_uri", "jwks_uri must not carry credentials")
     if host in {"localhost", "::1"} or host.endswith(".local") or host.endswith(".internal") or host.endswith(".localhost"):
         raise IssuerValidationError("jwks_uri", "jwks_uri must be publicly reachable")
-    if not host_resolves_public_only(host):
+    if resolve_host and not host_resolves_public_only(host):
         raise IssuerValidationError("jwks_uri", "jwks_uri must resolve to a public address")
 
     audience = _clean_str(body.get("audience"), "audience", required=True)
@@ -268,6 +277,10 @@ def _jwks_has_usable_key(doc: Any) -> bool:
         if isinstance(k, dict) and k.get("kty") in ASYMMETRIC_KTYS:
             return True
     return False
+
+
+#: Public name for callers that fetch the JWKS themselves (routes/sandbox_provision.py, pinned fetch).
+jwks_has_usable_key = _jwks_has_usable_key
 
 
 async def dereference_jwks(jwks_uri: str) -> Dict[str, Any]:
@@ -358,7 +371,13 @@ async def get_active_issuer(agent_id: str, issuer: str) -> Optional[Dict[str, An
 
 async def find_active_owner(issuer: str) -> Optional[str]:
     await ensure_agent_identity_issuers_table()
-    row = await database.fetch_one(
+    return await find_active_owner_row(issuer)
+
+
+async def find_active_owner_row(issuer: str, *, db: Any = None) -> Optional[str]:
+    """``find_active_owner`` without the DDL backstop, on ``db`` (default: this module's database)."""
+    db = database if db is None else db
+    row = await db.fetch_one(
         "SELECT agent_id FROM agent_identity_issuers WHERE issuer = :issuer AND status = 'active' LIMIT 1",
         {"issuer": issuer},
     )
@@ -368,6 +387,13 @@ async def find_active_owner(issuer: str) -> Optional[str]:
 async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool) -> Dict[str, Any]:
     """Create or replace the agent's row for this issuer (re-activating a disabled one)."""
     await ensure_agent_identity_issuers_table()
+    return await upsert_issuer_rows(agent_id, reg, jwks_ok=jwks_ok)
+
+
+async def upsert_issuer_rows(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool,
+                             db: Any = None) -> Dict[str, Any]:
+    """``upsert_issuer`` without the DDL backstop, on ``db`` (default: this module's database)."""
+    db = database if db is None else db
     params = {
         "agent_id": agent_id,
         "issuer": reg.issuer,
@@ -378,7 +404,7 @@ async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool
         "required_scopes": reg.required_scopes,
         "jwks_ok": bool(jwks_ok),
     }
-    existing = await database.fetch_one(
+    existing = await db.fetch_one(
         "SELECT id FROM agent_identity_issuers WHERE agent_id = :agent_id AND issuer = :issuer LIMIT 1",
         {"agent_id": agent_id, "issuer": reg.issuer},
     )
@@ -390,7 +416,7 @@ async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool
             k: params[k]
             for k in ("jwks_uri", "audience", "algs", "authorized_party", "required_scopes", "jwks_ok")
         }
-        await database.execute(
+        await db.execute(
             """
             UPDATE agent_identity_issuers
             SET jwks_uri = :jwks_uri, audience = :audience, algs = :algs,
@@ -403,7 +429,7 @@ async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool
             {**update_params, "id": dict(existing)["id"]},
         )
     else:
-        await database.execute(
+        await db.execute(
             """
             INSERT INTO agent_identity_issuers
                 (agent_id, issuer, jwks_uri, audience, algs, authorized_party, required_scopes, status, last_jwks_ok_at)
@@ -413,7 +439,7 @@ async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool
             """,
             params,
         )
-    row = await database.fetch_one(
+    row = await db.fetch_one(
         "SELECT * FROM agent_identity_issuers WHERE agent_id = :agent_id AND issuer = :issuer LIMIT 1",
         {"agent_id": agent_id, "issuer": reg.issuer},
     )
@@ -422,13 +448,19 @@ async def upsert_issuer(agent_id: str, reg: IssuerRegistration, *, jwks_ok: bool
 
 async def disable_issuer(agent_id: str, issuer_id: int) -> bool:
     await ensure_agent_identity_issuers_table()
-    row = await database.fetch_one(
+    return await disable_issuer_row(agent_id, issuer_id)
+
+
+async def disable_issuer_row(agent_id: str, issuer_id: int, *, db: Any = None) -> bool:
+    """``disable_issuer`` without the DDL backstop, on ``db`` (default: this module's database)."""
+    db = database if db is None else db
+    row = await db.fetch_one(
         "SELECT id FROM agent_identity_issuers WHERE id = :id AND agent_id = :agent_id AND status = 'active' LIMIT 1",
         {"id": issuer_id, "agent_id": agent_id},
     )
     if not row:
         return False
-    await database.execute(
+    await db.execute(
         "UPDATE agent_identity_issuers SET status = 'disabled', updated_at = NOW() WHERE id = :id",
         {"id": issuer_id},
     )

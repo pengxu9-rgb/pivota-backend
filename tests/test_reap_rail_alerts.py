@@ -416,7 +416,9 @@ async def test_a_count_that_timed_out_pages_as_failing(filters, monkeypatch, rea
         await asyncio.sleep(8)
 
     monkeypatch.setattr(ledger, "count_stuck_purchases", _hangs)
-    monkeypatch.setattr(job, "STUCK_COUNT_TIMEOUT_SECONDS", 0.05)
+    # 1 s, not 50 ms: the same timeout times the healthy counts, and `errors == 1` needs them to
+    # answer inside it on a loaded runner.
+    monkeypatch.setattr(job, "STUCK_COUNT_TIMEOUT_SECONDS", 1)
     with worker_log() as lines:
         report = await _run(worker_id="w1")
     assert report.stuck_over_age == job.NOT_COUNTED and report.errors == 1
@@ -1099,13 +1101,28 @@ def test_the_script_wires_the_first_run_safely(source):
     first_policy = body.index('\nupsert "')
     for metric in METRICS:
         assert body.index(f"upsert_log_metric {metric} ") < first_policy
-    # The three Reap policies, and only they, take the waiting path; they come after every
-    # `upsert`, so a deferral cannot leave one of the nine existing policies unwritten.
+    # Every policy over a log metric THIS script creates takes the waiting path, and nothing else does
+    # (test_no_plain_upsert_reads_a_log_metric holds that from the filters): the pool and retailer-ingest
+    # policies, the purchasability sweep's, then the Reap ones. They come after every plain `upsert`, so
+    # a deferral can only ever leave a waiting-path policy unwritten, never a plain one.
     waited = re.findall(r'^upsert_on_new_metric "([^"]+)"', body, re.M)
-    assert waited == [STUCK_POLICY, FAILING_POLICY, SILENT_POLICY,
+    assert waited == ["prod: database pool exhausted", "prod: retailer ingest held for review",
+                      "prod: retailer ingest job failed", "prod: purchasability sweep IP-throttled",
+                      STUCK_POLICY, FAILING_POLICY, SILENT_POLICY,
                       "prod: Reap checkout needs human reconciliation",
-                      "prod: Reap buyer contact retention blocked"]
-    assert body.rindex('\nupsert "') < body.index('\nupsert_on_new_metric "')
+                      "prod: Reap buyer contact retention blocked",
+                      "prod: A2A checkout held for a human",
+                      "prod: purchase events job failing", "prod: purchase event given up",
+                      "prod: purchase events job past its deadline", "prod: A2A purchase poller failing",
+                      "prod: A2A money-result answer"]
+    # ONE deliberate exception (2026-11-02): "relgraph-sync has not succeeded in a day" is the LAST write,
+    # after every waiting-path policy, because its hour() is unproven by a create and a refusal aborts
+    # the run at check(); last, it cannot leave anything else unwritten. A deferral is not an abort, so
+    # it is still written after one.
+    last_plain = '\nupsert "prod: relgraph-sync has not succeeded in a day"'
+    others = body.replace(last_plain, '\n#moved')
+    assert others.rindex('\nupsert "') < body.index('\nupsert_on_new_metric "')
+    assert body.index(last_plain) > body.rindex('\nupsert_on_new_metric "')
     assert not re.search(r'^upsert "prod: Reap', body, re.M)
     # Ten minutes by default, shared: 20 tries of 30 s.
     assert 'NEW_METRIC_TRIES="${NEW_METRIC_TRIES:-20}"' in body
@@ -1181,6 +1198,32 @@ def test_plain_upsert_also_aborts_on_an_error_list_and_on_a_nameless_create(tmp_
     assert "   prod: A" in proc.stdout
 
 
+def test_no_plain_upsert_reads_a_log_metric(source):
+    """THE RULE, from the filters themselves: a policy whose condition reads a user log metric
+    (`logging.googleapis.com/user/<m>`, or `logging_googleapis_com:user_<m>` in PromQL) goes through
+    `upsert_on_new_metric`, and `<m>` is created by this script BEFORE the first policy. Monitoring takes
+    up to 10 minutes to see a new log metric; through plain `upsert` such a policy aborts a brand-new
+    project's first run (it aborted prod's on 2026-10-08, at the purchasability sweep's policy)."""
+    body = _uncommented(source)
+    calls = re.findall(r'^(upsert|upsert_on_new_metric) "([^"]+)" "\$\((?:policy|promql_policy) (.*?)\)"$',
+                       body, re.S | re.M)
+    assert len(calls) == 22, [n for _, n, _ in calls]
+    first_policy = min(body.index('\nupsert "'), body.index('\nupsert_on_new_metric "'))
+    readers = 0
+    for writer, name, args in calls:
+        metrics = set(re.findall(r'logging\.googleapis\.com/user/(\w+)', args))
+        metrics |= set(re.findall(r'logging_googleapis_com:user_(\w+)', args))
+        if not metrics:
+            continue
+        readers += 1
+        assert writer == "upsert_on_new_metric", f"{name} reads {sorted(metrics)} through plain upsert"
+        for metric in metrics:
+            created = [m.start() for m in re.finditer(
+                rf'(?:^upsert_log_metric {metric} |^METRIC={metric}$)', body, re.M)]
+            assert created and created[0] < first_policy, f"{metric} is not created before the policies"
+    assert readers == 15
+
+
 def test_the_nine_existing_policies_render_exactly_as_before_this_change():
     """`upsert` was edited, and it deletes and re-creates: what it SENDS for the nine policies
     that exist in prod must not have moved by a byte. The digest is of the generators' raw output
@@ -1194,19 +1237,39 @@ def test_the_nine_existing_policies_render_exactly_as_before_this_change():
         name: source.split(name + "() {", 1)[1].split("python3 -c '\n", 1)[1].split("' \"$@\"", 1)[0]
         for name in ("policy", "promql_policy")
     }
+    # THE SAME NINE, by name, whichever writer they go through now: three of them moved to
+    # `upsert_on_new_metric` (their log metrics are created by this script), which changes how a policy
+    # is written, never what is written. Before that move this read `^upsert "` alone.
+    nine = {
+        "prod: host is down", "prod: TLS certificate expiring", "prod: load balancer 5xx",
+        "prod: Cloud Run job failing", "prod: relgraph-sync running over five hours",
+        "prod: Cloud SQL connections high", "prod: database pool exhausted",
+        "prod: retailer ingest held for review", "prod: retailer ingest job failed",
+    }
     rendered = {}
     for name, generator, body in re.findall(
-        r'^upsert "([^"]+)" "\$\((policy|promql_policy) (.*?)\)"$', source, re.S | re.M
+        r'^upsert(?:_on_new_metric)? "([^"]+)" "\$\((policy|promql_policy) (.*?)\)"$', source, re.S | re.M
     ):
+        if name not in nine:
+            continue
         args = shlex.split(body.replace("\\\n", "").replace("\\`", "`"))
         rendered[name] = subprocess.run(
             [sys.executable, "-c", generators[generator], *args, CHANNEL],
             text=True, capture_output=True, check=True,
         ).stdout
-    # Policies ADDED after this digest was taken are not "existing"; each is pinned by its own test
-    # (the sweep's: tests/test_monitoring_policy_snapshot.py). Popped by name, so the nine stay exact.
-    for added in ("prod: purchasability sweep IP-throttled",):
-        assert rendered.pop(added, None) is not None, added
-    assert len(rendered) == 9, sorted(rendered)
+    assert set(rendered) == nine, sorted(rendered)
     digest = hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
-    assert digest == "9ff583df92b8d4a70c771356c6ec7bc4b6336f17c50a907ab4f323beca2b3186"
+    # 2026-10-20: re-pinned for ONE deliberate change, "relgraph-sync running over two hours" renamed to
+    # "... five hours" with an 18000s duration (10,000-review nightlies at concurrency 12; a four-hour
+    # pin, 78ae997c..., never reached prod). The other eight render byte-identically to both pins.
+    # 2026-10-27: re-pinned for ONE deliberate change, "load balancer 5xx" now retains
+    # project/forwarding-rule/backend labels and sets ERROR severity plus an identifying subject.
+    # The other eight render byte-identically; the LB threshold and timing are unchanged.
+    # 2026-11-02: re-pinned for ONE deliberate change, "Cloud Run job failing" now opens on one failed
+    # attempt (duration 0s, was 300s), renotifies hourly, excludes ad hoc job names from its filter, and
+    # its documentation says so (relgraph-sync failed every night 2026-10-22..31 unpaged). The other eight
+    # render byte-identically to 6e0a665c...
+    # 2026-11-02 follow-up: re-pinned for the same policy only: its numeric-suffix exclusion widened from
+    # -<digits>-<digits> to -<digits> (restore_to_cloudsql.sh's killconns-$$ matched nothing) and its
+    # documentation says a retried attempt does not count. The other eight are unchanged.
+    assert digest == "8b56ac274acc7972cabd0e1393ef826fadb6ab3f595d9af76eee19fa10198b08"

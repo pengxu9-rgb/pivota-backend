@@ -21,6 +21,9 @@ from fastapi.testclient import TestClient
 
 from routes import auth as auth_module
 from utils.auth import decode_token, hash_password
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 MERCHANT_PASSWORD = "Merchant123!"
 STAFF_EMAIL = "ops-admin@pivota.cc"

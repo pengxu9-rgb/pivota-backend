@@ -55,7 +55,7 @@ rows in the canonical feed (`GET /api/canonical/products`); ~**11,122** rows in
 > **CORRECTION 2026-08-11 — this section was WRONG TWICE as originally written,
 > and one of its errors was dangerous. Both defects are fixed on branch
 > `claude/enrichment-propagation-backfill` (worktree
-> `/Users/pengchydan/dev/pivota-wt-enrichment`); the prod dry-run and `--apply`
+> `~/dev/pivota-wt-enrichment`); the prod dry-run and `--apply`
 > are still owed. Read this correction before acting.**
 >
 > **(a) The on-write bridge never worked, so the stranded set is GROWING, not
@@ -91,7 +91,11 @@ Entry point: `services/agent_pdp_view_assembler.py`
 (`refresh_agent_pdp_view_for_content_key`), or the repaired
 `scripts/backfill_agent_pdp_view.py` **from that branch only**, which now
 delegates to a `build_agent_pdp_view_row` primitive and takes
-`--scope enriched`.
+`--scope enriched`. (Since 2026-10-29 every scope refuses to run without
+`AGENT_PDP_VIEW_MARKET_PRICES=on`: a flagless rebuild retires the row's
+market_prices summary. One-off jobs carry no env; APPEND it to
+`run_oneoff_job.sh`'s default ENV_VARS, which a caller's value replaces wholesale:
+`ENV_VARS=PIVOTA_ENV=production,DB_STATEMENT_TIMEOUT_SECONDS=30,DB_COMMAND_TIMEOUT_SECONDS=600,AGENT_PDP_VIEW_MARKET_PRICES=on`.)
 
 ### 2. INCI ingestion — biggest content-depth jump available
 

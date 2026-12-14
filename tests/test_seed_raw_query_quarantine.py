@@ -1,9 +1,10 @@
 """Every RAW `external_product_seeds` query must exclude quarantined seeds.
 
-The shared seam (`fetch_external_seed_rows`) covers most consumers, but seven raw
+The shared seam (`fetch_external_seed_rows`) covers most consumers, but nine raw
 queries read the table directly and had to be gated by hand:
 
-    routes/agent_shop_gateway.py   offers.resolve, x4  (UNAUTHENTICATED)
+    routes/agent_shop_gateway.py   offers.resolve, x6  (UNAUTHENTICATED; the 5th is the group-sibling read,
+                                   the 6th the signature attached-key arm for minted rows)
     routes/agent_api.py            direct-id product lookup + TEXT fallback
     routes/accounts_orders_api.py  browse-history price lookup
 
@@ -34,6 +35,7 @@ import pytest
 from services.external_seed_search import (
     EXTERNAL_SEED_SERVING_SELECT_LIST,
     build_seed_quarantine_anti_join,
+    seed_exclusion_clause,
 )
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -42,7 +44,8 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 # a gate changes this number and fails the completeness test below, rather than
 # quietly joining the ungated set.
 RAW_SEED_QUERY_SITES = {
-    "routes/agent_shop_gateway.py": 4,
+    # 6th: the signature attached-key arm (OFFERS_RESOLVE_ATTACHED_SEED_ARM), gated like the rest.
+    "routes/agent_shop_gateway.py": 6,
     "routes/agent_api.py": 2,
     "routes/accounts_orders_api.py": 1,
 }
@@ -71,6 +74,11 @@ def _render_seed_queries(relpath: str) -> list[tuple[int, str]]:
                 src = ast.unparse(v.value)
                 if "_seed_quarantine_clause" in src:
                     parts.append(build_seed_quarantine_anti_join())
+                elif "_seed_exclusion_clause" in src:
+                    # ADR-033 P4's serving-only exclusion fragment, rendered for real ("" with
+                    # SELLER_EXCLUSION off, which is how this file runs; tests/
+                    # test_seller_exclusion_points.py runs the same statements with it on).
+                    parts.append(seed_exclusion_clause())
                 elif "_EXTERNAL_SEED_SERVING_SELECT_LIST" in src:
                     # The shared serving column list is the SELECT list, not a
                     # predicate: render it for real (the fixture table carries
@@ -161,7 +169,7 @@ ALL_SITES = [
 def test_every_known_raw_seed_query_was_found():
     """Guards the fixture itself, and catches a NEW ungated raw query.
 
-    If someone adds a seventh raw read, this count changes and they are forced
+    If someone adds another raw read, this count changes and they are forced
     to decide — gate it, or move it to the documented ungated list — rather than
     silently joining the ungated set.
     """

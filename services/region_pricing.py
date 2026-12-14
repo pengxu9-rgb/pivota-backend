@@ -21,10 +21,16 @@ WHAT THE PREDICATE ASKS, and what it deliberately does not:
     2b) and does not exist yet. The predicate is named for what it actually asks
     so no caller can mistake the two.
 
-  * REGION IS NEVER INFERRED FROM CURRENCY, in either direction. This map reads
-    region -> expected currency and is not invertible: USD is priced by stores in
-    many countries, and a KR/HK exporter legitimately prices in USD (see
-    services/storefront_currency: market and currency are "different axes").
+  * REGION IS INFERRED FROM CURRENCY IN ONE PLACE ONLY. This map reads region ->
+    expected currency, and a currency does not name a store's country: USD is
+    priced by stores in many countries, and a KR/HK exporter legitimately prices in
+    USD (see services/storefront_currency: market and currency are "different
+    axes"). The one inverse, market_for_pricing_currency, declares the market a
+    mirror offer copied off a seed is for (services/seed_offer_currency.
+    seed_offer_market), because the seed's own market is a serving partition, not
+    its store's. It answers the market a currency is priced IN, never where the
+    store sits: a KR exporter's USD offer is declared for US, the market it can be
+    priced for. A currency several regions share (EUR) has no answer.
 
   * NO CONVERSION, EVER. This is a membership test on a currency code. Nothing
     here compares or converts amounts across currencies — ADR-024 commitment 5,
@@ -43,7 +49,7 @@ currency code, and it comes out of this fixed map — never out of caller input.
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence
 
 from services.priced_offer_sql import priced_offer_exists_sql
 
@@ -73,8 +79,13 @@ def normalize_region(region: str) -> str:
     GB — an ISO-3166 code is case-insensitive and a request field routinely
     arrives lower-cased). Everything else is REFUSED by the lookup below; this
     function only spells the canonical form, it does not validate membership.
+
+    Only an ASCII value is upper-cased. Unicode case mapping turns look-alikes into
+    ASCII ('ſg' -> 'SG', the ligature 'ﬁ' -> 'FI'), which then priced as that region;
+    a non-ASCII value is returned trimmed, matches no region and is refused below.
     """
-    return str(region or "").strip().upper()
+    text = str(region or "").strip()
+    return text.upper() if text.isascii() else text
 
 
 def pricing_currency_for_region(region: str) -> str:
@@ -96,6 +107,17 @@ def pricing_currency_for_region(region: str) -> str:
         ) from None
 
 
+def market_for_pricing_currency(currency: Optional[str]) -> Optional[str]:
+    """The ONE market priced in `currency` (the inverse of REGION_PRICING_CURRENCY), or None.
+
+    None when no market is priced in it, and when SEVERAL are (EUR prices FR, HR and FI): a currency
+    shared by markets does not say which one an offer is for, and picking one would be a default.
+    `currency` is read as the SQL reads one (trimmed, upper-cased)."""
+    code = str(currency or "").strip().upper()
+    markets = [market for market, priced_in in REGION_PRICING_CURRENCY.items() if priced_in == code]
+    return markets[0] if code and len(markets) == 1 else None
+
+
 #: Multi-market storefronts ADR Phase 2: markets whose offers are ACQUIRED (stored with their real market
 #: and currency, catalog_offers.market 'AU'/'JP') but never served. The retailer_ingest lane allowlists them
 #: (services/retailer_ingest/pipeline.py) and index_pipeline_state refuses to serve a product priced ONLY
@@ -106,9 +128,10 @@ ACQUISITION_MARKETS = ("AU", "JP")
 def acquisition_market_offer_exists_sql(product_key_expr: str, *, alias: str = "co") -> str:
     """``EXISTS`` a priced, unsuppressed offer DECLARED for an acquisition market (catalog_offers.market).
 
-    Only the retailer_ingest lane writes such a stamp (it declares its job's market; every other writer
-    leaves the column's DEFAULT 'US'), so this is FALSE for every row that existed before that lane wrote
-    an AU/JP job -- which is what makes the serving rule built on it a zero-change rule for them."""
+    Two writers declare such a stamp: the retailer_ingest lane (its job's market) and, since 2026-11-04, the
+    seed mirror's offer writer (the market its currency is priced in: JPY -> JP, AUD -> AU). A product priced
+    only so has no offer in a served region's currency, so the agent decision gates already refused it
+    (`no_us_offer`) on every process that runs them; this rule refuses it on the ones that do not."""
     markets = ", ".join(f"'{m}'" for m in ACQUISITION_MARKETS)
     return priced_offer_exists_sql(
         product_key_expr, alias=alias,
@@ -125,11 +148,12 @@ def require_market_currency(market: str, currency: Optional[str]) -> str:
     writes market='US' siblings). Refusing here is the write-time half of ADR-024 Phase 0 item 2;
     services/catalog_invariant_checks' market/currency disagreement is the same rule at rest.
 
-    Writers that never declare a market (every other lane: the column's DEFAULT 'US' is not a
-    declaration) do not call this -- the older SG rows (market 'US', currency 'SGD', e.g. jsmbeauty.sg) came
-    from such a lane. The retailer_ingest lane declares market 'SG' for SG stores since 2026-09-29, keeping
-    the SEED partition at 'US' (external_product_seeds.market is a hard serving partition). An unknown
-    market or a missing currency is refused, never defaulted."""
+    Writers that never declare a market (the column's DEFAULT 'US' is not a declaration) do not call this
+    -- the older SG rows (market 'US', currency 'SGD', e.g. jsmbeauty.sg) came from such a lane, and so did
+    the seed mirror's offers until 2026-11-04, when its writer began declaring the market its currency is
+    priced in (services/seed_offer_currency.seed_offer_market). The retailer_ingest lane declares market 'SG'
+    for SG stores since 2026-09-29, keeping the SEED partition at 'US' (external_product_seeds.market is a
+    hard serving partition). An unknown market or a missing currency is refused, never defaulted."""
     normalized = normalize_region(market)
     expected = pricing_currency_for_region(normalized)
     got = str(currency or "").strip().upper()
@@ -164,7 +188,7 @@ def region_currency_predicate(region: str, *, alias: str = "co") -> str:
 
 
 def has_offer_priced_for_region_sql(
-    product_key_expr: str, region: str, *, alias: str = "co"
+    product_key_expr: str, region: str, *, alias: str = "co", extra_predicate: str = ""
 ) -> str:
     """``EXISTS`` over ``catalog_offers``: a real price for this product_key, in
     the currency `region` expects.
@@ -181,16 +205,22 @@ def has_offer_priced_for_region_sql(
     ``index_pipeline_state_service._HAS_US_OFFER_EXISTS`` has always emitted —
     asserted in tests/test_region_pricing.py so the two cannot drift while both
     names exist.
+
+    ``extra_predicate`` narrows further, ANDed after the currency conjunct (a literal SQL
+    fragment, as in ``priced_offer_exists_sql``). Empty, the output is unchanged.
     """
+    predicate = region_currency_predicate(region, alias=alias)
+    if extra_predicate:
+        predicate = f"{predicate}\n          AND {extra_predicate}"
     return priced_offer_exists_sql(
         product_key_expr,
         alias=alias,
-        extra_predicate=region_currency_predicate(region, alias=alias),
+        extra_predicate=predicate,
     )
 
 
 def has_offer_priced_for_any_region_sql(
-    product_key_expr: str, regions: "Sequence[str]", *, alias: str = "co"
+    product_key_expr: str, regions: "Sequence[str]", *, alias: str = "co", extra_predicate: str = ""
 ) -> str:
     """``EXISTS`` for ANY of `regions` — the OR of `has_offer_priced_for_region_sql`.
 
@@ -226,8 +256,62 @@ def has_offer_priced_for_any_region_sql(
             "an empty list would emit a predicate false for every row."
         )
     if len(ordered) == 1:
-        return has_offer_priced_for_region_sql(product_key_expr, ordered[0], alias=alias)
+        return has_offer_priced_for_region_sql(
+            product_key_expr, ordered[0], alias=alias, extra_predicate=extra_predicate
+        )
     return "(" + " OR ".join(
-        has_offer_priced_for_region_sql(product_key_expr, region, alias=alias)
+        has_offer_priced_for_region_sql(product_key_expr, region, alias=alias, extra_predicate=extra_predicate)
         for region in ordered
     ) + ")"
+
+
+#: The registry statuses whose currency a seed may store (the owner, 2026-10-14). A served market's currency is
+#: one a buyer is shown; an acquisition market's is one its lane ingests and stores truthfully (AU/JP seeds
+#: sit in the 'US' seed partition priced in AUD/JPY). Every other market's currency is refused.
+SEED_CURRENCY_STATUSES = ("served", "acquisition")
+
+
+def seed_storable_currencies() -> FrozenSet[str]:
+    """The currencies a seed may store: those of the registry's served and acquisition markets."""
+    from services.market_registry import currency_for, markets_with_status
+
+    return frozenset(currency_for(code) for code in markets_with_status(*SEED_CURRENCY_STATUSES))
+
+
+def _currency_codes(currencies: Iterable[Optional[str]]) -> FrozenSet[str]:
+    return frozenset(
+        str(c).strip().upper() for c in currencies or () if c is not None and str(c).strip()
+    )
+
+
+def foreign_seed_currencies(
+    stated: Iterable[Optional[str]],
+    *,
+    row: Optional[str] = None,
+    stored: Iterable[Optional[str]] = (),
+) -> List[str]:
+    """The `stated` currencies a seed may NOT take from a page read, sorted; empty when it may.
+
+    The ONE seed-writer rule for a read's currency (the owner, 2026-10-14). The seed variant gates in
+    routes/employee_products use it; every other path that writes a page read's price into a seed
+    is to share it rather than restate it. A store can geo-serve another market's page to the
+    crawler, so the currency a read states is the page's, not necessarily the seed's.
+
+      1. A stated currency must belong to a served or acquisition market (`seed_storable_currencies`).
+      2. A read that states more than one currency is refused whole: a seed is priced in one.
+      3. STICKY. The seed's `row` price_currency, when storable, is the only currency it takes. A row
+         with none (or an unstorable one) is held by its `stored` variants' storable currencies
+         instead, so a USD seed whose row is NULL still refuses an SGD read. A currency that is NOT
+         storable (CAD, from an earlier read) holds nothing, so the next storable read can heal the seed.
+      4. A blank or missing stated currency does not count.
+
+    There is deliberately no `market` argument. ADR-026 drops the seed partition (Resolved Q2), and
+    a market is never inferred from a currency, nor a currency from a market."""
+    stated_codes = _currency_codes(stated)
+    if not stated_codes:
+        return []
+    if len(stated_codes) > 1:
+        return sorted(stated_codes)
+    allowed = seed_storable_currencies()
+    held = (_currency_codes([row]) & allowed) or (_currency_codes(stored) & allowed)
+    return sorted(stated_codes - (held or allowed))

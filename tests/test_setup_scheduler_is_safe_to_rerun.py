@@ -41,26 +41,16 @@ SCRIPT = REPO / "infra" / "gcp" / "setup_scheduler.sh"
 # Everything that exists in prod today. `describe` succeeding is how the script decides
 # create-vs-update and, previously, nothing else.
 #
-# ONE ENTRY IS AHEAD OF PROD: `relgraph-health-cron` is defined by the script but not yet
-# provisioned. It is listed here because these tests are about RERUN SAFETY — that ARM and DISARM
-# stay surgical once a trigger exists — and a permanently-absent entry would make every run of the
-# script look like it touches an extra trigger, which is the assertion below, not a real finding.
-# Verified: without this entry, test_arm_changes_exactly_one_trigger and its disarm partner FAIL.
-# Adding it does not blunt them — a foreign trigger added to the script still fails both.
+# (`relgraph-health-cron` used to be listed here as ahead of prod. Its job and trigger moved to
+# infra/gcp/setup_relgraph_health_job.sh, so this script no longer defines it; see
+# test_relgraph_health_is_no_longer_provisioned_here below.)
 #
-# (An earlier version of this note said new triggers are "created by hand". That contradicts
-# `sched()`, which creates them PAUSED precisely so running this script is safe; the hand step is
-# `ARM=relgraph-health-cron`, and only after a gateway image carrying PIVOTA-Agent #2171's script is
-# rolled onto the job — an older image fails with npm's `Missing script`.)
-# REMOVE THIS NOTE once it is live.
-#
-# `retailer-ingest-drain-cron` is AHEAD OF PROD on the same terms: it ships with the retailer
+# `retailer-ingest-drain-cron` is AHEAD OF PROD: it ships with the retailer
 # ingest pipeline's infra and does not exist until someone runs this script. Without it every run
 # here also creates-and-pauses it, which the ARM/DISARM surgery tests would read as a foreign
 # trigger. The drain tests at the bottom that need the CREATE path pass their own empty
 # EXISTING_TRIGGERS_FILE. REMOVE THIS NOTE once it is live.
 EXISTING_TRIGGERS = {
-    "relgraph-health-cron",
     "retailer-ingest-drain-cron",
     "relgraph-sync-cron", "reviews-invitation-send-cron",
     "commerce-index-relgraph-cron", "commerce-index-search-index-cron",
@@ -76,7 +66,7 @@ EXISTING_TRIGGERS = {
 # `run revisions describe`, so the fake has to answer those in shape or the script exits 2
 # before reaching a single scheduler call.
 WEB_JSON = (
-    '{"status":{"url":"https://web-gpx4jyrubq-uw.a.run.app",'
+    '{"status":{"url":"https://web-abc123def4-uw.a.run.app",'
     '"traffic":[{"revisionName":"web-00088-kaz","percent":100}]}}'
 )
 REVISION_JSON = (
@@ -102,8 +92,21 @@ FAKE_GCLOUD = textwrap.dedent(
     case "$1 $2 $3" in
       "scheduler jobs describe")
         grep -qx "$4" "$EXISTING_TRIGGERS_FILE" && exit 0 || exit 1 ;;
-      "run jobs describe") exit 1 ;;            # jobs: always "create" — irrelevant to these tests
+      "run jobs describe")                      # jobs: "create" unless EXISTING_JOBS_FILE names them
+        if [ -n "${EXISTING_JOBS_FILE:-}" ] && grep -qx "$4" "$EXISTING_JOBS_FILE"; then
+          case "$*" in *--format*) printf '%s' "${FAKE_JOB_ARGS:-}" ;; esac   # the live job's args
+          exit 0
+        fi
+        exit 1 ;;
       "iam service-accounts") exit 0 ;;
+      "artifacts docker images")               # _gateway_image.sh lookups, per repository
+        for r in ${DENIED_REPOS:-}; do
+          case "$*" in *"/pivota-shared/$r/gateway:"*) echo "ERROR: PERMISSION_DENIED" >&2; exit 1 ;; esac
+        done
+        for r in ${MISSING_REPOS:-}; do
+          case "$*" in *"/pivota-shared/$r/gateway:"*) echo "ERROR: Image not found." >&2; exit 1 ;; esac
+        done
+        exit 0 ;;
       "run revisions describe") printf '%s' "$REVISION_JSON"; exit 0 ;;
       "run services describe")
         case "$*" in *--format=json*) printf '%s' "$WEB_JSON" ;; *) echo "https://worker.example" ;; esac
@@ -146,10 +149,10 @@ def _run_full(tmp_path: Path, env_overrides: dict[str, str | None],
         # made PAUSED=0 refused, so it is the one worth testing against.
         "STORE_AUDIT_UCP_REPROBE_WORKER": "true",
         "STORE_AUDIT_UCP_REPROBE_ARMED": "true",
-        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
         "STORE_AUDIT_COMMERCE_REPROBE_WORKER": "true",
         "STORE_AUDIT_COMMERCE_REPROBE_ARMED": "true",
-        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
         **{k: v for k, v in env_overrides.items() if v is not None},
     }
     for k, v in env_overrides.items():
@@ -188,6 +191,51 @@ def test_a_plain_rerun_changes_no_existing_trigger_state(tmp_path):
         f"a plain re-run paused/resumed existing triggers: {sorted(touched_existing)}. "
         "Re-running must reconcile DEFINITIONS only."
     )
+
+
+def test_relgraph_health_is_no_longer_provisioned_here(tmp_path):
+    """setup_relgraph_health_job.sh owns relgraph-health and its trigger. Two owners would drift: a
+    reconcile of this script would put the job back on whatever gateway tag it was given and move
+    the trigger back to 10:00, under an armed lane provisioned by the other script."""
+    calls = _run(tmp_path, {})
+    touching = [c for c in calls if re.search(r"\brelgraph-health(-cron)?\b", c)]
+    assert not touching, touching
+
+
+@pytest.mark.parametrize("var", ["ARM", "DISARM"])
+def test_an_arm_name_this_script_does_not_define_fails_loudly(tmp_path, var):
+    """`ARM=relgraph-health-cron` was the documented hand step until that trigger moved to its own
+    script. A name sched() never saw changed nothing, so the run must say so and exit non-zero."""
+    calls, proc = _run_full(tmp_path, {var: "relgraph-health-cron"}, expect_rc=3)
+    assert "did not reach" in proc.stderr and "relgraph-health-cron" in proc.stderr
+    assert not [c for c in calls if re.search(r"\bscheduler jobs (pause|resume) relgraph-health-cron\b", c)]
+
+
+def test_a_defined_arm_name_still_passes(tmp_path):
+    calls, proc = _run_full(tmp_path, {"ARM": "content-canonical-election-cron"})
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("missing,repo", [("", "pivota"), ("pivota", "pivota-gateway")])
+def test_gateway_jobs_take_the_resolved_image_pivota_first(tmp_path, missing, repo):
+    calls = _run(tmp_path, {"MISSING_REPOS": missing})
+    sync = [c for c in calls if re.match(r"run jobs (create|update) relgraph-sync ", c)]
+    assert sync, calls[:5]
+    assert f"/pivota-shared/{repo}/gateway:" in sync[0], sync[0]
+
+
+def test_a_gateway_lookup_error_stops_the_run(tmp_path):
+    calls, proc = _run_full(tmp_path, {"DENIED_REPOS": "pivota"}, expect_rc=1)
+    assert "lookup error" in proc.stderr
+    assert not [c for c in calls if re.match(r"run jobs (create|update) ", c)]
+
+
+def test_a_space_after_a_comma_still_disarms_both(tmp_path):
+    """`DISARM="a, b"` used to pause only `a` and leave `b` - the per-minute mailer here - armed."""
+    calls = _run(tmp_path, {"DISARM": "content-canonical-election-cron, reviews-invitation-send-cron"})
+    paused = {verb_target for verb_target in _state_changes(calls) if verb_target[0] == "pause"}
+    assert ("pause", "content-canonical-election-cron") in paused
+    assert ("pause", "reviews-invitation-send-cron") in paused
 
 
 def test_it_does_not_require_the_retired_railway_files(tmp_path):
@@ -677,3 +725,136 @@ def test_the_drain_budget_leaves_the_last_stage_room_inside_the_task_timeout():
     assert 0 < int(env["RETAILER_INGEST_DRAIN_BUDGET_SECONDS"]) <= task_timeout - 1800
     assert int(env["RETAILER_INGEST_LEASE_SECONDS"]) > task_timeout
     assert int(env["RETAILER_INGEST_TASK_TIMEOUT_SECONDS"]) == task_timeout  # the loop sizes leases from it
+
+
+# ── the external-referral refresh (be#2640): opt-in, rollout args, no retries ───────────────────────
+REFRESH = "external-referral-refresh"
+
+
+def _refresh_calls(calls: list[str]) -> list[list[str]]:
+    return [c.split() for c in calls
+            if c.startswith(f"run jobs create {REFRESH} ") or c.startswith(f"run jobs update {REFRESH} ")]
+
+
+def test_the_refresh_is_left_alone_unless_named(tmp_path):
+    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": None})
+    assert _refresh_calls(calls) == []
+    assert not any(f"{REFRESH}-cron" in c for c in calls)
+
+
+def test_the_refresh_create_path_runs_the_rollout_with_no_retries(tmp_path):
+    """Controller mutant P17: the refresh's `--max-retries 0` must be what gcloud ends up with (the
+    last occurrence wins over mkcrawljob's default of 1)."""
+    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"})
+    (tokens,) = _refresh_calls(calls)
+    assert tokens[:4] == ["run", "jobs", "create", REFRESH]
+    assert _values(tokens, "--max-retries")[-1] == "0"
+    assert _values(tokens, "--subnet") == ["pivota-crawl"]
+    assert _values(tokens, "--args")[-1] == (
+        "-m,jobs.external_referral_refresh,--limit,2000,--budget-seconds,3300,--host-concurrency,4"
+    )
+    assert any(c.startswith(f"scheduler jobs create http {REFRESH}-cron ") and "--schedule=15 5 * * *" in c
+               for c in calls)
+
+
+def test_the_refresh_update_path_touches_only_image_retries_timeout_and_args(tmp_path):
+    """The live job's env and secret mounts were set by hand; `--set-env-vars` would replace them."""
+    jobs = tmp_path / "jobs.txt"
+    jobs.write_text(REFRESH + "\n")
+    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true", "EXISTING_JOBS_FILE": str(jobs)})
+    (tokens,) = _refresh_calls(calls)
+    assert tokens[:4] == ["run", "jobs", "update", REFRESH]
+    assert _values(tokens, "--max-retries") == ["0"]
+    assert _values(tokens, "--task-timeout") == ["3600s"]
+    assert _values(tokens, "--args")[-1].startswith("-m,jobs.external_referral_refresh,--limit,2000,")
+    for flag in ("--set-env-vars", "--set-secrets", "--update-env-vars", "--subnet", "--memory", "--cpu",
+                 "--service-account"):
+        assert _values(tokens, flag) == [], f"{flag} must not be on the update path"
+
+
+def test_the_refresh_task_timeout_and_the_verifiers_deadline_come_from_one_value(tmp_path):
+    """be#2814 review N-5: the crawled-code verifier finishes before the job's task timeout. A create sets the env
+    the job reads; an update cannot (the env is hand-set), so the job's own default must equal the script's value."""
+    from jobs import external_referral_refresh as job
+
+    calls = _run(tmp_path, {"EXTERNAL_REFERRAL_REFRESH": "true"})
+    (tokens,) = _refresh_calls(calls)
+    timeout = int(_values(tokens, "--task-timeout")[-1].rstrip("s"))
+    env = dict(kv.split("=", 1) for kv in ",".join(_values(tokens, "--set-env-vars")).split(","))
+    assert int(env["EXTERNAL_REFERRAL_REFRESH_TASK_TIMEOUT_SECONDS"]) == timeout
+    assert job.TASK_TIMEOUT_SECONDS_DEFAULT == timeout
+
+
+# ── the external-seed destination sweep (be#2641): an UPDATE never rebuilds the job ─────────────────
+SWEEP = "external-seed-destination-sweep"
+
+
+def _sweep_calls(calls: list[str]) -> list[list[str]]:
+    return [c.split() for c in calls
+            if c.startswith(f"run jobs create {SWEEP} ") or c.startswith(f"run jobs update {SWEEP} ")]
+
+
+def _existing_sweep(tmp_path: Path) -> str:
+    jobs = tmp_path / "jobs.txt"
+    jobs.write_text(SWEEP + "\n")
+    return str(jobs)
+
+
+LIVE_ARGS_RETIRING = "-m;jobs.external_seed_destination_sweep;--limit;5000"
+LIVE_ARGS_OBSERVING = "-m;jobs.external_seed_destination_sweep;--limit;5000;--no-retire"
+
+
+def test_the_sweep_create_path_keeps_the_full_definition(tmp_path):
+    calls = _run(tmp_path, {"EXTERNAL_SEED_DESTINATION_SWEEP": "true"})
+    (tokens,) = _sweep_calls(calls)
+    assert tokens[:4] == ["run", "jobs", "create", SWEEP]
+    assert _values(tokens, "--max-retries")[-1] == "0"
+    assert _values(tokens, "--subnet") == ["pivota-crawl"]
+    assert _values(tokens, "--set-env-vars") and _values(tokens, "--set-secrets")
+    assert _values(tokens, "--args")[-1] == (
+        "-m,jobs.external_seed_destination_sweep,--limit,3500,--budget-seconds,3300,--no-retire"
+    )
+
+
+@pytest.mark.parametrize("retire, no_retire", [("true", False), ("false", True)])
+def test_the_sweep_update_path_keeps_env_and_secrets(tmp_path, retire, no_retire):
+    """Review item 6: a re-run must not wipe hand-set env or secrets or reset cpu/memory; the
+    retire choice is the one stated on the run."""
+    calls = _run(tmp_path, {
+        "EXTERNAL_SEED_DESTINATION_SWEEP": "true", "EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE": retire,
+        "EXISTING_JOBS_FILE": _existing_sweep(tmp_path),
+    })
+    (tokens,) = _sweep_calls(calls)
+    assert tokens[:4] == ["run", "jobs", "update", SWEEP]
+    for flag in ("--set-env-vars", "--set-secrets", "--update-env-vars", "--update-secrets", "--subnet",
+                 "--memory", "--cpu", "--service-account", "--network"):
+        assert _values(tokens, flag) == [], f"{flag} must not be on the update path"
+    assert _values(tokens, "--max-retries") == ["0"] and _values(tokens, "--task-timeout") == ["3600s"]
+    args = _values(tokens, "--args")[-1]
+    assert args.startswith("-m,jobs.external_seed_destination_sweep,--limit,3500,--budget-seconds,3300")
+    assert args.endswith(",--no-retire") is no_retire
+
+
+@pytest.mark.parametrize("live_args", [LIVE_ARGS_RETIRING, LIVE_ARGS_OBSERVING, ""])
+def test_an_update_without_a_stated_retire_choice_is_refused(tmp_path, live_args):
+    """Whatever the live job runs, an update that does not state RETIRE is refused before any write:
+    the script never reads the job template back (test_ops_scripts_read_the_serving_revision), and a
+    guessed default could silently arm or disarm retirement."""
+    calls, proc = _run_full(tmp_path, {
+        "EXTERNAL_SEED_DESTINATION_SWEEP": "true", "EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE": None,
+        "EXISTING_JOBS_FILE": _existing_sweep(tmp_path), "FAKE_JOB_ARGS": live_args,
+    }, expect_rc=2)
+    assert _sweep_calls(calls) == []
+    assert "EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE" in proc.stderr
+
+
+@pytest.mark.parametrize("retire, no_retire", [("true", False), ("false", True)])
+def test_an_explicit_retire_flag_wins_on_update(tmp_path, retire, no_retire):
+    calls = _run(tmp_path, {
+        "EXTERNAL_SEED_DESTINATION_SWEEP": "true", "EXTERNAL_SEED_DESTINATION_SWEEP_RETIRE": retire,
+        "EXISTING_JOBS_FILE": _existing_sweep(tmp_path), "FAKE_JOB_ARGS": LIVE_ARGS_OBSERVING if not no_retire else LIVE_ARGS_RETIRING,
+    })
+    (tokens,) = _sweep_calls(calls)
+    assert _values(tokens, "--args")[-1].endswith(",--no-retire") is no_retire
+
+
