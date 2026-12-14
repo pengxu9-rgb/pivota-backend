@@ -219,10 +219,25 @@ async def ensure_agent_purchase_schema() -> None:
         # an applied 316 back. 268 is on every database this boots against (production's A2A rail writes 'a2a'
         # parents; a fresh database gets the CREATE above, which has the full lists); the 316 kit reads it first.
         if shop_pay_rail_schema_enabled():
-            await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
-            await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
-            await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
-            await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
+            from config.platform import is_production
+
+            if is_production():
+                # Production never builds 316 at boot, even with the flag on: its kit applies it under its own go. Not
+                # in place, a Shop Pay parent is refused by the CHECK (the rail's create writes nothing): fail closed.
+                from db.schema_guard import heal_still_needed
+
+                for needed in (_RAIL_CHECK_WIDE_ABSENT, _EXECUTOR_CHECK_WIDE_ABSENT):
+                    if await heal_still_needed(needed):
+                        logger.error(
+                            "agent_purchases: SHOP_PAY_RAIL_SCHEMA_ENABLED is on but migration 316's CHECKs are not "
+                            "applied; production never applies them at boot. Shop Pay parents are refused until its "
+                            "kit applies it.")
+                        break
+            else:
+                await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
+                await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
+                await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
+                await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
         # A bare CREATE INDEX IF NOT EXISTS takes the table's SHARE lock BEFORE it looks for the name,
         # so on this live table every boot would queue behind any open writer, and every later
         # writer behind the boot. schema_guard._ensure_index builds only while the index is missing

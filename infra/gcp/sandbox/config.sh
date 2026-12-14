@@ -213,10 +213,12 @@ SA_PROVISION="sa-sandbox-provision@${SANDBOX_PROJECT}.iam.gserviceaccount.com"
 # adds them as versions, so sa-sandbox-ops holds secretVersionAdder on exactly these two, and nothing reads a value
 # but sa-sandbox-provision.
 PROVISION_SECRETS="SANDBOX_PROVISION_DATABASE_URL SANDBOX_PROVISION_OWNER_SECRET"
-# The provision service's dark switch, rendered into env/provision.yaml. NOT overridable from the environment: the
-# release tag's own config.sh decides it, so turning it on (rollout step 5) is a reviewed commit and a new tag.
-# check_profile.py refuses "true" while a placeholder in env/provision.yaml is unfilled.
-SANDBOX_PROVISION_ENABLED=false
+# The provision service's switch, rendered into env/provision.yaml. NOT overridable from the environment: the
+# release tag's own config.sh decides it, so turning it on or off is a reviewed commit and a new tag. ON since
+# rollout step 5, with production's pinned public key and the refused load-balancer digests filled in
+# env/provision.yaml. check_profile.py refuses "true" while a placeholder there is unfilled. To go dark again,
+# set it back to false (a commit and a new tag); the key and digests may stay.
+SANDBOX_PROVISION_ENABLED=true
 
 # The sandbox gateway's service agent id (not a secret). env/web.yaml and env/worker.yaml carry it in
 # ISSUING_AGENT_EXCLUDED_AGENT_IDS / ISSUING_ASSERTION_VOUCHER_AGENT_IDS; RUNBOOK step 14 registers

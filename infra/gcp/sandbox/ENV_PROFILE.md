@@ -164,10 +164,10 @@ make the guard refuse to boot:
 | `PIVOTA_ENV`, `GOOGLE_CLOUD_PROJECT`, `PIVOTA_PLATFORM`, `DEV_MODE` | as web | the guard runs in this app too |
 | guard settings (`REAP_*`, the default-on switches off, `PIVOTA_AGENT_INTERNAL_URL` / `OUTBOUND_WARM_HANDOFF_RESOLVE_URL` empty, `PUBLIC_API_BASE_URL`, `AUDIT_WORKER_ENABLED=false`, `SCHEDULER_JOB_ALLOWLIST=","`) | as web | the guard refuses a process without them, whatever it serves |
 | `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` | `1` / `2` | max 2 instances × 2 = the role's connection limit of 4 |
-| `SANDBOX_PROVISION_ENABLED` | rendered from `config.sh` (`false`) | the dark switch; exactly `true` turns it on |
-| `SANDBOX_PROVISION_PUBLIC_KEY_1` | placeholder `@@UNFILLED_PROVISION_PUBLIC_KEY_1@@` | the portal's EC P-256 public key, a PEM block scalar; renders empty while off, refused while on |
+| `SANDBOX_PROVISION_ENABLED` | rendered from `config.sh` (`true` since rollout step 5) | the switch; exactly `true` serves the ops |
+| `SANDBOX_PROVISION_PUBLIC_KEY_1` | production's KMS key version 1, filled at rollout step 5 (was the placeholder `@@UNFILLED_PROVISION_PUBLIC_KEY_1@@`) | the portal's EC P-256 public key, a PEM block scalar; a placeholder renders empty while off and is refused while on |
 | `SANDBOX_PROVISION_PUBLIC_KEY_2` | empty | the rotation slot; may stay empty |
-| `SANDBOX_REFUSED_LB_IP_DIGESTS` | placeholder `@@UNFILLED_REFUSED_LB_IP_DIGESTS@@` | 64-hex digests (`services/pinned_fetch.py`); renders empty while off, refused while on |
+| `SANDBOX_REFUSED_LB_IP_DIGESTS` | 8 digests, filled at rollout step 5 (was the placeholder `@@UNFILLED_REFUSED_LB_IP_DIGESTS@@`) | 64-hex digests of production's and staging's load-balancer addresses (`services/pinned_fetch.py`); a placeholder renders empty while off and is refused while on |
 | `ISSUING_AGENT_EXCLUDED_AGENT_IDS`, `ISSUING_ASSERTION_VOUCHER_AGENT_IDS` | equal to web's | agents the service must never hand to a developer |
 | `AGENT_IDENTITY_RESERVED_ISSUERS` | the sandbox's two https origins (must include any issuer web reserves) | issuers a developer may not register |
 
