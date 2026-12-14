@@ -22,7 +22,9 @@ The items below carry that out.
    - It is held on that item's proof-state row, one per (canonical domain, market). No other table records it. The row is not built yet. ADR-029 names migration 310 for it, but 310 became the seller exclusion guard, so the row takes its own migration.
    - A seller is checkout-verified in a market while its proof state there has at least one good order and is not `blocked`. `proven` still needs 3 good orders, and the trial limits are unchanged.
    - It is per market: an order shipped in the US verifies the US only.
-   - Only the rail worker's terminal states write it, as ADR-029 says. A purchase closed by hand does not count (question 1 below).
+   - **A purchase closed by hand** (owner, 2026-12-14) counts toward checkout-verified, and never toward `proven`.
+     - It counts only when an operator closes it through an admin route, with a typed reason and an audit row, and the record shows the merchant's order number and a charged total equal to the approved total.
+     - A hand close usually follows a hold, which is a sign something went wrong. So `proven`, which lifts the trial limits, is earned only through the rail worker's terminal states, as ADR-029 says.
 
 2. **It says the checkout works, not that the seller may sell a brand.**
    - It is not one of S2's tiers, and a completed order is never evidence under S3: a store whose checkout works can still sell an item that is not genuine.
@@ -43,7 +45,10 @@ The items below carry that out.
    - Both jobs pace per host and per run. The crawl network once drew an IP-wide 429 at about 37 domains in a minute, so the limits are set from that when built, and changing them needs no amendment.
 
 5. **The catalogue comes in after the first good order.**
-   - **Order:** first the product that was bought, with its variants. Then the rest of the seller's catalogue, in pages, from the seller's own door (UCP search or lookup) or its own storefront, paced as item 4 says.
+   - **Order and size** (owner, 2026-12-14). Everything is read from the seller's own door (UCP search or lookup) or its own storefront, paced as item 4 says.
+     - **First pass:** the product that was bought, with its variants. Then the products of brands the seller is admitted for in that market, up to 1,000 products in all. Brands that cannot be served are not read first.
+     - **Later runs:** the rest of the catalogue, a fixed number of pages per store per run, up to 20,000 products per seller in all.
+     - The three numbers are starting values, set when built, and changing them needs no amendment.
    - **Each stored row records** the source that first found the seller and the purchase that verified it.
    - **Nothing is copied from the source's own answer:** no platform catalog text, and no search-grounded text or link (S3; Amendment 4, item 6).
    - **Storing is not showing** (Amendment 4, item 1). The catalogue is stored first in its own ingest tables.
@@ -54,6 +59,7 @@ The items below carry that out.
      - The call is the seller's UCP door; where the door gives no answer, the storefront's own product page, read in the same request.
      - A price or stock shown to a buyer as buyable, the approval page, and every purchase each rest on that call (ADR-029 Amendment 3, items 2 and 3).
      - When neither answers, the item is not offered as buyable and the purchase is refused. No stored proof stands in, whatever its age: the 7-day stored variant proof that decides today when the door is silent (`services/a2a_door_live_proof.py`) is retired.
+     - **A list of many products** (owner, 2026-12-14), such as search results, makes the real-time call for the items it shows, up to the first 10 (a starting value), within the per-store limits. An item whose call fails is shown with no price and no way to buy it.
      - A stored price or stock may rank and match items, and may be refreshed from what a real-time call returned.
    - **When checkout-verified ends,** the ingest stops for that seller and market. Rows already written stay under admission's rules, and are no longer bought inside the agent.
 
@@ -68,14 +74,9 @@ The items below carry that out.
    - `CHECKOUT_VERIFIED_RECORD` (off, on): writes item 1, and item 4's list entry.
    - `CHECKOUT_VERIFIED_INGEST` (off, report, on): `report` reads and counts the catalogue and stores nothing; `on` stores it as item 5 says.
 
-9. **Questions for the owner.**
-   1. **A purchase closed by hand.** Whether a close by an operator counts as a good order when it records the merchant's order number and a charged total equal to the approved total.
-   2. **The first ingest's size per seller.** Proposed: at most 5,000 products in the first pass, then the rest on later runs.
-   3. **Lists of many products.** Whether a search list calls each store for every item it shows, or shows no price until an item is opened.
-
-10. **Text this amendment overrides:**
+9. **Text this amendment overrides:**
     - Amendment 5 item 4's "Seeds, offers and catalog products still wait for `enforce_new`", for a checkout-verified seller's rows of brands it is admitted for in that market (item 5);
-    - ADR-029 Amendment 3 item 6's "(migration 310)" (item 1);
+    - ADR-029 Amendment 3 item 6's "(migration 310)", and its "Only the rail worker's terminal states write it" for checkout-verified only (item 1);
     - the hand-kept file as the cart-link job's only input (item 4);
     - the stored variant proof as the decider when the door is silent at purchase (item 5).
 
