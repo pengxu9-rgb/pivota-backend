@@ -502,6 +502,7 @@ _NAMES_SOMETHING_ELSE = {
     ("agent_issued_cards", "card_id"): "its own key", ("refund_records", "refund_id"): "its own key",
     ("service_bookings", "booking_id"): "its own key", ("orders", "payment_intent_id"): "its own column",
     ("a2a_rail_buyer_refs", "member_id"): "its own key",
+    ("shop_pay_rail_stops", "purchase_id"): "a Shop Pay purchase (sp_), linked to shop_pay_purchases in _LINKS",
 }
 #: Names that look like a link and are not one: `session_id` is a browser or chat session, `buyer_ref` a person (the
 #: one place a buyer_ref is followed, the rail's enrollment lookup, is written out in _LINKS), and transaction,
@@ -1326,6 +1327,7 @@ _BELONGING = [
     ("agent_purchases", {"rail": "shop_pay", "executor": "ucp_complete", "rail_purchase_id": "p1"},
      "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
     ("agent_purchase_events", {"status": "pending", "purchase_id": "p1"}, "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
+    ("shop_pay_rail_stops", {"stop_id": "s1", "purchase_id": "p1"}, "shop_pay_purchases", {"id": "p1", **_SP_HELD}),
     ("buyer_identity_links", {"agent_id": "a1", "agent_user_ref_hash": "h1"},
      "shop_pay_purchases", {"agent_id": "a1", "agent_user_ref_hash": "h1", **_SP_HELD}),
     ("agent_purchase_events", {"status": "pending", "purchase_id": "p1"},

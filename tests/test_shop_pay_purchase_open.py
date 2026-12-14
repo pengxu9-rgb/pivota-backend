@@ -57,7 +57,7 @@ ADDRESS = {"firstName": "Test", "lastName": "Buyer", "phone": "+15550100", "addr
 FACTS = {"shop_domain": SHOP, "our_price_minor": 2820, "currency": "USD", "market_country": "US",
          "product_name": "Lip Gloss", "product_key": "pk_1", "variant_title": "01 Rose"}
 
-_TABLES = ("agent_purchases", "shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "reap_agentic_purchase_keys",
+_TABLES = ("agent_purchases", "shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "shop_pay_rail_stops", "reap_agentic_purchase_keys",
            "a2a_rail_purchases", "a2a_rail_worker_heartbeat", "a2a_rail_contact_purge_heartbeat")
 
 

@@ -104,6 +104,9 @@ def test_values_are_scalars_without_control_characters_and_bounded():
 def test_every_event_has_exactly_the_metric_meant_for_it(defs):
     expected = {
         "freshness_directory_past_limit": ["freshness_directory_past_limit"],
+        "shop_pay_completing_held_long": ["shop_pay_completing_held_long"],
+        "shop_pay_completed_amount_mismatch": ["shop_pay_completed_amount_mismatch"],
+        "shop_pay_complete_stopped": ["shop_pay_complete_stopped"],
     }
     for event, metrics in expected.items():
         assert _hits(defs, "[ts] ERROR - " + money_alerts.render(event, x=1)) == metrics, event
@@ -122,13 +125,16 @@ def test_every_event_has_exactly_the_metric_meant_for_it(defs):
     assert set(expected) == set(money_alerts.EVENTS)
 
 
-def test_the_file_holds_only_the_directory_freshness_and_contact_purge_definitions(defs):
+def test_the_file_holds_only_the_directory_freshness_contact_purge_and_shop_pay_definitions(defs):
     assert sorted(m["name"] for m in defs["log_metrics"]) == [
         "a2a_rail_contact_purge_heartbeat",
         "freshness_directory_check_heartbeat", "freshness_directory_check_unavailable",
-        "freshness_directory_missing", "freshness_directory_past_limit"]
+        "freshness_directory_missing", "freshness_directory_past_limit",
+        "shop_pay_complete_stopped", "shop_pay_completed_amount_mismatch", "shop_pay_completing_held_long"]
     assert sorted(p["displayName"] for p in defs["alert_policies"]) == [
         "prod: A2A contact purge went silent",
+        "prod: Shop Pay complete held too long", "prod: Shop Pay completed amount differs from the tap",
+        "prod: Shop Pay completes stopped",
         "prod: directory freshness check cannot read its population", "prod: directory freshness check went silent",
         "prod: directory merchant fact past its limit"]
 

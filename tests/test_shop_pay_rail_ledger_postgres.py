@@ -27,7 +27,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 _UP = _ROOT / "db/migrations/316_shop_pay_rail_ledger.sql.disabled"
 _DOWN = _ROOT / "db/migrations/down/316_shop_pay_rail_ledger_down.sql"
 _SAFE_DB_MARKERS = ("_test", "dialect_check")
-_DROP = "DROP TABLE IF EXISTS public.shop_pay_purchases, public.shop_pay_rail_worker_heartbeat, public.agent_purchases"
+_DROP = ("DROP TABLE IF EXISTS public.shop_pay_purchases, public.shop_pay_rail_worker_heartbeat, public.agent_purchases, "
+         "public.shop_pay_rail_stops")
+#: 323, the rail's stop rows: applied after 316 as their kits are (the begin's statement reads it).
+_UP_323 = _ROOT / "db/migrations/323_shop_pay_rail_stops.sql.disabled"
 _DROP_GUARD = "DROP FUNCTION IF EXISTS public.shop_pay_purchases_guard()"
 _RUNNER = _ROOT / "scripts/ops/apply_parted_migration.py"
 #: What the staging scrub runs first in its transaction (scripts/ops/reap_staging_preflight._SHOP_PAY_SCRUB_SETTING).
@@ -94,6 +97,9 @@ def _run_down():
 async def _apply_316(db):
     code, lines = _run_kit()
     assert code == 0, lines
+    url = DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    out = []
+    assert _runner().run([str(_UP_323), "--apply"], url=url, out=out.append) == 0, out
 
 
 @pytest.fixture(autouse=True)

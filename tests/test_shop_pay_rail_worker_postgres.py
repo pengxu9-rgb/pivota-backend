@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import asyncio
 import httpx
 import pytest
 
@@ -36,7 +37,7 @@ def _env(monkeypatch):
     monkeypatch.setenv(router.SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
     monkeypatch.delenv(router.SHOP_PAY_RAIL_MARKETS_ENV, raising=False)
     monkeypatch.delenv(router.SHOP_PAY_RAIL_MERCHANTS_ENV, raising=False)
-    monkeypatch.setattr(store, "resolves_only_public", lambda host: True)
+    monkeypatch.setattr(store, "_resolve_public", lambda host: asyncio.sleep(0, result=["192.0.2.10"]))
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def fake(monkeypatch):
     shop = FakeStore()
     real = httpx.AsyncClient
     monkeypatch.setattr(store, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **kw)))
+        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **{k: v for k, v in kw.items() if not (k == "transport" and type(v).__name__ == "_PinnedTransport")})))
     return shop
 
 
