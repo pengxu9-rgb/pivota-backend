@@ -19,7 +19,7 @@ calling the Reap route directly). It takes the Reap route's create body plus an 
      services/payment_orchestration/agent_run_condition.py);
   3. Reap: hands the request to the Reap route unchanged (its gates, its body). A2A: opens the
      purchase here, through the same checked pieces the Reap cart-link lane uses (consent, the
-     merchant's disabled row, the Tier B verdict, OUR catalog price, the attribution cart link), plus
+     merchant's disabled row, the Tier B verdict, a checked price, the attribution cart link), plus
      the A2A rail's own amount cap. It makes NO rail call: the A2A worker does that later.
 An explicit `payment_preference.rail` the router cannot honour is the same 404 as a dark rail: it is
 never sent to the other rail, and the reason is logged, not returned.
@@ -1030,6 +1030,25 @@ async def _open_a2a_purchase(
     )
 
 
+def _a2a_selection_money(
+    *, req: CreatePurchaseRequest, facts: Mapping[str, Any], variant_id: str,
+) -> tuple[int, str]:
+    """Resolve the unit amount after catalog checks and before any click or purchase write."""
+    unit_minor, currency = facts["our_price_minor"], facts["currency"]
+    # Only the authenticated mirror loader can supply this proof. Seller and SKU checks
+    # used the original catalog price. The buyer's money below is always a constraint.
+    quote = facts.get("door_quote")
+    if quote is not None:
+        if quote.variant_id != variant_id or quote.currency != currency:
+            raise reap_svc.PurchaseRefused("row_variant_unverified")
+        unit_minor = quote.quoted_unit_minor()
+    if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
+        raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")
+    if not rail_router.amount_ok(unit_minor * int(req.quantity), currency):
+        raise reap_svc.PurchaseRefused("amount_over_limit", "the total is not an amount this rail can take")
+    return unit_minor, currency
+
+
 async def _commit_a2a_selection(
     *, req: CreatePurchaseRequest, agent_id: str, owner: str, merchant_host: str, merchant_domain: str,
     market_country: str, choice: rail_router.RailChoice, consent_version: str, stored_email: Optional[str],
@@ -1043,11 +1062,8 @@ async def _commit_a2a_selection(
     False for a live connected-Shopify read. It picks the cart builder and the click's platform."""
     if live is not None:
         live.require_fresh()
-    unit_minor, currency = facts["our_price_minor"], facts["currency"]
-    if type(unit_minor) is not int or unit_minor != req.expected_unit_price_minor or currency != req.expected_currency:
-        raise reap_svc.PurchaseRefused("price_changed", "the selected offer money changed")
-    if not rail_router.amount_ok(unit_minor * int(req.quantity), currency):
-        raise reap_svc.PurchaseRefused("amount_over_limit", "the total is not an amount this rail can take")
+    unit_minor, currency = _a2a_selection_money(req=req, facts=facts, variant_id=variant_id)
+    quote = facts.get("door_quote")
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()
@@ -1068,6 +1084,8 @@ async def _commit_a2a_selection(
         destination_url=cart_url, dest_domain=merchant_host,
         context={"seller_ref": seller_ref, "seed_kind": seed_kind, "item_source": "cart_link",
                  "product_key": product_key, "variant_key": variant_key, "rail": "a2a",
+                 **({"price_source": "door_live", "catalog_unit_minor": facts["our_price_minor"],
+                     "quoted_unit_minor": unit_minor, "quoted_at": quote.read_at.isoformat()} if quote else {}),
                  **({"platform": "woocommerce"} if woo else {})},
     ))
 

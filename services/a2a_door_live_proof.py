@@ -23,8 +23,9 @@ THE RULE, when on and a `door_read` is present (the gateway sends one only when 
     seed with no readable product page: REFUSED, `row_variant_unverified`. A store answers any variant number it
     has, whichever product it belongs to; availability alone is not this product.
   * `found` in a currency other than the market's: REFUSED, `row_currency_mismatch`.
-  * otherwise PROVEN: the variant is bought as itself, at OUR stored offer price, which must EQUAL the store's
-    price (checked by the caller after pricing: else `row_price_stale`; never repriced).
+  * otherwise PROVEN. A differing price normally refuses with `row_price_stale`. With the separate
+    A2A_DOOR_LIVE_QUOTE_ENABLED switch, the verified store price may replace a stale variant offer for this
+    create only. The buyer's expected money must still match exactly and the total must pass the rail cap.
   * NO `door_read` (the store said nothing: no door, a 429, a timeout...): this module is not asked, and the stored
     7-day proof decides, as before.
 
@@ -59,6 +60,10 @@ from utils import gateway_oidc_auth
 logger = logging.getLogger(__name__)
 
 A2A_DOOR_LIVE_PROOF_ENABLED_ENV = "A2A_DOOR_LIVE_PROOF_ENABLED"
+A2A_DOOR_LIVE_QUOTE_ENABLED_ENV = "A2A_DOOR_LIVE_QUOTE_ENABLED"
+# Shorter than identity proof. Recheck immediately before the money and amount gates.
+QUOTE_MAX_AGE_S = 60
+QUOTE_FUTURE_SKEW_S = 5
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: The proof scope a door read proves (beside shopify_variant_identity's sole / named).
@@ -81,6 +86,11 @@ _JS_HANDLE = re.compile(r"/products/([^/]+)\.js$")
 def enabled() -> bool:
     """Is the door_live proof on? Read now; default OFF."""
     return (os.getenv(A2A_DOOR_LIVE_PROOF_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def quote_enabled() -> bool:
+    """A quote requires both the authenticated proof channel and explicit price authority."""
+    return enabled() and (os.getenv(A2A_DOOR_LIVE_QUOTE_ENABLED_ENV) or "").strip().lower() in _TRUTHY
 
 
 #: The header carrying the gateway's own identity token (NOT `Authorization`: there the agent's API key may ride).
@@ -120,6 +130,14 @@ class DoorLiveProof(NamedTuple):
     #: The store's own price for the variant, in minor units of `currency` (the market's).
     price_minor: int
     currency: str
+    read_at: datetime
+
+    def quoted_unit_minor(self, *, now: Optional[datetime] = None) -> int:
+        current = now or datetime.now(timezone.utc)
+        age = current - self.read_at
+        if not -timedelta(seconds=QUOTE_FUTURE_SKEW_S) <= age <= timedelta(seconds=QUOTE_MAX_AGE_S):
+            raise svc.PurchaseRefused("row_price_stale", "store quote outside its price window")
+        return self.price_minor
 
 
 def normalize_handle(raw: Any) -> Optional[str]:
@@ -169,16 +187,18 @@ def _refuse(reason: str) -> svc.PurchaseRefused:
     return svc.PurchaseRefused("row_variant_unverified", f"door read: {reason}")
 
 
-def _read_at(raw: Any, now: datetime) -> bool:
+def _read_at(raw: Any, now: datetime) -> Optional[datetime]:
     if not isinstance(raw, str) or not _ISO_UTC.match(raw):
-        return False
+        return None
     try:
         at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
-        return False
+        return None
     if at.tzinfo is None:
-        return False
-    return now - timedelta(seconds=DOOR_READ_MAX_AGE_S) <= at <= now + timedelta(seconds=DOOR_READ_FUTURE_SKEW_S)
+        return None
+    if now - timedelta(seconds=DOOR_READ_MAX_AGE_S) <= at <= now + timedelta(seconds=DOOR_READ_FUTURE_SKEW_S):
+        return at
+    return None
 
 
 def prove(
@@ -206,7 +226,8 @@ def prove(
     if (not isinstance(read_variant, str) or not _VARIANT.match(read_variant)
             or not variant_id or read_variant != str(variant_id)):
         raise _refuse("another variant")
-    if not _read_at(door_read.get("read_at"), current):
+    read_at = _read_at(door_read.get("read_at"), current)
+    if read_at is None:
         raise _refuse("not fresh")
     outcome = door_read.get("outcome")
     if outcome == "not_found":
@@ -229,4 +250,4 @@ def prove(
         raise _refuse("no price")
     if currency != str(market_currency or "").upper():
         raise svc.PurchaseRefused("row_currency_mismatch", "door read: the store prices in another currency")
-    return DoorLiveProof(read_variant, price, currency)
+    return DoorLiveProof(read_variant, price, currency, read_at)
