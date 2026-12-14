@@ -105,14 +105,16 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: SHA-256 of the provider's production and test host names (lower case). The API key is only ever
 #: sent to a host whose digest is here. Digests, not names: the provider is configured, not named.
+SANDBOX_HOST_SHA256 = "bcf3f60bf2bb69a3cc84a31d9b8ab40d35dc639deb33c2140479e93aeb636607"
 ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     "c91cff4b3b7cf1ed9344a5334df60dc9751db61743bd7a41d082c35345097d7b",
-    "a88fafbb95893904e7dcc07c3937e4119093120255ea2ca530ac27b11e865b97",
+    SANDBOX_HOST_SHA256,
 })
-#: The currencies a token may be requested in. The rail's `token-setup` takes `amount_cents` and no
-#: currency, so the amount is minor units of whatever currency the rail assumes; only USD has been
-#: measured. The router refuses other currencies at create (`currency_unsupported`), and the worker's
-#: token step refuses them again.
+#: The currency measured on the rail: USD. The rail's `token-setup` takes `amount_cents` and no currency,
+#: so the amount is minor units of whatever currency the rail assumes. The create route, the router and the
+#: worker's token and ceiling steps take the currencies of the markets switched on instead
+#: (a2a_markets.enabled_currencies: this set by default); each market is switched on only after a sandbox
+#: token in its currency echoes the cap. This set stays the VIC order step's (vic_order.ORDER_CURRENCIES).
 TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
@@ -312,6 +314,14 @@ def validate_base_url(raw: str) -> str:
     if _host_digest(parsed.hostname or "") not in ALLOWED_HOST_SHA256:
         raise A2ARailConfigError(f"{A2A_RAIL_BASE_URL_ENV} host is not an allowed rail host")
     return f"https://{parsed.hostname.lower()}"
+
+
+def validate_sandbox_base_url(raw: str) -> str:
+    """Require the test origin even if the production host is a valid rail endpoint."""
+    origin = validate_base_url(raw)
+    if _host_digest(urlparse(origin).hostname or "") != SANDBOX_HOST_SHA256:
+        raise A2ARailConfigError("Expected the sandbox rail host")
+    return origin
 
 
 @dataclass(frozen=True)
@@ -706,11 +716,14 @@ def parse_response(body: Any, *, card_code: Callable[[Any], bool] = has_card_cod
 
 #: The card brands the checkout skill takes (`card.brand`).
 CHECKOUT_CARD_BRANDS: FrozenSet[str] = frozenset({"visa", "mastercard"})
-#: The shipping fields the checkout skill takes (measured 2026-11-17). `state` is required for the US.
+#: The shipping fields the checkout skill takes (measured 2026-11-17). This is the REQUEST's field list, not an
+#: address rule: which fields an address needs is the merchant platform's checkout's, which the skill fills.
+#: `state` and `zip_code` are sent when the buyer gave a region / postcode and are never required: the provider does
+#: not ask for them; a store platform may.
 CHECKOUT_SHIPPING_REQUIRED: Tuple[str, ...] = (
-    "email", "first_name", "last_name", "phone", "country", "address1", "city", "zip_code",
+    "email", "first_name", "last_name", "phone", "country", "address1", "city",
 )
-CHECKOUT_SHIPPING_OPTIONAL: Tuple[str, ...] = ("address2", "state")
+CHECKOUT_SHIPPING_OPTIONAL: Tuple[str, ...] = ("address2", "state", "zip_code")
 _CHECKOUT_SHIPPING_MAX = 256
 _TOKEN_NUMBER_RE = re.compile(r"^[0-9]{13,19}\Z")
 _TOKEN_EXPIRY_RE = re.compile(r"^(0[1-9]|1[0-2])([0-9]{2})\Z")
@@ -783,7 +796,7 @@ def _clean_field(value: Any) -> Optional[str]:
 
 def checkout_shipping(value: Any) -> Optional[Dict[str, str]]:
     """The checkout skill's `shipping`, validated, or None. Only the skill's own keys; every required
-    one present; `state` for the US; no value that carries a card number (an address is never a way
+    one present (`state` and `zip_code` are not); no value that carries a card number (an address is never a way
     to send card data). Never raises, never logs (the values are the buyer's PII)."""
     if not isinstance(value, Mapping):
         return None
@@ -799,8 +812,6 @@ def checkout_shipping(value: Any) -> Optional[Dict[str, str]]:
             return None
         out[key] = text
     if any(key not in out for key in CHECKOUT_SHIPPING_REQUIRED) or not _COUNTRY_RE.match(out["country"]):
-        return None
-    if out["country"] == "US" and "state" not in out:
         return None
     return out
 
@@ -818,6 +829,9 @@ class CheckoutSetup:
     #: The approval ceiling (minor units): the setup answer's PROSE is read against it here, in the
     #: transport, so no text leaves this module (`text_amounts_refused`). None: any text part refuses.
     ceiling_minor: Optional[int] = None
+    #: The purchase's currency. Outside USD no prose amount can be verified (none is measured): any amount-shaped
+    #: text part refuses (checkout_amounts.text_amount_shaped). None (not given) is read as "not USD": refused too.
+    currency: Optional[str] = None
 
 
 def _setup_problem(setup: Any) -> Optional[str]:
@@ -991,10 +1005,11 @@ def _scrub_prose(text: str, contains: Tuple[str, ...], exact: FrozenSet[str]) ->
     return text
 
 
-def _text_parts_refused(body: Any, network_token: Any, ceiling: Optional[int]) -> bool:
+def _text_parts_refused(body: Any, network_token: Any, ceiling: Optional[int], currency: Optional[str]) -> bool:
     """Whether any text part of the agent's answer shows an amount the ceiling cannot be verified against
     (checkout_amounts.text_refused). The token's own values are removed from the text first. No ceiling:
-    any text part refuses. Never raises; the text is not kept."""
+    any text part refuses. A purchase in another currency than USD: any amount-shaped text part refuses, in
+    whatever currency (checkout_amounts.text_amount_shaped). Never raises; the text is not kept."""
     try:
         task = body.get("result") if isinstance(body, dict) else None
         texts = [str(p.get("text") or "") for p in _latest_agent_parts(task) if p.get("kind") == "text"] if isinstance(
@@ -1004,8 +1019,14 @@ def _text_parts_refused(body: Any, network_token: Any, ceiling: Optional[int]) -
         if ceiling is None:
             return True
         contains, exact = _scrub_needles(network_token) if isinstance(network_token, Mapping) else ((), frozenset())
+        if str(currency or "").upper() != "USD" and sum(len(t) for t in texts) > checkout_amounts.TEXT_SCAN_MAX_TOTAL_CHARS:
+            return True  # bounded scan (fails closed): this much prose outside USD is refused unread
         for text in texts:
             text = _scrub_prose(text, contains, exact)
+            if str(currency or "").upper() != "USD":
+                if checkout_amounts.text_amount_shaped(text):
+                    return True
+                continue
             if checkout_amounts.text_refused(text, ceiling):
                 return True
         return False
@@ -1256,12 +1277,13 @@ class A2ARailClient:
             }
             known = network_token
             ceiling = setup.ceiling_minor
+            currency = setup.currency
 
             def _read_setup_answer(result: A2AResult, body: Any) -> None:
                 _scrub_values(result, known)
                 # The answer's prose: read for amounts HERE, with the token's own values removed first, and
                 # only a yes/no kept. Prose never leaves this module (rule 1).
-                result.text_amounts_refused = _text_parts_refused(body, known, ceiling)
+                result.text_amounts_refused = _text_parts_refused(body, known, ceiling, currency)
 
             relay.checkout, _ = await self._send(
                 member_id=member_id, context_id=checkout_context_id, component="checkout.setup",
@@ -1379,7 +1401,10 @@ class A2ARailClient:
     def _done(self, result: A2AResult, component: str, action: str, started: float) -> A2AResult:
         result.may_write = (component, action) not in READ_ONLY_ACTIONS
         result.elapsed_s = round(self._clock() - started, 3)
-        logger.info(
+        # WARNING, not INFO: prod drops module-logger INFO (no handler below the root's WARNING), and this line is the
+        # only per-call record of a rail call (no body is ever logged, rule 5). The 12-08 prod test order failed with
+        # no such line to hand the provider. It carries names, a status and a time only.
+        logger.warning(
             "a2a_rail: action=%s#%s kind=%s cards=%s http_status=%s stripped=%s elapsed_s=%s",
             component, action, result.kind, ",".join(c.component for c in result.cards[:8]),
             result.http_status, result.credential_fields_stripped, result.elapsed_s,

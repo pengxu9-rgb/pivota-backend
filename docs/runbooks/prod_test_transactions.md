@@ -113,7 +113,7 @@ Each also gets one re-read. SG, DE, no market (on `/mcp`) and USA are refused be
 2. **Gateway check.** The gateway must serve one revision at 100%. Each case's required flags must match the live plain values. The path-4 cases need the serving revision's **image digest** in `REVIEWED_GATEWAY_DIGESTS`: it is read from `revisions describe` `status.imageDigest`, not from the `PIVOTA_COMMIT_SHA` env, which a `deploy --image` can leave stale. Today that set holds `080d7297f` → `sha256:67a5940f…` and `7d650dce8` → `sha256:908df3e4…`. A later gateway image is added by a reviewed PR.
 3. **Lock.** `gs://pivota-prod-ops-locks/prod-test-transactions.lock`, create-only.
 4. **Run:**
-   1. `oneoff_gate.py` must print `GATE_OPEN`. The job accepts a gate reading up to 300 s old.
+   1. `oneoff_gate.py` must print `GATE_OPEN`. The job accepts a gate reading up to 300 s old. The gate has no clock window and no look-ahead: it closes while a database job runs or pivota-pg is busy, and promises nothing about a job that starts after it opens.
    2. **Arm.** These are mounted, each by numbered version:
       - the key;
       - the targets;
@@ -198,7 +198,7 @@ Each also gets one re-read. SG, DE, no market (on `/mcp`) and USA are refused be
 Every run needs:
 - the owner's go in the session that launches it (`_GO_REFERENCE`);
 - numbered `_KEY_VERSION` and `_TARGETS_VERSION` (never `latest`), plus `_USER_KEY_VERSION` for checkout cases;
-- the gate open, outside 05:15–06:15Z and 10:30–11:20Z.
+- the gate open: no database job running and pivota-pg quiet. There is no fixed clock window.
 
 ## Known limits (review v5, accepted)
 

@@ -18,10 +18,11 @@ def test_shopify_pixel_token_is_store_bound_and_separate_from_web_token():
         verify_web_collector_token,
     )
 
+    # Issued now: the verify below reads the real clock, so a fixed issue date expires (default TTL 90 days).
     issued = issue_shopify_pixel_token(
         merchant_id="merch_1",
         store_id="store_shopify",
-        now=datetime(2026, 8, 31, tzinfo=timezone.utc),
+        now=datetime.now(timezone.utc),
     )
     claims = verify_shopify_pixel_token(issued["token"])
     assert claims["merchant_id"] == "merch_1"

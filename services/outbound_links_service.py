@@ -507,6 +507,80 @@ def build_shopify_cart_permalink(
     return url
 
 
+# WooCommerce checkout link (WooCommerce >= 10.0, woocommerce/woocommerce#58140):
+#   https://<store>/checkout-link/?products=<id>:<qty>&...
+# The store empties the visitor's cart, adds the product, and redirects to its checkout page,
+# passing every other query parameter through (CheckoutLink.php: "Preserve the query string--pass
+# it to the checkout page", minus products/coupon/checkout-link/session). So the utm_* below land
+# on /checkout, where WooCommerce core Order Attribution (8.5+) records them on the order as
+# `_wc_order_attribution_utm_*` meta: `utm_content` carries OUR click id, the order-side join that
+# services/woocommerce_conversion_poller.extract_click_id_from_wc_order already reads.
+WOO_CHECKOUT_LINK_PATH = "/checkout-link/"
+WOO_CHECKOUT_LINK_UTM_SOURCE = "pivota"
+WOO_CHECKOUT_LINK_UTM_MEDIUM = "agent"
+WOO_CHECKOUT_LINK_MAX_QUANTITY = 99
+# A WooCommerce post id: a positive integer, ASCII digits only (str.isdigit would accept "١٢").
+_WOO_PRODUCT_ID = re.compile(r"[1-9][0-9]{0,19}")
+# The shape new_click_id() mints. It must match the poller's _CLICK_ID_RE, or an order this link
+# produced could never be joined back to its click (pinned by a test against the real poller).
+_WOO_CLICK_ID = re.compile(r"clk_[A-Za-z0-9_-]{6,64}")
+# A DNS name with a letter TLD: no IP literal, no `localhost`, nothing `normalize_shop_host` could
+# have cut down from a URL with userinfo or a path into a different host.
+_WOO_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+def build_woo_checkout_link(
+    *,
+    shop_domain: Optional[str],
+    product_id: Optional[str],
+    click_id: Optional[str],
+    quantity: int = 1,
+) -> Optional[str]:
+    """A WooCommerce checkout link for one product, carrying our click id; None when one cannot
+    be built.
+
+    `product_id` is the id WooCommerce adds to the cart: a simple product's id, or the concrete
+    VARIATION id of a variable product. A variable parent, or a variation with an "Any" attribute,
+    does not reach checkout (since 11.3 the store redirects to the product page to choose options),
+    so the caller must pass a variation it has proven; this function cannot tell the two apart.
+
+    Refused (None), never repaired: a shop domain that is not a bare DNS name (a scheme, path,
+    port, userinfo, IP literal or `localhost` is refused, not stripped); a product id that is not a positive ASCII integer; a
+    quantity that is not an int in 1..99 (bool refused; the same range the A2A ledger stores); a
+    click id that is not our minted ``clk_...`` shape, because without it the order cannot be
+    attributed. Unlike the Shopify permalink, a bad quantity is not clamped to 1: a purchase link
+    must buy what was asked or nothing.
+
+    Limits the caller owns: the link assumes WordPress pretty permalinks and WooCommerce at the
+    host root (a subdirectory install serves `/checkout-link/` under its own path); a store below
+    WooCommerce 10.0 has no checkout-link route. Prove both before handing the link to a buyer.
+    The link carries no buyer data.
+    """
+    raw_host = shop_domain.strip().lower() if isinstance(shop_domain, str) else ""
+    host = normalize_shop_host(raw_host)
+    # The bare host only: a scheme, path, port or userinfo is refused, not stripped, because a
+    # path may be a subdirectory install whose checkout-link lives under it.
+    if not host or host != raw_host.rstrip(".") or not _WOO_HOST.fullmatch(host):
+        return None
+    pid = product_id.strip() if isinstance(product_id, str) else ""
+    if not _WOO_PRODUCT_ID.fullmatch(pid):
+        return None
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        return None
+    if not 1 <= quantity <= WOO_CHECKOUT_LINK_MAX_QUANTITY:
+        return None
+    cid = click_id.strip() if isinstance(click_id, str) else ""
+    if not _WOO_CLICK_ID.fullmatch(cid):
+        return None
+    query = (
+        f"products={pid}:{quantity}"
+        f"&utm_source={WOO_CHECKOUT_LINK_UTM_SOURCE}"
+        f"&utm_medium={WOO_CHECKOUT_LINK_UTM_MEDIUM}"
+        f"&utm_content={cid}"
+    )
+    return f"https://{host}{WOO_CHECKOUT_LINK_PATH}?{query}"
+
+
 # Query values a redacted cart/checkout URL may keep. Everything else is replaced: a hop in
 # Shopify's redirect chain carries more than `checkout[...]` — the shop.app hop's
 # `shop_pay_token` is a JWT whose payload embeds the whole landing URL, email and address
@@ -587,6 +661,7 @@ def url_hash(url: str) -> str:
 
 def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 3600) -> str:
     now = _now_ts()
+    payload = _with_seller_ctx(payload)
     body = {
         "v": 0,
         "t": "redirect",
@@ -599,6 +674,23 @@ def make_redirect_token(payload: Dict[str, Any], ttl_seconds: int = 7 * 24 * 360
     sig = hmac.new(_signing_secret().encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
     return f"{payload_b64}.{sig_b64}"
+
+
+def _with_seller_ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """ADR-033 P4: a NEW link carries its seller, so `/r` can find it even when the destination is an affiliate
+    tracking host. A ctx that names no seller domain gets the destination's registrable domain (never an
+    affiliate host's); the merchant id and the brand ride in the ctx where the minter knows them (`merchant_id`,
+    `seller_brand`). The payload is returned untouched with SELLER_EXCLUSION and SELLER_LINK_FIELDS both off.
+    Old tokens keep working: `/r` falls back to the merchant id, seller_ref and the destination host."""
+    from services.seller_admission.exclusion_check import TOKEN_SELLER_DOMAIN_KEY, token_seller_ctx
+
+    ctx = payload.get("ctx")
+    if not isinstance(ctx, dict) or ctx.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    extra = token_seller_ctx(destination_url=str(payload.get("dest") or "") or None)
+    if not extra.get(TOKEN_SELLER_DOMAIN_KEY):
+        return payload
+    return {**payload, "ctx": {**ctx, TOKEN_SELLER_DOMAIN_KEY: extra[TOKEN_SELLER_DOMAIN_KEY]}}
 
 
 def parse_redirect_token_verified(token: str) -> tuple[Dict[str, Any], bool]:
@@ -926,6 +1018,17 @@ async def resolve_outbound_link(input: Dict[str, Any], request_base_url: str) ->
         raise ValueError(ALLOWLIST_MARKET_UNKNOWN_REASON)
     if not await _is_domain_allowed(market=market, destination_url=dest_with_tracking):
         raise ValueError("DOMAIN_NOT_ALLOWED")
+
+    # ADR-033 P4 (S6 "the rule-based outbound link resolver"): no link for an excluded seller (POST /api/links/resolve
+    # answers matched:false with this reason). Nothing is read with SELLER_EXCLUSION off; unreadable serves (counted).
+    from services.seller_admission import exclusion_check as _sx
+
+    _seller_merchant = str(context.get("merchantId") or context.get("merchant_id") or "").strip() or None
+    if any(await _sx.excluded_flags(
+        [_sx.SellerRef(domain=dest, brand=brand), _sx.SellerRef(merchant_id=_seller_merchant, brand=brand)],
+        surface="outbound_link_rule",
+    )):
+        raise ValueError("SELLER_EXCLUDED")
 
     token_payload = {
         "market": market,

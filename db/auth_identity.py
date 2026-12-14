@@ -16,7 +16,7 @@ from sqlalchemy import Column, DateTime, Index, String, Table, Text, UniqueConst
 from sqlalchemy.sql import func
 
 from db.database import JSONB_TYPE, database, metadata
-from utils.auth import verify_password
+from utils.password_check import bcrypt_check
 
 
 AUTH_MEMBERSHIP_TYPES = {"employee", "merchant", "agent", "customer"}
@@ -265,17 +265,15 @@ async def insert_credential_hash_if_absent(
 
 
 async def verify_identity_password(email: str, plain_password: str) -> Optional[Dict[str, Any]]:
+    """The identity whose password this is, else None. One bcrypt, off the event loop, whatever exists."""
     identity = await get_identity_by_email(email)
-    if not identity or identity.get("status") != AUTH_MEMBERSHIP_ACTIVE:
-        return None
-
+    active = bool(identity) and identity.get("status") == AUTH_MEMBERSHIP_ACTIVE
     credential = await database.fetch_one(
-        auth_credentials.select().where(auth_credentials.c.identity_id == identity["identity_id"])
+        auth_credentials.select().where(
+            auth_credentials.c.identity_id == (identity["identity_id"] if identity else ""))
     )
-    credential_dict = record_to_dict(credential)
-    if not credential_dict:
-        return None
-    if not verify_password(plain_password, str(credential_dict.get("password_hash") or "")):
+    stored = str((record_to_dict(credential) or {}).get("password_hash") or "") if active else ""
+    if not await bcrypt_check(plain_password, stored):
         return None
     return identity
 

@@ -60,6 +60,16 @@ Job registration happens at start-up time. Currently registers:
 - `a2a_rail_purchase_poll` — every A2A_RAIL_POLL_INTERVAL_SECONDS (default 20): advance A2A token
   rail purchases one step each (jobs/a2a_rail_purchase_poll). Dormant unless A2A_RAIL_WORKER_ENABLED
   and the rail client is configured.
+- `shop_pay_rail_purchase_poll` — every SHOP_PAY_RAIL_POLL_INTERVAL_SECONDS (default 20): advance Shop Pay
+  rail purchases one step each (jobs/shop_pay_rail_purchase_poll). Dormant unless SHOP_PAY_RAIL_WORKER_ENABLED
+  and the buyer-token key ring opens; its complete_checkout has its own flag (SHOP_PAY_COMPLETE_ENABLED).
+- `a2a_rail_contact_purge` — cron at :03/:18/:33/:48: delete the buyer's email and address from A2A
+  purchases opened more than 71 h ago (jobs/a2a_rail_contact_purge), whatever the rail's own dials.
+  On by default; A2A_RAIL_CONTACT_PURGE_DISABLED is its kill switch. Each run also spends the request
+  fingerprint of purchase keys (both rails) past 71 h whose purchase is terminal or never opened
+  (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
+- `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
+  minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -145,6 +155,7 @@ _JOB_RUN_DEADLINES = {
     "identity_reconcile_sweep": 7200,
     "gmv_aggregation_daily": 3600,
     "agent_share_accrual_daily": 3600,
+    "cps_commission_accrual_daily": 3600,
     "gmv_invoice_credit_daily": 3600,
     "audit_stability_canary": 1800,
     # 6-hourly catalog sweeps (bounded per run, stalest-first)
@@ -281,6 +292,12 @@ _JOB_RUN_DEADLINES = {
     # 60 s), so a step is <= 180 s and a tick <= ~240 s. A cut tick releases every claim it did not
     # step, and a write cut mid-call stays pending for the next holder to reconcile.
     "a2a_rail_purchase_poll": 300,
+    "shop_pay_rail_purchase_poll": 300,
+    # At most 25 bounded UPDATEs of <= 200 rows each on the A2A ledger, then as many on the purchase
+    # key table (db/purchase_key_retention); no outside call.
+    "a2a_rail_contact_purge": 120,
+    # At most 20 bounded DELETEs of <= 500 rows each on one table; no outside call.
+    "login_otp_purge": 120,
 }
 
 
@@ -417,7 +434,10 @@ def _queue_worker_enabled() -> bool:
     # On a managed host, only production drains the shared queue; the shim's
     # fail-closed "production" therefore keeps the prod worker running, which
     # is the direction this gate has always erred in.
-    if is_deployed() and platform_env() in ("staging", "development", "test"):
+    # The partner sandbox (PIVOTA_ENV=sandbox) is off by default like staging: its worker opts in
+    # with AUDIT_WORKER_ENABLED=true, and config.sandbox_guard then requires a
+    # SCHEDULER_JOB_ALLOWLIST naming only sandbox-safe jobs.
+    if is_deployed() and platform_env() in ("staging", "sandbox", "development", "test"):
         return False
     return True
 
@@ -684,6 +704,56 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=_a2a_interval,
+            coalesce=True,
+        )
+
+        # The Shop Pay rail's purchase worker (ADR-036): one step per claimed purchase. Dormant unless
+        # SHOP_PAY_RAIL_WORKER_ENABLED and the buyer-token key ring opens (both checked inside the job); its one
+        # complete_checkout has its own flag. max_instances=1 + coalesce; the ledger claim is the fence.
+        from jobs.shop_pay_rail_purchase_poll import (
+            job_interval_seconds as _shop_pay_interval_seconds,
+            run_shop_pay_rail_purchase_poll,
+        )
+        _shop_pay_interval = _shop_pay_interval_seconds()
+        _add_job(
+            run_shop_pay_rail_purchase_poll,
+            "interval",
+            seconds=_shop_pay_interval,
+            id="shop_pay_rail_purchase_poll",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=_shop_pay_interval,
+            coalesce=True,
+        )
+
+        # The A2A buyer-contact purge on its OWN clock: the worker's tick purges too, but only while the
+        # rail's dials are on, and the buyer terms promise deletion within 72 h regardless. On by default;
+        # A2A_RAIL_CONTACT_PURGE_DISABLED (checked inside the job) is the kill switch. Cron, not interval: a
+        # redeploy must not push the next run back (jobs/a2a_rail_contact_purge has the arithmetic).
+        from jobs.a2a_rail_contact_purge import run_a2a_rail_contact_purge
+        _add_job(
+            run_a2a_rail_contact_purge,
+            "cron",
+            minute="3,18,33,48",
+            id="a2a_rail_contact_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Email login codes past their use, with their email and IP (jobs/login_otp_purge). On by default;
+        # LOGIN_OTP_PURGE_DISABLED (checked inside the job) is the off switch. Cron, not interval: a
+        # redeploy must not push the next run back.
+        from jobs.login_otp_purge import run_login_otp_purge
+        _add_job(
+            run_login_otp_purge,
+            "cron",
+            minute="7,22,37,52",
+            id="login_otp_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
             coalesce=True,
         )
 
@@ -1098,6 +1168,32 @@ async def start_scheduler() -> None:
             misfire_grace_time=900,
             coalesce=True,
             max_instances=1,
+        )
+
+        # CPS commission accrual, daily at 02:45 UTC (PAUSED): one ledger row per sale sent to a store under a
+        # live direct CPS deal, priced under the terms in force when it sold; pending entries past their return
+        # window approved; test orders and reported refunds reversed (services/cps_commission_accrual, migration
+        # 314). Resuming it is its own go, and it also needs CPS_COMMISSION_ACCRUAL_ENABLED; with 311/314 not
+        # applied it writes nothing (ledger_ready).
+        async def _run_cps_commission_accrual() -> None:
+            from services.cps_commission_accrual import is_enabled as _cps_enabled, run_once as _cps_run
+
+            if not _cps_enabled():
+                return
+            summary = await _cps_run()
+            logger.info("audit_scheduler: cps_commission_accrual_daily -> %s", summary)
+
+        _add_job(
+            _run_cps_commission_accrual,
+            "cron",
+            hour=2,
+            minute=45,
+            id="cps_commission_accrual_daily",
+            replace_existing=True,
+            misfire_grace_time=900,
+            coalesce=True,
+            max_instances=1,
+            next_run_time=None,  # paused: resuming is its own go
         )
 
         # GMV invoice credits, daily at 02:15 UTC: what recent refunds took off days already invoiced,
@@ -1649,6 +1745,7 @@ async def start_scheduler() -> None:
             "+ gmv_aggregation_daily (02:00 UTC, ACTIVE) "
             "+ gmv_invoice_credit_daily (02:15 UTC, pending credits only) "
             "+ agent_share_accrual_daily (02:30 UTC, flag AGENT_SHARE_ACCRUAL_ENABLED) "
+            "+ cps_commission_accrual_daily (02:45 UTC, PAUSED, and flag CPS_COMMISSION_ACCRUAL_ENABLED) "
             "+ invoice_generation_monthly (day 2 03:00 UTC, PAUSED, and flag "
             "INVOICE_GENERATION_MONTHLY_ENABLED resolved now as %s) "
             "+ partner_settlement_monthly (day 3 04:00 UTC, PAUSED, and flag "

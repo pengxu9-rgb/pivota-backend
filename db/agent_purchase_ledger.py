@@ -58,8 +58,8 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 #: The vocabularies. The CHECKs in `_CREATE_TABLE_PG` hold the same strings; a test parses them
 #: back out so the two cannot disagree. The CHECKs are NAMED so the next rail's migration can
 #: `DROP CONSTRAINT ck_agent_purchases_rail` and re-add it (CREATE TABLE IF NOT EXISTS never alters).
-RAILS = ("reap", "a2a")
-EXECUTORS = ("rail_managed",)
+RAILS = ("reap", "a2a", "shop_pay")
+EXECUTORS = ("rail_managed", "ucp_complete")
 
 
 def is_enabled() -> bool:
@@ -80,9 +80,9 @@ def is_enabled() -> bool:
 _CREATE_TABLE_PG = """
 CREATE TABLE IF NOT EXISTS agent_purchases (
     id VARCHAR(64) PRIMARY KEY,
-    rail VARCHAR(16) NOT NULL CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')),
+    rail VARCHAR(16) NOT NULL CONSTRAINT ck_agent_purchases_rail CHECK (rail::text IN ('reap', 'a2a', 'shop_pay')),
     executor VARCHAR(24) NOT NULL
-        CONSTRAINT ck_agent_purchases_executor CHECK (executor IN ('rail_managed')),
+        CONSTRAINT ck_agent_purchases_executor CHECK (executor::text IN ('rail_managed', 'ucp_complete')),
     rail_purchase_id VARCHAR(64) NOT NULL,
     agent_id VARCHAR(128),
     agent_user_ref_hash VARCHAR(64),
@@ -94,6 +94,7 @@ _CREATE_TABLE_SQLITE = (
     _CREATE_TABLE_PG.replace("TIMESTAMPTZ", "TIMESTAMP")
     .replace("JSONB", "TEXT")
     .replace("now()", "CURRENT_TIMESTAMP")
+    .replace("::text IN (", " IN (")  # SQLite has no `::` cast
 )
 
 #: One parent per rail purchase. This is the index every healer's ON CONFLICT names.
@@ -109,8 +110,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_purchases_owner
 """
 
 
-#: Migration 268 widened the rail CHECK. A table built before it keeps the narrow one (CREATE TABLE IF
-#: NOT EXISTS never alters), so the heal re-adds it. On Postgres, on a LIVE table, in two guarded steps
+#: Migrations 268 and 316 widened the rail CHECK (316 the executor CHECK too: the Shop Pay rail, ADR-036). A table
+#: built before them keeps the narrow ones (CREATE TABLE IF NOT EXISTS never alters), so the heal re-adds them. On Postgres, on a LIVE table, in two guarded steps
 #: (schema_guard.guarded_ddl: each runs only while a lock-free catalog read says it is still needed,
 #: under the heal lock_timeout, and a timeout defers it to the next boot):
 #:   1. DROP + ADD ... NOT VALID, in one transaction: ACCESS EXCLUSIVE only for a catalog change, no
@@ -122,12 +123,13 @@ CREATE INDEX IF NOT EXISTS idx_agent_purchases_owner
 #: behind an ACCESS EXCLUSIVE holder, and guarded_ddl sets its lock_timeout inside the IF, after the
 #: guard, so that wait is bounded by the startup DDL deadline rather than by the heal's 500 ms.)
 #: On SQLite, which cannot alter a CHECK, by rebuilding the table (local and test databases only).
-_RAIL_CHECK_PG_DEF = (
-    "CHECK (((rail)::text = ANY ((ARRAY['reap'::character varying, 'a2a'::character varying])::text[])))"
-)
+#: Written `rail::text IN (...)` since 316 (as 311 and 313 write theirs): the one spelling PostgreSQL prints back the
+#: same after a dump and restore, so a restored database matches this text and its boot takes no lock here. (264's
+#: `rail IN (...)` printed back as another text after a restore: every boot of a restored copy re-did the ALTER.)
+_RAIL_CHECK_PG_DEF = "CHECK (((rail)::text = ANY (ARRAY['reap'::text, 'a2a'::text, 'shop_pay'::text])))"
 _WIDEN_RAIL_CHECK_PG = """
     ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail;
-    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID;
+    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail::text IN ('reap', 'a2a', 'shop_pay')) NOT VALID;
 """
 _VALIDATE_RAIL_CHECK_PG = """
     ALTER TABLE agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_rail;
@@ -142,6 +144,24 @@ _RAIL_CHECK_WIDE_ABSENT = (
 _RAIL_CHECK_UNVALIDATED = (
     "EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
     "AND conname = 'ck_agent_purchases_rail' AND NOT convalidated)"
+)
+#: The executor CHECK, the same two guarded steps (migration 316).
+_EXECUTOR_CHECK_PG_DEF = "CHECK (((executor)::text = ANY (ARRAY['rail_managed'::text, 'ucp_complete'::text])))"
+_WIDEN_EXECUTOR_CHECK_PG = """
+    ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_executor;
+    ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_executor CHECK (executor::text IN ('rail_managed', 'ucp_complete')) NOT VALID;
+"""
+_VALIDATE_EXECUTOR_CHECK_PG = """
+    ALTER TABLE agent_purchases VALIDATE CONSTRAINT ck_agent_purchases_executor;
+"""
+_EXECUTOR_CHECK_WIDE_ABSENT = (
+    "NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
+    "AND conname = 'ck_agent_purchases_executor' "
+    "AND replace(pg_get_constraintdef(oid), ' NOT VALID', '') = $def$" + _EXECUTOR_CHECK_PG_DEF + "$def$)"
+)
+_EXECUTOR_CHECK_UNVALIDATED = (
+    "EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass('agent_purchases') "
+    "AND conname = 'ck_agent_purchases_executor' AND NOT convalidated)"
 )
 _SQLITE_TABLES_SQL = (
     "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
@@ -173,7 +193,9 @@ async def _sqlite_widen_rail_check() -> None:
     if IS_POSTGRES:
         return
     tables = await _sqlite_tables()
-    if "agent_purchases" in tables and "'a2a'" not in tables["agent_purchases"] and "agent_purchases_pre268" not in tables:
+    # The newest vocabulary decides: a table without 'shop_pay' (migration 316) is rebuilt, whatever it has. The
+    # scratch table keeps its 268 name, so a rebuild a 268-era boot left half-done is finished the same way.
+    if "agent_purchases" in tables and "'shop_pay'" not in tables["agent_purchases"] and "agent_purchases_pre268" not in tables:
         await database.execute(_SQLITE_RENAME_OLD)
         tables = await _sqlite_tables()
     await database.execute(_CREATE_TABLE_SQLITE)
@@ -183,15 +205,39 @@ async def _sqlite_widen_rail_check() -> None:
 
 
 async def ensure_agent_purchase_schema() -> None:
-    """Self-heal parity with migrations 264 and 268. Idempotent; called at every startup."""
+    """Self-heal parity with migrations 264, 268 and 316. Idempotent; called at every startup."""
     # `if`/`else` statements, not a conditional expression: the PREPARE gate resolves only a literal or a
     # module-level name as the first argument, and an IfExp hides BOTH statements from it.
     if IS_POSTGRES:
         await database.execute(_CREATE_TABLE_PG)
         from db.schema_guard import _heal_guarded
+        from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
 
-        await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
-        await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
+        # 316's widening of a live table runs at boot only once 316 is meant to be there (applied by its kit, then
+        # SHOP_PAY_RAIL_SCHEMA_ENABLED on): a deploy never changes these CHECKs by itself. With it off the boot runs
+        # no heal here at all, 268's included: these guards compare with 316's text, so a 268-only heal would narrow
+        # an applied 316 back. 268 is on every database this boots against (production's A2A rail writes 'a2a'
+        # parents; a fresh database gets the CREATE above, which has the full lists); the 316 kit reads it first.
+        if shop_pay_rail_schema_enabled():
+            from config.platform import is_production
+
+            if is_production():
+                # Production never builds 316 at boot, even with the flag on: its kit applies it under its own go. Not
+                # in place, a Shop Pay parent is refused by the CHECK (the rail's create writes nothing): fail closed.
+                from db.schema_guard import heal_still_needed
+
+                for needed in (_RAIL_CHECK_WIDE_ABSENT, _EXECUTOR_CHECK_WIDE_ABSENT):
+                    if await heal_still_needed(needed):
+                        logger.error(
+                            "agent_purchases: SHOP_PAY_RAIL_SCHEMA_ENABLED is on but migration 316's CHECKs are not "
+                            "applied; production never applies them at boot. Shop Pay parents are refused until its "
+                            "kit applies it.")
+                        break
+            else:
+                await _heal_guarded("agent_purchases", _RAIL_CHECK_WIDE_ABSENT, _WIDEN_RAIL_CHECK_PG)
+                await _heal_guarded("agent_purchases", _RAIL_CHECK_UNVALIDATED, _VALIDATE_RAIL_CHECK_PG)
+                await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_WIDE_ABSENT, _WIDEN_EXECUTOR_CHECK_PG)
+                await _heal_guarded("agent_purchases", _EXECUTOR_CHECK_UNVALIDATED, _VALIDATE_EXECUTOR_CHECK_PG)
         # A bare CREATE INDEX IF NOT EXISTS takes the table's SHARE lock BEFORE it looks for the name,
         # so on this live table every boot would queue behind any open writer, and every later
         # writer behind the boot. schema_guard._ensure_index builds only while the index is missing
@@ -227,7 +273,9 @@ def _routing_plan(
     market (services/payment_orchestration/router.decision_record). `policy` and `market` are written
     only when well-formed: a value that is not is left out, never stored as given and never an error
     (this runs on the best-effort parent write, after the purchase has committed)."""
-    plan: Dict[str, Any] = {"rail": rail, "executor": "rail_managed", "basis": basis}
+    # The rail's executor, as the parent row's own column says it (services/payment_orchestration/rails.RAIL_EXECUTOR).
+    plan: Dict[str, Any] = {"rail": rail, "executor": "ucp_complete" if rail == "shop_pay" else "rail_managed",
+                            "basis": basis}
     if dropped:
         plan["dropped"] = {str(k): str(v) for k, v in dropped.items()}
     if isinstance(policy, str) and _POLICY_RE.fullmatch(policy):
@@ -329,6 +377,61 @@ async def ensure_a2a_parent(
         _SELECT_PARENT_ID_SQL, {"rail": "a2a", "rail_purchase_id": rail_purchase_id}
     )
     return str(row["id"]) if row else None
+
+
+_INSERT_SHOP_PAY_PARENT_SQL = """
+    INSERT INTO agent_purchases (
+        id, rail, executor, rail_purchase_id, agent_id, agent_user_ref_hash, routing_plan,
+        created_at
+    )
+    SELECT :id, 'shop_pay', 'ucp_complete', r.id, r.agent_id, r.agent_user_ref_hash,
+           CAST(:routing_plan AS JSONB), r.created_at
+      FROM shop_pay_purchases r
+     WHERE r.id = :rail_purchase_id
+    ON CONFLICT (rail, rail_purchase_id) DO NOTHING
+"""
+_INSERT_SHOP_PAY_PARENT_SQL_SQLITE = _INSERT_SHOP_PAY_PARENT_SQL.replace(
+    "CAST(:routing_plan AS JSONB)", ":routing_plan"
+)
+
+
+async def ensure_shop_pay_parent(
+    rail_purchase_id: str, *, basis: str = "orchestrator_selected_rail", dropped: Optional[Mapping[str, str]] = None,
+    policy: Optional[str] = None, market: Optional[str] = None,
+) -> Optional[str]:
+    """The parent id for a Shop Pay purchase (ADR-036), writing it if absent; None when no such child row. Same
+    contract as `ensure_a2a_parent`: identity copied from the committed child, idempotent (an existing parent keeps
+    the plan it was written with). The executor is the rail's own (`ucp_complete`)."""
+    rail_purchase_id = str(rail_purchase_id or "").strip()
+    if not rail_purchase_id:
+        return None
+    values = {
+        "id": new_purchase_id(),
+        "routing_plan": _routing_plan(basis, "shop_pay", dropped, policy=policy, market=market),
+        "rail_purchase_id": rail_purchase_id,
+    }
+    if IS_POSTGRES:
+        await database.execute(_INSERT_SHOP_PAY_PARENT_SQL, values)
+    else:
+        await database.execute(_INSERT_SHOP_PAY_PARENT_SQL_SQLITE, values)
+    row = await database.fetch_one(
+        _SELECT_PARENT_ID_SQL, {"rail": "shop_pay", "rail_purchase_id": rail_purchase_id}
+    )
+    return str(row["id"]) if row else None
+
+
+_SELECT_SHOP_PAY_MISSING_PARENTS_FOR_OWNER_SQL = """
+    SELECT r.id
+      FROM shop_pay_purchases r
+     WHERE r.agent_id = :agent_id
+       AND r.agent_user_ref_hash = :agent_user_ref_hash
+       AND NOT EXISTS (
+            SELECT 1 FROM agent_purchases p
+             WHERE p.rail = 'shop_pay' AND p.rail_purchase_id = r.id
+           )
+     ORDER BY r.created_at DESC, r.id DESC
+     LIMIT :limit
+"""
 
 
 _SELECT_REAP_MISSING_PARENTS_SQL = """
@@ -571,6 +674,28 @@ async def heal_a2a_parents_for_owner(
         },
     )
     return await _heal_rows("owner", "a2a", rows, ensure_a2a_parent, deferred=deferred,
+                            limit=_clamp(limit, maximum=500), tally=Counter())
+
+
+async def heal_shop_pay_parents_for_owner(
+    agent_id: str, agent_user_ref_hash: str, *, limit: int = 100
+) -> int:
+    """The owner-scoped heal for the Shop Pay rail, newest first (see `heal_reap_parents_for_owner`). Reads nothing
+    while the rail's table is not built (SHOP_PAY_RAIL_SCHEMA off): 0, as with no rows."""
+    from db.shop_pay_rail_ledger import shop_pay_rail_schema_enabled
+
+    if not shop_pay_rail_schema_enabled():
+        return 0
+    deferred = _deferred_ids("owner", "shop_pay")
+    rows = await database.fetch_all(
+        _SELECT_SHOP_PAY_MISSING_PARENTS_FOR_OWNER_SQL,
+        {
+            "agent_id": agent_id,
+            "agent_user_ref_hash": agent_user_ref_hash,
+            "limit": _clamp(limit + len(deferred), maximum=500),
+        },
+    )
+    return await _heal_rows("owner", "shop_pay", rows, ensure_shop_pay_parent, deferred=deferred,
                             limit=_clamp(limit, maximum=500), tally=Counter())
 
 

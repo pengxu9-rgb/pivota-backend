@@ -33,6 +33,9 @@ import routes.merchant_onboarding_routes as onboarding
 import utils.auto_kyb_validator as kyb
 from db import merchant_onboarding as mo
 from routes.merchant_onboarding_routes import MerchantRegisterRequest
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 # The real identity check, kept before the `signup` fixture replaces it: a recovered signup goes
 # through it (since #2763 an onboarding row with no login is refused, and a login needs its password).

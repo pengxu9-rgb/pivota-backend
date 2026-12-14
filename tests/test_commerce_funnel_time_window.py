@@ -19,6 +19,7 @@ Fixtures are written the way the WRITER writes: `order_id` is not a column on
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Dict, List
 
 import databases
@@ -49,6 +50,20 @@ async def _sqlite_ledger(tmp_path, monkeypatch, name: str, rows: List[Dict[str, 
 
     monkeypatch.setattr(funnel_module, "database", test_database)
     return test_database
+
+
+def _read_at_now(monkeypatch) -> None:
+    """The service's reads happen at NOW, through `resolve_funnel_window`'s own `now=`.
+
+    The rows below are dated from NOW. A read that leaves a bound open takes it from the clock, so
+    on the real clock the rows leave the window one by one and the tests start failing (the split
+    purchase did, on 2026-11-30).
+    """
+    import services.merchant_commerce_event_funnel_service as module
+
+    monkeypatch.setattr(
+        module, "resolve_funnel_window", partial(module.resolve_funnel_window, now=NOW)
+    )
 
 
 def _row(
@@ -182,6 +197,7 @@ def _three_ages() -> List[Dict[str, Any]]:
 async def _funnel(monkeypatch, tmp_path, name, **kwargs):
     import services.merchant_commerce_event_funnel_service as module
 
+    _read_at_now(monkeypatch)
     test_database = await _sqlite_ledger(tmp_path, monkeypatch, name, _three_ages())
     try:
         return await module.get_merchant_commerce_event_funnel(
@@ -342,6 +358,7 @@ async def test_an_unwindowed_read_counts_a_refund_without_its_order(tmp_path, mo
     """
     import services.merchant_commerce_event_funnel_service as module
 
+    _read_at_now(monkeypatch)
     monkeypatch.setenv("COMMERCE_FUNNEL_LEDGER_EVENT_LIMIT", "100")
     test_database = await _sqlite_ledger(
         tmp_path, monkeypatch, "split-default", _split_purchase_rows()

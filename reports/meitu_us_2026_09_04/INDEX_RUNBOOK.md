@@ -39,7 +39,7 @@ carries the lane (`scripts/onboard_curated_brands.py` present at d872c362, the c
 ```bash
 IMG=us-west1-docker.pkg.dev/pivota-shared/pivota/backend:d872c36263e5721b81e2743cca56d8337afa6ce7
 gcloud run jobs create catalog-curated-brand-onboard --region us-west1 --project pivota-prod \
-  --image "$IMG" --service-account 388293626878-compute@developer.gserviceaccount.com \
+  --image "$IMG" --service-account $(gcloud projects describe pivota-prod --format='value(projectNumber)')-compute@developer.gserviceaccount.com \
   --network default --subnet pivota-crawl --vpc-egress all-traffic \
   --max-retries 0 --task-timeout 3600s --cpu 1 --memory 2Gi \
   --labels "env=prod,managed-by=manual,lane=catalog-curated-brand-onboard" \
@@ -48,6 +48,13 @@ gcloud run jobs create catalog-curated-brand-onboard --region us-west1 --project
   --command python \
   --args="-m,scripts.onboard_curated_brands,--domain,flowerbeauty.com,--category,beauty/makeup,--max-products,2500" --quiet
 ```
+
+> **Added 2026-11-29 (ADR-032 M11 item 2):** this job carries no intake identity door flags, so a run of
+> `scripts.onboard_curated_brands` here builds content keys from brand + title + barcode instead of
+> resolving them through the intake primitive. Before its next run, add the two flags (`jobs update`
+> merges env, so nothing else changes):
+> `gcloud run jobs update catalog-curated-brand-onboard --region us-west1 --project pivota-prod --update-env-vars ENABLE_INTAKE_IDENTITY_SYNC=1,ENABLE_INTAKE_IDENTITY_ENRICHMENT=1 --quiet`
+> That is a prod env change: its own go, through the PR controller.
 
 Step 1 — dry-run inside prod (proves egress + DB reachability, writes nothing):
 

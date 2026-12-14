@@ -35,6 +35,7 @@ import db.a2a_rail_ledger as ledger  # noqa: E402
 from services.payment_orchestration import a2a_purchase_view as view  # noqa: E402
 from services.payment_orchestration import a2a_rail, a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 # The SQLite arm; tests/test_a2a_rail_checkout_postgres.py runs these same tests on Postgres.
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -304,15 +305,18 @@ def test_a_token_that_does_not_map_cleanly_is_none_never_a_partial_card(token, b
     assert a2a_rail.checkout_card_from_network_token(token, brand=brand, name=name) is None
 
 
-def test_the_checkout_shipping_takes_only_its_own_keys_and_needs_a_us_state():
+def test_the_checkout_shipping_takes_only_its_own_keys_and_needs_no_state_or_zip():
     good = {"email": EMAIL, "first_name": "Pat", "last_name": "Example", "phone": "+15125550100",
             "country": "US", "address1": "1 Main St", "city": "Austin", "state": "TX", "zip_code": "78701"}
     assert a2a_rail.checkout_shipping(good) == good
-    assert a2a_rail.checkout_shipping({k: v for k, v in good.items() if k != "state"}) is None
+    no_state = {k: v for k, v in good.items() if k != "state"}
+    assert a2a_rail.checkout_shipping(no_state) == no_state  # never required: the store platform's to ask for
     assert a2a_rail.checkout_shipping({**{k: v for k, v in good.items() if k != "state"}, "country": "GB"})
     assert a2a_rail.checkout_shipping({**good, "card": {"number": DPAN}}) is None      # no other keys
     assert a2a_rail.checkout_shipping({**good, "address2": f"apt {DPAN}"}) is None   # no card number anywhere
-    assert a2a_rail.checkout_shipping({**good, "zip_code": ""}) is None
+    assert a2a_rail.checkout_shipping({**good, "zip_code": ""}) is None  # a zip_code given must be a value
+    no_zip = {k: v for k, v in good.items() if k != "zip_code"}
+    assert a2a_rail.checkout_shipping(no_zip) == no_zip  # never required: the store platform's to ask for
     assert a2a_rail.checkout_shipping({**good, "country": "usa"}) is None
 
 
@@ -353,7 +357,7 @@ def _setup(**over):
     values = dict(checkout_url="https://merchant.example/cart/40000000001:1", shipping={
         "email": EMAIL, "first_name": "Pat", "last_name": "Example", "phone": "+15125550100", "country": "US",
         "address1": "1 Main St", "city": "Austin", "state": "TX", "zip_code": "78701"},
-        cardholder_name="Pat Example", idempotency_key="pvt-ap_000000000000000000000001-checkout")
+        cardholder_name="Pat Example", idempotency_key="pvt-ap_000000000000000000000001-checkout", currency="USD")
     values.update(over)
     return a2a_rail.CheckoutSetup(**values)
 
@@ -674,14 +678,14 @@ async def _set_address(pid, address):
 @pytest.mark.usefixtures("consent_gate_on")
 async def test_an_incomplete_contact_mints_no_token_at_all():
     # Incomplete from the start: parked in `opened`, NOTHING sent (AgenPas asks the buyer for the address).
-    pid = await _open({k: v for k, v in ADDRESS.items() if k != "postalCode"})
+    pid = await _open({k: v for k, v in ADDRESS.items() if k != "city"})
     rail = Rail()
     assert await _step(rail, pid) == worker.SHIPPING_ADDRESS_REQUIRED
     assert rail.sent == [] and (await _row(pid))["state"] == "opened"
     # Incomplete only after the card step (an edited row): still never minted, and failed as before.
     await database.execute("DELETE FROM a2a_rail_purchases")
     pid = await _locked()
-    await _set_address(pid, {k: v for k, v in ADDRESS.items() if k != "postalCode"})
+    await _set_address(pid, {k: v for k, v in ADDRESS.items() if k != "city"})
     rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
     assert await _step(rail, pid) == "failed"
     assert rail.sent == []
@@ -976,12 +980,65 @@ def test_the_ceiling_allowances_and_cap_are_config_and_a_bad_value_falls_back(mo
     ({"currency": "USD", "our_price_minor": 0, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": True, "quantity": 1}, "checkout_price_missing", False),
     ({"currency": "USD", "our_price_minor": 4650, "quantity": None}, "checkout_price_missing", False),
-    ({"currency": "USD", "our_price_minor": 18000, "quantity": 1}, "checkout_ceiling_over_cap", True),
 ])
 def test_no_ceiling_is_guessed(row, code, refused):
     with pytest.raises(worker.CeilingRefused) as raised:
         worker.checkout_ceiling(row)
     assert (raised.value.code, raised.value.refused) == (code, refused)
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("currency,price", [("USD", 18000), ("USD", 5_000_000), ("JPY", 2_000_000)])
+def test_the_ceiling_cap_is_optional_unset_there_is_none(monkeypatch, raw, currency, price):
+    # The owner's decision: the target is no spending cap of ours. Unset or blank, both caps are off.
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        if raw is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, raw)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    bps, shipping = (1500, 1000) if currency == "USD" else (1000, 1500)
+    expected = price + -(-price * bps // 10000) + shipping
+    assert worker.checkout_ceiling({"currency": currency, "our_price_minor": price, "quantity": 1}) == (
+        expected, worker.CEILING_SOURCE_ALLOWANCE_V1)
+
+
+@pytest.mark.parametrize("raw,currency,code", [
+    ("20000", "USD", "checkout_ceiling_over_cap"),      # set: the cap holds, as before
+    ("x", "USD", "checkout_ceiling_over_cap"),          # set but unusable for USD: its default 20000, as before
+    ("20000", "JPY", "checkout_ceiling_unconfigured"),  # set: another currency needs its own entry, as before
+])
+def test_while_the_ceiling_cap_is_set_it_holds_as_before(monkeypatch, raw, currency, code):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:1000")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500")
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, raw)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": currency, "our_price_minor": 18000, "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == (code, True)
+
+
+def test_a_ceiling_that_cannot_be_a_price_is_refused_with_no_cap_set(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": "USD", "our_price_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                                 "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == ("checkout_ceiling_over_rail_limit", True)
+
+
+async def test_with_no_cap_set_a_purchase_over_the_old_caps_is_not_refused(monkeypatch):
+    for name in (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    pid = await _unlocked(our_price_minor=18000)
+    rail = _lock_rail()
+    assert await _step(rail, pid) != "refused"
+    row = await _row(pid)
+    assert row["refusal_reason"] is None and row["state"] != "refused"
+    assert row["quoted_total_minor"] == 18000 + 2700 + 1000  # the ceiling the token is minted for
 
 
 def test_a_ceiling_above_the_rails_own_cap_is_refused(monkeypatch):
@@ -1044,7 +1101,8 @@ async def test_a_second_tick_never_relocks_or_moves_the_ceiling(monkeypatch):
     assert rail.payload("payment.token-setup#submit")["amount_cents"] == ceiling
 
 
-async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent():
+async def test_over_the_cap_the_purchase_is_refused_and_nothing_is_sent(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "20000")  # while the cap is set
     pid = await _unlocked(our_price_minor=18000)
     rail = _lock_rail()
     assert await _step(rail, pid) == "refused"
@@ -2275,14 +2333,16 @@ async def test_a_padded_cryptogram_or_a_card_number_inside_an_order_id_never_rea
 
 
 def test_an_ordinary_order_id_is_not_card_or_cryptogram_shaped():
-    import uuid
-
     import random
     import string
 
     rng = random.Random(7)
     base62 = string.ascii_letters + string.digits
-    for order_id in ("1001", "ORD-12345", "112-1234567-1234567", str(uuid.uuid4()), uuid.uuid4().hex,
+    # Fixed uuids, never uuid.uuid4(): a random uuid hex can hold a 13-19 digit run that passes Luhn (CI on
+    # 2026-11-28 drew 6bede3723c8948778714933eb631027a, run 8948778714933), and the rule flags that on purpose
+    # (a match only costs the stored reference). These two hold no 13+ digit run at all.
+    for order_id in ("1001", "ORD-12345", "112-1234567-1234567",
+                     "0f8c3a5e-9b2d-4e71-a6c4-3d5e7f9b1a20", "0f8c3a5e9b2d4e71a6c43d5e7f9b1a20",
                      "pvt-ap_01234567.89abcdef.01234567", "SHOP-2026-ABCDEF", "48953700120034781234"):
         assert not worker._card_shaped(order_id), order_id
     # v6 (P2-H): modern alphanumeric ids are never taken for a cryptogram (the old rule held ~97% of them).
@@ -2947,7 +3007,8 @@ async def test_the_card_name_is_never_empty_when_it_is_sent(name):
 
 def test_the_card_name_is_the_buyers_first_and_last_name_from_the_shipping_contact():
     row = {"id": "ap_" + "0" * 24, "buyer_email": EMAIL, "shipping_address": ADDRESS,
-           "checkout_url": "https://merchant.example/cart/40000000001:1", "quoted_total_minor": TOTAL}
+           "checkout_url": "https://merchant.example/cart/40000000001:1", "quoted_total_minor": TOTAL,
+           "currency": "USD"}  # every stored row has its currency; the relay pairs it with the address's market
     assert worker._checkout_setup(row).cardholder_name == "Pat Example"
 
 
@@ -3645,7 +3706,7 @@ async def test_resolve_held_shows_an_unbound_answers_safe_fields_labelled_and_st
     assert worker.CHECKOUT_LOOKUP_UNBOUND_LABEL == preview["lookup"]["label"]
     _lookup_only(rail, pid)
     text = json.dumps(preview, default=str)
-    assert "4399" not in text and '"1001"' not in text  # never card_last4, never the order id
+    assert not says_number(text, "4399") and '"1001"' not in text  # never card_last4, never the order id
     assert dict(await _held_row_for_preview(pid)) == before  # nothing written, not even the lookup count
 
 
@@ -3689,7 +3750,7 @@ def consent_gate_on(monkeypatch):
     """Shipping capture needs its own dial, the AgenPas consent gate on and a consent that can be given
     (a2a_shipping_address.capture_enabled). Test values."""
     for name, value in {
-        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1",
+        "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1", "AGENPAS_CARD_PICKER_ENABLED": "1",
         "AGENPAS_TERMS_URL": "https://legal.example/terms", "AGENPAS_TERMS_VERSION": "terms-test",
         "AGENPAS_PRIVACY_URL": "https://legal.example/privacy", "AGENPAS_PRIVACY_VERSION": "privacy-test",
         "AGENPAS_CONSENT_OFFER_SECRET": "offer_secret_for_capture_tests_0123456789",
@@ -3780,7 +3841,7 @@ async def test_an_incomplete_address_parks_like_a_missing_one_and_never_loops():
     # The park's "the contact landed meanwhile" check counts an address that is still exactly the incomplete
     # one the worker read as absent (THE waiting rule): the row parks with its deadline, it is not made due at
     # once, and a second park keeps the same deadline.
-    partial = {k: v for k, v in ADDRESS.items() if k != "region"}
+    partial = {k: v for k, v in ADDRESS.items() if k != "city"}
     pid = await _open_without(email=EMAIL, address=partial)
     assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
     row = await _row(pid)
@@ -3795,9 +3856,11 @@ async def test_an_incomplete_address_parks_like_a_missing_one_and_never_loops():
 @pytest.mark.usefixtures("consent_gate_on")
 async def test_the_email_is_asked_for_first_and_each_missing_part_is_named():
     assert shipping_capture.fields_missing(None, None) == [
-        "email", "firstName", "lastName", "phone", "addressLine1", "city", "region", "postalCode", "country"]
+        "email", "firstName", "lastName", "phone", "addressLine1", "city", "country"]  # never a region or postcode
+    assert shipping_capture.fields_missing(EMAIL, {k: v for k, v in ADDRESS.items() if k != "postalCode"}) == []
     assert shipping_capture.fields_missing(None, ADDRESS) == ["email"]
-    assert shipping_capture.fields_missing(EMAIL, {k: v for k, v in ADDRESS.items() if k != "region"}) == ["region"]
+    assert shipping_capture.fields_missing(EMAIL, {k: v for k, v in ADDRESS.items() if k != "city"}) == ["city"]
+    assert shipping_capture.fields_missing(EMAIL, {k: v for k, v in ADDRESS.items() if k != "region"}) == []
     assert shipping_capture.fields_missing(EMAIL, ADDRESS) == []
     # An address alone still waits for the email: the card binding needs it before anything is sent.
     pid = await _open_without(address=ADDRESS)
@@ -3921,30 +3984,166 @@ async def test_with_the_checkout_path_off_an_emailless_purchase_ends_before_any_
 
 
 @pytest.mark.usefixtures("consent_gate_on")
-def test_the_view_names_the_missing_fields_and_never_a_stored_value():
+def test_the_view_names_the_missing_fields_and_never_a_stored_value(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     deadline = datetime.now(timezone.utc) + timedelta(minutes=20)
     partial = {**ADDRESS}
-    partial.pop("postalCode")
+    partial.pop("city")
     row = {"id": "ap_" + "0" * 24, "state": "opened", "buyer_email": EMAIL, "shipping_address": partial,
            "buyer_action_expires_at": deadline, "last_error_code": worker.SHIPPING_ADDRESS_REQUIRED,
            "currency": "USD", "our_price_minor": 4650, "merchant_domain": "merchant.example"}
     detail = view.build_view(row)
-    assert detail["shipping_address_required"] == {"fields_missing": ["postalCode"], "expires_at": deadline}
+    assert detail["shipping_address_required"] == {"fields_missing": ["city"], "country": "US", "expires_at": deadline}
     parent = {"id": "pp_" + "0" * 24, "rail": "a2a", "executor": "rail_managed", "rail_purchase_id": row["id"]}
     body = unified_view.unified_body(parent, detail)
     assert body["state"] == "routing"
-    assert body["next_action"] == {"kind": "shipping_address", "fields_missing": ["postalCode"], "expires_at": deadline}
+    assert body["next_action"] == {"kind": "shipping_address", "fields_missing": ["city"], "country": "US",
+                                   "expires_at": deadline}
+    # The country is the purchase's own market (G2: the form offers exactly it); none when no one market has the currency.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK,KR,TW,JP")  # those markets on: their form names their country
+    for currency, country in (("HKD", "HK"), ("KRW", "KR"), ("TWD", "TW"), ("JPY", "JP")):
+        assert view.build_view({**row, "currency": currency})["shipping_address_required"]["country"] == country
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")  # HK switched off: no form is offered for its purchase any more
+    assert "shipping_address_required" not in view.build_view({**row, "currency": "HKD"})
+    assert "country" not in view.build_view({**row, "currency": "EUR"})["shipping_address_required"]
     assert "url" not in body["next_action"] and "prefill" not in body["next_action"]
     text = json.dumps(body, default=str)
     for value in (EMAIL, *partial.values()):
         if len(value) > 3:  # not "US" / "TX", which "USD" and other words contain
-            assert value not in text, value
+            # A digits-only value (the postcode) through says_number: a time's microseconds can hold it by chance.
+            assert not (says_number(text, value) if value.isdigit() else value in text), value
     # No deadline yet (the worker has not looked): no `expires_at`. Complete, or past `opened`: no action.
     assert "expires_at" not in view.build_view({**row, "buyer_action_expires_at": None})["shipping_address_required"]
     assert "shipping_address_required" not in view.build_view({**row, "shipping_address": ADDRESS})
     assert "shipping_address_required" not in view.build_view({**row, "state": "quoting"})
+
+
+# ── a claim of a purchase waiting on the buyer's address is not an attempt ────────────────────────
+#
+# The shipping-address park (code 'shipping_address_required', deadline in buyer_action_expires_at) is polled every
+# POLL_SHIPPING_ADDRESS for up to SHIPPING_ADDRESS_SECONDS: far more claims than MAX_OPENED_ATTEMPTS. The claim
+# (ledger._CLAIM_SQL) does not count them while the deadline is set and still ahead, on the DB's own clock; the
+# deadline, not the cap, ends the wait. A NULL or passed deadline counts as before.
+
+
+class CountingRail(Rail):
+    """Rail that counts EVERY request the client sends (the token call included)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def handler(self, request):
+        self.calls += 1
+        return await super().handler(request)
+
+
+async def _deadline_text(pid):
+    row = await database.fetch_one(
+        "SELECT CAST(buyer_action_expires_at AS TEXT) AS d, attempts, last_error_code, state "
+        "FROM a2a_rail_purchases WHERE id = :i", {"i": pid})
+    return row["d"], int(row["attempts"]), row["last_error_code"], row["state"]
+
+
+async def _set_deadline(pid, seconds_from_now):
+    """Move the deadline on the DB's clock (None: NULL), the park code kept."""
+    if seconds_from_now is None:
+        sql, values = "UPDATE a2a_rail_purchases SET buyer_action_expires_at = NULL WHERE id = :i", {"i": pid}
+    elif IS_POSTGRES:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "now() + (CAST(:s AS INTEGER) * INTERVAL '1 second') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    else:
+        sql = ("UPDATE a2a_rail_purchases SET buyer_action_expires_at = "
+               "datetime('now', CAST(:s AS TEXT) || ' seconds') WHERE id = :i")
+        values = {"s": int(seconds_from_now), "i": pid}
+    await database.execute(sql, values)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_wait_outlasts_the_attempt_cap_sending_nothing_until_its_deadline_ends_it():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    deadline, attempts, code, _ = await _deadline_text(pid)
+    assert (attempts, code) == (1, worker.SHIPPING_ADDRESS_REQUIRED) and deadline is not None
+    rail = CountingRail()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 10):
+        assert await _step(rail, pid) == worker.SHIPPING_ADDRESS_REQUIRED
+        assert rail.calls == 0  # not one request, not even the token
+        # The deadline is byte-identical after every claim, and the claim was not counted.
+        assert await _deadline_text(pid) == (deadline, 1, worker.SHIPPING_ADDRESS_REQUIRED, "opened")
+    # The deadline, not the cap, ends the wait.
+    await _set_deadline(pid, -5)
+    assert await _step(rail, pid) == "expired"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_landing_after_more_claims_than_the_cap_goes_on_to_the_card_step():
+    pid = await _open_without()
+    for _ in range(worker.MAX_OPENED_ATTEMPTS + 5):
+        assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    assert (await _deadline_text(pid))[1] == 1
+    assert await ledger.submit_shipping_address(pid, "agent_w", OWNER, buyer_email=EMAIL, shipping_address=ADDRESS)
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)), pid) == "method_ready"
+    _, attempts, code, state = await _deadline_text(pid)
+    assert (attempts, state) == (2, "quoting") and code != "attempts_exhausted"  # the wait cost nothing
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_without_a_deadline_counts_and_fails_at_the_cap():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    rail, claims, outcome = CountingRail(), 0, None
+    while outcome != "failed":
+        await _set_deadline(pid, None)  # the park re-arms it; take it away before every claim
+        outcome = await _step(rail, pid)
+        claims += 1
+        assert claims <= worker.MAX_OPENED_ATTEMPTS, "a NULL deadline must not exempt a claim"
+    assert claims == worker.MAX_OPENED_ATTEMPTS  # attempts 1 -> 21: the 20th counted claim ends it
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == (
+        "failed", "attempts_exhausted", worker.MAX_OPENED_ATTEMPTS + 1)
+
+
+@pytest.mark.usefixtures("consent_gate_on")
+async def test_an_address_park_past_its_deadline_is_counted_and_ends_on_its_next_claim():
+    pid = await _open_without()
+    assert await _step(Rail(), pid) == worker.SHIPPING_ADDRESS_REQUIRED
+    await _set_deadline(pid, -5)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "expired"  # never another park
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["attempts"]) == ("expired", worker.SHIPPING_ADDRESS_EXPIRED, 2)
+    assert rail.calls == 0
+
+
+@pytest.mark.parametrize("code", ["rail_unavailable", "card_choice_required_x", None])
+async def test_any_other_opened_row_still_fails_at_the_cap_even_with_a_deadline_ahead(code):
+    pid = await _open()
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET attempts = :a, last_error_code = :c WHERE id = :i",
+        {"a": worker.MAX_OPENED_ATTEMPTS, "c": code, "i": pid})
+    await _set_deadline(pid, 600)
+    rail = CountingRail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.calls == 0
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "attempts_exhausted")
+
+
+def test_the_address_wait_exemption_names_its_deadline_both_ways():
+    """`x > now()` alone is already false for a NULL deadline, so the IS NOT NULL is a guard a later rewrite
+    (an OR, a COALESCE) could silently need: it is pinned here as written, in both dialects."""
+    for sql in (ledger._CLAIM_SQL, ledger._CLAIM_SQL_SQLITE):
+        clause = " ".join(sql.split())
+        now = "clock_timestamp()" if sql is ledger._CLAIM_SQL else "CURRENT_TIMESTAMP"
+        assert (f"OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL "
+                f"AND buyer_action_expires_at > {now})") in clause
 
 
 # ── review of dc95b4357: --apply runs its own lookup; one "done"; --lookup with --apply; held rows only ──
@@ -4151,3 +4350,1412 @@ def test_the_short_form_needs_two_digits_left_and_077_still_catches_77():
     exact = a2a_rail._scrub_needles(_network_token(cvv="077"))[1]
     assert {"077", "77"} <= exact
     assert a2a_rail.davv_echo_matcher("077")("cvv 77")
+
+
+# ── ADR-030 D11's run condition in the worker (2b-D; dark while the setting does not name `a2a`) ──────────────
+
+from db import merchant_agent_checkout_facts as d11_facts  # noqa: E402
+from db import partner_agent_merchant_blocks as d11_blocks  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import POSITIVE_UCP as D11_POSITIVE  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import _assert_throwaway_database as _d11_throwaway  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import _create_table as _d11_create_facts  # noqa: E402
+from tests.test_partner_agent_merchant_blocks import _create_table as _d11_create_blocks  # noqa: E402
+
+D11_MERCHANT = "merchant.example"  # `_open`'s merchant_domain
+D11_RAILS_ENV = rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV
+
+
+@pytest.fixture
+async def d11_records(monkeypatch):
+    """Migrations 294 and 295's tables, empty (on Postgres the migrations themselves), and the setting naming
+    the token rail. A test that wants the condition met records the fact itself."""
+    _d11_throwaway()
+    monkeypatch.delenv(d11_facts.MAX_AGE_ENV, raising=False)
+    monkeypatch.setenv(D11_RAILS_ENV, "a2a")
+    for create, table in ((_d11_create_facts, d11_facts.TABLE), (_d11_create_blocks, d11_blocks.TABLE)):
+        await create()
+        await database.execute(f"DELETE FROM {table}")
+    yield
+    for create, table in ((_d11_create_facts, d11_facts.TABLE), (_d11_create_blocks, d11_blocks.TABLE)):
+        await create()
+        await database.execute(f"DELETE FROM {table}")
+
+
+async def _d11_met():
+    assert await d11_facts.record_check(D11_MERCHANT, D11_POSITIVE)
+
+
+async def _d11_block(rail="a2a", purchase="ap_" + "f" * 24):
+    """Another purchase met a challenge on this merchant (an event the worker or an operator recorded)."""
+    assert await d11_blocks.record_block(
+        rail, D11_MERCHANT, "captcha", source=d11_blocks.SOURCE_WORKER, purchase_id=purchase) == "recorded"
+
+
+async def _d11_events():
+    return await d11_blocks.list_blocks(rail="a2a", domain=D11_MERCHANT) or []
+
+
+def _d11_reads_forbidden(monkeypatch):
+    """Every read or write of either record is noted (and answers 'not met' / 'not recorded'); the returned list
+    must stay empty. Noted rather than raised: the worker's backstops would swallow a raise."""
+    touched = []
+
+    def _noting(name, answer):
+        async def _note(*a, **k):
+            touched.append(name)
+            return answer
+        return _note
+
+    for module, name, answer in ((d11_facts, "meets_run_condition", False), (d11_facts, "run_condition_answer", False),
+                                 (d11_blocks, "is_clear", False), (d11_blocks, "clear_answer", False),
+                                 (d11_blocks, "record_block", None)):
+        monkeypatch.setattr(module, name, _noting(name, answer))
+    return touched
+
+
+@pytest.mark.parametrize("setting", [None, "reap", "a2a_rail"])
+async def test_off_the_worker_reads_and_writes_no_record_and_a_captcha_fails_as_before(monkeypatch, setting):
+    if setting is None:
+        monkeypatch.delenv(D11_RAILS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(D11_RAILS_ENV, setting)
+    touched = _d11_reads_forbidden(monkeypatch)
+    pid = await _placing()  # the token request and the `paid` relay: nothing read
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "checkout_captcha_failed")
+    assert touched == []
+
+
+async def test_on_and_met_the_checkout_runs_as_before_and_a_captcha_is_recorded_before_the_failure(
+        d11_records, caplog):
+    await _d11_met()
+    await _d11_block(rail="reap", purchase="rp_" + "e" * 24)  # Reap's event says nothing about this rail
+    pid = await _placing()
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "checkout_captcha_failed")
+    [event] = await _d11_events()
+    assert (event["rail"], event["merchant_domain"], event["kind"], event["source"], event["purchase_id"],
+            event["cleared_at"]) == ("a2a", D11_MERCHANT, "captcha", "worker", pid, None)
+    assert any(f"merchant challenge recorded purchase={pid}" in r.getMessage() for r in caplog.records)
+    # The merchant is now closed to this rail's agent: a new purchase there is refused before its token.
+    second = await _locked()
+    rail = Rail()
+    assert await _step(rail, second) == "refused"
+    assert (rail.sent, (await _row(second))["refusal_reason"]) == ([], "merchant_not_eligible")
+
+
+async def test_a_crash_after_the_record_then_the_same_answer_again_is_one_event(d11_records, monkeypatch):
+    await _d11_met()
+    pid = await _placing()
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    real_failed = worker._checkout_failed
+
+    async def _crash(*a, **k):
+        raise RuntimeError("instance killed after the record")
+
+    monkeypatch.setattr(worker, "_checkout_failed", _crash)
+    with pytest.raises(RuntimeError):
+        await _step(Rail().on("checkout.await#poll", answer), pid)
+    monkeypatch.setattr(worker, "_checkout_failed", real_failed)
+    await database.execute("UPDATE a2a_rail_purchases SET claimed_by = NULL WHERE id = :i", {"i": pid})
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    assert [e["purchase_id"] for e in await _d11_events()] == [pid]
+
+
+@pytest.mark.parametrize("status", ["form-error", "pay-disabled"])
+async def test_a_failure_that_is_not_a_challenge_records_nothing(d11_records, status):
+    await _d11_met()
+    pid = await _placing()
+    answer = _checkout_result(status, success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    assert await _d11_events() == []
+
+
+@pytest.mark.parametrize("success", [True, None])
+async def test_a_contradictory_captcha_is_held_and_records_nothing(d11_records, success):
+    await _d11_met()
+    pid = await _placing()
+    answer = _checkout_result("captcha-failed", success=success, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "checkout_result_unrecognised"
+    assert await _d11_events() == []
+
+
+async def test_a_record_that_does_not_land_is_logged_for_an_operator_and_the_purchase_still_fails(
+        d11_records, monkeypatch, caplog):
+    await _d11_met()
+    pid = await _placing()
+
+    async def _fails(*a, **k):
+        return None
+
+    monkeypatch.setattr(d11_blocks, "record_block", _fails)
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    with caplog.at_level(logging.ERROR, logger=worker.__name__):
+        assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    [record] = [r for r in caplog.records if "challenge NOT recorded" in r.getMessage()]
+    assert record.levelname == "ERROR" and f"purchase={pid}" in record.getMessage()
+    assert (await _row(pid))["last_error_code"] == "checkout_captcha_failed"
+
+
+@pytest.mark.parametrize("closed", ["no_fact", "open_block", "facts_table_missing", "blocks_table_missing"])
+async def test_on_and_not_met_no_token_is_asked_for_and_the_purchase_is_refused(d11_records, closed, caplog):
+    if closed != "no_fact":
+        await _d11_met()
+    if closed == "open_block":
+        await _d11_block()
+    pid = await _locked()
+    if closed == "facts_table_missing":
+        await database.execute(f"DROP TABLE {d11_facts.TABLE}")
+    if closed == "blocks_table_missing":
+        await database.execute(f"DROP TABLE {d11_blocks.TABLE}")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    with caplog.at_level(logging.WARNING):
+        assert await _step(rail, pid) == "refused"
+    row = await _row(pid)
+    assert rail.sent == [], "not even the card read: nothing goes to the rail"
+    assert (row["state"], row["refusal_reason"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "refused", "merchant_not_eligible", None, None, None)
+    assert any("agent_run_condition: not met rail=a2a merchant=merchant.example" in r.getMessage()
+               for r in caplog.records), "the cause goes to the log"
+
+
+async def test_a_challenge_recorded_while_the_buyer_approves_stops_the_paid_relay(d11_records):
+    await _d11_met()
+    pid = await _approving()  # the token was minted while the merchant was open
+    await _d11_block()
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [], "no `paid`, so no checkout setup"
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("failed", "merchant_not_eligible", None)
+    assert row["payment_token_id"] == "ptk_1", "the minted token stays on the row: counted as an orphan"
+
+
+async def test_a_challenge_recorded_before_the_await_poll_stops_that_relay_too(d11_records):
+    await _d11_met()
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    await _d11_block()
+    rail = Rail().on("payment.await#poll", _token_result()).on("checkout.setup#submit", CONFIRM_CARD)
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["last_error_code"], row["pending_write"]) == ([], "failed", "merchant_not_eligible", None)
+
+
+async def test_a_buyer_still_inside_the_schedule_gap_is_not_read_for(d11_records, monkeypatch):
+    """The re-check sits after the schedule: a tick that sends nothing reads nothing."""
+    await _d11_met()
+    pid = await _approving()
+    await _ago("state_entered_at", 0, pid)
+    touched = _d11_reads_forbidden(monkeypatch)
+    assert await _step(Rail(), pid) == "waiting_on_buyer"
+    assert touched == []
+
+
+async def test_a_checkout_being_placed_is_never_re_checked(d11_records, monkeypatch):
+    """A send already out is not reached: a placing purchase is polled whatever the records say."""
+    await _d11_met()
+    pid = await _placing()
+    await _d11_block()
+    touched = _d11_reads_forbidden(monkeypatch)
+    rail = Rail().on("checkout.await#poll", _checkout_await(state="processing"))
+    assert await _step(rail, pid) == "placing"
+    assert (rail.actions(), touched) == (["checkout.await#poll"], [])
+
+
+async def test_the_challenge_is_recorded_while_the_purchase_is_still_paying(d11_records, monkeypatch):
+    """Recorded BEFORE the failure: a step cut between the two leaves the row live, so a retry records it."""
+    await _d11_met()
+    pid = await _placing()
+    real_record, seen = d11_blocks.record_block, []
+
+    async def _watch(*a, **k):
+        seen.append((await _row(pid))["state"])
+        return await real_record(*a, **k)
+
+    monkeypatch.setattr(d11_blocks, "record_block", _watch)
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    assert seen == ["paying"]
+
+
+async def test_a_record_that_raises_is_logged_and_the_purchase_still_fails(d11_records, monkeypatch, caplog):
+    await _d11_met()
+    pid = await _placing()
+
+    async def _raises(*a, **k):
+        raise RuntimeError("the record's own guard was bypassed")
+
+    monkeypatch.setattr(d11_blocks, "record_block", _raises)
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("challenge record raised" in m and "error_type=RuntimeError" in m for m in messages)
+    assert any("challenge NOT recorded" in m for m in messages)
+    assert (await _row(pid))["last_error_code"] == "checkout_captcha_failed"
+
+
+# ── Follow-ups: the relay waits out a record it cannot read; the CAPTCHAs met while off are backfilled ──────
+
+from scripts import partner_agent_merchant_blocks as d11_tool  # noqa: E402
+
+D11_STAFF = "Ops Person One"
+D11_HELD = worker.RUN_CONDITION_UNREADABLE
+
+
+async def _d11_unreadable(which):
+    """Make one record unreadable the way production can: its table missing, or its read failing."""
+    if which == "facts_table_missing":
+        await database.execute(f"DROP TABLE {d11_facts.TABLE}")
+    elif which == "blocks_table_missing":
+        await database.execute(f"DROP TABLE {d11_blocks.TABLE}")
+    else:
+        raise AssertionError(which)
+
+
+async def _d11_readable_again(which):
+    if which == "facts_table_missing":
+        await _d11_create_facts()
+        await _d11_met()
+    else:
+        await _d11_create_blocks()
+
+
+@pytest.mark.parametrize("which", ["facts_table_missing", "blocks_table_missing"])
+async def test_an_unreadable_record_at_the_paid_relay_is_a_hold_and_the_next_tick_sends(d11_records, which):
+    await _d11_met()
+    pid = await _approving()
+    before = await _row(pid)
+    await _d11_unreadable(which)
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == D11_HELD
+    row = await _row(pid)
+    assert rail.sent == [], "no `paid`, so no checkout setup"
+    assert (row["state"], row["pending_write"], row["claimed_by"], row["payment_token_id"]) == (
+        "awaiting_authorization", None, None, "ptk_1")
+    assert row["last_error_code"] == f"{before['last_error_code']}:{D11_HELD}"
+    assert worker._paid_state(row) == worker._paid_state(before), "the schedule's slot is not spent"
+    await _d11_readable_again(which)
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "placing"
+    assert rail.actions()[0] == "payment.visa-action-required#paid"
+
+
+async def test_an_unreadable_record_at_the_await_poll_relay_is_a_hold_too(d11_records):
+    await _d11_met()
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    await _d11_unreadable("blocks_table_missing")
+    rail = Rail().on("payment.await#poll", _token_result()).on("checkout.setup#submit", CONFIRM_CARD)
+    assert await _step(rail, pid) == D11_HELD
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["pending_write"]) == ([], "awaiting_authorization", None)
+    assert worker._paid_state(row)[1] == "await" and row["last_error_code"].endswith(f":{D11_HELD}")
+
+
+async def test_a_hold_ends_at_the_approval_page_deadline_like_a_buyer_who_never_approves(d11_records):
+    await _d11_met()
+    pid = await _approving()
+    await _d11_unreadable("facts_table_missing")
+    assert await _step(_approved(Rail()), pid) == D11_HELD
+    await _ago("buyer_action_expires_at", 5, pid)
+    assert await ledger.expire_overdue_purchases() >= 1
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("expired", "buyer_action_expired")
+
+
+async def test_a_definite_block_beside_an_unreadable_fact_still_fails_at_the_relay(d11_records):
+    await _d11_met()
+    pid = await _approving()
+    await _d11_block()
+    await _d11_unreadable("facts_table_missing")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["last_error_code"]) == ([], "failed", "merchant_not_eligible")
+
+
+async def test_a_read_that_cannot_tell_is_a_hold_and_a_definite_no_is_a_failure(d11_records, monkeypatch):
+    """The block reader's own answers, as the relay reads them: None holds, False fails."""
+    await _d11_met()
+    held, failed = await _approving(), await _approving()
+    answers = {held: None, failed: False}
+    current = []
+
+    async def _answer(*_a, **_k):
+        return answers[current[-1]]
+
+    monkeypatch.setattr(d11_blocks, "clear_answer", _answer)
+    current.append(held)
+    assert await _step(_approved(Rail()), held) == D11_HELD
+    current.append(failed)
+    assert await _step(_approved(Rail()), failed) == "failed"
+    assert (await _row(failed))["last_error_code"] == "merchant_not_eligible"
+
+
+async def test_off_an_unreadable_record_changes_nothing_at_the_relay(monkeypatch):
+    monkeypatch.delenv(D11_RAILS_ENV, raising=False)
+    touched = _d11_reads_forbidden(monkeypatch)
+    pid = await _approving()
+    assert await _step(_approved(Rail()), pid) == "placing"
+    assert touched == []
+
+
+async def _d11_run_tool(*argv):
+    lines = []
+    code = await d11_tool.amain(d11_tool.build_parser().parse_args(list(argv)), out=lines.append)
+    return code, lines
+
+
+def _d11_payloads(lines, prefix):
+    return [json.loads(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+
+
+async def _d11_captcha_while_off(monkeypatch):
+    """A purchase whose checkout met a CAPTCHA while the setting did not name `a2a`: the worker's own code, no event."""
+    monkeypatch.delenv(D11_RAILS_ENV, raising=False)
+    pid = await _placing()
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    monkeypatch.setenv(D11_RAILS_ENV, "a2a")
+    assert (await _row(pid))["last_error_code"] == d11_tool.CAPTCHA_FAILURE_CODE, "the code the worker writes"
+    assert await _d11_events() == []
+    return pid
+
+
+async def test_the_backfill_records_a_captcha_the_worker_met_while_off_and_closes_the_merchant(d11_records, monkeypatch):
+    await _d11_met()
+    pid = await _d11_captcha_while_off(monkeypatch)
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    assert code == 0
+    [candidate] = [c for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX) if c["purchase_id"] == pid]
+    assert (candidate["domain"], candidate["recorded"], candidate["usable"]) == (D11_MERCHANT, False, True)
+    [dry] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert (dry["action"], dry["would_record"], dry["purchase_ids"], dry["more"]) == ("backfill-captcha", 1, pid, False)
+    assert await _d11_events() == [], "a dry run writes nothing"
+
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 0
+    assert [r["result"] for r in _d11_payloads(lines, d11_tool.RECORDED_PREFIX)] == ["recorded"]
+    assert _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX) == [{"recorded": 1, "duplicate": 0, "failed": 0}]
+    [event] = await _d11_events()
+    assert (event["rail"], event["kind"], event["source"], event["purchase_id"], event["recorded_by"]) == (
+        "a2a", "captcha", "operator", pid, D11_STAFF)
+
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 0 and _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX) == [{"recorded": 0, "duplicate": 1, "failed": 0}]
+    assert len(await _d11_events()) == 1, "one purchase, one event"
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [dry] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert (dry["would_record"], dry["purchase_ids"]) == (0, "")
+
+    second = await _locked()
+    rail = Rail()
+    assert await _step(rail, second) == "refused"
+    assert (rail.sent, (await _row(second))["refusal_reason"]) == ([], "merchant_not_eligible")
+
+
+async def test_a_captcha_the_worker_recorded_is_shown_recorded_and_never_a_second_event(d11_records):
+    await _d11_met()
+    pid = await _placing()
+    answer = _checkout_result("captcha-failed", success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [candidate] = [c for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX) if c["purchase_id"] == pid]
+    assert candidate["recorded"] is True and _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)[0]["would_record"] == 0
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 0 and _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX)[0]["duplicate"] == 1
+    [event] = await _d11_events()
+    assert event["source"] == "worker", "the worker's own event stands"
+
+
+@pytest.mark.parametrize("status", ["form-error", "pay-disabled"])
+async def test_a_failure_that_is_not_a_captcha_is_no_candidate(d11_records, monkeypatch, status):
+    monkeypatch.delenv(D11_RAILS_ENV, raising=False)
+    pid = await _placing()
+    answer = _checkout_result(status, success=False, order_id=None, total=None)
+    assert await _step(Rail().on("checkout.await#poll", answer), pid) == "failed"
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    assert code == 0 and pid not in {c["purchase_id"] for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX)}
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 2 and any(line.startswith(f"{d11_tool.REFUSED_PREFIX}ids_not_candidates") for line in lines)
+
+
+@pytest.mark.parametrize("argv,reason", [
+    (("--by", D11_STAFF, "--apply"), "purchase_ids_required"),
+    (("--by", D11_STAFF, "--purchase-ids", "ap_not_a_captcha_purchase", "--apply"), "ids_not_candidates"),
+    (("--by", D11_STAFF, "--purchase-ids", "{pid},{pid}", "--apply"), "purchase_ids_invalid"),
+    (("--by", "Ops‮Person", "--purchase-ids", "{pid}", "--apply"), "backfill_refused part=by_hidden_character"),
+    (("--by", "  ", "--purchase-ids", "{pid}", "--apply"), "backfill_refused part=by_missing"),
+    (("--by", D11_STAFF, "--purchase-ids", "ap_not_a_captcha_purchase"), "ids_not_candidates"),
+])
+async def test_a_backfill_that_does_not_name_reviewed_candidates_writes_nothing(d11_records, monkeypatch, argv, reason):
+    pid = await _d11_captcha_while_off(monkeypatch)
+    argv = tuple(a.replace("{pid}", pid) for a in argv)
+    code, lines = await _d11_run_tool("backfill-captcha", *argv)
+    assert code == 2 and lines[-1].startswith(f"{d11_tool.REFUSED_PREFIX}{reason}"), lines
+    assert "Ops‮Person" not in "".join(lines), "a refusal never repeats what was typed"
+    assert await _d11_events() == []
+
+
+async def test_a_mixed_apply_with_an_unrecordable_id_writes_nothing(d11_records, monkeypatch):
+    """All or nothing on the review: one listed id that is not a candidate, and the good one is not recorded either."""
+    pid = await _d11_captcha_while_off(monkeypatch)
+    other = await _locked()
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", f"{pid},{other}", "--apply")
+    assert code == 2 and await _d11_events() == []
+
+
+async def test_a_backfill_write_that_does_not_land_is_named_and_exits_2(d11_records, monkeypatch):
+    pid = await _d11_captcha_while_off(monkeypatch)
+
+    async def _fails(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(d11_blocks, "record_block", _fails)
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 2
+    assert any(line == f"{d11_tool.REFUSED_PREFIX}record_failed purchase_id={pid} nothing was written for it" for line in lines)
+    assert _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX) == [{"recorded": 0, "duplicate": 0, "failed": 1}]
+
+
+async def test_the_backfill_reaches_past_the_cap_because_recorded_purchases_sort_last(d11_records, monkeypatch):
+    first, second = await _d11_captcha_while_off(monkeypatch), await _d11_captcha_while_off(monkeypatch)
+    monkeypatch.setattr(d11_tool, "BACKFILL_MAX", 1)
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [dry] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert (dry["candidates"], dry["more"]) == (1, True)
+    code, _ = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", dry["purchase_ids"], "--apply")
+    assert code == 0
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [dry_next] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert dry_next["would_record"] == 1 and dry_next["purchase_ids"] != dry["purchase_ids"]
+    assert {dry["purchase_ids"], dry_next["purchase_ids"]} == {first, second}
+
+
+async def test_a_dry_run_given_ids_shows_only_those(d11_records, monkeypatch):
+    first, second = await _d11_captcha_while_off(monkeypatch), await _d11_captcha_while_off(monkeypatch)
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", second)
+    assert code == 0
+    assert [c["purchase_id"] for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX)] == [second]
+    [dry] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert (dry["candidates"], dry["would_record"], dry["purchase_ids"]) == (1, 1, second)
+    assert first != second and await _d11_events() == []
+
+
+async def test_only_a_failed_purchase_is_a_candidate_whatever_its_code_says(d11_records, monkeypatch):
+    """A live or ended row carrying the code another way (a hand edit, a later state) is not a CAPTCHA the worker met."""
+    pid = await _d11_captcha_while_off(monkeypatch)
+    live = await _locked()
+    await database.execute("UPDATE a2a_rail_purchases SET last_error_code = :c WHERE id = :i",
+                           {"c": d11_tool.CAPTCHA_FAILURE_CODE, "i": live})
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    assert code == 0 and [c["purchase_id"] for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX)] == [pid]
+
+
+async def test_a_slow_fact_read_at_the_relay_is_a_hold_with_nothing_sent(d11_records, monkeypatch, caplog):
+    """The likeliest "cannot tell" in production: the fact's read runs past its bound. Held, never failed."""
+    await _d11_met()
+    pid = await _approving()
+    real = database.fetch_one
+
+    async def _slow_fact(query, *args, **kwargs):
+        if d11_facts.TABLE in str(query):
+            await asyncio.sleep(0.2)
+        return await real(query, *args, **kwargs)
+
+    monkeypatch.setattr(d11_facts, "READ_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(database, "fetch_one", _slow_fact)
+    rail = _approved(Rail())
+    with caplog.at_level(logging.WARNING):
+        assert await _step(rail, pid) == D11_HELD
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["pending_write"]) == ([], "awaiting_authorization", None)
+    assert row["last_error_code"].endswith(f":{D11_HELD}")
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("cause=record_unreadable" in m for m in messages)
+    assert any(f"run condition unreadable at the relay purchase={pid}; held" in m for m in messages)
+
+
+async def _d11_clear_merchant(age_seconds=0):
+    """An operator clears the token rail on the merchant on D11's evidence (an event recorded for it first)."""
+    assert await d11_blocks.record_block("a2a", D11_MERCHANT, "block", source=d11_blocks.SOURCE_OPERATOR,
+                                         recorded_by=D11_STAFF) == "recorded"
+    [event] = await d11_blocks.list_blocks(rail="a2a", domain=D11_MERCHANT, open_only=True)
+    assert await d11_blocks.clear_blocks("a2a", D11_MERCHANT, ids=[event["id"]], basis="written_permission",
+                                         cleared_by=D11_STAFF, evidence="ticket OPS-0002") == 1
+    return event["id"]
+
+
+async def test_a_captcha_older_than_a_clearance_is_held_back_and_never_reopens_the_merchant(d11_records, monkeypatch):
+    await _d11_met()
+    pid = await _d11_captcha_while_off(monkeypatch)
+    await _ago("terminal_at", 3600, pid)  # met an hour ago
+    await _d11_clear_merchant()  # cleared now, on newer evidence
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    assert code == 0
+    [candidate] = [c for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX) if c["purchase_id"] == pid]
+    assert (candidate["usable"], candidate["held_back"]) == (False, "cleared_since") and candidate["cleared_at"]
+    [dry] = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)
+    assert (dry["would_record"], dry["purchase_ids"]) == (0, "")
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 2 and lines[-1].startswith(f"{d11_tool.REFUSED_PREFIX}ids_not_candidates")
+    assert await d11_blocks.list_blocks(rail="a2a", domain=D11_MERCHANT, open_only=True) == []
+    assert await d11_blocks.is_clear("a2a", D11_MERCHANT) is True, "the clearance stands"
+
+
+async def test_a_captcha_met_after_the_latest_clearance_is_recorded(d11_records, monkeypatch):
+    await _d11_met()
+    pid = await _d11_captcha_while_off(monkeypatch)
+    await _d11_clear_merchant()
+    backdate = ("CURRENT_TIMESTAMP - INTERVAL '30 days'" if IS_POSTGRES else "datetime('now', '-30 days')")
+    await database.execute(f"UPDATE {d11_blocks.TABLE} SET cleared_at = {backdate}")  # cleared well before the CAPTCHA
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [candidate] = [c for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX) if c["purchase_id"] == pid]
+    assert (candidate["usable"], candidate["held_back"]) == (True, None) and candidate["cleared_at"]
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", pid, "--apply")
+    assert code == 0 and _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX)[0]["recorded"] == 1
+
+
+async def test_a_clearance_on_another_rail_or_merchant_holds_nothing_back(d11_records, monkeypatch):
+    await _d11_met()
+    pid = await _d11_captcha_while_off(monkeypatch)
+    await _ago("terminal_at", 3600, pid)
+    assert await d11_blocks.record_block("reap", D11_MERCHANT, "block", source=d11_blocks.SOURCE_OPERATOR,
+                                         recorded_by=D11_STAFF) == "recorded"
+    [event] = await d11_blocks.list_blocks(rail="reap", domain=D11_MERCHANT, open_only=True)
+    assert await d11_blocks.clear_blocks("reap", D11_MERCHANT, ids=[event["id"]], basis="written_permission",
+                                         cleared_by=D11_STAFF, evidence="ticket OPS-0003") == 1
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    [candidate] = [c for c in _d11_payloads(lines, d11_tool.CANDIDATE_PREFIX) if c["purchase_id"] == pid]
+    assert (candidate["usable"], candidate["held_back"], candidate["cleared_at"]) == (True, None, None)
+
+
+async def test_a_rerun_with_the_same_ids_after_an_apply_past_the_cap_is_a_duplicate_not_a_refusal(
+        d11_records, monkeypatch):
+    first, second = await _d11_captcha_while_off(monkeypatch), await _d11_captcha_while_off(monkeypatch)
+    monkeypatch.setattr(d11_tool, "BACKFILL_MAX", 1)
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF)
+    listed = _d11_payloads(lines, d11_tool.DRY_RUN_PREFIX)[0]["purchase_ids"]
+    assert listed in (first, second)
+    assert (await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", listed, "--apply"))[0] == 0
+    # The recorded one now sorts after the other, past the cap of one: the rerun still reads it by its id.
+    code, lines = await _d11_run_tool("backfill-captcha", "--by", D11_STAFF, "--purchase-ids", listed, "--apply")
+    assert code == 0 and _d11_payloads(lines, d11_tool.BACKFILLED_PREFIX) == [{"recorded": 0, "duplicate": 1, "failed": 0}]
+
+
+# ── markets other than the US (services/payment_orchestration/a2a_markets.py) ─────────────────────────────
+
+
+JP_ADDRESS = {
+    "firstName": "Hana", "lastName": "Example", "phone": "+81312345678", "addressLine1": "1-1 Example-cho",
+    "city": "Chiyoda", "region": "13", "postalCode": "100-0001", "country": "JP",
+}
+JPY_ENV = {
+    "A2A_RAIL_MARKETS": "US,JP",
+    worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV: "1500,JPY:1000",
+    worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV: "1000,JPY:1500",
+    worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV: "20000,JPY:30000",
+    rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV: "USD:50000,JPY:30000",
+}
+
+
+@pytest.fixture
+def jp_on(monkeypatch):
+    for name, value in JPY_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("text,currency,minor", [
+    ("CA$25.00", "CAD", 2500), ("C$ 25.00", "CAD", 2500), ("CAD 25.00", "CAD", 2500), ("25.00 CAD", "CAD", 2500),
+    ("$25.00", "CAD", None), ("A$12.30", "AUD", 1230), ("AU$1,234.56", "AUD", 123456), ("A$12.30", "CAD", None),
+    ("NZ$9.90", "NZD", 990), ("S$9.90", "SGD", 990), ("SG$9.90", "SGD", 990), ("NT$330", "TWD", 33000),
+    ("NT$330.50", "TWD", 33050), ("$330", "TWD", None), ("NT$330", "USD", None),
+    ("JPY 1,500", "JPY", 1500), ("1,500円", "JPY", 1500), ("JP¥1500", "JPY", 1500), ("¥1,500", "JPY", None),
+    ("JPY 1,500.00", "JPY", None), ("₩15,000", "KRW", 15000), ("15,000원", "KRW", 15000), ("KRW 15000", "KRW", 15000),
+    ("₩15,000.00", "KRW", None), ("HK$10.00", "HKD", 1000), ("HKD 1,234.50", "HKD", 123450), ("$10.00", "HKD", None),
+    ("HK$10.00", "USD", None), ("HK$10.00", "TWD", None), ("25.00", "CAD", None), ("CA$25.00", "USD", None),
+    ("€23,00", "EUR", None),
+])
+def test_a_total_outside_usd_is_read_only_by_a_mark_that_names_its_currency(text, currency, minor):
+    assert worker.checkout_total_minor(text, currency) == minor
+
+
+@pytest.mark.parametrize("country", ["US", "CA", "AU", "JP", "NZ", "SG", "KR", "TW", "HK", "GB"])
+def test_the_checkout_shipping_needs_no_state_in_any_market(country):
+    shipping = {"email": EMAIL, "first_name": "Pat", "last_name": "Example", "phone": "+15125550100",
+                "country": country, "address1": "1 Main St", "city": "Somewhere"}
+    assert a2a_rail.checkout_shipping(shipping) == shipping  # the store platform's to ask for
+    assert a2a_rail.checkout_shipping({**shipping, "state": "XX"})["state"] == "XX"
+
+
+def test_a_ceiling_outside_usd_needs_its_own_three_entries_and_is_in_its_minor_units(monkeypatch, jp_on):
+    row = {"currency": "JPY", "our_price_minor": 4650, "quantity": 2}
+    # yen are whole units: 9300 + 10% (930) + 1500 shipping
+    assert worker.checkout_ceiling(row) == (9300 + 930 + 1500, worker.CEILING_SOURCE_ALLOWANCE_V1)
+    assert worker.checkout_ceiling({"currency": "JPY", "our_price_minor": 1, "quantity": 1})[0] == 1 + 1 + 1500
+    for name in (worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV,
+                 worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV):
+        for value in ("1500", "", "JPY:x", "JPY:-1", "USD:1000"):  # a bare value is USD's, never JPY's
+            if value == "" and name == worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV:
+                continue  # the cap blank is no cap (test_the_ceiling_cap_is_optional)
+            monkeypatch.setenv(name, value)
+            with pytest.raises(worker.CeilingRefused) as raised:
+                worker.checkout_ceiling(row)
+            assert (raised.value.code, raised.value.refused) == (worker.CHECKOUT_CEILING_UNCONFIGURED, True), (name, value)
+        monkeypatch.setenv(name, JPY_ENV[name])
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "20000,JPY:11729")
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling(row)
+    assert raised.value.code == worker.CHECKOUT_CEILING_OVER_CAP
+
+
+def test_the_usd_ceiling_reads_as_before_and_a_usd_entry_wins_over_a_bare_value(monkeypatch, jp_on):
+    row = {"currency": "USD", "our_price_minor": 10000, "quantity": 1}
+    assert worker.checkout_ceiling(row)[0] == 10000 + 1500 + 1000  # the bare values, unchanged
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,USD:1000,JPY:1000")
+    assert worker.checkout_ceiling(row)[0] == 10000 + 1000 + 1000
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "JPY:1000")
+    assert worker.checkout_ceiling(row)[0] == 10000 + 1500 + 1000  # no USD entry: the USD default
+
+
+@pytest.mark.parametrize("markets", [None, "", "US", "CA"])
+def test_a_ceiling_in_a_currency_whose_market_is_not_on_is_refused(monkeypatch, jp_on, markets):
+    if markets is None:
+        monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
+    else:
+        monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": "JPY", "our_price_minor": 4650, "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == (worker.CHECKOUT_CURRENCY_UNSUPPORTED, True)
+
+
+async def _jp_unlocked():
+    pid = (await ledger.create_purchase(
+        agent_id="agent_w", agent_user_ref_hash="h" * 64, merchant_domain="merchant.example",
+        checkout_url="https://merchant.example/cart/40000000001:1", currency="JPY", our_price_minor=4650,
+        buyer_email=EMAIL, shipping_address=JP_ADDRESS))["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)), pid) == "method_ready"
+    return pid
+
+
+@pytest.mark.usefixtures("jp_on")
+async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_yen_total():
+    pid = await _jp_unlocked()
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "approval_page_issued"
+    expected = 4650 + 465 + 1500
+    row = await _row(pid)
+    assert (row["quoted_total_minor"], rail.payload("payment.token-setup#submit")["amount_cents"]) == (expected, expected)
+    await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "placing"
+    setup = rail.payload("checkout.setup#submit")
+    assert (setup["shipping"]["country"], setup["shipping"]["state"], setup["shipping"]["zip_code"]) == (
+        "JP", "13", "100-0001")
+    rail = Rail().on("checkout.await#poll", _checkout_result(total="JPY 6,615"))
+    assert await _step(rail, pid) == "completed"
+    assert (await _row(pid))["final_total_minor"] == 6615
+
+
+@pytest.mark.parametrize("total,code", [("¥6,615", "checkout_total_unverified"), ("$66.15", "checkout_total_unverified"),
+                                        ("JPY 6,616", "checkout_total_over_approved")])
+@pytest.mark.usefixtures("jp_on")
+async def test_a_yen_total_that_does_not_read_as_yen_or_is_over_the_ceiling_is_held(total, code):
+    pid = await _jp_unlocked()
+    assert await _step(_lock_rail(), pid) == "approval_page_issued"
+    await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+    assert await _step(_approved(Rail()), pid) == "placing"
+    assert await _step(Rail().on("checkout.await#poll", _checkout_result(total=total)), pid) == code
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", code)
+    assert await _step(Rail(), pid) == "checkout_held"  # held for a human: nothing more is read or sent
+
+
+async def test_a_yen_purchase_never_mints_while_its_market_is_off(monkeypatch, jp_on):
+    pid = await _jp_unlocked()
+    await database.execute("UPDATE a2a_rail_purchases SET order_id = :o, quoted_total_minor = :t WHERE id = :i",
+                           {"o": ORDER, "t": TOTAL, "i": pid})
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "failed"
+    assert "payment.token-setup#submit" not in rail.actions()
+    assert (await _row(pid))["last_error_code"] == "token_currency_unsupported"
+
+
+# ── review follow-ups: the address's market, and amounts outside USD ─────────────────────────────────────
+
+
+CA_ADDRESS = {
+    "firstName": "Pat", "lastName": "Example", "phone": "+16135550100", "addressLine1": "1 Example St",
+    "city": "Ottawa", "region": "ON", "postalCode": "K1A 0B1", "country": "CA",
+}
+CAD_ENV = {
+    "A2A_RAIL_MARKETS": "US,CA",
+    worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV: "1500,CAD:1500",
+    worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV: "1000,CAD:1500",
+    worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV: "20000,CAD:30000",
+    rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV: "USD:50000,CAD:30000",
+}
+
+
+@pytest.fixture
+def ca_on(monkeypatch):
+    for name, value in CAD_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+async def _cad_unlocked(address):
+    pid = (await ledger.create_purchase(
+        agent_id="agent_w", agent_user_ref_hash="h" * 64, merchant_domain="merchant.example",
+        checkout_url="https://merchant.example/cart/40000000001:1", currency="CAD", our_price_minor=4650,
+        buyer_email=EMAIL, shipping_address=address))["id"]
+    assert await _step(Rail().on("payment.method-view#submit", _methods(VISA)), pid) == "method_ready"
+    return pid
+
+
+@pytest.mark.usefixtures("ca_on")
+async def test_a_cad_purchase_with_a_us_address_never_locks_or_mints():
+    pid = await _cad_unlocked(ADDRESS)  # a US (TX) address on a purchase priced in CAD
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "failed"
+    assert "payment.token-setup#submit" not in rail.actions()
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", worker.SHIPPING_MARKET_MISMATCH)
+
+
+@pytest.mark.usefixtures("ca_on")
+async def test_a_locked_cad_purchase_with_a_us_address_never_mints():
+    pid = await _cad_unlocked(ADDRESS)
+    await database.execute("UPDATE a2a_rail_purchases SET order_id = :o, quoted_total_minor = :t WHERE id = :i",
+                           {"o": ORDER, "t": TOTAL, "i": pid})
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "failed"
+    assert "payment.token-setup#submit" not in rail.actions()
+    assert (await _row(pid))["last_error_code"] == worker.SHIPPING_MARKET_MISMATCH
+
+
+@pytest.mark.usefixtures("ca_on")
+async def test_the_token_step_refuses_another_markets_address_even_past_the_lock(monkeypatch):
+    """`_start_token`'s own check, should a row reach it without the lock branch's."""
+    pid = await _cad_unlocked(CA_ADDRESS)
+    await database.execute("UPDATE a2a_rail_purchases SET order_id = :o, quoted_total_minor = :t WHERE id = :i",
+                           {"o": ORDER, "t": TOTAL, "i": pid})
+    await database.execute("UPDATE a2a_rail_purchases SET shipping_address = :a WHERE id = :i",
+                           {"a": json.dumps(ADDRESS), "i": pid})
+    monkeypatch.setattr(worker, "_checkout_setup", lambda row: object())  # past the lock branch's checks
+    real, calls = worker.a2a_markets.address_matches_currency, []
+
+    def _lock_branch_passes(address, currency):
+        calls.append(currency)
+        return True if len(calls) == 1 else real(address, currency)  # the lock branch's call passes; the next is real
+
+    monkeypatch.setattr(worker.a2a_markets, "address_matches_currency", _lock_branch_passes)
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "failed"
+    assert "payment.token-setup#submit" not in rail.actions()
+    assert (await _row(pid))["last_error_code"] == worker.SHIPPING_MARKET_MISMATCH
+
+
+def test_the_relay_is_never_built_with_another_markets_address(ca_on):
+    row = {"id": "ap_0123456789abcdef01234567", "buyer_email": EMAIL, "checkout_url": "https://merchant.example/c",
+           "currency": "CAD", "quoted_total_minor": 5000}
+    assert worker._checkout_setup({**row, "shipping_address": ADDRESS}) is None
+    setup = worker._checkout_setup({**row, "shipping_address": CA_ADDRESS})
+    assert setup is not None and setup.currency == "CAD" and setup.shipping["country"] == "CA"
+    assert worker._checkout_setup({**row, "currency": "USD", "shipping_address": ADDRESS}).currency == "USD"
+
+
+def test_a_relay_is_built_without_a_zip_code_when_the_buyer_gave_no_postcode(monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK")
+    hk = {"firstName": "Pat", "lastName": "Example", "phone": "+85221234567", "addressLine1": "1 Example Road",
+          "city": "Kowloon", "country": "HK"}
+    row = {"id": "ap_0123456789abcdef01234567", "buyer_email": EMAIL, "checkout_url": "https://merchant.example/c",
+           "currency": "HKD", "quoted_total_minor": 10000, "shipping_address": hk}
+    setup = worker._checkout_setup(row)
+    assert setup is not None and setup.currency == "HKD"
+    assert setup.shipping["country"] == "HK" and "zip_code" not in setup.shipping and "state" not in setup.shipping
+    assert worker._checkout_setup({**row, "currency": "USD"}) is None  # an HK address in USD: another market's
+    us_without_zip = {**ADDRESS}
+    us_without_zip.pop("postalCode")
+    us_setup = worker._checkout_setup({**row, "currency": "USD", "shipping_address": us_without_zip})
+    assert us_setup is not None and "zip_code" not in us_setup.shipping and us_setup.shipping["state"] == "TX"
+    assert worker._checkout_setup({**row, "currency": "USD", "shipping_address": ADDRESS}).shipping["zip_code"] == (
+        "78701")  # one given is sent
+
+
+def _setup_with(*datas):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(credential_fields_stripped=0, text_amounts_refused=False,
+                           cards=[SimpleNamespace(data=d) for d in datas])
+
+
+MEASURED_CARD = {"merchant": "merchant.example", "cardLast4": "3478", "cardBrand": "visa",
+                 "shipping": {"email": EMAIL, "city": "Chiyoda", "zip_code": "100-0001", "state": "13"}}
+
+
+@pytest.mark.parametrize("data,currency,ceiling,refused", [
+    ({"total": "15.00", "currency": "USD"}, "JPY", 1500, True),   # a USD total against a yen ceiling
+    ({"total": "24.00", "currency": "USD"}, "CAD", 2500, True),   # a USD total against a CAD ceiling
+    ({"total": "24.00", "currency": "CAD"}, "CAD", 2500, True),   # no measured CAD shape: refused too
+    ({"total": "1,500円"}, "JPY", 1500, True),
+    ({"note": "合計 1,500円"}, "JPY", 1500, True),
+    ({"note": "15,000원"}, "KRW", 15000, True),
+    ({"note": "1500円"}, "JPY", 1500, True),          # no grouping comma: only the letter-currency rule sees it
+    ({"note": "15000원"}, "KRW", 15000, True),
+    ({"items": ["1万円"]}, "JPY", 10000, True),
+    ({"note": "HK$100"}, "HKD", 10000, True),
+    ({"note": "100港幣"}, "HKD", 10000, True),        # a number then 港幣 / 港元: the Han word after the 港
+    ({"note": "100 港元"}, "HKD", 10000, True),
+    ({"note": "330新台幣"}, "TWD", 33000, True),
+    ({**MEASURED_CARD, "shipping": {"email": EMAIL, "city": "Kowloon", "country": "HK"}}, "HKD", 10000, False),
+    (MEASURED_CARD, "JPY", 1500, False),                         # nothing money-like: the token cap decides
+    ({**MEASURED_CARD, "shipping": {**MEASURED_CARD["shipping"], "address1": "1-2 円山町"}}, "JPY", 1500, False),
+    ({"total": "15.00", "currency": "USD"}, "USD", 1500, False),  # USD unchanged: S1 within the ceiling
+    ({"total": "15.01", "currency": "USD"}, "USD", 1500, True),
+])
+def test_outside_usd_a_card_with_any_amount_is_refused(data, currency, ceiling, refused):
+    assert worker.setup_answer_refused(_setup_with(data), ceiling, currency) is refused
+
+
+@pytest.mark.parametrize("text,currency,ceiling,refused", [
+    ("Total: $15.00", "JPY", 1500, True),
+    ("1,500円", "JPY", 1500, True),
+    ("お支払い 1500円です", "JPY", 1500, True),
+    ("Total JPY 1500", "JPY", 1500, True),
+    ("15,000원 결제", "KRW", 15000, True),
+    ("Total: HK$100.00", "HKD", 10000, True),
+    ("共 100 港幣", "HKD", 10000, True),
+    ("Deliver to 1 Example Road, Kowloon", "HKD", 10000, False),
+    ("Ship to 3 台中市", "TWD", 33000, False),  # 台 is not a currency word alone
+    ("Total: CA$24.00", "CAD", 2500, True),
+    ("Your order is ready to confirm.", "JPY", 1500, False),
+    ("Ship to 1-2 円山町, 150-0044", "JPY", 1500, False),
+    ("Total: $15.00", "USD", 1500, False),  # USD unchanged
+    ("Total: $15.01", "USD", 1500, True),
+])
+def test_outside_usd_prose_with_any_amount_is_refused(text, currency, ceiling, refused):
+    assert a2a_rail._text_parts_refused(_text_only(text), None, ceiling, currency) is refused
+
+
+@pytest.mark.parametrize("text,shaped", [
+    # F1: a prefixed Han currency word is money whatever follows it; a bare 元 may begin a place name.
+    ("100 港元整", True), ("100 港幣整", True), ("100 台幣元", True), ("100港幣", True), ("2 元朗", False),
+    ("1-2 元町", False), ("1500 円", True),
+    # F2: a currency word before the number, NTD, a market's code in any case, 蚊, and more total words.
+    ("港幣 100", True), ("新台幣 330", True), ("新台幣330元", True), ("NTD 330", True), ("330 NTD", True),
+    ("100 hkd", True), ("twd330", True), ("100蚊", True), ("總數 100", True), ("收費 50", True), ("運費 30", True),
+    ("add 2 all", False), ("3 top picks", False), ("Ship to 3 台中市", False), ("香港 2 號", False),
+    # A spaced 蚊 is money only when no Han character follows it (蚊帳 a mosquito net, 蚊子街 a street).
+    ("1 蚊帳", False), ("No. 5 蚊子街", False), ("100 蚊", True), ("100 蚊 total", True), ("5蚊帳", True),
+    # F3 (before KR / TW / HK go on): 塊 / 块, a spaced bare word before any other Han character, Han numerals, NT.
+    ("330塊", True), ("330 块", True), ("330塊錢", True), ("100 元整", True), ("100 蚊一件", True),
+    ("二百蚊", True), ("港幣一百元", True), ("兩千円", True), ("新台幣三百", True), ("十一円", True),
+    ("NT 330", True), ("NT330", True),
+    ("3-1-2 元麻布", False), ("1 蚊香", False), ("関東一円にお届け", False), ("Darwin NT 0800", False),
+    ("NTUC 5", False), ("3丁目1-2", False),
+    # B1: another country's currency word after or before a number.
+    ("100美元", True), ("100 美元", True), ("100韓元", True), ("100 韩元", True), ("15000韓幣", True),
+    ("15000 韓圜", True), ("100日元", True), ("100人民幣", True), ("100欧元", True), ("100澳元", True), ("100加元", True),
+    ("100新加坡元", True), ("100新幣", True), ("100紐元", True), ("100美金", True), ("美金100", True), ("港紙100", True),
+    ("100港紙", True), ("美元 100", True), ("韓元15000", True),
+    ("3單元", False), ("2次元", False), ("公元2026年", False), ("多元 3", False),
+    # B2: Hangul numerals before 원 (a magnitude in the run), and kana yen.
+    ("만원", True), ("만 원", True), ("천원", True), ("오만원", True), ("삼만 오천 원", True), ("만원이에요", True),
+    ("1500 えん", True), ("1500えん", True),
+    ("사원", False), ("구원", False), ("지원 3", False), ("3えんぴつ", False),
+    # Bare Han numerals with no currency word are counts as often as money: not read (the owner's call).
+    ("3萬", False), ("二千五百", False),
+    # B3, accepted as fail-closed refusals (the owner's call): words that begin like money, and 塊 as a counter.
+    ("2 円形", True), ("3 円筒", True), ("5 蚊取線香", True), ("2 元気", True), ("1 元旦", True), ("百元店", True),
+    ("NT 330ml", True), ("3塊蛋糕", True), ("6塊", True),
+    # P3: currency words in Hangul and katakana, spaced Han words, Han numerals before another country's word.
+    ("100달러", True), ("100 위안", True), ("15000 원화", True), ("100불", True), ("100ドル", True), ("100ウォン", True),
+    ("100ユーロ", True), ("100 美 元", True), ("一百美元", True), ("五千韓元", True), ("100美刀", True), ("100英镑", True),
+    ("3 單 元", False), ("三單元", False),
+    # Before KR / TW / HK go on: 弗 (the older dollar), the Cantonese euro, and "nt" in any case on either side.
+    ("100 弗", True), ("100弗", True), ("二百弗", True), ("100 歐羅", True), ("100欧罗", True), ("歐羅 100", True),
+    ("100 nt", True), ("100nt", True), ("330 NT", True), ("nt 330", True), ("Nt330", True), ("1,500 nt", True),
+    ("nt 0800", False), ("Darwin 0800 NT", False), ("Darwin nt 0800", False), ("2 ntuc", False), ("NTUC 5", False),
+    ("can't 5", False), ("3 nth", False), ("plant 3", False), ("Grant 5", False), ("Mount 2", False),
+])
+def test_outside_usd_the_hong_kong_and_taiwan_amount_shapes(text, shaped):
+    assert amounts.text_amount_shaped(text) is shaped
+
+
+@pytest.mark.parametrize("probe", ["만 " * 10000, "1美" * 10000, "만 " * 995, "1美" * 995, "1" * 50000])
+def test_outside_usd_every_scan_is_bounded(probe):
+    # P1: no reader runs on unbounded text (one provider answer may be 1 MiB); a longer part is refused unread.
+    import time
+
+    started = time.monotonic()
+    shaped = amounts.text_amount_shaped(probe)
+    assert time.monotonic() - started < 0.5
+    if len(probe) > amounts.TEXT_SCAN_MAX_CHARS:
+        assert shaped is True
+    started = time.monotonic()
+    assert amounts.confirm_card_refused_outside_usd({"items": [probe] * 50}) is True  # over the card cap: refused
+    assert time.monotonic() - started < 0.5
+
+
+def test_outside_usd_the_cards_of_one_answer_are_capped_together():
+    # Each card under its own cap, the answer's cards over the total: refused unread, before any card is scanned.
+    card = {"items": ["Your order is on its way."] * 600}  # ~16,800 JSON characters, no amount
+    size = len(json.dumps(card, ensure_ascii=False))
+    assert size < amounts.CARD_SCAN_MAX_JSON_CHARS and not amounts.confirm_card_refused_outside_usd(card)
+    fit = amounts.CARDS_SCAN_MAX_TOTAL_JSON_CHARS // size
+    assert fit >= 2
+    assert amounts.cards_refused_outside_usd([card] * fit) is False
+    assert amounts.cards_refused_outside_usd([card] * (fit + 1)) is True
+    assert worker.setup_answer_refused(_setup_with(*[card] * fit), 5000, "HKD") is False
+    assert worker.setup_answer_refused(_setup_with(*[card] * (fit + 1)), 5000, "HKD") is True
+    assert amounts.cards_refused_outside_usd([]) is True  # no card: refused, as before
+    assert worker.setup_answer_refused(_setup_with(), 5000, "HKD") is True
+
+
+def test_the_card_total_cap_is_exact():
+    # Four cards of short prose parts (no amount, each part under the text cap), padded to exactly a quarter of the cap.
+    quarter = amounts.CARDS_SCAN_MAX_TOTAL_JSON_CHARS // 4
+    items = ["on its way"] * ((quarter - 20) // 14)
+    pad = quarter - len(json.dumps({"items": items + [""]}, ensure_ascii=False))
+    at = {"items": items + ["x" * pad]}
+    assert len(json.dumps(at, ensure_ascii=False)) == quarter and not amounts.confirm_card_refused_outside_usd(at)
+    assert amounts.cards_refused_outside_usd([at] * 4) is False  # exactly at the cap
+    over = {"items": items + ["x" * (pad + 1)]}
+    assert amounts.cards_refused_outside_usd([at] * 3 + [over]) is True  # one character over
+
+
+def test_outside_usd_many_cards_are_measured_before_any_is_scanned(monkeypatch):
+    scanned = []
+    monkeypatch.setattr(amounts, "confirm_card_refused_outside_usd", lambda d: scanned.append(d) or False)
+    assert amounts.cards_refused_outside_usd([{"n": "x" * 15000}] * 3) is True
+    assert scanned == []
+
+
+def test_outside_usd_prose_over_the_total_cap_is_refused_unread():
+    part = "Your order is on its way. " * 70  # ~1820 characters, no amount
+    assert not amounts.text_amount_shaped(part)
+    assert a2a_rail._text_parts_refused(_text_only(part), None, 5000, "HKD") is False
+    four = _task(*[{"kind": "text", "text": part}] * 4)  # ~7300 characters in all: under the total cap
+    assert a2a_rail._text_parts_refused(four, None, 5000, "HKD") is False
+    five = _task(*[{"kind": "text", "text": part}] * 5)  # each part under its cap, ~9100 in all: refused unread
+    assert a2a_rail._text_parts_refused(five, None, 5000, "HKD") is True
+    assert a2a_rail._text_parts_refused(five, None, 5000, "USD") is False  # USD keeps its own (measured) reading
+
+
+def test_the_relay_carries_a_region_and_postcode_as_the_buyer_gave_them():
+    # No address rules of ours: the store's checkout and Visa judge the address.
+    row = {"id": "ap_0123456789abcdef01234567", "buyer_email": EMAIL, "checkout_url": "https://merchant.example/c",
+           "currency": "USD", "quoted_total_minor": 5000, "merchant_domain": "merchant.example"}
+    for over in ({"region": "ON"}, {"postalCode": "K1A 0B1"}, {"region": "Texas", "postalCode": "787011234"}):
+        setup = worker._checkout_setup({**row, "shipping_address": {**ADDRESS, **over}})
+        assert setup is not None, over
+        sent = {"region": setup.shipping.get("state"), "postalCode": setup.shipping.get("zip_code")}
+        assert {k: sent[k] for k in over} == over
+
+
+@pytest.mark.parametrize("text,currency", [("CA$12.00 USD", "CAD"), ("CA$12.00 USD", "USD"), ("$12.00 CAD", "USD"),
+                                           ("JPY 1,500 USD", "JPY")])
+def test_a_total_with_two_currencies_reads_as_neither(text, currency):
+    assert worker.checkout_total_minor(text, currency) is None
+
+
+@pytest.mark.parametrize("name,value", [
+    (worker.A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, "1500,JPY:20000"),       # out of range: never a USD default
+    (worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:999999999"),
+    (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "20000,JPY:0"),
+    (worker.A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, "JPY:30000,20000"),     # a bare value only comes first
+    (worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1,500"),  # a thousands separator
+])
+def test_an_unusable_non_usd_entry_refuses_and_never_takes_the_usd_default(monkeypatch, jp_on, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(worker.CeilingRefused) as raised:
+        worker.checkout_ceiling({"currency": "JPY", "our_price_minor": 4650, "quantity": 1})
+    assert (raised.value.code, raised.value.refused) == (worker.CHECKOUT_CEILING_UNCONFIGURED, True)
+
+
+@pytest.mark.parametrize("value,shipping", [("2,000", 1000), ("USD:1,000", 1000), ("1,000", 1000), ("2000", 2000),
+                                            ("USD:2000", 2000), ("2000,JPY:1500", 2000)])
+def test_a_usd_value_with_a_thousands_separator_falls_back_to_the_default_as_before(monkeypatch, caplog, value,
+                                                                                   shipping):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, value)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        ceiling = worker.checkout_ceiling({"currency": "USD", "our_price_minor": 10000, "quantity": 1})[0]
+    assert ceiling == 10000 + 1500 + shipping
+    assert ("," in value and ":" not in value.split(",")[1]) == any(
+        "not CUR:value entries" in r.getMessage() for r in caplog.records)
+
+
+# ── delta review of fbcecf3ed: every amount shape outside USD, and the rest ─────────────────────────────
+
+
+#: Every shape the delta review named: each must refuse on a non-USD purchase.
+NON_USD_PROSE_AMOUNTS = [
+    "1500 yen", "15000 won", "1500 円", "合計 1500", "総額 1500", "お会計は1500です", "15 Canadian dollars",
+    "Order value 1500", "合计1500元", "총액 15000", "15000 원", "1500円送料", "Amount: 1500", "20 NZ dollars",
+]
+#: What a confirm card or prose holds that is not an amount: never refused for it.
+NON_USD_NOT_AMOUNTS = [
+    "3丁目1-2", "〒150-0043", "Qty 2", "2026-11-27", "円山町", "1-2 円山町", "1-2 元町", "1 원효로",
+    "Ship to 1-2 円山町, 150-0044", "Your order is ready to confirm.", "15 entries",
+]
+
+
+@pytest.mark.parametrize("text", NON_USD_PROSE_AMOUNTS)
+def test_outside_usd_every_amount_shape_in_prose_refuses(text):
+    assert a2a_rail._text_parts_refused(_text_only(text), None, 150000, "JPY") is True
+
+
+@pytest.mark.parametrize("text", NON_USD_NOT_AMOUNTS)
+def test_outside_usd_addresses_postcodes_quantities_and_dates_do_not_refuse(text):
+    assert a2a_rail._text_parts_refused(_text_only(text), None, 150000, "JPY") is False
+    assert worker.setup_answer_refused(_setup_with({**MEASURED_CARD, "note": text}), 150000, "JPY") is False
+
+
+@pytest.mark.parametrize("data", [
+    {"note": "1500 円"}, {"note": "1500 yen"}, {"合計": "1500"}, {"总计": "1500"}, {"label": "15000 won"},
+    {"合計": "15000"}, {"summary": {"総額": "1500"}}, {"lines": [{"金額": "1500"}]},
+    {"合計 1500": None}, {"1500円": True},  # an amount written as the key alone
+])
+def test_outside_usd_every_amount_shape_on_a_card_refuses(data):
+    assert worker.setup_answer_refused(_setup_with(data), 1500, "JPY") is True
+
+
+@pytest.mark.parametrize("ceiling", [None, 0, -1, True])
+def test_outside_usd_no_positive_ceiling_refuses_even_a_card_without_an_amount(ceiling):
+    assert worker.setup_answer_refused(_setup_with(MEASURED_CARD), ceiling, "JPY") is True
+    assert worker.setup_answer_refused(_setup_with(MEASURED_CARD), 1500, "JPY") is False
+
+
+async def test_a_relay_setup_without_a_currency_reads_its_prose_strictly():
+    """`CheckoutSetup.currency` None is not USD: an amount within the ceiling is still refused."""
+    answer = _task({"kind": "text", "text": "Order total: $51.49"},
+                   _card("checkout.confirm", {"merchant": "merchant.example"}, ("confirm",), kind="confirm"))
+    relay = await _relay(_Provider(_token_result(), answer), setup=_setup(ceiling_minor=TOTAL, currency=None))
+    assert relay.checkout.text_amounts_refused is True
+    relay = await _relay(_Provider(_token_result(), answer), setup=_setup(ceiling_minor=TOTAL, currency="USD"))
+    assert relay.checkout.text_amounts_refused is False
+
+
+@pytest.mark.usefixtures("ca_on")
+async def test_a_legacy_row_on_the_approval_page_with_another_markets_address_fails_by_name():
+    pid = await _cad_unlocked(CA_ADDRESS)
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "approval_page_issued"
+    await database.execute("UPDATE a2a_rail_purchases SET shipping_address = :a WHERE id = :i",
+                           {"a": json.dumps(ADDRESS), "i": pid})
+    await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
+    rail = Rail()
+    assert await _step(rail, pid) == "failed"
+    assert rail.sent == []
+    assert (await _row(pid))["last_error_code"] == worker.SHIPPING_MARKET_MISMATCH
+
+
+def test_a_currency_named_twice_reads_the_first_and_says_so(monkeypatch, caplog, jp_on):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "1000,JPY:1500,JPY:9000")
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        assert worker.checkout_ceiling({"currency": "JPY", "our_price_minor": 4650, "quantity": 1})[0] == (
+            4650 + 465 + 1500)
+    assert any("names JPY twice" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("value", [",2000", "USD:2000,1500"])
+def test_a_bare_value_after_another_entry_is_unusable_and_logged(monkeypatch, caplog, value):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, value)
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        assert worker.checkout_ceiling({"currency": "USD", "our_price_minor": 10000, "quantity": 1})[0] == (
+            10000 + 1500 + 1000)
+    assert any("not CUR:value entries" in r.getMessage() for r in caplog.records)
+
+
+# ── a checkout RESULT's total in S1's flat-total reading (checkout_amounts.stated_usd_total_minor) ──
+def _s1_result(total, currency):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": total, "errors": [], "order_id": "#1042", "cardLast4": "3478", "duration_ms": 41000}
+    if currency is not None:
+        data["currency"] = currency
+    return _task(_card("checkout.result", data))
+
+
+async def test_a_flat_total_with_its_own_usd_completes_at_that_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["state"], row["final_total_minor"], row["merchant_order_id"]) == ("completed", 2198, "1042")
+
+
+@pytest.mark.parametrize("total,currency,shape", [
+    ("21.98", None, "99.99"), ("21.98", "CAD", "99.99"), (2198, "USD", "9999"), ("21.98 dollars", "USD", "99.99 dollars"),
+])
+async def test_a_flat_total_without_its_usd_is_held_and_its_shape_is_logged(total, currency, shape, caplog):
+    pid = await _placing()
+    with caplog.at_level(logging.WARNING, logger=worker.__name__):
+        outcome = await _step(Rail().on("checkout.await#poll", _s1_result(total, currency)), pid)
+    assert outcome == "checkout_total_unverified"
+    row = await _row(pid)
+    assert (row["state"], row["final_total_minor"], row["last_error_code"]) == ("paying", None, "checkout_total_unverified")
+    lines = [r.getMessage() for r in caplog.records if "checkout total unverified" in r.getMessage()]
+    assert len(lines) == 1 and f"total_shape={shape} " in lines[0]
+    assert "2198" not in lines[0] and "21.98" not in lines[0]
+
+
+@pytest.mark.parametrize("total,currency,minor", [
+    ("21.98", "USD", 2198), ("21.98", "usd", 2198), (21.98, "USD", 2198), ("0.50", "USD", 50),
+])
+def test_a_bare_two_decimal_total_reads_only_beside_the_answers_own_usd(total, currency, minor):
+    assert amounts.stated_usd_total_minor(total, currency) == minor
+
+
+@pytest.mark.parametrize("total,currency", [
+    ("21.98", None), ("21.98", "CAD"), ("21.98", "Usd"), ("21.98", " USD"), (2198, "USD"), (21, "USD"),
+    (True, "USD"), ("21.9", "USD"), ("21", "USD"), ("$21.98", "USD"), ("-21.98", "USD"), (-21.98, "USD"),
+    (21.985, "USD"), ("21.98 ", "USD"), ("021.98", "USD"), ("1,021.98", "USD"), (None, "USD"), ({"v": "21.98"}, "USD"),
+])
+def test_anything_else_is_not_read_as_a_stated_usd_total(total, currency):
+    assert amounts.stated_usd_total_minor(total, currency) is None
+
+
+def test_value_shape_masks_every_digit_and_keeps_only_marks():
+    assert worker.value_shape("21.98") == "99.99"
+    assert worker.value_shape("$21.98 USD") == "$99.99 USD"
+    assert worker.value_shape(21.98) == "99.99" and worker.value_shape(2198) == "9999"
+    assert worker.value_shape(None) == "-" and worker.value_shape(True) == "bool"
+    assert worker.value_shape({"amount": 1}) == "dict" and worker.value_shape("€21,98") == "?99,99"
+    assert worker.value_shape("9" * 30) == "9" * worker.VALUE_SHAPE_MAX + "+"
+
+
+def test_the_measured_prod_result_total_reads():
+    # The provider's prod checkout.result (2026-12-09): total "USD $21.98" beside currency "USD".
+    assert worker.checkout_total_minor("USD $21.98", "USD") == 2198
+    assert worker.checkout_total_minor("USD $1,021.98", "USD") == 102198
+    for other in ("USD  $21.98", "USD$ 21.98", "CAD $21.98", "USD $21.98 USD x", "USD €21.98"):
+        assert worker.checkout_total_minor(other, "USD") is None, other
+    assert worker.checkout_total_minor("USD $21.98", "CAD") is None
+
+
+async def test_the_measured_prod_result_completes_at_its_total():
+    pid = await _placing()
+    outcome = await _step(Rail().on("checkout.await#poll", _s1_result("USD $21.98", "USD")), pid)
+    row = await _row(pid)
+    assert outcome == "completed" and (row["final_total_minor"], row["merchant_order_id"]) == (2198, "1042")
+
+
+# ── the buyer page's breakdown: the maximum's parts, and the store's shipping and tax once paid ──────────
+
+
+async def test_the_locked_ceiling_is_shown_with_its_parts():
+    pid = await _unlocked()
+    assert await _step(_lock_rail(), pid) == "approval_page_issued"
+    totals = view.build_view(await _row(pid))["totals"]
+    assert totals["ceiling_parts"] == {"items_minor": 4650, "tax_allowance_minor": 698, "shipping_allowance_minor": 1000}
+    assert sum(totals["ceiling_parts"].values()) == totals["quoted_total_minor"]
+
+
+def _ceiling_row(**over):
+    row = {"ceiling_source": "allowance_v1", "our_price_minor": 1199, "quantity": 1, "quoted_total_minor": 2379,
+           "currency": "USD"}
+    row.update(over)
+    return row
+
+
+def test_allowance_parts_of_the_second_prod_order():
+    assert worker.allowance_parts(_ceiling_row()) == {
+        "items_minor": 1199, "tax_allowance_minor": 180, "shipping_allowance_minor": 1000}
+    assert worker.allowance_parts(_ceiling_row(quantity=2, quoted_total_minor=2398 + 360 + 1000))["items_minor"] == 2398
+
+
+@pytest.mark.parametrize("over", [
+    {"quoted_total_minor": 2380}, {"ceiling_source": None}, {"ceiling_source": "quote_v1"}, {"our_price_minor": None},
+    {"quantity": True}, {"quoted_total_minor": "2379"}, {"currency": "JPY"},
+])
+def test_allowance_parts_are_none_unless_they_add_up(over):
+    assert worker.allowance_parts(_ceiling_row(**over)) is None
+
+
+def test_allowance_parts_are_none_once_an_allowance_env_moved(monkeypatch):
+    monkeypatch.setenv(worker.A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, "USD:1500")
+    assert worker.allowance_parts(_ceiling_row()) is None
+    assert "ceiling_parts" not in view.build_view(_ceiling_row(state="awaiting_authorization"))["totals"]
+
+
+def _measured_result(**over):
+    data = {"task_id": "ckout_abc123", "state": "completed", "success": True, "status": "payment-reached",
+            "total": "USD $21.98", "currency": "USD", "subtotal": "11.99", "shipping_fee": "9.99", "tax": None,
+            "errors": [], "order_id": "TRJUYZNNJ", "duration_ms": 41000}
+    data.update(over)
+    return data
+
+
+@pytest.mark.parametrize("over,want", [
+    ({}, (999, 0)),
+    ({"tax": "1.50", "shipping_fee": "8.49"}, (849, 150)),
+    ({"subtotal": 11.99, "shipping_fee": 9.99}, (999, 0)),
+    ({"subtotal": "USD $11.99", "shipping_fee": "$9.99", "tax": "$0.00"}, (999, 0)),
+    ({"shipping_fee": "9.98"}, None),
+    ({"shipping_fee": None}, None),
+    ({"subtotal": "eleven"}, None),
+    ({"shipping_fee": "-1.00"}, None),
+    ({"tax": "0.01"}, None),
+    ({"currency": None, "subtotal": "11.99"}, None),
+])
+def test_checkout_result_parts_keep_only_what_adds_up(over, want):
+    assert worker.checkout_result_parts(_measured_result(**over), 2198, "USD") == want
+
+
+async def test_the_measured_result_completes_with_its_shipping_and_tax_kept():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"])
+    outcome = await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid)
+    row = await _row(pid)
+    assert outcome == "completed"
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"], row["merchant_order_id"]) == (
+        2198, 999, 0, "TRJUYZNNJ")
+
+
+async def test_a_result_whose_parts_do_not_add_up_completes_without_them():
+    pid = await _placing()
+    data = _measured_result(task_id=(await _row(pid))["checkout_task_id"], shipping_fee="5.00")
+    assert await _step(Rail().on("checkout.await#poll", _task(_card("checkout.result", data))), pid) == "completed"
+    row = await _row(pid)
+    assert (row["final_total_minor"], row["shipping_minor"], row["tax_minor"]) == (2198, None, None)
+
+
+# ── ADR-033 P4: a person's exclusion of the seller, written after the purchase opened ───────────────────────────
+# The check itself (live read, snapshot, brand) is tested in tests/test_seller_exclusion_points.py and the _m4_postgres
+# file; here its verdict is set at its one seam (exclusion_check.checkout_verdict), to pin where the rail asks and what
+# each answer does.
+
+
+@pytest.fixture
+def seller_check(monkeypatch):
+    from services.seller_admission import exclusion_check as sx
+
+    calls = []
+    state = {"answer": sx.SellerVerdict(False, None, "live")}
+
+    async def _verdict(ref, *, surface, brands=None, db=None, timeout=None, snapshot_fallback=True):
+        calls.append({"ref": ref, "surface": surface, "timeout": timeout, "snapshot_fallback": snapshot_fallback})
+        if state["answer"] == "unavailable":
+            raise sx.SellerRefused(sx.SELLER_CHECK_UNAVAILABLE)
+        return state["answer"]
+
+    monkeypatch.setattr(sx, "checkout_verdict", _verdict)
+
+    def _set(answer):
+        state["answer"] = sx.SellerVerdict(True, 7, "live") if answer == "excluded" else answer
+        monkeypatch.setenv("SELLER_EXCLUSION", "on")
+
+    return {"calls": calls, "set": _set}
+
+
+async def test_seller_switch_off_the_rail_never_asks(seller_check, monkeypatch):
+    monkeypatch.delenv("SELLER_EXCLUSION", raising=False)
+    pid = await _approving()
+    assert await _step(_approved(Rail()), pid) == "placing"
+    assert seller_check["calls"] == []
+
+
+async def test_seller_excluded_before_the_token_refuses_with_nothing_sent(seller_check):
+    pid = await _locked()
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "refused"
+    row = await _row(pid)
+    assert rail.sent == [], "not even the card read"
+    assert (row["state"], row["refusal_reason"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "refused", "seller_excluded", None, None, None)
+    [call] = seller_check["calls"]
+    assert (call["surface"], call["ref"].domain, call["ref"].market) == ("a2a_rail", "merchant.example", "US")
+
+
+async def test_seller_check_unreadable_before_the_token_sends_nothing_and_asks_again(seller_check):
+    pid = await _locked()
+    seller_check["set"]("unavailable")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["payment_token_id"], row["pending_write"], row["claimed_by"]) == (
+        "quoting", None, None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+    from services.seller_admission import exclusion_check as sx
+
+    seller_check["set"](sx.SellerVerdict(False, None, "live"))
+    assert await _step(rail, pid) == "approval_page_issued", "the next tick, readable, goes on"
+
+
+async def test_seller_excluded_while_the_buyer_approves_stops_the_paid_relay(seller_check):
+    pid = await _approving()  # the token was minted while the seller was not excluded
+    seller_check["set"]("excluded")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert rail.sent == [], "no `paid`, so no checkout setup and no confirm"
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == ("failed", "seller_excluded", None)
+    assert row["payment_token_id"] == "ptk_1", "the minted token stays on the row: counted as an orphan"
+
+
+async def test_seller_excluded_before_the_await_poll_stops_that_relay_too(seller_check):
+    pid = await _approving()
+    assert await _step(Rail().on("payment.visa-action-required#paid", _await("PENDING")), pid) == "waiting_on_buyer"
+    seller_check["set"]("excluded")
+    rail = Rail().on("payment.await#poll", _token_result()).on("checkout.setup#submit", CONFIRM_CARD)
+    assert await _step(rail, pid) == "failed"
+    row = await _row(pid)
+    assert (rail.sent, row["state"], row["last_error_code"], row["pending_write"]) == (
+        [], "failed", "seller_excluded", None)
+
+
+async def test_seller_check_unreadable_at_the_relay_is_held_with_nothing_sent(seller_check):
+    pid = await _approving()
+    seller_check["set"]("unavailable")
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "seller_check_unavailable"
+    row = await _row(pid)
+    assert rail.sent == []
+    assert (row["state"], row["pending_write"], row["claimed_by"]) == ("awaiting_authorization", None, None)
+    assert str(row["last_error_code"]).endswith("seller_check_unavailable")
+
+
+async def test_seller_a_checkout_being_placed_is_never_re_checked(seller_check):
+    """Past the confirm the money write is out: the poll and the lookup are reads, never stopped."""
+    pid = await _placing()
+    seller_check["set"]("excluded")
+    before = len(seller_check["calls"])
+    rail = Rail().on("checkout.await#poll", _checkout_await())
+    await _step(rail, pid)
+    assert len(seller_check["calls"]) == before
+
+
+@pytest.mark.parametrize("missed", [0, 1, 2])
+async def test_offer_observation_counts_only_actual_confirms(monkeypatch, missed):
+    seen = []
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+
+    async def observe(db, rail, purchase, fact, at, amount, currency):
+        seen.append((purchase, fact, at, amount, currency))
+
+    monkeypatch.setattr(worker.offer_payments, "_insert", observe)
+    pid = await _approving()
+    rail = _approved(Rail(), confirm_answer=_checkout_result(total="$50.00"))
+    _failing_confirm_tokens(monkeypatch, missed)
+    result = await _step(rail, pid)
+    sent = [r for r in seen if r[1] == "dispatched"]
+    assert len(sent) == rail.actions().count("checkout.confirm#confirm") == int(missed < 2)
+    if missed == 2:
+        assert result == "checkout_confirm_not_sent"
+        assert all(r[1] == "held" for r in seen)
+    else:
+        assert result == "completed"
+        assert sorted(r[1] for r in seen) == ["dispatched", "rail_completed"]
+        completed = next(r for r in seen if r[1] == "rail_completed")
+        assert sent[0][0] == completed[0] == pid and sent[0][2] <= completed[2]
+        assert completed[3:] == (5000, "USD")

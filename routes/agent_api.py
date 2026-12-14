@@ -87,9 +87,11 @@ from services.external_seed_stock import (
     seed_stock_fields,
     seed_variant_stock_fields,
 )
+from services.seller_admission import exclusion_check as _seller_exclusion
 from services.external_seed_search import (
     EXTERNAL_SEED_SERVING_SELECT_LIST as _EXTERNAL_SEED_SERVING_SELECT_LIST,
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
+    seed_exclusion_clause as _seed_exclusion_clause,
     dedupe_external_seed_rows,
     fetch_external_seed_rows,
 )
@@ -3755,6 +3757,9 @@ async def _search_products_fast_mode(
             )
         where_clauses.append("(" + " OR ".join(cache_where_parts) + ")")
 
+    # ADR-033 P4: an excluded connected merchant's rows, dropped before the LIMIT ("" with nothing excluded).
+    _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_fast_mode", alias="pc")
+    params.update(_sx_binds)
     if AGENT_SEARCH_FAST_MODE_SKIP_MERCHANT_JOIN:
         rows = await database.fetch_all(
             f"""
@@ -3764,7 +3769,7 @@ async def _search_products_fast_mode(
                    pc.cached_at,
                    pc.expires_at
             FROM products_cache pc
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -3782,7 +3787,7 @@ async def _search_products_fast_mode(
             FROM products_cache pc
             JOIN merchant_onboarding mo
               ON mo.merchant_id = pc.merchant_id
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {' AND '.join(where_clauses)}{_sx_sql}
             ORDER BY pc.cached_at DESC NULLS LAST, pc.id DESC
             LIMIT :limit
             OFFSET :offset
@@ -3795,6 +3800,8 @@ async def _search_products_fast_mode(
     stale_cache_used = False
     seen_keys = set()
 
+    # ADR-033 P4: an excluded connected merchant's rows (the same rows, untouched, with SELLER_EXCLUSION off).
+    rows = await _seller_exclusion.drop_excluded_cache_rows(rows or [], surface="agent_search_fast_mode")
     for row in rows or []:
         row_data = _row_as_dict(row)
         if not row_data:
@@ -4193,6 +4200,7 @@ async def _build_external_seed_product(
         _redirect_ctx["seller_ref"] = _seller_ref
     if _seed_kind:
         _redirect_ctx["seed_kind"] = _seed_kind
+    _redirect_ctx.update(_seller_exclusion.seed_token_ctx({**seed_row, "seed_data": seed_data}))  # ADR-033 P4
 
     token = make_redirect_token(
         {
@@ -4816,7 +4824,7 @@ async def _load_external_seed_product_by_product_id(*, req: Request, product_id:
                 OR id = :pid
                 OR seed_data->>'external_product_id' = :pid
               )
-              {_seed_quarantine_clause()}
+              {_seed_quarantine_clause()}{_seed_exclusion_clause()}
             ORDER BY updated_at DESC, created_at DESC
             LIMIT 1
             """,
@@ -4845,7 +4853,7 @@ async def _load_external_seed_product_by_product_id(*, req: Request, product_id:
                     WHERE status = 'active'
                       AND attached_product_key IS NULL
                       AND (external_product_id = :pid OR id = :pid)
-                      {_seed_quarantine_clause()}
+                      {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                     ORDER BY updated_at DESC, created_at DESC
                     LIMIT 1
                     """,
@@ -5006,6 +5014,20 @@ async def verify_merchant_active(merchant_id: str) -> Dict[str, Any]:
     
     return merchant
 
+async def _refuse_excluded_merchant(merchant_id: Optional[str], *, surface: str, items: Any = None) -> None:
+    """ADR-033 P4 (S6 "Exclusion, at use"): checkout creation refuses a connected merchant a person excluded,
+    by its covered merchant id or its store domain (for every brand, or for an item's brand): HTTPException 409 {"error": "seller_excluded", "message": ...},
+    or 503 {"error": "seller_check_unavailable", ...} when the check cannot be read and no snapshot can decide
+    (fail closed). A no-op with SELLER_EXCLUSION off."""
+    try:
+        await _seller_exclusion.require_seller_not_excluded(
+            merchant_id=merchant_id or None, surface=surface,
+            brands=_seller_exclusion.connected_item_brands(merchant_id, items),
+        )
+    except _seller_exclusion.SellerRefused as exc:
+        raise _seller_exclusion.http_exception(exc) from None
+
+
 async def load_cached_product_data_for_merchant(merchant_id: str) -> List[Dict[str, Any]]:
     """
     Load cached StandardProduct dicts for a merchant across all active stores.
@@ -5028,6 +5050,11 @@ async def load_cached_product_data_for_merchant(merchant_id: str) -> List[Dict[s
             logger.error(f"Failed to load cached products for merchant={merchant_id} platform={platform}: {e}")
             continue
 
+    # ADR-033 P4: an excluded connected merchant's cached products are not loaded (the same list, untouched, with
+    # SELLER_EXCLUSION off).
+    rows = await _seller_exclusion.drop_excluded_cache_rows(
+        rows, surface="load_cached_product_data_for_merchant", merchant_id=merchant_id,
+    )
     products: List[Dict[str, Any]] = []
     for row in rows:
         data = (row or {}).get("product_data")
@@ -5205,10 +5232,11 @@ async def agent_create_acp_checkout_session(
         raise HTTPException(status_code=400, detail="merchant_id is required")
     if not context.can_access_merchant(merchant_id):
         raise HTTPException(status_code=403, detail="Not authorized for this merchant")
-
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="items[] is required")
+    # ADR-033 P4: as the order create.
+    await _refuse_excluded_merchant(merchant_id, surface="agent_acp_session", items=items)
 
     # Determine platform for ACP routing.
     stores = await get_merchant_active_stores(merchant_id)
@@ -5896,6 +5924,10 @@ async def agent_search_products(
                 if allowed:
                     subquery_where_allowed = "AND merchant_id = ANY(:allowed_merchants)"
                     params["allowed_merchants"] = allowed
+                # ADR-033 P4: dropped inside the subquery, before its LIMIT ("" with nothing excluded).
+                _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="agent_search_browse")
+                subquery_where_allowed += _sx_sql
+                params.update(_sx_binds)
 
                 rows = await database.fetch_all(
                     """
@@ -5921,6 +5953,8 @@ async def agent_search_products(
 	                )
 
                 products: List[Dict[str, Any]] = []
+                # ADR-033 P4: an excluded connected merchant's rows, before the page is cut.
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="agent_search_browse")
                 for row in rows:
                     row_data = _row_as_dict(row)
                     if not row_data:
@@ -6602,6 +6636,12 @@ async def agent_search_products(
                     )
 
                     out: List[Dict[str, Any]] = []
+                    # ADR-033 P4: the connected search path, per merchant, before any cap across merchants.
+                    _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_search_connected")
+                    if _sx_excluded is not None:
+                        products = [
+                            sp for sp in products if not _sx_excluded(mid, _seller_exclusion.product_brand(sp))
+                        ]
                     for sp in products:
                         prod_dict = sp.model_dump()
                         prod_dict["merchant_id"] = mid
@@ -7800,6 +7840,12 @@ async def agent_resolve_products(
                     pdata = None
             if not isinstance(pdata, dict):
                 continue
+            if _sx_excluded is not None and _sx_excluded(
+                row_data.get("merchant_id"), _seller_exclusion.product_brand(pdata)
+            ):
+                # ADR-033 P4: an excluded connected merchant's product is no candidate
+                _seller_exclusion._count("hidden", surface="agent_products_resolve")
+                continue
             _add_candidate(
                 merchant=row_data.get("merchant_id"),
                 platform=row_data.get("platform"),
@@ -7812,6 +7858,10 @@ async def agent_resolve_products(
                 source=source_name,
                 score=score,
             )
+
+    # ADR-033 P4: the connected-merchant predicate, read once for this request (None with SELLER_EXCLUSION off or
+    # nothing excluded); the catalog lookups below carry the product mark instead.
+    _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_products_resolve")
 
     # Source 1: exact lookup first (primary/unique-key oriented).
     cache_exact_started = time.perf_counter()
@@ -8004,7 +8054,7 @@ async def agent_resolve_products(
             if sku_aliases:
                 rows = await asyncio.wait_for(
                     database.fetch_all(
-                        """
+                        f"""
                         SELECT cp.source_product_id AS platform_product_id,
                                cs.merchant_id,
                                cs.platform,
@@ -8018,7 +8068,7 @@ async def agent_resolve_products(
                           -- path, so resolving one hands the caller an id that
                           -- get_product and get_offers will both decline.
                           AND cs.suppressed_at IS NULL
-                          AND cp.suppressed_at IS NULL
+                          AND cp.suppressed_at IS NULL{_seller_exclusion.product_exclusion_clause("cp")}
                         ORDER BY cp.product_key
                         LIMIT 80
                         """,
@@ -8031,7 +8081,7 @@ async def agent_resolve_products(
             if product_aliases and not catalog_rows:
                 rows = await asyncio.wait_for(
                     database.fetch_all(
-                        """
+                        f"""
                         SELECT cp.source_product_id AS platform_product_id,
                                cp.merchant_id,
                                cp.platform,
@@ -8043,7 +8093,7 @@ async def agent_resolve_products(
                                OR cp.content_key = ANY(:pid_aliases)
                                OR cp.product_key = ANY(:pid_aliases))
                           AND COALESCE(cp.source_product_id, '') <> ''
-                          AND cp.suppressed_at IS NULL
+                          AND cp.suppressed_at IS NULL{_seller_exclusion.product_exclusion_clause("cp")}
                         ORDER BY cp.product_key
                         LIMIT 80
                         """,
@@ -8236,6 +8286,12 @@ async def agent_resolve_products(
                     for r in rows:
                         rd = dict(r)
                         if str(rd.get("product_group_id") or "") != canonical_group_id:
+                            continue
+                        # ADR-033 P4: a member of an excluded connected merchant is never the canonical pointer
+                        # (the group's other members, else the top candidate, which is already filtered). A member
+                        # row carries no brand: a record for every brand of the merchant covers it.
+                        if _sx_excluded is not None and _sx_excluded(rd.get("merchant_id"), None):
+                            _seller_exclusion._count("hidden", surface="agent_products_resolve_group")
                             continue
                         if bool(rd.get("is_primary")):
                             primary = rd
@@ -8698,6 +8754,14 @@ async def agent_get_product(
                 detail_source = "stale_cache"
 
         if product is not None:
+            # ADR-033 P4: a connected merchant a person excluded (for this product's brand, or every brand) has no
+            # product detail here: 404, as for a product that is not found, whichever source found it (fresh
+            # cache, upstream, stale cache). As routes/agent_products.py's detail route. Nothing is read with
+            # SELLER_EXCLUSION off.
+            _sx_excluded = await _seller_exclusion.connected_filter(surface="agent_product_detail")
+            if _sx_excluded is not None and _sx_excluded(merchant_id, _seller_exclusion.product_brand(product)):
+                _seller_exclusion._count("hidden", surface="agent_product_detail")
+                raise HTTPException(status_code=404, detail="Product not found")
             background_tasks.add_task(
                 log_agent_request,
                 context=context,
@@ -9333,6 +9397,14 @@ async def agent_create_order(
         if held_quote_response is not None:
             _agent_order_id_for_perf = held_quote_response.get("order_id") if isinstance(held_quote_response, dict) else None
             return held_quote_response
+
+        # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+        # checked and no snapshot can decide (503 seller_check_unavailable). Here and no earlier: governance and
+        # the quote's owner come first, and an order this create already made is answered before any refusal that
+        # says nothing was ordered. Neither code is a listed refusal. Nothing is read with SELLER_EXCLUSION off.
+        await _refuse_excluded_merchant(
+            order_request.merchant_id, surface="agent_orders_create", items=order_request.items,
+        )
 
         if isinstance(store_info_for_policy, BaseException):
             raise store_info_for_policy

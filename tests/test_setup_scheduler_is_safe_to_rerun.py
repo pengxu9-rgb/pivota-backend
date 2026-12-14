@@ -66,7 +66,7 @@ EXISTING_TRIGGERS = {
 # `run revisions describe`, so the fake has to answer those in shape or the script exits 2
 # before reaching a single scheduler call.
 WEB_JSON = (
-    '{"status":{"url":"https://web-gpx4jyrubq-uw.a.run.app",'
+    '{"status":{"url":"https://web-abc123def4-uw.a.run.app",'
     '"traffic":[{"revisionName":"web-00088-kaz","percent":100}]}}'
 )
 REVISION_JSON = (
@@ -149,10 +149,10 @@ def _run_full(tmp_path: Path, env_overrides: dict[str, str | None],
         # made PAUSED=0 refused, so it is the one worth testing against.
         "STORE_AUDIT_UCP_REPROBE_WORKER": "true",
         "STORE_AUDIT_UCP_REPROBE_ARMED": "true",
-        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
         "STORE_AUDIT_COMMERCE_REPROBE_WORKER": "true",
         "STORE_AUDIT_COMMERCE_REPROBE_ARMED": "true",
-        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
         **{k: v for k, v in env_overrides.items() if v is not None},
     }
     for k, v in env_overrides.items():

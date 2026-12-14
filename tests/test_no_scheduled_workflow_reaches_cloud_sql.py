@@ -1,6 +1,6 @@
 """A GitHub-hosted runner cannot reach the production database. At all.
 
-Cloud SQL `pivota-pg` has NO public IP — `ipv4Enabled=false`, private 10.25.0.2
+Cloud SQL `pivota-pg` has NO public IP — `ipv4Enabled=false`, private <prod-sql-private-ip> (value: infra/gcp/README.md, Private addresses)
 only. Both DSN secrets (`DATABASE_URL`, `DATABASE_URL_NOVERIFY`) point at that
 RFC1918 address. A GitHub-hosted runner is on the public internet with no route
 into the VPC, so a scheduled workflow carrying `secrets.DATABASE_URL` is not

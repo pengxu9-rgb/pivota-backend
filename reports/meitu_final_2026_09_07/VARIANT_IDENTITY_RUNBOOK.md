@@ -71,6 +71,13 @@ Two consequences:
     --image us-west1-docker.pkg.dev/pivota-shared/pivota/backend:<sha of main AFTER the feed fix>
   ```
 
+  > **Added 2026-11-29 (ADR-032 M11 item 2):** this job carries no intake identity door flags, so a run of
+  > `scripts.onboard_curated_brands` here builds content keys from brand + title + barcode instead of
+  > resolving them through the intake primitive. Before its next run, add the two flags (`jobs update`
+  > merges env, so nothing else changes):
+  > `gcloud run jobs update catalog-curated-brand-onboard --region us-west1 --project pivota-prod --update-env-vars ENABLE_INTAKE_IDENTITY_SYNC=1,ENABLE_INTAKE_IDENTITY_ENRICHMENT=1 --quiet`
+  > That is a prod env change: its own go, through the PR controller.
+
   Pin a full SHA, never `:latest` — a job that floats on a moving tag cannot be rolled back to the
   thing that ran. Then re-describe and confirm both the image and the args before executing:
 

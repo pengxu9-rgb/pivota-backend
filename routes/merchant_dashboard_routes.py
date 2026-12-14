@@ -1142,6 +1142,8 @@ async def get_merchant_analytics(
             "revenue_growth": round(revenue_growth, 1),
             "gmv_growth": round(gmv_growth, 1),
             "recent_orders": recent_orders,
+            "paid_order_share_pct": payment_success_rate,
+            "metric_basis": "legacy_paid_orders_over_orders",
             "conversion_rate": payment_success_rate,
             # Analytics page specific fields
             "order_generation_rate": order_generation_rate,

@@ -7,6 +7,7 @@ SKUs, or enable checkout. Apply requires an explicit environment and is pinned t
 import argparse
 import asyncio
 import collections
+import ipaddress
 import json
 import os
 import sys
@@ -17,10 +18,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 CONTRACT = "missing-mirror-variant-offers-v1"
 
 
-TARGETS = {"staging": ("10.122.0.3", "pivota"), "production": ("10.25.0.2", "pivota_08220842_Zsqlgz")}
+#: The environments a repair may target. The target database itself comes from the job env, never from
+#: the repo (it is public): EXPECTED_DB_PRIVATE_HOST (the Cloud SQL private IP, in normalized text) and
+#: EXPECTED_DB_NAME, mounted by secret NAME (docs/runbooks/catalog_offer_completeness_repair.md).
+ENVIRONMENTS = ("production", "staging")
+
+
+def expected_target():
+    """(private IP, database name) the run must reach, from the env. Unset or malformed refuses."""
+    host = os.environ.get("EXPECTED_DB_PRIVATE_HOST", "")
+    name = os.environ.get("EXPECTED_DB_NAME", "")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise RuntimeError("catalog_target_unset") from None
+    # Normalized text only, so the host compare below stays an exact string compare.
+    if str(ip) != host or not ip.is_private or not name or name != name.strip():
+        raise RuntimeError("catalog_target_unset")
+    return host, name
+
 
 def validate_target(environment="staging"):
-    host, name = TARGETS[environment]
+    if environment not in ENVIRONMENTS:
+        raise RuntimeError("catalog_target_refused")
+    host, name = expected_target()
     url = urlsplit(os.environ.get("DATABASE_URL", ""))
     if (
         os.environ.get("PIVOTA_ENV") != environment
@@ -47,7 +68,7 @@ async def run(*, apply=False, product_key=None, limit=0, environment="staging", 
     plans = []
     try:
         identity = await database.fetch_one("SELECT current_database() AS db,host(inet_server_addr()) AS addr")
-        if (identity["addr"], identity["db"]) != TARGETS[environment]:
+        if (identity["addr"], identity["db"]) != expected_target():
             raise RuntimeError("staging_catalog_server_target_refused")
         while True:
             page = await database.fetch_all(
@@ -115,7 +136,7 @@ async def run(*, apply=False, product_key=None, limit=0, environment="staging", 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--environment", choices=sorted(TARGETS), default="staging")
+    parser.add_argument("--environment", choices=sorted(ENVIRONMENTS), default="staging")
     parser.add_argument("--expect-contract")
     parser.add_argument("--expect-plan-sha256")
     parser.add_argument("--manifest", action="store_true")

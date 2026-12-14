@@ -43,6 +43,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.number_leaks import says_number  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -1270,7 +1271,7 @@ async def test_a_bidi_override_never_reaches_the_jsonb_column(reap):
         "SELECT shipping_address FROM reap_agentic_purchases WHERE id = :i", {"i": purchase_id}
     )
     assert "\u202e" not in raw["shipping_address"]
-    assert "202e" not in raw["shipping_address"].lower()
+    assert not says_number(raw["shipping_address"].lower(), "202e")
     assert json.loads(raw["shipping_address"])["firstName"] == "Adaelbaroved"
 
 

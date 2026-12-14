@@ -196,7 +196,7 @@ and #2474 merged):
 
 ## Procedure, per environment
 
-Staging first. Staging has its own Postgres (10.122.0.3) and may hold no enrichment rows: the
+Staging first. Staging has its own Postgres (<staging-sql-private-ip> (value: infra/gcp/README.md, Private addresses)) and may hold no enrichment rows: the
 enrichment report then shows `products: 0` per domain and nothing is fetched. The backend tag must
 be an image in `us-west1-docker.pkg.dev/pivota-shared/pivota/backend` that contains this code.
 

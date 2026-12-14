@@ -152,7 +152,7 @@ async def _clear(domain: Any = SHOP, rail: Any = "a2a", basis: Any = "written_pe
     """Clear the listed events; by default the ones open for that rail and domain right now."""
     if ids is _OPEN:
         ids = await _open_ids(SHOP if not isinstance(domain, str) or not domain.strip() else domain,
-                              "a2a" if rail not in router.RAILS else rail)
+                              "a2a" if rail not in router.PARTNER_AGENT_RAILS else rail)
     return await blocks.clear_blocks(rail, domain, ids=ids, basis=basis, cleared_by=by, evidence=evidence)
 
 
@@ -457,12 +457,14 @@ def test_only_the_two_bases_d11_names_exist():
                                          ("a2a", "not a domain"), ("a2a", "a.example,b.example"), ("a2a", "localhost")])
 async def test_an_unusable_key_is_never_clear(_blocks_db, rail, domain):
     assert await blocks.is_clear(rail, domain) is False
+    assert await blocks.clear_answer(rail, domain) is False, "a key that can never be read is a definite no"
 
 
 async def test_a_missing_table_is_never_clear_and_never_an_error(_blocks_db):
     await database.execute(f"DROP TABLE {TABLE}")
     assert await blocks.table_is_readable() is False
     assert await blocks.is_clear("a2a", SHOP) is False
+    assert await blocks.clear_answer("a2a", SHOP) is None, "cannot tell, which is not a definite no"
     assert await _worker_event() is None and await _clear(ids=[NO_SUCH_EVENT]) is None
     assert await blocks.list_blocks() is None
 
@@ -477,6 +479,7 @@ async def test_a_slow_read_is_not_clear(_blocks_db, monkeypatch):
     monkeypatch.setattr(blocks, "READ_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(database, "fetch_one", slow)
     assert await blocks.is_clear("a2a", SHOP) is False
+    assert await blocks.clear_answer("a2a", SHOP) is None
     assert await blocks.table_is_readable() is False
 
 
@@ -738,7 +741,7 @@ def _check_values(name: str, ddl: str) -> set:
 def test_the_table_speaks_the_codes_own_vocabulary():
     migration = "\n".join(_migration_statements())
     for ddl in (migration, _CREATE_SQL_SQLITE[0]):
-        assert _check_values("ck_partner_agent_merchant_blocks_rail", ddl) == set(router.RAILS)
+        assert _check_values("ck_partner_agent_merchant_blocks_rail", ddl) == set(router.PARTNER_AGENT_RAILS)
         assert _check_values("ck_partner_agent_merchant_blocks_kind", ddl) == set(blocks.KINDS)
         assert _check_values("ck_partner_agent_merchant_blocks_source", ddl) == set(blocks.SOURCES)
         assert _check_values("ck_partner_agent_merchant_blocks_basis", ddl) == set(blocks.BASES)
@@ -801,11 +804,15 @@ def test_no_statement_in_the_application_can_delete_or_rewrite_an_event():
 
 
 def test_one_request_path_module_reads_the_record_and_it_never_writes():
-    """The run-condition filter is the one request-path reader, and it calls `is_clear` only."""
+    """The run-condition filter is the one request-path reader, and it calls `clear_answer` only. The token
+    rail worker is the one other module in routes/ or services/ that names the record: it records a
+    challenge (`record_block`, as source `worker`) and reads it only through the filter."""
     reader = _REPO / "services/payment_orchestration/agent_run_condition.py"
-    readers = [
+    worker = _REPO / "services/payment_orchestration/a2a_rail_worker.py"
+    readers = sorted(
         path for folder in ("routes", "services") for path in (_REPO / folder).rglob("*.py")
         if TABLE in path.read_text("utf-8", errors="ignore")
-    ]
-    assert readers == [reader]
-    assert set(re.findall(r"agent_blocks\.([a-z_]+)", reader.read_text("utf-8"))) == {"is_clear"}
+    )
+    assert readers == sorted([reader, worker])
+    assert set(re.findall(r"agent_blocks\.([a-z_]+)", reader.read_text("utf-8"))) == {"clear_answer"}
+    assert set(re.findall(r"agent_blocks\.([A-Za-z_]+)", worker.read_text("utf-8"))) == {"record_block", "SOURCE_WORKER"}

@@ -31,6 +31,7 @@ from services.payment_orchestration import a2a_purchase_view, a2a_rail, purchase
 from services.payment_orchestration import a2a_rail_worker as worker  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 from tests.fake_provider_vic import HOSTED_HOST, FakeProviderVic  # noqa: E402
+from tests.number_leaks import says_number  # noqa: E402
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
 
@@ -404,13 +405,15 @@ async def test_the_client_strips_every_leaked_field_and_reads_only_the_contracts
     fake.buyer("ap_" + "a" * 24, "approved")
     answer = await client.order_status("ap_" + "a" * 24)
     assert answer.ok and answer.credential_fields_stripped == 3 * LEAK_FIELDS  # + checkout
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(answer)
+    assert not says_number(repr(answer), DCVV)
     quote = await client.quote_order({"client_reference": "ap_" + "a" * 24, "currency": "USD",
                                       "items": [{"unit_amount_minor": 100, "quantity": 1}]})
     assert quote.ok and quote.credential_fields_stripped == LEAK_FIELDS and quote.total_minor == 940
-    for needle in (DPAN, CRYPTO, DCVV):
+    for needle in (DPAN, CRYPTO):
         assert needle not in repr(quote)
+    assert not says_number(repr(quote), DCVV)
 
 
 def test_dynamic_cvv_keys_are_credentials_to_the_shared_stripper():
@@ -434,7 +437,9 @@ async def test_a_refused_order_fails_the_purchase_with_the_write_resolved(a2a, f
 @pytest.mark.parametrize("columns,code", [
     ({"currency": "SGD"}, "vic_currency_unsupported"),
     ({"buyer_email": None}, "vic_contact_missing"),
-], ids=["not_usd", "no_contact"])
+    ({"shipping_address": {**ADDRESS, "country": "CA", "region": "ON", "postalCode": "K1A 0B1"}},
+     "shipping_market_mismatch"),  # a USD order with a Canadian address: never quoted, never sent
+], ids=["not_usd", "no_contact", "address_not_the_markets"])
 async def test_an_order_the_step_cannot_send_is_never_sent(a2a, fake, columns, code):
     pid = await _quoting(**columns)
     assert await _step(a2a, fake, pid) == "failed"
@@ -618,6 +623,31 @@ async def test_the_rails_cap_bounds_the_all_in_quote_not_only_the_items(a2a, fak
         assert fake.submits() == []
     else:
         assert [o["amount_minor"] for o in fake.submits()] == [QUOTED]
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+async def test_with_no_cap_set_shipping_far_above_the_items_goes_to_the_buyer_all_in(a2a, fake, monkeypatch, raw):
+    # The target is no spending cap of ours: unset, the buyer approves the all-in total, the issuer authorises it.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    total = 9300 + 930000 + 340
+    fake.quote_override = {"shipping_minor": 930000, "total_minor": total}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "approval_page_issued"
+    assert [o["amount_minor"] for o in fake.submits()] == [total]
+
+
+async def test_with_no_cap_set_a_quote_total_that_cannot_be_a_price_ends_the_purchase(a2a, fake, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    fake.quote_override = {"shipping_minor": rail_router.AMOUNT_SANITY_MAX_MINOR,
+                           "total_minor": 9300 + rail_router.AMOUNT_SANITY_MAX_MINOR + 340}
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "failed"
+    row = await _row(pid)
+    assert (row["last_error_code"], row["quoted_total_minor"]) == ("vic_quote_over_limit", None)
+    assert fake.submits() == []
 
 
 async def test_shipping_far_above_the_items_is_held_to_the_cap(a2a, fake):
@@ -889,3 +919,83 @@ async def test_the_job_has_no_vic_transport_so_the_step_stays_off(monkeypatch):
     await job.run_a2a_rail_purchase_poll()  # the VIC dial is on (fixture), and still no client
     assert seen and all(kw.get("vic") is None and kw.get("voider") is None for kw in seen)
     assert vic_order.from_env() is None
+
+
+# ── ADR-030 D11's run condition before the quote (2b-D; dark while the setting does not name `a2a`) ──────────
+
+from db import merchant_agent_checkout_facts as d11_facts  # noqa: E402
+from db import partner_agent_merchant_blocks as d11_blocks  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import POSITIVE_UCP as D11_POSITIVE  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import _assert_throwaway_database as _d11_throwaway  # noqa: E402
+from tests.test_merchant_agent_checkout_facts import _create_table as _d11_create_facts  # noqa: E402
+from tests.test_partner_agent_merchant_blocks import _create_table as _d11_create_blocks  # noqa: E402
+
+D11_MERCHANT = "brand.example"  # `_quoting`'s merchant_domain
+
+
+@pytest.fixture
+async def d11_vic_records(monkeypatch):
+    """Migrations 294 and 295's tables, empty, and the setting naming the token rail."""
+    _d11_throwaway()
+    monkeypatch.delenv(d11_facts.MAX_AGE_ENV, raising=False)
+    monkeypatch.setenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, "a2a")
+    for create, table in ((_d11_create_facts, d11_facts.TABLE), (_d11_create_blocks, d11_blocks.TABLE)):
+        await create()
+        await database.execute(f"DELETE FROM {table}")
+    yield
+    for create, table in ((_d11_create_facts, d11_facts.TABLE), (_d11_create_blocks, d11_blocks.TABLE)):
+        await create()
+        await database.execute(f"DELETE FROM {table}")
+
+
+@pytest.mark.parametrize("closed", ["no_fact", "open_block"])
+async def test_on_and_not_met_no_quote_and_no_order_go_out_and_the_purchase_is_refused(
+        a2a, fake, d11_vic_records, closed):
+    if closed == "open_block":
+        assert await d11_facts.record_check(D11_MERCHANT, D11_POSITIVE)
+        assert await d11_blocks.record_block(
+            "a2a", D11_MERCHANT, "captcha", source=d11_blocks.SOURCE_WORKER, purchase_id="ap_" + "f" * 24) == "recorded"
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "refused"
+    row = await _row(pid)
+    assert fake.calls == [], "the rail is asked for nothing: no quote, no order"
+    assert (row["state"], row["refusal_reason"], row["pending_write"], row["order_id"]) == (
+        "refused", "merchant_not_eligible", None, None)
+
+
+async def test_on_and_met_the_quote_and_the_order_go_out_as_before(a2a, fake, d11_vic_records):
+    assert await d11_facts.record_check(D11_MERCHANT, D11_POSITIVE)
+    assert await d11_blocks.record_block(
+        "reap", D11_MERCHANT, "captcha", source=d11_blocks.SOURCE_WORKER, purchase_id="rp_" + "e" * 24) == "recorded"
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "approval_page_issued"
+    assert len(fake.quotes()) == 1 and len(fake.submits()) == 1
+
+
+async def test_off_nothing_is_read_before_the_quote(a2a, fake, monkeypatch):
+    monkeypatch.delenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, raising=False)
+
+    async def _no(*a, **k):
+        raise AssertionError("a run-condition record was read")
+
+    for module, name in ((d11_facts, "meets_run_condition"), (d11_facts, "run_condition_answer"),
+                         (d11_blocks, "is_clear"), (d11_blocks, "clear_answer")):
+        monkeypatch.setattr(module, name, _no)
+    pid = await _quoting()
+    assert await _step(a2a, fake, pid) == "approval_page_issued"
+
+
+async def test_an_order_already_out_at_the_rail_is_never_re_checked(a2a, fake, d11_vic_records, monkeypatch):
+    """The re-check is before the quote only: an issued order is watched whatever the records say."""
+    assert await d11_facts.record_check(D11_MERCHANT, D11_POSITIVE)
+    pid = await _issued(a2a, fake)
+
+    async def _no(*a, **k):
+        raise AssertionError("a run-condition record was read")
+
+    for module, name in ((d11_facts, "meets_run_condition"), (d11_facts, "run_condition_answer"),
+                         (d11_blocks, "is_clear"), (d11_blocks, "clear_answer")):
+        monkeypatch.setattr(module, name, _no)
+    await _ago("next_poll_at", 1, pid)
+    outcome = await _step(a2a, fake, pid)
+    assert outcome != "refused" and (await _row(pid))["state"] == "awaiting_authorization"

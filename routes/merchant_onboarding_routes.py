@@ -4,7 +4,7 @@ Handles merchant registration, KYC, PSP setup, and API key issuance
 """
 
 from services.merchant_store_service import get_merchant_active_stores, get_primary_store
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request, status, UploadFile, File, Form
 from pydantic import BaseModel, EmailStr, validator
 from typing import Optional, Dict, Any, List, Literal, Tuple
 from datetime import datetime, timedelta
@@ -33,7 +33,10 @@ from utils.auth import ADMIN_ROLES, EMPLOYEE_STAFF_ROLES, get_current_employee, 
 from utils.tenant_scope import assert_merchant_scope, is_scope_staff
 from routes.manage_integrations import sync_legacy_primary_store_fields
 from urllib.parse import urlparse
+from services.signin_guard import compare_counted, unencodable
+from utils.edge_client_ip import edge_client_ip
 from utils.logger import logger as pivota_logger
+from utils.password_check import encodable, hash_in_thread
 from utils.secret_fingerprint import secret_fingerprint
 # from utils.r2_storage import upload_file_to_r2, get_presigned_url  # R2 存储功能推迟实现
 from fastapi.responses import StreamingResponse
@@ -321,9 +324,7 @@ async def sync_merchant_auth_user(
     existing_user: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Create or update the merchant auth account tied to this onboarding record."""
-    from utils.auth import hash_password
-
-    password_hash = hash_password(password) if password else None
+    password_hash = await hash_in_thread(password) if password else None
 
     if existing_user:
         await database.execute(
@@ -445,6 +446,8 @@ async def resolve_public_merchant_identity_merge(
     existing_user: Optional[Dict[str, Any]],
     existing_onboarding: Optional[Dict[str, Any]],
     entered_password: Optional[str],
+    account: str = "",
+    address: str = "unknown",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     Decide whether a public merchant signup can reuse/convert an existing identity.
@@ -464,11 +467,9 @@ async def resolve_public_merchant_identity_merge(
         # contact email (and the public store URL) would set a new password on
         # someone else's merchant account.
         if existing_user.get("password_hash"):
-            from utils.auth import verify_password
-
-            if not entered_password or not verify_password(
-                entered_password,
-                str(existing_user.get("password_hash") or ""),
+            if not entered_password or not await compare_counted(
+                account=account or normalize_contact_email(existing_user.get("email") or ""), address=address,
+                password=entered_password, stored=existing_user.get("password_hash"),
             ):
                 raise HTTPException(
                     status_code=409,
@@ -502,11 +503,9 @@ async def resolve_public_merchant_identity_merge(
         )
 
     if normalized_role in PUBLIC_MERGEABLE_ACCOUNT_ROLES:
-        from utils.auth import verify_password
-
-        if not entered_password or not verify_password(
-            entered_password,
-            str(existing_user.get("password_hash") or ""),
+        if not entered_password or not await compare_counted(
+            account=account or normalize_contact_email(existing_user.get("email") or ""), address=address,
+            password=entered_password, stored=existing_user.get("password_hash"),
         ):
             raise HTTPException(
                 status_code=409,
@@ -630,9 +629,21 @@ async def validate_psp_credentials(psp_type: str, api_key: str) -> tuple[bool, s
 # ============================================================================
 
 @router.post("/register", response_model=Dict[str, Any])
-async def register_merchant(
+async def register_merchant_limited(
+    request: Request,
     merchant_data: MerchantRegisterRequest,
     background_tasks: BackgroundTasks
+):
+    """Register a merchant. A password compared on the way is a counted attempt. See register_merchant()."""
+    if not encodable(merchant_data.password):
+        raise unencodable()
+    return await register_merchant(merchant_data, background_tasks, edge_client_ip(request))
+
+
+async def register_merchant(
+    merchant_data: MerchantRegisterRequest,
+    background_tasks: BackgroundTasks,
+    address: str = "unknown",
 ):
     """
     Step 1: Register a new merchant. The merchant is created
@@ -686,6 +697,8 @@ async def register_merchant(
             existing_user=existing_user,
             existing_onboarding=existing_onboarding,
             entered_password=merchant_data.password,
+            account=normalized_email,
+            address=address,
         )
 
         if reuse_existing_onboarding and not existing_user:

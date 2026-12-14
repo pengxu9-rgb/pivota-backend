@@ -20,8 +20,8 @@ from models.quote import QuotePreviewRequest
 from routes.agent_api import agent_create_order as agent_v1_create_order
 from routes.agent_api import answer_for_a_create_whose_quote_holds_its_order, validate_order_create_governance
 from routes.agent_api import agent_search_products as agent_v1_search_products
-from routes.agent_api import agent_track_order as agent_v1_track_order
-from routes.agent_auth import AgentContext, ensure_checkout_token_order_access, get_agent_context
+from routes.fulfillment_api import fulfillment_tracking_answer
+from routes.agent_auth import AgentContext, ensure_checkout_token_order_access, get_agent_context, log_agent_request
 from routes.agent_forwarded_owner import (
     PARTNER_AGENT_ID_METADATA_KEY,
     PARTNER_IDENTITY_METADATA_KEY,
@@ -1035,6 +1035,21 @@ async def get_quote_v2(
     }
 
 
+async def _refuse_excluded_seller(merchant_id: Any, *, surface: str, items: Any = None) -> None:
+    """ADR-033 P4: checkout creation refuses a seller a person excluded. HTTPException 409
+    {"error": "seller_excluded", "message": ...}; 503 {"error": "seller_check_unavailable", ...} when the check
+    cannot be read and no snapshot can decide (fail closed). A no-op with SELLER_EXCLUSION off."""
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        mid = str(merchant_id or "").strip() or None
+        await _sx.require_seller_not_excluded(
+            merchant_id=mid, surface=surface, brands=_sx.connected_item_brands(mid, items),
+        )
+    except _sx.SellerRefused as exc:
+        raise _sx.http_exception(exc) from None
+
+
 @router.post("/orders")
 async def create_order_v2(
     body: CreateOrderBody,
@@ -1079,6 +1094,10 @@ async def create_order_v2(
             status_code=400,
             detail={"error": "INVALID_QUOTE", "message": "quote snapshot does not contain orderable items"},
         )
+    # ADR-033 P4: no NEW order for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). After the replay above: an order that
+    # already exists is answered as before. Nothing is read with SELLER_EXCLUSION off.
+    await _refuse_excluded_seller(quote.merchant_id, surface="agent_v2_orders", items=items)
 
     customer_email = str(body.buyer_context.customer_email or request_json.get("customer_email") or "").strip()
     if not customer_email:
@@ -1247,6 +1266,8 @@ async def create_checkout_session_v2(
                 "order_state": order_state,
             },
         )
+    # ADR-033 P4: an order placed before its seller was excluded opens no payment session after it.
+    await _refuse_excluded_seller(order.get("merchant_id"), surface="agent_v2_checkout_sessions", items=order.get("items"))
 
     raw_items = order.get("items") or []
     items: List[CheckoutIntentItem] = []
@@ -1414,15 +1435,26 @@ async def list_merchant_capabilities_v2(
 @router.get("/orders/{order_id}/tracking")
 async def track_order_v2(
     order_id: str,
-    # Adoption only, no `via` access: agent_v1_track_order re-checks the owner on its own.
     context: AgentContext = Depends(forwarded_owner_context("get_order_status", resource=("path", "order_id"))),
 ):
     order = await get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if str(order.get("agent_id") or "") != str(context.agent_id):
+    # THE SAME OWNER RULE AS GET /orders/{id} (routes.agent_forwarded_owner.order_access_allowed): the order's own
+    # agent and, with PARTNER_IDENTITY_FORWARDING_ENABLED on, the service that vouched for the partner that owns it
+    # when it reads WITHOUT the partner's assertion (the gateway's kernel order read). A strict owner check here
+    # answered 403 on a partner-owned order, which the gateway turns into "that quote is no longer available"
+    # (review 11-11 P2-A, audit 11-22 F5). An order with no owner is nobody's.
+    if not str(order.get("agent_id") or "") or not order_access_allowed(order, context):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
-    tracking_response = await agent_v1_track_order(order_id=order_id, context=context)
+    if not context.can_access_merchant(order["merchant_id"]):
+        raise HTTPException(status_code=403, detail="Not authorized for this order")
+    try:
+        tracking_response = fulfillment_tracking_answer(order_id, order)
+    except Exception as error:  # noqa: BLE001 - the fulfillment route's answer for a tracking error, unchanged
+        logger.error(f"Fulfillment tracking error: {error}")
+        await log_agent_request(context=context, status_code=500, order_id=order_id, error_message=str(error))
+        raise HTTPException(status_code=500, detail="Failed to get tracking information")
     amounts = _order_amounts_from_row(order)
     return {
         "status": "success",
@@ -1455,7 +1487,7 @@ async def _require_checkout_cancel_upstream() -> None:
 async def cancel_order_v2(
     order_id: str,
     _enabled: None = Depends(_require_checkout_cancel_upstream),
-    context: AgentContext = Depends(get_agent_context),
+    context: AgentContext = Depends(forwarded_owner_context("cancel_order", resource=("path", "order_id"))),
 ):
     """Cancel an unpaid order and close its hosted payment page at the PSP (FIX_PLAN C-11).
 
@@ -1465,11 +1497,16 @@ async def cancel_order_v2(
       409 PAYMENT_PROCESSING: a payment is settling at the PSP; not canceled
       503 CANCEL_NOT_CONFIRMED: the PSP surface could not be closed; not canceled; retry
       404 Order not found: unknown, or another agent's (never 403: the id is not confirmed to a non-owner)
+
+    WHO MAY CANCEL: the shared owner rule (routes.agent_forwarded_owner.order_access_allowed), as GET /orders/{id}.
+    With PARTNER_IDENTITY_FORWARDING_ENABLED on, a request-bound `cancel_order` assertion makes the partner the
+    caller (adopted), and the vouching gateway without one is served on the partner-owned order it created.
+    `checkout_cancel.agent_id` records the caller that cancelled.
     """
     from services.checkout_cancel_upstream import cancel_order_upstream
 
     order = await get_order(order_id)
-    if not order or str(order.get("agent_id") or "") != str(context.agent_id):
+    if not order or not str(order.get("agent_id") or "") or not order_access_allowed(order, context):
         raise HTTPException(status_code=404, detail="Order not found")
 
     result = await cancel_order_upstream(order, agent_id=str(context.agent_id))

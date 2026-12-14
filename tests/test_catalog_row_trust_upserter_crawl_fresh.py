@@ -74,6 +74,8 @@ class CrawlFakeDb:
     """The product join, the quarantine list, the 246 column probe and the
     freshness statement, each recognised by text the real statement carries."""
 
+    url = type("FakeUrl", (), {"dialect": "sqlite"})()  # the preview's dialect gate (migration 310)
+
     def __init__(self, *, joined_rows, reads=None, column_present=True, read_fails=False):
         self.read_fails = read_fails
         self.joined_rows = list(joined_rows)

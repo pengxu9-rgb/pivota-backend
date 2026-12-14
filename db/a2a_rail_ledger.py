@@ -70,11 +70,14 @@ address, the buyer page and the pending write, and clears the claim, in the same
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
+import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence
 
 from db.database import IS_POSTGRES, database
@@ -94,7 +97,9 @@ TERMINAL_STATES: FrozenSet[str] = frozenset({"completed", "failed", "refused", "
 ALLOWED_TRANSITIONS: Dict[str, FrozenSet[str]] = {
     "opened": frozenset({"needs_payment_method", "quoting", "refused", "failed", "expired"}),
     "needs_payment_method": frozenset({"quoting", "expired", "failed"}),
-    "quoting": frozenset({"awaiting_authorization", "refused", "failed", "expired"}),
+    # -> needs_payment_method: the buyer picked "Add a new card" on the card choice (migration 301), only before any
+    # token (the transition refuses a row with one); the binding brings it back to `quoting`, which locks again.
+    "quoting": frozenset({"awaiting_authorization", "needs_payment_method", "refused", "failed", "expired"}),
     # NO -> quoting (re-quote) edge: nothing wrote it, and the AgenPas approval consent
     # (db/agent_purchase_consents, services/payment_orchestration/purchase_consent.approval_epoch) binds to the
     # purchase's one approval. Re-adding needs an approval epoch on agent_purchase_consents.
@@ -227,6 +232,18 @@ CREATE TABLE IF NOT EXISTS a2a_rail_worker_heartbeat (
 """
 _CREATE_WORKER_HEARTBEAT_SQLITE = _CREATE_WORKER_HEARTBEAT_PG.replace("TIMESTAMPTZ", "TIMESTAMP")
 
+# Migration 299: the contact purge's heartbeat. ONE row, stamped by every enabled run of
+# jobs/a2a_rail_contact_purge that finished its purge, so the create route can refuse A2A purchases
+# while nothing would delete their buyer's contact within the 72 h the terms promise. Its own table:
+# a2a_rail_worker_heartbeat is CHECK (id = 1).
+_CREATE_CONTACT_PURGE_HEARTBEAT_PG = """
+CREATE TABLE IF NOT EXISTS a2a_rail_contact_purge_heartbeat (
+    id SMALLINT PRIMARY KEY CONSTRAINT ck_a2a_rail_contact_purge_heartbeat_one CHECK (id = 1),
+    ran_at TIMESTAMPTZ NOT NULL
+)
+"""
+_CREATE_CONTACT_PURGE_HEARTBEAT_SQLITE = _CREATE_CONTACT_PURGE_HEARTBEAT_PG.replace("TIMESTAMPTZ", "TIMESTAMP")
+
 # Migration 287: the provider's checkout task id (`ckout_...`), written once the checkout's confirm is
 # answered, read to poll and look the submission up. Nullable, no default: a catalog-only change on
 # Postgres 11+. Only the checkout step (`record_checkout_task_as_holder`) and its readers touch it, so
@@ -259,17 +276,47 @@ _HEAL_CHECKOUT_COLUMNS_PG = (
     " ADD COLUMN IF NOT EXISTS ceiling_source VARCHAR(32),"
     " ADD COLUMN IF NOT EXISTS checkout_lookups INTEGER"
 )
+# Migration 298: the paying card's two display attributes for the buyer page, and the card they belong to
+# (`record_payment_card_as_holder`, written as the token is minted on it). Display only, never PII, nullable, no
+# default; every other statement works on a table that does not have them yet. One guarded ALTER on Postgres, so the
+# three land together or not at all; SQLite one each.
+_HEAL_CARD_COLUMNS_PG = (
+    "ALTER TABLE IF EXISTS a2a_rail_purchases"
+    " ADD COLUMN IF NOT EXISTS card_network VARCHAR(32),"
+    " ADD COLUMN IF NOT EXISTS card_last4 VARCHAR(4),"
+    " ADD COLUMN IF NOT EXISTS card_method_id VARCHAR(128)"
+)
+# Migration 300: the buyer's card choice before the token (`park_for_card_choice_as_holder`,
+# `confirm_card_choice`): the ACTIVE cards the buyer may pick from, and when they confirmed one. Nullable, no
+# default; only the card-choice wait reads them (dark: AGENPAS_CARD_PICKER_ENABLED). One guarded ALTER on Postgres,
+# so the two land together or not at all; SQLite one each.
+_HEAL_CARD_CHOICE_COLUMNS_PG = (
+    "ALTER TABLE IF EXISTS a2a_rail_purchases"
+    " ADD COLUMN IF NOT EXISTS card_options TEXT,"
+    " ADD COLUMN IF NOT EXISTS card_confirmed_at TIMESTAMPTZ"
+)
+# Migration 301: the buyer asked for a new card from the card choice (`request_new_card`). Nullable, no default; only
+# the new-card path reads it (a missing column reads as "not asked"; the write then fails, a 503).
+_HEAL_CARD_NEW_COLUMN_PG = (
+    "ALTER TABLE IF EXISTS a2a_rail_purchases ADD COLUMN IF NOT EXISTS card_new_requested_at TIMESTAMPTZ"
+)
 #: (column, SQLite heal), in migration order.
 _HEALED_COLUMNS_SQLITE = (
     ("checkout_task_id", _ADD_CHECKOUT_TASK_ID_SQLITE),
     ("ceiling_source", _ADD_CEILING_SOURCE_SQLITE),
     ("checkout_lookups", _ADD_CHECKOUT_LOOKUPS_SQLITE),
+    ("card_network", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_network VARCHAR(32)"),
+    ("card_last4", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_last4 VARCHAR(4)"),
+    ("card_method_id", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_method_id VARCHAR(128)"),
+    ("card_options", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_options TEXT"),
+    ("card_confirmed_at", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_confirmed_at TIMESTAMP"),
+    ("card_new_requested_at", "ALTER TABLE a2a_rail_purchases ADD COLUMN card_new_requested_at TIMESTAMP"),
 )
 _SQLITE_PURCHASE_COLUMNS = "SELECT name FROM pragma_table_info('a2a_rail_purchases')"
 
 
 async def ensure_a2a_rail_schema() -> None:
-    """Self-heal parity with migrations 268, 278, 287, 288 and 290. Idempotent; called at every startup.
+    """Self-heal parity with migrations 268, 278, 287, 288, 290, 298, 299, 300 and 301. Idempotent; called at every startup.
     NOT 296 (a2a_rail_manual_resolution_audit): that table has no startup heal, on purpose (see its section)."""
     if IS_POSTGRES:
         await database.execute(_CREATE_BUYER_REFS_PG)
@@ -281,6 +328,7 @@ async def ensure_a2a_rail_schema() -> None:
         for statement in (_CREATE_BUYER_REFS_OWNER_INDEX, _CREATE_PURCHASES_OWNER_INDEX, _CREATE_PURCHASES_DUE_INDEX):
             await _ensure_index(statement)
         await database.execute(_CREATE_WORKER_HEARTBEAT_PG)
+        await database.execute(_CREATE_CONTACT_PURGE_HEARTBEAT_PG)
         # A lock-free catalog check first; the ALTER (ACCESS EXCLUSIVE) runs only while a column is
         # missing, under schema_guard's lock_timeout. A timeout defers the heal to the next boot: only
         # the dark checkout step needs these columns.
@@ -290,10 +338,32 @@ async def ensure_a2a_rail_schema() -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("a2a_rail_ledger: checkout columns heal deferred to next boot error_type=%s",
                                type(exc).__name__)
+        # The card columns, the same way: only the buyer page's card reads them, so a deferred heal hides the card.
+        for statement in guarded_add_columns(_HEAL_CARD_COLUMNS_PG + ";"):
+            try:
+                await database.execute(statement)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("a2a_rail_ledger: card columns heal deferred to next boot error_type=%s",
+                               type(exc).__name__)
+        # The card-choice columns, the same way: only the dark card-choice wait needs them. The worker never waits
+        # on a row read without them (`a2a_rail_worker._card_choice_ready`), so a deferred heal mints as before.
+        for statement in guarded_add_columns(_HEAL_CARD_CHOICE_COLUMNS_PG + ";"):
+            try:
+                await database.execute(statement)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("a2a_rail_ledger: card choice columns heal deferred to next boot error_type=%s",
+                               type(exc).__name__)
+        for statement in guarded_add_columns(_HEAL_CARD_NEW_COLUMN_PG + ";"):
+            try:
+                await database.execute(statement)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("a2a_rail_ledger: card new column heal deferred to next boot error_type=%s",
+                               type(exc).__name__)
     else:
         await database.execute(_CREATE_BUYER_REFS_SQLITE)
         await database.execute(_CREATE_PURCHASES_SQLITE)
         await database.execute(_CREATE_WORKER_HEARTBEAT_SQLITE)
+        await database.execute(_CREATE_CONTACT_PURGE_HEARTBEAT_SQLITE)
         columns = {row["name"] for row in await database.fetch_all(_SQLITE_PURCHASE_COLUMNS)}
         for column, heal_sqlite in _HEALED_COLUMNS_SQLITE:
             if column not in columns:
@@ -306,7 +376,9 @@ async def ensure_a2a_rail_schema() -> None:
 # ── row decoding ─────────────────────────────────────────────────────────────────────────────
 
 _TS_COLUMNS = (
-    "contact_purged_at", "consented_at", "buyer_action_expires_at", "pending_write_at", "next_poll_at", "claimed_at",
+    "contact_purged_at", "consented_at", "card_confirmed_at", "card_new_requested_at", "buyer_action_expires_at",
+    "pending_write_at",
+    "next_poll_at", "claimed_at",
     "created_at", "updated_at", "state_entered_at", "terminal_at",
 )
 
@@ -598,6 +670,7 @@ _TRANSITION_SQL = """
        AND claimed_by = :holder
        AND (pending_write IS NULL OR pending_write = :resolves_write)
        AND (:to_state_probe <> 'quoting' OR (payment_token_id IS NULL AND contact_purged_at IS NULL))
+       AND (:to_state_probe <> 'needs_payment_method' OR payment_token_id IS NULL)
     RETURNING *
 """
 # SQLite must not see CAST(... AS TIMESTAMPTZ): an unknown type name gets NUMERIC affinity and stores
@@ -682,6 +755,352 @@ _CLEAR_PENDING_WRITE_SQL = """
 _CLEAR_PENDING_WRITE_SQL_SQLITE = _CLEAR_PENDING_WRITE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
 
+# ── the wait for the card step's consent, before any card page (the consent gate on) ──────────────
+#
+# With the consent gate on, a purchase whose buyer has no ACTIVE card waits in `needs_payment_method` WITHOUT a page
+# until the buyer accepts the card step's terms on the AgenPas page: the rail's binding request carries the buyer's
+# email, and nothing of theirs goes to the rail before that acceptance. The row has no page (`buyer_action_kind` and
+# `_url` NULL), the wait's deadline in `buyer_action_expires_at`, and the park code below, `<code>[:<sends>]`: how many
+# binding requests went out on this path. A reason a release adds rides after it, as the bound / paid schedules do.
+CARD_CONSENT_REQUIRED = "card_consent_required"
+CARD_CONSENT_EXPIRED = "card_consent_expired"
+#: Binding requests one purchase may send from the wait that the rail MAY have acted on (an answer nobody saw is resolved by
+#: a read and asked again). One it definitely refused is not counted: it backs off, until the wait's deadline.
+#: `needs_payment_method` is exempt from the claim's attempts, so the cap is its own.
+CARD_CONSENT_MAX_SENDS = 3
+
+
+def card_consent_sends(code: Any) -> Optional[int]:
+    """The ONE parser of the wait's code: how many binding requests it has sent, or None when `code` is not the wait's
+    (absent, another code, or a count this module would not have written). The code is a LABEL that carries the count:
+    whether anything may be sent is the write-ahead's, which never reads it."""
+    parts = str(code or "").split(":")
+    if parts[0] != CARD_CONSENT_REQUIRED:
+        return None
+    if len(parts) == 1 or not parts[1].isdigit():
+        # No count yet, or a reason appended to a wait that has sent nothing (`card_consent_required:cards_read`).
+        return 0 if len(parts) == 1 or _CARD_CONSENT_REASON_RE.match(parts[1]) else None
+    if not re.fullmatch(r"[0-9]", parts[1]) or int(parts[1]) > CARD_CONSENT_MAX_SENDS:
+        return None
+    return int(parts[1])
+
+
+_CARD_CONSENT_REASON_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
+
+
+def unread_hold(row: Mapping[str, Any]) -> bool:
+    """Nobody reads or moves this row again without a person: an answer reported money moving, or a step crashed with its write
+    pending (from the crash on, before the worker's next look says so in the code). The buyer has no step on it. Not a VIC
+    order: its step has its own holds. Pure."""
+    code, write = str(row.get("last_error_code") or ""), str(row.get("pending_write") or "")
+    if write.startswith("vic.") or str(row.get("order_id") or "").startswith("vic:"):
+        return False
+    return "money_result_seen" in code.split(":") or (bool(write) and code.split(":")[-1] == "worker_error")
+
+
+def card_consent_waits(row: Mapping[str, Any]) -> bool:
+    """The row waits for the card step's consent: no page was ever stored for it. THE rule the view, the worker and
+    the consent write share. By shape, not by the code: a page is written with its kind and url, or not at all, so a
+    row in this state without one is only ever the wait (an older worker may have written over its code). But one parked
+    on an answer that reported money moving is a human's: no step is offered for it."""
+    return (str(row.get("state") or "") == "needs_payment_method"
+            and row.get("buyer_action_kind") is None and row.get("buyer_action_url") is None
+            and "money_result_seen" not in str(row.get("last_error_code") or ""))
+
+
+# THE WRITE-AHEAD FOR THE BINDING REQUEST ON THIS PATH. One statement: the row is held, waits, has no page, no write
+# pending and its contact, AND the card step's consent for exactly this purchase is on record. No row: nothing may be
+# sent. The consent is not read before and passed in: a read and a write apart could disagree. Under ANY versions: the
+# terms apply to the purchase they were accepted for (a newer text to purchases approved after accepting it), and the
+# insert-only row cannot be replaced, so a match would leave the buyer waiting with no way on. NOT under any code: an
+# older worker writes its own over the wait's, and a buyer who accepted would be left by a label. What makes the row the
+# wait is its shape (no page, no card, no new-card request, no token) and what allows the send is the consent.
+_MARK_BINDING_WITH_CONSENT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = :action, pending_write_at = clock_timestamp(), updated_at = clock_timestamp(),
+           last_error_code = :next_code
+     WHERE id = :id AND claimed_by = :holder AND pending_write IS NULL
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND payment_method_id IS NULL AND card_new_requested_at IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND buyer_email IS NOT NULL
+       AND buyer_action_expires_at > clock_timestamp()
+       AND EXISTS (SELECT 1 FROM agent_purchase_consents c
+                    WHERE c.rail = 'a2a' AND c.rail_purchase_id = :consent_purchase_id AND c.step = 'card_binding'
+                      AND c.approval_epoch = :epoch)
+    RETURNING *
+"""
+_MARK_BINDING_WITH_CONSENT_SQL_SQLITE = _MARK_BINDING_WITH_CONSENT_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def mark_binding_write_with_consent(
+    purchase_id: str, worker_id: str, action: str, *, sends: int, epoch: int,
+) -> Optional[Dict[str, Any]]:
+    """Record the wait's binding request BEFORE it is sent, only with its consent on record (above), counting it. None:
+    it must NOT be sent."""
+    if isinstance(sends, bool) or not isinstance(sends, int) or not 1 <= sends <= CARD_CONSENT_MAX_SENDS:
+        raise ValueError("sends is not valid")
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "consent_purchase_id": purchase_id,
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "next_code": f"{CARD_CONSENT_REQUIRED}:{sends}",
+        "epoch": epoch,
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_MARK_BINDING_WITH_CONSENT_SQL, values))
+    return _purchase(await database.fetch_one(_MARK_BINDING_WITH_CONSENT_SQL_SQLITE, values))
+
+
+# The page the rail answered with: stored only while the worker still holds exactly the write that asked for it. Not a
+# transition (the state does not change): the same columns, the same clearing of the write.
+_STORE_BINDING_PAGE_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_method_id = :payment_method_id,
+           buyer_action_kind = 'card_binding',
+           buyer_action_url = :buyer_action_url,
+           buyer_action_expires_at = CAST(:buyer_action_expires_at AS TIMESTAMPTZ),
+           last_error_code = :last_error_code,
+           pending_write = NULL, pending_write_at = NULL,
+           state_entered_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write = :action
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND payment_token_id IS NULL
+    RETURNING *
+"""
+_STORE_BINDING_PAGE_SQL_SQLITE = _STORE_BINDING_PAGE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP").replace(
+    "CAST(:buyer_action_expires_at AS TIMESTAMPTZ)", ":buyer_action_expires_at")
+
+
+async def store_binding_page_as_holder(
+    purchase_id: str, worker_id: str, *, action: str, payment_method_id: str, buyer_action_url: str,
+    buyer_action_expires_at: Any, last_error_code: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Store the binding page of a waiting purchase (above). Raises ValueError for a value the transition refuses too."""
+    method = _rail_ref(payment_method_id, "payment_method_id")
+    if method is None:
+        raise ValueError("payment_method_id is required")
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "payment_method_id": method,
+        "buyer_action_url": _require_https_url(buyer_action_url, "buyer_action_url", required=True),
+        "buyer_action_expires_at": _bind_dt(buyer_action_expires_at),
+        "last_error_code": _optional(_CODE_RE, last_error_code, "last_error_code"),
+    }
+    if values["buyer_action_expires_at"] is None:
+        raise ValueError("buyer_action_expires_at is required")
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_STORE_BINDING_PAGE_SQL, values))
+    return _purchase(await database.fetch_one(_STORE_BINDING_PAGE_SQL_SQLITE, values))
+
+
+# Before the consent is written, in its transaction: hold the waiting row (an UPDATE that changes nothing; a row lock on
+# Postgres, the write lock on SQLite). The expiry sweep then waits for the transaction and reads the row again, with its new
+# deadline: it can never end a purchase between the consent and the deadline that goes with it.
+_HOLD_CARD_CONSENT_WAIT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET updated_at = updated_at
+     WHERE id = :id AND agent_id = :agent_id
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+    RETURNING id
+"""
+
+
+#: For the rest of the caller's transaction only. A read by shape (the PREPARE gate plans it), Postgres only: SQLite has no
+#: row locks.
+_BOUND_LOCK_WAITS_SQL = "SELECT set_config('lock_timeout', CAST(:wait AS TEXT), true)"
+
+
+async def bound_lock_waits(milliseconds: int) -> None:
+    """In the caller's transaction: no statement after this one waits longer than this for a lock (SQLSTATE 55P03 past it)."""
+    if isinstance(milliseconds, bool) or not isinstance(milliseconds, int) or not 1 <= milliseconds <= 60000:
+        raise ValueError("milliseconds is not valid")
+    if IS_POSTGRES:
+        await database.fetch_one(_BOUND_LOCK_WAITS_SQL, {"wait": f"{milliseconds}ms"})
+
+
+async def hold_card_consent_wait(purchase_id: str, agent_id: str) -> bool:
+    if not _ID_RE.match(str(purchase_id or "")):
+        return False
+    values = {"id": purchase_id, "agent_id": str(agent_id or "").strip()}
+    return await database.fetch_one(_HOLD_CARD_CONSENT_WAIT_SQL, values) is not None
+
+
+# THE ACCEPTANCE, written with the consent (routes/agent_internal_commerce_purchases.py, one transaction). Two things, both
+# only on a row that waits:
+#   the deadline  at least CARD_CONSENT_GRACE_SECONDS after the acceptance, so a buyer who accepted at the last moment is
+#                 not ended as if they had not. Reckoned from the consent's own time: a repeat moves nothing. A row a worker
+#                 holds, or with the request in flight, gets it too (no fence reads it but the send's own "not passed").
+#   the nudge     due now, but only a row nobody holds, with nothing pending, whose code is the plain wait's: one that backs
+#                 off after a refusal, or whose read just failed, keeps its time. Lost, the poll finds the consent.
+# Takes no claim and changes nothing else.
+CARD_CONSENT_GRACE_SECONDS = 600
+_ACCEPT_CARD_CONSENT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET buyer_action_expires_at = CASE WHEN buyer_action_expires_at < CAST(:until AS TIMESTAMPTZ)
+                THEN CAST(:until AS TIMESTAMPTZ) ELSE buyer_action_expires_at END,
+           next_poll_at = CASE WHEN claimed_by IS NULL AND pending_write IS NULL
+                AND last_error_code = 'card_consent_required' AND next_poll_at > clock_timestamp()
+                THEN clock_timestamp() ELSE next_poll_at END
+     WHERE id = :id AND agent_id = :agent_id
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING id
+"""
+_ACCEPT_CARD_CONSENT_SQL_SQLITE = _ACCEPT_CARD_CONSENT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP").replace(
+    "CAST(:until AS TIMESTAMPTZ)", ":until")
+
+
+async def accept_card_consent(purchase_id: str, agent_id: str, accepted_at: datetime) -> bool:
+    """Whether a waiting row was found (above). `accepted_at` is the consent row's own."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return False
+    if not isinstance(accepted_at, datetime):
+        raise ValueError("accepted_at must be a datetime")
+    values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
+              "until": _bind_dt(accepted_at + timedelta(seconds=CARD_CONSENT_GRACE_SECONDS))}
+    if IS_POSTGRES:
+        return await database.fetch_one(_ACCEPT_CARD_CONSENT_SQL, values) is not None
+    return await database.fetch_one(_ACCEPT_CARD_CONSENT_SQL_SQLITE, values) is not None
+
+
+# A binding request the rail definitely REFUSED (a 4xx, an error card, no token): nothing was opened, so it is not one of the
+# wait's sends. One statement clears the write, gives the claim back, backs off and puts the count back, so no crash between
+# them can leave a cleared write with the count of before (or the count without the clearing).
+_RELEASE_REFUSED_BINDING_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = NULL, pending_write_at = NULL, claimed_by = NULL, claimed_at = NULL,
+           next_poll_at = CAST(:next_poll_at AS TIMESTAMPTZ), last_error_code = :next_code, updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write = :action AND last_error_code = :code
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+    RETURNING *
+"""
+_RELEASE_REFUSED_BINDING_SQL_SQLITE = _RELEASE_REFUSED_BINDING_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP").replace("CAST(:next_poll_at AS TIMESTAMPTZ)", ":next_poll_at")
+
+
+async def release_refused_binding_as_holder(
+    purchase_id: str, worker_id: str, *, action: str, sends: int, reason: str, next_poll_at: Any,
+) -> Optional[Dict[str, Any]]:
+    """`sends` is the count the write-ahead wrote (this refused one included); the row goes back to one fewer. None when
+    the row is not exactly that."""
+    if isinstance(sends, bool) or not isinstance(sends, int) or not 1 <= sends <= CARD_CONSENT_MAX_SENDS:
+        raise ValueError("sends is not valid")
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "code": f"{CARD_CONSENT_REQUIRED}:{sends}",
+        "next_code": _require(_CODE_RE, f"{CARD_CONSENT_REQUIRED}:{sends - 1}:{reason}"[:64].rstrip(":"), "reason"),
+        "next_poll_at": _bind_dt(next_poll_at),
+    }
+    if values["next_poll_at"] is None:
+        raise ValueError("next_poll_at is required")
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_RELEASE_REFUSED_BINDING_SQL, values))
+    return _purchase(await database.fetch_one(_RELEASE_REFUSED_BINDING_SQL_SQLITE, values))
+
+
+# THE WRITE-AHEAD FOR WHAT A LOCKED PURCHASE SENDS THE RAIL with the consent gate on: the token request (a payer-named
+# brand's carries the buyer's name and email) and "add a new card" (the email). The same mark, and in the same statement the
+# APPROVAL consent for exactly this purchase, under any versions (the card step's write-ahead says why). No row: nothing may
+# be sent. With the card picker on it is always there (the card-choice POST requires it before it records anything).
+_MARK_WITH_APPROVAL_CONSENT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET pending_write = :action, pending_write_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write IS NULL
+       AND state = 'quoting'
+       AND EXISTS (SELECT 1 FROM agent_purchase_consents c
+                    WHERE c.rail = 'a2a' AND c.rail_purchase_id = :consent_purchase_id AND c.step = 'approval'
+                      AND c.approval_epoch = :epoch)
+    RETURNING *
+"""
+_MARK_WITH_APPROVAL_CONSENT_SQL_SQLITE = _MARK_WITH_APPROVAL_CONSENT_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def mark_pending_write_with_approval_consent(
+    purchase_id: str, worker_id: str, action: str, *, epoch: int
+) -> Optional[Dict[str, Any]]:
+    """`mark_pending_write`, only with the purchase's approval consent on record (above). None: it must NOT be sent."""
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "consent_purchase_id": purchase_id,
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+        "epoch": epoch,
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_MARK_WITH_APPROVAL_CONSENT_SQL, values))
+    return _purchase(await database.fetch_one(_MARK_WITH_APPROVAL_CONSENT_SQL_SQLITE, values))
+
+
+# THE ENDING of a locked purchase whose approval was never accepted, after that write-ahead found no consent. Its own
+# statement, with the same consent in its WHERE: an acceptance that landed between the two ends nothing (no row), and the
+# next poll goes on with it. Same columns as every other ending here; no token may be on the row.
+_END_WITHOUT_APPROVAL_CONSENT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'failed', last_error_code = :code,
+           buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
+           buyer_email = NULL, shipping_address = NULL,
+           claimed_by = NULL, claimed_at = NULL,
+           terminal_at = clock_timestamp(), state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write IS NULL
+       AND state = 'quoting' AND payment_token_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM agent_purchase_consents c
+                        WHERE c.rail = 'a2a' AND c.rail_purchase_id = :consent_purchase_id AND c.step = 'approval'
+                          AND c.approval_epoch = :epoch)
+    RETURNING *
+"""
+_END_WITHOUT_APPROVAL_CONSENT_SQL_SQLITE = _END_WITHOUT_APPROVAL_CONSENT_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def end_without_approval_consent_as_holder(
+    purchase_id: str, worker_id: str, *, code: str, epoch: int
+) -> Optional[Dict[str, Any]]:
+    """The ended row, or None: not held, not a locked purchase with nothing out, or the consent is there now."""
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "consent_purchase_id": purchase_id,
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "code": _require(_CODE_RE, code, "code"),
+        "epoch": epoch,
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_END_WITHOUT_APPROVAL_CONSENT_SQL, values))
+    return _purchase(await database.fetch_one(_END_WITHOUT_APPROVAL_CONSENT_SQL_SQLITE, values))
+
+
+# A waiting purchase HELD for a human (its request went out and nobody can say what came back): the buyer's contact is not
+# needed for that, and the sweep never takes a row with a pending write, so it would sit here until the purge. Contact only:
+# the row stays exactly as it is, held, its pending write included.
+_CLEAR_HELD_WAIT_CONTACT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET buyer_email = NULL, shipping_address = NULL, contact_purged_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND pending_write = :action
+       AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND contact_purged_at IS NULL
+    RETURNING id
+"""
+_CLEAR_HELD_WAIT_CONTACT_SQL_SQLITE = _CLEAR_HELD_WAIT_CONTACT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def clear_held_wait_contact_as_holder(purchase_id: str, worker_id: str, action: str) -> bool:
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "action": _require(_ACTION_RE, action, "action"),
+    }
+    if IS_POSTGRES:
+        return await database.fetch_one(_CLEAR_HELD_WAIT_CONTACT_SQL, values) is not None
+    return await database.fetch_one(_CLEAR_HELD_WAIT_CONTACT_SQL_SQLITE, values) is not None
+
+
 async def mark_pending_write(purchase_id: str, worker_id: str, action: str) -> Optional[Dict[str, Any]]:
     """Record, BEFORE sending it, a write whose outcome must be seen. None when the worker does not
     hold the row, the row is terminal, or another write is already pending: in every one of those
@@ -757,6 +1176,385 @@ async def clear_pending_write(purchase_id: str, worker_id: str, action: str) -> 
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_CLEAR_PENDING_WRITE_SQL, values))
     return _purchase(await database.fetch_one(_CLEAR_PENDING_WRITE_SQL_SQLITE, values))
+
+
+# ── the paying card's display attributes (migration 298) ─────────────────────────────────────
+
+#: A network name as the buyer may see it: the rail's own word (`visa`), a letter first, nothing else.
+_CARD_NETWORK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,31}\Z")
+_CARD_LAST4_RE = re.compile(r"^[0-9]{4}\Z")
+#: The states in which the recorded card IS the card paying: its token was minted on it (awaiting the buyer's
+#: approval of that token, paying with it, or paid). Never before: the buyer may still change the card.
+PAYMENT_CARD_STATES = ("awaiting_authorization", "paying", "completed")
+
+# Only on the held row, in `quoting` (the token step), and only for the card the row names: the card the token is
+# minted on. Never cleared afterwards: not by a terminal state, not by the contact purge (a network, four digits and an
+# opaque card id are display attributes, not cardholder data). The worker trusts the rail to mint on the card it named;
+# if the rail's own approval page ever let the buyer switch cards, the page would still name the earlier one.
+_RECORD_PAYMENT_CARD_SQL = """
+    UPDATE a2a_rail_purchases
+       SET card_network = :card_network,
+           card_last4 = :card_last4,
+           card_method_id = :card_method_id
+     WHERE id = :id AND state = 'quoting' AND claimed_by = :holder AND payment_method_id = :card_method_id
+    RETURNING id
+"""
+_SELECT_PAYMENT_CARD_FOR_OWNER_SQL = """
+    SELECT state, payment_method_id, card_method_id, card_network, card_last4
+      FROM a2a_rail_purchases
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+"""
+
+
+async def record_payment_card_as_holder(
+    purchase_id: str, worker_id: str, *, method_id: str, network: Any, last4: Any
+) -> bool:
+    """Record the paying card's network and last four, from the rail's own card list, on the held row whose card it
+    is. Nothing is written without exactly four digits; a network that is not a plain name is stored as NULL (the
+    page then says "Card"). True when the row took it. Display only: the caller never lets a fault stop a step."""
+    last4_text = str(last4 or "").strip() if isinstance(last4, str) else ""
+    if not _CARD_LAST4_RE.match(last4_text):
+        return False
+    network_text = str(network or "").strip() if isinstance(network, str) else ""
+    row = await database.fetch_one(_RECORD_PAYMENT_CARD_SQL, {
+        "id": purchase_id, "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "card_method_id": str(method_id), "card_last4": last4_text,
+        "card_network": network_text if _CARD_NETWORK_RE.match(network_text) else None,
+    })
+    return row is not None
+
+
+async def get_payment_card_for_owner(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str
+) -> Optional[Dict[str, Any]]:
+    """`{"network": str | None, "last4": "4242"}` for the card this owner's purchase is paying with, or None: not the
+    owner's, not yet in a PAYMENT_CARD_STATES state, no card recorded, or one recorded for ANOTHER card than the one
+    the row now names (the buyer changed card). Writes nothing."""
+    row = await database.fetch_one(_SELECT_PAYMENT_CARD_FOR_OWNER_SQL, {
+        "id": purchase_id, "agent_id": agent_id, "agent_user_ref_hash": agent_user_ref_hash})
+    if row is None:
+        return None
+    row = dict(row)
+    if row.get("state") not in PAYMENT_CARD_STATES:
+        return None
+    method_id = str(row.get("payment_method_id") or "")
+    if not method_id or str(row.get("card_method_id") or "") != method_id:
+        return None
+    last4 = str(row.get("card_last4") or "")
+    if not _CARD_LAST4_RE.match(last4):
+        return None
+    network = str(row.get("card_network") or "")
+    return {"network": network if _CARD_NETWORK_RE.match(network) else None, "last4": last4}
+
+
+# ── the buyer's card choice before the token (migration 300) ─────────────────────────────────
+#
+# With AGENPAS_CARD_PICKER_ENABLED on, the worker locks the order, then WAITS in `quoting` until the buyer confirms a
+# card on the AgenPas page; only then does it ask the rail for the token. A token is bound to the card it was asked for
+# on (the purchase never swaps it for another card; only an ended purchase's orphan token is voided), so the card is
+# chosen before the token is asked for, or not at all. The worker writes the buyer's ACTIVE cards (`card_options`) as the
+# row starts waiting; the page reads them (`get_card_choice_for_owner`, no rail call) and the buyer's confirmation is a
+# compare-and-swap on exactly the list the write read just before it (`confirm_card_choice`): a card's handle is fixed
+# for its purchase, so a handle the page showed still names the same card, and a card the worker dropped since is no
+# longer offered. Display attributes and opaque rail ids only.
+
+#: The dial. Read per call, on BOTH web (the page's read and write) and the worker (the wait). It counts only while the
+#: consent gate (purchase_consent.GATE_ENV) is on too, in the same process: the card is the buyer's approval step, so it
+#: is taken only after the buyer accepted the terms on our page (`card_picker_active`). Turn it on on `web` FIRST, then
+#: the worker (web alone shows nothing: no row has options until the worker waits); off: the worker FIRST, then `web` (a
+#: waiting row then mints on the card it names). Worker on with web off strands rows until they expire. And only while
+#: every A2A purchase's buyer is on the AgenPas page (the gateway's AGENPAS_CARD_PICKER_ENABLED): an agent sees only
+#: `locking` while a purchase waits, so a buyer who is not on the page is never asked and the purchase expires.
+CARD_PICKER_ENABLED_ENV = "AGENPAS_CARD_PICKER_ENABLED"
+#: The park code while the buyer has not confirmed.
+CARD_CHOICE_REQUIRED = "card_choice_required"
+#: The most cards one choice offers, newest first.
+CARD_OPTIONS_MAX = 10
+_CARD_ADDED_AT_RE = re.compile(r"^[0-9T:.+\-Z ]{1,40}\Z")
+_CARD_HANDLE_RE = re.compile(r"^[0-9a-f]{24}\Z")
+_TRUTHY = frozenset({"1", "true", "on", "yes"})
+
+
+def card_picker_enabled() -> bool:
+    """The dial alone. Callers ask `card_picker_active`, which also needs the consent gate."""
+    return (os.getenv(CARD_PICKER_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def card_picker_active() -> bool:
+    """The card choice runs: its dial AND the consent gate are on (in this process)."""
+    from services.payment_orchestration import purchase_consent
+
+    return card_picker_enabled() and purchase_consent.gate_on()
+
+
+def card_handle(purchase_id: str, method_id: str, key: str) -> str:
+    """The page's name for one of this purchase's cards: an HMAC under a server key (the internal read's key), so it
+    can be neither reversed to the rail's card id (short, guessable ids included) nor computed by the page; different
+    per purchase, so a handle names nothing outside the purchase it was shown for. A rotated key changes every handle:
+    a page then re-reads (`card_choice_stale`)."""
+    if not key:
+        raise ValueError("a card handle needs a key")
+    message = f"a2a-card:{purchase_id}:{method_id}".encode("utf-8")
+    return hmac.new(key.encode("utf-8"), message, hashlib.sha256).hexdigest()[:24]
+
+
+def is_card_handle(value: Any) -> bool:
+    return isinstance(value, str) and bool(_CARD_HANDLE_RE.match(value))
+
+
+def _card_option(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    """One card as the choice keeps it. The id must be a rail id (never a card number: `_rail_ref` refuses one); the
+    network, last four and date are kept only in their display shapes, else None."""
+    method_id = _rail_ref(raw.get("id"), "card option id")
+    if method_id is None:
+        raise ValueError("card option id is required")
+    network, last4, added = raw.get("network"), raw.get("last4"), raw.get("added_at")
+    return {
+        "id": method_id,
+        "network": network if isinstance(network, str) and _CARD_NETWORK_RE.match(network) else None,
+        "last4": last4 if isinstance(last4, str) and _CARD_LAST4_RE.match(last4) else None,
+        "added_at": added if isinstance(added, str) and _CARD_ADDED_AT_RE.match(added) else None,
+    }
+
+
+def card_options_text(options: Iterable[Mapping[str, Any]]) -> str:
+    """The canonical text the row keeps (and the compare-and-swap compares): 1..CARD_OPTIONS_MAX cards, ids unique."""
+    cleaned = [_card_option(o) for o in options]
+    if not 1 <= len(cleaned) <= CARD_OPTIONS_MAX:
+        raise ValueError("card options must name 1..10 cards")
+    if len({o["id"] for o in cleaned}) != len(cleaned):
+        raise ValueError("card option ids must be unique")
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+
+
+def decode_card_options(text: Any) -> Optional[List[Dict[str, Any]]]:
+    """The cards a row offers, or None (none recorded, or a value this code would not have written)."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        raw = json.loads(text)
+        if not isinstance(raw, list) or not all(isinstance(o, dict) for o in raw):
+            return None
+        options = [_card_option(o) for o in raw]
+    except (ValueError, TypeError):
+        return None
+    return options if 1 <= len(options) <= CARD_OPTIONS_MAX else None
+
+
+# Park the held row for the buyer's choice: the cards written, the card the row names set to the default (both only
+# while unconfirmed), the deadline set once (never moved later), the claim given back in the same statement. When the
+# buyer confirmed meanwhile (the write below landed while the worker read the rail), nothing of theirs is touched and the
+# row is due at once.
+_PARK_FOR_CARD_CHOICE_SQL = """
+    UPDATE a2a_rail_purchases
+       SET card_options = CASE WHEN card_confirmed_at IS NULL THEN :card_options ELSE card_options END,
+           payment_method_id = CASE WHEN card_confirmed_at IS NULL THEN :default_method_id ELSE payment_method_id END,
+           buyer_action_expires_at = CASE WHEN card_confirmed_at IS NULL
+                THEN COALESCE(buyer_action_expires_at, CAST(:expires_at AS TIMESTAMPTZ)) ELSE buyer_action_expires_at END,
+           last_error_code = CASE WHEN card_confirmed_at IS NULL THEN 'card_choice_required' ELSE NULL END,
+           next_poll_at = CASE WHEN card_confirmed_at IS NULL
+                THEN CAST(:next_poll_at AS TIMESTAMPTZ) ELSE clock_timestamp() END,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'quoting' AND pending_write IS NULL
+       AND payment_token_id IS NULL
+    RETURNING *
+"""
+_PARK_FOR_CARD_CHOICE_SQL_SQLITE = (
+    _PARK_FOR_CARD_CHOICE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+    .replace("CAST(:expires_at AS TIMESTAMPTZ)", ":expires_at")
+    .replace("CAST(:next_poll_at AS TIMESTAMPTZ)", ":next_poll_at")
+)
+
+
+async def park_for_card_choice_as_holder(
+    purchase_id: str, worker_id: str, *, options: Iterable[Mapping[str, Any]], default_method_id: str,
+    expires_at: Any, next_poll_at: Any,
+) -> Optional[Dict[str, Any]]:
+    """Park a held `quoting` row (order locked, no token, no pending write) until the buyer confirms a card: see the SQL
+    above. `default_method_id` must be one of `options`. None when the row is not held, not in that state, or has a
+    pending write or a token."""
+    text = card_options_text(options)
+    default = _rail_ref(default_method_id, "default_method_id")
+    if default is None or default not in {o["id"] for o in json.loads(text)}:
+        raise ValueError("default_method_id must be one of the options")
+    values = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+        "card_options": text,
+        "default_method_id": default,
+        "expires_at": _bind_dt(expires_at),
+        "next_poll_at": _bind_dt(next_poll_at),
+    }
+    if values["expires_at"] is None or values["next_poll_at"] is None:
+        raise ValueError("expires_at and next_poll_at are required")
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_PARK_FOR_CARD_CHOICE_SQL, values))
+    return _purchase(await database.fetch_one(_PARK_FOR_CARD_CHOICE_SQL_SQLITE, values))
+
+
+# THE BUYER'S CONFIRMATION, a compare-and-swap. Owner-scoped like every agent read. The caller checked the buyer's
+# consent to the approval step first (routes/agent_internal_commerce_purchases: the card is part of what they approve). Only while the row waits (`quoting`,
+# no token, no pending write, never purged, not confirmed yet, the deadline not passed), only while NO worker holds it
+# (a held row may be on its way to the token on the card it names: a worker whose dial is off mints without waiting, so
+# a card changed under it would be a token on a card the buyer did not pick, which the rail cannot void), and only on
+# EXACTLY the cards the caller read just before (`card_options` as read): a list the worker rewrote since is a refusal,
+# and the page re-reads. Never after the buyer asked for a new card (migration 301: the two are exclusive in the SQL
+# itself, not only in the route's read). Sets the card, records the confirmation, clears the deadline (the row now waits
+# on nobody) and makes the row due at once.
+_CONFIRM_CARD_CHOICE_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_method_id = :method_id,
+           card_confirmed_at = clock_timestamp(),
+           buyer_action_expires_at = CASE WHEN buyer_action_kind IS NULL THEN NULL ELSE buyer_action_expires_at END,
+           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           next_poll_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
+       AND card_new_requested_at IS NULL
+       AND card_options = :card_options
+       AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CONFIRM_CARD_CHOICE_SQL_SQLITE = _CONFIRM_CARD_CHOICE_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+# The dial was turned off while the row waited: it no longer waits on the buyer, so the wait's deadline goes (else the
+# sweep would end it at 30 minutes as `buyer_action_expired`). Only the wait's own deadline: the held `quoting` row with
+# a card list and no confirmation, no buyer page (whatever code a later failed read left on it); its park code goes too.
+_END_CARD_CHOICE_WAIT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET buyer_action_expires_at = NULL,
+           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'quoting' AND buyer_action_kind IS NULL
+       AND card_options IS NOT NULL AND card_confirmed_at IS NULL AND buyer_action_expires_at IS NOT NULL
+    RETURNING *
+"""
+_END_CARD_CHOICE_WAIT_SQL_SQLITE = _END_CARD_CHOICE_WAIT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def end_card_choice_wait_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:
+    """Drop the wait's deadline and park code from a held row that no longer waits (the SQL above); None otherwise."""
+    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id")}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_END_CARD_CHOICE_WAIT_SQL, values))
+    return _purchase(await database.fetch_one(_END_CARD_CHOICE_WAIT_SQL_SQLITE, values))
+
+
+async def get_card_choice_for_owner(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str
+) -> Optional[Dict[str, Any]]:
+    """The choice this owner's purchase offers, or None (not the owner's, not waiting on a card, none recorded):
+    `{"options": [...], "options_text": <the stored text>, "selected": <rail id>, "confirmed": bool, "expires_at",
+    "new_card": bool}` (`new_card`: the buyer asked to add a new card, migration 301).
+    A row past its token (or its deadline) offers nothing. Writes nothing, calls no rail."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    # The whole row (owner-scoped): a column a deferred heal has not added yet (301) reads as None, never a failed read.
+    row = await database.fetch_one(_SELECT_PURCHASE_FOR_OWNER_SQL, {
+        "id": purchase_id, "agent_id": agent_id, "agent_user_ref_hash": agent_user_ref_hash})
+    if row is None:
+        return None
+    row = dict(row)
+    if row.get("state") != "quoting" or row.get("payment_token_id") or row.get("contact_purged_at"):
+        return None
+    if unread_hold(row) or "money_result_seen" in str(row.get("last_error_code") or ""):
+        return None  # held for a person (a VIC order's money park too): it takes no card, and the statements below agree
+    options = decode_card_options(row.get("card_options"))
+    selected = str(row.get("payment_method_id") or "")
+    if options is None or selected not in {o["id"] for o in options}:
+        return None
+    expires_at = _decode_dt(row.get("buyer_action_expires_at"))
+    confirmed = row.get("card_confirmed_at") is not None
+    if not confirmed and isinstance(expires_at, datetime) and expires_at <= datetime.now(timezone.utc):
+        return None
+    return {"options": options, "options_text": row["card_options"], "selected": selected,
+            "confirmed": confirmed, "expires_at": expires_at,
+            "new_card": row.get("card_new_requested_at") is not None}
+
+
+# THE BUYER ASKS FOR A NEW CARD instead of a saved one (migration 301): the same conditions as the confirmation (waiting,
+# unheld, no token, no pending write, not purged, not confirmed, the deadline not passed, a card list offered), recorded
+# once (a repeat keeps the first time). The row is due at once: the worker then leaves the wait for the card page.
+_REQUEST_NEW_CARD_SQL = """
+    UPDATE a2a_rail_purchases
+       SET card_new_requested_at = COALESCE(card_new_requested_at, clock_timestamp()),
+           last_error_code = CASE WHEN last_error_code = 'card_choice_required' THEN NULL ELSE last_error_code END,
+           next_poll_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
+       AND card_options IS NOT NULL
+       AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_REQUEST_NEW_CARD_SQL_SQLITE = _REQUEST_NEW_CARD_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def request_new_card(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Optional[Dict[str, Any]]:
+    """Record that the buyer asked for a new card (the SQL above). None when the row is not this owner's or no longer
+    waits: the caller re-reads to tell a repeat from a refusal."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
+              "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL, values))
+    return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL_SQLITE, values))
+
+
+# THE NEW CARD IS THE BUYER'S CONFIRMED CARD once it is bound: they chose "Add card and approve". On the held
+# `needs_payment_method` row that asked for it, before it moves back to `quoting` (so a crash in between leaves a
+# confirmed row the next tick moves on, never an unconfirmed one that would ask for another card).
+_CONFIRM_NEW_CARD_SQL = """
+    UPDATE a2a_rail_purchases
+       SET card_confirmed_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'needs_payment_method' AND payment_method_id = :method_id
+       AND card_new_requested_at IS NOT NULL AND card_confirmed_at IS NULL AND payment_token_id IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CONFIRM_NEW_CARD_SQL_SQLITE = _CONFIRM_NEW_CARD_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+async def confirm_new_card_as_holder(purchase_id: str, worker_id: str, *, method_id: str) -> Optional[Dict[str, Any]]:
+    """Take the newly bound card as the confirmed one (the SQL above). None when the row is not held, not binding the
+    card it names, did not ask for a new card, or is confirmed already."""
+    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+              "method_id": _rail_ref(method_id, "method_id")}
+    if values["method_id"] is None:
+        raise ValueError("method_id is required")
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CONFIRM_NEW_CARD_SQL, values))
+    return _purchase(await database.fetch_one(_CONFIRM_NEW_CARD_SQL_SQLITE, values))
+
+
+async def confirm_card_choice(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str, *, method_id: str, options_text: str
+) -> Optional[Dict[str, Any]]:
+    """Record the buyer's card (the compare-and-swap above). `method_id` must be one of the cards in `options_text`, the
+    stored list the caller read. None when the row is not this owner's or no longer waits with exactly those cards: the
+    caller re-reads to tell an identical repeat (the same card, already confirmed) from a conflict."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    method = _rail_ref(method_id, "method_id")
+    options = decode_card_options(options_text)
+    if method is None or options is None or method not in {o["id"] for o in options}:
+        raise ValueError("method_id must be one of the options")
+    values = {
+        "id": purchase_id, "agent_id": str(agent_id or "").strip(),
+        "agent_user_ref_hash": str(agent_user_ref_hash or "").strip(),
+        "method_id": method, "card_options": options_text,
+    }
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_SQL, values))
+    return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_SQL_SQLITE, values))
 
 
 # The checkout path's order lock: Pivota's own order reference and the approval ceiling the token is
@@ -945,15 +1743,29 @@ _OPERATOR_FAIL_HELD_CHECKOUT_SQL_SQLITE = """
        AND state_entered_at < datetime('now', '-' || :min_age_seconds || ' seconds')
     RETURNING *
 """
-#: The operator's list: `paying` checkout rows whose code looks like a checkout code (filtered to the hold
-#: set by the caller). Names its columns: no contact, no URL, no rail id beyond the purchase's own.
+#: The operator's list: `paying` checkout rows whose code is one of the caller's (the hold set). Names its columns: no contact, no URL, no rail id beyond the purchase's own.
 _LIST_PAYING_CHECKOUTS_SQL = """
     SELECT id, state, last_error_code, pending_write, claimed_by,
            CASE WHEN checkout_task_id IS NULL THEN 0 ELSE 1 END AS has_task, state_entered_at, updated_at
       FROM a2a_rail_purchases
      WHERE state = 'paying'
        AND payment_token_id IS NOT NULL
-       AND last_error_code LIKE 'checkout%'
+       AND last_error_code = ANY(string_to_array(CAST(:codes AS TEXT), ','))
+     ORDER BY updated_at, id
+     LIMIT :limit
+"""
+_LIST_PAYING_CHECKOUTS_SQL_SQLITE = _LIST_PAYING_CHECKOUTS_SQL.replace(
+    "last_error_code = ANY(string_to_array(CAST(:codes AS TEXT), ','))", "instr(',' || :codes || ',', ',' || last_error_code || ',') > 0")
+#: The other rows a person has to look at, in every live state: a checkout hold is in the list above. `vic`: a VIC order's, whose
+#: step has its own holds. Not one whose authorization's step crashed: the worker goes on reading that by itself.
+_LIST_UNREAD_HOLDS_SQL = """
+    SELECT id, state, last_error_code, pending_write, claimed_by,
+           CASE WHEN checkout_task_id IS NULL THEN 0 ELSE 1 END AS has_task, state_entered_at, updated_at,
+           CASE WHEN pending_write LIKE 'vic.%' OR order_id LIKE 'vic:%' THEN 1 ELSE 0 END AS vic
+      FROM a2a_rail_purchases
+     WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization', 'paying')
+       AND (last_error_code LIKE '%money_result_seen%'
+            OR (pending_write IS NOT NULL AND pending_write <> 'vic.order#authorization' AND last_error_code LIKE '%worker_error'))
      ORDER BY updated_at, id
      LIMIT :limit
 """
@@ -1070,6 +1882,7 @@ _SUBMIT_SHIPPING_ADDRESS_SQL = """
            updated_at = clock_timestamp()
      WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
        AND state = 'opened' AND pending_write IS NULL AND contact_purged_at IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
        AND (buyer_email IS NULL OR shipping_address IS NULL OR shipping_address = CAST(:replaces_address AS JSONB))
        AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
        AND (buyer_email IS NOT NULL OR CAST(:email_sent AS TEXT) IS NOT NULL)
@@ -1146,8 +1959,20 @@ async def get_paying_checkout(purchase_id: str) -> Optional[Dict[str, Any]]:
     return item
 
 
-async def list_paying_checkouts(*, limit: int = 50) -> List[Dict[str, Any]]:
-    rows = await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL, {"limit": _limit(limit, 500)})
+async def list_unread_holds(*, limit: int = 50) -> List[Dict[str, Any]]:
+    """A crashed step's pending write and a money park, as `list_paying_checkouts` shows its own rows: no rail id, contact or URL."""
+    return _listed(await database.fetch_all(_LIST_UNREAD_HOLDS_SQL, {"limit": _limit(limit, 500)}))
+
+
+async def list_paying_checkouts(*, codes: Iterable[str], limit: int = 50) -> List[Dict[str, Any]]:
+    """The `paying` checkouts whose code is one of `codes`, the oldest first: chosen before the limit, so no other row takes a place."""
+    values = {"codes": ",".join(sorted(codes)), "limit": _limit(limit, 500)}
+    if IS_POSTGRES:
+        return _listed(await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL, values))
+    return _listed(await database.fetch_all(_LIST_PAYING_CHECKOUTS_SQL_SQLITE, values))
+
+
+def _listed(rows: Iterable[Any]) -> List[Dict[str, Any]]:
     out = []
     for row in rows:
         item = dict(row)
@@ -1161,7 +1986,11 @@ async def list_paying_checkouts(*, limit: int = 50) -> List[Dict[str, Any]]:
 #
 # House style (db/reap_agentic_ledger): an advisory SELECT of due candidates, then ONE conditional
 # UPDATE per candidate that re-checks the state, the lease and the due time. Waiting on the buyer is
-# not a failed attempt, so `attempts` does not move in the two buyer states.
+# not a failed attempt, so `attempts` does not move in the two buyer states, nor while a row waits for the buyer's card
+# (the card choice's park code, only ever written on a `quoting` row and replaced by every transition), nor while an
+# `opened` row waits for the buyer's address (its park code, with its deadline set and still ahead on the DB's clock:
+# the deadline ends that wait; a NULL or passed deadline counts as before): a long wait must not leave a later write
+# no reconcile attempts, nor end a purchase before its own deadline.
 
 _SELECT_DUE_SQL = """
     SELECT id FROM a2a_rail_purchases
@@ -1178,6 +2007,9 @@ _CLAIM_SQL = """
        SET claimed_by = :worker_id,
            claimed_at = clock_timestamp(),
            attempts = CASE WHEN state IN ('needs_payment_method', 'awaiting_authorization')
+                OR last_error_code = 'card_choice_required'
+                OR (last_error_code = 'shipping_address_required' AND buyer_action_expires_at IS NOT NULL
+                    AND buyer_action_expires_at > clock_timestamp())
                 THEN attempts ELSE attempts + 1 END,
            updated_at = clock_timestamp()
      WHERE id = :id
@@ -1280,6 +2112,15 @@ async def release_claim(
     return _purchase(await database.fetch_one(_RELEASE_SQL_SQLITE, values))
 
 
+_LIST_CLAIMS_OF_SQL = "SELECT id FROM a2a_rail_purchases WHERE claimed_by = :holder"
+
+
+async def list_claims_of(worker_id: str) -> List[str]:
+    """The purchases this worker holds right now (ids only)."""
+    rows = await database.fetch_all(_LIST_CLAIMS_OF_SQL, {"holder": _require(_WORKER_RE, worker_id, "worker_id")})
+    return [str(row["id"]) for row in rows]
+
+
 async def requeue_stale_claims(*, lease_seconds: int = 300, limit: int = 50) -> int:
     """Free leases held past `lease_seconds` (a worker that died mid-step). Its pending write, if
     any, stays: the next holder must read the rail before it writes."""
@@ -1304,6 +2145,47 @@ _EXPIRE_SQL = """
            last_error_code = CASE WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < clock_timestamp() AND last_error_code = 'shipping_address_required'
                 THEN 'shipping_address_expired'
+                WHEN buyer_action_expires_at IS NOT NULL
+                AND buyer_action_expires_at < clock_timestamp() THEN 'buyer_action_expired' ELSE 'stale' END,
+           buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
+           buyer_email = NULL, shipping_address = NULL,
+           claimed_by = NULL, claimed_at = NULL,
+           terminal_at = clock_timestamp(), state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id IN (
+            SELECT id FROM a2a_rail_purchases
+             WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization')
+               AND pending_write IS NULL
+               AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+               AND ((buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < clock_timestamp())
+                    OR state_entered_at < clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
+                    OR created_at < clock_timestamp() - (:max_lifetime_seconds * INTERVAL '1 second'))
+             ORDER BY state_entered_at
+             LIMIT :limit
+           )
+       AND state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization')
+       AND pending_write IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+       AND ((buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < clock_timestamp())
+            OR state_entered_at < clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
+            OR created_at < clock_timestamp() - (:max_lifetime_seconds * INTERVAL '1 second'))
+    RETURNING id
+"""
+# With the consent gate on, the same statement with ONE branch more: a purchase that waited for the card step's terms (no page)
+# and has no such consent ends as `card_consent_expired`. Only then does the sweep read agent_purchase_consents, and a
+# fault there never stops it (services/payment_orchestration/a2a_expiry). Off: the text above, unchanged. A test holds the two together.
+_EXPIRE_WITH_CONSENT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'expired',
+           last_error_code = CASE WHEN buyer_action_expires_at IS NOT NULL
+                AND buyer_action_expires_at < clock_timestamp() AND last_error_code = 'shipping_address_required'
+                THEN 'shipping_address_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < clock_timestamp()
+                AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+                AND NOT EXISTS (SELECT 1 FROM agent_purchase_consents c
+                                 WHERE c.rail = 'a2a' AND c.rail_purchase_id = a2a_rail_purchases.id
+                                   AND c.step = 'card_binding' AND c.approval_epoch = 0)
+                THEN 'card_consent_expired'
                 WHEN buyer_action_expires_at IS NOT NULL
                 AND buyer_action_expires_at < clock_timestamp() THEN 'buyer_action_expired' ELSE 'stale' END,
            buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
@@ -1362,6 +2244,44 @@ _EXPIRE_SQL_SQLITE = """
             OR created_at < datetime('now', '-' || :max_lifetime_seconds || ' seconds'))
     RETURNING id
 """
+_EXPIRE_WITH_CONSENT_SQL_SQLITE = """
+    UPDATE a2a_rail_purchases
+       SET state = 'expired',
+           last_error_code = CASE WHEN buyer_action_expires_at IS NOT NULL
+                AND buyer_action_expires_at < CURRENT_TIMESTAMP AND last_error_code = 'shipping_address_required'
+                THEN 'shipping_address_expired'
+                WHEN buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < CURRENT_TIMESTAMP
+                AND state = 'needs_payment_method' AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+                AND NOT EXISTS (SELECT 1 FROM agent_purchase_consents c
+                                 WHERE c.rail = 'a2a' AND c.rail_purchase_id = a2a_rail_purchases.id
+                                   AND c.step = 'card_binding' AND c.approval_epoch = 0)
+                THEN 'card_consent_expired'
+                WHEN buyer_action_expires_at IS NOT NULL
+                AND buyer_action_expires_at < CURRENT_TIMESTAMP THEN 'buyer_action_expired' ELSE 'stale' END,
+           buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
+           buyer_email = NULL, shipping_address = NULL,
+           claimed_by = NULL, claimed_at = NULL,
+           terminal_at = CURRENT_TIMESTAMP, state_entered_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+     WHERE id IN (
+            SELECT id FROM a2a_rail_purchases
+             WHERE state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization')
+               AND pending_write IS NULL
+               AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+               AND ((buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < CURRENT_TIMESTAMP)
+                    OR state_entered_at < datetime('now', '-' || :max_age_seconds || ' seconds')
+                    OR created_at < datetime('now', '-' || :max_lifetime_seconds || ' seconds'))
+             ORDER BY state_entered_at
+             LIMIT :limit
+           )
+       AND state IN ('opened', 'needs_payment_method', 'quoting', 'awaiting_authorization')
+       AND pending_write IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+       AND ((buyer_action_expires_at IS NOT NULL AND buyer_action_expires_at < CURRENT_TIMESTAMP)
+            OR state_entered_at < datetime('now', '-' || :max_age_seconds || ' seconds')
+            OR created_at < datetime('now', '-' || :max_lifetime_seconds || ' seconds'))
+    RETURNING id
+"""
 #: Read from the OUTER predicate (the race guard); a test holds the inner list equal to it.
 EXPIRE_SOURCE_STATES = _states_in(_EXPIRE_SQL, "AND state IN (")
 EXPIRE_CANDIDATE_STATES = _states_in(_EXPIRE_SQL, "WHERE state IN (")
@@ -1377,12 +2297,21 @@ async def expire_overdue_purchases(
     max_age_seconds: int = MAX_AGE_SECONDS_DEFAULT,
     max_lifetime_seconds: int = MAX_LIFETIME_SECONDS_DEFAULT,
     limit: int = 100,
+    with_consents: bool = False,
 ) -> int:
+    """`with_consents`: the statement that also reads the consents; only services/payment_orchestration/a2a_expiry asks for it,
+    in a savepoint. Without it, the plain one."""
     values = {
         "max_age_seconds": _limit(max_age_seconds, 7 * 86400),
         "max_lifetime_seconds": _limit(max_lifetime_seconds, 7 * 86400),
         "limit": _limit(limit, 1000),
     }
+    if with_consents:
+        if IS_POSTGRES:
+            rows = await database.fetch_all(_EXPIRE_WITH_CONSENT_SQL, values)
+        else:
+            rows = await database.fetch_all(_EXPIRE_WITH_CONSENT_SQL_SQLITE, values)
+        return len(rows)
     if IS_POSTGRES:
         rows = await database.fetch_all(_EXPIRE_SQL, values)
     else:
@@ -1396,8 +2325,11 @@ async def expire_overdue_purchases(
 # them, and the expiry sweep ends every pre-pay row within MAX_LIFETIME_SECONDS_DEFAULT; this purge is
 # the BACKSTOP for what neither reaches (a long `paying`, a row parked on a money result, which the sweep
 # never ends), in any state, without moving the state: such a row keeps its contact for up to
-# CONTACT_RETENTION_SECONDS_DEFAULT (72 h). The purge runs inside the worker's tick, so with the worker
-# switched off nothing purges; no purchase advances then either. A purged row cannot re-enter `quoting` (see the transition). Restated in the outer WHERE for the same reason as the sweeps above.
+# CONTACT_RETENTION_SECONDS_DEFAULT (72 h). The purge runs inside the worker's tick AND, on its own
+# clock with no dependency on the rail's dials, in jobs/a2a_rail_contact_purge (71 h, every 15 min, on by
+# default, kill switch A2A_RAIL_CONTACT_PURGE_DISABLED): with the worker's dial off, that job still purges.
+# Postgres skips rows another purge (the tick, the job, a run-now) has locked: two purges never wait on
+# each other, and what one skips the other is already NULLing. A purged row cannot re-enter `quoting` (see the transition). Restated in the outer WHERE for the same reason as the sweeps above.
 _PURGE_CONTACT_SQL = """
     UPDATE a2a_rail_purchases
        SET buyer_email = NULL, shipping_address = NULL, contact_purged_at = clock_timestamp(),
@@ -1408,6 +2340,7 @@ _PURGE_CONTACT_SQL = """
                AND created_at < clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
              ORDER BY created_at
              LIMIT :limit
+             FOR UPDATE SKIP LOCKED
            )
        AND (buyer_email IS NOT NULL OR shipping_address IS NOT NULL)
     RETURNING id
@@ -1477,6 +2410,50 @@ async def worker_is_alive(*, max_age_seconds: int = WORKER_HEARTBEAT_MAX_AGE_SEC
         row = await database.fetch_one(_WORKER_ALIVE_SQL, values)
     else:
         row = await database.fetch_one(_WORKER_ALIVE_SQL_SQLITE, values)
+    return row is not None
+
+
+# ── the contact purge's heartbeat ──────────────────────────────────────────────────────────────
+#
+# Stamped by jobs/a2a_rail_contact_purge after every enabled run whose purge finished (a failed or
+# killed run stamps nothing). Read by the create route beside the worker's heartbeat: no fresh stamp,
+# no new A2A purchase, because nothing would delete its buyer's contact on time.
+_RECORD_CONTACT_PURGE_HEARTBEAT_SQL = """
+    INSERT INTO a2a_rail_contact_purge_heartbeat (id, ran_at) VALUES (1, clock_timestamp())
+    ON CONFLICT (id) DO UPDATE SET ran_at = excluded.ran_at
+"""
+_RECORD_CONTACT_PURGE_HEARTBEAT_SQL_SQLITE = _RECORD_CONTACT_PURGE_HEARTBEAT_SQL.replace(
+    "clock_timestamp()", "CURRENT_TIMESTAMP")
+_CONTACT_PURGE_ALIVE_SQL = """
+    SELECT 1 AS alive FROM a2a_rail_contact_purge_heartbeat
+     WHERE id = 1 AND ran_at > clock_timestamp() - (:max_age_seconds * INTERVAL '1 second')
+"""
+_CONTACT_PURGE_ALIVE_SQL_SQLITE = """
+    SELECT 1 AS alive FROM a2a_rail_contact_purge_heartbeat
+     WHERE id = 1 AND ran_at > datetime('now', '-' || :max_age_seconds || ' seconds')
+"""
+#: How old the purge's last finished run may be for it to count as running. Two missed runs put three
+#: 15-minute slots (2700 s) between stamps, and a run may start late (misfire grace) and take up to its
+#: 120 s deadline: 3000 s keeps a healthy-but-late purge from closing A2A creates. Stalled or switched
+#: off for longer and they close; the 71 h threshold leaves the hour before 72 h for what is open.
+CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS = 3000
+
+
+async def record_contact_purge_heartbeat() -> None:
+    if IS_POSTGRES:
+        await database.execute(_RECORD_CONTACT_PURGE_HEARTBEAT_SQL)
+    else:
+        await database.execute(_RECORD_CONTACT_PURGE_HEARTBEAT_SQL_SQLITE)
+
+
+async def contact_purge_is_alive(*, max_age_seconds: int = CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS) -> bool:
+    """True when an enabled contact purge run finished within `max_age_seconds`. Raises on a database
+    error: the caller decides (the create route treats it as not alive)."""
+    values = {"max_age_seconds": _limit(max_age_seconds, 7 * 86400)}
+    if IS_POSTGRES:
+        row = await database.fetch_one(_CONTACT_PURGE_ALIVE_SQL, values)
+    else:
+        row = await database.fetch_one(_CONTACT_PURGE_ALIVE_SQL_SQLITE, values)
     return row is not None
 
 
@@ -1669,6 +2646,14 @@ async def manual_resolution_audit_ready() -> bool:
     UPDATE/DELETE/TRUNCATE, so they read as not ready. It must also be migration 296's guard, not only its name:
     it runs the append-only function and fires on UPDATE, DELETE and TRUNCATE. SQLite has no disabled
     trigger: present = enforced."""
+    return await _append_only_ready(MANUAL_RESOLUTION_AUDIT_TABLE, MANUAL_RESOLUTION_AUDIT_TABLE,
+                                    MANUAL_RESOLUTION_AUDIT_TRIGGER, MANUAL_RESOLUTION_AUDIT_FUNCTION)
+
+
+async def _append_only_ready(table: str, regclass: str, trigger: str, function: str) -> bool:
+    """`table` exists AND carries its append-only trigger, enabled, running `function` on UPDATE, DELETE and TRUNCATE
+    (Postgres; `regclass` is the name to_regclass reads). SQLite: the table and its two triggers (`_no_update`,
+    `_no_delete`) exist."""
     if IS_POSTGRES:
         row = await database.fetch_one(
             "SELECT to_regclass(:t) IS NOT NULL AS has_table, EXISTS (SELECT 1 FROM pg_trigger t "
@@ -1676,14 +2661,12 @@ async def manual_resolution_audit_ready() -> bool:
             "WHERE t.tgrelid = to_regclass(:t) AND t.tgname = :g AND NOT t.tgisinternal "
             "AND t.tgenabled IN ('O', 'A') AND p.proname = :f "
             "AND (CAST(t.tgtype AS INTEGER) & :events) = :events) AS has_trigger",
-            {"t": MANUAL_RESOLUTION_AUDIT_TABLE, "g": MANUAL_RESOLUTION_AUDIT_TRIGGER,
-             "f": MANUAL_RESOLUTION_AUDIT_FUNCTION, "events": _AUDIT_TRIGGER_EVENT_BITS})
+            {"t": regclass, "g": trigger, "f": function, "events": _AUDIT_TRIGGER_EVENT_BITS})
         return bool(row and row["has_table"] and row["has_trigger"])
     names = {r["name"] for r in await database.fetch_all(
         "SELECT name FROM sqlite_master WHERE (type = 'table' AND name = :t) OR (type = 'trigger' AND tbl_name = :t)",
-        {"t": MANUAL_RESOLUTION_AUDIT_TABLE})}
-    return {MANUAL_RESOLUTION_AUDIT_TABLE, f"{MANUAL_RESOLUTION_AUDIT_TRIGGER}_no_update",
-            f"{MANUAL_RESOLUTION_AUDIT_TRIGGER}_no_delete"} <= names
+        {"t": table})}
+    return {table, f"{trigger}_no_update", f"{trigger}_no_delete"} <= names
 
 
 _AUDIT_INSERT_COLUMNS = (
@@ -1812,3 +2795,175 @@ async def close_declined(purchase_id: str, *, expected_code: str, fence: Mapping
         return False
     await database.execute(_INSERT_MANUAL_RESOLUTION_AUDIT_SQL_SQLITE, {f"a_{c}": record[c] for c in _AUDIT_INSERT_COLUMNS})
     return True
+
+
+# ── a human's close of a held consent wait ─────────────────────────────────────────────────────
+#
+# ONE caller: services/payment_orchestration/a2a_rail_held_wait_close.py (jobs/a2a_rail_operator.py `close-held-wait`). It ends
+# ONE row the worker holds because its card request's answer was never recorded, as `failed`, on the provider's written word.
+#: Set on none of the rows it may end: each means the purchase went further than one card request, or an answer was stored.
+HELD_WAIT_MUST_BE_EMPTY = (
+    "payment_method_id", "payment_token_id", "quote_id", "order_id", "quoted_total_minor", "final_total_minor",
+    "merchant_order_id", "checkout_task_id", "buyer_action_kind", "buyer_action_url", "card_new_requested_at",
+    "card_confirmed_at", "terminal_at",
+)
+_GET_HELD_WAIT_CANDIDATE_SQL = """
+    SELECT id, member_id, state, last_error_code, state_entered_at, pending_write, pending_write_at,
+           payment_method_id, payment_token_id, quote_id, order_id, quoted_total_minor, final_total_minor,
+           merchant_order_id, checkout_task_id, buyer_action_kind, buyer_action_url, card_new_requested_at,
+           card_confirmed_at, terminal_at
+      FROM public.a2a_rail_purchases WHERE id = :id
+"""
+#: NO `claimed_by` fence, as for a confirmed decline: the worker claims and releases a held row every POLL_PARKED, and each of
+#: its writes is fenced on the claim this clears. Everything that only a real step changes is in the WHERE.
+_CLOSE_HELD_WAIT_SQL = """
+    UPDATE public.a2a_rail_purchases
+       SET state = 'failed',
+           last_error_code = :code,
+           pending_write = NULL,
+           pending_write_at = NULL,
+           buyer_action_expires_at = NULL,
+           buyer_email = NULL,
+           shipping_address = NULL,
+           claimed_by = NULL,
+           claimed_at = NULL,
+           terminal_at = clock_timestamp(),
+           state_entered_at = clock_timestamp(),
+           updated_at = clock_timestamp()
+     WHERE id = :id
+       AND state = 'needs_payment_method'
+       AND last_error_code = :expected_code
+       AND state_entered_at = CAST(:fence_state_entered_at AS TIMESTAMPTZ)
+       AND pending_write = :fence_pending_write
+       AND pending_write = 'payment.method-add#submit'
+       AND pending_write_at = CAST(:fence_pending_write_at AS TIMESTAMPTZ)
+       AND pending_write_at < clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')
+       AND payment_method_id IS NULL AND payment_token_id IS NULL AND quote_id IS NULL AND order_id IS NULL
+       AND quoted_total_minor IS NULL AND final_total_minor IS NULL AND merchant_order_id IS NULL
+       AND checkout_task_id IS NULL AND buyer_action_kind IS NULL AND buyer_action_url IS NULL
+       AND card_new_requested_at IS NULL AND card_confirmed_at IS NULL AND terminal_at IS NULL
+    RETURNING id
+"""
+#: The close's record (migration 308, append-only, NO startup heal: until the gated one-off has applied it,
+#: `held_wait_close_audit_ready` answers False and the close refuses). Its evidence file hash and reference are each
+#: UNIQUE: one provider statement closes one wait.
+HELD_WAIT_CLOSE_AUDIT_TABLE = "a2a_rail_held_wait_close_audit"
+HELD_WAIT_CLOSE_AUDIT_TRIGGER = "a2a_rail_held_wait_close_audit_immutable"
+HELD_WAIT_CLOSE_AUDIT_FUNCTION = "prevent_a2a_rail_held_wait_close_audit_mutation"
+HELD_WAIT_CLOSE_AUDIT_COLUMNS = (
+    "purchase_id", "from_state", "from_code", "from_state_entered_at", "from_pending_write", "from_pending_write_at",
+    "resolved_state", "resolution_code", "provider_status", "operator_ref", "evidence_source", "evidence_reference",
+    "evidence_file_sha256", "evidence_observed_at", "provider_reference_kind", "attests_no_authorization",
+    "attests_no_charge", "attests_no_merchant_order", "provider_origin", "evidence_sha256",
+)
+_HELD_WAIT_AUDIT_CASTS = {
+    "from_state_entered_at": "TIMESTAMPTZ", "from_pending_write_at": "TIMESTAMPTZ", "evidence_observed_at": "TIMESTAMPTZ",
+    "attests_no_authorization": "BOOLEAN", "attests_no_charge": "BOOLEAN", "attests_no_merchant_order": "BOOLEAN",
+}
+#: The evidence columns whose UNIQUE refuses a second close on the same statement (both dialects name the column or
+#: the constraint in the error).
+_HELD_WAIT_EVIDENCE_UNIQUE = ("evidence_file_sha256", "evidence_reference", "uq_a2a_rail_held_wait_close_audit_evidence")
+#: Postgres: ONE statement, so the transition and its record land together or not at all (a moved row returns nothing
+#: from `moved`, and the INSERT then inserts nothing; a UNIQUE refusal undoes the UPDATE with it).
+_CLOSE_HELD_WAIT_AUDITED_SQL = (
+    "WITH moved AS (" + _CLOSE_HELD_WAIT_SQL.strip() + ") "
+    f"INSERT INTO public.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) SELECT moved.id, "
+    + ", ".join(f"CAST(:a_{c} AS {_HELD_WAIT_AUDIT_CASTS.get(c, 'VARCHAR')})" for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS[1:])
+    + " FROM moved RETURNING purchase_id"
+)
+#: SQLite (the test arm only; production is Postgres) has no data-modifying CTE, and this module opens no transaction: the
+#: record first, inserted only where the row still matches the write's own fence (so a refused record changes nothing), then
+#: the fenced UPDATE.
+_INSERT_HELD_WAIT_CLOSE_AUDIT_SQL_SQLITE = (
+    f"INSERT INTO main.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) "
+    f"VALUES ({', '.join(':a_' + c for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS)})"
+)
+#: Every name qualified (public on Postgres, main on SQLite): a session's temporary table of the same name never takes a read
+#: or a write.
+_GET_HELD_WAIT_CLOSE_SQL = f"SELECT * FROM public.{HELD_WAIT_CLOSE_AUDIT_TABLE} WHERE purchase_id = :id"
+_GET_HELD_WAIT_CLOSE_SQL_SQLITE = _GET_HELD_WAIT_CLOSE_SQL.replace("public.", "main.")
+_GET_HELD_WAIT_CANDIDATE_SQL_SQLITE = _GET_HELD_WAIT_CANDIDATE_SQL.replace("public.", "main.")
+_CLOSE_HELD_WAIT_SQL_SQLITE = (
+    _CLOSE_HELD_WAIT_SQL
+    .replace("clock_timestamp() - (:min_age_seconds * INTERVAL '1 second')", "datetime('now', '-' || :min_age_seconds || ' seconds')")
+    .replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+    .replace("CAST(:fence_state_entered_at AS TIMESTAMPTZ)", ":fence_state_entered_at")
+    .replace("CAST(:fence_pending_write_at AS TIMESTAMPTZ)", ":fence_pending_write_at")
+    .replace("public.", "main.")
+)
+_INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE = (
+    f"INSERT INTO main.{HELD_WAIT_CLOSE_AUDIT_TABLE} ({', '.join(HELD_WAIT_CLOSE_AUDIT_COLUMNS)}) "
+    f"SELECT {', '.join(':a_' + c for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS)} FROM main.a2a_rail_purchases "
+    + _CLOSE_HELD_WAIT_SQL_SQLITE[_CLOSE_HELD_WAIT_SQL_SQLITE.index("WHERE id = :id"):_CLOSE_HELD_WAIT_SQL_SQLITE.index("RETURNING")]
+    + "RETURNING purchase_id"
+)
+
+
+async def get_held_wait_candidate(purchase_id: str) -> Optional[Dict[str, Any]]:
+    """The close's read of ONE row by id, decoded for the decision, plus `_raw_fence`: the STORED values the write fences on.
+    Carries the buyer reference for the CALLER'S comparison only; the caller never prints it."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    row = await database.fetch_one(_GET_HELD_WAIT_CANDIDATE_SQL if IS_POSTGRES else _GET_HELD_WAIT_CANDIDATE_SQL_SQLITE,
+                                   {"id": purchase_id})
+    if row is None:
+        return None
+    raw = dict(row)
+    out = _purchase(dict(raw))
+    out["_raw_fence"] = {k: raw[k] for k in ("state_entered_at", "pending_write", "pending_write_at")}
+    return out
+
+
+async def held_wait_close_audit_ready() -> bool:
+    """Migration 308's table exists with its append-only trigger (enabled, its own function, all three events). The
+    close refuses otherwise. SQLite: the test arm's own builder."""
+    return await _append_only_ready(HELD_WAIT_CLOSE_AUDIT_TABLE, f"public.{HELD_WAIT_CLOSE_AUDIT_TABLE}",
+                                    HELD_WAIT_CLOSE_AUDIT_TRIGGER, HELD_WAIT_CLOSE_AUDIT_FUNCTION)
+
+
+async def get_held_wait_close(purchase_id: str) -> Optional[Dict[str, Any]]:
+    """The close's record of ONE purchase, or None."""
+    if not _ID_RE.match(str(purchase_id or "")):
+        return None
+    row = await database.fetch_one(_GET_HELD_WAIT_CLOSE_SQL if IS_POSTGRES else _GET_HELD_WAIT_CLOSE_SQL_SQLITE, {"id": purchase_id})
+    return dict(row) if row is not None else None
+
+
+def _evidence_already_used(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {getattr(exc, 'constraint_name', '') or ''} {exc}".lower()
+    return ("unique" in text or "duplicate" in text) and any(name in text for name in _HELD_WAIT_EVIDENCE_UNIQUE)
+
+
+async def close_held_wait(purchase_id: str, *, code: str, expected_code: str, fence: Mapping[str, Any],
+                          min_age_seconds: int, audit: Mapping[str, Any]) -> bool:
+    """End ONE held wait and record `audit` (migration 308), fenced on `fence` (get_held_wait_candidate's `_raw_fence`):
+    both or neither. False when the row moved (nothing written). ValueError("evidence_already_used") when the statement
+    already closed another wait (nothing written). One caller: a2a_rail_held_wait_close.close, after its decision."""
+    if isinstance(min_age_seconds, bool) or not isinstance(min_age_seconds, int) or min_age_seconds < 1800:
+        raise ValueError("min_age_seconds must be at least 1800")
+    values: Dict[str, Any] = {
+        "id": _require(_ID_RE, purchase_id, "purchase_id"),
+        "code": _require(_CODE_RE, code, "code"),
+        "expected_code": _require(_CODE_RE, expected_code, "expected_code"),
+        "min_age_seconds": min_age_seconds,
+        **{f"fence_{k}": fence[k] for k in ("state_entered_at", "pending_write", "pending_write_at")},
+    }
+    record = {c: audit[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS}
+    if record["purchase_id"] != values["id"]:
+        raise ValueError("audit_purchase_mismatch")
+    for column in ("from_state_entered_at", "from_pending_write_at", "evidence_observed_at"):
+        record[column] = _bind_dt(record[column])
+    try:
+        if IS_POSTGRES:
+            values.update({f"a_{c}": record[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS[1:]})
+            return await database.fetch_one(_CLOSE_HELD_WAIT_AUDITED_SQL, values) is not None
+        both = {**{k: v for k, v in values.items() if k != "code"}, **{f"a_{c}": record[c] for c in HELD_WAIT_CLOSE_AUDIT_COLUMNS}}
+        if await database.fetch_one(_INSERT_HELD_WAIT_CLOSE_AUDIT_FENCED_SQL_SQLITE, both) is None:
+            return False
+        if await database.fetch_one(_CLOSE_HELD_WAIT_SQL_SQLITE, values) is None:
+            raise ValueError("record_without_transition")  # one writer in the test arm: not reached
+        return True
+    except Exception as exc:  # noqa: BLE001 - only the evidence's UNIQUE is named; anything else propagates
+        if _evidence_already_used(exc):
+            raise ValueError("evidence_already_used") from None
+        raise

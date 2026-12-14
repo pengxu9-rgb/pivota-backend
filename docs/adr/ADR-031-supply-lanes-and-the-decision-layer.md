@@ -4,6 +4,313 @@
 
 **Decision owner:** Founder. **Runtime owners:** the gateway owner (request-time lanes, the price cache), the backend owner (identity, seller facts, records, scheduled lanes).
 
+## Amendment 5 (owner, 2026-12-07 and 2026-12-08): sellers' own stores, not integrated merchants; Cafe24's UCP doors next; integrated merchants' stored offers rank after live sellers
+
+*Decided by the owner on 2026-12-07 (item 1) and 2026-12-08 (items 2 to 4); this ADR stays Proposed. Where it conflicts with Amendments 1 to 4 or the text below, this amendment governs. Nothing here is built or switched on.*
+
+1. **The model-vendor question of Amendment 4 item 1 is answered** (owner, 2026-12-07). The request judge may run on a listing found through the catalog without waiting for the operator's written answer.
+   - The rest of Amendment 4 item 1 stands. Until that answer is on file:
+     - nothing found through the catalog is kept;
+     - no live seller is served or bought;
+     - `IDENTITY_LANE_INTAKE_CATALOG_FOUND` stays off.
+   - So for now the judge runs only in a shadow run that keeps nothing.
+2. **Where the live lane looks** (owner, 2026-12-08).
+   - The live lane finds a product's sellers in the sellers' own stores, on Shopify and on other platforms.
+   - Integrating a merchant is not how we cover sellers, and that approach is dropped for now. Integrating means a connected store app, or an account the merchant sets up with us.
+   - No lane step is designed around an integrated merchant. No lane finds sellers through our own merchant records (this confirms the rejection of `door_search` from our stored merchant directory).
+   - Integrated merchants' stored offers still serve (item 4).
+3. **The next platform is Cafe24, read through its stores' own UCP doors** (owner, 2026-12-08). This sets the order of platforms only. A Cafe24 listing is judged in the request, and shown live, only once all of these hold:
+   - **Its terms allow it.** Cafe24's terms are read for this use and allow it. Amendment 2 item 2 stands: each further source is added when its terms allow it. They have not been read yet.
+   - **A store's door answers our reads.** On staging (2026-12-07):
+     - a store's door was read through the merchant door relay; the direct path from staging timed out;
+     - its catalog search refused our agent profile (`invalid_profile_url`). The cause is not yet known: the store lists only UCP 2026-08-25, our profile declares 2026-04-08, and the store did not fetch our profile before refusing.
+
+     The agent profile is shared by every door we read, Shopify's included, so changing it is its own reviewed change.
+   - **The judge and lane intake take a Cafe24 door as a source.** Migration 305 allows only `shopify_door`, so this needs a migration.
+   - **Admission and buying are set for a Cafe24 seller.** That means ADR-033 admission, and ADR-029 Amendment 3's buy path or Amendment 4 item 8's link.
+   - **Its reads leave by the lane egress** (D10), as every lane read does.
+4. **Where integrated merchants' stored offers rank** (owner, 2026-12-08). Inside D5's cap of three offers in `get_offers`:
+   - observed sellers' stored offers keep their place (owner). These are sellers whose record is the observed one ADR-009 mints, `merch_obs_`;
+   - live sellers come next;
+   - integrated merchants' stored offers come after live sellers. They still serve (owner), but they fall outside the cap when the groups before them fill it;
+   - within each group, D6's order holds;
+   - how the gateway tells an integrated merchant from an observed seller, from stored facts, is set in the change that builds this;
+   - integrated merchants' stored offers also rank after a live seller that no rail can complete, which Amendment 4 item 8 shows as a link (owner, 2026-12-08: "After the link"). So they are the last group. That link is last among live sellers, and comes before them.
+5. **Text this amendment overrides:**
+   - Amendment 4 item 1's "Open for the owner" bullet (item 1);
+   - D6's "This ADR adds no rank input and removes none", for item 4's groups only;
+   - Amendment 3 item 12.3's "Stored offers are taken first", for integrated merchants' stored offers (item 4).
+   - Amendment 4 item 8's "shown last": that link is last among live sellers, and integrated merchants' stored offers come after it (item 4).
+
+   Amendment 2 item 2's rule that a source is added only when its terms allow it is not overridden (item 3).
+
+## Amendment 4 (owner, 2026-12-07): a live seller is served from kept pointers, and what is kept
+
+*Decided by the owner on 2026-12-07; this ADR stays Proposed. Where it conflicts with Amendments 1 to 3 or the text below, this amendment governs. Companions: ADR-029 Amendment 3, ADR-033 Amendment 5. Nothing here is built or switched on, and nothing in it serves or is bought before open dependency 1 is answered (item 1).*
+
+**What the owner decided.** Open dependency 1 is not answered in writing (item 1); this amendment is written now and records it as open. Every admitted seller is served, whether or not a credit program covers it (item 7). A `likely` match is served, labelled (item 5). The first agent served is our own shopping agent (item 5). A live seller no rail can complete is shown last, as a link to the store (item 8). The rest carries those out as a reviewed design; numbers marked as starting values may be changed when it is built.
+
+1. **Open dependency 1 is still open. A correction.** The catalog operator's answer of 2026-11-26, which Amendment 2 item 2 calls written, was given to the owner but is not in writing (owner, 2026-12-07). A written answer is being requested by the owner. The same request asks for the request limit, and how the operator itself completes purchases at sellers its catalog returns.
+   - **Until a written answer is on file:**
+     - nothing found through the catalog is kept: no pointer and no match decision;
+     - no live seller is served or bought;
+     - `IDENTITY_LANE_INTAKE_CATALOG_FOUND` stays off.
+   - A shadow run that keeps nothing may go on.
+   - **When it arrives,** its date and scope are recorded here in our own words, with no quote and no names. Only then may the sub-switch go on.
+   - **Answered by the owner on 2026-12-07 (Amendment 5, item 1):** the model-vendor use under Amendment 2 item 2 does not wait for the written answer.
+2. **Serving reads kept pointers. It does not search.**
+   - **The first call.** A listed agent's `get_offers` answers at once with stored offers, plus a `live_search` status: `running`, `done` or `not_run`, with a retry hint and a reason.
+   - **After the answer,** search, the request judge and lane intake run, and write pointers.
+   - **A later call** for the same product reads those pointers. For each seller it serves, at most the per-call store cap:
+     - it reads that seller's own door in that request;
+     - it checks that the fresh read's identity fingerprint equals the pointer's;
+     - it makes one admission call;
+     - it builds the offer from that read.
+   - No catalog search and no judge run on the serving path.
+   - This narrows Amendment 1 item 1: a seller found by search is served from a later call, not in the answer that found it.
+3. **What is kept (D1, for this lane).** Pointers, admission records, an in-flight lease, operator pulls (item 6), and the purchase proof state (ADR-029 Amendment 3, item 6).
+   - **A pointer holds:**
+     - the anchor: our product key, or a partner's line by its fingerprint;
+     - the seller domain, and the store's product and variant ids;
+     - the market, the verdict, the grain and the judge version;
+     - a one-way fingerprint of the identity fields: sha256 of one canonical form;
+     - when it was last judged, and why it was reverted, if it was.
+   - **The lease holds** an anchor key, a market and a time. It lives for seconds (starting value 30 s).
+   - **No price, stock, link, title, image or description is kept.** A served live offer is built fresh in each request from that request's door read, and is never stored (Amendment 1 item 7).
+4. **A pointer is served only while all of these hold:**
+   - its judge version is the current one;
+   - it was judged within 30 days (starting value);
+   - the fresh door read's fingerprint equals the kept one;
+   - the seller's admission answers "show" in that request.
+
+   Otherwise it is not served, and it goes back to the judge after the answer.
+5. **Who is served.**
+   - Only agents on a serve allow list (`LIVE_LANE_SERVE_AGENTS`). Every switch is re-read at serve time.
+   - The first agent is our own shopping agent, proven on staging first. Each further agent is added one at a time, on the owner's go.
+   - `match` is `confirmed` or `likely`, labelled. Today every served offer is `likely`, because the request judge reads no image.
+6. **A person can pull a pair.** An admin route records an operator pull, with a reason that stays (migration 309). A pulled pair stops serving from the next call, and a later judge run does not restore it.
+7. **Credit is not a condition** (owner). Every admitted seller is served, credited or not.
+   - Its link goes only through the signed redirect, to the door's own URL.
+   - A credit program's wrapper is added program by program, after its transform entry is reviewed.
+8. **A live seller no rail can complete** is shown last, as a link to the store through the signed redirect. It never has a buy option (owner). A seller a rail can complete is bought inside the agent (ADR-029 Amendment 3).
+9. **Text this amendment overrides:**
+   - Amendment 2 item 2's "by its written answer to the owner of 26 November" (item 1);
+   - Amendment 1 item 1's serving in the same answer, for this build (item 2);
+   - Amendment 1 item 3's list of what is kept from a door, which item 3 restates.
+
+## Amendment 3 (owner, 2026-12-01): feeds a source grants us, and the copy we keep of them
+
+*Decided by the owner on 2026-12-01; this ADR stays Proposed. Where it conflicts with Amendments 1 and 2 or the text below, this amendment governs. Companions: ADR-032 Amendment 3, ADR-033 Amendment 4, ADR-034 Amendment 3.*
+
+**What the owner decided.** The direction: Pivota maintains an index by working with store platforms' feeds under the commerce protocol. And nine points: a standing copy of a granted feed may be kept (items 2 and 3); it may hold sellers not yet admitted (ADR-033 Amendment 4, item 1); such a seller may be shown, and paid by an agent, before `enforce_new`, on the rules for a seller found live (item 4 there for showing, item 12 here for payment); granted feeds come before affiliate feeds (item 15); no feed price is kept (item 7); what stays when a grant ends (item 9); a feed is not a hub (ADR-032 Amendment 3, item 5); the first scope, and `get_offers` first (items 7 and 11); and a feed match may be shown from any platform whose grant allows our models (item 15). The rest of the text carries those out; numbers marked as starting values may be changed when it is built.
+
+**In one line:** the copy finds and matches; the seller's door gives the price; the merchant's checkout is final.
+
+**The 2026-10-14 direction stands.** Pivota is a decision and recommendation layer, not a product index. The feed copy is an input to a decision. It is not published, sold, or served as a catalogue.
+
+1. **A granted feed.** This amendment adds one kind of lane: a bulk feed that a source publishes to Pivota's own identity, under a written grant.
+   - It covers a feed under the protocol's feed capability (a *protocol feed*) and a *platform-wide feed* a platform gives selected partners.
+   - It does not touch affiliate feeds, a platform catalog's `search` and `lookup`, or a store's door. Their rules (D1, D3, D9) do not change.
+2. **Access is not a grant.** Opening a feed, holding its key, being listed for it, or a platform's general documentation permits nothing by itself. A feed is fetched, kept and used only as its terms record says (item 4), and the record says only what someone with authority at the source wrote.
+3. **What "no catalog is swept" now means.** Amendment 1 item 4 and D10's "a lane is never used to collect a catalogue" stay for every `search`, `lookup` and `quote` call. Reading a granted feed is not a sweep: the source prepared the file and gave it to us. No such call is ever made to fill, repair or complete the copy.
+4. **The terms record (D3) gains fields, one record per source and grant.**
+
+   | Field | What it says |
+   |---|---|
+   | *Permissions: `yes`, `no` or `unstated`* | |
+   | `fetch` | this feed may be fetched, with which identity and how often; whether its images may be |
+   | `keep` | its content may be kept: which fields, for how long |
+   | `match` | its listings may be compared with other sources' |
+   | `models` | its content, images included, may go to a model vendor: which vendors, and what they may retain |
+   | `derive` | values computed from it may be kept: attribute records, embeddings, fingerprints |
+   | `show` | what it finds may be shown to a partner's agent beside other sources' offers: which fields |
+   | *Facts: stated or `unstated`* | |
+   | `consent` | whose consent covers a merchant's listing, and how an opt-out reaches us |
+   | `withdrawal` | how the source or a merchant withdraws, and how soon we must delete |
+   | `after` | what may stay after the grant ends: ids, our decisions, or nothing |
+   | `attribution` | the carrier and id at hand-off, what is verbatim, the commission per path |
+   | `scope` | the markets and categories the grant covers |
+   | `term` | when the grant ends, or that it has no end |
+
+   - **`unstated` permits nothing.** An unstated `after` means nothing stays.
+   - **Nothing is fetched while `consent`, `withdrawal`, `scope` or `term` is unstated.** Nothing is kept without `fetch` and `keep`; nothing is compared without `match`; no model stage runs without `models`; nothing computed is kept without `derive`; nothing is shown without `match`, `show` and a stated `attribution`.
+   - A stated field names who gave it, the date, the document and its words. A person enters it, and the owner approves the record.
+   - **The record is not in a public repository,** and neither is a feed's address, which is treated as a secret. The gateway and the backend read the same version of it, named by its hash. Each has its own enforcing module, pinned to the other by one shared set of tests with invented records.
+   - **No use is added by a feed.** Public pages, our own feeds, and passing records to a partner in bulk are not fields here: this amendment does none of them, whatever a grant says.
+   - **Data-use terms inside a feed.** Where a manifest links terms, a person reads them before any file is fetched, and the record keeps the link and a hash of its text. If either changes, use stops until a person has read them again.
+5. **Who fetches what.**
+   - **The feed list** is a request to the seller's declared endpoint that identifies Pivota. The gateway makes it, because only the gateway holds the platform profile and its key (ADR-030 D2, unchanged). A backend job asks for it through the internal route. Any other credential for it is held by the gateway and never passed on.
+   - **The manifest, the files and any image** are fetched by a backend job, from the crawl egress. They carry no credential. A source that requires one for its files waits for its own decision.
+   - **Feed-list calls leave by the lane egress** (D10, question 8), never by the payment-allowlisted address. None is made before that egress exists.
+   - **A manifest, file or image address can itself be the key to the content.** It is never logged, never put in an error, and not kept after its snapshot.
+   - A feed is never fetched while a buyer waits.
+   - **Pace.** The per-host daily counter D13 names is built for this. A snapshot larger than the day's cap is resumed on later days, until its `expires_at`. An image is fetched only for a record queued for a stage that needs it, under the same cap, spread over days. The list is polled no more often than the shortest `interval` of the feeds taken, with conditional requests. A `Retry-After` is obeyed. A challenge or a block stops that source until a person looks.
+   - **Which sellers.** A protocol feed is fetched only for a seller with a served tier, or whose domain came from an origin ADR-033 S3 allows, or that the source lists to us under the grant. Stores are not probed at large: feeds are looked for only in the profiles the feed-profile read of item 9 covers.
+   - **Our profile** must advertise the feed capabilities before a store can activate them for us. That is a public change with its own switch (item 17).
+6. **The reader refuses what it cannot check.**
+   - **Every MUST and MUST NOT the released specification places on a platform is a refusal with a test.** What follows is in addition, or where a choice is ours.
+   - **Provenance.** The feed-list address comes only from the seller's own profile, the manifest address only from that list, a file address only from that manifest, and an image address only from a record. A platform-wide feed that is not a protocol feed is read from the address its source gave us.
+   - **Fetch safety.** HTTPS only, and no redirect is followed. An address that resolves to a special-use range is refused, and the address checked is the one connected to. Compressed and decompressed size and time are capped, and files are streamed.
+   - **Whole or nothing.** Files and unchecked records wait in a staging area. It needs `fetch` and `keep`, `shadow` mode empties it the same way, and nothing in it is matched, sent to a model, counted as kept, or shown. A composed feed is applied only when the base and every supplement that fits it, as named in one feed-list answer, arrived, matched every digest given, and validated together. Otherwise the previous copy stands. A failed fetch, a timeout or a bad digest removes nothing. Staging is emptied when the feed is applied or refused, at `expires_at` at the latest, and on any event of item 9.
+   - **Never backwards.** A base or a supplement older than the one held for that same feed is not applied. Each is checked on its own.
+   - **Malformed records** are skipped and counted; above 1% (a starting value) the snapshot is refused.
+   - **Feed text and images are data.** They are untrusted input wherever a model reads them. The judge has no tools, and an instruction inside a listing changes nothing.
+   - **Our version.** The protocol reader is written against a released version that contains the capability. Before one exists it stays off outside tests.
+7. **Where the copy lives.** In tables of its own, in the backend.
+   - It writes no seed, offer, catalog product, product view, price cache or public row. Nothing that serves the public reads it. A test in each repository fails when a new reader of these tables appears.
+   - **Kept per record, where `keep` allows:** the source, the feed, the snapshot and its time, the market, the seller's domain, the source's own product and variant ids, and the content fields the record names.
+   - **Never kept:** a price, a stock value, a tracked id, a tracked link, a cart or checkout id. The specification requires a price to validate a record, so these are dropped after validation, before the copy is written, and staging is the only place they exist. The stable id finds and matches. A tracked id, where one is used at all, is fetched for one buyer at hand-off; D7 and the answer to question 2 are unchanged.
+   - **Scope.** One category and one market first, and then only those the owner adds. A record outside the grant's `scope`, or outside these, is dropped and counted. So is one whose brand cannot be read (ADR-032 Amendment 3, item 3), because neither a match nor an exclusion can be applied to it.
+   - **Moving a feed record into the stored listings** is not part of this amendment.
+8. **Market and context.**
+   - A composed feed belongs to the country its `context` names. One that names none is not used. A supplement with an empty context follows the specification: it fits every feed of its base.
+   - A feed scoped by anything finer than a country, its language and its currency is not taken. Nothing is widened to a whole country.
+   - A feed whose currency is not the market's is not used for that market (ADR-026).
+9. **Removal, age and withdrawal.**
+   - **Each complete snapshot replaces the last copy of that feed.** A record missing from it leaves the copy, and its pointer finds nothing in that market unless another granted feed of the same seller for that market still carries it. That is not evidence that the item is gone, and it changes no stored listing.
+   - **Age.** A feed finds nothing once its base snapshot is older than seven days, or twice the base's `interval` if that is longer, and never after 21 days (starting values). A supplement's age does not count while the latest feed list, itself inside that limit, still names it. The copy is deleted when its `keep` period ends, and at the latest 30 days (a starting value) after the base snapshot it was built from.
+   - **What stops all use at once:** the seller's profile no longer declares the endpoint (a protocol feed only); the feed is absent from a list we fetched successfully; the source refuses our identity; the source or a merchant withdraws, or opts out, in writing. **The feed-profile read** is new: a backend job, from the crawl egress, following no redirect, that reads the profile of each seller a terms record covers: the source itself where it is a seller, and, under a platform's grant, each domain that item 5's "which sellers" allows and that our stored facts place on that platform, or that the source lists to us. It reads before each list call and at least daily, and stores the declared endpoint and the platform's identifier. A profile unread for three days (a starting value) stops its protocol feed too. The profile facts of ADR-030 D8 are read too rarely, and for too few sellers, to serve.
+   - **In a platform-wide feed,** a seller whose profile is unread for that long, or no longer gives item 10's join, loses the use of its own records at once, not the feed's, and they are deleted after seven days unless the profile and the join return.
+   - **Deletion after that:** for a written withdrawal or opt-out, within the record's `withdrawal` period, and at once where it states none. For the others, after seven days unless access returned, because each can also be a fault.
+   - **A grant that narrows or ends.** When a permission stops being `yes`, a stated fact is withdrawn, a field is narrowed (for the part it no longer covers), or the `term` ends, what rested on it stops at once and is deleted as for a written withdrawal.
+   - **What deletion covers:** staging, records, attribute records, embeddings, fingerprints, image copies, model inputs and outputs that quote them, queued judge work, evaluation files, and gold-table values. Pointers and decisions stay only where `after` says so. A vendor's copy is governed by `models`.
+   - **What is always kept:** a suppression entry (the source, the grant, the seller, the kind, the date), so that neither the next snapshot nor a restore brings the content back; and each cannot-link (ADR-032 M7). Where `after` lets no id stay, a cannot-link is kept as a one-way hash of its pair, with its input hash and its rule and model versions, so that M7's rule for lifting one still works. Both are held outside the database the copy is restored with, checked at every load, and re-applied after every restore.
+     - An entry for lost access ends when a fresh profile and feed list show the feed again. One for a withdrawal or an opt-out ends only on a new written statement, entered by a person.
+     - An exclusion is not copied into an entry. It is read from the admission record, with its brand scope, at each load. Because a restore can also lose an exclusion, no feed is read, matched or served after one until a person confirms that the admission records hold every exclusion written since the backup.
+   - **An exclusion** (ADR-033) stops use and deletes at once, for the brand it names or for the whole seller.
+   - **No switch stops this.** Deletion, opt-out, withdrawal and exclusion run whatever any flag says. Every reader also filters on them when it reads. The daily job is the check, not the mechanism.
+10. **Platform-wide feeds.** A feed that names sellers by the platform's own identifier is joined to a selling domain through that seller's own profile or endpoint (ADR-033 S1), as the feed-profile read finds them, never by the name in the feed. A record without that join is dropped before the copy is written, and counted; staging is the only place it exists. Nothing from a platform catalog fills the gap.
+11. **What the copy is for.**
+    - **Matching in advance** (ADR-032 Amendment 3): titles, options, images, and barcodes where the seller gives them, judged with no buyer waiting.
+    - **Finding sellers in `get_offers`.**
+    - **Not yet: search.** Whether a product known only from a feed may appear in `search_catalog`, `recommend_products` or `get_alternatives` is a later decision by the owner.
+12. **What happens in a request.**
+    1. For the gateway's `get_offers` on behalf of a partner agent, and for no other caller, the backend returns the pointers whose match is in force (ADR-032) for the product and market. It returns pointers and matches only, never feed content. This limits request callers only: the backend's own matching stages and the jobs of item 9 and item 16 read the copy in the background, and tests read invented records.
+    2. The lane module applies ADR-033 to each seller (Amendment 4).
+    3. The gateway reads each one live, through **that seller's own door**, inside D5's cap of three offers and the 5-second budget. Stored offers are taken first. Feed pointers fill what is left, one per seller host and none for a host that already has a stored offer: `confirmed` before `likely`, then completable, then domestic, from stored seller facts only, then a hash of the pointer. How they share the cap with pointers the live lane kept, and with sellers it finds in that request, is set in the change that turns `FEED_RECALL` on.
+    4. The door's answer is compared with what was judged, and every remaining veto runs (ADR-032 Amendment 3, item 7).
+    5. What passes is served as a live offer is (Amendment 1, item 7).
+    - **No live answer, no offer.** A pointer whose seller has no door that answers `lookup`, or did not answer in time, is not shown. The platform catalog is not used to price it.
+    - **Nothing new goes to the seller** (D5, ADR-028 D7). Checkout and payment are unchanged: the merchant's total is final, and ADR-029 Amendment 2's conditions apply to a seller first seen this way.
+13. **Apart from the match (rule 0 of ADR-034), a feed supplies no fact that orders, prices or describes an offer.** What an offer shows is the door's answer.
+14. **Nothing earned moves anything.** Commission, a paid placement, or a source's own order never decides which feed is fetched, which pointer is read, or which offer comes first (ADR-025, owner decision 4; ADR-034).
+15. **Order of sources** (changes the answer to question 6). A granted feed comes before affiliate feeds. Without a grant, affiliate feeds keep their place in phase 6. Amendment 2 item 2 (the first live sources) does not change, except that a feed match may be shown from any platform's door once that platform's own grant gives a record with `models` and `show` at `yes`. A grant from one store does not open its platform; that would be a further owner decision. The reason holds: no model is called in the request, and the record is the reading of its terms that item waits for.
+16. **Reconciler, drift and alarm (D11 gains rows).**
+
+    | New stored thing | Upstream truth | How it is kept right | Drift metric, alarmed |
+    |---|---|---|---|
+    | The feed copy | each feed's current snapshot | each complete snapshot replaces it; a daily check | snapshot age against `interval`; records past their keep period (zero) |
+    | Attribute records, embeddings and fingerprints from it | the copy | rebuilt when a record's fingerprint changes; deleted with it | values whose record is gone (zero) |
+    | Suppression | withdrawals, opt-outs, exclusions | on the event; a daily check | records of a suppressed seller (zero) |
+
+    Inside its scope the copy has full coverage, so unlike D11's two demand-bound rows it meets ADR-012 (catalog convergence) rule 1. How often a door's answer disagrees with what was judged is measured once `FEED_RECALL` is `on`.
+17. **Switches.** All default off, and each step of each needs its own owner decision.
+
+    | Flag | Repo | Effect |
+    |---|---|---|
+    | `FEED_PROFILE` (off, on) | gateway | our platform profile advertises the feed capabilities |
+    | `FEED_LIST_CALL` (off, on) | gateway | the gateway makes the feed-list call. `on` only once the lane egress exists, while `FEED_PROFILE` is `on` and `SUPPLY_LANE_TERMS` is `enforce` |
+    | `FEED_PROFILE_READ` (off, on) | backend | the feed-profile read |
+    | `FEED_LANE` (off, shadow, on) | backend | `shadow` fetches, checks and counts, and keeps no content. `on` writes the copy. The backend's terms module always enforces; without it, or without `FEED_PROFILE_READ`, the lane does not run |
+    | `FEED_RECALL` (off, shadow, on) | backend and gateway | item 12. `shadow` reads no seller: it counts the pointers it would have offered and how many the cap would have cut |
+
+    - **`FEED_RECALL` is `on` only while** `LIVE_LANE_SERVE` is `on` (and so the conditions of Amendment 2 item 1 and the lane egress hold), `SUPPLY_LANE_TERMS` is `enforce`, and ADR-034's match fields and best-offer condition are on. Any of them going off turns it off.
+    - With every flag off, every answer is byte-identical to today's.
+18. **Phases, in order. None depends on the payment work.**
+    - **F0. Record and facts.** The first terms record, filled only from written answers. The feed-profile read. ADR-033 S5's marketplace list. Exit: one source with all six permissions at `yes` and all six facts stated.
+    - **F1. Reader and copy.** Built against the released specification's own examples, with the per-host counter and staging. Then one source and one market in `shadow`, then `on`. Exit: refusals all understood; a withdrawal, an opt-out, an exclusion and a restore rehearsed, each shown to leave nothing it should not.
+    - **F2. Matching in advance** (ADR-032 Amendment 3), after ADR-032 M11's five fixes: shadow, propose, then auto. Exit: measured on the gold table and the truth set, with no wrong match.
+    - **F3. `get_offers`.** `FEED_RECALL` in shadow, then on. Exit in shadow: how many more sellers per product partners asked about, and how many the cap cuts. Exit in on: the share the door's answer withholds.
+    - **F4. Search,** if the owner decides it.
+
+    F0 can start before the specification is released. F1's `shadow` cannot, for a protocol feed. F2's `propose` waits for the pointer record of ADR-032 Amendment 3 item 9. F3's `on` waits for the live lane.
+19. **Text this amendment overrides:**
+    - Amendment 1 item 4, for a granted feed only: "Every lane call still comes from one buyer request" (the feed-list call is a background job) and "No catalog is swept; demand alone decides what is searched" (item 3);
+    - Amendment 1 item 1's first condition, "its match is judged in the request", for a feed match: it is judged in advance and checked again in the request (item 12);
+    - Amendment 2 item 2's "A lane listing from another platform, or from a non-Shopify door, therefore cannot be judged in the request, and is not shown live", for a feed match, as item 15 says;
+    - D13's "built with the paced re-read", for the per-host daily counter, which is built for feeds without it;
+    - D1's row "A feed", for a granted feed: what may be kept is what its record says, not "content and prices, as today", and it goes to the feed tables only;
+    - D2's "They read files and public pages, not doors" and "They leave by the crawl egress", for the feed-list call; its table's feed row, whose offline search also answers `get_offers` through item 12;
+    - D3's "One module applies the record to every call" (two modules, one record), and its fields;
+    - D5's `get_offers` row, which takes feed pointers inside the same cap;
+    - D8's rule that a lane brings no listing to an answer without a stored offer row, for item 12 only, as Amendment 1 item 7 already does for a live offer;
+    - D10's "A lane is never used to collect a catalogue", as item 3 says;
+    - D11's "Lane terms … a reviewed file", which is held privately; D11's and D12's tables, which gain rows;
+    - phase 6's order and the answer to question 6 (item 15);
+    - the rejected alternative "copy the platform catalog into our tables": it stays rejected for `search` and `lookup`. A granted feed differs because the operator gives it for that use, in writing.
+
+**What we count** gains: feeds taken and refused, and records kept and dropped, by reason; pointers offered, cut, withheld and shown; sellers a feed found that no other lane had; hours from a withdrawal to the last deletion.
+
+**Risks added:**
+- **A grant can be narrower than it sounds.** The record keeps the words, and an unstated use is refused.
+- **A copy is a thing to lose.** It is scoped small, kept apart, holds no price, and is deleted by rules that are rehearsed.
+- **A specification can still change.** Nothing is built past fixtures before it is released.
+- **A feed can be wrong or hostile.** The seller's own answer is compared before anything is shown, and feed text is data.
+- **Few live reads at first,** because stored offers are taken first. F3's shadow measures it.
+- **Dependence on a few platforms.** Every source has its own record, and losing one removes only what it alone found.
+
+**Open dependencies added:**
+
+7. A written grant from each source, field by field (item 4).
+8. A released protocol version that contains the feed capability.
+9. Each source's answer on merchant consent: whose consent covers a merchant's listing, and how an opt-out reaches us.
+
+## Amendment 2 (owner, 2026-11-29): the switch condition and the first sources
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-032 Amendment 2, ADR-033 Amendment 2, ADR-034 Amendment 2.*
+
+1. **When `LIVE_LANE_SERVE` may be `on`.** Only while ADR-032's `IDENTITY_REQUEST_JUDGE` is on (which needs `IDENTITY_LANE_INTAKE` on, ADR-032 Amendment 1 item 9), and ADR-033's `SELLER_ADMISSION_AGENT` and `SELLER_EXCLUSION` are on.
+   - This replaces Amendment 1 item 2's condition that `SELLER_ADMISSION` be at `enforce_new` or above (ADR-033 Amendment 2).
+   - Amendment 1 item 1's second condition now reads: its seller has a served tier, or passes the admission checks in the request (ADR-033 Amendment 2, item 1).
+2. **The first sources are Shopify's:** the Global Catalog, and Shopify stores' own doors.
+   - A listing a lane returns goes to a model vendor only where its source's terms allow it. Today only Shopify's do, by its written answer to the owner of 26 November; no other platform's terms have been read for this.
+   - A lane listing from another platform, or from a non-Shopify door, therefore cannot be judged in the request, and is not shown live. Stored offers are not affected.
+   - Each further source is added when its terms allow it.
+3. **Unchanged from Amendment 1:** reads ship only after lane reads have their own egress; the 5-second budget; D5's caps; the storage rule; and a seller the Global Catalog returns is used only through its own door, with nothing from the catalog kept until open dependency 1 is answered (item 8).
+
+## Amendment 1 (owner, 2026-11-26): live search serves in the same answer
+
+*Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-030 Amendment 2, ADR-032 Amendment 1, ADR-033 Amendment 1, ADR-034 Amendment 1.*
+
+1. **Queue-first is withdrawn.** The owner's 2026-11-23 answer to question 4 (D8) is reversed. A seller or listing that a lane's `search` finds while answering may be shown in that same answer when both hold:
+   - its match is judged in the request and labelled `confirmed` or `likely` (ADR-032 Amendment 1);
+   - its seller passes the admission checks in the request (ADR-033 Amendment 1).
+
+   A seller that fails the checks, or could not be checked in time, is not shown.
+2. **Request-time search serves; it is no longer counted only** (phases 3 and 6).
+   - Platform-catalog and store-door `search` run in parallel for the product asked about.
+   - The budget for the whole `get_offers` call is 5 seconds (owner, 2026-11-26). A lane that has not answered by then is cut off, and its results may show on a later call.
+   - These reads ship only after lane reads have an egress of their own (D10; question 8 unchanged).
+   - D5's caps hold: no live read without a declared market, and `lookup` reads at most 3 offers per call. A cap on the stores searched per call is added; its value is written in the change that turns serving on.
+   - **Switch.** D12's catalog supply-lane switch gains a `serve` value. A new `LIVE_LANE_SERVE` (off, shadow, on) gates serving from any lane. It may be on only while ADR-032's `IDENTITY_REQUEST_JUDGE` is on and ADR-033's `SELLER_ADMISSION` is at `enforce_new` or above.
+3. **The storage rule is unchanged (D1).** After the answer is sent:
+   - from a door, we keep the pointer, our verdict, which fields agreed and a fingerprint of the inputs;
+   - from a platform catalog, we keep nothing until open dependency 1 is answered in writing, then the same as a door.
+
+   A later call about the same product answers from those stored decisions and reads the price live. Every cache stays inside its source's published window.
+4. **Every lane call still comes from one buyer request** (D10). No catalog is swept; demand alone decides what is searched.
+5. **Coverage gaps.** A product that no lane returns is recorded as demand and opens a coverage task for its brand: finding further stores or platforms.
+   - A model without search grounding may propose candidate stores.
+   - An agent checks each one through an allowed origin: the brand's published list of sellers, a feed, or a platform catalog.
+   - The standing rule on search-grounded results is unchanged.
+6. **D2 holds.** The gateway makes every lane call. The backend judges the candidates the gateway passes to it (ADR-032 Amendment 1). It calls models, and never a store or a platform.
+7. **A live offer is not a stored offer row.** It is served from the gateway's answer to that request.
+   - D8's stored-price gates (`has_price`, the recall join on a stored offer) do not apply to it.
+   - It never reaches a public or bulk surface.
+   - A lane still creates no stored listing; a stored row comes from a source we may keep, as before.
+8. **A seller a platform catalog returns is used only through its own door** (ADR-033 Amendment 1). Nothing is written from the catalog until open dependency 1 is answered.
+9. **Text below that this amendment overrides:**
+   - the ADR-030 line under "Decisions this ADR follows" ("eligibility is a stored fact"): for a seller first seen in a request, ADR-030 Amendment 2 applies;
+   - the ADR-007, ADR-018 and ADR-012 line there, and D8's "Nothing in this ADR changes a stored-price gate": both still hold for stored offers; a live offer falls outside them under item 7;
+   - D5's `get_offers` row, for its time budget only: 5 seconds for the whole call instead of 3 seconds. Its cap of 3 offers for `lookup` stays;
+   - D8's rule that a seller or listing first seen through a lane's `search` is not served in that answer;
+   - D12's catalog supply-lane switch, which gains a serving value;
+   - D13's rows for store-door variant sourcing and the platform catalog client;
+   - phases 3 and 6, where search was counted only;
+   - the answer to question 4.
+
+   The alternative "search every source on every request" stays rejected as the only design: stored decisions answer repeat calls. Its reason that a seller cannot be served before its facts are stored no longer holds (ADR-030 Amendment 2).
+
 **Companion:** ADR-032 decides when two listings are the same sellable item. This ADR uses its result.
 
 **Direction already decided by the owner:**
@@ -386,7 +693,7 @@ Each phase ships alone, behind its switch. None depends on the payment work, and
 
 ## Open dependencies
 
-1. A written answer from the catalog's operator: may Pivota keep bare product and variant ids as join keys beside its own match decisions, and show its offers beside offers from other sources. The same request asks whether field values derived from a listing's content (size, shade, identifiers) may be kept beside those ids (ADR-032 question 5).
+1. A written answer from the catalog's operator: may Pivota keep bare product and variant ids as join keys beside its own match decisions, and show its offers beside offers from other sources. The same request asks whether field values derived from a listing's content (size, shade, identifiers) may be kept beside those ids (ADR-032 question 5). **Still open on 2026-12-07:** the answer of 2026-11-26 is not in writing (Amendment 4, item 1).
 2. A direct re-read of each source's rules. Done on 2026-11-23 for the catalog operator's caching and use rules, which cover its store endpoints too; its two pages no longer disagree on caching. Still owed for its request limit and for every other source.
 3. For each further store platform: which calls of D2 it offers a buyer-side platform, under what identity and terms.
 4. The ADR-030 D8 profile facts, which spec negotiation and the terms record read.

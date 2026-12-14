@@ -172,8 +172,18 @@ def _offer(row, *, listing, canonical_product_key, canonical_id, gtin, now):
             "variant_id": canonical_id, "retailer_variant_id": retailer_id}
 
 
-async def _cohort_rows(db, cohort):
-    records = await db.fetch_all(_SELECT, {
+_OFFER_LIVE = "AND o.suppressed_at IS NULL AND o.suppression_reason IS NULL"
+
+
+def _serving_select():
+    """`_SELECT` plus the offer's exclusion mark (ADR-033 P4) with SELLER_EXCLUSION on; `_SELECT` itself off."""
+    from services.seller_admission.exclusion_check import offer_exclusion_clause
+
+    return _SELECT.replace(_OFFER_LIVE, _OFFER_LIVE + offer_exclusion_clause("o", prefix=" "))
+
+
+async def _cohort_rows(db, cohort, *, serving=False):
+    records = await db.fetch_all(_serving_select() if serving else _SELECT, {
         "content_key": cohort.canonical_content_key, "group_id": cohort.canonical_group_id,
         "canonical_key": cohort.canonical_product_key, "canonical_merchant": cohort.canonical_merchant_id,
         "canonical_signature": canonical_signature(cohort), "retailer_keys": sorted(cohort.listings),
@@ -208,7 +218,7 @@ async def read_offers(db, sku_id, *, timeout, cohort: ExactRetailerCohort = RETA
     numeric = _native_id(sku_id)
     if not numeric:
         return []
-    rows = await asyncio.wait_for(_cohort_rows(db, cohort), timeout=timeout)
+    rows = await asyncio.wait_for(_cohort_rows(db, cohort, serving=True), timeout=timeout)
     anchor_rows = [row for row in rows if row["product_key"] == cohort.canonical_product_key]
     gtin = _canonical_anchor_gtin(anchor_rows, numeric)
     if not gtin:

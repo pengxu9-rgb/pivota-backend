@@ -127,9 +127,13 @@ ROUTE_SEED_FILES = (
     "routes/accounts_orders_api.py",
     "routes/attribution_conversions.py",
     "routes/card_rail_outcomes.py",
+    "routes/dark_prefix.py",
     "routes/employee_products.py",
     "routes/external_offers.py",
+    "routes/identity_request_judge.py",
+    "routes/internal_seller_admission.py",
     "routes/offer_routes.py",
+    "routes/offer_trace.py",
     "routes/order_routes.py",
     "routes/outbound_links.py",
     "routes/payment_execution_routes.py",
@@ -148,6 +152,9 @@ ROUTE_SEED_FILES = (
 #: both. A pattern with `*` files a whole family; a plain name files one file and must exist.
 #: Being listed here does NOT mean "never scanned": a file a seed route imports is scanned anyway.
 NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
+    "unmounted first-party review, reachable only in an isolated test app with a buyer account session": (
+        "accounts_saved_card_review.py",
+    ),
     "admin console and one-off maintenance endpoints, behind the admin key or an employee login; "
     "no partner credential reaches them": (
         "admin_*", "ap2_agent_registration.py", "ap2_trusted_issuers_admin.py", "funnel_metrics_routes.py",
@@ -155,11 +162,12 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
     ),
     "staff (employee login) tools: review queues, finance, governance and dashboards. "
     "employee_products.py is the one staff route among the seeds, so this family is named file by file": (
-        "employee_affiliate_programs.py", "employee_agent_mgmt.py", "employee_content.py", "employee_dashboard_routes.py", "employee_finance.py",
-        "employee_kb_monitoring.py", "employee_missing_endpoints.py", "employee_payouts.py",
+        "employee_affiliate_programs.py", "employee_agent_activity.py", "employee_agent_mgmt.py", "employee_content.py", "employee_dashboard_routes.py", "employee_finance.py",
+        "employee_kb_monitoring.py", "employee_missing_endpoints.py", "employee_orders.py", "employee_payouts.py",
         "employee_pdp_governance.py", "employee_reviews.py", "employee_routing_dashboard.py",
         "employee_settlement_rules.py", "employee_shopify_orders.py", "employee_store_psp_fixes.py", "employees_security.py",
         "channel_graph_routes.py", "questions_api.py", "routing_governance.py",
+        "employee_cps_deals.py", "employee_rails.py",
     ),
     "merchant portal and dashboard, behind a merchant or dashboard-user login: a merchant looking "
     "at its own store, audits, billing, payouts, PSPs and settings": (
@@ -174,6 +182,7 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "shopify_*", "bigcommerce_webhooks.py", "cafe24_webhooks.py", "prestashop_webhooks.py",
         "shopline_family_webhooks.py", "squarespace_webhooks.py", "webflow_webhooks.py", "wix_webhooks.py",
         "woocommerce_webhooks.py", "adobe_commerce_events.py", "cafe24_integration.py", "magento_integration.py",
+        "magento_payment_acceptance.py",
         "platform_connector_prefix.py", "platform_products_sync_api.py", "product_enrichment_routes.py",
         "product_quality_routes.py", "product_sync.py", "product_sync_monitoring.py", "refund_webhook_routes.py",
         "sfcc_events.py", "sfcc_integration.py", "shopline_integrations.py", "sync_all_platforms.py",
@@ -193,6 +202,16 @@ NON_PARTNER_ROUTES: Dict[str, Tuple[str, ...]] = {
         "after_sales_cases.py", "ap2_routes.py", "buyer_api.py", "buyer_reviews.py", "fulfillment_api.py",
         "mcp_oauth_as.py", "photos.py", "pivota_canonical_routes.py", "reviews_invitation_issuer.py",
         "reviews_invitation_shortlink.py", "reviews_proof_issuer.py", "subject_resolve.py",
+    ),
+    "internal write-back endpoints the gateway's own service key calls after an answer is sent "
+    "(agent_auth._is_service_caller); a partner's key is refused before the body is read, and they "
+    "store and return no price or currency": (
+        "identity_lane_intake.py",
+    ),
+    "the sandbox provision service's own door (provision_app.py, sandbox only): it answers only a request the "
+    "developer portal signed with a pinned key, makes sandbox agents and test keys, and stores and returns no "
+    "price or currency; no partner credential reaches it": (
+        "sandbox_provision.py",
     ),
 }
 
@@ -221,13 +240,13 @@ REGISTRY_TABLE = REPO / "config" / "market_registry.json"
 
 #: The size of the baseline per kind. ONLY EVER LOWER THESE. When a default is removed, delete
 #: its entry from the baseline file and lower the number here in the same change.
-BASELINE_COUNTS = {"a": 184, "b": 89, "c": 4}
+BASELINE_COUNTS = {"a": 184, "b": 89, "c": 3}
 
 #: Entries that were already in the code when the ratchet landed carry `"origin": "2026-11-12"`
 #: and need no reason. Every entry added later must say why (`reason`) or name the entry it
 #: replaces (`moved`). This is how many grandfathered entries are left. ONLY EVER LOWER THIS.
 GRANDFATHER_ORIGIN = "2026-11-12"
-GRANDFATHERED_COUNT = 277
+GRANDFATHERED_COUNT = 276
 #: The fingerprints of those 278, frozen. An entry may say `origin` only if its fingerprint is in
 #: this file, and the file is pinned by its sha256, so nobody can grandfather a new default by
 #: typing `origin` on it. NEVER EDIT THE FILE OR THIS DIGEST: a removed default simply stops

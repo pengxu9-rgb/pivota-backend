@@ -71,7 +71,7 @@ FACTS = {"shop_domain": SHOP, "our_price_minor": 2820, "currency": "USD", "marke
 
 _TABLES = ("agent_purchases", "a2a_rail_purchases", "a2a_rail_buyer_refs", "reap_agentic_purchase_keys",
            "reap_agentic_purchases", "reap_agentic_eligibility", "reap_agentic_buyer_refs",
-           "a2a_rail_worker_heartbeat")
+           "a2a_rail_worker_heartbeat", "a2a_rail_contact_purge_heartbeat")
 
 
 @pytest.fixture(autouse=True)
@@ -83,6 +83,7 @@ async def _db():
             await database.execute(f"DROP TABLE IF EXISTS {table}")
         await ensure_required_schema_light()
         await a2a_ledger.record_worker_heartbeat()  # an armed worker is ticking, unless a test says not
+        await a2a_ledger.record_contact_purge_heartbeat()  # and the contact purge is running
         yield
         return
     # On Postgres these tables are shared with other files (one gate database): emptied, never dropped.
@@ -90,6 +91,7 @@ async def _db():
     for table in _TABLES:
         await database.execute(f"DELETE FROM {table}")
     await a2a_ledger.record_worker_heartbeat()
+    await a2a_ledger.record_contact_purge_heartbeat()
     # asyncpg's pool belongs to this test's event loop: give it back at the end of every test.
     try:
         yield
@@ -120,6 +122,7 @@ def _no_network(monkeypatch):
 class Stubs:
     def __init__(self):
         self.catalog = []
+        self.catalog_currency = []  # the `market_currency` the A2A route priced the cart link in
         self.clicks = []
         self.reap = []
         self.reap_routing = []  # what the route left on request.state for the Reap route, per hand-over
@@ -131,8 +134,9 @@ class Stubs:
 def stubs(monkeypatch):
     s = Stubs()
 
-    async def _catalog(*, merchant_domain, product_key, variant_key, market_country):
+    async def _catalog(*, merchant_domain, product_key, variant_key, market_country, market_currency=None):
         s.catalog.append((merchant_domain, product_key, variant_key, market_country))
+        s.catalog_currency.append(market_currency)
         return dict(s.facts), "merch_obs_shop_a", VARIANT, "brand_official"
 
     async def _click(click):
@@ -314,6 +318,50 @@ async def test_the_same_key_for_a_different_body_is_a_conflict_that_names_the_ke
     assert await _count("a2a_rail_purchases") == 1
 
 
+async def _stored_request_hash() -> str:
+    return await database.fetch_val("SELECT request_hash FROM reap_agentic_purchase_keys WHERE idempotency_key = 'key-1'")
+
+
+async def test_the_a2a_key_stores_only_a_keyed_fingerprint_of_the_body(client):
+    """services/purchase_request_fingerprint: the A2A door writes the shared key table through the Reap
+    route's one writer, so its row is `h2:` keyed, never the unsalted digest of the buyer's contact."""
+    from services.purchase_request_fingerprint import KEYED_RE, LEGACY_RE
+
+    pid = (await client.post(BASE, body())).json()["purchase_id"]
+    assert pid.startswith("ap_")
+    stored = await _stored_request_hash()
+    assert KEYED_RE.fullmatch(stored) and not LEGACY_RE.fullmatch(stored), stored
+    assert stored == str(_body_hash(body())) and stored != _body_hash(body()).legacy_sha256
+    again = await client.post(BASE, body())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid
+    changed = body()
+    changed["buyer"]["email"] = "grace@example.test"
+    assert (await client.post(BASE, changed)).status_code == 409
+    assert await _stored_request_hash() == stored
+
+
+async def test_an_a2a_key_written_before_the_keyed_fingerprint_still_replays_and_conflicts(client):
+    pid = (await client.post(BASE, body())).json()["purchase_id"]
+    legacy = _body_hash(body()).legacy_sha256
+    await database.execute("UPDATE reap_agentic_purchase_keys SET request_hash = :h WHERE idempotency_key = 'key-1'",
+                           {"h": legacy})
+    again = await client.post(BASE, body())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid, again.text
+    resp = await client.post(BASE, body(quantity=2))
+    assert resp.status_code == 409 and "idempotency_conflict" in resp.text
+    assert await _stored_request_hash() == legacy and await _count("a2a_rail_purchases") == 1
+
+
+async def test_without_the_fingerprint_key_a_new_a2a_attempt_is_a_503_and_writes_nothing(client, stubs, monkeypatch):
+    from services.purchase_request_fingerprint import KEY_ENV, REFUSAL
+
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 503 and REFUSAL in resp.text, resp.text
+    await _nothing_written()
+    assert stubs.clicks == [] and stubs.catalog == [] and stubs.reap == []
+
+
 async def test_a_conflict_never_names_another_owners_purchase_or_a_marker(client, stubs):
     # Another end user's key with the same name: not this caller's row, so no conflict and no id at all.
     await client.post(BASE, body())
@@ -438,25 +486,62 @@ async def test_a_lost_key_race_to_a_reap_purchase_is_handed_to_the_reap_route(cl
     assert stubs.reap_routing == [None]
 
 
+@pytest.mark.parametrize("winner", ["xp_0123456789abcdef01234567", "refused:merchant_not_eligible", "x"])
+async def test_a_lost_key_race_to_a_purchase_on_no_rail_this_door_opens_is_refused_never_read_as_a2a(
+        client, stubs, monkeypatch, winner):
+    async def _other_won(**kwargs):
+        return winner
+
+    read_as_a2a = []
+    real = unified_routes._a2a_accepted
+
+    async def _spy(purchase_id, *a, **k):
+        read_as_a2a.append(purchase_id)
+        return await real(purchase_id, *a, **k)
+
+    monkeypatch.setattr(reap_routes, "_claim_idempotency_key", _other_won)
+    monkeypatch.setattr(unified_routes, "_a2a_accepted", _spy)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, resp.text
+    assert read_as_a2a == [] and await _count("a2a_rail_purchases") == 0
+
+
+def test_a_conflict_names_the_callers_own_purchase_on_every_rail():
+    for purchase_id in ("rp_0123456789abcdef01234567", "ap_0123456789abcdef01234567", "sp_0123456789abcdef01234567"):
+        assert reap_routes._RAIL_PURCHASE_ID_RE.fullmatch(purchase_id)
+        exc = unified_routes.reap_svc.PurchaseRefused("idempotency_conflict")
+        exc.existing_purchase_id = purchase_id
+        got = json.loads(reap_routes._refused(exc).body)
+        assert got["purchase_id"] == purchase_id and got["rail"] == {"rp": "reap", "ap": "a2a", "sp": "shop_pay"}[
+            purchase_id[:2]]
+    for not_one in ("sp_0123", "xp_0123456789abcdef01234567", "refused:merchant_not_eligible"):
+        assert not reap_routes._RAIL_PURCHASE_ID_RE.fullmatch(not_one)
+
+
 # ── routing ──────────────────────────────────────────────────────────────────────────────────
 
 
 _DROPPED_FOR = {
     "rail_off": "a2a_rail_disabled", "create_off": "a2a_rail_disabled", "worker_down": "a2a_worker_unavailable",
-    "worker_stale": "a2a_worker_unavailable", "not_pilot": "agent_not_in_pilot", "not_proven": "merchant_not_proven",
+    "worker_stale": "a2a_worker_unavailable", "purge_down": "a2a_worker_unavailable",
+    "purge_stale": "a2a_worker_unavailable", "not_pilot": "agent_not_in_pilot", "not_proven": "merchant_not_proven",
     "currency": "currency_unsupported", "no_cap": "amount_limit_unset", "variant_lane": "item_source_unsupported",
     "offer_code": "offer_code_unsupported",
 }
 
 
-@pytest.mark.parametrize("change", ["rail_off", "create_off", "worker_down", "worker_stale", "not_pilot", "not_proven",
-                                    "currency", "no_cap", "variant_lane", "offer_code"])
+@pytest.mark.parametrize("change", ["rail_off", "create_off", "worker_down", "worker_stale", "purge_down", "purge_stale",
+                                    "not_pilot", "not_proven", "currency", "no_cap", "variant_lane", "offer_code"])
 async def test_without_a_choice_an_ineligible_request_goes_to_reap_unchanged(client, stubs, monkeypatch, change):
     b = body()
     if change == "worker_down":
         await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
     elif change == "worker_stale":
         await _age_heartbeat(seconds=a2a_ledger.WORKER_HEARTBEAT_MAX_AGE_SECONDS + 60)
+    elif change == "purge_down":
+        await database.execute("DELETE FROM a2a_rail_contact_purge_heartbeat")
+    elif change == "purge_stale":
+        await _age_purge_heartbeat(seconds=a2a_ledger.CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS + 60)
     elif change == "currency":
         stubs.facts["currency"] = "SGD"
         b = body(expected_currency="SGD")  # SGD has a cap; the token step cannot carry it
@@ -519,11 +604,300 @@ async def test_an_explicit_a2a_choice_it_cannot_take_is_a_404_never_reap(client,
     await _nothing_written()
 
 
+def _policy_body():
+    request = body(product_url=f"https://{SHOP}/products/gloss", variant_id=VARIANT,
+                   payment_preference={"rail": "a2a", "source": "link_policy"})
+    request.pop("product_key")
+    return request
+
+
+def _link_policy_stubs(monkeypatch):
+    # The product URL cases own the real catalog checks. Here exercise the real routing plan and key.
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+
+    async def resolve(*args, **kwargs):
+        return FACTS["product_key"]
+
+    async def sku(**kwargs):
+        return None
+
+    load = reap_routes._load_cart_link_item
+
+    async def priced_load(*, priced_sku, **kwargs):
+        priced_sku["sku_key"] = "selected"
+        return await load(**kwargs)
+
+    async def check_price(**kwargs):
+        assert kwargs["priced"] == {"sku_key": "selected"}
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", priced_load)
+    monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+
+
+async def test_link_policy_is_a_router_decision_and_replays_even_with_pilot_off(client, stubs, monkeypatch):
+    _link_policy_stubs(monkeypatch)
+    request = _policy_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
+    plan = json.loads(parent["routing_plan"]) if isinstance(parent["routing_plan"], str) else parent["routing_plan"]
+    assert plan["basis"] == "orchestrator_selected_rail" and plan["dropped"] == {"reap": "link_policy"}
+    monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    monkeypatch.setattr(CALLER, "allowed_merchants", [])
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == pid
+    assert len(stubs.clicks) == 1 and len(stubs.catalog) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("disabled,missing", [
+    ("A2A_SHIPPING_CAPTURE_ENABLED", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_GATE", ("email", "shipping_address")),
+    ("AGENPAS_CONSENT_WRITE_ENABLED", ("shipping_address",)),
+    ("AGENPAS_INTERNAL_READ_ENABLED", ("email",)),
+    ("AGENT_PURCHASE_LINK_PREPARE_ENABLED", ("email", "shipping_address")),
+])
+async def test_hosted_link_replay_survives_capture_shutdown(client, stubs, monkeypatch, disabled, missing):
+    from tests.test_agenpas_shipping_address import CAPTURE_ENV
+
+    _link_policy_stubs(monkeypatch)
+    for name, value in {
+        **CAPTURE_ENV, "AGENPAS_INTERNAL_READ_ENABLED": "1", "A2A_RAIL_CHECKOUT_STEP_ENABLED": "1",
+        "A2A_RAIL_TOKEN_STEP_ENABLED": "1", "PIVOTA_ENV": "staging",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert unified_routes.shipping_capture.capture_enabled()
+    request = _policy_body()
+    for field in missing:
+        request["buyer"].pop(field)
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    assert pid.startswith("ap_")
+    before = await _every_row()
+    monkeypatch.setenv(disabled, "0")
+
+    async def never(*args, **kwargs):
+        pytest.fail("replay or blocked create reached a fresh admission check")
+
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", never)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", never)
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json() == opened.json()
+    _assert_dark(await client.post(BASE, {**request, "idempotency_key": "fresh"}))
+    changed = await client.post(BASE, {**request, "quantity": 2})
+    assert changed.status_code == 409 and "idempotency_conflict" in changed.text and pid in changed.text
+    for attr, other in (("agent_id", "agent_other"), ("agent_user_ref", "other-buyer")):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(CALLER, attr, other)
+            response = await client.post(BASE, request)
+            _assert_dark(response)
+            assert pid not in response.text
+    assert await _every_row() == before
+    assert len(stubs.clicks) == len(stubs.catalog) == 1 and not stubs.reap
+
+
+async def test_capture_off_replay_is_only_for_tagged_a2a_product_links(client, stubs, monkeypatch):
+    monkeypatch.setenv("A2A_SHIPPING_CAPTURE_ENABLED", "0")
+    request = _policy_body()
+    request["buyer"].pop("shipping_address")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unexpected lookup or rail handoff")
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", unexpected)
+    for preference in (None, {"rail": "a2a"}, {"rail": "a2a", "source": "other"},
+                       {"rail": "reap", "source": "link_policy"}, {"rail": "shop_pay", "source": "link_policy"}):
+        response = await client.post(BASE, {**request, "payment_preference": preference})
+        assert response.status_code == 400 and "invalid_request" in response.text
+    catalog = {**request, "product_key": "pk_1"}
+    catalog.pop("product_url")
+    assert (await client.post(BASE, catalog)).status_code == 400
+
+    async def other_rail(**kwargs):
+        return "rp_" + "a" * 24
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", other_rail)
+    monkeypatch.setattr(reap_routes, "_owner_view", unexpected)
+    _assert_dark(await client.post(BASE, request))
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
+async def test_link_policy_refuses_a_woo_seller_before_any_lookup_and_still_replays_the_owner(
+        client, stubs, monkeypatch):
+    # The tagged link lane is Shopify-only. A new tagged attempt at a listed WooCommerce seller is the dark
+    # answer before routing and before any catalog or Shopify read; the owner's same key and body still replay.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+
+    async def resolve(*args, **kwargs):
+        return FACTS["product_key"]
+
+    async def sku(**kwargs):
+        return None
+
+    load = reap_routes._load_cart_link_item
+
+    async def priced_load(*, priced_sku, **kwargs):
+        priced_sku["sku_key"] = "selected"
+        return await load(**kwargs)
+
+    async def check_price(**kwargs):
+        return None
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", priced_load)
+    monkeypatch.setattr(reap_routes, "_check_priced_sku", check_price)
+    monkeypatch.setattr(reap_routes, "_resolved_product_key", resolve)
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+    request = _policy_body()
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, SHOP)
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("a tagged attempt at a WooCommerce seller reached a lookup")
+
+    for module, name in ((reap_routes, "_resolve_link_for_agent"), (reap_routes, "_resolved_product_key"),
+                         (reap_routes, "_resolve_selected_variant_key"), (reap_routes, "_load_cart_link_item"),
+                         (woo_cart, "load_woo_cart_link_item"), (unified_routes, "_a2a_worker_alive"),
+                         (tierb_eligibility, "is_cart_link_eligible")):
+        monkeypatch.setattr(module, name, forbidden)
+    retry = await client.post(BASE, request)
+    assert retry.status_code == 202 and retry.json()["purchase_id"] == pid, retry.text
+    request["idempotency_key"] = "tagged-woo-new-attempt"
+    refused = await client.post(BASE, request)
+    assert refused.status_code == 404 and refused.json()["detail"] == {"error": "not_available"}, refused.text
+    assert len(stubs.clicks) == 1 and not stubs.reap
+
+
+@pytest.mark.parametrize("case", ["dark", "unhealthy", "catalog", "reap", "shop_pay", "country", "currency"])
+async def test_link_policy_can_only_narrow_and_never_falls_back(client, stubs, monkeypatch, case):
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    request = _policy_body()
+    if case == "dark":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    elif case == "unhealthy":
+        await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
+    elif case == "catalog":
+        request.pop("product_url")
+        request["product_key"] = FACTS["product_key"]
+    elif case in ("reap", "shop_pay"):
+        request["payment_preference"]["rail"] = case
+    elif case == "country":
+        request["buyer"]["shipping_address"]["country"] = "CA"
+    else:
+        request["expected_currency"] = "CAD"
+    response = await client.post(BASE, request)
+    assert response.status_code == 404, response.text
+    assert not stubs.clicks and not stubs.catalog and not stubs.reap
+    await _nothing_written()
+
+
 async def test_an_explicit_a2a_choice_records_the_buyer_as_the_decider(client):
     pid = (await client.post(BASE, body(payment_preference={"rail": "a2a"}))).json()["purchase_id"]
     parent = await database.fetch_one("SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": pid})
     plan = json.loads(parent["routing_plan"]) if isinstance(parent["routing_plan"], str) else parent["routing_plan"]
     assert plan["basis"] == "buyer_selected_rail" and plan["dropped"] == {"reap": "not_selected"}
+
+
+# ── the Shop Pay rail (ADR-036): refused unless every filter passes (opened: tests/test_shop_pay_purchase_open.py) ──
+
+
+def _shop_pay_on(monkeypatch):
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_ENABLED_ENV, "1")
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_CREATE_ENABLED_ENV, "1")
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
+
+
+@pytest.mark.parametrize("dials", ["off", "on"])
+async def test_an_explicit_shop_pay_choice_is_refused_by_name_never_opened_on_another_rail(client, stubs, monkeypatch, dials):
+    if dials == "on":
+        _shop_pay_on(monkeypatch)
+    resp = await client.post(BASE, body(payment_preference={"rail": "shop_pay"}))
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+    for word in ("pilot", "worker", "shop_pay_rail"):
+        assert word not in resp.text
+    assert stubs.reap == [] and stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+async def test_a_rail_the_door_does_not_open_is_never_opened_as_a2a(client, stubs, monkeypatch):
+    """The door's own guard, whatever the router says: only `a2a` and `shop_pay` are opened past the Reap hand-off."""
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **kw: rail_router.RailChoice(
+        rail="some_new_rail", basis="buyer_selected_rail", dropped={"reap": "not_selected", "a2a": "not_selected"}))
+    resp = await client.post(BASE, body(payment_preference={"rail": "shop_pay"}))
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+    assert stubs.reap == [] and stubs.catalog == []
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("door", ["on", "dark"])
+async def test_a_key_naming_another_rails_purchase_is_never_answered_as_a2a(client, stubs, monkeypatch, door):
+    if door == "dark":
+        monkeypatch.delenv(rail_router.PAYMENT_ORCHESTRATOR_ENABLED_ENV)
+
+    async def _replayed(**kw):
+        return "xp_" + "0" * 24  # a rail id this door opens on no rail
+
+    async def _no_a2a_read(**kw):
+        raise AssertionError("an sp_ id was read as an A2A purchase")
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", _replayed)
+    monkeypatch.setattr(unified_routes, "_a2a_accepted", _no_a2a_read)
+    monkeypatch.setattr(unified_routes.a2a_purchase_view, "owner_view", _no_a2a_read)
+    resp = await client.post(BASE, body())
+    assert resp.status_code == 404 and "not_available" in resp.text
+    assert stubs.reap == [] and stubs.catalog == []
+    await _nothing_written()
+
+
+def test_shop_pay_is_taken_only_on_an_explicit_choice_and_every_filter_is_named(monkeypatch):
+    _shop_pay_on(monkeypatch)
+    facts = dict(agent_id=AGENT, merchant_domain=SHOP, market_country="US", item_source="cart_link", currency="USD",
+                 worker_alive=True)
+    # No choice: never a candidate, never listed as dropped.
+    for preferred in (None, "a2a", "reap"):
+        choice = rail_router.choose_rail(**facts, preferred=preferred, shop_pay_worker_alive=True)
+        assert choice.rail != "shop_pay" and "shop_pay" not in choice.dropped
+    taken = rail_router.choose_rail(**facts, preferred="shop_pay", shop_pay_worker_alive=True)
+    assert (taken.rail, taken.basis, taken.refusal) == ("shop_pay", "buyer_selected_rail", None)
+    assert taken.dropped == {"reap": "not_selected", "a2a": "not_selected"}
+
+    def refused(preferred="shop_pay", alive=True, **over):
+        return rail_router.choose_rail(**{**facts, **over}, preferred=preferred, shop_pay_worker_alive=alive)
+
+    assert refused(alive=False).refusal == "shop_pay_worker_unavailable"
+    assert refused(agent_id="agent_other").refusal == "agent_not_in_pilot"
+    assert refused(item_source="merchant_item").refusal == "item_source_unsupported"
+    assert refused(has_offer_code=True).refusal == "offer_code_unsupported"
+    assert refused(market_country="SG", currency="SGD").refusal == "market_unsupported"
+    assert refused(currency="CAD").refusal == "currency_market_mismatch"
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_MERCHANTS_ENV, "other.example, www.third.example")
+    assert refused().refusal == "merchant_not_in_pilot"
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_MERCHANTS_ENV, f"www.{SHOP}")
+    assert refused().refusal is None
+    monkeypatch.delenv(rail_router.SHOP_PAY_RAIL_CREATE_ENABLED_ENV)
+    assert refused().refusal == "shop_pay_rail_disabled"
+
+
+@pytest.mark.parametrize("raw,markets", [
+    ("", {"US"}), ("us", {"US"}), ("US, CA", {"US", "CA"}), ("USA, 1A, ", {"US"}), ("ca", {"CA"}),
+])
+def test_shop_pay_markets_are_the_us_unless_set_and_a_bad_entry_never_widens(monkeypatch, raw, markets):
+    monkeypatch.setenv(rail_router.SHOP_PAY_RAIL_MARKETS_ENV, raw)
+    assert rail_router.shop_pay_markets() == markets
+
+
+def test_the_partner_rails_lists_are_unchanged_by_the_shop_pay_rail():
+    assert rail_router.RAILS == ("reap", "a2a", "shop_pay")
+    assert rail_router.PARTNER_AGENT_RAILS == ("reap", "a2a")
 
 
 def test_the_decision_record_is_the_parent_writers_keyword_arguments():
@@ -552,13 +926,56 @@ def test_merchant_entries_are_parsed_strictly_and_folded(monkeypatch):
 @pytest.mark.parametrize("raw,total,currency,ok", [
     ("USD:10000", 10000, "USD", True), ("USD:10000", 10001, "USD", False),
     ("USD:10000", 5000, "SGD", False),            # a currency with no cap is refused
-    ("usd:10000, SGD:13500", 13000, "SGD", True), ("", 1, "USD", False), ("10000", 1, "USD", False),
+    ("usd:10000, SGD:13500", 13000, "SGD", True), ("10000", 1, "USD", False),
     ("USD:0", 1, "USD", False), ("USD:-5", 1, "USD", False), ("USD:abc", 1, "USD", False),
     ("USD:10000", True, "USD", False),
 ])
 def test_the_amount_cap_is_per_currency_and_fails_closed(monkeypatch, raw, total, currency, ok):
+    # While the cap is SET it applies as before.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,SG")
     monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
     assert rail_router.amount_ok(total, currency) is ok
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+@pytest.mark.parametrize("markets,total,currency,ok", [
+    (None, 1, "USD", True), (None, 5_000_000, "USD", True),          # unset: no spending cap of ours
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR, "USD", True),        # the broken-number bound, inclusive
+    (None, rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD", False),
+    (None, 5000, "SGD", False),                                      # its market is off
+    ("US,SG", 5000, "sgd", True), ("US,JP", 50_000_000, "JPY", True),
+    (None, 0, "USD", False), (None, -5, "USD", False), (None, True, "USD", False), (None, 10.0, "USD", False),
+    (None, 1, "", False), (None, 1, None, False),
+])
+def test_with_the_cap_unset_there_is_no_cap_only_the_broken_number_bound(monkeypatch, raw, markets, total, currency, ok):
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    if markets is not None:
+        monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    assert rail_router.amount_ok(total, currency) is ok
+
+
+def test_the_bound_holds_under_a_set_cap_too(monkeypatch):
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, f"USD:{10 ** 11}")
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR, "USD") is True
+    assert rail_router.amount_ok(rail_router.AMOUNT_SANITY_MAX_MINOR + 1, "USD") is False
+
+
+@pytest.mark.parametrize("raw,dropped", [(None, None), ("", None), (" ", None), ("lots", "amount_limit_unset"),
+                                         ("USD:0", "amount_limit_unset"), ("USD:10000", None)])
+def test_only_a_set_but_unusable_cap_drops_the_rail(monkeypatch, raw, dropped):
+    # Unset or blank is no cap, never a reason to drop the rail; a value naming no usable cap cannot be read.
+    if raw is None:
+        monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raw)
+    monkeypatch.setattr(rail_router, "a2a_create_dials_on", lambda: True)
+    reason = rail_router.a2a_unavailable_reason(
+        agent_id=AGENT, merchant_domain=SHOP, market_country="US", item_source="cart_link", currency="USD",
+        worker_alive=True)
+    assert reason == dropped
 
 
 def test_the_router_names_every_rail_it_drops():
@@ -614,10 +1031,57 @@ async def _age_heartbeat(*, seconds: int) -> None:
                                {"s": seconds})
 
 
+async def _age_purge_heartbeat(*, seconds: int) -> None:
+    if IS_POSTGRES:
+        await database.execute(
+            "UPDATE a2a_rail_contact_purge_heartbeat SET ran_at = now() - (:s * INTERVAL '1 second')", {"s": seconds})
+    else:
+        await database.execute(
+            "UPDATE a2a_rail_contact_purge_heartbeat SET ran_at = datetime('now', '-' || :s || ' seconds')", {"s": seconds})
+
+
 async def test_a_heartbeat_inside_the_window_admits_the_rail(client, stubs):
     await _age_heartbeat(seconds=a2a_ledger.WORKER_HEARTBEAT_MAX_AGE_SECONDS - 60)
+    await _age_purge_heartbeat(seconds=a2a_ledger.CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS - 60)
     resp = await client.post(BASE, body())
     assert resp.status_code == 202 and resp.json()["rail"] == "a2a"
+
+
+@pytest.mark.parametrize("how", ["down", "stale"])
+async def test_a_stalled_contact_purge_refuses_an_explicit_a2a_choice(client, stubs, how):
+    """Fail closed: the buyer terms promise deletion within 72 h, so no purge, no A2A purchase."""
+    if how == "down":
+        await database.execute("DELETE FROM a2a_rail_contact_purge_heartbeat")
+    else:
+        await _age_purge_heartbeat(seconds=a2a_ledger.CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS + 60)
+    resp = await client.post(BASE, body(payment_preference={"rail": "a2a"}))
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text
+    assert "purge" not in resp.text and "worker" not in resp.text  # the reason is logged, not answered
+    await _nothing_written()
+
+
+async def test_an_unreadable_purge_heartbeat_keeps_the_rail_closed(client, stubs, monkeypatch, caplog):
+    import logging
+
+    async def broken(**_kw):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(a2a_ledger, "contact_purge_is_alive", broken)
+    with caplog.at_level(logging.WARNING):
+        assert (await client.post(BASE, body())).json() == {"handled_by": "reap"}
+    assert "a2a contact purge heartbeat unreadable error_type=RuntimeError" in caplog.text, "the purge read is named"
+    await _nothing_written()
+
+
+def test_the_purge_heartbeat_window_outlives_two_missed_runs_and_ends_before_the_promise():
+    from jobs import a2a_rail_contact_purge as purge_job
+    from services.audit_scheduler import run_deadline_for
+
+    # Runs every 15 min (cron :03/:18/:33/:48): two missed runs put three slots between stamps, and
+    # the late run may take its deadline. A window shorter than that closes A2A on a healthy purge.
+    assert a2a_ledger.CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS >= 3 * 900 + run_deadline_for("a2a_rail_contact_purge")
+    # A purchase admitted on the last fresh stamp still has its contact purged at 71 h, before 72 h.
+    assert purge_job.PURGE_AGE_SECONDS < 72 * 3600
 
 
 async def test_an_unreadable_heartbeat_keeps_the_rail_closed(client, stubs, monkeypatch):
@@ -715,6 +1179,24 @@ async def test_the_buyer_is_admitted_by_the_rails_own_rules_before_any_read(clie
     resp = await client.post(BASE, b)
     assert resp.status_code == 400 and reason in resp.text, resp.text
     assert stubs.catalog == [] and stubs.clicks == []
+    await _nothing_written()
+
+
+async def test_with_no_cap_set_the_rail_is_taken_and_a_large_total_opens(client, stubs, monkeypatch):
+    # Unset is no cap: no `amount_limit_unset`, and a total over any old cap opens.
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = 5_000_000
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
+
+
+async def test_with_no_cap_set_a_total_that_cannot_be_a_price_is_refused(client, stubs, monkeypatch):
+    monkeypatch.delenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, raising=False)
+    price = rail_router.AMOUNT_SANITY_MAX_MINOR + 1
+    stubs.facts["our_price_minor"] = price
+    resp = await client.post(BASE, body(expected_unit_price_minor=price))
+    assert resp.status_code == 409 and "amount_over_limit" in resp.text
     await _nothing_written()
 
 
@@ -1244,7 +1726,7 @@ class _RunConditionReads:
     """Stand-ins for the two record reads (the readers' own suites own what they read), recording
     every call. `fact` and `clear` are the answers."""
 
-    def __init__(self, monkeypatch, *, fact: bool = True, clear: bool = True):
+    def __init__(self, monkeypatch, *, fact: Optional[bool] = True, clear: Optional[bool] = True):
         import db.merchant_agent_checkout_facts as checkout_facts
         import db.partner_agent_merchant_blocks as agent_blocks
 
@@ -1258,16 +1740,19 @@ class _RunConditionReads:
             self.calls.append(("clear", rail, domain))
             return self.clear
 
-        monkeypatch.setattr(checkout_facts, "meets_run_condition", _fact)
-        monkeypatch.setattr(agent_blocks, "is_clear", _clear)
+        monkeypatch.setattr(checkout_facts, "run_condition_answer", _fact)
+        monkeypatch.setattr(agent_blocks, "clear_answer", _clear)
 
 
-@pytest.mark.parametrize("unmet", ["no_fact", "open_block"])
+@pytest.mark.parametrize("unmet", ["no_fact", "open_block", "fact_unreadable", "block_unreadable"])
 async def test_without_a_choice_a_merchant_failing_the_run_condition_goes_to_reap(client, stubs, monkeypatch, unmet):
     """A drop, not a refusal: the record is per rail, so the other partner may still take it (and applies
-    its own filter there). The decision names the reason and the rule set that had it."""
+    its own filter there). The decision names the reason and the rule set that had it. A record that cannot
+    be read is a drop at the door too: only the worker's relay waits one out."""
     monkeypatch.setenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, "a2a")
-    reads = _RunConditionReads(monkeypatch, fact=unmet != "no_fact", clear=unmet != "open_block")
+    reads = _RunConditionReads(
+        monkeypatch, fact={"no_fact": False, "fact_unreadable": None}.get(unmet, True),
+        clear={"open_block": False, "block_unreadable": None}.get(unmet, True))
     resp = await client.post(BASE, body())
     assert resp.json() == {"handled_by": "reap"}
     assert stubs.reap_routing == [{
@@ -1302,7 +1787,7 @@ async def test_a_merchant_meeting_the_run_condition_opens_on_the_token_rail(clie
     assert plan["policy"] == rail_router.POLICY_VERSION_RUN_CONDITION
 
 
-@pytest.mark.parametrize("why", ["unset", "reap_only", "not_a_rail", "reap_chosen", "not_pilot", "not_proven",
+@pytest.mark.parametrize("why", ["unset", "reap_only", "not_a_rail", "reap_chosen", "not_pilot",
                                  "worker_down", "variant_lane"])
 async def test_the_run_condition_is_read_only_for_a_request_the_token_rail_would_take(client, stubs, monkeypatch, why):
     """So a create the filter cannot change pays for no read, and keeps its own drop reason."""
@@ -1319,8 +1804,6 @@ async def test_the_run_condition_is_read_only_for_a_request_the_token_rail_would
         b = body(payment_preference={"rail": "reap"})
     elif why == "not_pilot":
         CALLER.agent_id = "agent_not_in_pilot"
-    elif why == "not_proven":
-        monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:SG")
     elif why == "worker_down":
         await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
     else:
@@ -1332,6 +1815,59 @@ async def test_the_run_condition_is_read_only_for_a_request_the_token_rail_would
         return
     assert resp.json() == {"handled_by": "reap"}
     assert stubs.reap_routing[0]["dropped"]["a2a"] != "agent_run_condition_unmet"
+
+
+# ── the merchant list gives way to the run condition (owner decision 2026-12-11: any store that supports UCP) ──
+
+
+@pytest.mark.parametrize("merchants", ["", "other.example:SG", f"{SHOP}:SG"])
+@pytest.mark.parametrize("preferred", [None, "a2a"])
+async def test_with_the_run_condition_on_a_merchant_off_the_list_opens_on_its_published_checkout(
+        client, stubs, monkeypatch, merchants, preferred):
+    """The hand-kept list is not read while the merchant's own published checkout is the gate: a merchant on
+    no list, or listed for another market only, opens on the token rail when its fact holds."""
+    monkeypatch.setenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, "a2a")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, merchants)
+    reads = _RunConditionReads(monkeypatch)
+    b = body(payment_preference={"rail": preferred}) if preferred else body()
+    resp = await client.post(BASE, b)
+    assert resp.status_code == 202 and resp.json()["rail"] == "a2a", resp.text
+    assert reads.calls == [("fact", SHOP), ("clear", "a2a", SHOP)]
+    parent = await database.fetch_one(
+        "SELECT routing_plan FROM agent_purchases WHERE rail_purchase_id = :p", {"p": resp.json()["purchase_id"]})
+    plan = json.loads(parent["routing_plan"]) if isinstance(parent["routing_plan"], str) else parent["routing_plan"]
+    assert plan["policy"] == rail_router.POLICY_VERSION_RUN_CONDITION
+    assert plan["basis"] == ("buyer_selected_rail" if preferred else "orchestrator_selected_rail")
+
+
+@pytest.mark.parametrize("unmet", ["no_fact", "open_block", "fact_unreadable"])
+async def test_with_the_run_condition_on_a_merchant_off_the_list_is_dropped_by_its_fact_not_the_list(
+        client, stubs, monkeypatch, unmet):
+    monkeypatch.setenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, "a2a")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, "")
+    _RunConditionReads(monkeypatch, fact={"no_fact": False, "fact_unreadable": None}.get(unmet, True),
+                       clear=False if unmet == "open_block" else True)
+    resp = await client.post(BASE, body())
+    assert resp.json() == {"handled_by": "reap"}
+    assert stubs.reap_routing[0]["dropped"] == {"a2a": "agent_run_condition_unmet"}
+    pinned = await client.post(BASE, body(idempotency_key="key-pinned", payment_preference={"rail": "a2a"}))
+    assert pinned.status_code == 404 and "not_available_on_this_rail" in pinned.text
+    assert stubs.catalog == []
+
+
+@pytest.mark.parametrize("rails", [None, "reap", "all, A2A_RAIL"])
+async def test_with_the_run_condition_off_for_the_token_rail_the_list_still_decides(client, stubs, monkeypatch, rails):
+    """Off (today's prod): exactly as before, and nothing is read for the fact."""
+    if rails is None:
+        monkeypatch.delenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(rail_router.PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, rails)
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:SG")
+    reads = _RunConditionReads(monkeypatch)
+    resp = await client.post(BASE, body())
+    assert resp.json() == {"handled_by": "reap"}
+    assert stubs.reap_routing[0]["dropped"] == {"a2a": "merchant_not_proven"}
+    assert reads.calls == []
 
 
 async def test_a_retry_of_an_open_token_rail_purchase_is_never_refused_by_the_run_condition(client, stubs, monkeypatch):
@@ -1626,3 +2162,233 @@ async def test_anything_but_the_callers_own_replay_or_conflict_is_the_dark_404_w
     _assert_dark(resp)
     assert await _every_row() == before
     assert (len(stubs.catalog), len(stubs.clicks), len(stubs.reap)) == seen
+
+
+# ── the pilot list compares the AUTHENTICATED key's agent, never a forwarded one ───────────────────────────────
+#
+# The gateway's own agent (routes/agent_auth: the default issuing voucher, on the service-agent floor) may name a partner
+# through a signed X-Pivota-Issuing-Agent on the routes that adopt it (routes/agent_forwarded_owner). This route is not
+# one of them: the purchase is the caller's, and A2A_RAIL_PILOT_AGENT_IDS is matched against that caller.
+
+SERVICE_AGENT = "agent_982b1ea2df866206"  # routes.agent_auth._ISSUING_VOUCHER_AGENT_IDS_DEFAULT
+FORWARD_SECRET = "test_pilot_forwarding_secret"
+
+
+def _forwarded_for(agent_id: str, raw: bytes) -> Dict[str, str]:
+    """A VALID request-bound v2 assertion naming `agent_id`, for exactly this request."""
+    import hashlib
+    import secrets
+    import time
+
+    from services.bound_issuing_assertion import sign_bound_issuing_agent_assertion
+    payload = {"v": 2, "kind": "agent", "sub": agent_id, "op": "purchase.create", "ts": int(time.time()),
+               "jti": secrets.token_urlsafe(18), "m": "POST", "p": BASE, "rid": None,
+               "bh": hashlib.sha256(raw).hexdigest()}
+    return {"X-Pivota-Issuing-Agent": sign_bound_issuing_agent_assertion(payload, FORWARD_SECRET)}
+
+
+def _assert_the_header_is_valid_for(headers: Dict[str, str], raw: bytes) -> None:
+    """Positive control: the header verifies, for exactly this request. A wrong field, clock or secret would make the route
+    ignore it anyway, and the tests below would then prove nothing."""
+    import hashlib
+
+    from services.bound_issuing_assertion import verify_bound_issuing_agent_assertion
+    verdict = verify_bound_issuing_agent_assertion(
+        headers["X-Pivota-Issuing-Agent"], ops={"purchase.create"}, method="POST", path=BASE, resource_id=None,
+        body_hash=hashlib.sha256(raw).hexdigest(), secret=FORWARD_SECRET)
+    assert verdict.reason == "ok" and verdict.subject is not None and verdict.subject.agent_id == AGENT, verdict
+
+
+async def _an_adopting_route_would_name(headers: Dict[str, str], raw: bytes, monkeypatch) -> Optional[str]:
+    """The same header through the forwarded-owner resolver a route that DOES adopt uses: it names AGENT."""
+    from starlette.requests import Request
+
+    import routes.agent_forwarded_owner as forwarded
+    from services import assertion_replay_guard
+
+    async def active(agent_id, excluded):
+        return agent_id if agent_id == AGENT and agent_id not in excluded else None
+    monkeypatch.setattr(forwarded.ia, "_active_agent_id", active)
+    assertion_replay_guard.reset_local_store()
+    sent = {"done": False}
+
+    async def receive():
+        if sent["done"]:
+            return {"type": "http.disconnect"}
+        sent["done"] = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+    scope = {"type": "http", "method": "POST", "path": BASE, "raw_path": BASE.encode(), "query_string": b"",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]}
+    agent_id, _op, reason = await forwarded.verify_bound_forwarded_subject(Request(scope, receive), ops=["purchase.create"])
+    assert reason == "ok", reason
+    return agent_id
+
+
+async def _post_with(headers: Dict[str, str], raw: bytes):
+    transport = httpx.ASGITransport(app=app)
+    async with _REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as http:
+        return await http.post(BASE, content=raw, headers={"content-type": "application/json", **headers})
+
+
+@pytest.fixture
+def forwarding_on(monkeypatch):
+    monkeypatch.setenv("PARTNER_IDENTITY_FORWARDING_ENABLED", "1")
+    monkeypatch.setenv("ISSUING_AGENT_ASSERTION_SECRET", FORWARD_SECRET)
+
+
+def test_the_purchase_routes_never_adopt_a_forwarded_agent():
+    """No dependency or import of the forwarded-owner machinery: the context is get_agent_context's, the key's agent. The
+    tests below override get_agent_context, so its OWN source is pinned too: a change that made it adopt a forwarded agent
+    fails here."""
+    from routes import agent_auth
+    own = inspect.getsource(agent_auth.get_agent_context)
+    assert not any(word in own.lower() for word in ("issuing", "forward", "assertion")), "get_agent_context reads a forwarded agent"
+    source = inspect.getsource(unified_routes)
+    assert "agent_forwarded_owner" not in source and "forwarded_owner_context" not in source
+    assert "X-Pivota-Issuing-Agent" not in source and "issuing_agent_assertion" not in source
+    for route in unified_routes.router.routes:
+        deps = {getattr(d.call, "__name__", "") for d in route.dependant.dependencies}
+        assert "get_agent_context" in deps, route.path
+        assert not any("forward" in name for name in deps), (route.path, deps)
+
+
+async def test_a_service_key_naming_a_pilot_agent_in_a_signed_header_is_not_that_pilot(client, stubs, monkeypatch, forwarding_on):
+    """The caller is the service agent, NOT on the pilot list; a valid assertion names an agent that IS. The rail says no:
+    an explicit A2A choice is a 404, and nothing is opened under either agent."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+
+    async def alive(**_):  # the heartbeat is read only for a pilot agent: here it says yes, so ONLY the pilot list can refuse
+        return True
+    monkeypatch.setattr(unified_routes, "_a2a_worker_alive", alive)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 404 and "not_available_on_this_rail" in resp.text, resp.text
+    await _nothing_written()
+    # The same request with the CALLER on the list opens: the 404 above was the pilot list's.
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}, idempotency_key="key-2"), separators=(",", ":")).encode()
+    assert (await _post_with(_forwarded_for(AGENT, raw), raw)).status_code == 202
+
+
+async def test_a_pilot_purchase_made_with_the_service_key_is_the_service_agent_s_whatever_the_header_says(
+        client, stubs, monkeypatch, forwarding_on):
+    """The reverse: the service agent IS the pilot; a valid assertion names another agent. The purchase opens on A2A,
+    is stored under the KEY's agent, reads back for it, and is not the named agent's."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV, SERVICE_AGENT)
+    CALLER.agent_id = SERVICE_AGENT
+    raw = json.dumps(body(payment_preference={"rail": "a2a"}), separators=(",", ":")).encode()
+    headers = _forwarded_for(AGENT, raw)
+    _assert_the_header_is_valid_for(headers, raw)
+    # An adopting route would make this request AGENT's (a fresh nonce: the resolver claims it).
+    assert await _an_adopting_route_would_name(_forwarded_for(AGENT, raw), raw, monkeypatch) == AGENT
+    resp = await _post_with(headers, raw)
+    assert resp.status_code == 202, resp.text
+    pid = resp.json()["purchase_id"]
+    assert (await a2a_ledger.get_purchase_internal(pid))["agent_id"] == SERVICE_AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 200
+    CALLER.agent_id = AGENT
+    assert (await client.get(f"{BASE}/{pid}")).status_code == 404
+
+
+@pytest.mark.parametrize("rail", [None, "a2a", "reap"])
+@pytest.mark.parametrize("program", ["vic", "mastercard_agent_pay"])
+async def test_magento_prepared_cart_is_never_dispatched_as_a_shopify_link_or_reap_variant(
+    client, stubs, monkeypatch, rail, program
+):
+    from services.payment_orchestration import magento_acceptance
+
+    seen = []
+
+    async def eligibility(scope, **facts):
+        seen.append((scope.program, scope.store_id, facts["market"], facts["currency"]))
+        return {r: magento_acceptance.transport_blocker(r, scope.program) for r in rail_router.RAILS}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    req = body(item_source="magento_guest_cart", magento_checkout={
+        "store_id": "store-test", "store_view_code": "default", "method": "card", "program": program,
+    }, payment_preference={"rail": rail})
+    resp = await client.post(BASE, req)
+    assert resp.status_code == 404
+    assert seen == [(program, "store-test", "US", "USD")]
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
+    await _nothing_written()
+
+
+_MAGENTO_SCOPE = {"store_id": "store-test", "store_view_code": "default", "method": "card", "program": "vic"}
+
+
+async def test_a_magento_cart_key_row_is_keyed_replays_its_body_and_conflicts_on_another_scope(
+    client, stubs, monkeypatch
+):
+    """The Magento checkout scope is folded INTO the keyed fingerprint (routes/agent_commerce_reap._request_hash),
+    so the key row holds an `h2:` value, the same body replays, and another scope under the key is a 409. No rail
+    opens a Magento cart today, so the router is forced to the A2A rail here to land a key row at all."""
+    from services.payment_orchestration import magento_acceptance
+    from services.purchase_request_fingerprint import KEYED_RE
+
+    async def eligibility(scope, **facts):
+        return {}
+
+    monkeypatch.setenv("MAGENTO_PARTNER_PREFLIGHT_ENABLED", "1")
+    monkeypatch.setattr(magento_acceptance, "checkout_refusals", eligibility)
+    monkeypatch.setattr(rail_router, "choose_rail", lambda **_: rail_router.RailChoice(
+        rail="a2a", basis="orchestrator_selected_rail", dropped={"reap": "a2a_preferred"}))
+
+    def magento(**scope):
+        return body(item_source="magento_guest_cart", magento_checkout={**_MAGENTO_SCOPE, **scope})
+
+    first = await client.post(BASE, magento())
+    assert first.status_code == 202, first.text
+    pid = first.json()["purchase_id"]
+    stored = await _stored_request_hash()
+    assert KEYED_RE.fullmatch(stored), stored
+    req = unified_routes.CreatePurchaseRequest.model_validate(magento())
+    expected = reap_routes._request_hash(
+        merchant_domain=SHOP, product_key="pk_1", variant_key=None, quantity=1, email=EMAIL,
+        shipping_address=reap_routes._buyer_address_for_client(req.buyer), return_url=reap_routes._default_return_url(),
+        item_source="magento_guest_cart", expected_unit_price_minor=2820, expected_currency="USD",
+        magento_checkout=_MAGENTO_SCOPE)
+    assert stored == expected.keyed
+
+    again = await client.post(BASE, magento())
+    assert again.status_code == 202 and again.json()["purchase_id"] == pid, again.text
+    for changed in (magento(method="other_card"), magento(store_view_code="second"),
+                    magento(program="mastercard_agent_pay"), magento(store_id="store-other")):
+        resp = await client.post(BASE, changed)
+        assert resp.status_code == 409 and "idempotency_conflict" in resp.text, resp.text
+        detail = resp.json().get("detail") or resp.json()
+        assert detail["purchase_id"] == pid
+    # The same key for the same item as a plain cart link is another body too.
+    assert (await client.post(BASE, body())).status_code == 409
+    assert await _stored_request_hash() == stored and await _count("a2a_rail_purchases") == 1
+
+
+def test_a_non_magento_fingerprint_is_byte_for_byte_the_one_before_the_magento_scope(monkeypatch):
+    """Pinned from main's `_request_hash` (before the Magento scope was a fact) under this test key: no
+    stored key row of an existing request changes meaning. The scope is a fact only when present."""
+    from services.purchase_request_fingerprint import KEY_ENV
+
+    monkeypatch.setenv(KEY_ENV, "test-only-purchase-request-hash-key-not-a-secret")
+    address = {"addressLine1": "1 Test St", "country": "US"}
+    cart = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD")
+    assert (cart.keyed, cart.legacy_sha256) == (
+        "h2:2c87a174bcc1119152c1ca54c1889fd17ac8d95e27877066dd39cab50b32a",
+        "f06734dc1eb78f6a63d3f46ab457e747cd6569e16f94fb0d5d305fd354d6d2d0")
+    variant = reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key="pk_1::sku_1", quantity=2,
+        email="ada@example.test", shipping_address=address, return_url="https://return.example/done",
+        offer_code="SAVE10")
+    assert (variant.keyed, variant.legacy_sha256) == (
+        "h2:38cce629b4c429522cd7ac3af3fec3889091136d7889ccb04e0065a7f0243",
+        "bc1f70faa64d151a9bd946a07adb2a3a7051c2a04544b3cf872690b6a834e700")
+    assert reap_routes._request_hash(
+        merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
+        shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
+        expected_unit_price_minor=2820, expected_currency="USD", magento_checkout=None) == cart

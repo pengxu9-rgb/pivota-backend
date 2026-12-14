@@ -4,7 +4,7 @@ The owner's decision: the partner agent sends the buyer's shipping address; when
 asks the buyer for it. Three readers share these rules, so they cannot come to disagree:
 
   the door      routes/agent_commerce_purchases (POST on the A2A rail): email and address are OPTIONAL while
-                capture is on; one that is given is validated here (the Reap rules, plus the US rules below).
+                capture is on; one that is given is validated here (the Reap rules and the length caps).
   the write     routes/agent_internal_commerce_purchases (`POST .../{id}/shipping-address`): the gateway's
                 buyer form, validated field by field (`field_errors`).
   the worker    services/payment_orchestration/a2a_rail_worker._opened: a checkout-path row with a field
@@ -13,8 +13,12 @@ asks the buyer for it. Three readers share these rules, so they cannot come to d
   the view      services/payment_orchestration/a2a_purchase_view: `fields_missing`, never a stored value.
 
 THE FIELDS are the door's own (the Reap client's vocabulary): email, firstName, lastName, phone,
-addressLine1, addressLine2 (optional), city, region, postalCode, country. Pilot: the US only; region is one of
-the 50 states or DC (territories refused), postalCode a ZIP (12345 or 12345-6789).
+addressLine1, addressLine2 (optional), city, region (optional), postalCode (optional), country. The country must be
+a market switched on for the rail (a2a_markets.enabled_markets, `A2A_RAIL_MARKETS`, the US only by default).
+PIVOTA HAS NO ADDRESS RULES OF ITS OWN: the fields required are the ones the checkout relay sends (the Reap
+client's required set, `REQUIRED_ADDRESS_FIELDS`); a region or postcode given is sent as written, in no format of
+ours. Which fields a store needs, and in what format, is the store platform's to say (its quote and checkout
+answer), and Visa validates what it is sent.
 
 CAPTURE (`capture_enabled`) is ONE predicate, read by the door, the view and the worker alike: the internal read's
 dial AGENPAS_INTERNAL_READ_ENABLED (whose router carries the write) AND the checkout step AND the token step AND
@@ -25,9 +29,9 @@ or the view ask the buyer for it. With any of the three off nothing here changes
 the read dial off the write is not registered either).
 
 THE MARKET of an A2A purchase is the address's country; with no address it comes from the purchase's own
-currency (`market_for_currency`: one market per currency), never a default. The pilot is the US: any other
-market is refused on the A2A path by name, `shipping_country_unsupported`; no market at all (no address and
-no currency that names one) is `shipping_market_unknown`.
+currency (`market_for_currency`: one market per currency), never a default. A market that is not switched on is
+refused on the A2A path by name, `shipping_country_unsupported`; no market at all (no address and no currency
+that names one) is `shipping_market_unknown`.
 
 No function here logs, and no error carries a submitted value: a field error is a short code (`required`,
 `invalid`, `too_long`, `unsupported`).
@@ -36,6 +40,7 @@ No function here logs, and no error carries a submitted value: a field error is 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -43,6 +48,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import services.reap_agentic_client as rc
 import services.reap_agentic_purchase as reap_svc
+from services.payment_orchestration import a2a_markets
+
+logger = logging.getLogger(__name__)
 
 #: The internal read's dial (routes/agent_internal_commerce_purchases.AGENPAS_INTERNAL_READ_ENABLED_ENV).
 CAPTURE_DIAL_ENV = "AGENPAS_INTERNAL_READ_ENABLED"
@@ -65,21 +73,15 @@ SHIPPING_ADDRESS_EXPIRED = "shipping_address_expired"
 #: tests/test_agenpas_shipping_address.py; not to be relaxed here.
 ADDRESS_FIELDS = ("firstName", "lastName", "phone", "addressLine1", "addressLine2", "city", "region",
                   "postalCode", "country")
-REQUIRED_ADDRESS_FIELDS = ("firstName", "lastName", "phone", "addressLine1", "city", "region", "postalCode",
-                           "country")
+#: The fields every address must have, in every market: exactly the Reap client's required set
+#: (services/reap_agentic_client._ADDRESS_REQUIRED) and what the checkout relay sends (a2a_rail.CHECKOUT_SHIPPING_REQUIRED).
+#: `region` and `postalCode` are never required here: the store's platform asks for them if it needs them.
+REQUIRED_ADDRESS_FIELDS = ("firstName", "lastName", "phone", "addressLine1", "city", "country")
 #: Every field the write reads, in the order `fields_missing` lists them (email first: the card binding
 #: needs it before anything else).
 FIELDS = ("email",) + ADDRESS_FIELDS
 MAX_LENGTH = {"email": 254, "firstName": 100, "lastName": 100, "phone": 32, "addressLine1": 200,
-              "addressLine2": 200, "city": 100, "region": 2, "postalCode": 10, "country": 2}
-PILOT_COUNTRIES = frozenset({"US"})
-#: The 50 states and DC. Territories (PR, GU, VI, AS, MP), military (AA, AE, AP) and others are refused.
-US_REGIONS = frozenset({
-    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
-    "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
-    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC",
-})
-_ZIP_RE = re.compile(r"^[0-9]{5}(?:-[0-9]{4})?\Z")
+              "addressLine2": 200, "city": 100, "region": 100, "postalCode": 32, "country": 2}
 _PHONE_RE = re.compile(r"^\+?[0-9][0-9 ().-]{5,30}\Z")
 
 
@@ -151,11 +153,33 @@ def contact_missing(row: Mapping[str, Any]) -> bool:
         fields_missing(row.get("buyer_email"), _address(row.get("shipping_address"))))
 
 
+#: Set once the unreadable-setting line has been logged (one line per process).
+_MARKETS_UNREADABLE_WARNED: list = []
+
+
+def market_off(row: Mapping[str, Any]) -> bool:
+    """The purchase's market (the one market of its currency) exists and is not switched on for the rail any more: an
+    address for it can never be taken (the write refuses `country: unsupported`). A currency with no market at all is
+    NOT this case: the door never opens one, and the quote and token steps refuse it by their own codes. The worker ends such a
+    purchase before any new call while it is `opened` or `needs_payment_method` (a2a_rail_worker), and no form is
+    offered for it. A2A_RAIL_MARKETS stops NEW purchases only: a purchase that holds a token is stopped by the token
+    and checkout dials and the run condition, never by this."""
+    if not a2a_markets.markets_setting_readable():
+        # A typo in the setting must not end every live purchase for good: "can't tell" ends nothing. One constant
+        # line, never the value (a2a_markets warns about the value itself, once per value).
+        if not _MARKETS_UNREADABLE_WARNED:
+            _MARKETS_UNREADABLE_WARNED.append(True)
+            logger.warning("a2a_shipping_address: A2A_RAIL_MARKETS is unreadable; no purchase is ended for its market")
+        return False
+    market = a2a_markets.market_for_currency(row.get("currency"))
+    return market is not None and not a2a_markets.market_enabled(market)
+
+
 def awaits_contact(row: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
     """THE waiting-for-contact rule, for the read (the view's form and the consent block's offer) and the consent
-    POST alike: the purchase is `opened`, `contact_missing`, its deadline (`buyer_action_expires_at`, set by the
-    worker's park) not passed, and capture on."""
-    if str(row.get("state") or "") != "opened" or not contact_missing(row):
+    POST alike: the purchase is `opened`, `contact_missing`, its market still on (`market_off`), its deadline
+    (`buyer_action_expires_at`, set by the worker's park) not passed, and capture on."""
+    if str(row.get("state") or "") != "opened" or not contact_missing(row) or market_off(row):
         return False
     deadline = _aware(row.get("buyer_action_expires_at")) if row.get("buyer_action_kind") is None else None
     if deadline is not None and deadline <= (now or datetime.now(timezone.utc)):
@@ -184,27 +208,11 @@ def fields_missing(buyer_email: Any, shipping_address: Any) -> List[str]:
     return missing
 
 
-def _us_errors(address: Mapping[str, Any]) -> Dict[str, str]:
-    """The US rules on a cleaned address: the region and the ZIP are required and must be real."""
-    errors: Dict[str, str] = {}
-    if str(address.get("country") or "").upper() != "US":
-        return errors
-    region = str(address.get("region") or "").upper()
-    if not region:
-        errors["region"] = "required"
-    elif region not in US_REGIONS:
-        errors["region"] = "invalid"
-    postal = str(address.get("postalCode") or "")
-    if not postal:
-        errors["postalCode"] = "required"
-    elif not _ZIP_RE.match(postal):
-        errors["postalCode"] = "invalid"
-    return errors
-
-
 def door_address(raw: Mapping[str, Any]) -> Dict[str, str]:
-    """The door's address on the A2A rail with capture on: the Reap rules (reap_svc._validated_buyer's
-    address half), then the US rules. Raises `PurchaseRefused("invalid_address", <field names only>)`."""
+    """The door's address on the A2A rail, capture on or off: the Reap rules (reap_svc._validated_buyer's address
+    half: printable text, the required fields), the write's length caps (`MAX_LENGTH`), the country upper-cased.
+    Nothing else: a region or postcode is the buyer's as written. Raises `PurchaseRefused("invalid_address",
+    <field names only>)`."""
     cleaned = {key: reap_svc._clean_buyer_text(value) for key, value in dict(raw).items()}
     if not all(reap_svc._is_clean(value) for value in cleaned.values()):
         raise reap_svc.PurchaseRefused("invalid_address", "shipping address contains characters that are not printable")
@@ -215,12 +223,11 @@ def door_address(raw: Mapping[str, Any]) -> Dict[str, str]:
     if not shipping:
         raise reap_svc.PurchaseRefused("invalid_address", "a shipping address is required")
     shipping = dict(shipping)
-    for key in ("region", "country"):
-        if key in shipping:
-            shipping[key] = shipping[key].upper()
-    errors = _us_errors(shipping)
-    if errors:
-        raise reap_svc.PurchaseRefused("invalid_address", "shipping address fields not valid: " + ",".join(sorted(errors)))
+    too_long = sorted(key for key, value in shipping.items() if len(value) > MAX_LENGTH.get(key, 0))
+    if too_long:
+        # The write's caps (`read_submission`), so the door stores nothing the write would refuse.
+        raise reap_svc.PurchaseRefused("invalid_address", "shipping address fields too long: " + ",".join(too_long))
+    shipping["country"] = shipping["country"].upper()
     return shipping
 
 
@@ -232,14 +239,25 @@ def door_email(raw: Any) -> str:
     return email
 
 
+#: `read_submission`'s default: no market given (the pure reader used without a purchase). Not None, which means
+#: "the purchase's currency names no market" and refuses every country.
+_NO_MARKET: Any = object()
+
+
 def read_submission(
-    body: Any, *, email_required: bool, address_required: bool
+    body: Any, *, email_required: bool, address_required: bool, market: Any = _NO_MARKET,
 ) -> Tuple[Optional[str], Optional[Dict[str, str]], Dict[str, str]]:
     """(email or None, address or None, field_errors) for the gateway's flat body. A part may be left out
     when the row already has it (`email_required` / `address_required` False); a part that is sent is read
-    whole. The address that comes back is exactly what the door would store for the same input."""
+    whole. The address that comes back is exactly what the door would store for the same input.
+
+    `market` is the purchase's own market (a2a_markets.market_for_currency of its currency): a country other
+    than it is `country: unsupported`, so a purchase priced in CAD is never given a US address. The write passes
+    it always; None (no one market for the currency) refuses every country. A region or postcode given is read
+    as text (printable, within its length), in no format of ours."""
     if not isinstance(body, Mapping):
         return None, None, {"body": "invalid"}
+    market_given = market is not _NO_MARKET
     errors: Dict[str, str] = {}
     values: Dict[str, str] = {}
     for name in FIELDS:
@@ -266,19 +284,17 @@ def read_submission(
     sent_address = any(name in values or name in errors for name in ADDRESS_FIELDS)
     address: Optional[Dict[str, str]] = None
     if sent_address or address_required:
+        if "country" in values:
+            values["country"] = values["country"].upper()
         for name in REQUIRED_ADDRESS_FIELDS:
             if name not in values and name not in errors:
                 errors[name] = "required"
-        for key in ("region", "country"):
-            if key in values:
-                values[key] = values[key].upper()
-        if "country" in values and values["country"] not in PILOT_COUNTRIES:
+        if "country" in values and (not a2a_markets.market_enabled(values["country"])
+                                    or (market_given and values["country"] != market)):
             errors["country"] = "unsupported"
         if "phone" in values and (not _PHONE_RE.match(values["phone"])
                                   or not 7 <= sum(ch.isdigit() for ch in values["phone"]) <= 15):
             errors["phone"] = "invalid"
-        for name, code in _us_errors(values).items():
-            errors.setdefault(name, code)
         if not any(name in errors for name in ADDRESS_FIELDS):
             try:
                 address = door_address(values)

@@ -77,20 +77,73 @@ THE WRITE is a SECOND router with its OWN key and its OWN dial, so the read key 
          route is not registered (the OpenAPI schema is unchanged); turned off without a restart, the
          write answers the unknown-route 404 before the key is looked at.
 
-THE CARD (AGENPAS_PAYMENT_CARD_ENABLED, default off, read per request). On, a Reap-rail GET body carries a
-top-level `payment_card = {network, last4}` (network the partner's own word, e.g. "VISA", or null) once the
-purchase's checkout is bound to a card (awaiting_approval, processing, completed, under the dispatch journal:
-db/reap_agentic_ledger.get_payment_card_for_owner says why that row's enrollment IS the paying card). Never
-before the checkout exists, never on the A2A rail (its rail does not hand us the last four yet), never in the
-public route or the webhooks: only the buyer's page shows it. A failed card read drops the field (the page
+THE PRODUCT IMAGE (AGENPAS_PRODUCT_IMAGE_ENABLED, default off, read per request). On, a GET body, either rail,
+carries a top-level `product_image_url` (a clean public https URL) only when the catalog has an image that is
+surely of the variant bought (services/payment_orchestration/purchase_product_image: the bought sku's own image,
+or the product's for a one-variant product whose purchase names no variant; never a copied hero image).
+The gateway fetches it server-side for the page; the buyer's browser never loads a store's host. None, or a
+failed read: no field, never a 503. Never in the public route or the webhooks. Off: the body is byte for byte
+what it was.
+
+THE CARD (AGENPAS_PAYMENT_CARD_ENABLED, default off, read per request). On, a GET body carries a top-level
+`payment_card = {network, last4}` (network the partner's own word, e.g. "VISA", or null):
+  * Reap, once the purchase's checkout is bound to a card (awaiting_approval, processing, completed, under the
+    dispatch journal: db/reap_agentic_ledger.get_payment_card_for_owner says why that row's enrollment IS the paying
+    card); never before the checkout exists;
+  * A2A, once the token is minted on the card (awaiting_authorization, paying, completed): the network and last four
+    from the rail's own card list, recorded for that card (migration 298; db/a2a_rail_ledger.get_payment_card_for_owner),
+    and only while the row still names that card. Never the checkout answer's cardLast4 (the token's).
+Never in the public route or the webhooks: only the buyer's page shows it. A failed card read drops the field (the page
 shows no card), never the body. Off: the body is byte for byte what it was.
 
-THE AGENT'S NAME. A GET body, either rail, carries a top-level `agent_display_name` (a string) only when
-Pivota has REVIEWED a name for the purchase's agent: agents.buyer_display_name (migration 297), set by hand as a
-gated one-off, NULL for every agent until then. Never agents.agent_name, which the agent's developer typed and
-nobody checked. No reviewed name, a stored one without a name's shape (db/agents.clean_buyer_display_name) or a
-failed read: no field (the page shows no "Requested by" line), never a 503. No dial: the column being NULL is
-the off position, per agent. Not in the public route or the webhooks: the agent knows its own name.
+THE CARD CHOICE (AGENPAS_CARD_PICKER_ENABLED, default off, read per request, and only with AGENPAS_CONSENT_GATE on too;
+db/a2a_rail_ledger has the design). On,
+an A2A-rail purchase whose order is locked waits, before any token is asked for, for the buyer to confirm a card; while
+it waits, a GET body carries a top-level
+`card_choice = {confirmed, new_card, expires_at, cards: [{handle, network, last4, added_at, selected}]}` (`new_card`: the
+buyer asked to add a new card and the worker is about to open the card page): the buyer's ACTIVE cards
+as the worker last read them from the rail (newest first; `selected` is the card the purchase will be paid with unless
+the buyer picks another). `handle` names a card for THIS purchase only (an HMAC under this router's key, never the
+rail's card id). No field
+otherwise (another rail, no card list recorded, past the token or the deadline) or when the read fails (never a 503).
+Never in the public route or the webhooks.
+
+`POST /agent/internal/commerce/purchases/{purchase_id}/card-choice`: the buyer's confirmation, from the page's Approve, or
+their "Add a new card" (migration 301).
+SAME router as the read (its dial, key and scoping, like the shipping-address write).
+  BODY   exactly `{"handle": "<24 hex>"}`, or exactly `{"new_card": true}`, at most 256 bytes (else 400
+         {"error": "invalid_card_choice"}). `new_card` records the request (db/a2a_rail_ledger.request_new_card, the same
+         conditions as the confirmation): the worker leaves the wait for the rail's card page, binds the new card, takes
+         it as the confirmed card and locks the order again. A repeat is the same answer; a saved card after it, or a
+         new card after a saved one was confirmed, is 409 card_choice_closed.
+  CONSENT checked before the body is read: no consent row for (a2a, rail purchase, approval, its epoch) is 409
+         {"error": "consent_required"} (the page offers the terms first); a failed consent read is a 503.
+  WRITE  a compare-and-swap (db/a2a_rail_ledger.confirm_card_choice) on exactly the cards it read just before (a
+         handle is fixed for its purchase): sets the card, records the confirmation and makes the row due at once (the
+         worker then asks for the token on it).
+  ANSWER 200 the unified view with its `card_choice` (confirmed) | 409 {"error": "card_choice_unavailable"} (the dial
+         off) | 409 {"error": "consent_required"} | 409 {"error": "card_choice_closed"} (not an A2A purchase, not waiting on a card, or already confirmed
+         with another card; the same card again is a 200) | 409 {"error": "card_choice_stale"} (the handle is not one
+         of the cards the purchase now offers, the list changed, or the worker holds the purchase this moment:
+         re-read and send again) | 400 | 404 | 401 | 503. A 4xx is re-wrapped by ErrorHandlerMiddleware (the
+         gateway reads `detail.error`). Calls no rail; nothing of the body is logged.
+
+THE SHIP-TO (AGENPAS_SHIP_TO_ENABLED, default off, read per request; services/payment_orchestration/a2a_ship_to). On, a
+GET body of an A2A-rail purchase carries a top-level `token_requested` (yes / no) and, while the purchase is at or on its
+way to the approval and its checkout could be sent, `ship_to`: the name and address the checkout would be sent, no email,
+no phone. Added after the shared view: never in `detail`, the public route, the events or the webhooks, never logged. A
+failed read drops both. Such an answer is `Cache-Control: no-store`. Off: the body is byte for byte what it was. The card-choice POST's answer carries the same members (the
+page goes on from it); the shipping-address and consent answers do not.
+
+THE AGENT'S NAME. A GET body, either rail, carries a top-level `agent_display_name` (a string), the page's
+"Requested by" line: the name set by hand in agents.buyer_display_name (migration 297, a gated one-off) when that
+column is not NULL (it wins, and never falls through: '' hides a portal name), else the name the purchase's agent
+registered with in the developer portal (agents.agent_name) unless db/agents.portal_name_is_blocked (a payment
+brand, a bank, "secure", Pivota or AgenPaz in a common lookalike spelling, a non-ASCII Latin letter or a letter of
+a script outside the allowlist, Latin mixed with Cyrillic or Greek, or a placeholder). A rename hides it until checked again (PUT /agents/{agent_id}). Never a fallback (the user's full name, a legacy
+`name`, "Agent", "Unknown"). No name, one without a name's shape (db/agents.clean_buyer_display_name, never
+repaired) or a failed read: no field, never a 503. No dial. Not in the public route or the webhooks: the agent
+knows its own name.
 """
 
 from __future__ import annotations
@@ -103,18 +156,24 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 import db.a2a_rail_ledger as a2a_ledger
 import db.agent_purchase_consents as consents_db
 import db.agents as agents_db
 import db.agent_purchase_ledger as purchases
+import db.purchase_action_guard as action_guard
 import db.reap_agentic_ledger as reap_ledger
+import services.payment_orchestration.purchase_product_image as product_image
 import db.reap_continuation as continuation
+from db.database import database
+from db.schema_guard import is_lock_timeout
 from routes import agent_commerce_purchases as public
+from services.payment_orchestration import a2a_markets, a2a_ship_to
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
 from services.payment_orchestration import purchase_consent
+from services.payment_orchestration.purchase_reconciliation import needs_reconciliation
 from services.payment_orchestration.rails import RAIL_ID_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -131,6 +190,7 @@ _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
 
 #: The card on the GET body (see THE CARD above). Read per request.
 AGENPAS_PAYMENT_CARD_ENABLED_ENV = "AGENPAS_PAYMENT_CARD_ENABLED"
+AGENPAS_PRODUCT_IMAGE_ENABLED_ENV = "AGENPAS_PRODUCT_IMAGE_ENABLED"
 
 
 def is_enabled() -> bool:
@@ -141,19 +201,84 @@ def payment_card_enabled() -> bool:
     return (os.getenv(AGENPAS_PAYMENT_CARD_ENABLED_ENV) or "").strip().lower() in _TRUTHY
 
 
+def product_image_enabled() -> bool:
+    return (os.getenv(AGENPAS_PRODUCT_IMAGE_ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
 async def _payment_card(parent: Dict[str, Any], agent_id: str, owner: str) -> Optional[Dict[str, Any]]:
-    """The Reap purchase's bound card, or None (another rail, no bound card, or a failed read: never a 503)."""
-    if parent.get("rail") != "reap":
+    """The card the purchase pays with, or None (no card yet, another rail, or a failed read: never a 503). Reap: the
+    bound checkout's enrollment. A2A: the card the token was minted on, from the rail's own card list (migration 298)."""
+    read = {"reap": reap_ledger.get_payment_card_for_owner, "a2a": a2a_ledger.get_payment_card_for_owner}.get(
+        str(parent.get("rail") or ""))
+    if read is None:
         return None
     try:
-        return await reap_ledger.get_payment_card_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return await read(str(parent["rail_purchase_id"]), agent_id, owner)
     except Exception as exc:  # noqa: BLE001 - the card is decoration: its fault drops it, never the body
         logger.warning("agent_internal_purchases: card read failed error_type=%s", type(exc).__name__)
         return None
 
 
+async def _product_image(parent: Dict[str, Any], agent_id: str, owner: str) -> Optional[str]:
+    """The image URL of what the purchase bought (services/payment_orchestration/purchase_product_image), or
+    None: none that is surely the bought variant's, or a failed read (never a 503)."""
+    try:
+        return await product_image.product_image_for_owner(
+            str(parent.get("rail") or ""), str(parent["rail_purchase_id"]), agent_id, owner)
+    except Exception as exc:  # noqa: BLE001 - the image is decoration: its fault drops it, never the body
+        logger.warning("agent_internal_purchases: product image read failed error_type=%s", type(exc).__name__)
+        return None
+
+
+def _handle_key() -> str:
+    """The key card handles are keyed with: this router's own key (the route answered, so it is configured)."""
+    return str(os.getenv(INTERNAL_KEY_ENV) or "").strip()
+
+
+def _card_choice_view(purchase_id: str, choice: Dict[str, Any]) -> Dict[str, Any]:
+    expires_at = choice.get("expires_at")
+    return {
+        "confirmed": bool(choice.get("confirmed")),
+        "new_card": bool(choice.get("new_card")),
+        "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else None,
+        "cards": [
+            {"handle": a2a_ledger.card_handle(purchase_id, o["id"], _handle_key()), "network": o.get("network"),
+             "last4": o.get("last4"), "added_at": o.get("added_at"), "selected": o["id"] == choice.get("selected")}
+            for o in choice["options"]
+        ],
+    }
+
+
+async def _card_choice(parent: Dict[str, Any], agent_id: str, owner: str) -> Optional[Dict[str, Any]]:
+    """The card choice the purchase offers (see THE CARD CHOICE above), or None: another rail, nothing to choose, or a
+    failed read (never a 503)."""
+    if str(parent.get("rail") or "") != "a2a":
+        return None
+    rail_id = str(parent["rail_purchase_id"])
+    try:
+        choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
+    except Exception as exc:  # noqa: BLE001 - the choice is the page's: its fault drops it, never the body
+        logger.warning("agent_internal_purchases: card choice read failed error_type=%s", type(exc).__name__)
+        return None
+    return _card_choice_view(rail_id, choice) if choice is not None else None
+
+
+async def _ship_to(parent: Dict[str, Any], agent_id: str, owner: str) -> Dict[str, Any]:
+    """See THE SHIP-TO above. {} for another rail, no row, or a failed read (never a 503, and never a value in the log):
+    the page then shows no approve button."""
+    if str(parent.get("rail") or "") != "a2a":
+        return {}
+    try:
+        row = await a2a_ledger.get_purchase_for_owner(str(parent["rail_purchase_id"]), agent_id, owner)
+        return a2a_ship_to.for_row(row) if row is not None else {}
+    except Exception as exc:  # noqa: BLE001 - its fault drops it, never the body
+        logger.warning("agent_internal_purchases: ship-to read failed error_type=%s", type(exc).__name__)
+        return {}
+
+
 async def _agent_display_name(agent_id: str) -> Optional[str]:
-    """The agent's reviewed buyer-facing name, or None (none reviewed, a bad shape, or a failed read: never a 503)."""
+    """The agent's buyer-facing name (db/agents.get_buyer_display_name), or None: none, a bad shape, a blocked
+    portal name, or a failed read (never a 503)."""
     try:
         return await agents_db.get_buyer_display_name(agent_id)
     except Exception as exc:  # noqa: BLE001 - the name is decoration: its fault drops it, never the body
@@ -215,6 +340,35 @@ def _unavailable() -> JSONResponse:
     return JSONResponse(status_code=503, content={"error": "temporarily_unavailable"})
 
 
+#: How long the consent write waits for a lock, each time, on Postgres.
+CONSENT_LOCK_WAIT_MS = 2000
+_GUARDED_RAILS = frozenset({"a2a", "reap"})
+
+
+async def _blocked_action(rail: str, rail_id: str, agent_id: str, *, lock: bool = True,
+                          expected_state: Optional[str] = None, card_wait: bool = False) -> bool:
+    """A signed offer can predate a hold. Check again under the write's row lock."""
+    if rail not in _GUARDED_RAILS:
+        return False  # Other rails have their own action and consent policy.
+    if lock:
+        await a2a_ledger.bound_lock_waits(CONSENT_LOCK_WAIT_MS)
+    if card_wait:
+        # Keep the existing savepoint and timeout semantics. A true result
+        # already holds the row. A recoverable statement fault (None) still
+        # permits a fresh, read-only check. Only a non-waiting row needs a lock.
+        lock = await _hold_waiting_row(rail_id, agent_id) is False
+    guard = await action_guard.action_guard(rail, rail_id, agent_id, lock=lock)
+    return (not guard or (expected_state is not None and guard["state"] != expected_state)
+            or needs_reconciliation(rail, guard))
+
+
+def _busy() -> JSONResponse:
+    """Another writer is on the row: nothing was recorded, the same request again is safe."""
+    answer = _unavailable()
+    answer.headers["Retry-After"] = "2"
+    return answer
+
+
 async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
     if purchase_id.startswith("pp_"):
         return await purchases.get_for_agent(purchase_id, agent_id)
@@ -227,6 +381,7 @@ async def _parent_for_agent(purchase_id: str, agent_id: str) -> Optional[Dict[st
 @router.get("/{purchase_id}")
 async def get_purchase_for_gateway(
     purchase_id: str,
+    response: Response,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
     # Read so the contract is visible, and IGNORED for scoping: the gateway's user ref is not the
     # backend's agent-user hash (see the module docstring). Never logged.
@@ -259,12 +414,15 @@ async def get_purchase_for_gateway(
             consents = await purchase_consent.snapshot(agent_id, [(parent["rail"], str(parent["rail_purchase_id"]))])
             body, error = await public._unified_for(parent, agent_id, owner, consents)
             if error is None:
+                # Reap asks the agent for the buyer's contact again first: no consent until it is back. Shop Pay's
+                # consents need migration 317's lists (production before its kit): no offer until they are there.
+                blocked = (body.get("detail") or {}).get("contact_reentry_required") is True
+                if parent["rail"] == "shop_pay" and not blocked:
+                    blocked = not await consents_db.shop_pay_consents_schema_ready()
                 block = purchase_consent.consent_block(
                     rail=str(parent["rail"]), rail_purchase_id=str(parent["rail_purchase_id"]),
                     unified=str(body.get("state") or ""), consents=consents, agent_id=agent_id,
-                    detail=body.get("detail"),
-                    # Reap asks the agent for the buyer's contact again first: no consent until it is back.
-                    blocked=(body.get("detail") or {}).get("contact_reentry_required") is True)
+                    detail=body.get("detail"), blocked=blocked)
                 if block is not None:
                     body["consent"] = block
     except Exception as exc:  # noqa: BLE001 - a rail read or view fault is "try again", never a 500
@@ -279,6 +437,17 @@ async def get_purchase_for_gateway(
     name = await _agent_display_name(agent_id)
     if name is not None:
         body["agent_display_name"] = name
+    if product_image_enabled():
+        image_url = await _product_image(parent, agent_id, owner)
+        if image_url is not None:
+            body["product_image_url"] = image_url
+    if not body.get("reconciliation_required") and a2a_ledger.card_picker_active():
+        choice = await _card_choice(parent, agent_id, owner)
+        if choice is not None:
+            body["card_choice"] = choice
+    if a2a_ship_to.enabled():
+        response.headers["Cache-Control"] = "no-store"  # it names a person and a street
+        body.update(await _ship_to(parent, agent_id, owner))
     return body
 
 
@@ -330,6 +499,10 @@ async def submit_shipping_address_for_gateway(
     #    while a purchase waited (the consent gate, the capture dial, a checkout step) ends the collection.
     if not shipping_capture.capture_enabled():
         return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_ADDRESS_NOT_COLLECTED})
+    # 1b. Its market must still be on (THE rule the view's form and the worker's ending read, market_off): a switched-off
+    #     market's purchase takes no address, before the consent read and before the body.
+    if shipping_capture.market_off(row):
+        return JSONResponse(status_code=409, content={"error": shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED})
     # 2. The form is a consent-gated step (services/payment_orchestration/purchase_consent.py): no address is
     #    written before the buyer accepted on the AgenPas page. THE SAME read and rule as the views' gate
     #    (purchase_consent.snapshot + satisfied), always run: a failed read is FAILED (503, fail closed), and with
@@ -349,15 +522,19 @@ async def submit_shipping_address_for_gateway(
     replaces = shipping_capture.incomplete_address(row.get("shipping_address"))
     email, address, field_errors = shipping_capture.read_submission(
         body, email_required=not row.get("buyer_email"),
-        address_required=shipping_capture.address_missing(row.get("shipping_address")))
+        address_required=shipping_capture.address_missing(row.get("shipping_address")),
+        market=a2a_markets.market_for_currency(row.get("currency")))
     if field_errors:
         # The app's "already normalised" error shape (`status` + `error`), which ErrorHandlerMiddleware passes
         # through with its status: a 422 stays a 422 (a FastAPI-default 422 would be re-nested as a 400).
         return JSONResponse(status_code=422, content={
             "status": "error", "error": "invalid_shipping_address", "field_errors": field_errors})
     try:
-        written = await a2a_ledger.submit_shipping_address(
-            rail_id, agent_id, owner, buyer_email=email, shipping_address=address, replaces_address=replaces)
+        async with database.transaction():
+            if await _blocked_action("a2a", rail_id, agent_id):
+                return _conflict()
+            written = await a2a_ledger.submit_shipping_address(
+                rail_id, agent_id, owner, buyer_email=email, shipping_address=address, replaces_address=replaces)
         if written is None:
             current = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
             if current is None:
@@ -374,6 +551,148 @@ async def submit_shipping_address_for_gateway(
         logger.warning("agent_internal_purchases: view failed error_type=%s", type(exc).__name__)
         return _unavailable()
     return error if error is not None else view  # 200: the unified view, encoded as the read encodes it
+
+
+# ── the card choice write ────────────────────────────────────────────────────────────────────
+
+_CARD_CHOICE_BODY_MAX_BYTES = 256
+
+
+def _card_choice_refusal(error: str) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"error": error})
+
+
+async def _confirmed_with(rail_id: str, agent_id: str, owner: str, handle: str) -> bool:
+    """The purchase already confirmed THIS card (a repeat that lands after the worker moved on): the same card again
+    is the same answer, never a conflict."""
+    row = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
+    method_id = str((row or {}).get("payment_method_id") or "")
+    return bool(row and row.get("card_confirmed_at") is not None and method_id
+                and a2a_ledger.card_handle(rail_id, method_id, _handle_key()) == handle)
+
+
+async def _record_new_card(rail_id: str, agent_id: str, owner: str) -> Optional[str]:
+    """Record that the buyer asked for a new card. None when it is recorded (now, or by an identical earlier call); else
+    the refusal."""
+    choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
+    if choice is None:
+        # Nothing to choose any more: an earlier identical request (the worker already left for the card page) is fine.
+        row = await a2a_ledger.get_purchase_for_owner(rail_id, agent_id, owner)
+        asked = (row is not None and row.get("card_new_requested_at") is not None and row.get("card_confirmed_at") is None
+                 and row.get("state") in ("quoting", "needs_payment_method"))
+        return None if asked else "card_choice_closed"
+    if choice["confirmed"]:
+        return "card_choice_closed"
+    if choice["new_card"]:
+        return None
+    if await a2a_ledger.request_new_card(rail_id, agent_id, owner) is not None:
+        return None
+    current = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
+    if current is not None and current["new_card"]:
+        return None
+    return "card_choice_stale" if current is not None and not current["confirmed"] else "card_choice_closed"
+
+
+async def _record_card_choice(rail_id: str, agent_id: str, owner: str, handle: str) -> Optional[str]:
+    """Record the buyer's card. None when it is recorded (now, or by an identical earlier call); else the refusal."""
+    choice = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
+    if choice is None:
+        # Nothing to choose any more: a repeat of the confirmed card (after the worker moved on) is the same answer.
+        return None if await _confirmed_with(rail_id, agent_id, owner, handle) else "card_choice_closed"
+    key = _handle_key()
+    method_id = next((o["id"] for o in choice["options"] if a2a_ledger.card_handle(rail_id, o["id"], key) == handle), None)
+    if method_id is None:
+        return "card_choice_stale"
+    if choice["confirmed"] or choice["new_card"]:
+        return None if choice["confirmed"] and method_id == choice["selected"] else "card_choice_closed"
+    written = await a2a_ledger.confirm_card_choice(
+        rail_id, agent_id, owner, method_id=method_id, options_text=choice["options_text"])
+    if written is not None or await _confirmed_with(rail_id, agent_id, owner, handle):
+        return None
+    current = await a2a_ledger.get_card_choice_for_owner(rail_id, agent_id, owner)
+    # Still waiting: the list changed under the page (re-read). Otherwise it moved on or another card was confirmed.
+    return "card_choice_stale" if current is not None and not current["confirmed"] else "card_choice_closed"
+
+
+@router.post("/{purchase_id}/card-choice")
+async def confirm_card_choice_for_gateway(
+    purchase_id: str,
+    request: Request,
+    response: Response,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+    x_agenpas_agent_user_ref: Optional[str] = Header(None, alias="X-Agenpas-Agent-User-Ref"),
+):
+    del x_agenpas_agent_user_ref  # ignored for scoping, as on the read; never logged
+    agent_id = str(x_agenpas_agent_id or "").strip()
+    if not _AGENT_ID_RE.match(agent_id):
+        return JSONResponse(status_code=400, content={"error": "agent_id_required"})
+    purchase_id = str(purchase_id or "").strip()
+    if not purchases.is_enabled() or not public._PURCHASE_ID_RE.fullmatch(purchase_id):
+        return _not_found()
+    try:
+        parent = await _parent_for_agent(purchase_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - any ledger fault is "say nothing, retry", never a 500
+        logger.warning("agent_internal_purchases: card choice parent read failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    owner = str((parent or {}).get("agent_user_ref_hash") or "")
+    if parent is None or not owner:
+        return _not_found()
+    if not a2a_ledger.card_picker_active():
+        return _card_choice_refusal("card_choice_unavailable")
+    if parent.get("rail") != "a2a":
+        return _card_choice_refusal("card_choice_closed")
+    rail_id = str(parent["rail_purchase_id"])
+    # The card is part of what the buyer approves: no card is recorded before the buyer accepted the approval step's
+    # terms on the AgenPas page. THE SAME read and rule as the views' gate (purchase_consent.snapshot + satisfied), before
+    # the body is read: a failed read is a 503 (fail closed), no consent a 409. (The choice runs only with the gate on.)
+    consents = await purchase_consent.snapshot(agent_id, [("a2a", rail_id)])
+    if consents is purchase_consent.FAILED:
+        return _unavailable()
+    if not purchase_consent.satisfied(consents, "a2a", rail_id, purchase_consent.STEP_FOR_STATE["locking"]):
+        return _card_choice_refusal("consent_required")
+    raw = await request.body()
+    handle = None
+    new_card = False
+    if len(raw) <= _CARD_CHOICE_BODY_MAX_BYTES:
+        try:
+            body = json.loads(raw)
+        except Exception:  # noqa: BLE001 - the parser's message can quote the body
+            body = None
+        if isinstance(body, dict) and set(body) == {"handle"} and a2a_ledger.is_card_handle(body["handle"]):
+            handle = body["handle"]
+        elif isinstance(body, dict) and set(body) == {"new_card"} and body["new_card"] is True:
+            new_card = True
+    if handle is None and not new_card:
+        return JSONResponse(status_code=400, content={"error": "invalid_card_choice"})
+    try:
+        async with database.transaction():
+            if await _blocked_action("a2a", rail_id, agent_id):
+                return _card_choice_refusal("card_choice_closed")
+            if new_card:
+                refused = await _record_new_card(rail_id, agent_id, owner)
+            else:
+                refused = await _record_card_choice(rail_id, agent_id, owner, handle)
+        if refused is not None:
+            return _card_choice_refusal(refused)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agent_internal_purchases: card choice write failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    parent = {k: v for k, v in parent.items() if k != "agent_user_ref_hash"}
+    try:
+        view, error = await public._unified_for(parent, agent_id, owner)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agent_internal_purchases: view failed error_type=%s", type(exc).__name__)
+        return _unavailable()
+    if error is not None:
+        return error
+    confirmed = None if view.get("reconciliation_required") else await _card_choice(parent, agent_id, owner)
+    if confirmed is not None:
+        view["card_choice"] = confirmed
+    if a2a_ship_to.enabled():
+        # The page goes on from this answer, and it may already be at the approval: the same members as the read's.
+        response.headers["Cache-Control"] = "no-store"
+        view.update(await _ship_to(parent, agent_id, owner))
+    return view  # 200: the unified view, encoded as the read encodes it
 
 
 # ── the consent write ────────────────────────────────────────────────────────────────────────
@@ -463,13 +782,36 @@ async def _healed_parent_id(rail: str, rail_id: str, agent_id: str) -> Optional[
     try:
         parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
         if parent is None:
-            heal = purchases.ensure_reap_parent if rail == "reap" else purchases.ensure_a2a_parent
+            heal = {"reap": purchases.ensure_reap_parent, "a2a": purchases.ensure_a2a_parent,
+                    "shop_pay": purchases.ensure_shop_pay_parent}[rail]
             await heal(rail_id, basis="backfill")
             parent = await purchases.get_by_rail_id_for_agent(rail, rail_id, agent_id)
         return str(parent["id"]) if parent else None
     except Exception as exc:  # noqa: BLE001 - the consent does not need its parent
         logger.warning("agent_internal_purchases: consent parent heal failed error_type=%s", type(exc).__name__)
         return None
+
+
+async def _hold_waiting_row(rail_id: str, agent_id: str) -> Optional[bool]:
+    """In a savepoint: a fault here never loses the consent. But a lock not had in time is the caller's: nothing is recorded
+    and the buyer's retry is (the sweep or a worker may be on the row, and what it does must not cross the acceptance)."""
+    try:
+        async with database.transaction():
+            return await a2a_ledger.hold_card_consent_wait(rail_id, agent_id)
+    except Exception as exc:  # noqa: BLE001 - the consent is still recorded
+        if is_lock_timeout(exc):
+            raise
+        logger.warning("agent_internal_purchases: card consent hold failed error_type=%s", type(exc).__name__)
+        return None
+
+
+async def _accept_card_consent(rail_id: str, agent_id: str, record: Dict[str, Any]) -> None:
+    """Tell the waiting row (db/a2a_rail_ledger.accept_card_consent). In a savepoint: its fault never loses the consent."""
+    try:
+        async with database.transaction():
+            await a2a_ledger.accept_card_consent(rail_id, agent_id, record["accepted_at"])
+    except Exception as exc:  # noqa: BLE001 - the worker's poll finds the consent
+        logger.warning("agent_internal_purchases: card consent accept failed error_type=%s", type(exc).__name__)
 
 
 @consent_router.post("/{purchase_id}/consents")
@@ -528,16 +870,34 @@ async def record_purchase_consent(
         return _refusal(409, "consent_stale")
     if parent_id is None:
         parent_id = await _healed_parent_id(rail, rail_id, agent_id)
-    try:
-        record, created = await consents_db.record(
+    async def _record():
+        return await consents_db.record(
             rail=rail, rail_purchase_id=rail_id, agent_id=agent_id, step=step, approval_epoch=epoch,
             terms_version=cfg.terms_version, privacy_version=cfg.privacy_version, terms_url=cfg.terms_url,
             privacy_url=cfg.privacy_url, offer_issued_at=issued, purchase_id=parent_id,
             rail_buyer_ref=(str(row["rail_buyer_ref"]) if step == "card_binding" and row.get("rail_buyer_ref") else None),
         )
+
+    gated = purchase_consent.gate_on()
+    try:
+        if gated and rail in _GUARDED_RAILS:
+            # The purchase may wait for exactly this consent before its card page is asked for: the row is held first, so
+            # the expiry sweep waits, and the consent and the wait's deadline land together. No lock is waited for longer
+            # than CONSENT_LOCK_WAIT_MS: the buyer is told to try again, and nothing is recorded.
+            async with database.transaction():
+                card_wait = rail == "a2a" and step == "card_binding"
+                if await _blocked_action(rail, rail_id, agent_id, expected_state=row["state"], card_wait=card_wait):
+                    return _refusal(409, "consent_stale")
+                record, created = await _record()
+                if card_wait:
+                    await _accept_card_consent(rail_id, agent_id, record)
+        else:
+            if await _blocked_action(rail, rail_id, agent_id, lock=False, expected_state=row["state"]):
+                return _refusal(409, "consent_stale")
+            record, created = await _record()
     except Exception as exc:  # noqa: BLE001
         logger.warning("agent_internal_purchases: consent write failed error_type=%s", type(exc).__name__)
-        return _unavailable()
+        return _busy() if gated and is_lock_timeout(exc) else _unavailable()
     # WARNING, not INFO: prod drops module-logger INFO, and this is the audit line.
     logger.warning("agent_internal_purchases: consent recorded rail=%s purchase=%s step=%s epoch=%s created=%s",
                    rail, rail_id, step, epoch, created)

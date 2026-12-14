@@ -544,6 +544,8 @@ _CALLS_ON_THE_PATH: Dict[str, str] = {
     "_load_replayable_agent_order_create_response": "the replay lookup: reads the orders table",
     "_cache_agent_order_create_response_best_effort": "writes the response cache for an order that EXISTS, then returns it",
     "ensure_database_ready": "probes the database connection",
+    "_refuse_excluded_merchant": "ADR-033 P4: reads the seller's live exclusion records and raises 409/503; no order",
+    "_refuse_excluded_seller": "ADR-033 P4: as _refuse_excluded_merchant, for v2",
     "get_merchant_onboarding": "reads the merchant",
     "check_inventory_availability": "reads stock",
     "read_quote_claim_holder": "reads the quote's claim and its order row",
@@ -682,8 +684,10 @@ _CALLS_IN_THE_DEPENDENCIES: Dict[str, str] = {
     **{name: _PURE for name in (
         "<expr>.strip", "AgentContext", "AgentUserContext", "ValueError", "agent.get",
         "auth_metrics.get", "bearer.scheme.lower", "bool", "context.agent.get", "current_user.get", "hasattr",
-        "int", "isinstance", "max", "msg.lower", "re.match", "str", "secret_fingerprint",
+        "int", "isinstance", "max", "msg.lower", "str", "secret_fingerprint",
         "_build_internal_trusted_agent", "_is_internal_trusted_api_key", "agent_is_active", "pytest_bypass_allowed",
+        # routes.agent_auth's key-format rule: a regex match, plus PIVOTA_ENV for the sandbox's ak_test_ shape.
+        "agent_api_key_format_ok",
     )},
     **{name: _REFUSAL for name in ("HTTPException", "db_busy_http_exception")},
     **{name: "logging, a clock or a pause" for name in (
@@ -1175,7 +1179,24 @@ _APP_MIDDLEWARE = {
     # Reviewed (affiliate registry, 2026-11-20): answers 404 for /employee/affiliate-programs* while its dial
     # is off and passes every other request through untouched; it reads no body and writes nothing.
     "RegistryDarkMiddleware",
+    # Reviewed (ADR-033 phase 1 P1, 2026-11-29): answers 404 for /admin/seller-exclusions* while
+    # SELLER_EXCLUSION_WRITE is off and passes every other request through untouched; it reads no body and
+    # writes nothing (routes/admin_seller_exclusions.py, SellerExclusionsDarkMiddleware).
+    "SellerExclusionsDarkMiddleware",
+    # Reviewed (ADR-033 P3, 2026-12-01): routes/dark_prefix.py answers 404 for /admin/seller-holds* while
+    # SELLER_HOLD_CLEAR_WRITE is off and for /internal/sellers/v1* while SELLER_ADMISSION_AGENT is off, and passes every
+    # other request through untouched; it reads no body and writes nothing.
+    "SellerHoldClearDarkMiddleware", "SellerLiveAdmissionDarkMiddleware",
+    # Reviewed (CPS deals 4a, 2026-12-10): routes/dark_prefix.py answers 404 for /employee/cps* while
+    # CPS_DEALS_ENABLED is off and passes every other request through untouched; it reads no body and writes nothing.
+    "CpsDarkMiddleware",
+    # Reviewed (Shopify install session, 2026-12-07): middleware/install_session_guard.py is a path deny-list
+    # for install-session tokens; it refuses no order-create route (asserted in the test below), reads no
+    # body and writes nothing.
+    "InstallSessionGuardMiddleware",
 }
+#: The order-create routes this contract walks. The install-session guard must pass them through.
+_ORDER_CREATE_ROUTES = (("POST", "/agent/v1/orders/create"), ("POST", "/agent/v2/orders"))
 _APP_HTTP_MIDDLEWARE_FUNCTIONS = {"add_service_version_headers", "cors_preflight_passthrough"}
 
 
@@ -1208,6 +1229,9 @@ def test_c1_no_router_or_app_dependency_and_only_the_reviewed_middleware_around_
         if isinstance(n, ast.Call) and _call_key(n) == "app.add_middleware" and n.args
     }
     assert added == _APP_MIDDLEWARE, f"middleware to review: {sorted(added ^ _APP_MIDDLEWARE)}"
+    from middleware.install_session_guard import is_refused_for_install_session
+
+    assert [r for r in _ORDER_CREATE_ROUTES if is_refused_for_install_session(*r)] == []
     http = {
         n.name for n in ast.walk(main)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))

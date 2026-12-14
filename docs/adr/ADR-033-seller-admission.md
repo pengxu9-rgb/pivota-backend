@@ -1,8 +1,113 @@
 # ADR-033: A seller is shown for a brand only after it is admitted; matching says what an item is, admission says who may sell it
 
-**Status:** Proposed (draft 7), 2026-11-23. Nothing here is built or switched on by this ADR. The owner answered the questions at the end on 2026-11-23. It stays Proposed until the owner accepts it. Draft 2 answered a first independent review. Draft 3 answers a second: the owner's 2026-07-27 direction that crawled merchants are real is now followed, so sellers already served stay served and the default-deny applies to sellers nobody chose; admission is enforced where a seller enters and exclusion where a seller is emitted or used; the brand key is one named function; the existing official-domain tables are reused; and a person can exclude a seller from the first phase. Draft 4 answers a third: one cut-off and one meaning of "first seen"; entry is enforced where a seller record is minted and an offer is written; a job a person queued admits its seller once the checks pass; a marketplace host never gets a blanket admission; and an exclusion is stored with its own reason on seeds and offers. Draft 5 answers a fourth: entry and exclusion are enforced in the database, because dozens of writers in two repositories touch these tables; a queued job counts as a person's choice only when the job records who queued it and where the domain came from; and the exclusion mark is its own column. Draft 6 defines that database rule: when it fires, what it looks up, which tables it guards, and where its mode is held. Draft 7 records the owner's answers to all eight questions.
+**Status:** Accepted by the owner, 2026-11-26, with Amendment 1 below, and amended by the owner on 2026-11-29 (Amendments 2 and 3) 2026-12-01 (Amendment 4) and 2026-12-07 (Amendment 5). Nothing here is built or switched on yet; phases 1 to 3 are to be built. Before acceptance it was Proposed (draft 7), 2026-11-23. The owner answered the questions at the end on 2026-11-23; Amendment 1 changes the answers to questions 1 and 3. Draft 2 answered a first independent review. Draft 3 answers a second: the owner's 2026-07-27 direction that crawled merchants are real is now followed, so sellers already served stay served and the default-deny applies to sellers nobody chose; admission is enforced where a seller enters and exclusion where a seller is emitted or used; the brand key is one named function; the existing official-domain tables are reused; and a person can exclude a seller from the first phase. Draft 4 answers a third: one cut-off and one meaning of "first seen"; entry is enforced where a seller record is minted and an offer is written; a job a person queued admits its seller once the checks pass; a marketplace host never gets a blanket admission; and an exclusion is stored with its own reason on seeds and offers. Draft 5 answers a fourth: entry and exclusion are enforced in the database, because dozens of writers in two repositories touch these tables; a queued job counts as a person's choice only when the job records who queued it and where the domain came from; and the exclusion mark is its own column. Draft 6 defines that database rule: when it fires, what it looks up, which tables it guards, and where its mode is held. Draft 7 records the owner's answers to all eight questions.
 
 **Decision owner:** Founder. **Runtime owners:** the backend owner (the admission record, review queue, signals, reconciler), the gateway owner (reading admissions on the request path, lane filters).
+
+## Amendment 5 (owner, 2026-12-07): a live seller that becomes buyable
+
+*Decided by the owner on 2026-12-07. Where it conflicts with the amendments or the text below, this amendment governs. Companions: ADR-029 Amendment 3, ADR-031 Amendment 4. Nothing here is built or switched on, and nothing in it serves or is bought before ADR-031's open dependency 1 is answered.*
+
+**What the owner decided.** A live seller is bought inside the agent, and no hand-kept list decides which live sellers are buyable (ADR-029 Amendment 3). The items below carry that out for admission.
+
+1. **An observed seller record is minted when a live seller first becomes buyable** (ADR-029 Amendment 3, item 5), not at every admission.
+   - It is ADR-009's existing record: the same deterministic id from brand and registrable domain, with status `observed`. Minting it again changes nothing.
+   - This is a seller-record write by the agent path. It is subject to S6's entry rule, like any other writer.
+   - An admitted seller that never becomes buyable gets no record.
+2. **Admission queues the purchasability check.**
+   - At admission, the backend adds the seller to the cart-link eligibility job's input for that market.
+   - The check runs on the crawl network, either in the daily job or as an on-demand run of the same check. It never runs on the request path or from a laptop.
+   - A seller is buyable only from a later call.
+3. **Buyable follows admission.** If a seller's admission is withdrawn, it is excluded, or its pair is pulled (ADR-031 Amendment 4, item 6), it stops being buyable at once. A pull also blocks its proof state (ADR-029 Amendment 3, item 6).
+4. **Text this amendment overrides:** Amendment 2 item 4's "`enforce_new` still comes before any lane stores a seller a person did not choose", for item 1's observed seller record only. Seeds, offers and catalog products still wait for `enforce_new`.
+
+## Amendment 4 (owner, 2026-12-01): sellers found in a granted feed
+
+*Decided by the owner on 2026-12-01. Where it conflicts with the amendments or the text below, this amendment governs. ADR-031 Amendment 3 lists which points are the owner's; the rest carries them out. Companions: ADR-031 Amendment 3, ADR-032 Amendment 3, ADR-034 Amendment 3. It follows Amendment 3 (owner, 2026-11-29).*
+
+1. **Storing is not showing.** A granted feed's records may be kept in the feed tables before their seller is admitted. Nothing from them is written to a seed, an offer or a catalog product (S6's guarded tables).
+2. **A feed is never evidence for a seller** (S7 says so of a programme or feed). Neither is a place in a platform's feed, or a grant; a match already is not (S3).
+3. **Dropped before the copy is written, and counted; staging is the only place such a record exists:** a record of a seller excluded for that brand or everywhere, a quarantined domain, a test merchant, an international domain (Amendment 3, item 8), and any listing on a marketplace host (S5). No feed is read before S5's marketplace list is built: the known-retailer list that stands in for it in the live lane would drop every known retailer's feed. If any of these checks cannot be read, no snapshot is applied.
+4. **Showing one.** A seller found through a feed is gated as a seller found live (Amendment 2, item 1): a served tier for that brand and market, or Amendment 1's live checks passed in the same request, through its own door, with the full checks after the answer. The same withdrawals, holds and exclusions apply, with whatever scope this ADR gives them for a seller found live; this amendment sets no scope of its own. The gate runs whenever ADR-031's `FEED_RECALL` is `on`.
+5. **First seen** is as Amendment 2 item 3 says: judged when the lane module checks it. A record in the feed tables is not being served, and never gives `established`.
+6. **The origin rule.** A domain the source lists to us under its grant counts as coming from a feed. A domain from search-grounded model output is refused, as before.
+7. **Who a seller is** comes from its own profile or endpoint, never from the feed (S1).
+8. **Text this amendment overrides,** for a granted feed only:
+   - S7's row "Affiliate or marketplace interface, and feeds", for storing in the feed tables;
+   - S7's row "A store's own door", for the feed-list call, which may reach a seller not yet admitted;
+   - Amendment 2 item 4's and phase 3's "before any lane stores a seller a person did not choose", for the feed tables. Storing one anywhere else still waits for `enforce_new`;
+   - phase 3's "before any ADR-031 phase serves" and "must be done before either", S6's "this is the whole of `enforce_new`", and S12's row for `SELLER_ADMISSION`, for a seller item 4 gates. Affiliate feeds still wait for phase 3.
+
+## Amendment 3 (owner, 2026-11-29): the choices phase 1 leaves open
+
+*Decided by the owner on 2026-11-29, answering the eight questions the phase 1 build plan raised. Where it conflicts with Amendments 1 and 2 or the text below, this amendment governs. Companion: Amendment 2, which gates a seller found live in the request. This amendment is about stored rows and a person's exclusion; where the two touch (an excluded seller fails Amendment 2's live checks), both apply.*
+
+1. **An exclusion covers every market in phase 1.** The stored product view, row trust, public pages and the product feed for agent checkout hold one row per product for all markets, so they cannot hide a seller in one market only. Until they can, an `excluded` record carries the wildcard market, and the admission table refuses any other. An exclusion for one brand everywhere is allowed.
+2. **Each exclusion in phase 1 is the owner's go.** One write with the wildcard brand hides a seller's whole catalogue, stops its issued links and refuses its checkouts, and an admin token cannot prove that a person wrote it (item 3). So:
+   - the write first shows what it would touch: rows, products, issued links and open checkouts;
+   - a known-retailer or marketplace host is refused;
+   - marking stored rows stops for review above 10,000 rows. The code holds that number as one named constant, and changing it is a change to this amendment;
+   - an exclusion a brand requests still waits for counsel (owner, 2026-11-23, question 8).
+3. **Who queued an ingest job is recorded, and not yet trusted.** Phase 1 records the authenticated subject, whether it was a person or an automated session as far as can be told, and where the domain came from (S3). A queued job counts as a person's choice only once a role given only at interactive sign-in exists. That is decided before phase 3, the first phase that admits on it.
+4. **The entry rule's report trigger is created when `SELLER_ADMISSION` goes to `report`,** after phase 2 has written records for the sellers already served. Before then nearly every new row would be logged. Phase 1 ships its function and its records table only.
+5. **Link expiry is unchanged.** Phase 1 adds only the exclusion check at link redemption. A link past its seven days still redirects, as it does today; stopping that is its own change.
+6. **When the exclusion check cannot be read:** checkout creation in the backend refuses. Link redemption, the gateway's purchasability seams and every display point serve and count the miss. The gateway's seams already fail open by rule, so the payment stop is the backend's. A seller found live is not admitted while the check cannot be read: it fails Amendment 2's live checks.
+7. **The brand key folds with NFKC, then lower case,** in all three copies, not with full case folding: the database has no case folding before Postgres 18. A record whose key differs between the code and the database copy is refused. Before the database copy is relied on, staging's locale and collation provider are checked against production's.
+8. **An exclusion for an international domain is refused in phase 1,** written in Unicode or in punycode. The database cannot convert one into the other, and which letters fold to ASCII depends on a Unicode version the copies do not share, so a domain with a non-ASCII character has no key. In this version no record of any tier can be stored for such a domain. S8's report counts these rows from the stored text, never from the key, and the form of the key is chosen if any need one.
+9. **Text this amendment overrides:**
+   - S1's "case folding" (item 7) and its "'Everywhere' is an explicit value" for an `excluded` record's market (item 1);
+   - S4's "scoped to a brand and market, or to the seller everywhere" (item 1), and its "Only a person writes `excluded`", which now also needs the owner's go in phase 1 (item 2);
+   - S3's person's-choice lines, as far as an ingest job is counted as a person's choice (item 3);
+   - phase 1's "the entry rule on the same three tables in `report` mode" (item 4).
+
+   Everything else stands.
+
+## Amendment 2 (owner, 2026-11-29): a seller found live is gated in the request
+
+*Decided by the owner on 2026-11-29. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2, ADR-034 Amendment 2.*
+
+1. **What gates a seller found live.** A seller that a lane returns in a request is shown only when a served tier already covers it for that brand and market, or an admission record for it passed Amendment 1's live checks in that same request.
+   - The lane module checks this before the answer is built. It does so whenever ADR-031's `LIVE_LANE_SERVE` is `on`, whatever the mode of `SELLER_ADMISSION`. `SELLER_ADMISSION_AGENT=on` turns this gate on.
+   - A seller on a marketplace host is never shown live, whatever its tier (S5).
+   - A seller whose admission was withdrawn, or is held for a person, is not shown until a person decides, even if its live checks pass again.
+2. **What it needs from phases 1 and 2, and what it does not.**
+   - It needs: the admission record and the brand key of S1; `SELLER_EXCLUSION` honoured at the lane module, so that an excluded seller fails the live checks; S5's marketplace list, so that a marketplace host is held for a person and never admitted live; Amendment 1's full checks running right after the answer, with the withdrawal they trigger; and the exclusion check at link redemption and at checkout creation (S6, "Exclusion, at use").
+   - It does not need the database rule of S6, the writer ratchets or S8's runs. A live offer is not a stored row (ADR-031 Amendment 1, item 7), so the rule on seeds, offers and catalog products never sees it.
+3. **First seen, for a seller found live.** Until `enforce_new` there is no cut-off. A seller a lane returns counts as first seen when it has no served-tier record at the moment the lane module checks it. S1's cut-off still defines "first seen" for stored rows. Being served live is not being served for S2's `established` tier: S8 never gives `established` to a seller served only live. A withdrawn admission stays withdrawn at the cut-off.
+4. **Phases 1 to 3 continue** for the writers that store seed, offer and catalog product rows. `enforce_new` still comes before any lane stores a seller a person did not choose, and before affiliate feeds serve.
+5. **The write-back stays out of the guarded tables.** The pointers and match decisions kept after the answer (ADR-031 Amendment 1, item 3; ADR-032 Amendment 1, item 7) go to their own records. A write-back that would create a seed, offer or catalog product row waits for `enforce_new`.
+6. **Text this amendment overrides:**
+   - Amendment 1, item 6's bullet on phase 3's link to ADR-031's phase 6, and its "`enforce_new` is done before any live seller is served": it is now done before any lane stores a seller a person did not choose;
+   - S6's "This is the whole of `enforce_new`", and S12's row for `SELLER_ADMISSION`, as far as they hold the lane module's check: for a seller found live, that check no longer waits for `enforce_new` (item 1);
+   - phase 3's "before any ADR-031 phase serves" and its "this phase must be done before either", for the catalog serving a seller found live only. Affiliate feeds still wait for phase 3 (item 4);
+   - ADR-034's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live: the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on` (ADR-034 Amendment 2).
+
+## Amendment 1 (owner, 2026-11-26): agents run the checks and admit
+
+*Decided by the owner on 2026-11-26 and accepted with this ADR. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-030 Amendment 2, ADR-031 Amendment 1, ADR-032 Amendment 1, ADR-034 Amendment 1.*
+
+1. **Agents admit a `verified_retailer`.** S3 is amended, and the owner's 2026-11-23 answers to questions 1 and 3 are changed: an agent run takes the place of a person's choice, and a seller a lane returns can be shown once it passes.
+2. **Two stages of checks** (owner, 2026-11-26):
+   - **Live checks, inside the request**, from the seller's own door: the store answers; its prices are in the market's currency; the brand is in the store's own listings and in stock; the seller is not excluded, quarantined or a test merchant; and where a brand publishes a list of sellers for that market, the seller is on it. All pass: the seller is admitted at once, and its record is written at once.
+   - **Full checks, right after the answer:** the published legal identity, contact details, and shipping and returns policies of S3. A failure withdraws the admission: the seller is served in no later answer, and its stored pointers and decisions are marked withdrawn. Its live offers were never stored. An order already placed is not affected.
+   - **Held for a person, and not shown until decided:** a marketplace host, or a check that fails or cannot be read.
+   - **Payment does not wait for the full checks.** This follows from the owner's two answers of 2026-11-26: admit on the live checks, and agent checkout at once. An agent-paid purchase at a first-seen seller is allowed only when that seller's live checks passed in the same request (ADR-029 Amendment 2). A seller whose live checks did not pass cannot be paid.
+   - **Switch.** Agent admission is gated by a new `SELLER_ADMISSION_AGENT` (off, report, on). `report` runs the checks and records them, and serves nothing.
+3. **A seller a platform catalog returns is admitted only through its own door.** The gateway reads that seller's own door, and the admission is our decision on the door's answer. A catalog seller with no door is not admitted until ADR-031's open dependency 1 is answered. Nothing from the catalog's content is written (ADR-031 D1).
+4. **The origin rule stays.** For an ingest job, a domain whose stated origin is search-grounded model output is still refused. A domain proposed by a model without search grounding counts only after an agent confirms it through an allowed origin: the brand's published list of sellers, a feed, or a platform catalog.
+5. **What stays "never evidence".** A platform's eligibility for its catalog, and a model's opinion of whether a seller is trustworthy, remain never evidence. The agents check stated facts and record the source of each; that is not a model's inference about trust.
+6. **Text below that this amendment overrides:**
+   - the ADR-030 D8 line under "Decisions this ADR follows" and S1's "decided offline": an admission may now be decided in a request, on the live checks;
+   - S7's lane table: a store's door is called for a seller found in an answer to run the live checks, before it is admitted, and a catalog seller is not dropped but taken to its own door (item 3);
+   - S3's "outside the queued-job case" exception under "Never evidence": it also covers an agent run that records its checks;
+   - S2's `verified_retailer` row ("a person chose") and `unverified` row ("counted only");
+   - S3's person's-choice lines, and the rule that a job queued by an automated session admits nothing (an agent run that records its checks now counts);
+   - the risks that new coverage grows only as fast as people review it, and that the work is manual, and the consequence that comparison coverage grows only as fast as sellers are reviewed;
+   - phase 3's link to ADR-031's phase 6: it is now keyed to ADR-031 Amendment 1. `enforce_new` is done before any live seller is served;
+   - the rejected alternative "treating any queued job as a person's choice": it stays rejected, and an agent run counts only when it records its checks and their sources;
+   - the answers to questions 1 and 3.
+
+   Everything else stands: tiers, exclusions, the database rule and the phases.
 
 **Companions:** ADR-031 decides how supply is read through lanes. ADR-032 decides when two listings are the same sellable item. This ADR decides which sellers may be shown as an offer for a brand. ADR-031 D8 says a seller first seen through a lane "needs a seller record so the exclusions can be applied"; this ADR says what those exclusions are.
 

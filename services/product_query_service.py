@@ -202,6 +202,26 @@ async def get_products_hybrid(
     allow_stale_cache: bool = STALE_CACHE_FALLBACK_ENABLED,
     request_budget: Optional[RequestBudget] = None,
 ) -> Tuple[List[StandardProduct], str, Optional[str]]:
+    """`_get_products_hybrid`, without an excluded connected merchant's products (ADR-033 P4: the one seam every
+    agent surface reads a connected merchant's slice through; untouched with SELLER_EXCLUSION off)."""
+    products, query_source, error = await _get_products_hybrid(
+        merchant_id, limit, agent_id, background_tasks, force_cache_only, allow_stale_cache, request_budget,
+    )
+    from services.seller_admission.exclusion_check import drop_excluded_products
+
+    kept = await drop_excluded_products(products, surface="products_hybrid", merchant_id=merchant_id)
+    return kept, query_source, error
+
+
+async def _get_products_hybrid(
+    merchant_id: str,
+    limit: int,
+    agent_id: str,
+    background_tasks: Optional[BackgroundTasks] = None,
+    force_cache_only: bool = False,
+    allow_stale_cache: bool = STALE_CACHE_FALLBACK_ENABLED,
+    request_budget: Optional[RequestBudget] = None,
+) -> Tuple[List[StandardProduct], str, Optional[str]]:
     """
     Hybrid product query - decides between cache and realtime
     

@@ -184,6 +184,18 @@ jobs:
     # #2421 and #2434 were cancelled at 25 with no failures). 30 here plus 10 for
     # `sweep` is the workflow's 40-minute critical path, the same as before and
     # inside deploy-prod's 50-minute poll deadline.
+    # 2026-11-27: four shards had grown to 19-28 min (shard 4 at 27m52s on 213e169d7, and cancelled at
+    # 30 with every test passing on #2956), so a fifth shard keeps each one well under 30 instead of
+    # raising the limit, which would push the critical path past deploy-prod's poll deadline.
+    # 2026-12-04: five shards ran 16-28 min over 36 runs (median 22.5-25.3 per shard), and shard 2
+    # was cancelled at 30 with every test passing (11,066 passed in 29m04s on a slow runner). No
+    # shard is the outlier: summed JUnit test time per shard was within 15% on one main run, while
+    # the SAME shard ran up to 25% slower from one runner to the next. So more shards again, not a
+    # rebalance and not a longer limit. Seven, not six: replaying that run's per-test times through
+    # shard_of, the slowest shard holds 1,407 s of test time at 5, 1,216 s at 6 and 1,036 s at 7. At
+    # the 1.2x slow-runner factor that tripped, six lands near 27 min and seven near 23, and the suite
+    # grows ~4,000 tests a week (46,806 on 11-22, ~55,300 on 12-04), which would eat six's margin in
+    # about a week.
     timeout-minutes: 30
     strategy:
       # Every shard runs to its end even when another fails: `sweep` needs all of
@@ -191,9 +203,9 @@ jobs:
       # missing shard.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     env:
-      SWEEP_SHARDS: 4
+      SWEEP_SHARDS: 7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -384,7 +396,7 @@ jobs:
         if: '!cancelled()'
         env:
           SHARD_RESULT: ${{ needs.sweep-shard.result }}
-          SWEEP_SHARDS: 4
+          SWEEP_SHARDS: 7
         run: |
           python scripts/merge_sweep_shards.py --shards-dir shards \
             --num-shards "${SWEEP_SHARDS}" --needs-result "${SHARD_RESULT}" --out sweep.xml
@@ -530,7 +542,17 @@ jobs:
           # 2026-11-22: 46,806 executed on main at b9d4dbf96 (#2881), 1,552 OVER that cap -- tripped on the push
           # run with every test PASSING, so the deploy gate refused #2881 and prod stayed on 249079592.
           # Re-floated within the printed window (42,551..46,806) at the same ~97%: 45,400, cap 49,940.
-          FLOOR = 45400
+          # 2026-11-27: 50,107 executed on main at 2abb0c4e4 (#2943), 167 OVER that cap -- tripped on the push
+          # run with every test PASSING, so the deploy gate refused #2943 and prod stayed on 0dc180cb0.
+          # Re-floated within the printed window (45,552..50,107) at the same ~97%: 48,600, cap 53,460.
+          # 2026-12-03: 53,868 executed on main at 9c40e8b7b (#3011), 408 OVER that cap -- tripped on the push
+          # run with every test PASSING, so the deploy gate refused #3011 (and #3010 merged before it) and
+          # prod stayed on 88b3ffd79. Re-floated within the printed window (48,971..53,868) at the same ~97%:
+          # 52,250, cap 57,475.
+          # 2026-12-09: 57,494 executed on main at 2b6e74d19 (#3056), 19 OVER that cap -- tripped on the push
+          # run with every test PASSING, so the deploy gate refused #3056 and prod stayed on 9884a6459.
+          # Re-floated within the printed window (52,268..57,494) at the same ~97%: 55,770, cap 61,347.
+          FLOOR = 55770
           # Slack allowance, global and per-subtree: 10% of the floor, but never
           # fewer than ABS_SLACK tests. The absolute term is not decoration — a
           # pure percentage is unusable on a small tree. readiness.tests
@@ -660,7 +682,15 @@ jobs:
           # tests.services: 6,246 executed on 2026-10-20 at 80e833683 against the 5,879 floor (cap 6,467), 221
           # under its cap. Re-floated ahead of the trip, with the global re-float above, at the same ~97%:
           # 6,060, ~186 of deletion headroom, cap 6,666.
-          SUBTREES = {'tests.services': 6060, 'readiness.tests': 120}
+          # tests.services: 6,703 executed on 2026-11-27 at 321a999c9 (#2951) against the 6,060 floor (cap 6,666),
+          # 37 OVER -- tripped on the push run with every test PASSING, so the deploy gate refused 321a999c9.
+          # Re-floated within the printed window (6,094..6,703) at the same ~97%: 6,500, ~203 of deletion
+          # headroom, cap 7,150.
+          # tests.services: 7,158 executed on 2026-12-11 at 77738b4c2 (#3078) against the 6,500 floor (cap 7,150),
+          # 8 OVER -- tripped on the push run with every test PASSING, so the deploy gate refused 77738b4c2.
+          # Re-floated within the printed window (6,508..7,158) at the same ~97%: 6,943, ~215 of deletion
+          # headroom, cap 7,637.
+          SUBTREES = {'tests.services': 6943, 'readiness.tests': 120}
           try:
               root = ET.parse('sweep.xml').getroot()
           except Exception as e:

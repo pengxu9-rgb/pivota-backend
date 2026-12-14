@@ -1,0 +1,1346 @@
+{
+  "version": 1,
+  "about": "Cases for migration 304's seller_may_show(selling_domain, brand_key, market, merchant_id) -> (show, tier, reason). Invented names only. Each case plants `rows` in an empty seller_admissions (a row says held, withdrawn or expired with a flag; agent rows get checks_stage and a 24-hour expiry), asks once, and expects one answer. Run on Postgres by tests/test_seller_live_admission_postgres.py; a later Python or gateway copy of the function is held to the same file. Optional row flags: held, withdrawn, expired, lapsed (an expired agent row withdrawn as 'agent:expired'), decided_days_ago (a person row's decided_at).",
+  "cases": [
+    {
+      "name": "no_record_is_no_served_tier",
+      "rows": [],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "a_person_verified_retailer_is_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "an_established_wildcard_brand_and_market_is_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "the_host_is_read_as_its_registrable_domain",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "https://www.Shop.ExampleStore.test/p/1",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "the_brand_is_read_as_its_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "BRAND ALPHA Inc.",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "the_market_is_trimmed_and_upper_cased",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": " us ",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "a_live_agent_row_is_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "an_exclusion_comes_first",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "excluded",
+        "reason": "excluded"
+      }
+    },
+    {
+      "name": "a_wildcard_brand_exclusion_covers_the_brand",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "excluded",
+        "reason": "excluded"
+      }
+    },
+    {
+      "name": "an_exclusion_by_merchant_id_when_there_is_no_domain",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        }
+      ],
+      "ask": {
+        "domain": null,
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": "merch_a"
+      },
+      "expect": {
+        "show": false,
+        "tier": "excluded",
+        "reason": "excluded"
+      }
+    },
+    {
+      "name": "a_held_agent_row_is_never_shown",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "held_comes_before_a_served_wildcard",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "a_withdrawn_agent_row_with_nothing_live_is_withdrawn",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "withdrawn_then_a_person_row_is_a_persons_decision",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "a_lifted_exclusion_is_not_a_withdrawn_admission",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "an_expired_agent_row_is_not_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "expired": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "an_expired_person_row_is_not_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "expired": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "an_unverified_row_is_not_a_served_tier",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "unverified",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "another_brand_is_another_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "another_market_is_another_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "SG",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "a_wildcard_market_record_covers_the_market",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "a_null_market_matches_only_wildcard_market_records",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": null,
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "a_null_market_and_a_wildcard_market_record",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": null,
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "served_by_merchant_id_when_there_is_no_domain",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        }
+      ],
+      "ask": {
+        "domain": "",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": "merch_a"
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "an_uncovered_merchant_id_is_no_served_tier",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        }
+      ],
+      "ask": {
+        "domain": null,
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": "merch_b"
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "a_resolving_domain_is_judged_by_its_domain_not_a_merchant_id",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        }
+      ],
+      "ask": {
+        "domain": "otherstore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": "merch_a"
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "no_domain_and_no_merchant_id_is_no_seller_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "com",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_seller_key"
+      }
+    },
+    {
+      "name": "a_brand_with_no_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Inc",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "empty_brand_key"
+      }
+    },
+    {
+      "name": "a_market_that_is_not_two_letters",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "USA",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "invalid_market"
+      }
+    },
+    {
+      "name": "the_lowest_covering_id_answers",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "a_padded_merchant_id_is_trimmed_for_the_exclusion_too",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "established",
+          "origin": "person",
+          "covered_merchant_ids": [
+            "merch_a"
+          ]
+        }
+      ],
+      "ask": {
+        "domain": null,
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": "  merch_a  "
+      },
+      "expect": {
+        "show": false,
+        "tier": "excluded",
+        "reason": "excluded"
+      }
+    },
+    {
+      "name": "an_older_live_wildcard_does_not_undo_a_later_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "decided_days_ago": 10
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_live_wildcard_decided_after_the_withdrawal_serves",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "a_withdrawn_wildcard_covers_the_key",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "established",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_lapsed_agent_row_is_not_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "lapsed": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "unverified",
+        "reason": "no_served_tier"
+      }
+    },
+    {
+      "name": "a_later_non_served_row_does_not_let_an_older_agent_row_undo_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "unverified",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "established",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "the_latest_withdrawal_governs_a_served_row_between_two_withdrawals",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "established",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_later_expired_served_row_does_not_undo_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "expired": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "a_later_served_person_row_serves_over_an_older_agent_row_and_a_withdrawal",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "*",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "whole_seller_a_held_row_of_another_brand_stops_a_first_seen_brand",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "whole_seller_a_held_row_of_another_market_stops_a_first_seen_market",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "SG",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "whole_seller_a_withdrawn_row_of_another_brand_stops_a_first_seen_brand",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "withdrawn": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "withdrawn"
+      }
+    },
+    {
+      "name": "whole_seller_a_held_row_of_another_brand_stops_an_agents_served_row",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "whole_seller_a_persons_served_row_is_still_served",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "held": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "whole_seller_a_persons_served_row_beats_an_agents_row_that_does_not_count",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "*",
+          "tier": "established",
+          "origin": "person"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "established",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "whole_seller_held_is_named_before_withdrawn",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand gamma",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "person",
+          "held": true
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": false,
+        "tier": "verified_retailer",
+        "reason": "held"
+      }
+    },
+    {
+      "name": "whole_seller_a_lapsed_row_of_another_brand_stops_nothing",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "lapsed": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "whole_seller_a_lifted_exclusion_of_another_brand_stops_nothing",
+      "rows": [
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand beta",
+          "market": "*",
+          "tier": "excluded",
+          "origin": "person",
+          "withdrawn": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    },
+    {
+      "name": "whole_seller_another_seller_is_untouched",
+      "rows": [
+        {
+          "selling_domain": "otherstore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live",
+          "held": true
+        },
+        {
+          "selling_domain": "examplestore.test",
+          "brand_key": "brand alpha",
+          "market": "US",
+          "tier": "verified_retailer",
+          "origin": "lane_request",
+          "checks_stage": "live"
+        }
+      ],
+      "ask": {
+        "domain": "examplestore.test",
+        "brand": "Brand Alpha",
+        "market": "US",
+        "merchant_id": null
+      },
+      "expect": {
+        "show": true,
+        "tier": "verified_retailer",
+        "reason": "served_tier"
+      }
+    }
+  ]
+}

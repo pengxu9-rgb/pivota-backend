@@ -605,7 +605,7 @@ mkjob reviews-invitation-send "$BACKEND_IMAGE" "$SA" \
 echo "== job: content-canonical-election (GH Actions cron 52 */6 * * *)"
 # Migrated from .github/workflows/content-canonical-election.yml, deleted in the
 # same commit. Not a preference: Cloud SQL `pivota-pg` has NO public IP
-# (ipv4Enabled=false, private 10.25.0.2 only), so a GitHub-hosted runner cannot
+# (ipv4Enabled=false, private <prod-sql-private-ip> (value: infra/gcp/README.md, Private addresses) only), so a GitHub-hosted runner cannot
 # reach the database from anywhere on the internet. The workflow held a
 # DATABASE_URL repo secret pointing at the Railway public proxy; Railway was
 # decommissioned 2026-08-25 and every scheduled run since has died in
@@ -659,7 +659,7 @@ mkjob content-canonical-election "$BACKEND_IMAGE" "$SA" \
 echo "== job: derive-offer-market-currency (GH Actions cron 11 9 * * 1)"
 # Migrated from .github/workflows/derive-offer-market-currency.yml, deleted in
 # the same commit. Same forced move as content-canonical-election above: Cloud
-# SQL `pivota-pg` has NO public IP (ipv4Enabled=false, private 10.25.0.2 only),
+# SQL `pivota-pg` has NO public IP (ipv4Enabled=false, private <prod-sql-private-ip> only),
 # so a GitHub-hosted runner has no route to it. The workflow's DATABASE_URL repo
 # secret held Railway's PUBLIC proxy URL, which is the only reason it ever
 # worked; Railway was decommissioned 2026-08-25. This lane last ran 08-24 while
@@ -753,7 +753,7 @@ mkjob audit-domainless-offer-currency "$BACKEND_IMAGE" "$SA" \
 echo "== job: agent-pdp-orphan-reaper (GH Actions cron 37 4 * * *)"
 # Migrated from .github/workflows/agent-pdp-orphan-reaper.yml, deleted in the
 # same commit, for the same reason as content-canonical-election above: Cloud SQL
-# `pivota-pg` has NO public IP (ipv4Enabled=false, private 10.25.0.2 only), so a
+# `pivota-pg` has NO public IP (ipv4Enabled=false, private <prod-sql-private-ip> only), so a
 # GitHub-hosted runner cannot reach the database from anywhere on the internet.
 # The workflow's DATABASE_URL repo secret held Railway's public proxy URL;
 # Railway was decommissioned 2026-08-25 and the lane has failed every run since

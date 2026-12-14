@@ -57,7 +57,24 @@ decided before any database read.
   nowhere to send the buyer: poll again. With the AgenPas consent gate on (below) and no consent yet
   for that step, it is `{"kind", "expires_at", "consent_required": true}` with NO `url` (and no
   `type`): the buyer must accept Pivota's terms on the AgenPas page first.
+  On the A2A rail, while the worker waits for the buyer to confirm the paying card (the card choice, below), it is
+  `{"kind": "card_choice", "expires_at"}` with no `url`: a step on Pivota's own AgenPas page (the gateway puts the
+  buyer's AgenPas link in it). `detail.card_choice_required = {"expires_at"}` says the same.
 - `order_reference`: present on `completed`; the merchant order reference from the rail.
+- On an unresolved A2A or Reap hold, the response and its `detail` both carry
+  `"reconciliation_required": true` and `"retry_allowed": false`. The purchase keeps its
+  current state and id. There is no buyer action. Poll this purchase using
+  `poll_after_seconds`. Do not start another purchase, switch payment method, or send
+  the buyer to another checkout. A hold neither proves nor rules out a charge.
+  Absence of these flags never authorizes a new attempt.
+- A hold does not emit a new event type. An earlier `purchase.action_required` event
+  can arrive after a hold or a state change. Its action is removed before delivery,
+  retry or display when the purchase is held, has moved, or cannot be verified,
+  including when the page expired, was withdrawn or was replaced in the same state.
+  In these cases `retry_allowed` is false. Only a confirmed hold sets
+  `reconciliation_required`. Treat the event as history and fetch current status
+  by purchase id before acting. A buyer page opened before a hold can no longer
+  record a consent, submit a shipping address or select a card while held.
 - `detail`: exactly what `GET /agent/v2/commerce/reap/purchases/{rp_id}` returns.
 - 503 `state_unmapped`: the rail reported a state this service has no unified word for. Do not
   infer anything; retry later.
@@ -100,20 +117,66 @@ does not exist. Turning it on needs a restart.
   the page then says "not available right now", and the hosted page stays withheld. The versions and URLs
   appear only when configured; `offer` only while available and not yet satisfied. The read writes nothing:
   the offer is stateless (an HMAC, below).
+- With `AGENPAS_PRODUCT_IMAGE_ENABLED` on (default off, read per request), either rail's body carries
+  `"product_image_url": "https://..."` only when the catalog has an image that is surely of the variant
+  bought (`services/payment_orchestration/purchase_product_image`). The bought sku is the Reap row's
+  `variant_key`, or every sku naming the Shopify variant of a cart link (Reap `shopify:<n>`, the A2A
+  `checkout_url` line), never the `::canonical` placeholder, and only live (unsuppressed) rows. Their images
+  must agree. The sku's own image shows when it differs from the product's (the Shopify sync copies the hero
+  onto every sku). The product's image shows only for a one-variant product (counted over every sku row,
+  withdrawn ones too) whose purchase names no variant of its own (no variant title, or "Default Title").
+  The URL is a clean public https URL whose authority is exactly a host name, optionally `:443`
+  (`clean_product_image_url`); the AgenPas gateway fetches it server-side, and
+  the buyer's browser never loads a store's host. No field otherwise or when the read fails (the body is
+  still served). Never in the public route or the webhooks. Off: no field.
 - With `AGENPAS_PAYMENT_CARD_ENABLED` on (default off, read per request), a Reap-rail body whose checkout
   is bound to a card (`awaiting_buyer_authorization`, `placing`, `completed`, a row dispatched under the
   checkout journal) carries `"payment_card": {"network": "VISA", "last4": "4242"}`: the enrollment's own
-  two display attributes, the card the checkout was created with. `network` is the partner's word or
-  `null`; there is no field without exactly four digits, before the checkout exists, on the A2A rail, or
-  when the card read fails (the body is still served). Never in the public route or the webhooks. Off: no
-  field.
-- Either rail's body carries `"agent_display_name": "<name>"` only when Pivota has reviewed a name for the
-  purchase's agent (`agents.buyer_display_name`, migration 297, set by hand as a gated one-off; NULL for
-  every agent until then). Never `agents.agent_name`, which the agent's developer typed. No field when no
-  name is reviewed, the stored one fails the shape check (`db/agents.clean_buyer_display_name`: 1-64
-  characters, NFC, no control or format characters, at least one letter or digit) or the read fails (the
-  body is still served). No dial: a NULL column is the off position. Never in the public route or the
-  webhooks.
+  two display attributes, the card the checkout was created with. An A2A-rail body carries the same field
+  once the token is minted on the card (`awaiting_buyer_authorization`, `placing`, `completed`): the network
+  and last four from the rail's own card list, recorded for that card as the token is minted (migration 298),
+  shown only while the row still names that card; never the checkout answer's `cardLast4`, which is the
+  token's. The worker records it whether or not the dial is on (the dial gates only the read), and the
+  columns are not cleared by a terminal state or the contact purge (display attributes, not cardholder data).
+  The worker trusts the rail to mint the token on the card it named: if the rail's own approval page ever let
+  the buyer switch cards, the page would still name the earlier one. `network` is the partner's word or `null`; there is no field without exactly four digits, before
+  the card is bound, or when the card read fails (the body is still served). Never in the public route or
+  the webhooks. Off: no field.
+- With `AGENPAS_CARD_PICKER_ENABLED` and `AGENPAS_CONSENT_GATE` both on (each default off, read per request), an
+  A2A-rail body whose purchase waits for
+  the buyer's card (below) carries `"card_choice": {"confirmed": false, "expires_at": "...", "cards": [{"handle",
+  "network", "last4", "added_at", "selected"}]}`: the buyer's ACTIVE cards as the worker last read them from the
+  rail, newest first, `selected` on the card the purchase will pay with unless the buyer picks another. `handle`
+  names a card for this purchase only (an HMAC of the purchase and the rail's card id under
+  `AGENPAS_INTERNAL_READ_KEY`; never the card id itself, and not reversible without the key; a rotated key changes
+  every handle, and a page then re-reads).
+  No field otherwise (another rail, not waiting, past the token or the deadline) or when the read fails (the body
+  is still served). The read calls no rail. Never in the public route or the webhooks. Off: no field.
+- Either rail's body carries `"agent_display_name": "<name>"`, the name the page shows as "Requested by":
+  - a name set by hand in `agents.buyer_display_name` (migration 297, a gated one-off) when that column
+    is not NULL. It wins over the portal name, and it never falls through to it: `''` hides a portal name
+    without the developer;
+  - otherwise the name the purchase's agent registered with in the developer portal (`agents.agent_name`,
+    the agent the API key belongs to), unless it is blocked (`db/agents.portal_name_is_blocked`): it
+    contains a term of `PORTAL_NAME_BLOCKED_TERMS` (payment brands, "bank", "secure", Pivota, AgenPaz)
+    after case, spaces, punctuation and accents are dropped and Cyrillic or Greek lookalike letters and
+    digit or symbol stand-ins (0 o, 3 e, 4 a, 5 s, 7 t, $ s, @ a) are read as the Latin letter they
+    imitate, and shapes that read alike match each other (i, l, capital I and 1 are one letter; rn is
+    m, cl is d, vv is w), the terms reduced the same way; it has a letter outside the allowlist (after NFKD, a Latin letter must be ASCII a-z or
+    A-Z, so small capitals, IPA, stroke or hook letters, ø, ß and ł refuse it; any other letter must be
+    Han/CJK, Hiragana, Katakana, Hangul, Cyrillic, Greek, Arabic, Hebrew, Thai or Devanagari); it mixes
+    Latin letters with Cyrillic or Greek ones (a name wholly in one script, or Latin with another allowed
+    script, passes); or it is a placeholder ("Agent", "Unknown").
+  - a rename hides it until checked again: `PUT /agents/{agent_id}`, the one path that changes
+    `agents.agent_name`, sets `buyer_display_name = ''` in the same transaction when the name changes and
+    the column is NULL. A gated one-off sets it back to NULL (or to a name) after a check. A hand-set
+    value is left as it is.
+  Never a fallback: not the user's full name, a legacy `name` column, "Agent" or "Unknown". No field when
+  neither gives a name, the name fails the shape check (`db/agents.clean_buyer_display_name`: 1-64
+  characters, NFC, no control or format characters, at least one letter or digit; never repaired) or the
+  read fails (the body is still served). No dial: every clean portal name shows on deploy. Never in the
+  public route or the webhooks. Accepted residual risk: a generic name that names no blocked term
+  ("Fraud Prevention Team", "Apple", a bank's own name) still shows.
 
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/consents` (server to server, AgenPas)
 
@@ -171,6 +234,41 @@ human. The row holds no PII (no IP, no user agent, no email).
 
 ## The AgenPas consent gate (`AGENPAS_CONSENT_GATE`)
 
+**No contact details to the A2A rail before the card step's terms.** The rail's binding request carries the buyer's
+email. With the gate on (in the worker's process), a purchase whose buyer has no ACTIVE card moves from `opened` to
+`needs_payment_method` with NO page and sends nothing but ONE card read (the rail's own reference for the buyer; none while it
+waits, until the acceptance: a card that turns ACTIVE meanwhile is used after it): code
+`card_consent_required`, deadline 30 minutes (`a2a_rail_worker.HOSTED_PAGE_SECONDS`). The views mark the card step
+(`next_action.kind = card_binding`, `consent_required`, no URL), and an agent with webhooks gets `purchase.action_required` for it
+(the page that follows sends no second event: the agent's link is the same). The consent write, in one transaction with the
+consent, gives the wait at least 10 minutes from the acceptance and makes the row due, unless a worker holds it or it backs off;
+the worker then asks for the page. So the buyer sees at most: up to 30 minutes to accept, then, once accepted, at least 10 more
+for the page to come, then 30 minutes on the card page. An AgenPaz LINK lives 30 minutes: a buyer who takes longer needs a new
+link from the agent; the purchase goes on meanwhile. The write-ahead of that request REQUIRES, in the same statement, the `card_binding` consent for this
+purchase (`mark_binding_write_with_consent`), under any versions (a version bump does not ask again within a step) and
+whatever the row's code (an older worker writes over it; the count is then lost and ONE more request goes out). An answer nobody saw is read back and asked again, at most 3 requests
+(`card_consent_required:<n>`), then `failed` / `binding_not_started`. A request the rail definitely refused (a 4xx, an error card, no
+token) is not one of the three: it is asked again a minute later until the deadline. A request whose outcome
+no worker recorded (a crash, a killed process) is HELD for a person, never ended and never sent again: its answer may have been a
+money result. Its code says so (`...:outcome_unknown:worker_error`), a line of the kind the checkout-hold alert counts is
+logged (at least once: again if the row could not be written), and its contact is cleared
+30 minutes after the request. So is the contact of one whose answer was not seen and whose cards cannot be read: it goes on being
+read, and a read that succeeds after that ends it, `contact_purged`. The rail may then have opened a page we never saw:
+a card bound there is found by the card read and used; binding charges nothing. A lapsed wait is `expired` /
+`card_consent_expired`, or `buyer_action_expired` when the buyer had accepted. The gate off: exactly as before, the request goes out at once; rows already waiting are never sent
+silently, they lapse, THE ONES THE BUYER HAS ACCEPTED TOO (see the order below). "Add a new card" (below) asks for its page after the APPROVAL step's consent, as before.
+
+**The token, and a new card, only after the approval's terms.** With the gate on, the worker asks the rail for a token, or for
+the page of a new card from the card choice, only in a statement that also finds this purchase's `approval` consent. The card
+choice (`AGENPAS_CARD_PICKER_ENABLED`) requires that consent before it records anything, so with it on nothing changes.
+**The gate on with the picker OFF takes no A2A purchase**: each one ends `failed` / `approval_consent_missing` at its first step, before the
+buyer is asked for an address or a card and before anything is sent to the rail. One already past that step when the settings
+changed ends the same way: at once while it waits for the card step's terms, otherwise once its order is locked, with no token
+asked for (its card step had been accepted and its email had gone out with it). The rail's card and approval steps of a purchase whose
+token was asked for BEFORE the gate went on are not checked again: see the order below. A service with the A2A rail on or configured (its dial, the
+create dial, or a base URL) logs one ERROR at boot that names the pair.
+So: the picker on, on web and on the worker, before any A2A purchase can be opened (before `A2A_RAIL_CREATE_ENABLED`).
+
 Default off, read per request. Off, every body above is byte for byte what it was (golden-tested).
 
 On, for a step that needs a consent (`card_binding` while the buyer binds a card, `approval` while they
@@ -223,8 +321,12 @@ Configuration (all on the backend; none is read by the browser):
 
 **Turn on, in this order**: the gateway's consent UI and rails first (`AGENPAS_CONSENT_ENABLED`,
 `AGENPAS_RAILS`), then the backend configuration above and `AGENPAS_CONSENT_WRITE_ENABLED` (a restart),
-then `AGENPAS_CONSENT_GATE` on the **worker FIRST, then on `web`** (worker on and web off leaks nothing new;
-web on and worker off sends every card and approval URL to agents in webhooks). Check both boot lines.
+then `AGENPAS_CONSENT_GATE` on the **worker FIRST, then on `web`**, one right after the other (web on and worker off sends every
+card and approval URL to agents in webhooks). **Between the two, purchases wait with no way on**: with the worker on and
+`web` off, a purchase without a saved card waits for an acceptance that no read asks for (no `consent_required`, no link, no
+page), and it lapses after 30 minutes if `web` is not on by then. Check both boot lines. **With NO A2A purchase open and no
+orphan token, and web and the worker both on this revision**: a purchase whose token was asked for while the gate was off goes
+on to its checkout without any consent (only the token and a new card are fenced).
 **Deliveries made before the gate went on** still hold the hosted URL in their stored payload (the
 `purchase.*` event row and the agent webhook delivery row): every send re-applies the gate in the process
 that sends, at send time: the first hand-over, the retry loop, and a manual retry, and the deliveries list
@@ -241,9 +343,46 @@ AgenPas page says "not available right now". **Precondition for scripts/ops/reap
 Reap staging preflight**: the gate is off (they open the hosted page directly), or the run records the
 consent step first.
 
-**Turn off**: unset `AGENPAS_CONSENT_GATE` on **`web` first, then the worker**; bodies are today's again at
-once. The records stay
+**Rolling the worker back** to a revision without this: only with NO purchase that waits with a card request pending
+(`needs_payment_method`, no page, `pending_write` set). An older worker reads the cards of one whose code is still
+`card_consent_required:<n>` (its worker was killed before any other look), clears the request unread and lets the sweep end it: a
+money answer would be lost. One whose code ends `worker_error` it leaves alone.
+
+**Turn off**: unset `AGENPAS_CONSENT_GATE` on **`web` first, then the worker**. Bodies are today's again at once for a purchase that
+has its page. **Turning it off on EITHER service ends every purchase that waits without one, accepted or not**: with `web` off
+no read asks for the acceptance any more, and with the worker off nothing is sent for a waiting row, so each lapses at its
+deadline (30 minutes, 10 after an acceptance). Turn it off with no A2A purchase in `needs_payment_method`, or expect those to
+end. The records stay
 (insert-only: nothing updates or deletes them, no PII scrub touches them).
+
+## Buyer contact retention on the A2A rail (`A2A_RAIL_CONTACT_PURGE_DISABLED`)
+
+The buyer terms promise the email and shipping address are deleted when the purchase ends, and no later
+than 72 hours after it opens. A terminal write NULLs them; the worker's tick also purges any row older
+than 72 h. That tick only runs while `A2A_RAIL_WORKER_ENABLED` is on and the rail client is configured,
+so a second purge runs on its own clock: `jobs/a2a_rail_contact_purge.py`, scheduler id
+`a2a_rail_contact_purge`, cron at :03, :18, :33 and :48. It NULLs `buyer_email` and
+`shipping_address` on rows opened more than **71 h** ago, in any state, without moving the state, so a
+contact is gone by 71 h 15 min (72 h even with two runs missed in a row). It reads none of the rail's
+dials and makes no outside call; it logs counts only.
+
+- **On by default**, on the worker (where the scheduler registers jobs). `A2A_RAIL_CONTACT_PURGE_DISABLED`
+  (`1`, `true`, `on`, `yes`, read per run) is the kill switch; anything else, unset included, leaves it on.
+  Turning the rail's dials off does not stop this purge, and a rail rollback must leave it on.
+- On Postgres, two purges running at once (the tick, this job, a run-now) skip each other's locked rows
+  (`FOR UPDATE SKIP LOCKED`) instead of waiting.
+- **Fail closed.** Every enabled run that finished its purge stamps `a2a_rail_contact_purge_heartbeat`
+  (migration 299, one row) and prints `a2a_rail_contact_purge: {"batches":…,"contact_purged":…}` on the pivota
+  logger. The create route reads that heartbeat beside the worker's (278) and opens **no A2A purchase** unless
+  it is under 50 minutes old (`CONTACT_PURGE_HEARTBEAT_MAX_AGE_SECONDS`: two missed runs, a late start and the run deadline): without a choice the request goes to
+  Reap unchanged, an explicit `a2a` choice is the usual 404 `not_available_on_this_rail`, and the stale
+  heartbeat is logged by name. So the kill switch, a paused job or a stalled worker also stops new A2A purchases.
+  Purchases already open keep their 71 h deadline.
+- **Alert:** `prod: A2A contact purge went silent` (infra/gcp/monitoring/money_path_alerts.json): the summary
+  line was present in the last 24 h and absent for 50 min, the same moment the create route closes.
+- A worker with `SCHEDULER_JOB_ALLOWLIST` set must name `a2a_rail_contact_purge` too, or the job is not started
+  and **A2A creates stay closed** (staging: add it beside `a2a_rail_purchase_poll`).
+- One forced run: `POST /admin/scheduler/jobs/a2a_rail_contact_purge/run-now`.
 
 ## `POST /agent/internal/commerce/purchases/{purchase_id}/shipping-address` (server to server, AgenPas)
 
@@ -268,10 +407,11 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   Only with capture on does the worker wait for a missing contact, so only then does
   `POST /agent/v2/commerce/purchases` on the A2A rail accept a body without `buyer.email` and/or
   `buyer.shipping_address`, and only then does the view ask for it. One that is given is read by the Reap
-  rules, plus, for the US, a real state or DC in `region` and a ZIP (12345 or 12345-6789) in `postalCode`
-  (`invalid_address`). Capture off (any one of them off, e.g. this read dial on before the checkout dial):
-  both stay required and every answer is exactly as before. A request the router hands to Reap is parsed by
-  Reap's own model, which still requires both.
+  rules only: printable text and the required fields (`firstName`, `lastName`, `phone`, `addressLine1`, `city`,
+  `country`), else `invalid_address`. A region or postcode is the buyer's as written, in every market and on
+  every path: Pivota has no address rules of its own ("A2A markets" below). Capture off (any one of them off,
+  e.g. this read dial on before the checkout dial): both stay required and every answer is as before. A request
+  the router hands to Reap is parsed by Reap's own model, which still requires both.
 - **Turn capture on, in this order**: the read dial, the checkout step and the token step (each per its own
   runbook), then the consent gate and its configuration (the section above), and
   `A2A_SHIPPING_CAPTURE_ENABLED` LAST: on the **worker FIRST, then `web`** (with web on and the worker off,
@@ -306,8 +446,10 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   body is read), and 503 when the consent table cannot be read. Stored `purchase.*` payloads that still carry the form are
   re-gated when they are sent, retried or listed. A terms / privacy version bump does not re-ask.
 - **Market.** The address's country; with no address, the one market of the purchase's own currency
-  (`expected_currency`), never a default: none (or several) is 400 `shipping_market_unknown`. The A2A pilot
-  is the US, in code: any other market on the A2A rail is 400 `shipping_country_unsupported`.
+  (`expected_currency`), never a default: none (or several) is 400 `shipping_market_unknown`. A market that is
+  not switched on for the A2A rail ("A2A markets" below; the US only by default) is 400
+  `shipping_country_unsupported`, with `markets`: the codes of the markets that are on, sorted
+  (`{"error": "shipping_country_unsupported", "markets": ["US"]}`). Left out when none is on.
 - **Waiting.** The purchase stays `opened` (unified `routing`), and the worker sends NOTHING for it, not even
   a card read, until its email and address are complete. The email is listed first: the card binding needs
   it. `last_error_code` is `shipping_address_required`, and the deadline is 30 minutes from creation
@@ -317,13 +459,18 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   (`fields_missing`), never purged, the deadline not passed, capture on. Past the deadline the read offers
   nothing and the consent POST answers 409 `consent_stale`, even before the worker or the sweep ends it. There is no new state and no migration: the deadline sits in
   `buyer_action_expires_at`, with no `buyer_action_kind` / URL.
-- **The view.** `next_action: {"kind": "shipping_address", "fields_missing": [...], "expires_at": ...}`. It
+- **The view.** `next_action: {"kind": "shipping_address", "fields_missing": [...], "country": "US", "expires_at": ...}`.
+  `country` is the one country the write takes for this purchase (its currency's market), so the form offers
+  exactly it; absent when no one market has the currency. It
   has no `url` and no `prefill`; `expires_at` is absent until the worker has looked at the row. Field
   NAMES only (`email`, `firstName`, `lastName`, `phone`, `addressLine1`, `city`, `region`, `postalCode`,
-  `country`), never a stored value. The same names sit in `detail.shipping_address_required`.
+  `country`), never a stored value. `region` and `postalCode` are never listed: the store's platform asks for
+  them in its checkout if it needs them. The same names sit in `detail.shipping_address_required`.
 - **Body.** Flat JSON: `email, firstName, lastName, phone, addressLine1, addressLine2, city, region,
   postalCode, country`. A part the purchase already has may be left out (no `email` when `email` is not
-  in `fields_missing`); a part that is sent is read whole. US only. Region is one of the 50 states or DC.
+  in `fields_missing`); a part that is sent is read whole. The country must be a market switched on for the
+  rail, else `country: unsupported`; a region or postcode is read as text (printable, at most 100 / 32
+  characters), in no format of ours.
 - **Write.** A compare-and-swap. It succeeds only while the purchase waits (`opened`, a part empty, the
   deadline not passed, the contact never purged) and fills only an empty part. "Empty" is the waiting
   rule's: a stored address that lacks a required field counts as absent, so the form asks for the whole
@@ -349,6 +496,76 @@ key, the same (agent, purchase id) scoping; `X-Agenpas-Agent-User-Ref` is read a
   - 400 `agent_id_required`. 401. 503.
   - Nothing of the body is logged.
 
+## `POST /agent/internal/commerce/purchases/{purchase_id}/card-choice` (server to server, AgenPas)
+
+The buyer's card, confirmed on the AgenPas page's Approve, for an A2A-rail purchase that waits for it.
+
+**The wait** (`AGENPAS_CARD_PICKER_ENABLED`, default off, read per request on `web` and the worker, and only while
+`AGENPAS_CONSENT_GATE` is on too in the same process: the card is part of the buyer's approval step). On, the
+worker locks the order and then asks the rail for NO token until the buyer confirmed a card: a token is bound to
+the card it was asked for on, so the card is chosen before the token is asked for, or not at all. It reads the buyer's cards, keeps the ACTIVE
+ones (newest first, at most 10: id, network, last four, date added; migration 300 `card_options`), names the
+default (the card the purchase names if still ACTIVE, else the newest) and parks the purchase in `quoting` with
+`last_error_code = card_choice_required` and a deadline of 30 minutes (`a2a_rail_worker.CARD_CHOICE_SECONDS`), set
+once. It looks again every 2 minutes (`POLL_CARD_CHOICE`; a card added or removed meanwhile changes the list).
+Past the deadline the sweep ends it `expired` with `buyer_action_expired`; nothing was minted. The VIC order step
+waits the same way, after its first quote (no new quote while it waits; a fresh one goes out once confirmed). A
+purchase that waited when the dial was turned off loses the wait's deadline and park code on its next look. No ACTIVE card left: `failed` / `token_method_unavailable`. Once confirmed,
+the token goes out on the confirmed card (or the purchase fails `token_method_unavailable` if that card is gone).
+A row read without migration 300's columns (a deferred heal) is parked `card_choice_schema_incomplete` and never
+minted unconfirmed; the next tick after the heal goes on.
+The dial off: the worker mints on the card the purchase names, exactly as before, including for a purchase that
+was waiting. **Turn on** on `web` first, then the worker; **off** on the worker first, then `web` (a worker that
+waits while `web` shows no choice leaves purchases waiting until the deadline).
+
+**How the buyer gets there.** While a purchase waits (parked `card_choice_required`, nothing confirmed or asked for,
+no token, the deadline ahead, the dial and the consent gate on: `a2a_purchase_view.card_choice_waits`), the agent's
+view is `locking` with `next_action = {"kind": "card_choice", "expires_at"}` (no URL, no `type`) and
+`detail.card_choice_required = {"expires_at"}`: the step is on the AgenPas page, and the gateway puts the buyer's
+AgenPas link in that `next_action` (as for a consent-gated step), so a returning buyer with a saved card, who had no
+earlier step to open the page from, is sent there too (staging run-through 11-27: without it, nothing told the agent to
+hand the link over). The buyer is asked on the gateway's `card_choice` screen (its own `AGENPAS_CARD_PICKER_ENABLED`).
+Once confirmed (or a new card asked for) the step is gone: the token's approval page or the card page is the next
+one. **The worker's dial still must not go on before that gateway screen and the gateway's `card_choice` link are
+live**: a purchase whose buyer cannot reach the page waits out the 30 minutes and expires, unminted.
+
+Same router as the read: its dial, its key (`AGENPAS_INTERNAL_READ_KEY`) and its (agent id, purchase id) scoping,
+like the shipping-address write.
+
+- **Consent first**, before the body is read: the buyer must have accepted the approval step's terms on the AgenPas
+  page (a consent row for (a2a, rail purchase, `approval`, its epoch), the same read and rule as the views' gate).
+  None: 409 `consent_required`. A failed consent read: 503 (fail closed).
+- Body, exactly `{"handle": "<24 hex>"}`, at most 256 bytes: a handle from the read's `card_choice.cards`. Or
+  exactly `{"new_card": true}`: the buyer chose "Add a new card" (migration 301 `card_new_requested_at`, the same
+  conditions as a confirmation). The worker then leaves the wait for the rail's card page (`quoting` ->
+  `needs_payment_method`, only before any token; the transition refuses a row with one), binds THAT card (another
+  ACTIVE card never stands in for it: not after a crash past its confirmation, not with the dial turned off since),
+  takes it as the confirmed card before moving back to `quoting` (the buyer
+  chose "Add card and approve"), locks the order again and asks for the token on it. The card page has its own
+  terms (`card_binding`) and deadline; a card that fails to bind ends the purchase as before. The read's
+  `card_choice.new_card` is true once asked. A repeat is a 200 while the purchase is still waiting or binding; a saved
+  card after it (refused by the confirmation's own SQL too, not only the route's read), a new card after a saved one
+  was confirmed, or a request on an ended purchase is 409 `card_choice_closed`. No second `purchase.action_required`
+  event goes to the agent for the card page (events are deduped per purchase and rail state): the buyer is already on
+  the AgenPas page that asked. Claims of a purchase waiting for the card do not count as attempts.
+- A compare-and-swap (`db/a2a_rail_ledger.confirm_card_choice`) on exactly the cards the write read just before
+  it (a handle is fixed for its purchase, so a handle the page showed still names the same card), only while
+  the purchase waits (`quoting`, no token, no pending write, not purged, not confirmed, the deadline not passed) and
+  no worker holds it (a held purchase may be on its way to the token on the card it names).
+  It sets the card, records `card_confirmed_at`, clears the deadline and makes the purchase due at once.
+
+| Answer | When |
+|---|---|
+| 200 the unified view, with `card_choice` (`confirmed: true`) while it still waits | recorded, or the same card again (also after the worker moved on) |
+| 400 `invalid_card_choice` | not exactly that body |
+| 409 `card_choice_unavailable` | `AGENPAS_CARD_PICKER_ENABLED` or `AGENPAS_CONSENT_GATE` is off |
+| 409 `consent_required` | the buyer has not accepted the approval step's terms yet |
+| 409 `card_choice_closed` | not an A2A purchase, not waiting on a card, or another card was already confirmed |
+| 409 `card_choice_stale` | the handle is not one of the cards the purchase now offers, the list changed since the read, or the worker holds the purchase this moment: re-read and send again |
+| 404 `purchase_not_found` / 401 / 503 `temporarily_unavailable` | as for the read |
+
+A 4xx is re-wrapped by ErrorHandlerMiddleware: read `detail.error`. Calls no rail; nothing of the body is logged.
+
 ## `GET /agent/v2/commerce/purchases?limit=N`
 
 The caller's purchases, newest first, each in the shape above. `limit` is 1..100 (default 20);
@@ -359,6 +576,124 @@ rather than leaving that purchase out (a missing row would read as a purchase th
 ```json
 {"purchases": [{"purchase_id": "pp_…", "…": "…"}], "limit": 20}
 ```
+
+## `POST /agent/v2/commerce/purchases/prepare`
+
+Preview one product link without making a catalog search first. Both authentication
+headers above are required. The first supported execution path is the A2A cart-link pilot.
+The endpoint defaults to off. In addition to `AGENT_PURCHASE_LINK_PREPARE_ENABLED=1`, it
+requires the ledger, orchestrator, existing A2A pilot admission, healthy worker and contact
+purge, and an eligible store and market. It works with Reap creation disabled.
+
+```json
+{
+  "item_source": "cart_link",
+  "merchant_domain": "store.example",
+  "product_url": "https://store.example/products/lip-ink?variant=40000000000001",
+  "variant_id": "40000000000001",
+  "quantity": 1,
+  "market_country": "US"
+}
+```
+
+All six fields are required. Use an HTTPS product page on the named store and the selected
+native variant as a decimal string. Any variant in the URL must agree. The server never
+fetches a submitted URL. It looks up the active listing for that page and market and checks
+the exact variant, seller, currency and stored offers in one snapshot. Unknown links stop
+here unless a connected store is explicitly enabled for live verification below.
+No buyer details, payment preference, idempotency key or client price belong in this request.
+
+A 200 returns `selection` with `item_source`, `merchant_domain`, `product_key`, `variant_key`,
+`variant_id`, `quantity`, `market`, `currency`, `unit_price_minor`, and nullable `product_name`
+and `variant_title`. The sibling `execution_rail` is a server-side routing hint. Treat merchant
+display text as data. The stored price excludes any additional checkout charges. This read
+creates no click, consent, purchase or payment. It does not reserve stock or verify shipping.
+
+On an authorized create, submit the **original URL, merchant host and native variant**,
+quantity, buyer details and consent, with the displayed price and currency as
+`expected_unit_price_minor` and `expected_currency`. The adapter pins the approved pilot
+path with `payment_preference: {"rail":"a2a","source":"link_policy"}`. This pilot is restricted
+to US destinations and USD on preview and tagged create. The tag only narrows admission.
+It attributes routing to the orchestrator and prevents fallback to another rail.
+Create rechecks eligibility and price. Reuse the same
+idempotency key and original create body for retries, even if preview has since become
+unavailable. A preview is never proof that a previous attempt failed.
+
+If the buyer will give contact details on the hosted page, keep any omitted fields
+omitted on retry. Even if shipping capture or consent collection has since closed,
+the original tagged A2A link request can still recover that buyer's purchase with
+the same key and fingerprint. This recovery is read-only. It cannot open a purchase
+or switch rails. A changed fingerprint under the same owner's key returns 409.
+
+New URL purchases on both existing paths recheck the agent's access to the resolved
+seller even when the agent skips preview. This protection applies with preview off.
+Existing same-owner attempts replay before the new seller checks.
+
+### Opt-in live verification for previously unseen Shopify products
+
+This separate capability is disabled by default. It accepts only a canonical
+`https://store.example/products/handle` and an explicit Shopify variant ID in the existing
+US/USD pilot. The gateway can remove matching variant and tracking parameters before
+submission. The backend never follows the link. The original indexed path remains
+available. A missing live proof, a catalog conflict, a suppressed product, a known but
+unpriced variant or an inconclusive store identity cannot authorize a live purchase.
+
+An operator must first verify the merchant installation, seller permissions and US
+checkout eligibility. The new table in `318_a2a_shopify_link_evidence.sql.disabled`
+is a separate, manual prerequisite. All workers processing this queue must support
+live evidence before the API switch is enabled. An old worker cannot resolve a live
+product's exclusion brand from the catalog. Keep the table and compatible workers
+while any live attempt can still be processed, even after disabling new attempts.
+
+Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` on the web service and every A2A worker
+to the same JSON list of exact bindings, for example
+
+```json
+[{"merchant_domain":"store.example","shop_domain":"fixture.myshopify.com","store_id":"store_example","merchant_id":"merch_example"}]
+```
+
+Use the verified primary storefront domain. For this pilot only apex-style hosts without
+a leading `www.` are eligible. Each configured Shopify host, store ID and storefront must
+be unique. The matching active `merchant_stores` installation must have its own
+`storefront_access_token` in the credential blob. There is no fallback to a global
+or Admin credential. Verify the token's
+[product listing and inventory scopes](https://shopify.dev/docs/api/usage/access-scopes)
+and the pinned [Storefront API version](https://shopify.dev/docs/api/usage/versioning).
+The web service and workers need read access to the installation and egress to its pinned
+Shopify API. Use the full migration including `shop_domain` and `click_id`. A partial schema
+cannot enable new live selections. Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1`
+on the web service admit new live selections.
+
+Prepare and each fresh tagged start independently issue one bounded, read-only
+[Storefront variant query](https://shopify.dev/docs/api/storefront/2026-04/objects/ProductVariant)
+on the configured Shopify host. Both require fresh US context, the primary domain,
+exact online product URL, product and variant IDs, sellable stock for the requested
+quantity, compatible quantity rules and a positive USD price. Backorders, bundles,
+required subscriptions and volume pricing are outside this pilot. Inventory can include
+pickup-only stock. The downstream quote must still prove shipping and the final amount.
+
+The same attributed cart builder, money checks, consent and key transaction apply.
+Purchase evidence records seller, store, canonical Shopify host, click ID, vendor, product,
+variant, availability, amount, quantity and observation time in the purchase transaction.
+No catalog rows are written. The worker verifies the original observation against the
+purchase time and checks the exact cart, click, US address and seller exclusions. Before
+the quote or token, before a relay that can start checkout, and immediately before a
+checkout confirmation, the worker also obtains a fresh Storefront proof. Each query has
+a 2.25 second deadline. A new observation must be at most 15 seconds old and match the
+original item, quantity, vendor and price. The store installation must still be active.
+
+An unavailable proof before the quote, token or relay defers the send. A lost proof
+after setup invokes the existing journaled cancel in the same step, before confirmation.
+Only a confirmed cancellation ends that attempt. An uncertain cancellation remains held.
+Pending writes, existing order polls and reconciliation never trigger a fresh selection
+or resubmission. A same-owner key replay recovers its existing purchase without another
+Shopify call. Never recover an uncertain response with a new key. Disabling new starts
+leaves existing attempts eligible for verification. Removing an installation from the
+worker allowlist blocks further sends for it, so retain that binding while draining.
+
+Malformed selectors return 400. Disabled or out-of-scope requests return 404.
+Unknown or ambiguous products, insufficient evidence, unavailable merchants and excess
+amounts return 409. An unavailable selection read returns 503.
 
 ## `POST /agent/v2/commerce/purchases`
 
@@ -384,7 +719,11 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
    Reap original is answered by the Reap route, which replays it even while Reap's create is off (so
    does the loser of a same-key race to a Reap purchase); a different body is 409 `idempotency_conflict`, which
    names the key's purchase (`purchase_id`, `rail`) when it opened one, so the caller can read it.
-2. A new attempt without the shown-money pair is 400 `invalid_request`, before the router.
+   The stored fingerprint is keyed (`h2:` HMAC under `PURCHASE_REQUEST_HASH_KEY`), and it is spent
+   once the key is past 71 h and its purchase is terminal: see docs/reap_agentic_routes.md.
+2. A new attempt without the shown-money pair is 400 `invalid_request`, before the router. With no
+   `PURCHASE_REQUEST_HASH_KEY` configured, a new attempt is 503 `request_fingerprint_unavailable`
+   here, before the router and any write.
 3. The router:
    - **An explicit `payment_preference.rail` is never silently changed.** An `a2a` choice the A2A
      rail cannot take is 404 `not_available_on_this_rail` (the Reap route's wording for an
@@ -408,13 +747,27 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
      every read timing out, a request that goes to Reap can wait about 8 s longer: up to 4 s here and
      up to 4 s in Reap's own filter. A setting with an entry that is not a rail name (`reap;a2a`,
      `a2a-rail`) enforces only the names it does spell right, and logs one WARNING per value.
+     **After create**, while the setting names `a2a` in the WORKER's environment too, the token rail
+     worker reads the same two records again right before each send to the merchant (the VIC quote,
+     the token request, the relay that carries the token into the checkout). Not met: nothing is
+     sent, and the purchase ends with `merchant_not_eligible`: `refused` before the quote or the
+     token, `failed` at the relay (a token was minted). At the relay, a record that cannot be read
+     (and no definite no from the other) is not a failure: the purchase stays
+     `awaiting_authorization`, its code ends `:merchant_check_unavailable`, the worker asks again
+     on the next tick, and the approval page's deadline ends it (`expired`, `buyer_action_expired`)
+     if the record stays unreadable. A checkout answered with a
+     definite `captcha-failed` records a challenge for this rail and merchant (source `worker`)
+     before the purchase fails, which closes the merchant to the A2A agent until an operator clears
+     it on ADR-030 D11's evidence (`scripts/partner_agent_merchant_blocks.py`). The CAPTCHAs
+     purchases met before the setting named `a2a` are recorded once, by an operator, with that
+     tool's `backfill-captcha` (a gated one-off).
    - **No fallback after routing.** A request routed to the A2A rail that the A2A create then
-     refuses (pricing, the Tier B verdict, the amount cap, the buyer's details, ...) is REFUSED with
+     refuses (pricing, the Tier B verdict, the amount check, the buyer's details, ...) is REFUSED with
      that reason. It is never retried on Reap: the router decides once, before anything is written.
 4. Reap: the request is handed to the Reap route, which answers in its own shape.
 5. A2A: the Reap cart-link lane's checks (purchasability when enforced, an operator's disabled
    merchant row, the Tier B verdict, our catalog price and the shown-money check), the buyer's
-   details by the Reap rail's own rules, the rail's per-currency cap, then our click and cart link,
+   details by the Reap rail's own rules, the amount check (`amount_ok`: no spending cap, see Money), then our click and cart link,
    then the purchase and its key in one transaction (rolled back if another request wins the key).
 
 **Response** (A2A): `202 {"purchase_id": "ap_…", "rail": "a2a", "state": "<unified>", "rail_state": "opened",
@@ -423,6 +776,89 @@ plus an optional `payment_preference: {"rail": "reap" | "a2a"}`.
 **404 bodies differ on purpose**: `not_available` is this door being dark; `not_available_on_this_rail`
 is the door being on and an explicit rail choice that cannot be honoured (the Reap route's word for an
 unavailable rail). Neither names a reason, and neither opens anything.
+
+## A2A markets (`A2A_RAIL_MARKETS`)
+
+`services/payment_orchestration/a2a_markets.py` is the one table of the markets the A2A rail can take; the
+door, the address write, the router, the worker's token and ceiling steps and the checkout relay all read it.
+
+- **Switched on by config, one market at a time.** `A2A_RAIL_MARKETS` (comma-separated, read per call, on
+  web and worker alike) names the markets that are on. Unset or blank: the US only, exactly as before. A code
+  not in the table is ignored and logged as a WARNING (`USA` turns the US off: check the log after a change).
+  Set to anything, it is the whole list (`CA` alone switches the US off).
+- **Currency is the market's.** The router takes the rail only when the shown currency is the market's own
+  (`currency_market_mismatch` otherwise: a Canadian address shown in USD never takes it). The address write
+  refuses a country other than the market of the purchase's currency (`country: unsupported`), and the worker
+  refuses one before anything is minted (`shipping_market_mismatch`) and never builds the relay with one.
+- **The table:** US, CA, AU, NZ, SG, JP, KR, TW, HK. Each market's currency is the market registry's
+  (`config/market_registry.json`). The rail prices a cart link through the Reap lane's loader with its own
+  market's currency, so KR and TW are priced without joining the Reap lane's market map (which is also the
+  merchant directory's list of Reap's agentic markets: Reap is not advertised there).
+- **Addresses: no rules of ours.** Which address fields a purchase needs, and in what format, is the store
+  platform's to say (its checkout answer), and Visa validates what it is sent (VIC: a country code, a postcode
+  where the country has one). The rail requires only the fields its checkout relay sends (`firstName`,
+  `lastName`, `phone`, `addressLine1`, `city`, `country`). A region the buyer gives is sent as `state` and a
+  postcode as `zip_code`, exactly as written; with none, neither is sent.
+- **Money.** A purchase is priced, minted and checked in its market's currency, in that currency's minor units
+  (yen and won are whole units). Nothing is converted. **The caps are optional** (the owner's decision: the
+  target is no spending cap of ours; the buyer approves the maximum and the card issuer authorises it).
+  `rail_router.amount_ok` always refuses a number that cannot be a price (not a positive whole amount, or over
+  `AMOUNT_SANITY_MAX_MINOR`, 10^9 minor units) or a currency whose market is off: at create
+  (`amount_over_limit`), on a quote's all-in total (`vic_quote_over_limit`) and on the checkout ceiling
+  (`checkout_ceiling_over_rail_limit`). Each cap applies only while its env is set; unset or blank, there is
+  none:
+  - `A2A_RAIL_MAX_TOTAL_MINOR` (web and worker), per currency (`USD:3000,CAD:4000`), at the same three places. Set
+    with no entry for the currency: refused. Set but naming no usable cap ("lots"): the router drops the rail
+    (`amount_limit_unset`).
+  - `A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR` (worker), on the checkout ceiling (`checkout_ceiling_over_cap`).
+
+  Removing either value is the owner's flip (rollback: put it back). The ceiling's envs
+  (`A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS`, `A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR`, and the cap while set)
+  take `CUR:value` entries. A bare value is USD's, as before, and only as the first entry; the defaults are USD's only. A
+  thousands separator ("2,000") or any other stray entry makes the whole value unusable (logged): USD takes
+  its default, as a bad value did before, and every other currency is refused. Any other currency needs its
+  own usable entry in both allowances (and in the ceiling cap while it is set), or its purchases are refused `checkout_ceiling_unconfigured`.
+- **The final total.** The worker completes a checkout only on a total it can read in the purchase's currency
+  (`a2a_rail_worker.checkout_total_minor`). Outside USD it reads only marks that name one currency: the ISO
+  code ("CAD 25.00", "25.00 CAD") and symbols no other currency uses (CA$, C$, A$, AU$, NZ$, SG$, S$, NT$,
+  HK$, JP¥, ₩, 円, 원). A bare "$" or "¥" is not read. Any other spelling is held for a human
+  (`checkout_total_*`), never guessed.
+- **The confirm card and the setup prose.** USD purchases are read exactly as before (`checkout_amounts`). In
+  any other currency no confirm card or prose shape has been measured, so ANY amount on a card or in the prose,
+  in any currency or script, is refused before anything is submitted (`confirm_card_refused_outside_usd`,
+  `text_amount_shaped`): a currency symbol or code next to a number ("$15.00", "JPY 1500"); a number followed
+  by 円 / 원 / 元 / 幣 / 蚊 ("1,500円", "1500 円", "100港幣", "100 港元整", "330 新台幣", "100 蚊"; a spaced bare 円 / 元 /
+  蚊 with a Han character after it begins a word or place, "2 元朗", "1 蚊帳", and is not an amount); 港幣 or 新台幣 before a
+  number ("港幣 100"); a market's code in any case ("100 hkd", "NTD 330") or by yen / won / dollars ("15 Canadian dollars"); a total word, English
+  or CJK, before a number ("合計 1500", "お会計は1500です", "Order value 1500"), on a card also as a key
+  ({"合計": "1500"}). Addresses, postcodes, quantities and dates are not amounts ("1-2 円山町", "〒150-0043",
+  "Qty 2"). No positive ceiling refuses too. A card that shows no amount (the measured card) proceeds on the
+  token cap.
+
+**Before a market goes on**, in the sandbox, for that currency:
+1. One token: the cap the provider echoes equals the `amount_cents` we sent, read in that currency's minor
+   units (the yen and won cases decide between ×1 and ×100).
+2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
+   `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
+   in its checkout, and that answer is what the buyer is shown.
+3. The ceiling's two allowance entries set for its currency, and an entry in each cap that is set.
+4. The merchant's own facts for that market, as for the US: its `A2A_RAIL_MERCHANTS` entry, a fresh
+   purchasability fact and the daily cart-link (Tier B) verdict for the market.
+
+Then add the market to `A2A_RAIL_MARKETS`, on web and worker, as its own go.
+
+**Switching a market off stops NEW purchases only.** A purchase there that is still `opened` or `needs_payment_method`
+ends at the worker's next step, before any new call (`opened` -> `refused`, `needs_payment_method` -> `failed`, both
+`shipping_country_unsupported`; a pending write is resolved first, and a held row stays held), and its address form is
+no longer offered. A purchase that already holds a payment token is NOT stopped by `A2A_RAIL_MARKETS`: the token and
+checkout dials and the run condition stop it, and those dials act on every market at once.
+- **Switch order** (both services read `A2A_RAIL_MARKETS` per call: web's door opens, the worker ends): turning a market
+  ON goes to the worker first, then web; turning one OFF goes to web first, then the worker. Otherwise a purchase opened
+  in the gap is ended on its first step.
+- **An unreadable value** (naming no market, or any code outside the table: `USA`, `US;CA`, `,`, `GB`) ends nothing:
+  what was meant cannot be told. The door still refuses new purchases by it; the worker waits for a readable value.
+- **Until the worker's next step** a `needs_payment_method` purchase in a switched-off market still offers its card
+  page and the card terms; only the address form (and its write) is withdrawn at once.
 
 ## Operations
 
@@ -445,6 +881,36 @@ unavailable rail). Neither names a reason, and neither opens anything.
   `reap parent heal failed purchase=rp_… error_type=…` name each one. Fix the cause, then run the
   backfill again until it exits 0 (`missing_parents=0`).
 - Turn off: unset the dial. The table stays; nothing reads or writes it.
+
+### The Shop Pay rail's schema (`SHOP_PAY_RAIL_SCHEMA_ENABLED`, migration 316, ADR-036)
+
+Migration 316 builds the Shop Pay rail's two tables (with their guard trigger) and widens two CHECKs of the LIVE
+`agent_purchases` (rail `shop_pay`, executor `ucp_complete`). It is HAND-APPLIED ONLY:
+`db/migrations/316_shop_pay_rail_ledger.sql.disabled`, which the boot migration runner never reads, on any host (a
+plain `.sql` would be applied wherever the full startup runs, staging included). And on Postgres the boot heal builds
+none of it while `SHOP_PAY_RAIL_SCHEMA_ENABLED` is off (the default, read at startup). So a deploy never applies 316.
+Nothing reads the two tables until then: the door refuses `shop_pay` before any read, and the legacy buyer-hash lookup
+and the staging scrub skip a table that is not there. (SQLite, local and test databases only, always builds them.)
+
+**In this order**:
+1. Apply 316 by its kit, under its own go (copy pattern; the kit first reads that `ck_agent_purchases_rail` already
+   lists `'a2a'`, migration 268), with `scripts/ops/apply_parted_migration.py` (dry run first, then `--apply`). Its
+   parts: `1-tables` (new objects only), `2-parent-checks` (the parent's two CHECKs re-added NOT VALID under a 500 ms
+   lock_timeout, skipped where they already read the new lists), `3-parent-validate` (VALIDATE, which lets reads and
+   writes go on). A lock timeout rolls back that part only: rerun from it.
+2. Set `SHOP_PAY_RAIL_SCHEMA_ENABLED=true` (a restart). Every boot after finds 316 built and its heal issues no DDL
+   (`tests/test_shop_pay_rail_schema_flag_postgres.py`).
+3. Only then the rail's own dials (`SHOP_PAY_RAIL_ENABLED`, `SHOP_PAY_RAIL_CREATE_ENABLED`), each its own go.
+
+Turning the flag on BEFORE step 1 makes the next boot build 316's objects itself (guarded, under the heal
+lock_timeout): don't. Turning it off again changes nothing: the boot then runs no heal, and the tables stay.
+
+**Rollback once 316 is applied**: the oldest image that may run is the one that ships 316 (this PR). An older image's
+boot heal compares `agent_purchases`' CHECKs with 268's exact text and would narrow them back to `('reap', 'a2a')`,
+refusing every Shop Pay parent row. Taking 316 out is its down file,
+`db/migrations/down/316_shop_pay_rail_ledger_down.sql`, applied as a gated one-off under its own go by the same runner
+as 316 (`scripts/ops/run_oneoff_job.sh scripts/ops/apply_parted_migration.py <the down file>`, dry run, then
+`--apply`). It is one part in one transaction, and it refuses while any Shop Pay row exists.
 
 ### Held A2A checkouts (operator path)
 
@@ -480,7 +946,27 @@ hold written after payment was reported. A 409 on the
 confirm (the same key with another body: our own bug) is held and never looked up. Otherwise a human does:
 
 1. List them (read-only, no PII): `python -m jobs.a2a_rail_operator list-held`. Each line is one purchase:
-   its id, its hold code, whether a write is pending, whether a checkout task id is recorded.
+   its id, its state and hold code, which write is pending, whether a checkout task id is recorded. A line with `ended_by` is
+   a row NO command ends (one exception, told by its line: a held card request, `close-held-wait` below), in any state: a write a crashed step left pending (the code ends `worker_error`) or an answer that
+   reported money moving (`money_result_seen`). Nothing else below applies to it: nobody
+   edits or ends it by hand, the owner asks the provider in writing, and no worker deploy goes out meanwhile without the owner's word.
+   **That it is not in `paying` does not say that there is no order:** our confirm never went out, but a relay's setup may have
+   carried the token and the contact to the provider, which may have checked out; and a buyer who approves at the provider after the
+   crash leaves an ACTIVE token there that nobody reads. Ask the provider, whatever the state.
+   Its buyer is offered no step: the owner's read, a replayed create, the AgenPas page's read (the card choice too, which then
+   takes no card; and one parked on a money answer takes no address) and an event's body carry none. (An event stored before the crash is sent as it was stored; a page or a partner
+   window that was already open stays open.) A VIC order's row says so in `ended_by`: its step has its own holds, and one whose
+   authorization's step crashed is not listed (the worker goes on reading it).
+   **The alert fired and the purchase is NOT in the list: look at it at once.** The hold may never have been written (the line then
+   ends `unconfirmed`: the write raised, was cut, or the claim was gone) and the worker may be going on with it. In `opened`
+   or with a card request or a card read it then goes on towards a token: turn the token dial off first
+   (`A2A_RAIL_TOKEN_STEP_ENABLED`), then look. Any other step's write stays pending or is held by its own rule.
+   A step that is cut (its run's deadline, a shutdown) waits up to 3 seconds for the hold it is writing; a money answer's park whose
+   write raised is written once more by the tick, so an `unconfirmed` row may be in the list after all. A process killed
+   before the line leaves none, and no later look writes it: killed before the write, the client's own `a money-result card came
+   back` ERROR is all there is; killed between the write and the line, `list-held` shows the row.
+   A hold's write that is stuck on a dead connection keeps its pool slot until the operating system gives that connection up: the
+   runner's clean-up of a cut run reaches the run's own connection, not this one.
 2. **Check the provider's side for that purchase** (its order lookup, its dashboard, its support). Look for
    an order and for a charge on the purchase's token.
 3. Only if there is **no order and no charge**: preview, then apply. In production run it as a one-off job
@@ -559,6 +1045,43 @@ the row's pending write and code are the only record of what may have happened a
 The buyer learns the outcome from a fresh read: the agent's `get_order` in the chat (the purchase body,
 `state` `failed` with `last_error_code` `operator_confirmed_not_charged`), never from the old link.
 
+### A held card request (`close-held-wait`)
+
+A purchase waiting for the card step's terms, accepted, whose one card request left no recorded answer (its worker died, or the
+write of the answer failed) is held in `needs_payment_method` with the code `...:outcome_unknown:worker_error` and the request
+(`payment.method-add#submit`) still pending. A row whose pending write is a bound card's (`payment.method-add-required-card#bound`)
+is not this close's: a card came back, and a person decides. It stays open until a human ends it. It has no card, token, order or checkout, and the worker never reads, resends
+or ends it. After the provider confirms **in writing** that nothing was authorized, nothing was charged and no order was placed
+for that request:
+
+       python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_...        # the fence, and conversation_prefix to ask with
+       python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_... \
+           --evidence-reference <opaque handle> --evidence-file-sha256 <sha256 of the statement file> \
+           --evidence-observed-at <when it was sent, ISO with offset> \
+           --provider-reference-kind conversation_id --provider-reference <value> \
+           --attest-no-authorization --attest-no-charge --attest-no-merchant-order
+       # then, with the fence the preview printed:
+           ... --apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code <code> \
+           --expected-state-entered-at <iso> --expected-pending-write <w> --expected-pending-write-at <iso>
+
+It ends `failed` / `operator_confirmed_not_charged` (the buyer is told they weren't charged), so **without the statement there is
+no close**, however old the row. The statement must name the conversation the request went out in (it starts with
+`pvt-<purchase id>-`; our reference for the buyer is refused, since it is the same for every purchase of one agent and user),
+be sent at least an hour after the request, and be at most 7 days old. It
+is off unless `A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED` is on in the one-off's own env, needs `A2A_RAIL_BASE_URL` (the evidence
+is recorded against that provider), and never calls the provider. **The record** is a row in
+`a2a_rail_held_wait_close_audit` (migration 308, append-only), written in ONE statement with the transition: the fence, the
+operator's handle (never an email), the evidence reference, the statement file's sha256, the evidence digest, the times and
+the attestations; never the statement's text, the buyer's contact, the member id or the provider reference. The statement's
+file hash and its reference are each UNIQUE there, so **one statement closes one wait** (a second use is refused
+`evidence_already_used`, and neither row changes). A re-run after a lost answer with the same evidence and operator answers
+`already_resolved`. The evidence reference is an opaque handle for the statement: never the conversation id (`pvt-...`), the
+buyer's member id (`pvm_...`) or the provider reference (`evidence_reference_names_the_conversation_or_the_buyer`; 308 has the
+same CHECK). A record for a row that is still held (`record_without_close`: the two statements of the test arm were cut between
+them) is refused on every re-run: stop, write nothing by hand, and tell the controller. 308 has no startup heal: until its gated one-off has applied it, the apply refuses
+(`held_wait_close_audit_not_ready`). Keep the statement file. A production one-off, like the others: the gate, one at a time,
+the owner's go.
+
 ### A provider-confirmed decline (`close-declined`)
 
 **The hold.** The worker writes `checkout_payment_reached_declined` for exactly one answer: status
@@ -613,6 +1136,20 @@ approved or captured, and no order at the merchant), a human ends it as `failed`
   else on a closed purchase is refused.
 - **Never:** a retry, a setup, a confirm, a cancel, a new token, a refund claim, `completed`, an order id or a
   total, another code, state or rail, or a batch.
+
+**Being told, and how soon.**
+- **The alert:** "prod: A2A checkout held for a human" (infra/gcp/setup_monitoring.sh, log metric
+  `a2a_rail_checkout_held`). It fires on the worker's `a2a_rail_worker: checkout held for a human` line, which the
+  worker writes once, when it holds a checkout (later ticks park the row and write nothing like it). It writes the same
+  line for a write left pending by a step that crashed, in any state (the code ends `outcome_unknown:worker_error`, and the
+  buyer's page says it is being checked), and for an answer that reported money moving (`money_result_seen`). `list-held`
+  lists both, with `ended_by`: no command ends them, but a wait held on its card request (`close-held-wait`, above). The line is written after the hold; one that ends `unconfirmed`, or whose
+  purchase the list does not show, is looked at at once (step 1 of the operator path). The policy's
+  text is this runbook. Neither the metric nor the policy carries a purchase id: the id is in the log line.
+  `list-held` is the check that the alert works.
+- **The target:** the owner asks the provider for the written statement the same day the alert fires, and the close
+  runs within **one business day** of the provider's reply (and never more than 7 days after it, the evidence rule
+  above).
 
 **What a close causes.**
 - **The agent:** `get_order` shows `failed` / `operator_confirmed_declined`, and `purchase.failed` fires
@@ -711,3 +1248,18 @@ worker service** (the job runs there; the ledger flag on `web` alone does not ar
   ends the event as `handed_over` / `failed`: watch `delivery_status`, and the agent delivery log.
 - An event the sender raised on ten times is `abandoned` (kept, visible). The job can be paused and
   run on demand from the admin scheduler routes.
+
+### Alerts (prod, `infra/gcp/setup_monitoring.sh`)
+
+Log metrics on the worker's own lines; each policy's text is its runbook.
+
+| Policy | Pages on |
+|---|---|
+| `prod: purchase events job failing` | 10 lines in 10 minutes of: a failed candidate read, the consent-wait read falling back, a judgement or detect that raised, a failed A2A parent heal |
+| `prod: purchase event given up` | one `hand-over failed ... now=abandoned` (one lost push) |
+| `prod: purchase events job past its deadline` | the scheduler runner's deadline or zombie line for `agent_purchase_events` (a deploy landing mid-run does not count) |
+| `prod: A2A purchase poller failing` | one A2A step that raised, a failed sweep, orphan-token pass or heartbeat write, or the poller's deadline line |
+| `prod: A2A money-result answer` | one transport line for an answer that carried a money-result card |
+
+None of them sees a job that stopped running: the A2A poller's silence shows only as the create route's stale
+heartbeat (new A2A purchases are refused), and the events job has no "went silent" policy.

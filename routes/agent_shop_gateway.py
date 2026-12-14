@@ -90,10 +90,14 @@ from services.test_merchant_policy import (
     filter_out_test_merchants,
 )
 from services import market_registry
+from services import offers_partner_input
 from services.external_seed_stock import seed_stock, seed_variant_stock_fields
+from services.seller_admission import exclusion_check as _seller_exclusion
+from services.seller_admission.exclusion_check import offer_exclusion_clause
 from services.external_seed_search import (
     SEED_SERVING_CURRENCY_CLAUSE,
     build_seed_quarantine_anti_join as _seed_quarantine_clause,
+    seed_exclusion_clause as _seed_exclusion_clause,
     fetch_external_seed_rows,
     seed_serving_currency,
 )
@@ -114,6 +118,7 @@ from services.similarity_service import (
 from services.similarity_config import get_similarity_scoring_weights
 from routes.agent_auth import (
     _AGENT_API_KEY_RE,
+    agent_api_key_format_ok,
     AgentContext,
     _is_internal_trusted_api_key,
     get_agent_context,
@@ -147,7 +152,7 @@ from services.outbound_links_service import (
     url_domain,
 )
 from services import checkout_preflight
-from services import live_offer_verification
+from services import live_offer_verification, magento_serving_offer
 from services import offer_live_verification
 from services.handover_variant_identity import (
     HandoverVariant,
@@ -616,7 +621,7 @@ def _agent_key_has_money_gate_format(api_key: str) -> bool:
 
     The ONE rule, read by the gate below and by _proxy_agent_api before it forwards a caller's
     own key, so the proxy can never send upstream a value the gate would call malformed."""
-    return _is_internal_trusted_api_key(api_key) or bool(_AGENT_API_KEY_RE.match(api_key))
+    return _is_internal_trusted_api_key(api_key) or agent_api_key_format_ok(api_key)
 
 
 async def _money_operation_refusal_reason(
@@ -3656,10 +3661,27 @@ class OffersResolveProductRef(BaseModel):
     product_id: Optional[str] = Field(None, description="Product id or external_product_id")
     sku_id: Optional[str] = Field(None, description="SKU / variant id")
     merchant_id: Optional[str] = Field(None, description="Optional merchant scope for deterministic resolution")
+    # P5 (OFFERS_RESOLVE_PARTNER_INPUT, default off): a partner's own description of the product, read
+    # only when no product_id/sku_id is given, never resolved by text (services/offers_partner_input).
+    # Any, not str: a non-string is refused by name (`product_invalid`) instead of failing validation.
+    brand: Optional[Any] = Field(None, description="Partner's brand name (echoed back, never matched)")
+    title: Optional[Any] = Field(None, description="Partner's product name (echoed back, never matched)")
+    variant_title: Optional[Any] = Field(None, description="Partner's variant name (echoed back, never matched)")
 
 
 class OffersResolvePayload(BaseModel):
     product: OffersResolveProductRef
+    # P5 (OFFERS_RESOLVE_PARTNER_INPUT, default off): a partner names the product by barcode or product
+    # URL, read only when no product_id/sku_id is given and resolved only to an EXACT match in our own
+    # stored data (services/offers_partner_input). Any, not str: a malformed value is refused by name
+    # (`gtin_invalid`, `product_url_invalid`) instead of failing validation.
+    gtin: Optional[Any] = Field(None, description="GS1 GTIN-8/12/13/14 (exact match only)")
+    product_url: Optional[Any] = Field(
+        None, alias="productUrl", description="http(s) product page URL (exact match only; never fetched)"
+    )
+    # Set by `_normalize_offers_resolve_payload` when `product_url` and `productUrl` were BOTH sent with
+    # different values: one URL, or the request is refused (`product_url_invalid`). Never read when off.
+    product_url_conflict: bool = Field(False, description="product_url and productUrl differ (internal)")
     limit: int = Field(10, ge=1, le=30, description="Max offers to return")
     # Any, not str: a market that is not a string (123, a list) is refused by name in the handler
     # (`market_invalid`) instead of failing validation as a 500.
@@ -3822,9 +3844,14 @@ def _normalize_offers_resolve_payload(raw_payload: Dict[str, Any]) -> Dict[str, 
                 "include_live_verification_offers", "includeLiveVerificationOffers",
                 "live_verifications", "liveVerifications",
                 "live_verifications_dry_run", "liveVerificationsDryRun",
-                "market_assumed", "marketAssumed"):
+                "market_assumed", "marketAssumed",
+                # P5 partner inputs (read only under OFFERS_RESOLVE_PARTNER_INPUT=on).
+                "gtin", "product_url", "productUrl"):
         if key in payload:
             normalized[key] = payload.get(key)
+    # P5: both spellings of one URL, with different values, name no one URL.
+    if "product_url" in payload and "productUrl" in payload and payload.get("product_url") != payload.get("productUrl"):
+        normalized["product_url_conflict"] = True
     return normalized
 
 
@@ -4936,6 +4963,119 @@ async def _issue_served_clicks(
         )
 
 
+async def _handle_offers_resolve_entry(
+    payload: OffersResolvePayload,
+    request_metadata: Optional[Dict[str, Any]],
+    background_tasks: BackgroundTasks,
+    caller_api_key: Optional[str] = None,
+    caller_assertion: Optional[str] = None,
+) -> Dict[str, Any]:
+    """offers.resolve as the invoke route answers it: `_handle_offers_resolve`, and, under
+    OFFERS_RESOLVE_PARTNER_INPUT=on (read per call), a partner's other ways of naming the product (P5,
+    services/offers_partner_input).
+
+    OFF, and ON for a request that carries no partner field (gtin, product_url / productUrl,
+    product.brand / title / variant_title): exactly `_handle_offers_resolve(payload, ...)`, the same
+    arguments and the same answer, so turning the switch on changes no existing caller's answer.
+    ON, for a request that carries one:
+      - a product_id / sku_id always wins: the partner inputs are not read (not even validated), and the
+        answer gains `subject_resolution: {by: product_id, status: resolved}`;
+      - otherwise a bad market is refused first, as today; then a malformed gtin / product_url / product
+        is refused by name before anything is looked up;
+      - a gtin or product_url that names ONE stored product (or several that are one resolved group,
+        answered by its keeper, while group-siblings serving is on) is answered exactly as if its
+        product id -- and, for a GTIN on one SKU, that variant as sku_id -- had been sent, plus
+        `subject_resolution`; otherwise `ambiguous`, `unresolved` or, when the lookup failed,
+        `unavailable` (retriable): no offers, and the caller's own inputs echoed back as
+        `partner_anchor`. A `product` description is never resolved by text (always `unresolved`).
+    A named refusal never carries `subject_resolution`."""
+    async def _core(p: OffersResolvePayload) -> Dict[str, Any]:
+        return await _handle_offers_resolve(
+            p, request_metadata, background_tasks,
+            caller_api_key=caller_api_key, caller_assertion=caller_assertion,
+        )
+
+    if not offers_partner_input.partner_input_enabled():
+        return await _core(payload)
+    partner_fields = offers_partner_input.product_fields_of(payload.product)
+    if not offers_partner_input.carries_partner_input(
+        gtin=payload.gtin, product_url=payload.product_url, product=partner_fields,
+        product_url_conflict=payload.product_url_conflict,
+    ):
+        return await _core(payload)
+    if offers_partner_input.named_product(payload.product):
+        # The id wins; it is "resolved" only when it actually serves an offer.
+        answered = await _core(payload)
+        served = isinstance(answered, dict) and bool(answered.get("offers"))
+        return offers_partner_input.with_subject_resolution(
+            answered, by="product_id", status="resolved" if served else "unresolved"
+        )
+    market_refusal = _offers_resolve_market_refusal(payload.market)
+    if market_refusal is not None:
+        return market_refusal
+    try:
+        partner = offers_partner_input.read_partner_input(
+            gtin=payload.gtin,
+            product_url=payload.product_url,
+            product=partner_fields,
+            product_url_conflict=payload.product_url_conflict,
+        )
+    except offers_partner_input.PartnerInputRefused as refused:
+        return refused.response()
+    merchant_scope = _resolve_offers_merchant_scope(payload=payload, request_metadata=request_metadata)
+    from db.database import database as _database
+
+    # Test/demo merchants are never matched (the serving-side predicate; fail-soft to the static set).
+    # Read before the bounded transaction: a failed read there would abort it.
+    excluded = await get_excluded_merchant_ids(_database) if partner.by in ("gtin", "product_url") else set()
+    outcome = await offers_partner_input.resolve_subject(
+        _database, partner, merchant_scope=merchant_scope, excluded_merchants=excluded,
+        group_keeper=_partner_input_group_keeper if _group_seed_siblings_mode() == "on" else None,
+        # An unmirrored seed counts only when the seed lane would serve it in this market's currency.
+        market=_normalized_offers_resolve_market(payload.market),
+    )
+    if outcome.status == "resolved" and outcome.product_id:
+        update: Dict[str, Any] = {"product_id": outcome.product_id}
+        if outcome.sku_id:
+            update["sku_id"] = outcome.sku_id
+        resolved = payload.model_copy(update={"product": payload.product.model_copy(update=update)})
+        return offers_partner_input.with_subject_resolution(await _core(resolved), by=partner.by, status="resolved")
+    return offers_partner_input.not_resolved_response(
+        partner, outcome.status, merchant_scope=merchant_scope, why=outcome.reason,
+    )
+
+
+async def _partner_input_group_keeper(db: Any, product_keys: List[str]) -> Optional[str]:
+    """P5: the keeper listing of the ONE resolved group that EVERY one of `product_keys` (the listings a
+    partner's gtin / product_url matched) is a member of, or None.
+
+    The group is the cross-merchant matching M2 group, read by the same two statements the sibling lane
+    and the catalog arm use (`_read_resolved_members`): applied identity_resolution_proposals with a
+    valid matcher verdict, each matched listing itself joined (`is_anchor`). Never content_key equality:
+    a listing that only shares the key is not resolved. One content_key, and one keeper named by its
+    verdicts, among the resolved members; anything else is None (the answer stays ambiguous). Evidence
+    that could not be read (`proposals_unread`) is no judgement: GroupReadUnavailable (the answer is
+    `unavailable`, retriable). `db` is the partner lookup's budgeted database: its deadline is this
+    read's too."""
+    keys = sorted({str(k).strip() for k in product_keys if str(k or "").strip()})
+    if len(keys) < 2 or len(keys) > 16:
+        return None
+    deadline = getattr(db, "deadline", None) or time.perf_counter() + OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS
+    read = await _read_resolved_members(db, aliases=keys, deadline=deadline)
+    if read.get("proposals_unread"):
+        raise offers_partner_input.GroupReadUnavailable("identity_resolution_proposals unread")
+    resolved = read.get("resolved") or []
+    resolved_keys = {str(m.get("product_key") or "") for m in resolved}
+    content_keys = {str(m.get("content_key") or "") for m in resolved}
+    if not set(keys) <= resolved_keys or len(content_keys) != 1:
+        return None
+    keepers = (read.get("keepers") or {}).get(next(iter(content_keys)), set())
+    if len(keepers) != 1:
+        return None
+    keeper = next(iter(keepers))
+    return keeper if keeper in resolved_keys else None
+
+
 async def _handle_offers_resolve(
     payload: OffersResolvePayload,
     request_metadata: Optional[Dict[str, Any]],
@@ -5153,7 +5293,7 @@ async def _handle_offers_resolve(
                   AND attached_product_key IS NOT NULL
                   AND attached_product_key LIKE :attached_prefix ESCAPE '\\'
                   AND ({' OR '.join(match_clauses)})
-                  {_seed_quarantine_clause()}
+                  {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                 ORDER BY updated_at DESC, created_at DESC
                 LIMIT :limit
                 """,
@@ -5255,7 +5395,7 @@ async def _handle_offers_resolve(
                   AND (CAST(:tool AS TEXT) IS NULL OR tool = CAST(:tool AS TEXT) OR tool = '*')
                   AND {SEED_SERVING_CURRENCY_CLAUSE}
                   AND ({' OR '.join(title_clauses)})
-                  {_seed_quarantine_clause()}
+                  {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                   AND {brand_clause}
                 ORDER BY
                   CASE WHEN attached_product_key IS NULL THEN 1 ELSE 0 END ASC,
@@ -5274,10 +5414,12 @@ async def _handle_offers_resolve(
             return None
 
         rows: List[Any] = []
+        # ADR-033 P4: an excluded connected merchant's rows, dropped before the LIMIT ("" with nothing excluded).
+        _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="offers_resolve_canonical_context")
         if product_id_aliases:
             rows = await asyncio.wait_for(
                 database.fetch_all(
-                    """
+                    f"""
                     SELECT merchant_id, platform, platform_product_id, product_data
                     FROM products_cache
                     WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -5285,21 +5427,23 @@ async def _handle_offers_resolve(
                         platform_product_id = ANY(:pid_aliases)
                         OR product_data->>'id' = ANY(:pid_aliases)
                         OR product_data->>'product_id' = ANY(:pid_aliases)
-                      )
+                      ){_sx_sql}
                     ORDER BY cached_at DESC
                     LIMIT 20
                     """,
                     {
                         "pid_aliases": product_id_aliases,
+                        **_sx_binds,
                     },
                 ),
                 timeout=min(OFFERS_RESOLVE_INTERNAL_PID_QUERY_TIMEOUT_SECONDS, 0.5),
             )
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_canonical_context")
 
         if not rows and sku_id_aliases:
             rows = await asyncio.wait_for(
                 database.fetch_all(
-                    """
+                    f"""
                     SELECT merchant_id, platform, platform_product_id, product_data
                     FROM products_cache
                     WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -5318,16 +5462,18 @@ async def _handle_offers_resolve(
                           variant->>'sku',
                           variant->>'sku_id'
                         ) = ANY(:sku_aliases)
-                      )
+                      ){_sx_sql}
                     ORDER BY cached_at DESC
                     LIMIT 20
                     """,
                     {
                         "sku_aliases": sku_id_aliases,
+                        **_sx_binds,
                     },
                 ),
                 timeout=min(OFFERS_RESOLVE_INTERNAL_SKU_EXACT_QUERY_TIMEOUT_SECONDS, 0.5),
             )
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_canonical_context")
 
         first_row = _row_to_dict(rows[0]) if rows else {}
         merchant_id = str(first_row.get("merchant_id") or "").strip() or None
@@ -5453,6 +5599,12 @@ async def _handle_offers_resolve(
         seed_rows = [r for r in seed_rows if not exact_retailer_shades.is_pilot_retailer_seed(
             _row_to_dict(r), exact_retailer_cohort,
         )]
+        # ADR-033 P4: a person's exclusion, per row, before the referral gate below and before any lane cut.
+        # Covers every lane that hands rows here (attached ref, identity retry, sig map, fuzzy ref, siblings),
+        # including rows that came by a statement without the mark. The same list, untouched, with SELLER_EXCLUSION off.
+        seed_rows = await _seller_exclusion.drop_excluded_seed_rows(
+            seed_rows, surface="offers_resolve", as_dict=_row_to_dict,
+        )
         # ONE statement for every product key this batch is about to hand over, BEFORE the
         # loop. Inside the loop it would be a query per card, which is the shape the
         # `list_open_recovery_tasks` note below already had to be corrected for.
@@ -6095,6 +6247,7 @@ async def _handle_offers_resolve(
                     tool=used_tool,
                     destination_url=pdp_destination,
                     utm_template=row_dict.get("utm_template") or seed_data.get("utm_template"),
+                    seller_ctx=_seller_exclusion.seed_token_ctx({**row_dict, "seed_data": seed_data}),
                     click_id=stable_click_id,
                     ctx={
                         "seedId": seed_id,
@@ -6508,7 +6661,7 @@ async def _handle_offers_resolve(
                             FROM external_product_seeds
                             WHERE (id = ANY(:mapped_seed_ids) OR external_product_id = ANY(:mapped_external_ids))
                               AND status = 'active'
-                            {_seed_quarantine_clause()}
+                            {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                             """,
                             {
                                 # An empty Python list binds as an untyped empty array, which
@@ -6611,7 +6764,7 @@ async def _handle_offers_resolve(
                     SELECT *
                     FROM external_product_seeds
                     WHERE {" AND ".join(where_clauses)}
-                    {_seed_quarantine_clause()}
+                    {_seed_quarantine_clause()}{_seed_exclusion_clause()}
                     ORDER BY updated_at DESC, created_at DESC
                     LIMIT :limit
                     """,
@@ -6679,6 +6832,22 @@ async def _handle_offers_resolve(
 
     # 2) Internal checkout offers (primary)
     internal_offers: List[Dict[str, Any]] = []
+    magento_scopes = {}
+    magento_targets = {}
+
+    async def _mint_magento_catalog_referral(*, scope, merchant_id, destination, referral_id, product_id, variant_id):
+        # The link's market is the granted store view's. It counts as observed only when the
+        # buyer's request named that same market (never because the grant names one).
+        return await _make_external_redirect_url(
+            market=scope.market,
+            market_observed=request_market_observed(
+                observed_market_hint, listing_market=scope.market, require_same=True),
+            tool=tool_hint or "offers.resolve", destination_url=destination, utm_template=None,
+            ctx={"eventType": "outbound_opened", "source": "offers.resolve.catalog_offer", "offerId": referral_id},
+            merchant_id=merchant_id, product_id=product_id, variant_id=variant_id,
+            cart_variant_id=None, seller_ref=merchant_id, seed_kind="retailer_offer",
+            issued_clicks=_issued_clicks,
+        )
     canonical_group_id: Optional[str] = None
     canonical_member: Optional[Dict[str, Any]] = None
     internal_first_checkout = True
@@ -6699,12 +6868,14 @@ async def _handle_offers_resolve(
 
             # First try direct product id match
             rows: List[Any] = []
+            # ADR-033 P4: as in the canonical context above.
+            _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="offers_resolve_internal")
             if product_id_aliases:
                 pid_timeout_s = _next_internal_timeout(OFFERS_RESOLVE_INTERNAL_PID_QUERY_TIMEOUT_SECONDS)
                 if pid_timeout_s is not None:
                     rows = await asyncio.wait_for(
                         database.fetch_all(
-                            """
+                            f"""
                             SELECT merchant_id, platform, platform_product_id, product_data
                             FROM products_cache
                             WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -6713,17 +6884,19 @@ async def _handle_offers_resolve(
                                 platform_product_id = ANY(:pid_aliases)
                                 OR product_data->>'id' = ANY(:pid_aliases)
                                 OR product_data->>'product_id' = ANY(:pid_aliases)
-                              )
+                              ){_sx_sql}
                             ORDER BY cached_at DESC
                             LIMIT 80
                             """,
                             {
                                 "merchant_scope": merchant_scope,
                                 "pid_aliases": product_id_aliases,
+                                **_sx_binds,
                             },
                         ),
                         timeout=pid_timeout_s,
                     )
+                    rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
 
             # Exact SKU/variant lookup before LIKE fallback.
             if not rows and sku_id_aliases:
@@ -6731,7 +6904,7 @@ async def _handle_offers_resolve(
                 if sku_exact_timeout_s is not None:
                     rows = await asyncio.wait_for(
                         database.fetch_all(
-                            """
+                            f"""
                             SELECT merchant_id, platform, platform_product_id, product_data
                             FROM products_cache
                             WHERE (expires_at IS NULL OR expires_at > NOW())
@@ -6751,17 +6924,19 @@ async def _handle_offers_resolve(
                                   variant->>'sku',
                                   variant->>'sku_id'
                                 ) = ANY(:sku_aliases)
-                              )
+                              ){_sx_sql}
                             ORDER BY cached_at DESC
                             LIMIT 120
                             """,
                             {
                                 "merchant_scope": merchant_scope,
                                 "sku_aliases": sku_id_aliases,
+                                **_sx_binds,
                             },
                         ),
                         timeout=sku_exact_timeout_s,
                     )
+                    rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
 
             # Next try SKU-like match in cached JSON (bounded).
             if not rows and sku_id_aliases:
@@ -6781,14 +6956,15 @@ async def _handle_offers_resolve(
                                 FROM products_cache
                                 WHERE (expires_at IS NULL OR expires_at > NOW())
                                   AND (CAST(:merchant_scope AS TEXT) IS NULL OR merchant_id = CAST(:merchant_scope AS TEXT))
-                                  AND ({' OR '.join(sku_clauses)})
+                                  AND ({' OR '.join(sku_clauses)}){_sx_sql}
                                 ORDER BY cached_at DESC
                                 LIMIT 120
                                 """,
-                                sku_params,
+                                {**sku_params, **_sx_binds},
                             ),
                             timeout=sku_scan_timeout_s,
                         )
+                        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="offers_resolve_internal")
                 else:
                     internal_sku_scan_skipped = True
 
@@ -6867,22 +7043,24 @@ async def _handle_offers_resolve(
                             if group_cache_timeout_s is not None:
                                 group_cache_rows = await asyncio.wait_for(
                                     database.fetch_all(
-                                        """
+                                        f"""
                                         SELECT merchant_id, platform, platform_product_id, product_data
                                         FROM products_cache
                                         WHERE merchant_id = ANY(:merchant_ids)
                                           AND platform_product_id = ANY(:platform_product_ids)
-                                          AND (expires_at IS NULL OR expires_at > NOW())
+                                          AND (expires_at IS NULL OR expires_at > NOW()){_sx_sql}
                                         ORDER BY cached_at DESC
                                         LIMIT 200
                                         """,
                                         {
                                             "merchant_ids": member_mids,
                                             "platform_product_ids": member_pids,
+                                            **_sx_binds,
                                         },
                                     ),
                                     timeout=group_cache_timeout_s,
                                 )
+                                group_cache_rows = await _seller_exclusion.drop_excluded_cache_rows(group_cache_rows, surface="offers_resolve_internal_group")
                             # Merge + dedupe by (merchant_id, platform_product_id).
                             merged_rows: List[Dict[str, Any]] = []
                             seen_keys: set[str] = set()
@@ -6920,6 +7098,18 @@ async def _handle_offers_resolve(
                     continue
 
                 product_payload = dict(product_data)
+                magento_scope = None
+                if platform == "magento":
+                    metadata = product_payload.get("platform_metadata") or {}
+                    if any(field in metadata for field in ("magento_store_id", "magento_entity_id", "store_view_code")):
+                        remaining = _next_internal_timeout(OFFERS_RESOLVE_INTERNAL_TOTAL_BUDGET_SECONDS)
+                        if remaining is None:
+                            break
+                        magento_scope = await asyncio.wait_for(magento_serving_offer.serving_scope(
+                            database, merchant_id, product_payload, observed_market_hint, magento_scopes,
+                        ), timeout=remaining)
+                        if magento_scope is None:
+                            continue
                 exact_pid_match = bool(product_id_aliases and pid in product_id_aliases)
                 variants = product_payload.get("variants") if isinstance(product_payload.get("variants"), list) else []
                 exact_variant: Optional[Dict[str, Any]] = None
@@ -6954,11 +7144,23 @@ async def _handle_offers_resolve(
                         identity_payload["_identity_key"] = product_identity_key
                         internal_identity_payloads.append(identity_payload)
 
+                selection_payload = product_payload
+                if magento_scope and sku_id:
+                    # An internal SKU or variant id must identify one child.
+                    # Never price a sibling if the requested child is unavailable.
+                    matches = [v for v in variants if isinstance(v, dict) and (
+                        _variant_ref_from_payload(v) in sku_id_aliases or v.get("sku") == sku_id
+                    )]
+                    if len(matches) != 1:
+                        continue
+                    selection_payload = {**product_payload, "variants": matches}
                 chosen_bundle = (
-                    pick_first_eligible_variant_from_standard_product(product_payload)
+                    pick_first_eligible_variant_from_standard_product(selection_payload)
                     if surface_product_eligible
                     else None
                 )
+                if magento_scope and not chosen_bundle:
+                    continue
                 chosen_variant = _coerce_variant_payload_dict(chosen_bundle.get("variant") or {}) if chosen_bundle else {}
                 chosen_projection = dict(chosen_bundle.get("projection") or {}) if chosen_bundle else {}
                 chosen_variant_id = _variant_ref_from_payload(chosen_variant)
@@ -7065,6 +7267,32 @@ async def _handle_offers_resolve(
                     canonical_ref=canonical_ref,
                     canonical_group_id=canonical_group_id,
                 )
+                if magento_scope:
+                    # Catalog consent permits a merchant PDP referral. It does
+                    # not make the generic connected-merchant cart executable.
+                    destination = magento_serving_offer.referral_destination(magento_scope, product_payload)
+                    if not destination or not chosen_variant_id:
+                        continue
+                    referral_id = f"magento:{merchant_id}:{pid}:{chosen_variant_id}"
+                    redirect_url = await _mint_magento_catalog_referral(
+                        scope=magento_scope, merchant_id=merchant_id, destination=destination,
+                        referral_id=referral_id, product_id=pid, variant_id=chosen_variant_id,
+                    )
+                    referral = _catalog_offer_entry({
+                        "offer_id": referral_id, "merchant_id": merchant_id,
+                        "merchant_name": internal_summary["merchant_name"], "is_first_party": True,
+                        "destination_url": destination, "price_amount": internal_summary["price"],
+                        "currency": magento_scope.currency,
+                        "availability": "in_stock" if internal_summary["in_stock"] else "out_of_stock",
+                    }, group_mode=False, redirect_url=redirect_url)
+                    referral["source"].update(platform="magento", product_id=pid, variant_id=chosen_variant_id)
+                    target = magento_serving_offer.live_target(
+                        magento_scope, product_payload, chosen_variant, referral["source"],
+                    )
+                    if target:
+                        magento_targets[referral["offer_id"]] = target
+                    external_offers.append(referral)
+                    continue
                 internal_offers.append(internal_summary)
                 resolved_target = {
                     "merchant_id": str(merchant_id),
@@ -7232,15 +7460,26 @@ async def _handle_offers_resolve(
     # request's own reads already named, so the shadow's resolved-group gate costs no query.
     _group_flag = _group_seed_siblings_mode()
     _shadow_cks: set = set()
+    # The group's resolution as read here, for the catalog arm's resolved-only mode to reuse (same
+    # aliases: this lane runs only without a merchant scope, the one case the arm adds a listing key).
+    # Read FIRST and kept even when the seed read after it fails; when the resolution read itself
+    # failed, `_group_read_failed` tells the arm not to spend a second budget reading it again.
+    _group_read: Optional[Dict[str, Any]] = None
+    _group_read_failed = False
     if _group_flag == "on" and not merchant_scope:
         sibling_started = time.perf_counter()
         sibling_deadline = sibling_started + OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS
+        _group_aliases = [a for a in (product_id_aliases + sku_id_aliases) if a]
         try:
+            _group_read_failed = True
+            _group_read = await _read_resolved_members(database, aliases=_group_aliases, deadline=sibling_deadline)
+            _group_read_failed = False
             group = await _fetch_resolved_group(
                 database,
-                aliases=[a for a in (product_id_aliases + sku_id_aliases) if a],
+                aliases=_group_aliases,
                 market_hint=market_hint,
                 deadline=sibling_deadline,
+                resolution=_group_read,
             )
             _group_mode = len(group["resolved"]) >= 2
             if _group_mode:
@@ -7340,6 +7579,7 @@ async def _handle_offers_resolve(
     # not a duplicate. So the key is the DESTINATION HOST, not the product: same host means we
     # would send the buyer to the same place twice.
     catalog_started = time.perf_counter()
+    _arm_shadow_snap: Optional[Dict[str, Any]] = None
     try:
         ident_aliases = [a for a in (product_id_aliases + sku_id_aliases) if a]
         # THE LISTING A MERCHANT-SCOPED CALL NAMES. Search hands out `canonical_product_ref` as
@@ -7365,6 +7605,39 @@ async def _handle_offers_resolve(
         if _group_mode:
             # The offer's SKU, so a verdict's (offer_id, sku_key) pair can be checked whole.
             _price_select += "\n                           o.sku_key AS sku_key,"
+        # RESOLVED SIBLINGS ONLY (OFFERS_CATALOG_ARM_RESOLVED_ONLY, ADR-032 M11 item 1): the listings
+        # the call named plus the RESOLVED members of their content_key. `on` reads the resolution
+        # here (inherent: the statement binds it); an unread one is an empty set = fail closed to the
+        # named listings. `shadow` reads NOTHING on the request path: the statement is the off one,
+        # and the count runs after the response (`_schedule_catalog_arm_shadow`, at the return).
+        _arm_mode = _catalog_arm_resolved_only_mode()
+        _arm_resolved: Optional[set] = None
+        _arm_note: Dict[str, Any] = {}
+        _arm_active = _arm_mode != "off" and bool(ident_aliases) and not cohort_a_exact_referrals
+        if _arm_active:
+            _arm_note["resolved_only"] = _arm_mode
+        if _arm_active and _arm_mode == "on":
+            try:
+                read = _group_read
+                if read is None:
+                    if _group_read_failed:
+                        # The group lane's read of this same resolution failed: no second budget.
+                        raise RuntimeError("group lane resolution read failed")
+                    read = await _read_resolved_members(
+                        database, aliases=ident_aliases,
+                        deadline=time.perf_counter() + OFFERS_CATALOG_ARM_RESOLUTION_BUDGET_SECONDS,
+                    )
+                _arm_resolved = {str(m.get("product_key")) for m in read["resolved"]}
+                _arm_note["resolved"] = len(_arm_resolved)
+                if read.get("proposals_unread"):
+                    _arm_note["resolution"] = "proposals_unread"
+                if _group_flag == "shadow":
+                    _shadow_cks.update(str(m.get("content_key") or "") for m in read["members"])
+            except Exception as e:  # noqa: BLE001 -- unread resolution: the named listings only
+                logger.info("offers.resolve.catalog_offers.resolution_unread", extra={"error": type(e).__name__})
+                _arm_resolved = set()
+                _arm_note["resolution"] = "unread"
+        _arm_resolved_only = _arm_resolved is not None  # only `on` reads a resolution here
         if cohort_a_exact_referrals:
             # The product-grain statement can rank another shade before the caller's limit.
             catalog_rows = await exact_retailer_shades.read_offers(
@@ -7378,17 +7651,27 @@ async def _handle_offers_resolve(
                 database.fetch_all(
                     # The statement text is built by `_catalog_offers_statement`, which the group
                     # shadow (`_group_shadow_answer`) sends too: one statement, never two copies.
-                    _catalog_offers_statement(_price_select, _price_order),
+                    _catalog_offers_statement(_price_select, _price_order, resolved_only=_arm_resolved_only),
                     {"aliases": ident_aliases, "limit": max(limit, 1),
                      "market": market_hint,
                      "buyer_currency": _declared_buyer_currency(market_hint),
                      "unavailable": _catalog_unavailable_spellings(),
+                     # An empty list matches nothing (Postgres takes `= ANY` of an empty text[] bind).
+                     **({"resolved_keys": sorted(_arm_resolved)} if _arm_resolved_only else {}),
                      **_price_params},
                 ),
                 timeout=min(OFFERS_RESOLVE_SEED_QUERY_TIMEOUT_SECONDS, 1.0),
             )
             if _group_flag == "shadow":
                 _shadow_cks.update(str(_row_to_dict(row).get("content_key") or "") for row in catalog_rows or [])
+            # SHADOW: what the off statement read, for the count after the response. The statement's
+            # rows only: the exact-shade rows merged below serve whatever the flag says.
+            if _arm_active and _arm_mode == "shadow" and catalog_rows:
+                _arm_shadow_snap = {
+                    "product_id": product_id, "sku_id": sku_id, "market": market_hint,
+                    "aliases": list(ident_aliases),
+                    "row_keys": [str(_row_to_dict(row).get("product_key") or "") for row in catalog_rows],
+                }
         if exact_retailer_cohort is not None and not cohort_a_exact_referrals:
             try:
                 exact_rows = await exact_retailer_shades.read_offers(
@@ -7510,9 +7793,10 @@ async def _handle_offers_resolve(
             # `row_count` is what the QUERY found; `emitted` is what this arm actually
             # appended. Reporting only the former let a fully-truncated arm read as
             # "ok, row_count=1" while the buyer saw nothing from it.
-            extra={k: v for k, v in
-                   (("unattributed", unattributed), ("deduped", deduped),
-                    ("emitted", len(catalog_rows or []) - deduped)) if v} or None,
+            extra={**{k: v for k, v in
+                      (("unattributed", unattributed), ("deduped", deduped),
+                       ("emitted", len(catalog_rows or []) - deduped)) if v},
+                   **_arm_note} or None,
         )
     except Exception as e:
         logger.info("offers.resolve.catalog_offers.failed", extra={"error": str(e)})
@@ -7583,7 +7867,9 @@ async def _handle_offers_resolve(
     # wrong-spec problem into a 100% no-answer problem, which is strictly worse.
     if live_offer_verification.is_enabled() and offers:
         try:
-            verdicts = await live_offer_verification.verify_offers(offers)
+            verdicts = await live_offer_verification.verify_offers(
+                offers, **({"magento_targets": magento_targets} if magento_targets else {})
+            )
             offers = live_offer_verification.apply_verdicts(offers, verdicts)
         except Exception as exc:  # noqa: BLE001
             logger.warning("live offer verification failed; serving unverified: %s", exc)
@@ -7912,6 +8198,10 @@ async def _handle_offers_resolve(
             external=external_offers,
             considered_seed_ids=_considered_seed_ids,
         )
+    # CATALOG ARM SHADOW (OFFERS_CATALOG_ARM_RESOLVED_ONLY=shadow): the same deal -- the response is the
+    # off answer, untouched; this only schedules the count, which runs after it has been sent.
+    if _arm_shadow_snap is not None:
+        _schedule_catalog_arm_shadow(background_tasks, _arm_shadow_snap)
     return _response
 
 
@@ -10202,7 +10492,7 @@ async def _fetch_signature_attached_seed_rows(
             WHERE attached_product_key = ANY(:product_keys)
               AND status = 'active'
               AND {SEED_SERVING_CURRENCY_CLAUSE}
-            {_seed_quarantine_clause()}
+            {_seed_quarantine_clause()}{_seed_exclusion_clause()}
             ORDER BY updated_at DESC, created_at DESC, id ASC
             LIMIT :limit
             """,
@@ -10405,20 +10695,13 @@ def _seed_row_host(row: Dict[str, Any]) -> str:
     )
 
 
-async def _fetch_resolved_group(
-    db: Any,
-    *,
-    aliases: List[str],
-    market_hint: Optional[str],
-    deadline: float,
-) -> Dict[str, Any]:
-    """{members, resolved, matched_offers, matched_seeds, rows}: the caller's content_key group, its
-    RESOLVED members, the catalog offers and seeds their matcher verdicts matched, and the
-    active seeds of those members (the seed lane's three joins -- `source_ref`, `source_product_id`
-    = `external_product_id`, `attached_product_key` -- plus its status, quarantine and, as the
-    identity and fuzzy fallbacks do, the buyer market's serving currency: a caller with no market is
-    a US buyer, and a seed it never named must not set its currency)."""
-    out: Dict[str, Any] = {"members": [], "resolved": [], "rows": [], "matched_offers": set(), "matched_seeds": {}}
+async def _read_resolved_members(db: Any, *, aliases: List[str], deadline: float) -> Dict[str, Any]:
+    """{members, resolved, matched_offers, matched_seeds}: the listings on the caller's content_key(s)
+    (each with `is_anchor`: the call named it by signature or product_key) and the RESOLVED ones among
+    them (`_resolved_group_members`). The two reads the sibling lane and the catalog arm's
+    resolved-only mode share. A failed listings read raises; a failed proposals read is "no engine
+    evidence", so nothing beyond the named listings resolves."""
+    out: Dict[str, Any] = {"members": [], "resolved": [], "matched_offers": set(), "matched_seeds": {}}
     if not aliases:
         return out
     cap = min(OFFERS_RESOLVE_SEED_QUERY_TIMEOUT_SECONDS, 1.0)
@@ -10487,8 +10770,44 @@ async def _fetch_resolved_group(
     except Exception as e:  # noqa: BLE001 -- no engine evidence read is "not engine-resolved"
         logger.info("offers.resolve.group_siblings.proposals_unread", extra={"error": type(e).__name__})
         proposals = []
-    resolved, out["matched_offers"], out["matched_seeds"] = _resolved_group_members(members, proposals)
-    out["resolved"] = resolved
+        # Said, not just logged: "nothing resolved" here is no judgement, and a count built on it
+        # (the catalog arm's shadow) would read as one.
+        out["proposals_unread"] = True
+    out["resolved"], out["matched_offers"], out["matched_seeds"] = _resolved_group_members(members, proposals)
+    # The keeper listing(s) the valid verdicts of each resolved content_key name (P5's partner-input
+    # resolution answers a resolved group by its keeper: `_partner_input_group_keeper`).
+    resolved_cks = {str(m.get("content_key") or "") for m in out["resolved"]}
+    keepers: Dict[str, set] = {}
+    for p in proposals:
+        ck = str(p.get("content_key") or "")
+        keeper = str(p.get("keeper_product_key") or "").strip()
+        if ck in resolved_cks and keeper and _matcher_verdict(p) is not None:
+            keepers.setdefault(ck, set()).add(keeper)
+    out["keepers"] = keepers
+    return out
+
+
+async def _fetch_resolved_group(
+    db: Any,
+    *,
+    aliases: List[str],
+    market_hint: Optional[str],
+    deadline: float,
+    resolution: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """{members, resolved, matched_offers, matched_seeds, rows}: the caller's content_key group, its
+    RESOLVED members, the catalog offers and seeds their matcher verdicts matched, and the
+    active seeds of those members (the seed lane's three joins -- `source_ref`, `source_product_id`
+    = `external_product_id`, `attached_product_key` -- plus its status, quarantine and, as the
+    identity and fuzzy fallbacks do, the buyer market's serving currency: a caller with no market is
+    a US buyer, and a seed it never named must not set its currency)."""
+    # `resolution`: `_read_resolved_members` already run for these aliases (the handler keeps it, so a
+    # failed seed read below still leaves the catalog arm a resolution it need not read again).
+    if resolution is None:
+        resolution = await _read_resolved_members(db, aliases=aliases, deadline=deadline)
+    out: Dict[str, Any] = {**resolution, "rows": []}
+    resolved = out["resolved"]
+    cap = min(OFFERS_RESOLVE_SEED_QUERY_TIMEOUT_SECONDS, 1.0)
     serving_currency = seed_serving_currency(market_hint)
     if len(resolved) < 2 or serving_currency is None:
         return out
@@ -10506,7 +10825,7 @@ async def _fetch_resolved_group(
                     OR external_product_id = ANY(:external_ids)
                     OR attached_product_key = ANY(:product_keys))
                AND {SEED_SERVING_CURRENCY_CLAUSE}
-             {_seed_quarantine_clause()}
+             {_seed_quarantine_clause()}{_seed_exclusion_clause()}
              ORDER BY updated_at DESC, created_at DESC
              LIMIT :limit
             """,
@@ -10719,9 +11038,77 @@ async def _merchant_scoped_listing_product_key(db: Any, *, merchant_id: str, ali
     return keys[0] if len(rows or []) == 1 and len(keys) == 1 else None
 
 
-def _catalog_offers_statement(_price_select: str, _price_order: str) -> str:
+# ── offers.resolve: the catalog arm serves RESOLVED siblings only (ADR-032 M11 item 1) ──────────
+#
+# OFF by default. Read per request, so it flips without a restart. With it off the arm sends the
+# statement it always has, byte for byte: a listing id widens to EVERY listing sharing its content_key,
+# and a bare content_key reaches every listing on it. A content_key is sha(brand::title::gtin) and
+# proves nothing about size or shade (see the RESOLVED group notes above), so that widening can serve
+# another seller's 30 ml beside the 50 ml the caller named, with no identity check at all.
+#
+#   on     -- the arm serves the listing(s) the call NAMED (a signature or product_key, as the sibling
+#             lane's `is_anchor` reads them) plus only the RESOLVED members of their content_key, by the
+#             sibling lane's own rule (`_resolved_group_members`): an applied cross_merchant_same_size
+#             move with a valid matcher verdict, one size per key, and a named listing that is itself
+#             resolved. A bare content_key names no listing: its resolved members only. When the
+#             resolution cannot be read, it FAILS CLOSED to the named listings.
+#   shadow -- the answer is the OFF answer; the source entry counts the rows `on` would withhold.
+#   off    -- unset, 0 / false / no / off, and ANY other value.
+OFFERS_CATALOG_ARM_RESOLVED_ONLY_ENV = "OFFERS_CATALOG_ARM_RESOLVED_ONLY"
+# The resolution's two reads (the key's listings, then the engine's applied moves) share this budget.
+OFFERS_CATALOG_ARM_RESOLUTION_BUDGET_SECONDS = 1.0
+
+
+def _catalog_arm_resolved_only_mode() -> str:
+    """"off" | "on" | "shadow", read per request, spelled as `_group_seed_siblings_mode` reads them."""
+    raw = (os.getenv(OFFERS_CATALOG_ARM_RESOLVED_ONLY_ENV) or "").strip().lower()
+    if raw == "shadow":
+        return "shadow"
+    if raw in {"1", "true", "yes", "on"}:
+        return "on"
+    return "off"
+
+
+# The listings the arm reads offers from. WIDENED is the text the arm has always sent (flag off).
+# RESOLVED_ONLY names the call's own listings and the resolved members passed in `:resolved_keys`;
+# it matches no content_key, so neither a listing id nor a bare content_key widens by key alone.
+_CATALOG_ARM_LISTINGS_WIDENED = """
+                           SELECT d.product_key FROM catalog_products d
+                            WHERE d.pivota_signature_id = ANY(:aliases)
+                               OR d.content_key = ANY(:aliases)
+                               OR d.product_key = ANY(:aliases)
+                           -- SIBLING LISTINGS. A listing id (its product_key or signature)
+                           -- widens to every listing sharing its content_key, so asking by
+                           -- ANY seller's listing returns every seller of the product — the
+                           -- same set a `ck_` id already returns. Without this the second
+                           -- retailer is reachable only by a content_key that search, the PDP
+                           -- and this door never hand out: measured 2026-09-17 on the Pyunkang
+                           -- Yul canary, get_offers(listing) = 1 seller, get_offers(ck_) = 2.
+                           -- The anchor must itself be live: a withdrawn listing id answers
+                           -- nothing, exactly as it did before this widening.
+                           UNION
+                           SELECT s.product_key
+                             FROM catalog_products a
+                             JOIN catalog_products s ON s.content_key = a.content_key
+                            WHERE (a.pivota_signature_id = ANY(:aliases)
+                                   OR a.product_key = ANY(:aliases))
+                              AND a.content_key IS NOT NULL
+                              AND a.suppressed_at IS NULL
+                              AND a.suppression_reason IS NULL)"""
+_CATALOG_ARM_LISTINGS_RESOLVED_ONLY = """
+                           SELECT d.product_key FROM catalog_products d
+                            WHERE d.pivota_signature_id = ANY(:aliases)
+                               OR d.product_key = ANY(:aliases)
+                               OR d.product_key = ANY(:resolved_keys))"""
+
+
+def _catalog_offers_statement(_price_select: str, _price_order: str, *, resolved_only: bool = False) -> str:
     """The catalog arm's statement (see CATALOG OFFERS in `_handle_offers_resolve`), byte for byte as
-    the handler sent it inline before it moved here. `_price_select` / `_price_order` are the
+    the handler sent it inline before it moved here.
+
+    `resolved_only` (OFFERS_CATALOG_ARM_RESOLVED_ONLY=on) swaps ONLY the listing subquery for
+    `_CATALOG_ARM_LISTINGS_RESOLVED_ONLY`, which binds `:resolved_keys` too; False sends the text above
+    unchanged, so the flag-off statement and its Query Insights digest stay what they were. `_price_select` / `_price_order` are the
     `_catalog_price_freshness_sql` fragments in a merged group, empty otherwise (plus the
     `o.sku_key` column the handler appends in a group). Shared with the group shadow
     (`_group_shadow_answer`) so the shadow reads exactly the rows group mode would.
@@ -10740,6 +11127,10 @@ def _catalog_offers_statement(_price_select: str, _price_order: str) -> str:
         "o", "o.product_key", prefix="\n                       "
     )
     exact_only_listing_keys = ", ".join(f"'{key}'" for key in sorted(EXACT_ONLY_LISTING_KEYS))
+    _listings = _CATALOG_ARM_LISTINGS_RESOLVED_ONLY if resolved_only else _CATALOG_ARM_LISTINGS_WIDENED
+    # ADR-033 P4: the offer's exclusion mark, in the inner WHERE, before the window and the LIMIT ("" with
+    # SELLER_EXCLUSION off: the statement and its Query Insights digest are unchanged).
+    _offer_exclusion = offer_exclusion_clause("o", prefix="\n                       ")
     return f"""
                     SELECT ranked.* FROM (
                     SELECT twins.*,
@@ -10804,29 +11195,7 @@ def _catalog_offers_statement(_price_select: str, _price_order: str) -> str:
                       FROM catalog_products p
                       JOIN catalog_offers o ON o.product_key = p.product_key
                       LEFT JOIN catalog_merchants m ON m.merchant_id = o.merchant_id
-                     WHERE p.product_key IN (
-                           SELECT d.product_key FROM catalog_products d
-                            WHERE d.pivota_signature_id = ANY(:aliases)
-                               OR d.content_key = ANY(:aliases)
-                               OR d.product_key = ANY(:aliases)
-                           -- SIBLING LISTINGS. A listing id (its product_key or signature)
-                           -- widens to every listing sharing its content_key, so asking by
-                           -- ANY seller's listing returns every seller of the product — the
-                           -- same set a `ck_` id already returns. Without this the second
-                           -- retailer is reachable only by a content_key that search, the PDP
-                           -- and this door never hand out: measured 2026-09-17 on the Pyunkang
-                           -- Yul canary, get_offers(listing) = 1 seller, get_offers(ck_) = 2.
-                           -- The anchor must itself be live: a withdrawn listing id answers
-                           -- nothing, exactly as it did before this widening.
-                           UNION
-                           SELECT s.product_key
-                             FROM catalog_products a
-                             JOIN catalog_products s ON s.content_key = a.content_key
-                            WHERE (a.pivota_signature_id = ANY(:aliases)
-                                   OR a.product_key = ANY(:aliases))
-                              AND a.content_key IS NOT NULL
-                              AND a.suppressed_at IS NULL
-                              AND a.suppression_reason IS NULL)
+                     WHERE p.product_key IN ({_listings}
                        -- The PRODUCT's own suppression, not just the offer's. Every serving
                        -- read in services/pivot_query_service.py applies this pair, and
                        -- scripts/withdraw_catalog_rows.py takes a product down by setting
@@ -10840,7 +11209,7 @@ def _catalog_offers_statement(_price_select: str, _price_order: str) -> str:
                        AND (CAST(:market AS TEXT) IS NULL OR o.market = CAST(:market AS TEXT))
                        AND o.offer_type = 'retailer'
                        AND o.offer_mode = 'redirect'
-                       AND o.suppressed_at IS NULL
+                       AND o.suppressed_at IS NULL{_offer_exclusion}
                        AND p.product_key NOT IN ({exact_only_listing_keys})
                        -- A listing carrying any reviewed exact-shade proof serves only through the
                        -- exact reader, whatever cohort config or private manifest this runtime has.
@@ -10929,10 +11298,15 @@ async def _catalog_price_freshness_sql() -> Tuple[str, str, Dict[str, Any]]:
 def _catalog_price_freshness_fragments(present: bool) -> Tuple[str, str, Dict[str, Any]]:
     """`_catalog_price_freshness_sql`'s fragments once the column probe has answered `present`.
     Split out so the group shadow can probe on its own connection and build the same statement."""
+    from config.platform import is_sandbox
     from services.external_referral_readiness import EXTERNAL_REFERRAL_STALE_DAYS
 
     if not present:
         return "\n                           CAST(NULL AS TIMESTAMPTZ) AS price_checked_at,", "", {}
+    if is_sandbox():
+        # Every copied price is fresh in the partner sandbox (decision 4), so there is no fresh-first
+        # term: stock, then price, as for two fresh offers elsewhere. The stamp is still selected.
+        return "\n                           o.price_checked_at AS price_checked_at,", "", {}
     since = datetime.now(timezone.utc) - timedelta(days=EXTERNAL_REFERRAL_STALE_DAYS)
     return (
         "\n                           o.price_checked_at AS price_checked_at,",
@@ -10944,7 +11318,13 @@ def _catalog_price_freshness_fragments(present: bool) -> Tuple[str, str, Dict[st
 
 def _catalog_offer_price_freshness_fields(price_checked_at: Any) -> Dict[str, Any]:
     """`price_checked_at` (ISO, or None for no read on record) and, when the price is not fresh,
-    `price_stale: true` -- top-level, the one place both lanes say it (see `_mark_price_stale`)."""
+    `price_stale: true` -- top-level, the one place both lanes say it (see `_mark_price_stale`).
+
+    Under PIVOTA_ENV=sandbox every price is fresh: the copied catalog is treated as fresh (design
+    N72GzumjqaW8h7SCE96jt7 decision 4), so a copied offer can be price_comparable and best price.
+    `price_checked_at` is still reported as stored (None stays None): when the price was read is not
+    restated, only how old a price may be."""
+    from config.platform import is_sandbox
     from services.external_referral_readiness import EXTERNAL_REFERRAL_STALE_DAYS
 
     checked: Optional[datetime] = None
@@ -10957,9 +11337,9 @@ def _catalog_offer_price_freshness_fields(price_checked_at: Any) -> Dict[str, An
             checked = None
     if checked is not None:
         checked = checked.replace(tzinfo=timezone.utc) if checked.tzinfo is None else checked.astimezone(timezone.utc)
-    fresh = checked is not None and checked >= datetime.now(timezone.utc) - timedelta(
+    fresh = is_sandbox() or (checked is not None and checked >= datetime.now(timezone.utc) - timedelta(
         days=EXTERNAL_REFERRAL_STALE_DAYS
-    )
+    ))
     return {
         "price_checked_at": checked.isoformat() if checked is not None else None,
         **({} if fresh else {"price_stale": True}),
@@ -11670,6 +12050,8 @@ async def _group_shadow_answer(snap: Dict[str, Any], *, deadline: float, record:
         price_select, price_order, price_params = _catalog_price_freshness_fragments(present)
         record["price_column"] = present
         price_select += "\n                           o.sku_key AS sku_key,"
+        # The WIDENED statement whatever OFFERS_CATALOG_ARM_RESOLVED_ONLY says: this line measures group
+        # mode over the arm as it is off, so read its numbers as arm-off.
         rows = await reader.fetch_all(
             _catalog_offers_statement(price_select, price_order),
             {"aliases": snap["aliases"], "limit": max(snap["limit"], 1),
@@ -11742,6 +12124,15 @@ def _group_shadow_task_done(task: "asyncio.Task[Any]", state: Dict[str, Any]) ->
 async def _run_group_shadow(snap: Dict[str, Any]) -> None:
     """The BackgroundTasks callable. SPAWNS the shadow and returns at once -- it never awaits it, so
     the next request on this keep-alive connection is not held behind it. Never raises."""
+    _spawn_shadow(snap, task_fn=_group_shadow_task, budget_fn=_group_shadow_budget_spent,
+                  budget_seconds=OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS)
+
+
+def _spawn_shadow(snap: Dict[str, Any], *, task_fn: Any, budget_fn: Any, budget_seconds: float) -> None:
+    """Spawn one detached shadow (`task_fn(snap, state)`) under the shadows' shared limits: the
+    in-flight cap and the pool reserve (both SKIP, never wait), a FRESH Context (its own pool
+    connection), and a budget timer that calls `budget_fn(task, snap, state)`. Shared by the group
+    shadow and the catalog arm's shadow, so the two together never hold more than the cap. Never raises."""
     try:
         if len(_GROUP_SHADOW_IN_FLIGHT) >= OFFERS_RESOLVE_GROUP_SHADOW_MAX_IN_FLIGHT:
             _group_shadow_skip("cap")
@@ -11767,13 +12158,11 @@ async def _run_group_shadow(snap: Dict[str, Any]) -> None:
         state: Dict[str, Any] = {"started": time.perf_counter(), "record": {}, "done": False, "timer": None}
         # A FRESH Context: `databases` 0.7 keeps the task's connection in a ContextVar, and a task
         # created the usual way copies the caller's context -- i.e. the request's connection.
-        task = loop.create_task(_group_shadow_task(snap, state), context=contextvars.Context())
+        task = loop.create_task(task_fn(snap, state), context=contextvars.Context())
         _GROUP_SHADOW_IN_FLIGHT.add(task)
         # The done callback FIRST: whatever happens below, the task leaves the in-flight set when done.
         task.add_done_callback(lambda t: _group_shadow_task_done(t, state))
-        state["timer"] = loop.call_later(
-            OFFERS_RESOLVE_GROUP_SIBLING_BUDGET_SECONDS, _group_shadow_budget_spent, task, snap, state,
-        )
+        state["timer"] = loop.call_later(budget_seconds, budget_fn, task, snap, state)
     except Exception:  # noqa: BLE001
         pass
 
@@ -11820,6 +12209,120 @@ def _schedule_group_shadow(
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+# ── CATALOG ARM SHADOW: OFFERS_CATALOG_ARM_RESOLVED_ONLY=shadow ───────────────────────────────────
+#
+# WHAT IT ANSWERS. Before the arm serves resolved siblings only, how many catalog offers -- and on how
+# many listings -- would `on` withhold from what the off statement served? Shadow serves the OFF
+# answer, sends no extra query on the request path, and logs ONE line (`offers_catalog_arm_shadow`,
+# WARNING, `utils.logger`) per request whose off statement read any row.
+#
+# WHAT IT RUNS: the group shadow's machinery (`_spawn_shadow`): a detached task in a fresh Context
+# under the shared in-flight cap and pool reserve, every statement through `_GroupShadowReader` in ONE
+# READ ONLY transaction, bounded by OFFERS_CATALOG_ARM_SHADOW_BUDGET_SECONDS (`budget_exceeded`). Its
+# reads are exactly `on`'s inputs: the listings the call NAMES, by every alias (as the resolved-only
+# statement names them: signature or product_key, whatever their content_key), and the resolution
+# (`_read_resolved_members`). A row is withheld when its listing is neither. When the engine's moves
+# cannot be read, the line says `resolution: proposals_unread` and counts nothing.
+OFFERS_CATALOG_ARM_SHADOW_EVENT = "offers_catalog_arm_shadow"
+OFFERS_CATALOG_ARM_SHADOW_BUDGET_SECONDS = 1.0
+# The resolved-only statement's own-listing match, as one read (a handful of aliases; bounded anyway).
+_CATALOG_ARM_NAMED_LISTINGS_SQL = """
+    SELECT d.product_key FROM catalog_products d
+     WHERE d.pivota_signature_id = ANY(:aliases)
+        OR d.product_key = ANY(:aliases)
+     LIMIT 200
+"""
+
+
+def _schedule_catalog_arm_shadow(background_tasks: Optional[BackgroundTasks], snap: Dict[str, Any]) -> bool:
+    """On the request path: hand `_run_catalog_arm_shadow` the snapshot. No I/O. Never raises. True when
+    a task was scheduled. Our own eval traffic schedules none (as the group shadow)."""
+    try:
+        if background_tasks is None or is_synthetic_call():
+            return False
+        background_tasks.add_task(_run_catalog_arm_shadow, dict(snap))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _run_catalog_arm_shadow(snap: Dict[str, Any]) -> None:
+    """The BackgroundTasks callable: SPAWNS the shadow and returns at once. Never raises."""
+    _spawn_shadow(snap, task_fn=_catalog_arm_shadow_task, budget_fn=_catalog_arm_shadow_budget_spent,
+                  budget_seconds=OFFERS_CATALOG_ARM_SHADOW_BUDGET_SECONDS)
+
+
+def _catalog_arm_shadow_count(row_keys: List[str], named: set, read: Dict[str, Any]) -> Dict[str, Any]:
+    """PURE: what `on` would withhold of the rows the off statement served."""
+    resolved = {str(m.get("product_key")) for m in read.get("resolved") or []}
+    out: Dict[str, Any] = {"rows": len(row_keys), "named": len(named), "resolved": len(resolved)}
+    if read.get("proposals_unread"):
+        out["resolution"] = "proposals_unread"
+        return out
+    withheld = [pk for pk in row_keys if pk not in named and pk not in resolved]
+    out["would_withhold"] = len(withheld)
+    out["would_withhold_listings"] = len(set(withheld))
+    return out
+
+
+async def _catalog_arm_shadow_answer(snap: Dict[str, Any], *, deadline: float, record: Dict[str, Any]) -> None:
+    """The shadow's two reads and its count, filling `record`. Raises on any failure; the task turns
+    that into the line's `error`."""
+    from db.database import database
+
+    is_pg = str(getattr(database, "url", "")).lower().startswith(("postgresql://", "postgres://"))
+    reader = _GroupShadowReader(database, deadline=deadline, is_pg=is_pg)
+    record["_reader"] = reader
+    async with _group_shadow_transaction(database, is_pg):
+        named_rows = await reader.fetch_all(_CATALOG_ARM_NAMED_LISTINGS_SQL, {"aliases": snap["aliases"]})
+        read = await _read_resolved_members(reader, aliases=snap["aliases"], deadline=deadline)
+    named = {str(_row_to_dict(r).get("product_key") or "") for r in named_rows or []} - {""}
+    record.update(_catalog_arm_shadow_count(list(snap["row_keys"]), named, read))
+
+
+def _catalog_arm_shadow_emit(snap: Dict[str, Any], state: Dict[str, Any], error: Optional[str]) -> None:
+    """The ONE line of a catalog arm shadow. Never raises."""
+    record = dict(state["record"])
+    reader = record.pop("_reader", None)
+    _pivota_warning_line(OFFERS_CATALOG_ARM_SHADOW_EVENT, {
+        "product_id": snap.get("product_id"),
+        "sku_id": snap.get("sku_id"),
+        "market": snap.get("market"),
+        **record,
+        "shadow_ms": int((time.perf_counter() - state["started"]) * 1000),
+        "shadow_db_ms": int((reader.db_seconds if reader else 0.0) * 1000),
+        "shadow_statements": reader.statements if reader else 0,
+        **({"error": error} if error else {}),
+    })
+
+
+async def _catalog_arm_shadow_task(snap: Dict[str, Any], state: Dict[str, Any]) -> None:
+    """The detached shadow. Logs one line, and none once the budget timer has spoken."""
+    error: Optional[str] = None
+    try:
+        await _catalog_arm_shadow_answer(
+            snap, deadline=state["started"] + OFFERS_CATALOG_ARM_SHADOW_BUDGET_SECONDS, record=state["record"],
+        )
+    except asyncio.CancelledError:
+        state["done"] = True  # the budget timer (which has logged) or shutdown: unwind, say nothing
+        raise
+    except Exception as exc:  # noqa: BLE001 -- swallowed: the shadow never reaches the response
+        error = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if state["done"]:
+        return
+    state["done"] = True
+    _catalog_arm_shadow_emit(snap, state, error)
+
+
+def _catalog_arm_shadow_budget_spent(task: "asyncio.Task[Any]", snap: Dict[str, Any], state: Dict[str, Any]) -> None:
+    """The budget timer: log `budget_exceeded` now and cancel the task (it stays in flight until unwound)."""
+    if state["done"] or task.done():
+        return
+    state["done"] = True
+    _catalog_arm_shadow_emit(snap, state, "budget_exceeded")
+    task.cancel()
 
 
 def _host_diverse_head(offers: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
@@ -13284,6 +13787,9 @@ async def _make_external_redirect_url(
     # composes; a decision pins the cart to its market, signs its reference (never the code) into
     # the token and records the code on the issued click. No decision = the link exactly as before.
     deal_offer: Optional[DealOffer] = None,
+    # ADR-033 P4: the seller's own fields for the token ctx (exclusion_check.seed_token_ctx: registrable domain and
+    # brand), where the caller has the seed. None: the domain is read from `destination_url`, with no brand.
+    seller_ctx: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     if not destination_url.startswith(("http://", "https://")):
         return None
@@ -13370,6 +13876,12 @@ async def _make_external_redirect_url(
         enriched_ctx["seller_ref"] = seller_ref
     if seed_kind:
         enriched_ctx["seed_kind"] = seed_kind
+    # ADR-033 P4: the seller's registrable domain and brand, so `/r` can re-check a person's exclusion even when the
+    # destination is an affiliate tracking host.
+    for _sx_key, _sx_value in {
+        **_seller_exclusion.token_seller_ctx(destination_url=destination_url), **(seller_ctx or {}),
+    }.items():
+        enriched_ctx.setdefault(_sx_key, _sx_value)
 
     token = make_redirect_token(
         {
@@ -13714,12 +14226,22 @@ async def mint_external_seed_links(
     # and `default_market` is an `or "US"` placeholder; gating on either would answer a non-US
     # buyer with the US fact. No body market = every cart declined, with no database read.
     _cart_purchasability = _CartPurchasabilityGate(body.market)
+    # ADR-033 P4: an excluded seller's candidate gets no link. It is named in `excluded` (present only when
+    # non-empty, so the answer with SELLER_EXCLUSION off is what it was) so the gateway can drop the card rather
+    # than keep its raw URL, which is what an absent link means to it today.
+    # Decided per candidate, by position: two sellers' candidates may carry one seed id.
+    _excluded_flags = await _seller_exclusion.excluded_flags(
+        [_seller_exclusion.seed_row_ref(c.model_dump()) for c in body.candidates], surface="external_seed_links",
+    )
+    _excluded_seed_ids = [c.external_seed_id for c, f in zip(body.candidates, _excluded_flags) if f]
     # ONE MINT PER CANDIDATE, DELIBERATELY NO CACHE. The signed token carries per-seed context
     # (seedId, merchant/product/variant identity, shop domain), so two candidates that share
     # a destination are still two different tokens. Review of the first cut reproduced a
     # destination-keyed cache handing card B a link whose ctx named card A — and, with two
     # shop domains, a link into another merchant's cart. Fifty HMACs are cheap; that is not.
-    for candidate in body.candidates:
+    for candidate, _candidate_excluded in zip(body.candidates, _excluded_flags):
+        if _candidate_excluded:
+            continue
         # No scheme check here on purpose: `_make_external_redirect_url` refuses anything that is
         # not http(s) and answers None, which is the one path an unusable URL takes below. A
         # second check here could not be told apart from it by any test — mutated out, it
@@ -13758,6 +14280,7 @@ async def mint_external_seed_links(
             tool=tool,
             destination_url=destination_url,
             utm_template=candidate.utm_template,
+            seller_ctx=_seller_exclusion.seed_token_ctx({**row, "seed_data": seed_data}),
             ctx={
                 "seedId": candidate.external_seed_id,
                 "source": "external_seed_links",
@@ -13808,6 +14331,8 @@ async def mint_external_seed_links(
                 "tracking": attribution["tracking"],
             }
         )
+    if _excluded_seed_ids:
+        return {"links": links, "excluded": _excluded_seed_ids}
     return {"links": links}
 
 
@@ -13951,6 +14476,8 @@ async def _build_prefetched_external_seed_wrappers(
     if request_market is None:
         request_market = _request_market_for_multi(None, request_metadata)
     candidates = _normalize_prefetched_external_seed_candidates(request_metadata)
+    # ADR-033 P4: before anything is wrapped, and before a caller-supplied link passes through below.
+    candidates = await _seller_exclusion.drop_excluded_seed_rows(candidates, surface="prefetched_external_seeds")
     if not candidates:
         return []
     if cart_purchasability is None:
@@ -14025,12 +14552,16 @@ async def _build_prefetched_external_seed_wrappers(
             # them in the key (cheap — read from the already-loaded row). The provenance flag
             # is in the key too: two candidates that serve the same market can differ in it.
             # So is the purchasability tier, which rides in the ctx as well.
+            _candidate_seller_ctx = _seller_exclusion.seed_token_ctx(
+                {**candidate, "seed_data": _candidate_seed_data})
             redirect_cache_key = "||".join([
                 market, tool, destination_url, str(utm_template or ""),
                 str(redirect_identity.get("seller_ref") or ""),
                 str(redirect_identity.get("seed_kind") or ""),
                 "observed" if observed else "unobserved",
                 str(purchasability_tier or ""),
+                # ADR-033 P4: the seller's fields ride in the ctx, so they key the cache.
+                *(f"{k}={v}" for k, v in sorted(_candidate_seller_ctx.items())),
             ])
             if redirect_cache_key in redirect_cache:
                 redirect_url = redirect_cache[redirect_cache_key]
@@ -14041,6 +14572,7 @@ async def _build_prefetched_external_seed_wrappers(
                     tool=tool,
                     destination_url=destination_url,
                     utm_template=utm_template,
+                    seller_ctx=_candidate_seller_ctx,
                     ctx={
                         "seedId": candidate.get("external_seed_id"),
                         **({PURCHASABILITY_TIER_KEY: purchasability_tier} if purchasability_tier else {}),
@@ -14240,7 +14772,9 @@ async def _load_product_by_id(
     if not pid:
         return None
 
-    query = """
+    # ADR-033 P4: an excluded connected merchant's row never takes the one row ("" with nothing excluded).
+    _sx_sql, _sx_binds = await _seller_exclusion.connected_sql(surface="load_product_by_id")
+    query = f"""
     SELECT product_data
     FROM products_cache
     WHERE (CAST(:mid AS TEXT) IS NULL OR merchant_id = CAST(:mid AS TEXT))
@@ -14249,13 +14783,17 @@ async def _load_product_by_id(
         product_data->>'product_id' = :pid
         OR platform_product_id = :pid
         OR product_data->>'id' = :pid
-      )
+      ){_sx_sql}
     ORDER BY cached_at DESC
     LIMIT 1
     """
     try:
-        row = await database.fetch_one(query, {"pid": pid, "mid": mid})
+        row = await database.fetch_one(query, {"pid": pid, "mid": mid, **_sx_binds})
         if row and "product_data" in row:
+            # ADR-033 P4: an excluded connected merchant's product is not found (merchant id and brand from
+            # product_data; nothing read with SELLER_EXCLUSION off).
+            if not await _seller_exclusion.drop_excluded_cache_rows([row], surface="load_product_by_id"):
+                return None
             try:
                 return StandardProduct.model_validate(row["product_data"])
             except Exception:
@@ -14286,6 +14824,8 @@ async def _load_products_by_ids(product_ids: List[str]) -> Dict[str, StandardPro
     result: Dict[str, StandardProduct] = {}
     try:
         rows = await database.fetch_all(query, params)
+        # ADR-033 P4: the same connected-merchant filter as `_load_product_by_id`.
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="load_products_by_ids")
         for row in rows:
             try:
                 sp = StandardProduct.model_validate(row["product_data"])
@@ -15170,6 +15710,9 @@ async def _handle_find_products_multi_inner(
         pick_products: List[StandardProduct] = []
         seen_keys: set[tuple[str, str]] = set()
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_picks = await _seller_exclusion.connected_filter(surface="creator_picks")
+
         async def _fetch_product_any_merchant(product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15189,6 +15732,9 @@ async def _handle_find_products_multi_inner(
                 return None
             merchant_id, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_picks is not None and _sx_picks(merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_picks")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15274,6 +15820,9 @@ async def _handle_find_products_multi_inner(
                 qty = int(item.get("quantity") or 1)
                 popularity[(merchant_id, pid)] += max(qty, 1)
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15294,6 +15843,10 @@ async def _handle_find_products_multi_inner(
                 return None
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15352,6 +15905,9 @@ async def _handle_find_products_multi_inner(
 
         products: List[StandardProduct] = []
 
+        # ADR-033 P4: ONE connected-merchant filter for the whole list (a snapshot wait per row would not be bounded).
+        _sx_candidates = await _seller_exclusion.connected_filter(surface="creator_candidates")
+
         async def _fetch_product(merchant_id: str, product_id: str) -> Optional[StandardProduct]:
             row = await database.fetch_one(
                 """
@@ -15372,6 +15928,10 @@ async def _handle_find_products_multi_inner(
                 return None
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
+                return None
+            if _sx_candidates is not None and _sx_candidates(
+                    merchant_id, _seller_exclusion.product_brand(product_data)):
+                _seller_exclusion._count("hidden", surface="creator_candidates")  # ADR-033 P4
                 return None
             try:
                 product = StandardProduct(**product_data)
@@ -15403,6 +15963,7 @@ async def _handle_find_products_multi_inner(
             """,
             {"limit": max_candidates},
         )
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="creator_candidates")  # ADR-033 P4
         for row in rows:
             _, product_data = _products_cache_row_candidate(row)
             if product_data is None:
@@ -16077,6 +16638,7 @@ async def _handle_find_products_multi_inner(
             """,
             {"limit": cache_limit},
         )
+        rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="creator_featured")  # ADR-033 P4
         mapped: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
 
@@ -16721,6 +17283,7 @@ async def _handle_find_products_multi_inner(
                     {"limit": cache_limit},
                 )
             source = "cache_global_fallback"
+            rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="cache_global_fallback")  # ADR-033 P4
             for row in rows:
                 mid, product_data = _products_cache_row_candidate(row)
                 merchant_id = mid or None
@@ -16990,6 +17553,7 @@ async def _handle_find_products_multi_inner(
                     """,
                     params,
                 )
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="multi_recall")  # ADR-033 P4
 
                 for row in rows:
                     mid, product_data = _products_cache_row_candidate(row)
@@ -17097,6 +17661,7 @@ async def _handle_find_products_multi_inner(
                     ),
                     timeout=recall_timeout_seconds,
                 )
+                rows = await _seller_exclusion.drop_excluded_cache_rows(rows, surface="multi_recall")  # ADR-033 P4
 
                 anchor_compacts = [
                     re.sub(r"[^a-z0-9]+", "", str(t or "").lower())
@@ -19304,6 +19869,11 @@ async def _handle_get_product_detail(
         if not match:
             raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
 
+    # ADR-033 P4: whichever lane found it (the cache, the hybrid slice, the live Shopify read), an excluded
+    # connected merchant's product is not found. Nothing is read with SELLER_EXCLUSION off.
+    if not await _seller_exclusion.drop_excluded_products([match], surface="get_product_detail"):
+        raise HTTPException(status_code=404, detail="PRODUCT_NOT_FOUND")
+
     # Shopify currency correction (avoid stale USD labels from cache rows).
     if (match.platform or "").lower() == "shopify":
         shop_currency = await _resolve_shopify_currency_for_merchant(merchant_id)
@@ -20545,7 +21115,7 @@ async def invoke_shop_operation(
         payload = OffersResolvePayload(
             **_normalize_offers_resolve_payload(request.payload)
         )
-        return await _handle_offers_resolve(
+        return await _handle_offers_resolve_entry(
             payload, normalized_metadata, background_tasks,
             caller_api_key=request_api_key(http_request),
             caller_assertion=(

@@ -20,11 +20,21 @@ the answer.
                               heartbeat for it and passes False)
      item_source_unsupported  the rail takes a merchant cart link only (`item_source=cart_link`)
      offer_code_unsupported   the rail has no field for the buyer's offer code
-     merchant_not_proven      (merchant, market) is not on A2A_RAIL_MERCHANTS: a merchant is routable
-                              to this rail only after a live order there has been proven
-     currency_unsupported     the shown currency is not one the rail's token step can carry
-                              (a2a_rail.TOKEN_CURRENCIES: the rail's amount has no currency field)
-     amount_limit_unset       A2A_RAIL_MAX_TOTAL_MINOR names no cap at all: no cap, no rail
+     merchant_not_proven      ONLY WHILE THE RUN CONDITION BELOW IS OFF FOR `a2a`: (merchant, market) is not
+                              on A2A_RAIL_MERCHANTS, the hand-kept list of merchants where a live order was
+                              proven. While PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`, the list is not
+                              read: the rail takes any merchant that publishes an agentic checkout (a fresh
+                              stored UCP or ACP fact, no open challenge or block), the provider's own
+                              requirement (owner decision 2026-12-11: the provider confirmed the rail
+                              works on any store that supports UCP). Every other filter still applies,
+                              and so does the create's own Tier B verdict
+     currency_unsupported     the shown currency is not the currency of a market switched on for the
+                              rail (a2a_markets.enabled_currencies, `A2A_RAIL_MARKETS`: USD only by
+                              default; the rail's amount has no currency field)
+     currency_market_mismatch the shown currency is not the market's own (a2a_markets.currency_for): a CA
+                              purchase shown in USD never takes the rail
+     amount_limit_unset       A2A_RAIL_MAX_TOTAL_MINOR is SET but names no usable cap ("lots", "USD:0"): what
+                              was meant cannot be told, so no rail. Unset or blank is no cap, not this.
      agent_run_condition_unmet  only while PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`: the merchant
                               does not meet ADR-030 D11's run condition for this rail's checkout agent
                               (no fresh stored "publishes an agentic checkout" fact, or an open
@@ -32,8 +42,12 @@ the answer.
                               (services/payment_orchestration/agent_run_condition.py) only for a request
                               that passes every filter above, and passes the answer in
    The amount itself is checked by the route once OUR catalog has priced the item (`amount_ok`),
-   because the price is never the caller's. Caps are PER CURRENCY (`USD:10000,SGD:13500`): a minor
-   unit is not one risk bound across currencies, and a currency with no cap is refused.
+   because the price is never the caller's. THE CAP IS OPTIONAL (the owner's decision: the buyer approves the
+   amount and the card issuer authorises it, so the target is no cap of ours). `amount_ok` always refuses a
+   number that cannot be a price (not a positive whole amount, or over AMOUNT_SANITY_MAX_MINOR) or a currency
+   whose market is not on. While A2A_RAIL_MAX_TOTAL_MINOR is set, its per-currency cap still applies on top
+   (`USD:3000,SGD:4000`; a currency with no entry is refused); unset or blank, there is none. Removing the
+   value is the owner's flip.
 2. AN EXPLICIT CHOICE WINS, and is never silently changed. `payment_preference.rail` = "a2a" on a
    request the A2A rail cannot take is REFUSED with that rail's reason, not sent to Reap; "reap" goes
    to Reap, whose route applies its own gates.
@@ -45,6 +59,21 @@ the answer.
    opened on a rail it stays there: it finishes or fails visibly, and a new purchase is a new
    request. A retried request with the same idempotency key replays the ORIGINAL purchase on its
    original rail, whatever this module would answer today (the route checks the key first).
+6. THE SHOP PAY RAIL (ADR-036) IS TAKEN ON AN EXPLICIT CHOICE ONLY. It is never a candidate when no rail is
+   chosen, so the no-choice rule above is unchanged and a decision without a choice never lists it in `dropped`.
+   `payment_preference.rail` = "shop_pay" is taken when every filter passes, else REFUSED with the filter's name:
+     shop_pay_rail_disabled       the rail (SHOP_PAY_RAIL_ENABLED) or creating on it (SHOP_PAY_RAIL_CREATE_ENABLED)
+                                  is off
+     agent_not_in_pilot           the calling agent is not on SHOP_PAY_RAIL_PILOT_AGENT_IDS
+     shop_pay_worker_unavailable  the rail's worker has not ticked recently (the route's read)
+     item_source_unsupported      the rail completes a Shopify store's cart (`item_source=cart_link`) only
+     offer_code_unsupported       v1 sends no offer code
+     market_unsupported           the market is not on SHOP_PAY_RAIL_MARKETS (the US only by default)
+     currency_market_mismatch     the shown currency is not the market's own
+     merchant_not_in_pilot        SHOP_PAY_RAIL_MERCHANTS is set and does not name the store. Unset or empty is
+                                  no fence: a store qualifies when its own checkout offers Shop Pay, which the
+                                  rail reads, not this module.
+   Rule 6 changes no decision between Reap and A2A, so POLICY_VERSION is unchanged.
 
 Everything is off by default: with no configuration every request goes to Reap, exactly as before.
 """
@@ -57,7 +86,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Optional, Set, Tuple
 
-from services.payment_orchestration import a2a_rail
+from services.payment_orchestration import a2a_markets, a2a_rail, magento_acceptance
 
 logger = logging.getLogger(__name__)
 
@@ -65,12 +94,25 @@ PAYMENT_ORCHESTRATOR_ENABLED_ENV = "PAYMENT_ORCHESTRATOR_ENABLED"
 A2A_RAIL_CREATE_ENABLED_ENV = "A2A_RAIL_CREATE_ENABLED"
 A2A_RAIL_PILOT_AGENT_IDS_ENV = "A2A_RAIL_PILOT_AGENT_IDS"
 A2A_RAIL_MERCHANTS_ENV = "A2A_RAIL_MERCHANTS"
+#: OPTIONAL per-currency cap (THE RULES, 1): unset or blank is no cap of ours.
 A2A_RAIL_MAX_TOTAL_MINOR_ENV = "A2A_RAIL_MAX_TOTAL_MINOR"
 #: The rails whose checkout agent must meet ADR-030 D11's run condition: a comma-separated list of
 #: names from RAILS (`a2a`, `reap`, `reap,a2a`). Unset or empty: no rail, and nothing is read.
 PARTNER_AGENT_RUN_CONDITION_RAILS_ENV = "PARTNER_AGENT_RUN_CONDITION_RAILS"
 
-RAILS = ("reap", "a2a")
+RAILS = ("reap", "a2a", "shop_pay")
+#: The rails whose orders a PARTNER's checkout agent places (executor `rail_managed`): the ones ADR-030 D11's run
+#: condition and the per-merchant blocks are about. The Shop Pay rail has no partner
+#: agent (Pivota completes the store's checkout), so it is not one.
+PARTNER_AGENT_RAILS = ("reap", "a2a")
+
+SHOP_PAY_RAIL_ENABLED_ENV = "SHOP_PAY_RAIL_ENABLED"
+SHOP_PAY_RAIL_CREATE_ENABLED_ENV = "SHOP_PAY_RAIL_CREATE_ENABLED"
+SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV = "SHOP_PAY_RAIL_PILOT_AGENT_IDS"
+SHOP_PAY_RAIL_MARKETS_ENV = "SHOP_PAY_RAIL_MARKETS"
+SHOP_PAY_RAIL_MERCHANTS_ENV = "SHOP_PAY_RAIL_MERCHANTS"
+#: The owner's decision (ADR-036 D6): the US first.
+SHOP_PAY_DEFAULT_MARKETS = frozenset({"US"})
 #: The name of THE RULES above. It is stored with every decision (`decision_record`), so a decision made
 #: under a later rule set can be told from one made under this one. Change it when a rule changes.
 POLICY_VERSION = "env_v1"
@@ -108,7 +150,7 @@ def run_condition_rails() -> FrozenSet[str]:
     (it enforces nothing), never widened to every rail, and logged as a WARNING: a misspelt list
     (`reap;a2a`, `reap a2a`, `a2a-rail`) would otherwise leave the filter silently off."""
     names = frozenset(name.lower() for name in _csv(PARTNER_AGENT_RUN_CONDITION_RAILS_ENV))
-    rails = names & frozenset(RAILS)
+    rails = names & frozenset(PARTNER_AGENT_RAILS)
     unknown = names - rails
     if unknown:
         raw = os.getenv(PARTNER_AGENT_RUN_CONDITION_RAILS_ENV) or ""
@@ -118,7 +160,7 @@ def run_condition_rails() -> FrozenSet[str]:
                 "router: %s has %d entr%s that %s not a rail name (rails are %s, comma-separated); "
                 "enforced on: %s", PARTNER_AGENT_RUN_CONDITION_RAILS_ENV, len(unknown),
                 "y" if len(unknown) == 1 else "ies", "is" if len(unknown) == 1 else "are",
-                ",".join(RAILS), ",".join(sorted(rails)) or "no rail")
+                ",".join(PARTNER_AGENT_RAILS), ",".join(sorted(rails)) or "no rail")
     return rails
 
 
@@ -151,7 +193,16 @@ def proven_merchants() -> FrozenSet[Tuple[str, str]]:
     return frozenset(out)
 
 
+#: NOT A SPENDING LIMIT: a bound against a broken number only, far above any real price in any market's currency,
+#: in its minor units (yen and won are whole units): USD 10,000,000.00, JPY / KRW 1,000,000,000.
+AMOUNT_SANITY_MAX_MINOR = 10 ** 9
+
 _CAP_RE = re.compile(r"^([A-Z]{3}):([1-9][0-9]{0,11})$")
+
+
+def cap_set() -> bool:
+    """Whether A2A_RAIL_MAX_TOTAL_MINOR is set to anything but blank: then its caps apply (`max_total_minor`)."""
+    return bool((os.getenv(A2A_RAIL_MAX_TOTAL_MINOR_ENV) or "").strip())
 
 
 def max_total_minor() -> Dict[str, int]:
@@ -165,10 +216,17 @@ def max_total_minor() -> Dict[str, int]:
 
 
 def amount_ok(total_minor: int, currency: str) -> bool:
-    """True when `total_minor` (OUR price x quantity) is within the A2A rail's cap for `currency`.
-    No cap for that currency: False."""
-    cap = max_total_minor().get(str(currency or "").upper())
-    return cap is not None and type(total_minor) is int and 0 < total_minor <= cap
+    """True when `total_minor` is a positive whole amount in minor units, at most AMOUNT_SANITY_MAX_MINOR, in the
+    currency of a market switched on (a2a_markets.enabled_currencies), and, only while A2A_RAIL_MAX_TOTAL_MINOR is
+    set, within its cap for that currency (none for the currency: False). Unset: no spending cap of ours."""
+    code = str(currency or "").upper()
+    if not (type(total_minor) is int and 0 < total_minor <= AMOUNT_SANITY_MAX_MINOR
+            and code in a2a_markets.enabled_currencies()):
+        return False
+    if not cap_set():
+        return True
+    cap = max_total_minor().get(code)
+    return cap is not None and total_minor <= cap
 
 
 @dataclass(frozen=True)
@@ -222,25 +280,108 @@ def a2a_unavailable_reason(
         return "item_source_unsupported"
     if has_offer_code:
         return "offer_code_unsupported"
-    if (str(merchant_domain or "").lower(), str(market_country or "").upper()) not in proven_merchants():
+    # The hand-kept merchant list holds only while the merchant's own published checkout is not the gate: with
+    # the run condition on for this rail, that stored fact decides (`agent_run_condition_unmet`, below).
+    if not run_condition_enforced("a2a") and (
+            (str(merchant_domain or "").lower(), str(market_country or "").upper()) not in proven_merchants()):
         return "merchant_not_proven"
-    if str(currency or "").upper() not in a2a_rail.TOKEN_CURRENCIES:
+    if str(currency or "").upper() not in a2a_markets.enabled_currencies():
         return "currency_unsupported"
-    if not max_total_minor():
+    if a2a_markets.currency_for(market_country) != str(currency or "").upper():
+        return "currency_market_mismatch"
+    if cap_set() and not max_total_minor():
         return "amount_limit_unset"
     if agent_may_run is not True and run_condition_enforced("a2a"):
         return "agent_run_condition_unmet"
     return None
 
 
+def shop_pay_create_dials_on() -> bool:
+    """Both of the Shop Pay rail's create dials. The route reads its worker's heartbeat only when they are on."""
+    return _on(SHOP_PAY_RAIL_ENABLED_ENV) and _on(SHOP_PAY_RAIL_CREATE_ENABLED_ENV)
+
+
+def shop_pay_pilot_agents() -> FrozenSet[str]:
+    return _csv(SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV)
+
+
+def shop_pay_markets() -> FrozenSet[str]:
+    """The markets switched on for the Shop Pay rail: SHOP_PAY_RAIL_MARKETS, two-letter codes; unset or with no
+    well-formed code, the US only. A malformed entry is ignored, never widened."""
+    raw = (os.getenv(SHOP_PAY_RAIL_MARKETS_ENV) or "").strip()
+    if not raw:
+        return SHOP_PAY_DEFAULT_MARKETS
+    codes = frozenset(c.upper() for c in _csv(SHOP_PAY_RAIL_MARKETS_ENV)
+                      if len(c) == 2 and c.isascii() and c.isalpha())
+    return codes or SHOP_PAY_DEFAULT_MARKETS
+
+
+def shop_pay_merchants() -> FrozenSet[str]:
+    """The optional pilot fence: canonical store domains (`www.` removed). Empty is no fence."""
+    from services.tierb_cart_link_merchants import canonical_merchant_domain
+
+    out = set()
+    for entry in _csv(SHOP_PAY_RAIL_MERCHANTS_ENV):
+        try:
+            out.add(canonical_merchant_domain(entry))
+        except ValueError:
+            continue
+    return frozenset(out)
+
+
+def shop_pay_unavailable_reason(
+    *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
+    worker_alive: bool, has_offer_code: bool = False,
+) -> Optional[str]:
+    """None when the Shop Pay rail may take this explicitly chosen request; else the named reason (rule 6)."""
+    if not shop_pay_create_dials_on():
+        return "shop_pay_rail_disabled"
+    if str(agent_id or "") not in shop_pay_pilot_agents():
+        return "agent_not_in_pilot"
+    if worker_alive is not True:
+        return "shop_pay_worker_unavailable"
+    if item_source != "cart_link":
+        return "item_source_unsupported"
+    if has_offer_code:
+        return "offer_code_unsupported"
+    market = str(market_country or "").upper()
+    if market not in shop_pay_markets():
+        return "market_unsupported"
+    if a2a_markets.currency_for(market) != str(currency or "").upper():
+        return "currency_market_mismatch"
+    fence = shop_pay_merchants()
+    if fence and str(merchant_domain or "").lower() not in fence:
+        return "merchant_not_in_pilot"
+    return None
+
+
 def choose_rail(
     *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
     worker_alive: bool, has_offer_code: bool = False, preferred: Optional[str] = None,
-    agent_may_run: bool = True,
+    agent_may_run: bool = True, shop_pay_worker_alive: bool = False,
+    magento_refusals: Optional[Dict[str, str]] = None,
 ) -> RailChoice:
     """See the module docstring. `merchant_domain` is the canonical merchant (lower case, no `www.`),
-    `currency` the one the buyer was shown, `worker_alive` the A2A worker's heartbeat and
-    `agent_may_run` the run-condition read (both the route's reads)."""
+    `currency` the one the buyer was shown, `worker_alive` the A2A worker's heartbeat, `agent_may_run` the
+    run-condition read and `shop_pay_worker_alive` the Shop Pay worker's heartbeat (the route's reads)."""
+    if preferred == "shop_pay":
+        reason = shop_pay_unavailable_reason(
+            agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
+            item_source=item_source, currency=currency, worker_alive=shop_pay_worker_alive,
+            has_offer_code=has_offer_code)
+        if reason is not None:
+            return RailChoice(rail=None, basis="buyer_selected_rail", refusal=reason)
+        return RailChoice(rail="shop_pay", basis="buyer_selected_rail",
+                          dropped={"reap": "not_selected", "a2a": "not_selected"})
+    if item_source == magento_acceptance.ITEM_SOURCE:
+        # Neither partner can resume this Magento API cart. In particular an
+        # explicit Reap preference must never hit its legacy variant fallback.
+        # Partner rails only: rule 6 keeps the Shop Pay rail out of `dropped`.
+        dropped = {rail: (magento_refusals or {}).get(rail) or "merchant_program_acceptance_unverified"
+                   for rail in PARTNER_AGENT_RAILS}
+        basis = "buyer_selected_rail" if preferred else "orchestrator_selected_rail"
+        return RailChoice(rail=None, basis=basis, dropped=dropped,
+                          refusal=dropped.get(preferred, "magento_partner_checkout_unavailable"))
     a2a_reason = a2a_unavailable_reason(
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country, item_source=item_source,
         currency=currency, worker_alive=worker_alive, has_offer_code=has_offer_code, agent_may_run=agent_may_run)

@@ -327,3 +327,9 @@ read by `index_pipeline_state_service.serving_pricing_regions()` in every proces
   `retailer-ingest-drain`, `catalog-curated-brand-onboard`, `external-referral-refresh`). A job left on an
   older image keeps serving what its image's registry says.
 
+- **`catalog-curated-brand-onboard` is a reused shell job,** made by hand and repointed per use (`jobs update` then
+  `execute`; reports/meitu_*_2026_09_0*/ runbooks). It carries no intake identity door flags, so a run of
+  `scripts.onboard_curated_brands` on it builds content keys from brand + title + barcode (ADR-032 M11 item 2).
+  Add `ENABLE_INTAKE_IDENTITY_SYNC=1,ENABLE_INTAKE_IDENTITY_ENRICHMENT=1` with `--update-env-vars` before its
+  next run, as its own go through the PR controller. Do not delete it: those runbooks use it by name.
+

@@ -653,6 +653,27 @@ async def test_cart_link_needs_a_fresh_tierb_verdict_before_minting_a_buyer(clie
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 0
 
 
+async def test_opted_in_reap_cart_keeps_the_winning_offer(client, monkeypatch):
+    for sql in (REPO_ROOT / "db/migrations/320_offer_trace.sql").read_text().split(";"):
+        if sql.strip():
+            await database.execute(sql)
+    await _seed_tierb_shopify_item()
+    await _seed_tierb_verdict()
+    monkeypatch.setenv("REAP_AGENTIC_CART_LINK_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_ENABLED", "1")
+    monkeypatch.setenv("OFFER_TRACE_AGENT_IDS", AGENT)
+    trace = {"request_id": str(uuid.uuid4()), "action_id": str(uuid.uuid4()), "entry_mode": "external_link"}
+    request = _body(item_source="cart_link", offer_trace=trace)
+    created = await client.post(f"{BASE}/purchases", json=request)
+    assert created.status_code == 202, created.text
+    pid = created.json()["purchase_id"]
+    assert (await client.post(f"{BASE}/purchases", json=request)).json()["purchase_id"] == pid
+    rows = await database.fetch_all(
+        "SELECT * FROM offer_checkout_bindings WHERE rail='reap' AND rail_purchase_id=:id", {"id":pid})
+    assert len(rows) == 1 and rows[0]["request_id"] == trace["request_id"]
+    assert rows[0]["variant_id"] == "50041364447509" and rows[0]["unit_minor"] == 4250
+
+
 async def test_cart_link_route_builds_server_priced_item_and_owned_click(client, monkeypatch):
     await _seed_tierb_shopify_item()
     await _seed_tierb_verdict()
@@ -4686,7 +4707,7 @@ async def test_an_aged_key_cannot_be_overwritten_at_the_sql_write_seam(client):
     before = dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys"))
     landed = await routes_reap._write_idempotency_key(
         agent_id=AGENT, agent_user_ref_hash=hash_agent_user_ref(USER_REF),
-        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="x"*64)
+        idempotency_key="immutable-seam", purchase_id="replacement-forbidden", request_hash="h2:"+"f"*61)
     assert landed is False
     assert dict(await database.fetch_one("SELECT * FROM reap_agentic_purchase_keys")) == before
 
@@ -5361,7 +5382,7 @@ class _RunConditionReads:
     """Stand-ins for the two record reads (the readers' own suites own what they read), recording
     every call. `fact` and `clear` are the answers."""
 
-    def __init__(self, monkeypatch, *, fact: bool = True, clear: bool = True):
+    def __init__(self, monkeypatch, *, fact: Optional[bool] = True, clear: Optional[bool] = True):
         import db.merchant_agent_checkout_facts as checkout_facts
         import db.partner_agent_merchant_blocks as agent_blocks
 
@@ -5375,8 +5396,8 @@ class _RunConditionReads:
             self.calls.append(("clear", rail, domain))
             return self.clear
 
-        monkeypatch.setattr(checkout_facts, "meets_run_condition", _fact)
-        monkeypatch.setattr(agent_blocks, "is_clear", _clear)
+        monkeypatch.setattr(checkout_facts, "run_condition_answer", _fact)
+        monkeypatch.setattr(agent_blocks, "clear_answer", _clear)
 
 
 async def _seed_lane(lane: str, monkeypatch) -> Dict[str, Any]:
@@ -5397,15 +5418,18 @@ async def _reap_writes() -> Dict[str, int]:
 
 
 @pytest.mark.parametrize("lane", ["reap_variant", "cart_link"])
-@pytest.mark.parametrize("unmet", ["no_fact", "open_block"])
+@pytest.mark.parametrize("unmet", ["no_fact", "open_block", "fact_unreadable", "block_unreadable"])
 async def test_reaps_agent_is_refused_where_the_run_condition_fails_with_the_lanes_own_code(
     client, monkeypatch, lane, unmet
 ):
     """The existing `merchant_not_eligible`, never a code of its own, and nothing is written: no buyer,
-    no key, no purchase. On the cart-link lane it is answered before the catalog read."""
+    no key, no purchase. On the cart-link lane it is answered before the catalog read. A record that cannot
+    be read is refused the same way: Reap's purchases are never re-checked after create."""
     request = await _seed_lane(lane, monkeypatch)
     monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "reap")
-    reads = _RunConditionReads(monkeypatch, fact=unmet != "no_fact", clear=unmet != "open_block")
+    reads = _RunConditionReads(
+        monkeypatch, fact={"no_fact": False, "fact_unreadable": None}.get(unmet, True),
+        clear={"open_block": False, "block_unreadable": None}.get(unmet, True))
     loaded = []
     real_load = routes_reap._load_cart_link_item
 
@@ -5420,7 +5444,7 @@ async def test_reaps_agent_is_refused_where_the_run_condition_fails_with_the_lan
         assert word not in resp.text
     assert await _reap_writes() == {name: 0 for name in await _reap_writes()}
     assert loaded == []
-    # The fact first; with no fact the challenge record is not asked.
+    # The fact first; with a definite no there the challenge record is not asked.
     expected = [("fact", DOMAIN)] if unmet == "no_fact" else [("fact", DOMAIN), ("clear", "reap", DOMAIN)]
     assert reads.calls == expected
 

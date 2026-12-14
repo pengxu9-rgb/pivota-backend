@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import httpx
@@ -45,6 +46,7 @@ from services.payment_orchestration import a2a_shipping_address as shipping_capt
 from services.payment_orchestration import purchase_consent  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 import tests.test_a2a_rail_checkout as ck  # noqa: E402 - the fake provider and its cards (a module, not names)
+from tests.number_leaks import says_number  # noqa: E402
 
 app = FastAPI()
 app.add_middleware(ErrorHandlerMiddleware)
@@ -77,7 +79,7 @@ NEEDLES = tuple(v for v in (EMAIL, *ADDRESS.values()) if len(v) > 3)
 #: Everything capture needs besides the read dial and the two steps (a2a_shipping_address.capture_enabled): its own
 #: dial, the consent gate, and a consent that can be given (configuration, the write's dial and key). Test values.
 CAPTURE_ENV = {
-    "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1",
+    "A2A_SHIPPING_CAPTURE_ENABLED": "1", "AGENPAS_CONSENT_GATE": "1", "AGENPAS_CONSENT_WRITE_ENABLED": "1", "AGENPAS_CARD_PICKER_ENABLED": "1",
     "AGENPAS_TERMS_URL": "https://legal.example/terms", "AGENPAS_TERMS_VERSION": "terms-test",
     "AGENPAS_PRIVACY_URL": "https://legal.example/privacy", "AGENPAS_PRIVACY_VERSION": "privacy-test",
     "AGENPAS_CONSENT_OFFER_SECRET": "offer_secret_for_capture_tests_0123456789",
@@ -85,7 +87,7 @@ CAPTURE_ENV = {
 }
 _TABLES = ("agent_purchases", "a2a_rail_purchases", "a2a_rail_buyer_refs", "reap_agentic_purchase_keys",
            "reap_agentic_purchases", "reap_agentic_eligibility", "reap_agentic_buyer_refs",
-           "a2a_rail_worker_heartbeat")
+           "a2a_rail_worker_heartbeat", "a2a_rail_contact_purge_heartbeat")
 
 
 @pytest.fixture(autouse=True)
@@ -97,12 +99,14 @@ async def _db():
             await database.execute(f"DROP TABLE IF EXISTS {table}")
         await ensure_required_schema_light()
         await a2a_ledger.record_worker_heartbeat()
+        await a2a_ledger.record_contact_purge_heartbeat()
         yield
         return
     await ensure_required_schema_light()
     for table in _TABLES:
         await database.execute(f"DELETE FROM {table}")
     await a2a_ledger.record_worker_heartbeat()
+    await a2a_ledger.record_contact_purge_heartbeat()
     try:
         yield
     finally:
@@ -150,13 +154,15 @@ class Stubs:
     def __init__(self):
         self.reap = []
         self.clicks = []
+        self.catalog_currency = []  # the `market_currency` the A2A route priced the cart link in
 
 
 @pytest.fixture(autouse=True)
 def stubs(monkeypatch):
     s = Stubs()
 
-    async def _catalog(*, merchant_domain, product_key, variant_key, market_country):
+    async def _catalog(*, merchant_domain, product_key, variant_key, market_country, market_currency=None):
+        s.catalog_currency.append(market_currency)
         return dict(FACTS), "merch_obs_shop_a", VARIANT, "brand_official"
 
     async def _click(click):
@@ -277,7 +283,7 @@ async def test_with_capture_on_the_a2a_door_opens_a_purchase_without_email_or_ad
     assert (row["state"], row["buyer_email"], row["shipping_address"]) == ("opened", None, None)
     got = await _http("GET", f"{BASE}/{pid}")
     assert got.status_code == 200, got.text
-    assert got.json()["next_action"] == {"kind": "shipping_address",
+    assert got.json()["next_action"] == {"kind": "shipping_address", "country": "US",
                                          "fields_missing": shipping_capture.fields_missing(None, None)}
     assert got.json()["next_action"]["fields_missing"][0] == "email"
 
@@ -297,18 +303,24 @@ async def test_a_full_contact_at_create_is_stored_as_before_and_asks_for_nothing
     assert "next_action" not in (await _http("GET", f"{BASE}/{pid}")).json()
 
 
-@pytest.mark.parametrize("address", [
-    {k: v for k, v in ADDRESS.items() if k != "region"},
-    {k: v for k, v in ADDRESS.items() if k != "postalCode"},
-    {**ADDRESS, "region": "PR"},           # a territory
-    {**ADDRESS, "postalCode": "7879"},
-], ids=["no_region", "no_postal_code", "territory", "bad_zip"])
-async def test_a_given_us_address_needs_a_real_state_and_a_zip(address, monkeypatch):
-    resp = await _http("POST", BASE, json=_body(address=address))
-    assert resp.status_code == 400 and "invalid_address" in resp.text
-    for value in ADDRESS.values():
-        assert value not in resp.text
-    assert (await database.fetch_one("SELECT COUNT(*) AS n FROM a2a_rail_purchases"))["n"] == 0
+@pytest.mark.parametrize("over", [
+    {"region": "PR"}, {"region": "Texas"}, {"region": "AE"}, {"postalCode": "7879"}, {"postalCode": "787011234"},
+    {"region": "ON", "postalCode": "K1A 0B1"},
+], ids=["territory", "full_name", "military", "short_zip", "zip_no_dash", "another_markets"])
+async def test_a_given_state_and_zip_are_the_buyers_as_written(over, monkeypatch):
+    # No address rules of ours: the store platform's checkout and Visa judge the address.
+    resp = await _http("POST", BASE, json=_body(address={**ADDRESS, **over}))
+    assert resp.status_code == 202, resp.text
+    stored = (await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"]))["shipping_address"]
+    assert {k: stored[k] for k in over} == over
+
+
+async def test_a_us_address_with_no_state_or_zip_is_taken_the_store_platform_asks_if_it_needs_them():
+    no_zip = {k: v for k, v in ADDRESS.items() if k not in ("postalCode", "region")}
+    resp = await _http("POST", BASE, json=_body(address=no_zip))
+    assert resp.status_code == 202, resp.text
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    assert row["shipping_address"] == no_zip
 
 
 @pytest.mark.parametrize("missing", ["email", "address", "both"])
@@ -351,7 +363,7 @@ async def test_the_submitted_contact_is_stored_and_the_answer_is_the_unified_vie
     assert row["last_error_code"] is None
     text = json.dumps(body)
     for needle in NEEDLES:
-        assert needle not in text, needle
+        assert not _says(text, needle), needle
     # The same contact again: 200. A different one: 409, and the stored one stays.
     again = await _submit(pid)
     assert again.status_code == 200 and again.json()["rail_purchase_id"] == pid
@@ -443,16 +455,15 @@ async def test_two_submits_at_once_one_wins_and_the_other_is_a_conflict():
     ({"email": EMAIL}, {f: "required" for f in shipping_capture.REQUIRED_ADDRESS_FIELDS}),
     (_form(email="not-an-email"), {"email": "invalid"}),
     (_form(country="CA"), {"country": "unsupported"}),
-    (_form(region="PR"), {"region": "invalid"}),
-    (_form(region="ZZ"), {"region": "invalid"}),
-    (_form(postalCode="787"), {"postalCode": "invalid"}),
+    (_form(region="x" * 101), {"region": "too_long"}),
+    (_form(postalCode="1" * 33), {"postalCode": "too_long"}),
     (_form(phone="call me"), {"phone": "invalid"}),
     (_form(addressLine1="x" * 201), {"addressLine1": "too_long"}),
     (_form(city=12), {"city": "invalid"}),
     (_form(firstName="Pat\u2028Example"), {"firstName": "invalid"}),  # unprintable after the door's clean
     (_form(lastName="   "), {"lastName": "required"}),
-], ids=["address_missing", "email", "country", "territory", "region", "zip", "phone", "too_long", "not_a_string",
-        "control_char", "blank"])
+], ids=["address_missing", "email", "country", "region_too_long", "zip_too_long", "phone", "too_long",
+        "not_a_string", "control_char", "blank"])
 async def test_an_invalid_submission_is_a_422_naming_fields_and_codes_never_values(form, errors):
     pid = await _create(email=None)
     resp = await _submit(pid, form)
@@ -460,15 +471,15 @@ async def test_an_invalid_submission_is_a_422_naming_fields_and_codes_never_valu
     assert resp.json() == {"status": "error", "error": "invalid_shipping_address", "field_errors": errors}
     for value in form.values():
         if isinstance(value, str) and len(value) > 2:
-            assert value not in resp.text
+            assert not _says(resp.text, value)
     assert (await a2a_ledger.get_purchase_internal(pid))["shipping_address"] is None
 
 
-async def test_the_normalised_form_reads_upper_case_region_and_country():
+async def test_the_form_reads_the_country_code_in_any_case_and_the_rest_as_written():
     pid = await _create(email=None)
-    assert (await _submit(pid, _form(region="tx", country="us", postalCode="78799-1234"))).status_code == 200
+    assert (await _submit(pid, _form(region="tx", country="us", postalCode="78799 1234"))).status_code == 200
     stored = (await a2a_ledger.get_purchase_internal(pid))["shipping_address"]
-    assert (stored["region"], stored["country"], stored["postalCode"]) == ("TX", "US", "78799-1234")
+    assert (stored["region"], stored["country"], stored["postalCode"]) == ("tx", "US", "78799 1234")
 
 
 async def test_another_agents_purchase_and_no_purchase_are_the_same_404():
@@ -535,6 +546,11 @@ async def test_a_ledger_fault_is_a_503_never_a_500(monkeypatch):
 _DRIVER_LOGGERS = ("databases", "aiosqlite", "asyncpg", "sqlalchemy")
 
 
+def _says(text, value):
+    """A value with a letter or a sign of its own is looked for anywhere, one of digits alone only where it stands by itself."""
+    return says_number(text, value) if value.isdigit() else value in text
+
+
 def _app_log(caplog) -> str:
     return "\n".join(r.getMessage() for r in caplog.records if not r.name.startswith(_DRIVER_LOGGERS))
 
@@ -548,7 +564,7 @@ async def test_no_address_field_reaches_a_log_or_an_answer(caplog):
         await _http("GET", f"{BASE}/{pid}")
     logged = _app_log(caplog)
     for needle in NEEDLES:
-        assert needle not in logged, needle
+        assert not _says(logged, needle), needle
 
 
 # ── end to end: create without an address, the buyer submits it, card, approval, checkout ──────
@@ -559,6 +575,27 @@ async def _step(rail, pid):
     rows = [r for r in await a2a_ledger.claim_due_purchases(ck.W, limit=50) if r["id"] == pid]
     assert rows, "the purchase is not due"
     return await worker.step(ck._client(rail), rows[0], ck.W)
+
+
+async def _approval_consent(pid):
+    row = await a2a_ledger.get_purchase_internal(pid) if pid.startswith("ap_") else await database.fetch_one(
+        "SELECT r.id, r.agent_id FROM a2a_rail_purchases r JOIN agent_purchases p ON p.rail_purchase_id = r.id WHERE p.id = :i", {"i": pid})
+    await consents_db.record(
+        rail="a2a", rail_purchase_id=row["id"], agent_id=row["agent_id"], step="approval",
+        approval_epoch=purchase_consent.approval_epoch("a2a", "approval"), terms_version="t", privacy_version="p",
+        terms_url="https://legal.example/t", privacy_url="https://legal.example/p", offer_issued_at=datetime.now(timezone.utc))
+
+
+async def test_with_the_card_picker_off_nobody_is_asked_for_an_address(monkeypatch):
+    """Capture needs the consent gate, and the gate without the picker takes no purchase: it ends before the address form."""
+    monkeypatch.delenv(a2a_ledger.CARD_PICKER_ENABLED_ENV)
+    pid = await _create(email=None)
+    rail = ck.Rail()
+    assert await _step(rail, pid) == "failed" and rail.sent == []
+    row = await a2a_ledger.get_purchase_internal(pid)
+    assert (row["last_error_code"], row["payment_token_id"], row["buyer_email"], row["shipping_address"]) == (
+        "approval_consent_missing", None, None, None)
+    assert "next_action" not in (await _http("GET", f"{BASE}/{pid}")).json()
 
 
 async def test_the_whole_path_create_without_an_address_then_submit_then_card_approval_and_checkout(caplog):
@@ -574,6 +611,17 @@ async def test_the_whole_path_create_without_an_address_then_submit_then_card_ap
         # The card (already on file), the lock, the token, the approval page.
         rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA))
         assert await _step(rail, pid) == "method_ready"
+        # The order is locked and waits for the buyer's card: the approval's terms, then the choice.
+        rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA))
+        outcome = await _step(rail, pid)
+        if outcome != worker.CARD_CHOICE_REQUIRED:  # the lock is its own step
+            outcome = await _step(ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA)), pid)
+        assert outcome == worker.CARD_CHOICE_REQUIRED
+        await _approval_consent(pid)
+        waiting = await a2a_ledger.get_purchase_internal(pid)
+        owner = (waiting["agent_id"], waiting["agent_user_ref_hash"])
+        choice = await a2a_ledger.get_card_choice_for_owner(pid, *owner)
+        assert await a2a_ledger.confirm_card_choice(pid, *owner, method_id=choice["selected"], options_text=choice["options_text"])
         rail = ck.Rail().on("payment.method-view#submit", ck._methods(ck.VISA)).on(
             "payment.token-setup#submit", ck._visa_page())
         outcome = await _step(rail, pid)
@@ -592,7 +640,7 @@ async def test_the_whole_path_create_without_an_address_then_submit_then_card_ap
     assert (row["state"], row["buyer_email"], row["shipping_address"]) == ("completed", None, None)
     logged = _app_log(caplog)
     for needle in NEEDLES:
-        assert needle not in logged, needle
+        assert not _says(logged, needle), needle
 
 
 
@@ -732,9 +780,9 @@ async def test_the_gateway_sees_these_exact_409_and_422_bodies():
                               "details": {"error": "shipping_address_conflict"},
                               "documentation_url": "https://api.pivota.cc/agent/docs/overview"}}
     pid2 = await _create(email=None, idempotency_key="k-422")
-    invalid = await _submit(pid2, _form(postalCode="1"))
+    invalid = await _submit(pid2, _form(phone="1"))
     assert (invalid.status_code, invalid.json()) == (
-        422, {"status": "error", "error": "invalid_shipping_address", "field_errors": {"postalCode": "invalid"}})
+        422, {"status": "error", "error": "invalid_shipping_address", "field_errors": {"phone": "invalid"}})
 
 
 async def test_an_address_line_2_equal_to_the_davv_cancels_before_the_confirm_failing_closed():
@@ -748,3 +796,252 @@ async def test_an_address_line_2_equal_to_the_davv_cancels_before_the_confirm_fa
                                ("confirm",), kind="confirm"))
     relay = await ck._relay(ck._Provider(ck._token_result(), answer), setup=ck._setup(ceiling_minor=100000))
     assert relay.checkout.credential_fields_stripped >= 1
+
+
+# ── markets other than the US (services/payment_orchestration/a2a_markets.py) ─────────────────────────────
+
+
+JP_ADDRESS = {"firstName": "Hananeedle", "lastName": "Examplenee", "phone": "+81312345678",
+              "addressLine1": "1-1 Needle-cho", "city": "Needleda", "region": "13", "postalCode": "100-0001",
+              "country": "JP"}
+
+
+async def test_a_japanese_address_shown_in_dollars_never_takes_the_rail(monkeypatch):
+    # The merchant is listed for JP and USD is on, but USD is not Japan's currency: the router refuses the pairing
+    # (`currency_market_mismatch`), so an explicit A2A choice is the usual 404 and nothing is opened.
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS, payment_preference={"rail": "a2a"}))
+    assert resp.status_code == 404 and _error(resp) == "not_available_on_this_rail", resp.text
+    assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []  # nothing was opened
+    for value in JP_ADDRESS.values():
+        if len(value) > 3:
+            assert not _says(resp.text, value)
+
+
+async def test_the_door_refuses_a_market_that_is_not_on_if_the_router_ever_lets_it_through(monkeypatch):
+    """Belt and braces: the door's own market check (`a2a_markets.market_enabled`) stands even if the router
+    were to take a market that is not on."""
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
+    assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    assert resp.json()["detail"] == {"error": "shipping_country_unsupported", "markets": ["US"]}  # the markets on
+    assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+
+
+@pytest.mark.parametrize("setting,markets", [("CA,US,AU", ["AU", "CA", "US"]), ("us, sg", ["SG", "US"]),
+                                              ("US,GB", ["US"]), (",", None), ("GB", None)])
+async def test_the_country_refusal_names_the_markets_that_are_on(monkeypatch, setting, markets):
+    # Sorted, our own codes only (a code outside the table is not named); none on: the field is left out.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", setting)
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
+    assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    expected = {"error": "shipping_country_unsupported", **({"markets": markets} if markets else {})}
+    assert resp.json()["detail"] == expected and resp.json()["error"]["details"] == expected
+    assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+
+
+async def test_the_country_refusal_sorts_the_markets_whatever_order_they_come_in(monkeypatch):
+    # A set has no order: the refusal sorts it, so the same setting always names the markets the same way.
+    from services.payment_orchestration import a2a_markets
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setattr(rail_router, "a2a_unavailable_reason", lambda **kwargs: None)
+    monkeypatch.setattr(a2a_markets, "enabled_markets", lambda: ["US", "HK", "AU"])
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS))
+    assert resp.status_code == 400 and _error(resp) == "shipping_country_unsupported", resp.text
+    assert resp.json()["detail"] == {"error": "shipping_country_unsupported", "markets": ["AU", "HK", "US"]}
+
+
+def test_only_the_country_refusal_carries_markets():
+    from routes import agent_commerce_reap as reap_routes
+    from services import reap_agentic_purchase as reap_svc
+
+    other = reap_svc.PurchaseRefused("merchant_not_eligible")
+    other.markets = ("US",)
+    assert json.loads(reap_routes._refused(other).body) == {"error": "merchant_not_eligible"}
+    plain = reap_svc.PurchaseRefused("shipping_country_unsupported")
+    assert json.loads(reap_routes._refused(plain).body) == {"error": "shipping_country_unsupported"}
+
+
+async def test_with_its_market_on_the_door_opens_a_yen_purchase_with_a_japanese_address(monkeypatch, stubs):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,JPY:30000")
+    monkeypatch.setitem(FACTS, "currency", "JPY")
+    monkeypatch.setitem(FACTS, "market_country", "JP")
+    resp = await _http("POST", BASE, json=_body(address=JP_ADDRESS, expected_currency="JPY"))
+    assert resp.status_code == 202, resp.text
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    assert (row["currency"], row["our_price_minor"]) == ("JPY", 4650)
+    assert row["shipping_address"]["region"] == "13" and row["shipping_address"]["country"] == "JP"
+    assert stubs.catalog_currency == ["JPY"]  # the cart link is priced in the market's own currency
+    named = await _http("POST", BASE, json=_body(address={**JP_ADDRESS, "region": "Tokyo"}, expected_currency="JPY",
+                                                 idempotency_key="key-2"))
+    assert named.status_code == 202, named.text  # the buyer's region as written: no prefecture list of ours
+
+
+CA_FORM_ADDRESS = {"firstName": "Patneedle", "lastName": "Examplenee", "phone": "+16135550199",
+                   "addressLine1": "77 Needle Lane", "city": "Needleton", "region": "ON", "postalCode": "K1A 0B1",
+                   "country": "CA"}
+
+
+def _ca_on(monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,CAD:50000")
+    monkeypatch.setitem(FACTS, "currency", "CAD")
+    monkeypatch.setitem(FACTS, "market_country", "CA")
+
+
+async def test_the_address_write_refuses_another_markets_address_for_a_cad_purchase(monkeypatch):
+    _ca_on(monkeypatch)
+    pid = await _create(email=None, expected_currency="CAD")  # no address: the market is CAD's, Canada
+    resp = await _submit(pid, _form())  # a US (TX) address
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {"status": "error", "error": "invalid_shipping_address",
+                           "field_errors": {"country": "unsupported"}}
+    assert (await a2a_ledger.get_purchase_internal(pid))["shipping_address"] is None
+    ok = await _submit(pid, {"email": EMAIL, **CA_FORM_ADDRESS})
+    assert ok.status_code in (200, 204), ok.text
+    assert (await a2a_ledger.get_purchase_internal(pid))["shipping_address"]["country"] == "CA"
+
+
+async def test_with_capture_off_a_non_us_address_is_taken_as_written(monkeypatch):
+    monkeypatch.delenv("A2A_SHIPPING_CAPTURE_ENABLED", raising=False)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,JPY:30000")
+    monkeypatch.setitem(FACTS, "currency", "JPY")
+    monkeypatch.setitem(FACTS, "market_country", "JP")
+    given = await _http("POST", BASE, json=_body(address={**JP_ADDRESS, "region": "48"}, expected_currency="JPY"))
+    assert given.status_code == 202, given.text
+    no_city = {k: v for k, v in JP_ADDRESS.items() if k != "city"}
+    bad = await _http("POST", BASE, json=_body(address=no_city, expected_currency="JPY", idempotency_key="key-2"))
+    assert bad.status_code == 400, bad.text  # the relay's own fields stay required (the request schema's, too)
+
+
+async def test_with_canada_on_a_canadian_address_shown_in_dollars_is_refused_by_the_router(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,CAD:50000")
+    with caplog.at_level(logging.WARNING):
+        resp = await _http("POST", BASE, json=_body(address=CA_FORM_ADDRESS, payment_preference={"rail": "a2a"}))
+    assert resp.status_code == 404 and _error(resp) == "not_available_on_this_rail", resp.text
+    assert any("currency_market_mismatch" in r.getMessage() for r in caplog.records)
+
+
+KR_ADDRESS = {"firstName": "Minneedle", "lastName": "Examplenee", "phone": "+82212345678",
+              "addressLine1": "1 Needle-ro", "city": "Jongno-gu", "region": "11", "postalCode": "03154",
+              "country": "KR"}
+
+
+def _kr_on(monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,KR")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:KR")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,KRW:300000")
+    monkeypatch.setitem(FACTS, "currency", "KRW")
+    monkeypatch.setitem(FACTS, "market_country", "KR")
+
+
+async def test_a_won_purchase_is_priced_in_won_though_the_reap_lane_does_not_sell_in_korea(monkeypatch, stubs):
+    _kr_on(monkeypatch)
+    assert "KR" not in reap_routes._MARKET_CURRENCY  # the Reap lane's markets, and the directory's, are unchanged
+    resp = await _http("POST", BASE, json=_body(address=KR_ADDRESS, expected_currency="KRW"))
+    assert resp.status_code == 202, resp.text
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    assert (row["currency"], row["shipping_address"]["country"]) == ("KRW", "KR")
+    assert stubs.catalog_currency == ["KRW"]
+
+
+async def test_with_no_address_a_won_purchase_takes_korea_as_its_market(monkeypatch, stubs):
+    _kr_on(monkeypatch)
+    pid = await _create(email=None, expected_currency="KRW")
+    assert (await a2a_ledger.get_purchase_internal(pid))["currency"] == "KRW"
+    assert stubs.catalog_currency == ["KRW"]
+
+
+async def test_while_korea_is_off_a_won_purchase_is_not_taken_by_the_a2a_rail(monkeypatch, stubs):
+    _kr_on(monkeypatch)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    resp = await _http("POST", BASE, json=_body(address=KR_ADDRESS, expected_currency="KRW"))
+    # The router drops the rail (currency_unsupported) and hands the request to Reap, as for any market it is off for.
+    assert resp.json().get("handled_by") == "reap", resp.text
+    assert stubs.catalog_currency == []
+    assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+
+
+HK_ADDRESS = {"firstName": "Pat", "lastName": "Example", "phone": "+85221234567", "addressLine1": "1 Example Road",
+              "city": "Kowloon", "country": "HK"}
+
+
+async def test_a_hong_kong_purchase_is_taken_with_no_postcode_and_none_is_stored(monkeypatch, stubs):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:HK")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,HKD:50000")
+    monkeypatch.setitem(FACTS, "currency", "HKD")
+    monkeypatch.setitem(FACTS, "market_country", "HK")
+    resp = await _http("POST", BASE, json=_body(address=HK_ADDRESS, expected_currency="HKD"))
+    assert resp.status_code == 202, resp.text
+    row = await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"])
+    assert (row["currency"], row["shipping_address"]["country"]) == ("HKD", "HK")
+    assert "postalCode" not in row["shipping_address"] and "region" not in row["shipping_address"]
+    # A region given in Hong Kong (no ISO 3166-2 subdivision) is the buyer's: stored as written, unchecked.
+    resp = await _http("POST", BASE, json=_body(address={**HK_ADDRESS, "region": "KLN"}, expected_currency="HKD",
+                                                 idempotency_key="key-2"))
+    assert resp.status_code == 202, resp.text
+    assert (await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"]))["shipping_address"]["region"] == "KLN"
+
+
+async def test_with_capture_off_a_us_address_with_another_markets_region_or_postcode_is_taken_as_written(monkeypatch):
+    monkeypatch.delenv(internal_routes.AGENPAS_INTERNAL_READ_ENABLED_ENV)
+    resp = await _http("POST", BASE, json=_body(address={**ADDRESS, "region": "ON", "postalCode": "K1A 0B1"}))
+    assert resp.status_code == 202, resp.text
+    stored = (await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"]))["shipping_address"]
+    assert (stored["region"], stored["postalCode"], stored["country"]) == ("ON", "K1A 0B1", "US")
+
+
+@pytest.mark.parametrize("capture", ["on", "off"])
+@pytest.mark.parametrize("over", [{"region": "x" * 101}, {"postalCode": "1" * 33}], ids=["region", "postcode"])
+async def test_the_door_applies_the_writes_length_caps_with_capture_on_or_off(monkeypatch, capture, over):
+    # The door stores nothing the write would refuse (a2a_shipping_address.MAX_LENGTH): one rule on every path.
+    if capture == "off":
+        monkeypatch.delenv(internal_routes.AGENPAS_INTERNAL_READ_ENABLED_ENV)
+    resp = await _http("POST", BASE, json=_body(address={**ADDRESS, **over}))
+    assert resp.status_code == 400 and _error(resp) == "invalid_address", resp.text
+    assert (await database.fetch_one("SELECT COUNT(*) AS n FROM a2a_rail_purchases"))["n"] == 0
+    at_cap = {k: v[:shipping_capture.MAX_LENGTH[k]] for k, v in over.items()}
+    ok = await _http("POST", BASE, json=_body(address={**ADDRESS, **at_cap}, idempotency_key="key-2"))
+    assert ok.status_code == 202, ok.text
+
+
+@pytest.mark.parametrize("capture", ["on", "off"])
+async def test_the_door_stores_the_country_code_upper_case_with_capture_on_or_off(monkeypatch, capture):
+    if capture == "off":
+        monkeypatch.delenv(internal_routes.AGENPAS_INTERNAL_READ_ENABLED_ENV)
+    resp = await _http("POST", BASE, json=_body(address={**ADDRESS, "country": "us"}))
+    assert resp.status_code == 202, resp.text
+    assert (await a2a_ledger.get_purchase_internal(resp.json()["purchase_id"]))["shipping_address"]["country"] == "US"
+
+
+def test_the_required_fields_are_exactly_the_reap_clients():
+    import services.reap_agentic_client as rc
+
+    assert shipping_capture.REQUIRED_ADDRESS_FIELDS == rc._ADDRESS_REQUIRED
+    # Every key the Reap client's builder can emit has a cap, so the door never refuses a field for having none.
+    assert set(rc._ADDRESS_REQUIRED + rc._ADDRESS_OPTIONAL) <= set(shipping_capture.MAX_LENGTH)
+
+
+async def test_the_address_write_refuses_a_purchase_whose_market_was_switched_off(monkeypatch):
+    # The read withdraws the form and the worker ends the purchase; the write refuses it too, before reading the body.
+    pid = await _create(email=None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
+    resp = await _submit(pid)
+    assert (resp.status_code, _error(resp)) == (409, "shipping_country_unsupported")
+    row = await a2a_ledger.get_purchase_internal(pid)
+    assert (row["buyer_email"], row["shipping_address"]) == (None, None)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "USA")  # unreadable: the market rule refuses nothing (the country check still may)
+    assert _error(await _submit(pid)) != "shipping_country_unsupported"

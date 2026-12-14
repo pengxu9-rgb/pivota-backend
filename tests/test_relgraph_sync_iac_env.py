@@ -80,10 +80,10 @@ def _reconcile(tmp_path: Path, env_name: str, overrides: dict[str, str | None], 
         "REVISION_JSON": REVISION_JSON,
         "STORE_AUDIT_UCP_REPROBE_WORKER": "true",
         "STORE_AUDIT_UCP_REPROBE_ARMED": "true",
-        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_UCP_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
         "STORE_AUDIT_COMMERCE_REPROBE_WORKER": "true",
         "STORE_AUDIT_COMMERCE_REPROBE_ARMED": "true",
-        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-gpx4jyrubq-uw.a.run.app",
+        "STORE_AUDIT_COMMERCE_PROBE_BACKEND_BASE_URL": "https://web-abc123def4-uw.a.run.app",
     }
     env.pop("RELGRAPH_SYNC_WRITES", None)
     for key, value in overrides.items():

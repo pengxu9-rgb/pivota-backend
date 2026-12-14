@@ -77,6 +77,9 @@ def client() -> TestClient:
     return TestClient(app, raise_server_exceptions=False)
 
 
+_BUILD_BUDGET_MS = 30_000
+
+
 @pytest.fixture(autouse=True)
 def _patched(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     import routes.agent_api as agent_api_module
@@ -85,6 +88,14 @@ def _patched(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) ->
 
     monkeypatch.delenv(proxy.FLAG, raising=False)
     monkeypatch.setattr(agent_api_module, "AGENT_EXTERNAL_SEED_CACHE_ENABLED", False)
+    # The product builders stop at a wall-clock budget (400-800 ms by default) and serve what they built by then.
+    # A slow runner's cold first build once ran past it (1.1 s on a CI shard), so the page came back empty and this
+    # test failed on timing, not on surrogates. Budgets far past any runner's pause keep it about the strings.
+    for name in ("FIND_PRODUCTS_MULTI_SEED_BUDGET_MS", "AGENT_EXTERNAL_SEED_FAST_SUPPLEMENT_BUDGET_MS",
+                 "AGENT_EXTERNAL_SEED_GENERAL_BUDGET_MS"):
+        monkeypatch.setattr(agent_api_module, name, _BUILD_BUDGET_MS)
+    for name in ("FIND_PRODUCTS_MULTI_SEED_BUDGET_MS", "AGENT_SDK_FIXED_EXTERNAL_SEED_BUDGET_MS"):
+        monkeypatch.setattr(agent_sdk_fixed_module, name, _BUILD_BUDGET_MS)
     # The tests named "..._link_fields_..." serve the row whose URLs and id come from the text snapshot.
     row = _link_row() if "_link_fields_" in request.node.name else _row()
 

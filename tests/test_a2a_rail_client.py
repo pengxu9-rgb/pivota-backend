@@ -145,8 +145,18 @@ def test_the_allowed_hosts_are_accepted_case_insensitively():
     assert a2a.validate_base_url("https://RAIL-DEV.test") == "https://rail-dev.test"
 
 
+def test_sandbox_checks_reject_the_other_allowed_origin(monkeypatch):
+    monkeypatch.setattr(a2a, "SANDBOX_HOST_SHA256", hashlib.sha256(b"rail-dev.test").hexdigest())
+    assert a2a.validate_sandbox_base_url("https://RAIL-DEV.test/") == BASE
+    with pytest.raises(a2a.A2ARailConfigError):
+        a2a.validate_sandbox_base_url("https://rail.test")
+    with pytest.raises(a2a.A2ARailConfigError):
+        a2a.validate_sandbox_base_url(BASE + "/a2a")
+
+
 def test_the_shipped_allowlist_is_two_sha256_digests_and_rejects_other_hosts(monkeypatch):
     assert len(SHIPPED_DIGESTS) == 2
+    assert a2a.SANDBOX_HOST_SHA256 in SHIPPED_DIGESTS
     assert all(re.fullmatch(r"[0-9a-f]{64}", d) for d in SHIPPED_DIGESTS)
     monkeypatch.setattr(a2a, "ALLOWED_HOST_SHA256", SHIPPED_DIGESTS)
     for host in TEST_HOSTS + ("evil.example",):
@@ -260,6 +270,18 @@ async def test_logs_never_carry_the_credential_member_or_key(caplog):
     for secret in (DPAN, CRYPTOGRAM, MEMBER, API_KEY, "tok-1"):
         assert secret not in text
     assert "credential field" in text
+
+
+async def test_every_call_leaves_one_action_line_at_a_level_prod_keeps(caplog):
+    # Prod keeps WARNING and above from module loggers; INFO is dropped. The action line is the one per-call record.
+    caplog.set_level(logging.DEBUG, logger=a2a.__name__)
+    await _send(_client(_Rail(EMAIL_QUESTION)), "payment.method-add", "submit")
+    lines = [r for r in caplog.records if r.name == a2a.__name__ and r.getMessage().startswith("a2a_rail: action=")]
+    assert len(lines) == 1
+    assert lines[0].levelno == logging.WARNING
+    msg = lines[0].getMessage()
+    assert "action=payment.method-add#submit" in msg and "kind=unexpected_text" in msg and "elapsed_s=" in msg
+    assert "email" not in msg.lower()
 
 
 # ── classification ───────────────────────────────────────────────────────────────────────────

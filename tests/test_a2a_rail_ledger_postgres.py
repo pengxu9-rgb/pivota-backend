@@ -24,22 +24,29 @@ _MIGRATION = _REPO / "db/migrations/268_a2a_rail_ledger.sql"
 _SAFE_DB_MARKERS = ("dialect_check", "_test", "test_", "localhost/pivota_dialect")
 _TABLES = ("a2a_rail_purchases", "a2a_rail_buyer_refs")
 _MIGRATION_278 = _REPO / "db/migrations/278_a2a_rail_worker_heartbeat.sql"
+_MIGRATION_299 = _REPO / "db/migrations/299_a2a_rail_contact_purge_heartbeat.sql"
 #: The checkout path's columns (task id, ceiling source): applied on top of 268 by the parity check.
 _MIGRATION_287 = _REPO / "db/migrations/287_a2a_rail_checkout_task_id.sql"
 _MIGRATION_288 = _REPO / "db/migrations/288_a2a_rail_ceiling_source.sql"
 _MIGRATION_290 = _REPO / "db/migrations/290_a2a_rail_checkout_lookups.sql"
+_MIGRATION_298 = _REPO / "db/migrations/298_a2a_rail_payment_card.sql"
+_MIGRATION_300 = _REPO / "db/migrations/300_a2a_rail_card_choice.sql"
+_MIGRATION_301 = _REPO / "db/migrations/301_a2a_rail_card_new_requested.sql"
 AGENT = "agent_a2a_pg"
 PAGE = "https://pay.rail.test/approve/1"
 
 
 @pytest.fixture(autouse=True)
-async def _db():
+async def _db(monkeypatch):
     from db.database import database
     from db.schema_guard import ensure_required_schema_light
 
     dbname = DATABASE_URL.rsplit("/", 1)[-1].split("?")[0]
     if not any(m in dbname or m in DATABASE_URL for m in _SAFE_DB_MARKERS):
         pytest.skip(f"refusing to drop the a2a rail tables in {dbname!r}: throwaway only")
+    # The parent heal widens the rail CHECK only with migration 316 meant to be there (ADR-036); these tests are
+    # about that heal. tests/test_shop_pay_rail_schema_flag_postgres.py pins the boot with it off.
+    monkeypatch.setenv("SHOP_PAY_RAIL_SCHEMA_ENABLED", "true")
     was_connected = database.is_connected
     if not was_connected:
         await database.connect()
@@ -64,7 +71,8 @@ async def _db():
 async def _fingerprint(table):
     from db.database import database
 
-    columns = [tuple(r) for r in await database.fetch_all(
+    # The VALUES (a `databases` row iterates its column labels, so tuple(r) compared only the column count).
+    columns = [tuple(r._mapping.values()) for r in await database.fetch_all(
         "SELECT column_name, data_type, character_maximum_length, is_nullable, column_default "
         "FROM information_schema.columns WHERE table_schema = 'public' AND table_name = :t "
         "ORDER BY column_name", {"t": table})]
@@ -92,7 +100,8 @@ async def test_the_self_heal_builds_the_same_schema_as_migration_268():
 
     for table in _TABLES:
         await database.execute(f"DROP TABLE IF EXISTS {table}")
-    for migration in (_MIGRATION, _MIGRATION_287, _MIGRATION_288, _MIGRATION_290):
+    for migration in (_MIGRATION, _MIGRATION_287, _MIGRATION_288, _MIGRATION_290, _MIGRATION_298, _MIGRATION_300,
+                      _MIGRATION_301):
         for statement in split_statements(migration.read_text(encoding="utf-8")):
             await database.execute(statement)
     from_migration = [await _fingerprint(t) for t in _TABLES]
@@ -102,6 +111,16 @@ async def test_the_self_heal_builds_the_same_schema_as_migration_268():
     assert await database.fetch_one(
         "SELECT 1 FROM information_schema.columns WHERE table_name = 'a2a_rail_purchases' "
         "AND column_name = 'ceiling_source' AND data_type = 'character varying' AND character_maximum_length = 32")
+    for column, width in (("card_network", 32), ("card_last4", 4), ("card_method_id", 128)):
+        assert await database.fetch_one(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'a2a_rail_purchases' "
+            "AND column_name = :c AND data_type = 'character varying' AND character_maximum_length = :w",
+            {"c": column, "w": width}), column
+    for column, kind in (("card_options", "text"), ("card_confirmed_at", "timestamp with time zone"),
+                         ("card_new_requested_at", "timestamp with time zone")):
+        assert await database.fetch_one(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'a2a_rail_purchases' "
+            "AND column_name = :c AND data_type = :k", {"c": column, "k": kind}), column
     assert [name for name, _ in from_migration[0][2]] == [
         "ck_a2a_rail_purchases_action", "ck_a2a_rail_purchases_price",
         "ck_a2a_rail_purchases_quantity", "ck_a2a_rail_purchases_state"]
@@ -134,6 +153,29 @@ async def test_the_self_heal_builds_the_same_heartbeat_as_migration_278_and_it_a
     assert await ledger.worker_is_alive() is False
     assert (await database.fetch_one("SELECT COUNT(*) AS n FROM a2a_rail_worker_heartbeat"))["n"] == 1
     await database.execute("DELETE FROM a2a_rail_worker_heartbeat")
+
+
+async def test_the_self_heal_builds_the_same_purge_heartbeat_as_migration_299_and_it_ages_out():
+    from db.database import database
+    from db.sql_migrations import split_statements
+    import db.a2a_rail_ledger as ledger
+
+    await database.execute("DROP TABLE IF EXISTS a2a_rail_contact_purge_heartbeat")
+    for statement in split_statements(_MIGRATION_299.read_text(encoding="utf-8")):
+        await database.execute(statement)
+    from_migration = await _fingerprint("a2a_rail_contact_purge_heartbeat")
+    assert [name for name, _ in from_migration[2]] == ["ck_a2a_rail_contact_purge_heartbeat_one"]
+    await database.execute("DROP TABLE IF EXISTS a2a_rail_contact_purge_heartbeat")
+    await ledger.ensure_a2a_rail_schema()
+    assert await _fingerprint("a2a_rail_contact_purge_heartbeat") == from_migration
+    assert await ledger.contact_purge_is_alive() is False
+    await ledger.record_contact_purge_heartbeat()
+    await ledger.record_contact_purge_heartbeat()
+    assert await ledger.contact_purge_is_alive() is True
+    await database.execute("UPDATE a2a_rail_contact_purge_heartbeat SET ran_at = now() - interval '3001 seconds'")
+    assert await ledger.contact_purge_is_alive() is False
+    assert (await database.fetch_one("SELECT COUNT(*) AS n FROM a2a_rail_contact_purge_heartbeat"))["n"] == 1
+    await database.execute("DELETE FROM a2a_rail_contact_purge_heartbeat")
 
 
 async def test_the_parent_heal_widens_an_old_rail_check_and_keeps_rows():
@@ -378,9 +420,9 @@ async def test_the_parent_heal_finishes_a_widening_interrupted_before_validation
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     assert (await _rail_check_state())[1] is False
     await purchases.ensure_agent_purchase_schema()
     assert await _rail_check_state() == (purchases._RAIL_CHECK_PG_DEF, True)
@@ -414,9 +456,9 @@ async def test_validation_does_not_block_writers_and_writers_do_not_block_it():
     from db.database import database
     import db.agent_purchase_ledger as purchases
 
-    await database.execute("ALTER TABLE agent_purchases DROP CONSTRAINT IF EXISTS ck_agent_purchases_rail")
-    await database.execute(
-        "ALTER TABLE agent_purchases ADD CONSTRAINT ck_agent_purchases_rail CHECK (rail IN ('reap', 'a2a')) NOT VALID")
+    # Step 1 of the heal ran (its own statement: the wide list, NOT VALID) and step 2 did not.
+    for statement in purchases._WIDEN_RAIL_CHECK_PG.strip().rstrip(";").split(";\n"):
+        await database.execute(statement)
     writer = await asyncpg.connect(DATABASE_URL)
     try:
         tx = writer.transaction()
@@ -481,3 +523,19 @@ async def test_the_sweep_does_not_expire_a_row_requoted_while_it_waited():
     finally:
         await worker.close()
     assert (await ledger.get_purchase_internal(pid))["state"] == "quoting"
+
+
+async def test_the_payment_card_record_and_read_run_on_postgres():
+    from db.database import database
+    import db.a2a_rail_ledger as ledger
+
+    pid = await _stale_awaiting_authorization()
+    await database.execute("UPDATE a2a_rail_purchases SET payment_method_id = 'pm_visa' WHERE id = :i", {"i": pid})
+    # Only in `quoting` (the token step): a row that has moved on takes nothing.
+    assert await ledger.record_payment_card_as_holder(pid, "w1", method_id="pm_visa", network="visa", last4="4444") is False
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'quoting' WHERE id = :i", {"i": pid})
+    assert await ledger.record_payment_card_as_holder(pid, "w1", method_id="pm_visa", network="visa", last4="4444") is True
+    assert await ledger.record_payment_card_as_holder(pid, "w2", method_id="pm_visa", network="visa", last4="4444") is False
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization' WHERE id = :i", {"i": pid})
+    assert await ledger.get_payment_card_for_owner(pid, AGENT, "r" * 64) == {"network": "visa", "last4": "4444"}
+    assert await ledger.get_payment_card_for_owner(pid, AGENT, "x" * 64) is None

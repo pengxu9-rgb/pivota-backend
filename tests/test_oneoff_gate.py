@@ -45,38 +45,39 @@ def evaluate(now=QUIET, *, cpu=None, executions=None, jobs=None, per_job=None):
                          jobs=jobs if jobs is not None else required_jobs(), per_job=per_job or {})
 
 
-# ------------------------------------------------------------------ windows (through evaluate, check_once and main)
+# ------------------------------------------------------------------ no clock window, no look-ahead (2026-12-05)
 
-@pytest.mark.parametrize(("hour", "minute", "closed"), [
-    (5, 14, False), (5, 15, True), (6, 14, True), (6, 15, False),
-    (10, 29, False), (10, 30, True), (11, 19, True), (11, 20, False),
-])
-def test_windows_are_utc_half_open_through_evaluate(hour, minute, closed):
+@pytest.mark.parametrize(("hour", "minute"), [(5, 15), (5, 45), (6, 14), (10, 30), (11, 0), (11, 19)])
+def test_the_old_clock_windows_no_longer_close(hour, minute):
     now = datetime(2026, 1, 2, hour, minute, tzinfo=timezone.utc)
-    if closed:
-        with pytest.raises(gate.GateClosed, match="inside"):
-            evaluate(now)
-    else:
-        evaluate(now)
+    assert not hasattr(gate, "CLOSED_WINDOWS_UTC") and not hasattr(gate, "require_outside_window")
+    assert evaluate(now).startswith("cpu_peak_5m=")
 
 
-def test_window_in_another_timezone_is_read_in_utc():
-    pacific = timezone(timedelta(hours=-8))
-    with pytest.raises(gate.GateClosed, match="inside 05:15-06:15Z"):
-        evaluate(datetime(2026, 1, 1, 21, 30, tzinfo=pacific))
+def test_check_once_reads_only_cloud_run_and_monitoring_at_any_hour(monkeypatch):
+    """No clock read decides anything and no scheduler is read: inside the old 10:30-11:20Z window the gate opens
+    on a clean read, and still closes on a job that is running (here the daily one the window stood for)."""
+    calls = []
+    inside_old_window = datetime(2026, 1, 2, 10, 45, tzinfo=timezone.utc)
+
+    def gcloud(args, timeout=180):
+        calls.append(args)
+        return list(required_jobs().values()) if args[:3] == ["run", "jobs", "list"] else [execution("example-done")]
+
+    monkeypatch.setattr(gate, "gcloud_json", gcloud)
+    monkeypatch.setattr(gate, "access_token", lambda: "t")
+    monkeypatch.setattr(gate, "fetch_cpu_series", lambda now, token: pages(0.01, 0.01, 0.01))
+    assert gate.check_once(lambda: inside_old_window).startswith("cpu_peak_5m=0.01")
+    assert calls and all(a[0] == "run" for a in calls)
+    running = execution(gate.REQUIRED_JOBS[0], done=False, started=stamp(inside_old_window - timedelta(minutes=15)))
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {gate.REQUIRED_JOBS[0]}"):
+        evaluate(inside_old_window, executions=[execution("example-done"), running])
 
 
-def test_check_once_refuses_a_closed_window_before_any_read(monkeypatch):
-    monkeypatch.setattr(gate, "gcloud_json", lambda *a, **k: pytest.fail("read inside a closed window"))
-    with pytest.raises(gate.GateClosed, match="inside 10:30-11:20Z"):
-        gate.check_once(lambda: datetime(2026, 1, 2, 10, 45, tzinfo=timezone.utc))
-
-
-def test_main_rechecks_the_window_as_its_last_step(monkeypatch, capsys):
-    times = iter([datetime(2026, 1, 2, 5, 15, 1, tzinfo=timezone.utc)])
+def test_main_has_no_last_step_clock_check(monkeypatch, capsys):
     monkeypatch.setattr(gate, "check_once", lambda clock: "summary")
-    assert gate.main(clock=lambda: next(times)) == 3
-    assert capsys.readouterr().out == "GATE_CLOSED: inside 05:15-06:15Z\n"
+    assert gate.main(clock=lambda: datetime(2026, 1, 2, 5, 15, 1, tzinfo=timezone.utc)) == 0
+    assert capsys.readouterr().out.splitlines() == ["summary", "GATE_OPEN"]
 
 
 # ------------------------------------------------------------------ CPU
@@ -99,12 +100,44 @@ def test_a_non_finite_point_after_a_valid_one_closes(bad):
 
 @pytest.mark.parametrize(("cpu", "message"), [
     ([], "too few CPU points"), (pages(0.05), "too few CPU points"), (pages(0.05, 0.05), "too few CPU points"),
-    (pages(0.05, 0.05, 0.05, span_minutes=2), "too few CPU points"),
+    (pages(0.05, 0.05, 0.05, span_minutes=1), "CPU points span 60 s"),
     ([{"timeSeries": [{"points": [{"value": {}}]}]}], "unreadable CPU point"),
 ])
 def test_too_few_or_unreadable_points_close(cpu, message):
     with pytest.raises(gate.GateClosed, match=message):
         evaluate(cpu=cpu)
+
+
+def every_minute(*values, newest_lag=timedelta(minutes=1)):
+    """One point per value, one minute apart, as Cloud SQL samples cpu/utilization (every 60 s), the newest
+    `newest_lag` old."""
+    points = [{"value": {"doubleValue": v},
+               "interval": {"endTime": stamp(QUIET - newest_lag - timedelta(minutes=i))}} for i, v in enumerate(values)]
+    return [{"timeSeries": [{"points": points}]}]
+
+
+def test_the_cpu_span_rule_is_what_3_one_minute_samples_cover():
+    """12-05: reads of 3 points closed as "too few CPU points (3)" with MIN_CPU_POINTS = 3. It was the span rule:
+    three one-minute samples span 120 s, and MIN_CPU_SPAN was 180 s. It is now 120 s."""
+    assert gate.MIN_CPU_POINTS == 3 and gate.MIN_CPU_SPAN == timedelta(minutes=2)
+    assert evaluate(cpu=every_minute(0.05, 0.06, 0.07)).startswith("cpu_peak_5m=0.07 ")
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=every_minute(0.05, 0.25, 0.07))
+    assert str(caught.value) == "pivota-pg CPU peak 0.25 >= 0.2"
+
+
+def test_each_cpu_rule_names_itself_when_it_fails():
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=every_minute(0.05, 0.05))
+    assert str(caught.value) == "too few CPU points in the last 5 min (2, need 3)"
+    undated = every_minute(0.05, 0.05, 0.05)
+    undated[0]["timeSeries"][0]["points"][1]["interval"] = {}
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=undated)
+    assert str(caught.value) == "a CPU point has no readable endTime"
+    with pytest.raises(gate.GateClosed) as caught:
+        evaluate(cpu=pages(0.05, 0.05, 0.05, span_minutes=1.5))
+    assert str(caught.value) == "CPU points span 90 s of the last 5 min (3 points), need 120 s"
 
 
 def test_cpu_points_on_two_pages_are_all_read():
@@ -250,13 +283,79 @@ def test_a_jobs_latest_execution_that_ended_without_a_timestamp_is_finished(comp
         assert evaluate(jobs=jobs).startswith("cpu_peak_5m=")
 
 
-def test_listed_non_db_job_does_not_close(monkeypatch):
-    monkeypatch.setattr(gate, "NON_DB_JOBS", {"example-probe": "reviewed: no database access"})
-    evaluate(executions=[execution("example-done"), execution("example-probe", done=False, started="")])
+PROBE = "example-probe"
+PROBE_ACCOUNT = "probe@example.iam.gserviceaccount.com"
 
 
-def test_reviewed_non_db_list_is_empty():
-    assert gate.NON_DB_JOBS == {}
+def probe_job(*, account=PROBE_ACCOUNT, annotations=None):
+    """A job as `gcloud run jobs list --format=json` gives it: the template's annotations and the task's account."""
+    template = {"metadata": {"annotations": annotations if annotations is not None else
+                             {"run.googleapis.com/execution-environment": "gen2"}},
+                "spec": {"template": {"spec": {"serviceAccountName": account}}}}
+    return {**job(PROBE), "spec": {"template": template}}
+
+
+def probe_running(**kw):
+    """The probe job running (seen by the jobs list and by the executions read) next to a finished execution."""
+    latest = {"name": PROBE + "-x", "creationTimestamp": stamp(QUIET - timedelta(minutes=5))}
+    jobs = {**required_jobs(), PROBE: {**probe_job(**kw), "status": {"latestCreatedExecution": latest}}}
+    running = execution(PROBE, done=False, started=stamp(QUIET - timedelta(minutes=5)))
+    return evaluate(jobs=jobs, executions=[execution("example-done"), running])
+
+
+@pytest.fixture
+def listed_probe(monkeypatch):
+    monkeypatch.setattr(gate, "NON_DB_JOBS", {PROBE: {"service_account": PROBE_ACCOUNT, "reason": "reviewed: test"}})
+
+
+def test_listed_non_db_job_with_its_account_and_no_route_does_not_close(listed_probe):
+    assert probe_running().startswith("cpu_peak_5m=")
+    assert probe_running(annotations={}).startswith("cpu_peak_5m=")
+
+
+@pytest.mark.parametrize("route", gate.DB_ROUTE_ANNOTATIONS)
+def test_listed_non_db_job_that_gained_a_database_route_closes(listed_probe, route):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(annotations={"run.googleapis.com/execution-environment": "gen2", route: "x"})
+
+
+@pytest.mark.parametrize("account", ["sa-worker@example.iam.gserviceaccount.com", "", None])
+def test_listed_non_db_job_on_another_account_closes(listed_probe, account):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(account=account)
+
+
+@pytest.mark.parametrize("annotations", [["not", "a", "dict"], "x"])
+def test_listed_non_db_job_with_unreadable_annotations_closes(listed_probe, annotations):
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(annotations=annotations)
+
+
+def test_an_entry_without_an_account_never_exempts(monkeypatch):
+    monkeypatch.setattr(gate, "NON_DB_JOBS", {PROBE: {"service_account": "", "reason": "reviewed: test"}})
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running(account="")
+
+
+def test_listed_non_db_job_missing_from_the_jobs_list_closes(listed_probe):
+    running = execution(PROBE, done=False, started=stamp(QUIET - timedelta(minutes=5)))
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        evaluate(executions=[execution("example-done"), running])
+
+
+def test_an_unlisted_job_without_a_route_still_closes():
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {PROBE}"):
+        probe_running()
+
+
+def test_reviewed_non_db_list_is_exactly_the_reviewed_entry():
+    assert set(gate.NON_DB_JOBS) == {"pot-ebay-deletion-worker"}
+    assert gate.NON_DB_JOBS["pot-ebay-deletion-worker"]["service_account"] == \
+        "sa-pot-ebay-worker@pivota-prod.iam.gserviceaccount.com"
+    assert all(entry.get("reason") for entry in gate.NON_DB_JOBS.values())
+    assert set(gate.DB_ROUTE_ANNOTATIONS) == {
+        "run.googleapis.com/cloudsql-instances", "run.googleapis.com/vpc-access-connector",
+        "run.googleapis.com/vpc-access-egress", "run.googleapis.com/network-interfaces"}
 
 
 @pytest.mark.parametrize(("jobs", "executions", "message"), [
@@ -392,3 +491,151 @@ def test_token_failures_close_even_with_output(monkeypatch, returncode, stdout):
                         lambda *a, **k: subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=""))
     with pytest.raises(gate.GateClosed, match="no access token"):
         gate.access_token()
+
+
+# ------------------------------------------------------------------ age at the read that saw the run (12-04)
+# Prod's ALL-executions read takes ~77 s. Judged against the time AFTER every read, a minute cron that the jobs
+# list (read first) saw running looked older than 60 s, so the gate closed at once as "long-running" instead of
+# re-reading. The age is now taken at the START of the read that saw the run.
+
+SLOW_READ = timedelta(seconds=80)
+
+
+def named(row, name):
+    row.setdefault("metadata", {})["name"] = name
+    return row
+
+
+def test_a_short_run_seen_by_the_jobs_list_is_short_even_after_a_slow_read():
+    jobs_read = QUIET - SLOW_READ
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(jobs_read - timedelta(seconds=10))}
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    # Without the read times (the old behaviour) the same run is 90 s old at `now`: long-running.
+    with pytest.raises(gate.GateClosed, match="long-running") as caught:
+        evaluate(jobs=jobs)
+    assert not isinstance(caught.value, gate.ShortRunClosed)
+    # With them it is 10 s old at the read that saw it: a short run, re-read (and still CLOSED).
+    with pytest.raises(gate.ShortRunClosed, match=CRON):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
+
+
+def test_a_run_long_at_the_read_that_saw_it_still_closes_at_once():
+    jobs_read = QUIET - SLOW_READ
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(jobs_read - timedelta(seconds=61))}
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    with pytest.raises(gate.GateClosed, match="long-running") as caught:
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), executions=[execution("example-done")], jobs=jobs,
+                      per_job={}, seen={"jobs": jobs_read, "executions": QUIET})
+    assert not isinstance(caught.value, gate.ShortRunClosed)
+
+
+@pytest.mark.parametrize("where", ["executions", "per_job"])
+def test_each_read_ages_its_own_rows(where):
+    read = QUIET - SLOW_READ
+    row = execution(CRON, done=False, started=stamp(read - timedelta(seconds=20)))
+    kwargs = {"executions": [execution("example-done")], "per_job": {}}
+    if where == "executions":
+        kwargs["executions"] = [execution("example-done"), row]
+        seen = {"jobs": read, "executions": read}
+    else:
+        kwargs["per_job"] = {gate.REQUIRED_JOBS[0]: [row]}
+        seen = {"jobs": read, "executions": QUIET, f"per_job:{gate.REQUIRED_JOBS[0]}": read}
+    with pytest.raises(gate.ShortRunClosed):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen=seen, **kwargs)
+    # The same row aged at another read's time (here `now`) is long: each read's own time is what counts.
+    with pytest.raises(gate.GateClosed, match="long-running"):
+        gate.evaluate(QUIET, pages=pages(0.05, 0.06, 0.07), jobs=required_jobs(), seen={}, **kwargs)
+
+
+@pytest.mark.parametrize("later_read", ["executions", "per_job"])
+def test_a_latest_execution_a_later_read_shows_finished_has_ended(later_read):
+    owner = CRON if later_read == "executions" else gate.REQUIRED_JOBS[0]
+    latest = {"name": owner + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    jobs = {**required_jobs(), owner: job(owner, latest=latest)}
+    done = named(execution(owner), owner + "-x")
+    if later_read == "executions":
+        assert evaluate(jobs=jobs, executions=[execution("example-done"), done]).startswith("cpu_peak_5m=")
+    else:  # the job's OWN per-job list
+        assert evaluate(jobs=jobs, per_job={owner: [done]}).startswith("cpu_peak_5m=")
+
+
+@pytest.mark.parametrize("other", ["still running", "another name", "no name"])
+def test_a_latest_execution_not_shown_finished_by_name_still_counts(other):
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    if other == "no name":
+        latest.pop("name")
+        row = named(execution(CRON), "")
+    elif other == "another name":
+        row = named(execution(CRON), CRON + "-y")
+    else:
+        row = named(execution(CRON, done=False, started=stamp(QUIET - timedelta(seconds=90))), CRON + "-x")
+    jobs = {**required_jobs(), CRON: job(CRON, latest=latest)}
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=jobs, executions=[execution("example-done"), row])
+
+
+def test_check_once_records_when_each_read_started(monkeypatch):
+    """Each read's time is taken BEFORE it runs: the fake reads move the clock on, as prod's slow reads do."""
+    now = {"t": QUIET - timedelta(seconds=300)}
+    took = {"jobs": 3, "executions": 77, "per_job": 2}
+    seen_by_evaluate = {}
+
+    def fake_evaluate(when, *, pages, executions, jobs, per_job, seen=None):
+        seen_by_evaluate.update(now=when, seen=dict(seen))
+        return "summary"
+
+    def gcloud(args, timeout=180):
+        kind = "jobs" if args[:3] == ["run", "jobs", "list"] else ("per_job" if "--job" in args else "executions")
+        now["t"] += timedelta(seconds=took[kind])
+        return list(required_jobs().values()) if kind == "jobs" else [execution("example-done")]
+
+    monkeypatch.setattr(gate, "gcloud_json", gcloud)
+    monkeypatch.setattr(gate, "access_token", lambda: "t")
+    monkeypatch.setattr(gate, "fetch_cpu_series", lambda when, token: pages(0.01, 0.01, 0.01))
+    monkeypatch.setattr(gate, "evaluate", fake_evaluate)
+    start = now["t"]
+    assert gate.check_once(lambda: now["t"]) == "summary"
+    s = lambda seconds: start + timedelta(seconds=seconds)
+    assert seen_by_evaluate == {"now": s(3 + 77 + 2 + 2), "seen": {
+        "jobs": s(0), "executions": s(3),
+        f"per_job:{gate.REQUIRED_JOBS[0]}": s(3 + 77), f"per_job:{gate.REQUIRED_JOBS[1]}": s(3 + 77 + 2)}}
+
+
+def stale_reference_jobs():
+    latest = {"name": CRON + "-x", "creationTimestamp": stamp(QUIET - timedelta(seconds=90))}
+    return {**required_jobs(), CRON: job(CRON, latest=latest)}
+
+
+@pytest.mark.parametrize("where", ["executions", "per_job of another job", "per_job, foreign label"])
+def test_a_finished_row_of_another_job_does_not_clear_a_reference(where):
+    other = named(execution("other-job"), CRON + "-x")  # same execution name, another job's label
+    if where == "executions":
+        kwargs = {"executions": [execution("example-done"), other]}
+    elif where == "per_job of another job":
+        kwargs = {"per_job": {gate.REQUIRED_JOBS[0]: [named(execution(gate.REQUIRED_JOBS[0]), CRON + "-x")]}}
+    else:  # a row with CRON's label inside another job's per-job list does not count either
+        kwargs = {"per_job": {gate.REQUIRED_JOBS[0]: [named(execution(CRON), CRON + "-x")]}}
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), **kwargs)
+
+
+@pytest.mark.parametrize("rule", ["all tasks failed", "Completed=False"])
+def test_a_row_finished_only_by_the_failed_rules_does_not_clear_a_reference(rule):
+    row = named(execution(CRON, done=False, started=stamp(QUIET - timedelta(seconds=90))), CRON + "-x")
+    if rule == "all tasks failed":
+        row["spec"] = {"taskCount": 1}
+        row["status"]["failedCount"] = 1
+    else:
+        row["status"]["conditions"] = [{"type": "Completed", "status": "False"}]
+    assert gate.execution_finished(row)  # the row itself counts as ended...
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), executions=[execution("example-done"), row])  # ...the reference stays
+
+
+@pytest.mark.parametrize("value", ["garbage", True, {"a": 1}, "2026-01-02 07:00:00"])
+def test_an_unreadable_completion_time_does_not_clear_a_reference(value):
+    row = named(execution(CRON), CRON + "-x")
+    row["status"]["completionTime"] = value
+    with pytest.raises(gate.GateClosed, match=f"long-running database job execution\\(s\\): {CRON}"):
+        evaluate(jobs=stale_reference_jobs(), executions=[execution("example-done"), row])

@@ -4,6 +4,47 @@
 
 **Decision owner:** Founder. **Runtime owners:** the backend's `offers.resolve` code owner and the agent gateway's `get_offers` code owner, to be named at acceptance. Both are needed: the backend cuts the offer list before the gateway sees it, and the gateway reads merchants live after that cut.
 
+## Amendment 3 (owner, 2026-12-01): offers found through a granted feed
+
+*Decided by the owner on 2026-12-01; this ADR stays Proposed. Where it conflicts with the amendments or the text below, this amendment governs. ADR-031 Amendment 3 lists which points are the owner's; the rest carries them out. Companions: ADR-031 Amendment 3, ADR-032 Amendment 3, ADR-033 Amendment 4.*
+
+1. **Match values.** A feed match that passed its check in the request takes what a live one takes: `confirmed` is `exact`, `likely` is `loose`. Only a `confirmed` match at variant grain is `comparable`.
+2. **Every fact other than the match is the door's or a stored seller fact.** The price and stock have `live_read` as their source. The match keeps `match` as its source, and `match.basis` may name a feed as the kind of source of a field, never which feed, and only where `show` allows.
+3. **`found_via`** gains the value `feed`, with the snapshot's time, beside the time the door answered. It names no platform and no seller.
+4. **What was asked.** The answer says whether granted feeds were consulted for the product. It claims nothing about their answering in time, because none is read in the request.
+5. **The order and its version do not change.** Finding an offer through a feed is not a rule.
+6. **The admitted-sellers filter** applies to it from the moment `FEED_RECALL` is `on`, as Amendment 2 does for a seller found live.
+7. **Text this amendment overrides:** Amendment 1 items 2 and 3, whose live match values and `found_via` gain the feed case; item 4's "kinds of source that were asked" and "whether each answered", for feeds; and the admitted-sellers filter's "once ADR-033 is built", for a seller found through a feed. Amendment 1 item 7's switches are unchanged and bind it (ADR-031 Amendment 3, item 17).
+
+## Amendment 2 (owner, 2026-11-29): the admitted-sellers filter for offers found live
+
+*Decided by the owner on 2026-11-29; this ADR stays Proposed. Where it conflicts with Amendment 1 or the text below, this amendment governs. Companions: ADR-031 Amendment 2, ADR-032 Amendment 2, ADR-033 Amendment 2.*
+
+1. **For a seller found live, the admitted-sellers filter applies from the moment `LIVE_LANE_SERVE` is `on`**, not once ADR-033 is built. Such a seller is admitted as ADR-033 Amendment 2, item 1 says: a served tier, or the live checks passed in the same request.
+2. **Text this amendment overrides:** the admitted-sellers filter's "once ADR-033 (accepted 2026-11-26) is built", for a seller found live only.
+
+## Amendment 1 (owner, 2026-11-26): offers found live are labelled, and only confirmed ones compete
+
+*Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-031 Amendment 1, ADR-032 Amendment 1, ADR-033 Amendment 1.*
+
+1. **The best-offer filter gains a condition.** An offer is never the best offer unless it is `comparable`: it is for the listing asked about, or it is matched to that listing at variant grain, either live (`confirmed`, ADR-032 Amendment 1) or by a stored match.
+2. **Rule 0 keeps its one meaning, the fit tier.** A live `confirmed` match takes the value `exact`. A live `likely` match takes the value `loose`. Nothing new is added to the order, so this ships as part of version 1.
+3. **Each offer carries its match.** The fields are:
+   - `match.status`: `confirmed` or `likely`;
+   - `match.basis`: which fields agreed, and the source of each;
+   - `match.grain`: variant or family;
+   - `found_via`: the lane and the time it answered;
+   - `comparable`: as item 1 defines it.
+
+   `rank_facts` carries the match as rule `match`.
+4. **The answer says what was asked.** It names the kinds of source that were asked (our catalog, a platform catalog, store doors) and whether each answered inside the budget. It never names a seller, and never one that was not admitted. It flags a product that no source returned.
+5. **Recorded for D3, the later product ranking.** For `get_alternatives`, the owner defines a dupe as a product of another brand that does the same job, at any price (owner, 2026-11-26). A same-brand product that does the same job is an alternative, not a dupe. The relationship graph's rule that a dupe costs no more than the product is removed when D3 is built.
+6. **ADR-033 is accepted** (owner, 2026-11-26), with its own Amendment 1. The "Related" entry and the admitted-sellers filter below are updated to say so.
+7. **Switch.** The match fields and the new filter condition ride the gateway switch this ADR already names for its reason fields. Serving live offers at all is gated by ADR-031's `LIVE_LANE_SERVE`.
+8. **Text below that this amendment overrides:**
+   - the best-offer filter, which gains item 1's condition;
+   - rule 0's row and the `match` value types: a live `confirmed` match takes the value `exact`, and a live `likely` match takes `loose` (item 2).
+
 ## Related
 
 - **ADR-002 (accepted):** every statement to an agent carries its evidence type and provenance. Today `get_offers` emits `evidence.grade: null`, `evidence.method: 'merchant_reported'` and `evidence.sources: []` on every offer.
@@ -21,7 +62,7 @@
   - a completable offer ranks above every click-out, even at a higher price;
   - among completable offers, ADR-027 Q6 orders them;
   - Phase C switches this on per market after the completion success rate is measured.
-- **ADR-033 (proposed):**
+- **ADR-033 (accepted 2026-11-26, with Amendment 1):**
   - only admitted sellers are offered;
   - the admission tier stays internal;
   - an agent is never told which seller was left out or why;
@@ -90,7 +131,7 @@ One order governs both the list and the best offer, for `get_offers`. From P2, `
 
 **Filters, before ordering:**
 
-- Only admitted sellers for the brand and the buyer's market, once ADR-033 is accepted and built.
+- Only admitted sellers for the brand and the buyer's market, once ADR-033 (accepted 2026-11-26) is built.
 - Only offers in the buyer market's currency (ADR-026, built).
   - In a market the registry marks domestic-only, only domestic offers (not built).
 - One retailer counts as one seller (ADR-026, not built), and its domestic storefront is preferred.

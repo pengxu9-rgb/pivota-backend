@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from db.database import database
+from services.purchase_item_evidence import enabled_for as capture_item
 from services.commerce_attribution_service import (
     close_external_order_conversion,
     extract_click_id_from_note_attributes,
@@ -51,6 +52,7 @@ from services.conversion_click_claims import (
     is_skipped_claimed,
 )
 from services.shopify_transactions_service import DEFAULT_API_VERSION
+from services import payment_method_names
 
 logger = logging.getLogger("external_conversion_poller")
 
@@ -121,10 +123,14 @@ _INTER_MERCHANT_SLEEP_ENV = "EXTERNAL_CONVERSION_POLLER_INTER_MERCHANT_SLEEP_S"
 _MAX_MERCHANTS_PER_TICK_ENV = "EXTERNAL_CONVERSION_POLLER_MAX_MERCHANTS_PER_TICK"
 
 # Trim the payload: only the fields the closure needs.
+# Every top-level key the close reads from an order, and nothing else: _process_order,
+# shopify_order_total_to_cents, the closer's `shopify_order` copy, and `test` for
+# test_traffic.classify_test_traffic (a Shopify test order is stamped test traffic, never store GMV).
+# Pinned by tests/test_t2_2b_read_orders_poller.py, which records what the real path reads.
 _ORDER_FIELDS = (
     "id,name,order_number,financial_status,note_attributes,"
     "total_price,current_total_price,total_price_set,current_total_price_set,"
-    "currency,created_at,processed_at,updated_at"
+    "currency,created_at,processed_at,updated_at,payment_gateway_names,test"
 )
 
 _POLLER_ENABLED_ENV = "EXTERNAL_CONVERSION_POLLER_ENABLED"
@@ -430,6 +436,8 @@ async def _process_order(
         return "no_order_id"
     cents, currency = shopify_order_total_to_cents(order)
     converted_at = _parse_dt(order.get("processed_at")) or _parse_dt(order.get("created_at")) or converted_at_default
+    # What the shopper paid with: `payment_gateway_names` only (services/payment_method_names).
+    paid_with, paid_gateways = payment_method_names.from_shopify_order(order)
     # Idempotency + click gate + edge upsert all live inside this call (T2-2). mig 230: a
     # cart-link Reap purchase's click is also closed by Reap under another key, so it goes
     # through the first-writer-wins claim; every other click reaches the same close with the
@@ -443,8 +451,11 @@ async def _process_order(
         currency=currency,
         converted_at=converted_at,
         note_attrs_or_payload=order,
+        payment_methods=paid_with,
+        payment_gateways=paid_gateways,
         # ADR-009 §D3: the store we polled IS the converting store-of-record.
         converting_shop_domain=shop_domain,
+        **({"shopify_receipt_source": "poller"} if capture_item(merchant_id, shop_domain) else {}),
     )
     if is_skipped_claimed(result):
         # Reap already closed this cart-link sale's click (mig 230). NOT "closed": nothing was.
@@ -499,12 +510,15 @@ async def poll_external_conversions_for_merchant(
     run_started = now
     summary["updated_at_min"] = updated_at_min.astimezone(timezone.utc).isoformat()
 
+    fields = _ORDER_FIELDS
+    if capture_item(merchant_id, shop_domain):
+        fields += ",cancelled_at,line_items"
     base_params = {
         "status": "any",
         "financial_status": "paid",
         "limit": ORDERS_PAGE_LIMIT,
         "updated_at_min": updated_at_min.astimezone(timezone.utc).isoformat(),
-        "fields": _ORDER_FIELDS,
+        "fields": fields,
     }
 
     page_info: Optional[str] = None
@@ -515,7 +529,13 @@ async def poll_external_conversions_for_merchant(
         # Shopify forbids other filter params alongside a page_info cursor, so
         # subsequent pages carry only limit + page_info (same rule the
         # promotions-sync paginator follows).
-        params = {"limit": ORDERS_PAGE_LIMIT, "page_info": page_info} if page_info else base_params
+        # `fields` is allowed with a cursor, and every page needs it: without it a later page comes back
+        # as whole orders, card details and buyer contact included, though the closer reads none of it.
+        params = (
+            {"limit": ORDERS_PAGE_LIMIT, "page_info": page_info, "fields": fields}
+            if page_info
+            else base_params
+        )
         try:
             orders, next_cursor = await _fetch_orders_page(
                 shop_domain=shop_domain,

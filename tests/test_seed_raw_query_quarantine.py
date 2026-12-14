@@ -35,6 +35,7 @@ import pytest
 from services.external_seed_search import (
     EXTERNAL_SEED_SERVING_SELECT_LIST,
     build_seed_quarantine_anti_join,
+    seed_exclusion_clause,
 )
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -73,6 +74,11 @@ def _render_seed_queries(relpath: str) -> list[tuple[int, str]]:
                 src = ast.unparse(v.value)
                 if "_seed_quarantine_clause" in src:
                     parts.append(build_seed_quarantine_anti_join())
+                elif "_seed_exclusion_clause" in src:
+                    # ADR-033 P4's serving-only exclusion fragment, rendered for real ("" with
+                    # SELLER_EXCLUSION off, which is how this file runs; tests/
+                    # test_seller_exclusion_points.py runs the same statements with it on).
+                    parts.append(seed_exclusion_clause())
                 elif "_EXTERNAL_SEED_SERVING_SELECT_LIST" in src:
                     # The shared serving column list is the SELECT list, not a
                     # predicate: render it for real (the fixture table carries

@@ -4,6 +4,9 @@ from fastapi.testclient import TestClient
 
 from routes import auth_routes as auth_routes_module
 from utils.auth import hash_password as bcrypt_hash_password
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 
 def test_auth_signin_accepts_users_table_when_employees_missing(monkeypatch):

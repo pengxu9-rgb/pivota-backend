@@ -130,6 +130,18 @@ async def mint_storefront_cart_referral(
     # status. Before the assertion, so an unknown market burns no nonce.
     if not referrals.market_is_known(body.market):
         return _refuse(BAD_BODY_STATUS, "market_unknown")
+    # ADR-033 P4: no cart referral for a seller a person excluded (409 seller_excluded), nor while that cannot be
+    # checked and no snapshot can decide (503 seller_check_unavailable). Before the assertion: a refused seller
+    # burns no nonce. Nothing is read with SELLER_EXCLUSION off.
+    from services.seller_admission import exclusion_check as _sx
+
+    try:
+        await _sx.require_seller_not_excluded(
+            domain=body.seller_host, merchant_id=body.merchant_id, market=body.market,
+            surface="storefront_referral",
+        )
+    except _sx.SellerRefused as exc:
+        return JSONResponse(status_code=exc.status, content=_sx.refusal_body(exc))
     context = await adopt_forwarded_owner(request, caller, ops=(referrals.REFERRAL_OP,))
     partner = _adopted_partner(context)
     try:

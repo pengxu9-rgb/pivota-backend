@@ -687,11 +687,14 @@ async def _submit_indexnow_transitions(
     # crawl of a live page (organic discovery still finds it); truncating
     # removals leaves a dead URL advertised, which is the churn this exists to
     # stop. Order encodes that priority.
-    transition_urls = (removed + added)[:10_000]
+    # With SELLER_EXCLUSION on (ADR-033 P4) the pings are batched and capped per run instead.
     try:
-        from services.indexnow import submit_urls
+        from services.indexnow import submit_transitions
 
-        await submit_urls(transition_urls)
+        sent = await submit_transitions(removed, added)
+        if sent:
+            summary["indexnow_submitted"] = sent["submitted"]
+            summary["indexnow_deferred"] = sent["deferred"]
     except Exception as exc:  # noqa: BLE001
         logger.warning("nightly_index_health: indexnow submit failed: %s", exc)
 

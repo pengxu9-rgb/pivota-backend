@@ -176,6 +176,42 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
   none: they are counted, never silently dropped. A completed purchase's token was used to pay: not an
   orphan.
 
+── ADR-030 D11'S RUN CONDITION (dark: only while PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`) ─────
+
+  The create door checks the condition once (services/payment_orchestration/agent_run_condition). A
+  purchase then lives for minutes to hours, and a merchant can challenge the rail's agent on another
+  purchase meanwhile, so the worker checks again, and records a challenge it meets itself:
+
+  THE RE-CHECK runs right before each send that starts or continues the rail's work at the merchant, never
+                           on a read, a reconcile or a hold:
+                             the VIC quote (`_start_vic_order`; the rail prices the cart at the merchant),
+                             the token request (`_start_token`; nothing is minted for a closed merchant),
+                             the relay that carries the token into the merchant checkout (`_authorizing`,
+                             both the `paid` relay and the await poll's).
+                           Not met (no fresh protocol fact, an open challenge or block on this rail, or either
+                           record unreadable): nothing is sent, and the code is `merchant_not_eligible`, the
+                           create door's own answer for the same cause. Before the quote or the token (in
+                           `quoting`: no order, no token) the purchase is REFUSED, an unreadable record
+                           included. At the relay (a token minted, perhaps approved) a DEFINITE no FAILS it,
+                           like the relay's other pre-send failures, and the token stays on the rail as an
+                           orphan (counted below); an unreadable record (and no definite no) is a HOLD
+                           instead: nothing sent, `merchant_check_unavailable` after the schedule's count,
+                           asked again next tick, bounded by the approval page's deadline
+                           (`_run_condition_at_relay`). A send already out (a VIC order at the rail, a
+                           checkout set up and confirmed in the same step) is not reached: nothing here can
+                           call it back.
+  THE CHALLENGE RECORD    the checkout's definite `captcha-failed` (success exactly false: nothing was
+                           submitted) records one event, kind `captcha`, source `worker`, for this purchase
+                           and this rail's merchant (db/partner_agent_merchant_blocks.record_block), BEFORE
+                           the purchase fails. A retry after a crash is the same event (one purchase, one
+                           event). The record closes the merchant to this rail's agent until an operator
+                           clears it on D11's evidence. A failed write is logged at ERROR (an operator
+                           records it by hand) and the purchase fails all the same. `form-error` and
+                           `pay-disabled` are not challenges; an ambiguous answer (a 403, a contradictory
+                           captcha with success true) is held as before and records nothing.
+  Off (the setting does not name `a2a`): nothing is read or written, and every step is exactly as before.
+  The setting is read in the WORKER's own environment: it must be set on the worker service as well as web.
+
 ── THE WRITE DISCIPLINE (the rail cannot deduplicate: a new idempotency key per call) ──────────
 
   1. `mark_pending_write` BEFORE the call. None means do not send (lost the row, or a write is already
@@ -192,7 +228,8 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
      payment conversation (`<id>_p`) only ever hosts the token flow, because the client's allowlist has
      no action that starts a money flow; the money-result park is the backstop if that ever changes.
      A write left pending by a step that CRASHED (`worker_error`) is never cleared unread: its answer may
-     have been a money result whose park never landed, so it waits for a human. A token whose answer nobody saw is left
+     have been a money result whose park never landed, so it waits for a human, with a code the buyer's
+     page reads as "checking" and the line the hold alert counts. A token whose answer nobody saw is left
      unused on the rail: it is bound to this order and was never approved. Every other pending write
      is never resent by this module: it is reported (`pending_write_unreconcilable`) and stays pending
      for a human or a later reconciler.
@@ -203,16 +240,22 @@ Nothing here logs the buyer's email or address, the member id, or a rail URL.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import db.a2a_rail_ledger as ledger
-from services.payment_orchestration import a2a_rail, a2a_shipping_address, checkout_amounts, vic_order
+import db.partner_agent_merchant_blocks as agent_blocks
+from services import offer_payments
+from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
+from services.payment_orchestration import shopify_link_evidence as live_link
+from utils.money import ZERO_DECIMAL_CURRENCIES
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +268,10 @@ BOUND_SCHEDULE = (60, 180, 420, 900)
 #: until the attempts cap; then the purchase fails. Such a write moves no money, so failing is safe,
 #: and without the bound a row whose reads keep failing would never end (the sweep skips it).
 RECONCILE_LIMIT_SECONDS = 1800
+#: A purchase whose card page never opened: the rail never answered the binding requests it was sent.
+BINDING_NOT_STARTED = "binding_not_started"
+#: The consent gate is on and a locked purchase has no approval consent: it ends before any token is asked for.
+APPROVAL_CONSENT_MISSING = "approval_consent_missing"
 #: Seconds until the next poll, by situation.
 POLL_BINDING = 20
 POLL_RETRY = 60
@@ -237,6 +284,17 @@ POLL_SHIPPING_ADDRESS = 60
 SHIPPING_ADDRESS_REQUIRED = a2a_shipping_address.SHIPPING_ADDRESS_REQUIRED
 SHIPPING_ADDRESS_EXPIRED = a2a_shipping_address.SHIPPING_ADDRESS_EXPIRED
 SHIPPING_ADDRESS_NOT_COLLECTED = a2a_shipping_address.SHIPPING_ADDRESS_NOT_COLLECTED
+#: The buyer's card choice before the token (AGENPAS_CARD_PICKER_ENABLED, `_await_card_choice`): how long a locked
+#: purchase waits for the buyer to confirm a card on the AgenPas page, from when it starts waiting; then the sweep ends
+#: it `expired` / `buyer_action_expired`. Nothing was minted, so ending it is safe.
+CARD_CHOICE_SECONDS = 1800
+#: How often a waiting purchase re-reads the buyer's cards (a card added or removed meanwhile). The gateway's write
+#: makes it due at once, so this is a backstop, not the buyer's latency.
+POLL_CARD_CHOICE = 120
+CARD_CHOICE_REQUIRED = ledger.CARD_CHOICE_REQUIRED
+#: The park code while the card choice runs but the row was read without its columns (a deferred heal of migration
+#: 300): nothing is minted (it would be minted without the buyer's confirmation); the next tick after the heal goes on.
+CARD_CHOICE_SCHEMA_INCOMPLETE = "card_choice_schema_incomplete"
 
 ADD_METHOD = ("payment.method-add", "submit")
 BOUND = ("payment.method-add-required-card", "bound")
@@ -285,16 +343,19 @@ POLL_APPROVAL = 15
 #: (A2A_RAIL_CHECKOUT_STEP_ENABLED) is on too (`token_step_enabled`, a2a_rail rule 6), and purchases park as
 #: `token_step_refused_production`.
 A2A_RAIL_TOKEN_STEP_ENABLED_ENV = "A2A_RAIL_TOKEN_STEP_ENABLED"
-#: The currencies a token may be requested in (a2a_rail.TOKEN_CURRENCIES; the router refuses the others
-#: at create, and the token step refuses them again).
+#: The rail's measured currency (a2a_rail.TOKEN_CURRENCIES). The token and ceiling steps take the currencies of
+#: the markets switched on (a2a_markets.enabled_currencies, read per call: this set by default); the router
+#: refuses the others at create, and these steps refuse them again.
 TOKEN_CURRENCIES = a2a_rail.TOKEN_CURRENCIES
 
 #: The code an approved purchase ends with while no pay step exists (the order protocol's).
 PAY_STEP_UNAVAILABLE = "pay_step_unavailable"
 
 PARKED_STATES = frozenset({"paying"})
-#: Claims of an `opened` purchase before it fails. Waiting on the buyer is not counted (the ledger),
-#: and `paying` is never capped (money may be moving; only the rail's answer ends it).
+#: Claims of an `opened` purchase before it fails. The ledger's claim (db/a2a_rail_ledger._CLAIM_SQL) does not
+#: count a claim of a row waiting on the buyer: `needs_payment_method` / `awaiting_authorization`, the card
+#: choice's park, and the shipping-address park while its deadline is set and still ahead (the deadline, not
+#: this cap, ends that wait). `paying` is never capped (money may be moving; only the rail's answer ends it).
 MAX_OPENED_ATTEMPTS = 20
 #: Requeue a claim only after this long: longer than the job's 300 s run deadline.
 STALE_LEASE_SECONDS = 600
@@ -351,8 +412,16 @@ def _paid_state(row: Mapping[str, Any]) -> Tuple[int, Optional[str]]:
     return sent, variant
 
 
+def _card_consent_code(sends: int) -> str:
+    """The wait's park code with its count (ledger.card_consent_sends is its one parser)."""
+    return f"{ledger.CARD_CONSENT_REQUIRED}:{sends}" if sends else ledger.CARD_CONSENT_REQUIRED
+
+
 def _schedule_prefix(row: Mapping[str, Any]) -> str:
     """The schedule a code carries (`bound_sent:<n>` or `paid_sent:<n>:<variant>`), or ''."""
+    if ledger.card_consent_waits(row):
+        sends = ledger.card_consent_sends(row.get("last_error_code"))
+        return "" if sends is None else _card_consent_code(sends)
     if _bound_count(row):
         return f"bound_sent:{_bound_count(row)}"
     sent, variant = _paid_state(row)
@@ -364,11 +433,11 @@ def _token_active(row: Mapping[str, Any]) -> bool:
 
 
 def _sticky(row: Mapping[str, Any]) -> bool:
-    """A marker no later write may replace: money seen (parked for good), the token ACTIVE, or a VIC order
-    or a checkout held for a human (`_vic_held`, `_checkout_held`)."""
+    """A marker no later write may replace: money seen (parked for good), the token ACTIVE, or a VIC order,
+    a checkout or a card request held for a human (`_vic_held`, `_checkout_held`, HELD_WAIT)."""
     return (
         "money_result_seen" in str(row.get("last_error_code") or "") or _token_active(row) or _vic_held(row)
-        or _checkout_held(row)
+        or _checkout_held(row) or str(row.get("last_error_code") or "").endswith(HELD_WAIT)
     )
 
 
@@ -410,13 +479,14 @@ class _Step:
             component=pair[0], action=pair[1], payload=dict(payload or {}),
         )
 
-    async def release(self, seconds: int, code: Optional[str] = None) -> None:
+    async def release(self, seconds: int, code: Optional[str] = None) -> bool:
         # A schedule's count (`bound` or `paid`) rides in last_error_code; a later reason is appended to
         # it, never written over it, or one failed read would reset the schedule to its first slot.
         prefix = _schedule_prefix(self.row)
         if code is not None and prefix and not code.startswith(("bound_sent:", "paid_sent:")):
             code = f"{prefix}:{code}"[:64].rstrip(":")
-        await ledger.release_claim(self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code)
+        return await ledger.release_claim(
+            self.id, self.worker, next_poll_at=_later(seconds), last_error_code=code) is not None
 
     async def methods(self) -> Tuple[Optional[List[Dict[str, Any]]], Any]:
         """The buyer's cards on the rail (a read), or (None, result) when the read failed."""
@@ -453,6 +523,91 @@ def _method(methods: List[Dict[str, Any]], method_id: Optional[str]) -> Optional
     return next((m for m in methods if method_id and m.get("id") == method_id), None)
 
 
+def _card_options(methods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The buyer's ACTIVE cards as the choice offers them, newest first (the order `_active_method` reads), at most
+    ledger.CARD_OPTIONS_MAX: the rail id and the three display attributes. A card whose id the ledger would refuse
+    (never a card number) is left out, never stored."""
+    active = [m for m in methods if m.get("status") == "ACTIVE" and isinstance(m.get("id"), str) and m["id"]]
+    active.sort(key=lambda m: _created_at(m.get("created_at")), reverse=True)
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for m in active:
+        if m["id"] in seen:
+            continue  # the rail listed one card twice: offered once (the newest entry), never a list the ledger refuses
+        seen.add(m["id"])
+        option = {"id": m["id"], "network": m.get("payment_brand"), "last4": m.get("last4"),
+                  "added_at": m.get("created_at")}
+        try:
+            ledger.card_options_text([option])
+        except ValueError:
+            continue
+        out.append(option)
+        if len(out) == ledger.CARD_OPTIONS_MAX:
+            break
+    return out
+
+
+def _card_choice_ready(row: Mapping[str, Any]) -> bool:
+    """The row was read with the card-choice columns (migration 300)."""
+    return "card_options" in row and "card_confirmed_at" in row
+
+
+def _new_card_mode(row: Mapping[str, Any]) -> bool:
+    """The buyer asked for a new card from the card choice (migration 301) and none is confirmed yet: the binding waits
+    for THAT card (never another ACTIVE one), and it becomes the confirmed card once bound."""
+    return (
+        ledger.card_picker_active() and row.get("card_new_requested_at") is not None
+        and row.get("card_confirmed_at") is None
+    )
+
+
+async def _confirm_new_card(s: _Step) -> bool:
+    """Before a binding moves back to `quoting`: in new-card mode, take the bound card as the buyer's confirmed card.
+    False when that write lost its race (the step must not move the row)."""
+    if not _new_card_mode(s.row):
+        return True
+    method_id = str(s.row.get("payment_method_id") or "")
+    return bool(method_id) and await ledger.confirm_new_card_as_holder(s.id, s.worker, method_id=method_id) is not None
+
+
+def _needs_card_choice(row: Mapping[str, Any]) -> bool:
+    """The token may not be asked for yet: the card choice runs (its dial and the consent gate) and the buyer has not
+    confirmed the card. A row read WITHOUT the columns counts as unconfirmed: fail closed (`_await_card_choice` parks)."""
+    return ledger.card_picker_active() and (not _card_choice_ready(row) or row.get("card_confirmed_at") is None)
+
+
+async def _await_card_choice(s: _Step) -> str:
+    """The order is locked and nothing is minted: wait for the buyer to confirm a card on the AgenPas page. Reads the
+    buyer's cards (a read), offers the ACTIVE ones and names the default (the card the row names if still ACTIVE, else
+    the newest), then parks; the gateway's confirmation makes the row due at once. No card left: nothing can be minted.
+    A row read without the card-choice columns (a deferred heal) is parked unread: never minted unconfirmed."""
+    if not _card_choice_ready(s.row):
+        logger.error("a2a_rail_worker: card choice columns missing purchase=%s; parked", s.id)
+        await s.release(POLL_PARKED, CARD_CHOICE_SCHEMA_INCOMPLETE)
+        return "parked"
+    if s.row.get("card_new_requested_at") is not None:
+        # The buyer chose "Add a new card": leave the wait for the rail's card page (nothing is minted; the binding comes
+        # back to `quoting`, which locks the order again and asks for the token on the new card).
+        if not s.row.get("buyer_email"):
+            return await _token_failed(s, "quoting", "buyer_email_required")
+        return await _start_binding(s, from_state="quoting")
+    methods, read = await s.methods()
+    if methods is None:
+        return await _read_failed(s, read, "cards_read")
+    options = _card_options(methods)
+    if not options:
+        return await _token_failed(s, "quoting", "token_method_unavailable")
+    ids = [o["id"] for o in options]
+    current = s.row.get("payment_method_id")
+    default = current if current in ids else ids[0]
+    parked = await ledger.park_for_card_choice_as_holder(
+        s.id, s.worker, options=options, default_method_id=default,
+        expires_at=_later(CARD_CHOICE_SECONDS), next_poll_at=_later(POLL_CARD_CHOICE))
+    # A confirmation cannot land while this worker holds the row (the confirmation requires an unheld row); the park's
+    # own CASE keeps one that somehow did.
+    return CARD_CHOICE_REQUIRED if parked is not None else "lost"
+
+
 # ── the steps ────────────────────────────────────────────────────────────────────────────────
 
 
@@ -461,8 +616,7 @@ async def _read_failed(s: _Step, read: Any, prefix: str) -> str:
     write: it means a money flow ran in a conversation this client touched. Anything else retries."""
     if getattr(read, "kind", None) == "money_result":
         logger.error("a2a_rail_worker: money-result card on a card read purchase=%s; parked for a human", s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     await s.release(POLL_RETRY, _code(prefix, read))
     return "rail_read_failed"
 
@@ -536,6 +690,16 @@ async def _await_contact(s: _Step) -> str:
 
 
 async def _opened(s: _Step) -> str:
+    if _takes_no_purchase():
+        # Before anything is asked of the buyer (their address, a card) or of the rail.
+        return await _token_failed(s, "opened", APPROVAL_CONSENT_MISSING)
+    if a2a_shipping_address.market_off(s.row):
+        # Its market was switched off after it opened: no address can be taken for it, and nothing may be sent (no card
+        # read, no binding). Ended here, before any new call. A row with a pending write never reaches this (`step`).
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["opened"], to_state="refused",
+            refusal_reason=a2a_shipping_address.SHIPPING_COUNTRY_UNSUPPORTED)
+        return await _settled(s, moved, "refused")
     if _awaits_contact(s.row):
         return await _await_contact(s)
     if _contact_never_coming(s.row):
@@ -556,13 +720,84 @@ async def _opened(s: _Step) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["opened"], to_state="refused", refusal_reason="buyer_email_required")
         return await _settled(s, moved, "refused")
+    if purchase_consent.gate_on():
+        # The binding request carries the buyer's email: not before the buyer accepted the card step's terms on the
+        # AgenPas page. Only the card read above went out (the rail's own reference for the buyer, no contact).
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["opened"], to_state="needs_payment_method",
+            buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS), last_error_code=ledger.CARD_CONSENT_REQUIRED)
+        return await _settled(s, moved, ledger.CARD_CONSENT_REQUIRED)
     return await _start_binding(s, from_state="opened")
+
+
+async def _await_card_consent(s: _Step) -> str:
+    """A purchase that waits for the card step's consent, with no ACTIVE card (read just now): ask the rail for the card
+    page once the consent is on record, else wait. The write-ahead itself requires the consent
+    (ledger.mark_binding_write_with_consent); nothing here decides it. The gate off: nothing is sent, and the deadline
+    ends the purchase. A code this module did not write (an older worker's, over the wait's) has lost the count: ONE
+    more request, never a fresh three."""
+    sends = ledger.card_consent_sends(s.row.get("last_error_code"))
+    if sends is None:
+        sends = ledger.CARD_CONSENT_MAX_SENDS - 1
+    if not purchase_consent.gate_on():
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
+    if sends >= ledger.CARD_CONSENT_MAX_SENDS:
+        return await _token_failed(s, "needs_payment_method", BINDING_NOT_STARTED)
+    action = _action(ADD_METHOD)
+    marked = await ledger.mark_binding_write_with_consent(
+        s.id, s.worker, action, sends=sends + 1,
+        epoch=purchase_consent.approval_epoch("a2a", "card_binding"))
+    if marked is None:
+        # No consent yet (or the row moved on: then the claim is gone and the release does nothing).
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
+    s.row = marked
+    return await _send_binding(s, action, from_state=None)
+
+
+async def _refused_before_approval(s: _Step, action: str) -> Optional[str]:
+    """The write-ahead of a request a LOCKED purchase (`quoting`) sends. None when it is recorded and may go out. With the
+    consent gate on it goes out only after the buyer accepted the approval's terms, in the same statement; without them the
+    purchase ends, no token asked for, unless the acceptance landed meanwhile: then the next poll goes on. With the card
+    picker on the consent is always there (the picker's own write requires it). With it off a purchase ends at `opened`
+    already (`_takes_no_purchase`); one that was past it when the settings changed ends here: its card step, and what the
+    buyer accepted for it, had gone out before."""
+    if not purchase_consent.gate_on():
+        return None if await ledger.mark_pending_write(s.id, s.worker, action) is not None else "lost"
+    marked = await ledger.mark_pending_write_with_approval_consent(
+        s.id, s.worker, action, epoch=purchase_consent.approval_epoch("a2a", "approval"))
+    if marked is not None:
+        return None
+    ended = await ledger.end_without_approval_consent_as_holder(
+        s.id, s.worker, code=APPROVAL_CONSENT_MISSING, epoch=purchase_consent.approval_epoch("a2a", "approval"))
+    if ended is not None:
+        return "failed"
+    await s.release(0)  # accepted in between (or the claim is gone, and this does nothing)
+    return "lost"
+
+
+def _takes_no_purchase() -> bool:
+    """The consent gate on and the card picker off: no purchase can get past the token, so none goes past the first step."""
+    return purchase_consent.gate_on() and not ledger.card_picker_enabled()
 
 
 async def _start_binding(s: _Step, *, from_state: str) -> str:
     action = _action(ADD_METHOD)
-    if await ledger.mark_pending_write(s.id, s.worker, action) is None:
+    if from_state == "quoting":
+        refused = await _refused_before_approval(s, action)
+        if refused is not None:
+            return refused
+    elif await ledger.mark_pending_write(s.id, s.worker, action) is None:
         return "lost"
+    return await _send_binding(s, action, from_state=from_state)
+
+
+async def _send_binding(s: _Step, action: str, *, from_state: Optional[str]) -> str:
+    """Send the binding request whose write-ahead is recorded. `from_state` None: from the consent wait, where the
+    page is stored on the row in place (the state does not change)."""
+    waiting = from_state is None
+    from_state = from_state or "needs_payment_method"
     result = await s.send(ADD_METHOD, {"user_email": s.row["buyer_email"]})
     card = result.card("payment.method-add-required-card") if result.ok else None
     # The rail's other binding page (a non-card scheme). How to confirm it (`bound` on which card) is
@@ -575,11 +810,17 @@ async def _start_binding(s: _Step, *, from_state: str) -> str:
     url, method_id = data.get("linkUrl"), data.get("paymentMethodId")
     if card is not None and isinstance(url, str) and isinstance(method_id, str) and method_id:
         try:
-            moved = await ledger.transition_as_holder(
-                s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
-                resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
-                buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
-                last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+            if waiting:
+                moved = await ledger.store_binding_page_as_holder(
+                    s.id, s.worker, action=action, payment_method_id=method_id, buyer_action_url=url,
+                    buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
+                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
+            else:
+                moved = await ledger.transition_as_holder(
+                    s.id, s.worker, from_states=[from_state], to_state="needs_payment_method",
+                    resolves_write=action, payment_method_id=method_id, buyer_action_kind="card_binding",
+                    buyer_action_url=url, buyer_action_expires_at=_later(HOSTED_PAGE_SECONDS),
+                    last_error_code=f"bound_sent:{len(BOUND_SCHEDULE)}" if other_variant else None)
         except ValueError:
             # The rail answered (so the write is resolved) with a page we will not store or show.
             await ledger.clear_pending_write(s.id, s.worker, action)
@@ -599,6 +840,12 @@ async def _start_binding(s: _Step, *, from_state: str) -> str:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=[from_state], to_state="failed", last_error_code=_code("binding_refused", result))
         return await _settled(s, moved, "failed")
+    sends = ledger.card_consent_sends(s.row.get("last_error_code")) if waiting else None
+    if sends and result.resend_safe:  # never a money result: that answer is not safe to send again
+        # Refused for now (our credentials, a throttle, a recoverable error card): the rail opened nothing.
+        await ledger.release_refused_binding_as_holder(
+            s.id, s.worker, action=action, sends=sends, reason=_code("rail_refused", result), next_poll_at=_later(POLL_RETRY))
+        return "rail_refused"
     return await _unresolved_write(s, action, result)
 
 
@@ -619,22 +866,49 @@ def _definitely_refused(result: Any) -> bool:
     )
 
 
+async def _terms_not_accepted(s: _Step) -> bool:
+    """The row waits for the card step's terms and no acceptance is on record: nothing is asked of the rail for it, not even
+    its cards. A read that failed says no (the cards are read, and the write-ahead, the real fence, finds no consent)."""
+    if not purchase_consent.gate_on() or not ledger.card_consent_waits(s.row):
+        return False
+    consents = await purchase_consent.snapshot(str(s.row.get("agent_id") or ""), [("a2a", s.id)])
+    return consents is not purchase_consent.FAILED and not purchase_consent.satisfied(consents, "a2a", s.id, "card_binding")
+
+
 async def _binding(s: _Step) -> str:
+    if _takes_no_purchase() and ledger.card_consent_waits(s.row):
+        # The picker was turned off while it waited: nobody should type a card into a purchase that cannot go on.
+        return await _token_failed(s, "needs_payment_method", APPROVAL_CONSENT_MISSING)
+    if a2a_shipping_address.market_off(s.row):
+        # Its market was switched off while the buyer was adding a card: no token, so nothing was ordered or charged.
+        # Ended before any new call (a card page already open may still save a card at the partner).
+        return await _token_failed(s, "needs_payment_method", a2a_shipping_address.SHIPPING_COUNTRY_UNSUPPORTED)
+    if await _terms_not_accepted(s):
+        await s.release(POLL_BINDING)
+        return ledger.CARD_CONSENT_REQUIRED
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
     status = str((method or {}).get("status") or "")
     if status == "ACTIVE":
+        if not await _confirm_new_card(s):
+            return "lost"
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="quoting")
         return await _settled(s, moved, "method_ready")
-    other = _active_method(methods)
+    # The buyer asked for a NEW card: another ACTIVE one never stands in for it, whether or not the new card is confirmed
+    # yet (a crash after the confirmation must not let a read that still lags fall back to an old card) and whatever the
+    # dial says now. Only the row's own new card is bound, and only it is minted on.
+    other = None if s.row.get("card_new_requested_at") is not None else _active_method(methods)
     if other:
         # The buyer has an ACTIVE card after all (bound through another purchase's page, say): use it.
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="quoting", payment_method_id=other)
         return await _settled(s, moved, "method_ready")
+    if ledger.card_consent_waits(s.row):
+        # No page yet: the buyer has not accepted the card step's terms, or just did.
+        return await _await_card_consent(s)
     if status in _DEAD_METHOD_STATUSES:
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="failed",
@@ -656,6 +930,8 @@ async def _send_bound(s: _Step, count: int) -> str:
     result = await s.send(BOUND)
     card = result.card("payment.method-add-await-card") if result.ok else None
     if card is not None and card.data.get("status") == "ACTIVE":
+        if not await _confirm_new_card(s):
+            return "lost"
         moved = await ledger.transition_as_holder(
             s.id, s.worker, from_states=["needs_payment_method"], to_state="quoting", resolves_write=action)
         return await _settled(s, moved, "method_ready")
@@ -691,17 +967,159 @@ async def _token_failed(s: _Step, from_state: str, code: str, *, resolves: Optio
     return await _settled(s, moved, "failed")
 
 
+#: This worker's rail, as PARTNER_AGENT_RUN_CONDITION_RAILS and the challenge record name it.
+RUN_CONDITION_RAIL = "a2a"
+#: A purchase whose merchant no longer meets the run condition ends with the create door's own answer for that
+#: cause: a code of its own would tell an agent which merchants are cleared (agent_run_condition's docstring).
+RUN_CONDITION_REFUSAL = "merchant_not_eligible"
+#: The relay's hold while a record cannot be read (agent_run_condition.RECORD_UNREADABLE). The agent sees a live
+#: row's code, so it says only that the check was unavailable, nothing about the merchant.
+RUN_CONDITION_UNREADABLE = "merchant_check_unavailable"
+#: The checkout result status that is a merchant challenge, and the kind it is recorded as.
+_CHALLENGE_KINDS = {"captcha-failed": "captcha"}
+
+
+async def _run_condition_unmet(s: _Step) -> Optional[str]:
+    """None when the step may send (the setting does not name this rail: nothing is read; or the condition is met),
+    else the cause, which also goes to agent_run_condition's WARNING line. Called right before a send, never on a
+    read or a reconcile (see the module docstring)."""
+    return await agent_run_condition.enforced_unmet_cause(
+        RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
+
+
+#: ADR-033 P4: a person excluded the seller after the purchase opened (the open path checks it, the steps here check it
+#: again before each send that leads to money). The same codes as the checkout routes.
+SELLER_EXCLUDED = "seller_excluded"
+SELLER_CHECK_UNAVAILABLE = "seller_check_unavailable"
+
+
+async def _seller_cause(s: _Step) -> Optional[str]:
+    """None when the step may send: SELLER_EXCLUSION off (nothing is read), or no live exclusion covers this seller, for
+    the purchase's market and its product's brand. Else SELLER_EXCLUDED, or SELLER_CHECK_UNAVAILABLE when the live
+    read fails (services/seller_admission/exclusion_check, `worker=True`: a 5 s live read and never the snapshot, so a
+    slow read holds the purchase instead of ending it, and an exclusion made since the snapshot loaded is never paid).
+    Called right before a send, beside the run condition, never on a read or a reconcile."""
+    from services.seller_admission import exclusion_check as sx
+
+    if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
+        return await live_link.worker_seller_cause(s.row)
+    if not sx.seller_exclusion_enabled():
+        return None
+    try:
+        await sx.require_seller_not_excluded(
+            domain=str(s.row.get("merchant_domain") or "") or None,
+            market=a2a_markets.market_for_currency(s.row.get("currency")),
+            brands=sx.catalog_product_brand(s.row.get("product_key")),
+            surface="a2a_rail",
+            worker=True,
+        )
+    except sx.SellerRefused as exc:
+        return exc.code
+    return None
+
+
+async def _seller_unreadable(s: _Step, where: str) -> str:
+    """Fail closed without ending the purchase: nothing is sent, the lease goes back with the code, the next tick asks
+    again (as the run condition's unreadable record). The approval page's deadline, or the expiry sweep, bounds it."""
+    logger.warning("a2a_rail_worker: seller check unreadable %s purchase=%s; held, nothing sent", where, s.id)
+    await s.release(POLL_RETRY, SELLER_CHECK_UNAVAILABLE)
+    return SELLER_CHECK_UNAVAILABLE
+
+
+async def _run_condition_refusal(s: _Step) -> Optional[str]:
+    """In `quoting`, before the VIC quote or the token request: None, or the purchase REFUSED with nothing sent (no
+    order and no token exist yet: tests/test_terminal_write_dispatch_invariant.py's pre-dispatch state).
+
+    ADR-033 P4 first: an excluded seller REFUSES it (`seller_excluded`); a check that cannot be read sends nothing and
+    asks again next tick."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "before the quote or token")
+    if seller is not None:
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=seller)
+        return await _settled(s, moved, "refused")
+    if await _run_condition_unmet(s) is None:
+        return None
+    moved = await ledger.transition_as_holder(
+        s.id, s.worker, from_states=["quoting"], to_state="refused", refusal_reason=RUN_CONDITION_REFUSAL)
+    return await _settled(s, moved, "refused")
+
+
+async def _run_condition_at_relay(s: _Step) -> Optional[str]:
+    """In `awaiting_authorization`, before a relay would carry the token into the checkout: None (send), a HOLD, or
+    the purchase FAILED.
+
+    A record that cannot be read (agent_run_condition.RECORD_UNREADABLE) is waited out: nothing is sent, the lease
+    goes back with `merchant_check_unavailable` after the schedule's count (so no slot is spent), and the next tick
+    asks again. The buyer may already have approved, and one slow read must not end that purchase. The approval
+    page's deadline bounds the wait: the expiry sweep ends the row then (`buyer_action_expired`), as for a buyer
+    who never approves, since no write is pending.
+
+    A definite no (no fresh fact, an open challenge or block) FAILS the purchase with nothing sent, the code
+    `merchant_not_eligible`, like the relay's other pre-send failures. A token was minted (and the buyer may have
+    approved it), so the purchase did not merely never start: failed, not refused.
+
+    ADR-033 P4 first, the same way: an excluded seller FAILS it (`seller_excluded`), nothing sent; a check that
+    cannot be read is waited out like an unreadable record."""
+    seller = await _seller_cause(s)
+    if seller == SELLER_CHECK_UNAVAILABLE:
+        return await _seller_unreadable(s, "at the relay")
+    if seller is not None:
+        return await _token_failed(s, "awaiting_authorization", seller)
+    cause = await _run_condition_unmet(s)
+    if cause is None:
+        return None
+    if cause == agent_run_condition.RECORD_UNREADABLE:
+        logger.warning("a2a_rail_worker: run condition unreadable at the relay purchase=%s; held, nothing sent", s.id)
+        await s.release(POLL_RETRY, RUN_CONDITION_UNREADABLE)
+        return RUN_CONDITION_UNREADABLE
+    return await _token_failed(s, "awaiting_authorization", RUN_CONDITION_REFUSAL)
+
+
+async def _record_challenge(s: _Step, status: str) -> None:
+    """Record the merchant's challenge of this rail's agent, for this purchase (only while the setting names the
+    rail). Never raises; a write that did not land is logged at ERROR for an operator to record by hand."""
+    if not rail_router.run_condition_enforced(RUN_CONDITION_RAIL):
+        return
+    try:
+        recorded = await agent_blocks.record_block(
+            RUN_CONDITION_RAIL, s.row.get("merchant_domain"), _CHALLENGE_KINDS[status],
+            source=agent_blocks.SOURCE_WORKER, purchase_id=s.id)
+    except Exception as exc:  # noqa: BLE001 - record_block never raises; this is the backstop
+        logger.warning("a2a_rail_worker: challenge record raised purchase=%s error_type=%s", s.id, type(exc).__name__)
+        recorded = None
+    if recorded is None:
+        logger.error(
+            "a2a_rail_worker: merchant challenge NOT recorded purchase=%s merchant=%s kind=%s; record it by hand "
+            "(scripts/partner_agent_merchant_blocks.py)", s.id, s.row.get("merchant_domain"), _CHALLENGE_KINDS[status])
+        return
+    logger.warning("a2a_rail_worker: merchant challenge %s purchase=%s merchant=%s kind=%s",
+                   recorded, s.id, s.row.get("merchant_domain"), _CHALLENGE_KINDS[status])
+
+
 async def _start_token(s: _Step) -> str:
     """The order is locked: ask the rail for a token bound to it, for the locked total. Mints; never charges."""
+    refused = await _run_condition_refusal(s)
+    if refused is not None:
+        return refused
     methods, read = await s.methods()
     if methods is None:
         return await _read_failed(s, read, "cards_read")
     method = _method(methods, s.row.get("payment_method_id"))
     if method is None or method.get("status") != "ACTIVE":
         return await _token_failed(s, "quoting", "token_method_unavailable")
-    if str(s.row.get("currency") or "").upper() not in TOKEN_CURRENCIES:
-        # No currency goes with the amount: a non-USD total would be read as USD cents. Refused.
+    if not purchase_consent.gate_on():
+        await _record_payment_card(s, method)
+    if str(s.row.get("currency") or "").upper() not in a2a_markets.enabled_currencies():
+        # No currency goes with the amount: a total in a currency whose market is not switched on (so not
+        # measured) could be read in another currency's units. Refused.
         return await _token_failed(s, "quoting", "token_currency_unsupported")
+    address = a2a_shipping_address._address(s.row.get("shipping_address"))
+    if address and not a2a_markets.address_matches_currency(address, s.row.get("currency")):
+        # The address is not in the market of the purchase's currency (a CAD purchase with a US address): the
+        # store's checkout would be another market's. Nothing is minted.
+        return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
     brand = str(method.get("payment_brand") or "").strip().lower()
     payload: Dict[str, Any] = {
         "amount_cents": int(s.row["quoted_total_minor"]),
@@ -719,8 +1137,11 @@ async def _start_token(s: _Step) -> str:
         # (a gateway cryptogram no form takes). Off the checkout path the mint is exactly as before.
         payload["dynamic_data_type"] = DYNAMIC_DATA_TYPE
     action = _action(TOKEN_SETUP)
-    if await ledger.mark_pending_write(s.id, s.worker, action) is None:
-        return "lost"
+    refused = await _refused_before_approval(s, action)
+    if refused is not None:
+        return refused
+    if purchase_consent.gate_on():
+        await _record_payment_card(s, method)  # only once the approval's terms are known to be accepted
     result = await s.send(TOKEN_SETUP, payload, context=s.pay_context)
     if result.ok and result.card("payment.method-list") is not None and not any(
         result.card(c) for c in (*_APPROVAL_PAGES, "payment.token-result")
@@ -729,8 +1150,9 @@ async def _start_token(s: _Step) -> str:
         # conversation. The token-setup write is resolved (the rail answered it definitely).
         await ledger.clear_pending_write(s.id, s.worker, action)
         action = _action(SELECT_METHOD)
-        if await ledger.mark_pending_write(s.id, s.worker, action) is None:
-            return "lost"
+        refused = await _refused_before_approval(s, action)
+        if refused is not None:
+            return refused
         select: Dict[str, Any] = {"id": str(method["id"]), "payment_brand": brand}
         if a2a_rail.checkout_step_enabled():
             # The picker mints the credential too. Whether it reads `dynamic_data_type` is NOT measured; sent
@@ -738,6 +1160,16 @@ async def _start_token(s: _Step) -> str:
             select["dynamic_data_type"] = DYNAMIC_DATA_TYPE
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result)
+
+
+async def _record_payment_card(s: _Step, method: Mapping[str, Any]) -> None:
+    """The card the token is about to be minted on: its network and last four, from the rail's own card list, for the
+    buyer page (db/a2a_rail_ledger.get_payment_card_for_owner). Display only: a fault is logged, never the step's."""
+    try:
+        await ledger.record_payment_card_as_holder(
+            s.id, s.worker, method_id=str(method["id"]), network=method.get("payment_brand"), last4=method.get("last4"))
+    except Exception as exc:  # noqa: BLE001 - the card line is decoration; the token step goes on
+        logger.warning("a2a_rail_worker: payment card record failed purchase=%s error_type=%s", s.id, type(exc).__name__)
 
 
 async def _token_answer(s: _Step, action: str, result: Any) -> str:
@@ -796,8 +1228,9 @@ async def _authorizing(s: _Step) -> str:
     if setup is None and a2a_rail.checkout_step_enabled():
         # With the checkout on, the token-receiving steps go only through the relay (in production the
         # transport refuses them otherwise, a2a_rail rule 6). No setup can be built, so none is sent:
-        # the purchase cannot be paid for.
-        return await _token_failed(s, "awaiting_authorization", CHECKOUT_CONTACT_INCOMPLETE)
+        # the purchase cannot be paid for. Another market's address is named as such.
+        code = SHIPPING_MARKET_MISMATCH if _market_mismatch(s.row) else CHECKOUT_CONTACT_INCOMPLETE
+        return await _token_failed(s, "awaiting_authorization", code)
     if variant == _AWAIT:
         # The rail answered `paid` with its await card: poll it (a read), never `paid` again.
         if setup is None:
@@ -805,6 +1238,9 @@ async def _authorizing(s: _Step) -> str:
             return await _approval_answer(s, None, result, sent, variant)
         if not _relay_sendable(s, setup):
             return await _token_failed(s, "awaiting_authorization", CHECKOUT_RELAY_REFUSED)
+        stopped = await _run_condition_at_relay(s)
+        if stopped is not None:
+            return stopped
         # Through the relay the poll may be followed by the setup (a write): recorded first.
         if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_SETUP_ACTION) is None:
             return "lost"
@@ -826,6 +1262,9 @@ async def _authorizing(s: _Step) -> str:
     if setup is not None and not _relay_sendable(s, setup):
         return await _token_failed(s, "awaiting_authorization", CHECKOUT_RELAY_REFUSED)
     if setup is not None:
+        stopped = await _run_condition_at_relay(s)
+        if stopped is not None:
+            return stopped
         # Through the relay `paid` is recorded under its own name: a step cut while the relay is out is
         # then held (`_checkout_pending`), never reconciled by resending `paid` (a second setup).
         action = CHECKOUT_RELAY_PAID_ACTION
@@ -949,8 +1388,7 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
     (the `bound` schedule keeps its count that way)."""
     if getattr(result, "kind", None) == "money_result":
         logger.error("a2a_rail_worker: money-result card on %s purchase=%s; parked for a human", action, s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     if result.resend_safe:
         await ledger.clear_pending_write(s.id, s.worker, action)
         await s.release(POLL_RETRY, code or _code("rail_refused", result))
@@ -959,15 +1397,100 @@ async def _unresolved_write(s: _Step, action: str, result: Any, *, code: Optiona
     return "outcome_unknown"
 
 
+#: A write left pending by a step that crashed, held for a human (`<prefix>:<this>`), and the consent wait's unrecorded answer.
+#: `worker_error` last: every worker, this one and older, leaves it. `outcome_unknown`: the buyer's page says "we're checking".
+HELD_WAIT = "outcome_unknown:worker_error"
+
+
+async def _park_money_result(s: _Step) -> str:
+    """Parked for good, with the line the hold alert counts: once (a parked row is never stepped again)."""
+    await _release_held(s, MONEY_RESULT_SEEN)
+    return MONEY_RESULT_SEEN
+
+
+MONEY_RESULT_SEEN = "money_result_seen"
+#: How long a step that is CUT (its run's deadline, a shutdown) still waits for a hold it was writing. Inside the runner's grace
+#: after a cancel (scheduler_job_runner.DEFAULT_CANCEL_GRACE_SECONDS, 5 s), and with the shutdown's own drain before it (3 s)
+#: inside the platform's 10 s. The cancel goes on either way.
+HOLD_WRITE_SECONDS = 3.0
+#: The claims (purchase, worker) whose hold is still being written when their step gave up waiting: `_give_back` leaves them
+#: alone, or they would be gone when the write gets there. The write ends it; a lease nobody gives back is requeued
+#: (STALE_LEASE_SECONDS). A worker id is one tick's: a write that never ends touches no later tick's claim on the same purchase.
+_HOLDS_ON_THE_WAY: Set[Tuple[str, str]] = set()
+
+
+class HoldNotWritten(Exception):
+    """The write that parks a purchase on a money answer raised: the tick's crash release writes that park, not `worker_error`."""
+
+
+async def _release_held(s: _Step, code: str, *, said: bool = False) -> None:
+    """Write the hold, THEN the line the alert counts (unless it was `said`): the line stands for a row that is held. A cut step
+    waits for the write, a bounded while. When the write raised, did not land in time or found the claim gone, the line is
+    written all the same and says `unconfirmed`: an answer nobody recorded may be lost, and the purchase may go on. A process
+    killed before the line leaves none, whether the write landed (the list shows the row) or not.
+
+    The write runs in a context, so on a connection, of its own (`databases` keeps one per context): one that waits for a lock
+    must not make the tick's other claims wait behind it."""
+    written = False
+    write = asyncio.get_running_loop().create_task(s.release(POLL_PARKED, code), context=contextvars.Context())
+    try:
+        try:
+            written = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            _HOLDS_ON_THE_WAY.add((s.id, s.worker))
+            write.add_done_callback(lambda done: _hold_write_ended((s.id, s.worker), done))
+            await asyncio.wait({write}, timeout=HOLD_WRITE_SECONDS)
+            written = write.done() and not write.cancelled() and write.exception() is None and write.result()
+            raise
+        except Exception as exc:
+            if code == MONEY_RESULT_SEEN:
+                raise HoldNotWritten(type(exc).__name__) from exc
+            raise
+    finally:
+        if not said:
+            logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s%s", s.id, code,
+                         "" if written else " unconfirmed")
+
+
+def _hold_write_ended(claim: Tuple[str, str], write: "asyncio.Future[bool]") -> None:
+    _HOLDS_ON_THE_WAY.discard(claim)
+    if not write.cancelled():
+        write.exception()  # read, so that a write nobody waits for any more is not reported as never looked at
+
+
+async def _hold_crashed_write(s: _Step) -> str:
+    """A write whose answer nobody recorded stays pending, unread, for a human. The code says so for the buyer's page, and the
+    line the hold alert counts is written when the code does not say it yet: at least once."""
+    await _release_held(s, HELD_WAIT, said=str(s.row.get("last_error_code") or "").endswith(HELD_WAIT))
+    return "pending_write_unreconcilable"
+
+
+def _wait_answer_unrecorded(row: Mapping[str, Any], action: str) -> bool:
+    """The consent wait's request, with exactly what its write-ahead wrote (`card_consent_required:<n>`) and nothing after it: the
+    worker that sent it never wrote an outcome, not even a crash's. It died, or every write it tried failed. What came back
+    may have been a money result: held for a human, as a crash is."""
+    code = str(row.get("last_error_code") or "")
+    return (ledger.card_consent_waits(row) and action in _CARD_BINDING_WRITES and code.count(":") == 1
+            and (ledger.card_consent_sends(code) or 0) >= 1)
+
+
 async def _reconcile(s: _Step) -> str:
     """The row holds a write whose outcome nobody saw. Read before anything else is sent."""
     action = str(s.row["pending_write"])
-    if str(s.row.get("last_error_code") or "").split(":")[-1] == "worker_error":
+    waits = ledger.card_consent_waits(s.row) and action in _CARD_BINDING_WRITES
+    pending_since = _aware(s.row.get("pending_write_at"))
+    if waits and pending_since is not None and (_now() - pending_since).total_seconds() > RECONCILE_LIMIT_SECONDS:
+        # A wait's request is never given up for its age (held for a human, or read until the cards can be), and the sweep never
+        # takes a pending write. Only the buyer's contact goes by then, so that it never waits for the purge: a read that
+        # succeeds later ends the purchase as `contact_purged`.
+        await ledger.clear_held_wait_contact_as_holder(s.id, s.worker, action)
+    if str(s.row.get("last_error_code") or "").split(":")[-1] == "worker_error" or _wait_answer_unrecorded(s.row, action):
+        if waits:
+            return await _hold_crashed_write(s)
         # The step that recorded this write crashed after sending it: its answer may have been a
         # money result whose park never landed. Nobody may clear it unread: a human decides.
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
-        await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED))
-        return "pending_write_unreconcilable"
+        return await _hold_crashed_write(s)
     if action in _TOKEN_WRITES:
         return await _reconcile_token(s, action)
     if action not in _CARD_BINDING_WRITES:
@@ -977,10 +1500,13 @@ async def _reconcile(s: _Step) -> str:
         return "pending_write_unreconcilable"
     state = str(s.row["state"])
     recorded = _aware(s.row.get("pending_write_at"))
-    if (recorded is not None and (_now() - recorded).total_seconds() > RECONCILE_LIMIT_SECONDS) or (
+    # Never for the consent wait: its unseen request is closed only after the cards were READ (below), however long they
+    # cannot be. Its deadline and the purge bound the rest: cleared by that read, the sweep ends it.
+    if not ledger.card_consent_waits(s.row) and ((
+        recorded is not None and (_now() - recorded).total_seconds() > RECONCILE_LIMIT_SECONDS) or (
         int(s.row.get("attempts") or 0) > MAX_OPENED_ATTEMPTS
-    ):
-        if state not in ("opened", "needs_payment_method"):  # pragma: no cover - the only states binding writes come from
+    )):
+        if state not in ("opened", "needs_payment_method", "quoting"):  # pragma: no cover - where binding writes come from
             await s.release(POLL_PARKED, "pending_write_unreconcilable")
             return "pending_write_unreconcilable"
         moved = await ledger.transition_as_holder(
@@ -1000,6 +1526,8 @@ async def _reconcile(s: _Step) -> str:
     elif state == "needs_payment_method":
         method = _method(methods, s.row.get("payment_method_id"))
         if (method or {}).get("status") == "ACTIVE":
+            if not await _confirm_new_card(s):
+                return "lost"
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["needs_payment_method"], to_state="quoting", resolves_write=action)
             return await _settled(s, moved, "method_ready")
@@ -1183,9 +1711,18 @@ async def _start_vic_order(s: _Step) -> str:
         return await _token_failed(s, "quoting", "vic_contact_missing")
     if vic_order.items_amount(row) is None:
         return await _token_failed(s, "quoting", "vic_amount_invalid")
+    if _needs_card_choice(row) and row.get("card_options") and row.get("quoted_total_minor") is not None:
+        # Already quoted and waiting on the buyer: no new quote on every look (a fresh one goes out once confirmed).
+        return await _await_card_choice(s)
+    refused = await _run_condition_refusal(s)
+    if refused is not None:
+        return refused
     quoted = await _vic_quote(s)
     if quoted is not None:
         return quoted
+    if _needs_card_choice(s.row):
+        # The total is quoted and nothing is sent: the buyer confirms the card first (a fresh quote goes out after).
+        return await _await_card_choice(s)
     order = vic_order.build_order(s.row)
     if order is None:  # pragma: no cover - the quote was just recorded on the row
         return await _token_failed(s, "quoting", "vic_amount_invalid")
@@ -1240,8 +1777,11 @@ async def _vic_quote(s: _Step) -> Optional[str]:
     WAIT, not a failure (the ledger's expiry sweep bounds it). A quote that prices the items at anything
     but the buyer's confirmed price, or in another currency, ends the purchase: the buyer confirmed a
     price, and shipping and tax are the only additions it may grow by (shown to them, all in, on the
-    rail's page). So does an all-in total over the rail's cap for the currency (`vic_quote_over_limit`)."""
+    rail's page). So does an all-in total `rail_router.amount_ok` refuses (`vic_quote_over_limit`: not a price, or over the cap while one is set)."""
     row = s.row
+    if _market_mismatch(row):
+        # Another market's address for this currency: no quote is asked for, no order goes out.
+        return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
     quote = await s.vic.quote_order(vic_order.build_quote_request(row))
     if quote.kind == "refused":
         detail = quote.error_code or quote.http_status or ""
@@ -1256,9 +1796,9 @@ async def _vic_quote(s: _Step) -> Optional[str]:
         return await _token_failed(s, "quoting", "vic_quote_currency_mismatch")
     if quote.items_minor != vic_order.items_amount(row):
         return await _token_failed(s, "quoting", "vic_quote_price_changed")
-    # The rail's per-currency risk cap bounds what goes out, not only the items: create checked our price
-    # x quantity, but the order asks the buyer to approve the all-in total. Shipping and tax are bounded
-    # by it too (they can only add up to the cap less the items). No cap for the currency: no order.
+    # The all-in total the buyer is asked to approve: a number that can be a price, and within the rail's cap for
+    # the currency only while A2A_RAIL_MAX_TOTAL_MINOR is set (`amount_ok`; unset, the buyer approves it and the
+    # card issuer authorises it). Shipping and tax are bounded by that cap too, while it is set.
     if not rail_router.amount_ok(quote.total_minor, row.get("currency")):
         return await _token_failed(s, "quoting", "vic_quote_over_limit")
     try:
@@ -1515,6 +2055,7 @@ CHECKOUT_SETUP_UNRECOGNISED = "checkout_setup_unrecognised"
 #: The confirm card showed a total that is unreadable, in another currency or above the ceiling: the
 #: flow was cancelled before the confirm, so nothing was submitted.
 CHECKOUT_CONFIRM_TOTAL_REFUSED = "checkout_confirm_total_refused"
+CHECKOUT_LIVE_PROOF_REFUSED = "checkout_live_proof_refused"
 #: The relay refused before sending anything (no token id, a setup it will not send): nothing went out.
 CHECKOUT_RELAY_REFUSED = "checkout_relay_refused"
 #: A row on the checkout path whose lock is malformed (an order id without a positive ceiling, or the
@@ -1664,39 +2205,123 @@ _CHECKOUT_NOT_SUBMITTED = frozenset({"captcha-failed", "form-error", "pay-disabl
 #: Result statuses that leave the submission unknown: held for a human, never retried.
 _CHECKOUT_UNKNOWN = {"timeout": CHECKOUT_UNKNOWN_TIMEOUT, "script-error": CHECKOUT_UNKNOWN_SCRIPT_ERROR}
 _FIELD_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")
-#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD". A currency mark is
-#: required (a bare number says nothing about its currency).
+#: A display total in US dollars: "$23.00", "US$1,234.50", "USD 23", "23.00 USD", and "USD $21.98" (MEASURED: the
+#: provider's prod checkout.result, 2026-12-09, `total` "USD $21.98" beside `currency` "USD"). A currency mark is
+#: required (a bare number says nothing about its currency; one beside its own `currency` is S1, read in
+#: checkout_amounts.stated_usd_total_minor).
 _USD_TOTAL_RE = re.compile(
-    r"^(?P<pre>US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
+    r"^(?P<pre>USD \$|US\$|\$|USD ?)?(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(?P<cents>\d{2}))?(?P<post> ?USD)?\Z")
+
+
+#: The marks that name ONE currency, for the A2A markets other than the US (a2a_markets.MARKETS): its ISO code,
+#: and the symbols no other currency uses. A bare "$" or "¥" is NOT here: "$25.00" in a CAD purchase could be
+#: USD, and "¥" is also the yuan's. A spelling is added here only once a measured `checkout.result` shows it.
+_TOTAL_MARKS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "CAD": (("CA$", "C$", "CAD"), ("CAD",)),
+    "AUD": (("AU$", "A$", "AUD"), ("AUD",)),
+    "NZD": (("NZ$", "NZD"), ("NZD",)),
+    "SGD": (("SG$", "S$", "SGD"), ("SGD",)),
+    "JPY": (("JP¥", "JPY"), ("JPY", "円")),
+    "KRW": (("₩", "KRW"), ("KRW", "원")),
+    "TWD": (("NT$", "TWD"), ("TWD",)),
+    "HKD": (("HK$", "HKD"), ("HKD",)),
+}
+
+
+def _total_re(currency: str) -> Optional["re.Pattern[str]"]:
+    marks = _TOTAL_MARKS.get(currency)
+    if marks is None:
+        return None
+    pre = "|".join(re.escape(m) for m in sorted(marks[0], key=len, reverse=True))
+    post = "|".join(re.escape(m) for m in sorted(marks[1], key=len, reverse=True))
+    fraction = "" if currency in ZERO_DECIMAL_CURRENCIES else r"(?:\.(?P<cents>\d{2}))?"
+    units = r"(?P<units>\d{1,3}(?:,\d{3})+|\d{1,9})"
+    return re.compile(rf"^(?:(?P<pre>{pre}) ?)?{units}{fraction}(?: ?(?P<post>{post}))?\Z")
+
+
+_TOTAL_RES = {currency: _total_re(currency) for currency in _TOTAL_MARKS}
+
+
+#: A logged shape is at most this long.
+VALUE_SHAPE_MAX = 24
+
+
+def value_shape(value: Any) -> str:
+    """A value's SHAPE for a log line, never its amount: every digit is 9, an ASCII letter or one of "$.,- " is
+    kept (currency codes and marks), anything else is "?", cut to VALUE_SHAPE_MAX.
+    A number is shaped from its repr ("21.98" -> "99.99"); None is "-"."""
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "bool"
+    text = repr(value) if isinstance(value, (int, float)) else str(value) if isinstance(value, str) else type(value).__name__
+    out = []
+    for ch in text[:VALUE_SHAPE_MAX]:
+        if ch.isdigit():
+            out.append("9")
+        elif (ch.isascii() and ch.isalpha()) or ch in "$.,- ":
+            out.append(ch)
+        else:
+            out.append("?")
+    return "".join(out) + ("+" if len(text) > VALUE_SHAPE_MAX else "")
 
 
 def checkout_total_minor(value: Any, currency: Any) -> Optional[int]:
     """The checkout's display total (`total`, a string) in minor units, or None when it does not read
-    as an amount in `currency`. Only USD is read (the token step's only currency); a total in any other
-    spelling or currency is None, never a guess."""
-    if str(currency or "").upper() != "USD" or not isinstance(value, str):
+    as an amount in `currency`. A currency mark is required (`_USD_TOTAL_RE` for USD, `_TOTAL_MARKS` for the
+    others); a total in any other spelling or currency is None, never a guess. The yen and the won have
+    no minor unit: "¥" is not read, "JPY 1,500" is 1500, and "JPY 1,500.00" is None."""
+    code = str(currency or "").upper()
+    if not isinstance(value, str):
         return None
-    match = _USD_TOTAL_RE.match(value.strip())
+    pattern = _USD_TOTAL_RE if code == "USD" else _TOTAL_RES.get(code)
+    if pattern is None:
+        return None
+    match = pattern.match(value.strip())
     if match is None or not (match.group("pre") or match.group("post")):
         return None
-    return int(match.group("units").replace(",", "")) * 100 + int(match.group("cents") or 0)
+    units = int(match.group("units").replace(",", ""))
+    if code in ZERO_DECIMAL_CURRENCIES:
+        return units
+    return units * 100 + int(match.group("cents") or 0)
 
 
 #: The approval ceiling's allowances, by env (read live). The checkout path has no quote: the buyer
 #: approves, and the token is minted for, an upper bound on what the merchant's checkout can come to.
+#: PER CURRENCY (`_allowance`): each env takes `CUR:value` entries ("USD:1000,JPY:1500"); a bare value is USD's
+#: (the single value these envs held before other currencies), and the defaults below are USD's only. A
+#: currency other than USD needs its own entry in both allowances, or its purchases are refused
+#: (`checkout_ceiling_unconfigured`): no minor unit means the same thing in two currencies. THE CAP IS OPTIONAL
+#: (A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR; the owner's decision: no spending cap of ours is the target). Unset or
+#: blank: no cap. Set: read as before (USD's default when its value is unusable; any other currency needs its own
+#: entry, else `checkout_ceiling_unconfigured`). Removing the value is the owner's flip.
 A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV = "A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS"
 A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV = "A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR"
 A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV = "A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR"
 CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT = 1500
 CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT = 1000
+#: USD's cap when A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR is SET but its USD value is unusable (as before). Unset: no cap.
 CHECKOUT_CEILING_MAX_MINOR_DEFAULT = 20000
 #: How today's ceiling is built (stored in `ceiling_source`): items + the two allowances above.
 CEILING_SOURCE_ALLOWANCE_V1 = "allowance_v1"
-#: The currencies a ceiling is computed in: the token step's (only USD is measured).
+#: The rail's measured currency, kept for its readers. A ceiling is computed in the currencies of the markets
+#: switched on (a2a_markets.enabled_currencies, read per call).
 CHECKOUT_CEILING_CURRENCIES = TOKEN_CURRENCIES
 CHECKOUT_PRICE_MISSING = "checkout_price_missing"
 CHECKOUT_CURRENCY_UNSUPPORTED = "checkout_currency_unsupported"
+CHECKOUT_CEILING_UNCONFIGURED = "checkout_ceiling_unconfigured"
+#: The shipping address is not in the market of the purchase's currency (a2a_markets.address_matches_currency).
+SHIPPING_MARKET_MISMATCH = "shipping_market_mismatch"
+
+
+def _market_mismatch(row: Mapping[str, Any]) -> bool:
+    """The row holds an address that is not in the market of its currency (a legacy row, or one written before
+    the pairing was checked). No address yet is not a mismatch: the contact is simply incomplete."""
+    address = a2a_shipping_address._address(row.get("shipping_address"))
+    return bool(address) and not a2a_markets.address_matches_currency(address, row.get("currency"))
+#: Over A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR, only while it is set.
 CHECKOUT_CEILING_OVER_CAP = "checkout_ceiling_over_cap"
+#: The ceiling is not a number `rail_router.amount_ok` takes (over its sanity bound, or its market is off).
 CHECKOUT_CEILING_OVER_RAIL_LIMIT = "checkout_ceiling_over_rail_limit"
 CHECKOUT_ORDER_ID_PREFIX = "pvt-"
 
@@ -1710,18 +2335,54 @@ class CeilingRefused(ValueError):
         self.code, self.refused = code, refused
 
 
-def _env_int(name: str, default: int, *, low: int, high: int) -> int:
-    """An integer allowance from the env, or `default` (logged) when it is not one in [low, high]."""
-    raw = (os.getenv(name) or "").strip()
-    if not raw:
-        return default
+_ALLOWANCE_ENTRY_RE = re.compile(r"^([A-Z]{3}):([0-9]{1,12})\Z")
+
+
+def _allowance(name: str, currency: str, usd_default: int, *, low: int, high: int) -> Optional[int]:
+    """The env's value for `currency` (module note above the env names), or None when it has none.
+
+    USD: its `USD:` entry, else a bare value, else `usd_default`; one that is not an integer in [low, high]
+    falls back to `usd_default` (logged), as before. Any other currency: only its own `CUR:` entry, in
+    [low, high]; missing or malformed is None, never a default. A bare value is read only as the first entry;
+    a value with a thousands separator, or any entry that is neither, makes the whole env unusable (logged)."""
+    explicit: Dict[str, str] = {}
+    bare: Optional[str] = None
+    malformed = False
+    for index, part in enumerate((os.getenv(name) or "").split(",")):
+        entry = part.strip().upper().replace(" ", "")
+        if not entry:
+            continue
+        match = _ALLOWANCE_ENTRY_RE.match(entry)
+        if match:
+            if match.group(1) in explicit:
+                # Two entries for one currency: the first is read, and the second is named so it is not missed.
+                logger.warning("a2a_rail_worker: %s names %s twice; the first value is read", name, match.group(1))
+            explicit.setdefault(match.group(1), match.group(2))
+        elif index == 0 and ":" not in entry:
+            bare = entry  # a bare value only ever comes first
+        else:
+            # A thousands separator ("2,000", "USD:1,000") or any other stray entry: the whole value is unusable,
+            # as a non-integer was before (a bare "2" and "000" are never read as two values).
+            malformed = True
+    if malformed:
+        if currency != "USD":
+            logger.warning("a2a_rail_worker: %s is not CUR:value entries; no value for %s", name, currency)
+            return None
+        logger.warning("a2a_rail_worker: %s is not CUR:value entries; using %s", name, usd_default)
+        return usd_default
+    raw = explicit.get(currency, bare if currency == "USD" else None)
+    if raw is None:
+        return usd_default if currency == "USD" else None
     try:
-        value = int(raw)
+        value: Optional[int] = int(raw)
     except ValueError:
         value = None
     if value is None or not low <= value <= high:
-        logger.warning("a2a_rail_worker: %s is not an integer in [%s, %s]; using %s", name, low, high, default)
-        return default
+        if currency != "USD":
+            logger.warning("a2a_rail_worker: %s has no usable value for %s", name, currency)
+            return None
+        logger.warning("a2a_rail_worker: %s is not an integer in [%s, %s]; using %s", name, low, high, usd_default)
+        return usd_default
     return value
 
 
@@ -1729,30 +2390,68 @@ def checkout_ceiling(row: Mapping[str, Any]) -> Tuple[int, str]:
     """THE SEAM: the approval ceiling for a checkout-path purchase, in minor units, and how it was built.
 
     Today (`allowance_v1`): our price x quantity, plus a tax allowance (A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS,
-    default 1500 = 15%, rounded UP to the cent), plus a shipping allowance
-    (A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR, default 1000), at most A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR
-    (default 20000) and within the rail's own cap for the currency. A merchant's own all-in quote (its UCP
+    USD default 1500 = 15%, rounded UP to the minor unit), plus a shipping allowance
+    (A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR, USD default 1000), per currency (`_allowance`); a currency other
+    than USD with either unset is refused, `checkout_ceiling_unconfigured`. At most A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR
+    ONLY WHILE IT IS SET (the target is no spending cap of ours: the buyer approves this maximum and the card issuer
+    authorises it), and always `rail_router.amount_ok`.
+    Amounts are the currency's minor units (yen and won are whole units). A merchant's own all-in quote (its UCP
     checkout) replaces this function and nothing else. Raises `CeilingRefused`; never guesses a price."""
     currency = str(row.get("currency") or "").upper()
-    if currency not in CHECKOUT_CEILING_CURRENCIES:
+    if currency not in a2a_markets.enabled_currencies():
         raise CeilingRefused(CHECKOUT_CURRENCY_UNSUPPORTED, refused=True)
     price, quantity = row.get("our_price_minor"), row.get("quantity")
     if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
         raise CeilingRefused(CHECKOUT_PRICE_MISSING, refused=False)
     if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
         raise CeilingRefused(CHECKOUT_PRICE_MISSING, refused=False)
-    bps = _env_int(A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT, low=0, high=10000)
-    shipping = _env_int(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT,
-                        low=0, high=100_000)
-    cap = _env_int(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, CHECKOUT_CEILING_MAX_MINOR_DEFAULT, low=1, high=10_000_000)
+    bps = _allowance(A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, currency, CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT,
+                     low=0, high=10000)
+    shipping = _allowance(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, currency,
+                          CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT, low=0, high=100_000)
+    cap: Optional[int] = None
+    if (os.getenv(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV) or "").strip():
+        cap = _allowance(A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR_ENV, currency, CHECKOUT_CEILING_MAX_MINOR_DEFAULT,
+                         low=1, high=10_000_000)
+        if cap is None:
+            raise CeilingRefused(CHECKOUT_CEILING_UNCONFIGURED, refused=True)
+    if bps is None or shipping is None:
+        raise CeilingRefused(CHECKOUT_CEILING_UNCONFIGURED, refused=True)
     items = price * quantity
-    tax = -(-items * bps // 10000)  # up to the cent
+    tax = -(-items * bps // 10000)  # up to the minor unit
     ceiling = items + tax + shipping
-    if ceiling > cap:
+    if cap is not None and ceiling > cap:
         raise CeilingRefused(CHECKOUT_CEILING_OVER_CAP, refused=True)
     if not rail_router.amount_ok(ceiling, currency):
         raise CeilingRefused(CHECKOUT_CEILING_OVER_RAIL_LIMIT, refused=True)
     return ceiling, CEILING_SOURCE_ALLOWANCE_V1
+
+
+def allowance_parts(row: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+    """The parts of an `allowance_v1` ceiling, for the buyer page: items, the tax allowance and the shipping
+    allowance, in minor units. Recomputed by `checkout_ceiling`'s own rule with today's allowance envs and given
+    ONLY when the three add up to the stored `quoted_total_minor` exactly (an env changed since the ceiling was
+    built, or any part unreadable: None, and the page shows the maximum alone). Never raises; reads no cap."""
+    try:
+        if row.get("ceiling_source") != CEILING_SOURCE_ALLOWANCE_V1:
+            return None
+        quoted, price, quantity = row.get("quoted_total_minor"), row.get("our_price_minor"), row.get("quantity")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (quoted, price, quantity)):
+            return None
+        currency = str(row.get("currency") or "").upper()
+        bps = _allowance(A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS_ENV, currency, CHECKOUT_TAX_ALLOWANCE_BPS_DEFAULT,
+                         low=0, high=10000)
+        shipping = _allowance(A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR_ENV, currency,
+                              CHECKOUT_SHIPPING_ALLOWANCE_MINOR_DEFAULT, low=0, high=100_000)
+        if bps is None or shipping is None:
+            return None
+        items = price * quantity
+        tax = -(-items * bps // 10000)
+        if items + tax + shipping != quoted:
+            return None
+        return {"items_minor": items, "tax_allowance_minor": tax, "shipping_allowance_minor": shipping}
+    except Exception:  # a display aid: never a reason for the view to fail
+        return None
 
 
 def checkout_order_id(purchase_id: str) -> str:
@@ -1793,6 +2492,8 @@ def _checkout_setup(row: Mapping[str, Any]) -> Optional[a2a_rail.CheckoutSetup]:
     address = row.get("shipping_address")
     if not isinstance(address, Mapping) or not row.get("buyer_email") or not row.get("checkout_url"):
         return None
+    if not a2a_markets.address_matches_currency(address, row.get("currency")):
+        return None  # never relayed with another market's address (the token step refuses it first)
     candidate = {
         "email": row.get("buyer_email"),
         "first_name": address.get("firstName"),
@@ -1813,7 +2514,50 @@ def _checkout_setup(row: Mapping[str, Any]) -> Optional[a2a_rail.CheckoutSetup]:
         cardholder_name=f"{shipping['first_name']} {shipping['last_name']}",
         idempotency_key=_checkout_idempotency_key(str(row["id"])),
         ceiling_minor=row.get("quoted_total_minor") if isinstance(row.get("quoted_total_minor"), int) else None,
+        currency=str(row.get("currency") or "").strip().upper(),
     )
+
+
+#: What of the checkout's `shipping` the buyer is shown before they approve: the name and the address. Never the email
+#: or the phone.
+SHIP_TO_FIELDS = ("first_name", "last_name", "address1", "address2", "city", "state", "zip_code", "country")
+
+
+def checkout_ship_to(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
+    """The name and address the checkout would be sent, or None when it could not be sent at all. Read FROM
+    `_checkout_setup`'s own answer, so what the buyer is shown before they approve is what goes to the store."""
+    setup = _checkout_setup(row)
+    return None if setup is None else {k: setup.shipping[k] for k in SHIP_TO_FIELDS if k in setup.shipping}
+
+
+#: A code's segment that means a person decides (the checkout's and the VIC step's own sets come with it).
+_HELD_SEGMENTS = frozenset({MONEY_RESULT_SEEN, "pending_write_unreconcilable", "vic_order_mismatch"})
+
+
+def held_for_a_person(row: Mapping[str, Any]) -> bool:
+    """Nobody goes on with this row without a person: a money answer, a write a crashed step left (said in the code, or not yet),
+    a checkout's or a VIC order's hold. By the code and the write alone, whatever the state. Pure."""
+    code = str(row.get("last_error_code") or "")
+    segments = set(code.split(":"))
+    return (bool(segments & (_HELD_SEGMENTS | _VIC_HOLD_CODES | held_checkout_codes())) or code.endswith(HELD_WAIT)
+            or (bool(row.get("pending_write")) and _last_code(row) == "worker_error"))
+
+
+#: Codes an ended purchase carries when a token may have been issued whose id we never kept (or could not keep).
+_TOKEN_UNSEEN_CODES = frozenset({
+    "token_request_unresolved", "reconcile_exhausted", "approval_page_invalid", "token_answer_unrecognised",
+    "token_id_unstorable", "buyer_approval_missing",
+})
+
+
+def token_requested(row: Mapping[str, Any]) -> bool:
+    """A payment token was, or may have been, issued for this purchase: its id is on the row, a token write is
+    pending, or the purchase ended on a token answer we could not read or keep. It names nothing of the token. May say
+    yes where none was issued (the words that go with it say "if"); never no where one is on the row."""
+    if row.get("payment_token_id") or row.get("pending_write") in _TOKEN_WRITES:
+        return True
+    segments = [str(row.get(c) or "").split(":")[0] for c in ("last_error_code", "refusal_reason")]
+    return any(code in _TOKEN_UNSEEN_CODES for code in segments)
 
 
 def _checkout_inputs(s: _Step) -> Optional[a2a_rail.CheckoutSetup]:
@@ -1905,7 +2649,9 @@ async def _checkout_hold(s: _Step, code: str) -> str:
     stays (a confirm whose answer nobody saw is never resent). The code is written BARE: an approval
     schedule's `paid_sent:` prefix belongs to `awaiting_authorization`, not to a held checkout."""
     logger.error("a2a_rail_worker: checkout held for a human purchase=%s code=%s", s.id, code)
-    await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    released = await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED), last_error_code=code)
+    if released is not None:
+        await offer_payments.observe("a2a", s.id, "held")
     return code
 
 
@@ -1914,6 +2660,8 @@ async def _checkout_failed(s: _Step, code: str, *, resolves: Optional[str] = Non
         await ledger.clear_pending_write(s.id, s.worker, resolves)
     moved = await ledger.transition_as_holder(
         s.id, s.worker, from_states=["paying"], to_state="failed", last_error_code=code)
+    if moved is not None:
+        await offer_payments.observe("a2a", s.id, "failed")
     return await _settled(s, moved, "failed")
 
 
@@ -1924,7 +2672,8 @@ async def _token_approved(s: _Step, *, resolves: Optional[str], relay: Any) -> s
         if not a2a_rail.checkout_step_enabled():
             return await _pay_step_unavailable(s, resolves=resolves)
         # The dial is on but the setup could not be built (checked again here: the contact may have gone).
-        return await _token_failed(s, "awaiting_authorization", CHECKOUT_CONTACT_INCOMPLETE, resolves=resolves)
+        code = SHIPPING_MARKET_MISMATCH if _market_mismatch(s.row) else CHECKOUT_CONTACT_INCOMPLETE
+        return await _token_failed(s, "awaiting_authorization", code, resolves=resolves)
     if relay.refused is not None:
         # This purchase's ACTIVE token, in a shape the checkout card cannot be made from: nothing was sent.
         logger.warning("a2a_rail_worker: approved token not relayable purchase=%s reason=%s", s.id, relay.refused)
@@ -1978,7 +2727,7 @@ async def _setup_answer(s: _Step, resolves: Optional[str], setup: Any) -> str:
 
 
 async def _cancel_checkout(s: _Step, fail_code: str) -> str:
-    """Cancel a checkout that must not be confirmed, ONLY in the step that read the bad confirm-card amount
+    """Cancel a checkout that must not be confirmed, ONLY in the step that refused the confirm card or live proof
     (the confirm was never sent). Recorded first (`checkout.confirm#cancel`): a cancel cut or unseen is held,
     never followed by a confirm. Failed with `fail_code` only on a definite cancel."""
     if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_CANCEL_ACTION) is None:
@@ -1992,28 +2741,43 @@ async def _cancel_checkout(s: _Step, fail_code: str) -> str:
     return await _checkout_hold(s, CHECKOUT_CANCEL_UNRESOLVED)
 
 
-def setup_answer_refused(setup: Any, ceiling: Any) -> bool:
+def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     """True when the setup's answer must not be confirmed: ANY of its cards (the confirm card and every
     sibling, e.g. a summary card) shows an amount `confirm_card_refused` cannot verify against `ceiling`,
-    or the relay stripped a credential from it (a value it scrubbed is unknown: the card echoed the token)."""
+    or the relay stripped a credential from it (a value it scrubbed is unknown: the card echoed the token).
+    A purchase in another currency than USD: any card that shows anything money-like is refused
+    (checkout_amounts.cards_refused_outside_usd: no non-USD shape is measured; the cards together are size-capped)."""
     if int(getattr(setup, "credential_fields_stripped", 0) or 0) > 0:
         return True
     if getattr(setup, "text_amounts_refused", False):
         # The answer's prose shows an amount we cannot verify (read in the transport; the text never leaves it).
         return True
     cards = list(getattr(setup, "cards", None) or [])
+    if str(currency or "").upper() != "USD":
+        if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling <= 0:
+            return True  # no positive ceiling refuses, as in USD
+        return checkout_amounts.cards_refused_outside_usd([card.data for card in cards])
     return not cards or any(confirm_card_refused(card.data, ceiling) for card in cards)
 
 
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
-    if setup_answer_refused(setup, s.row.get("quoted_total_minor")):
+    live = str(s.row.get("product_key") or "").startswith(live_link.PREFIX)
+    if live and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
+                 or s.row.get("last_error_code") != CHECKOUT_CONFIRM_PENDING_CHECK):
+        # Never re-enter a submitted or unresolved checkout. Recovery owns those rows.
+        return "lost"
+    if setup_answer_refused(setup, s.row.get("quoted_total_minor"), s.row.get("currency")):
         # A card of the setup's answer we cannot verify against the ceiling (money-like and not exactly a named
         # shape within it: services/payment_orchestration/checkout_amounts; a card too large to read; a value
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
+    if live and await _seller_cause(s) is not None:
+        # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
+        # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     # NOTHING MONEY-LIKE on the card (the provider's measured confirm card has none: merchant, shipping,
     # cardLast4, cardBrand), or exactly a named shape within the ceiling: confirm. This rests on the token having been
     # minted for EXACTLY the ceiling (`amount_cents == quoted_total_minor`, `_start_token`): the provider
@@ -2023,16 +2787,23 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
     if await ledger.mark_pending_write(s.id, s.worker, CHECKOUT_CONFIRM_ACTION) is None:
         return "lost"
     # The documented body: {} (no field of ours rides on the money write).
+    started = _now()
     result = await s.send(CHECKOUT_CONFIRM, context=s.checkout_context)
     if getattr(result, "kind", None) == "auth_failed":
         # Our own token exchange failed: NOTHING was sent (the transport returns before the request). Once
         # more, in this step, with the same card check; the write-ahead still stands.
+        started = _now()
         result = await s.send(CHECKOUT_CONFIRM, context=s.checkout_context)
     if getattr(result, "kind", None) == "auth_failed":
         # Still nothing sent: the write is resolved (nothing went out), the purchase held for a human.
         await ledger.clear_pending_write(s.id, s.worker, CHECKOUT_CONFIRM_ACTION)
         return await _checkout_hold(s, CHECKOUT_CONFIRM_NOT_SENT)
-    return await _confirm_answer(s, result)
+    # Auth retries before dispatch, token setup and polls are not submissions. Persist the
+    # rail answer first and measure from the start of the actual confirm call.
+    try:
+        return await _confirm_answer(s, result)
+    finally:
+        await offer_payments.observe("a2a", s.id, "dispatched", occurred_at=started)
 
 
 def _card_code_echoed(result: Any) -> bool:
@@ -2112,8 +2883,7 @@ async def _checkout_pending(s: _Step) -> str:
     action = str(row["pending_write"])
     if _last_code(row) == "worker_error":
         logger.error("a2a_rail_worker: pending write %s left by a crashed step purchase=%s", action, s.id)
-        await ledger.release_claim(s.id, s.worker, next_poll_at=_later(POLL_PARKED))
-        return "pending_write_unreconcilable"
+        return await _hold_crashed_write(s)
     if action in (CHECKOUT_SETUP_ACTION, CHECKOUT_RELAY_PAID_ACTION) and row.get("state") == "awaiting_authorization":
         # A relay whose step ended unseen (cut by the scheduler's deadline, an instance kill, a lost lease):
         # the setup carrying the token may have gone out, and the provider may have checked out. Held,
@@ -2210,8 +2980,7 @@ async def _checkout_lookup(s: _Step) -> str:
         # The provider reported money moving in the lookup conversation: parked for good, like every other
         # read on this rail. The operator can never end it as not charged.
         logger.error("a2a_rail_worker: money-result card on a checkout lookup purchase=%s; parked for a human", s.id)
-        await s.release(POLL_PARKED, "money_result_seen")
-        return "money_result_seen"
+        return await _park_money_result(s)
     if _card_code_echoed(result):
         return await _checkout_hold(s, CHECKOUT_ANSWER_SCRUBBED)
     final = result.card("checkout.result") if getattr(result, "ok", False) else None
@@ -2342,10 +3111,36 @@ def answer_is_confirmed_decline(data: Mapping[str, Any], row: Optional[Mapping[s
     return _raw_order_id_absent(data)
 
 
+def _result_part(value: Any, data_currency: Any, row_currency: Any) -> Optional[int]:
+    """One amount of the result (subtotal, shipping_fee, tax) read as its total is: a marked USD spelling, or a
+    bare two-decimal amount beside the answer's own `currency` "USD". None if unreadable."""
+    minor = checkout_total_minor(value, row_currency) if isinstance(value, str) else None
+    if minor is None and str(row_currency or "").upper() == "USD":
+        minor = checkout_amounts.stated_usd_total_minor(value, data_currency)
+    return minor
+
+
+def checkout_result_parts(data: Mapping[str, Any], total: int, row_currency: Any) -> Optional[Tuple[int, int]]:
+    """(shipping, tax) of a completed checkout's result, in minor units, kept ONLY when they reconcile:
+    subtotal + shipping_fee + tax == the verified total exactly. A `tax` of null (MEASURED, 2026-12-09) or absent
+    reads as no tax only inside that check. Anything unreadable, negative, or not adding up: None, and nothing is
+    stored (the order still completes on its total; these are what the buyer page shows, never a check)."""
+    subtotal = _result_part(data.get("subtotal"), data.get("currency"), row_currency)
+    shipping = _result_part(data.get("shipping_fee"), data.get("currency"), row_currency)
+    raw_tax = data.get("tax")
+    tax = 0 if raw_tax is None else _result_part(raw_tax, data.get("currency"), row_currency)
+    if subtotal is None or shipping is None or tax is None:
+        return None
+    if subtotal + shipping + tax != total:
+        return None
+    return shipping, tax
+
+
 async def _checkout_result(s: _Step, card: Any) -> str:
     """The merchant's answer, as the provider reports it. Only `payment-reached` with an order id completes.
-    Fields this does not read (subtotal, shipping_fee, tax, errors, duration_ms, card_last4) are ignored and
-    never stored."""
+    On completion, `subtotal`, `shipping_fee` and `tax` are read only to keep shipping and tax for the buyer page,
+    and only when they add up to the total (`checkout_result_parts`). Fields this does not read (errors,
+    duration_ms, card_last4) are ignored and never stored."""
     data = card.data
     if data.get("task_id") != s.row.get("checkout_task_id"):
         return await _checkout_hold(s, CHECKOUT_TASK_MISMATCH)
@@ -2376,6 +3171,11 @@ async def _checkout_result(s: _Step, card: Any) -> str:
             logger.error("a2a_rail_worker: order reference withheld purchase=%s rule=%s length=%s",
                          s.id, withheld, len(order_id))
         total = checkout_total_minor(data.get("total"), s.row.get("currency"))
+        if total is None and str(s.row.get("currency") or "").upper() == "USD":
+            # S1's flat total (checkout_amounts, rule 2), the shape the confirm card is already read in: a bare
+            # two-decimal "21.98" WITH the answer's own `currency` "USD". A bare amount with no currency stays
+            # unverified.
+            total = checkout_amounts.stated_usd_total_minor(data.get("total"), data.get("currency"))
         approved = s.row.get("quoted_total_minor")
         if data.get("currency") is not None and str(data.get("currency")).strip().upper() != str(
                 s.row.get("currency") or "").upper():
@@ -2384,27 +3184,40 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if total is None or total <= 0 or not isinstance(approved, int) or isinstance(approved, bool):
             # COMPLETED ONLY ON A VERIFIED TOTAL. Unreadable, another currency ("€230.00", "CA$250.00",
             # "$250.00 CAD"), a bare "250.00", or $0.00 (on a positive ceiling more likely a misread than a
-            # free order): the ceiling cannot be checked. Held for a human.
+            # free order): the ceiling cannot be checked. Held for a human. The SHAPE of what was sent is logged
+            # (digits masked, never the amount), so the next unread spelling can be added from a measurement.
+            logger.warning("a2a_rail_worker: checkout total unverified purchase=%s total_type=%s total_shape=%s "
+                           "currency_type=%s currency_shape=%s", s.id, type(data.get("total")).__name__,
+                           value_shape(data.get("total")), type(data.get("currency")).__name__,
+                           value_shape(data.get("currency")))
             return await _checkout_hold(s, CHECKOUT_TOTAL_UNVERIFIED)
         if total > approved:
             # The scheme holds the token to its amount, but a merchant total above it must be noticed.
             return await _checkout_hold(s, CHECKOUT_TOTAL_OVER_APPROVED)
         code = CHECKOUT_ORDER_REFERENCE_WITHHELD if withheld is not None else None
+        parts = checkout_result_parts(data, total, s.row.get("currency"))
+        kept = {"shipping_minor": parts[0], "tax_minor": parts[1]} if parts is not None else {}
         try:
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
                 merchant_order_id=None if withheld is not None else order_id, final_total_minor=total,
-                last_error_code=code)
+                last_error_code=code, **kept)
         except ValueError:
             # An order reference we will not store. The order is in: completed, without it, and said so.
             moved = await ledger.transition_as_holder(
                 s.id, s.worker, from_states=["paying"], to_state="completed",
-                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID)
+                final_total_minor=total, last_error_code=CHECKOUT_ORDER_REFERENCE_INVALID, **kept)
+        if moved is not None:
+            await offer_payments.observe("a2a", s.id, "rail_completed",
+                                         amount_minor=total, currency=s.row.get("currency"))
         return await _settled(s, moved, "completed")
     if status in _CHECKOUT_NOT_SUBMITTED:
         if data.get("success") is not False:
             # "Not submitted" with `success` true (or missing): a contradictory answer. Held.
             return await _checkout_hold(s, CHECKOUT_RESULT_UNRECOGNISED)
+        if status in _CHALLENGE_KINDS:
+            # ADR-030 D11: the merchant challenged the rail's agent. Recorded before the purchase ends.
+            await _record_challenge(s, status)
         return await _checkout_failed(s, f"checkout_{status.replace('-', '_')}")
     if status in _CHECKOUT_UNKNOWN:
         return await _checkout_hold(s, _CHECKOUT_UNKNOWN[status])
@@ -2585,6 +3398,12 @@ def _token_step_off_reason() -> str:
 
 
 async def _quoting(s: _Step) -> str:
+    if (
+        not ledger.card_picker_active() and s.row.get("card_options") and s.row.get("card_confirmed_at") is None
+        and s.row.get("buyer_action_expires_at") is not None and s.row.get("buyer_action_kind") is None
+    ):
+        # It waited for the buyer's card, and the choice is off now: it no longer waits, so the wait's deadline goes.
+        s.row = await ledger.end_card_choice_wait_as_holder(s.id, s.worker) or s.row
     row = s.row
     if _vic_on(s) and not row.get("payment_token_id"):
         return await _start_vic_order(s)
@@ -2605,9 +3424,18 @@ async def _quoting(s: _Step) -> str:
     if row.get("order_id") and row.get("quoted_total_minor") and not row.get("payment_token_id"):
         if not token_step_enabled():
             return await _parked(s, _token_step_off_reason())
+        if str(row.get("currency") or "").upper() not in a2a_markets.enabled_currencies():
+            return await _start_token(s)  # refused there by name (`token_currency_unsupported`), nothing minted
+        address = a2a_shipping_address._address(row.get("shipping_address"))
+        if address and not a2a_markets.address_matches_currency(address, row.get("currency")):
+            # Another market's address for this currency: named as such, never minted (`_start_token` too).
+            return await _token_failed(s, "quoting", SHIPPING_MARKET_MISMATCH)
         if a2a_rail.checkout_step_enabled() and _checkout_setup(row) is None:
             # The token would be relayed into a checkout that cannot be filled: no token is minted.
             return await _token_failed(s, "quoting", CHECKOUT_CONTACT_INCOMPLETE)
+        if _needs_card_choice(row):
+            # The order is locked and nothing is minted: the buyer confirms the card first (a token is bound to its card).
+            return await _await_card_choice(s)
         return await _start_token(s)
     if (
         a2a_rail.checkout_step_enabled() and token_step_enabled() and row.get("payment_method_id")
@@ -2750,7 +3578,7 @@ async def run_tick(
         # The lease outlives the run deadline (300 s): a claim is only requeued once the tick that
         # took it has certainly ended.
         ("requeued", lambda: ledger.requeue_stale_claims(lease_seconds=STALE_LEASE_SECONDS)),
-        ("expired", ledger.expire_overdue_purchases),
+        ("expired", a2a_expiry.expire_overdue_purchases),
         ("contact_purged", ledger.purge_stale_contact),
     ):
         try:
@@ -2765,9 +3593,13 @@ async def run_tick(
     except Exception as exc:  # noqa: BLE001 - the orphan pass failing must not stop the steps
         logger.warning("a2a_rail_worker: orphan token pass failed error_type=%s", type(exc).__name__)
     deadline = clock() + max(0.0, budget_seconds)
-    rows = await ledger.claim_due_purchases(worker, limit=limit)
-    pending = list(rows)
+    pending: List[Mapping[str, Any]] = []
+    stepped: Set[str] = set()
+    ended = False
     try:
+        # Inside the try: the claims are one statement each and their list comes back only at the end, so a tick cut among them
+        # (or a claim that raises) holds rows nobody has the list of. They are found by this tick's own name (`_give_back`).
+        pending = list(await ledger.claim_due_purchases(worker, limit=limit))
         while pending:
             row = pending[0]
             if clock() >= deadline:
@@ -2790,7 +3622,14 @@ async def run_tick(
                         current = await ledger.get_purchase_internal(str(row["id"]))
                     except Exception:  # noqa: BLE001 - fall back to the row as claimed
                         current = None
-                    if _sticky(row) or (current is not None and _sticky(current)):
+                    # The consent wait's count is the row's as it is NOW: the step may have counted a send after the claim.
+                    # It cannot be read: one more request, as for any lost count, never a fresh three.
+                    if ledger.card_consent_waits(row) or (current is not None and ledger.card_consent_waits(current)):
+                        prefix = (_schedule_prefix(current) if current is not None
+                                  else _card_consent_code(ledger.CARD_CONSENT_MAX_SENDS - 1))
+                    if isinstance(exc, HoldNotWritten):
+                        crash_code = f"{prefix}:{MONEY_RESULT_SEEN}"[:64] if prefix else MONEY_RESULT_SEEN
+                    elif _sticky(row) or (current is not None and _sticky(current)):
                         crash_code = None
                     else:
                         crash_code = f"{prefix}:worker_error" if prefix else "worker_error"
@@ -2800,17 +3639,29 @@ async def run_tick(
                     pass
                 bump("error")
             pending.pop(0)
+            stepped.add(str(row["id"]))
+        ended = True
     finally:
         # Deferred, or cut by the scheduler deadline (CancelledError): give back every claim not
         # stepped. A step cut mid-call keeps any pending write it recorded; release keeps that too.
-        if pending:
-            await asyncio.shield(_release_all(pending, worker))
+        if pending or not ended:
+            await asyncio.shield(_give_back([str(row["id"]) for row in pending], stepped, worker, every=not ended))
     return counts
 
 
-async def _release_all(rows: List[Mapping[str, Any]], worker: str) -> None:
-    for row in rows:
+async def _give_back(ids: List[str], stepped: Set[str], worker: str, *, every: bool) -> None:
+    """The claims of this tick (`worker` is one tick's name) it did not step. `every`: it was cut, so also those it never had the
+    list of; on the tick's own connection, where a claim's statement that was under way has ended. A row it stepped is its step's:
+    what that left claimed is the requeue's. The read failing, the rows it knows of."""
+    if every:
         try:
-            await ledger.release_claim(row["id"], worker)
+            ids = [*ids, *(i for i in await ledger.list_claims_of(worker) if i not in ids and i not in stepped)]
+        except Exception as exc:  # noqa: BLE001 - the stale-claim requeue frees the others
+            logger.warning("a2a_rail_worker: claims of a cut tick not read error_type=%s", type(exc).__name__)
+    for purchase_id in ids:
+        if (purchase_id, worker) in _HOLDS_ON_THE_WAY:
+            continue
+        try:
+            await ledger.release_claim(purchase_id, worker)
         except Exception:  # noqa: BLE001 - the stale-claim requeue frees it
             pass

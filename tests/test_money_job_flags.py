@@ -258,3 +258,28 @@ def test_nothing_in_the_app_calls_the_legacy_payout():
         if re.search(r"\b(approve_payout|execute_payout)\b", text):
             hits.append(rel)
     assert hits == []
+
+
+# --- CPS commission accrual (employee portal Phase 4b): registered paused, gated by its own flag --------------
+
+
+async def test_cps_commission_accrual_is_registered_paused_and_its_flag_gates_the_body(monkeypatch, sched, money_calls):
+    import services.cps_commission_accrual as accrual
+
+    runs = []
+
+    async def _run_once(now=None):
+        runs.append(now)
+        return {"written": {}}
+
+    monkeypatch.setattr(accrual, "run_once", _run_once)
+    monkeypatch.delenv(accrual.ENABLED_ENV, raising=False)
+    rec = await _boot(monkeypatch, sched)
+    assert "cps_commission_accrual_daily" in rec.ids
+    assert rec.kwargs["cps_commission_accrual_daily"]["next_run_time"] is None
+    assert (await runner.run_job_now("cps_commission_accrual_daily"))["outcome"] == "ok"
+    assert runs == []
+    monkeypatch.setenv(accrual.ENABLED_ENV, "true")
+    assert (await runner.run_job_now("cps_commission_accrual_daily"))["outcome"] == "ok"
+    assert runs == [None]
+    assert money_calls == []

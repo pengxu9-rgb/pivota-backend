@@ -243,7 +243,7 @@ def electable_sig_exists(sig_expression, *, widen: bool):
     )
 
 
-def sitemap_candidate_filter(*, widen: bool, cp=None, ips=None, cm=None):
+def sitemap_candidate_filter(*, widen: bool, cp=None, ips=None, cm=None, honour_exclusion: bool = True):
     """WHERE clause for "this row is a publishable PDP URL".
 
     content_key is the always-required identity (it keys the served PDP). A
@@ -252,6 +252,9 @@ def sitemap_candidate_filter(*, widen: bool, cp=None, ips=None, cm=None):
     index_eligible) ALSO qualify — keyed on content_key. We deliberately do NOT
     drop the sig requirement wholesale: a serving row without a sig still
     doesn't qualify; only the index_eligible citation rows are added.
+
+    ``honour_exclusion=False`` leaves out the ADR-033 exclusion mark even with SELLER_EXCLUSION on: only the
+    flip's dry-run count (services.seller_admission.public_surfaces) asks what the feed would advertise WITHOUT it.
 
     ``cp`` / ``ips`` / ``cm`` default to the un-aliased tables, so the feed and
     the elector call this with no arguments and emit exactly the SQL they did
@@ -334,7 +337,18 @@ def sitemap_candidate_filter(*, widen: bool, cp=None, ips=None, cm=None):
         identity_term,
         eligibility_predicate(widen_with_index_eligible=widen, ips=ips),
         merchant_gate,
+        # ADR-033 P4 (S6 "Bulk and public surfaces"): an excluded seller's row is not a publishable URL, so neither
+        # the feed nor the election (sitemap_electable_filter) can advertise or crown it. Row grain, like the
+        # suppression conjunct above. Only with SELLER_EXCLUSION on: off, the clause list and so the compiled SQL
+        # are what they were.
+        *(_exclusion_mark(cp) if honour_exclusion else ()),
     )
+
+
+def _exclusion_mark(cp) -> tuple:
+    from services.seller_admission.exclusion_check import mark_is_null, seller_exclusion_enabled
+
+    return (mark_is_null(cp),) if seller_exclusion_enabled() else ()
 
 
 def renderable_expression():

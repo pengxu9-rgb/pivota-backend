@@ -115,6 +115,12 @@ GATED_PAGE_FOR_STATE: Dict[str, str] = {
     "awaiting_buyer_authorization": "approval",
 }
 
+#: A rail whose consent steps are its own, by unified state (only the states it asks in). The Shop Pay rail (ADR-036)
+#: asks for one: its sign-in (`wallet_sign_in`, migration 317 widened the consent table's CHECKs for it) while it waits
+#: for the buyer's Shop login; the Shop Pay login route refuses to start one without it. Its Pay tap records the terms
+#: version itself (db/shop_pay_rail_ledger.record_pay_confirm), so no `approval` step is asked.
+RAIL_STEP_FOR_STATE: Dict[str, Dict[str, str]] = {"shop_pay": {"needs_payment_method": "wallet_sign_in"}}
+
 #: The A2A rail's shipping-address step (no unified state of its own: `routing` while the rail is `opened`).
 SHIPPING_STEP = "shipping_address"
 
@@ -264,8 +270,20 @@ def log_boot_state(service: str) -> None:
     and capture by the door (web) and the worker alike: a worker that answers capture=off while web answers on
     ends every waiting purchase at its next poll, so a mismatch between services shows here.
     Names and yes/no only, never a value."""
-    from services.payment_orchestration import a2a_shipping_address
+    from services.payment_orchestration import a2a_rail, a2a_shipping_address
+    from services.payment_orchestration import router as rail_router
+    import db.a2a_rail_ledger as a2a_ledger
 
+    if gate_on() and not a2a_ledger.card_picker_enabled():
+        # Not refused at boot, and an ERROR only where an A2A purchase can be opened or worked on: the gate alone is a working
+        # setting for a deployment that runs the Reap rail, and an alarm there would teach people to ignore it.
+        runs = (a2a_rail.is_enabled() or _flag(rail_router.A2A_RAIL_CREATE_ENABLED_ENV)
+                or bool(_env_key(a2a_rail.A2A_RAIL_BASE_URL_ENV)))
+        logger.log(
+            logging.ERROR if runs else logging.INFO,
+            "purchase_consent: service=%s %s=on with %s=off: EVERY A2A purchase ends as approval_consent_missing before "
+            "its token is asked for. Turn the card picker on before any A2A purchase can be opened.",
+            service or "unknown", GATE_ENV, a2a_ledger.CARD_PICKER_ENABLED_ENV)
     logger.warning(
         "purchase_consent: service=%s %s=%s %s=%s configured=%s previous_secret=%s %s=%s consent_givable=%s "
         "shipping_capture=%s",
@@ -289,7 +307,7 @@ def step_for(rail: str, rail_state: Any, *, awaits_contact: bool = False) -> Opt
     while it is `opened` and `awaits_contact` (it waits for the buyer's shipping address / email)."""
     if rail == "a2a" and str(rail_state or "") == "opened":
         return SHIPPING_STEP if awaits_contact else None
-    return STEP_FOR_STATE.get(unified_state(rail, rail_state) or "")
+    return RAIL_STEP_FOR_STATE.get(rail, STEP_FOR_STATE).get(unified_state(rail, rail_state) or "")
 
 
 def view_step(rail: str, unified: str, detail: Any) -> Optional[str]:
@@ -302,7 +320,7 @@ def view_step(rail: str, unified: str, detail: Any) -> Optional[str]:
                 isinstance(marker, Mapping) and marker.get("kind") == SHIPPING_STEP):
             return SHIPPING_STEP
         return None
-    return STEP_FOR_STATE.get(unified)
+    return RAIL_STEP_FOR_STATE.get(rail, STEP_FOR_STATE).get(unified)
 
 
 # ── reading the consents ─────────────────────────────────────────────────────────────────────
@@ -354,6 +372,17 @@ def gated_detail(detail: Mapping[str, Any], step: str, *, available: bool) -> Di
     return gated
 
 
+def gated_card_detail(detail: Mapping[str, Any], *, available: bool) -> Dict[str, Any]:
+    """The A2A detail of a purchase that waits for the card step's consent before any page: the step marked. Pure."""
+    gated = dict(detail)
+    required = gated.pop("card_consent_required", None)
+    gated.pop("hosted_url", None)
+    expires = required.get("expires_at") if isinstance(required, Mapping) else None
+    gated["buyer_step"] = {"kind": "card_binding", "expires_at": expires, "consent_required": True,
+                           "available": bool(available)}
+    return gated
+
+
 def gated_shipping_detail(detail: Mapping[str, Any], *, available: bool) -> Dict[str, Any]:
     """The A2A detail with its shipping-address form (`shipping_address_required`: the fields missing) withheld
     and the step marked. Pure."""
@@ -384,12 +413,17 @@ async def gate(
             return detail
         return gated_shipping_detail(detail, available=offer_available(config(), blocked=False, consents=consents))
     step = GATED_PAGE_FOR_STATE.get(unified_state(rail, rail_state) or "")
-    if step is None or not detail.get("hosted_url"):
+    # The A2A rail's card step before its page exists: the same marker, so the agent gets the buyer's AgenPas link.
+    waits = rail == "a2a" and step == "card_binding" and isinstance(detail.get("card_consent_required"), Mapping)
+    if step is None or not (detail.get("hosted_url") or waits):
         return detail
     if consents is LOOKUP:
         consents = await snapshot(str(agent_id or ""), [(rail, rail_purchase_id)]) if agent_id else FAILED
     if _satisfied(consents, rail, rail_purchase_id, step):
-        return detail
+        # Accepted: the wait's own marker would tell the agent a consent is still required.
+        return {k: v for k, v in detail.items() if k != "card_consent_required"} if waits else detail
+    if waits:
+        return gated_card_detail(detail, available=offer_available(config(), blocked=False, consents=consents))
     return gated_detail(detail, step, available=offer_available(config(), blocked=_blocked(detail), consents=consents))
 
 
@@ -405,11 +439,15 @@ def without_live_fields(payload: Any) -> Any:
 
 
 async def gate_stored_payload(payload: Any, *, agent_id: Any) -> Any:
-    """A purchase.* payload written BEFORE the gate went on (or before its consent lapsed) carries the hosted
+    """Withhold stored actions that are no longer safe, even with the consent gate off.
+    A purchase.* payload written BEFORE the gate went on (or before its consent lapsed) carries the hosted
     URL; the hand-over re-applies the gate so it is not sent. `payload` itself (the same object) unless the
     gate withholds its page or the payload carries a live-only field; then a copy: no url, `detail.buyer_step`
     (never with `available`), `next_action.consent_required`. The stored event is not rewritten."""
-    return without_live_fields(await _gate_stored_payload(payload, agent_id=agent_id))
+    from services.payment_orchestration.purchase_reconciliation import recheck_stored_action
+
+    gated = await _gate_stored_payload(payload, agent_id=agent_id)
+    return without_live_fields(await recheck_stored_action(gated, agent_id=agent_id))
 
 
 def _stored_shipping_form(payload: Mapping[str, Any]) -> bool:
@@ -498,6 +536,8 @@ def consent_block(
     secret are set, the write is ready (`write_ready`: registered, dial on, key valid), the consent read worked,
     and nothing `blocked` the step (Reap's contact re-entry): `offer_available`, the rule `buyer_step` uses too.
     Otherwise there is no offer: the page says "not available right now", and the hosted page stays withheld."""
+    if isinstance(detail, Mapping) and detail.get("reconciliation_required") is True:
+        return None
     step = view_step(rail, unified, detail)
     if step is None:
         return None

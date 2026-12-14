@@ -33,6 +33,9 @@ from fastapi.testclient import TestClient
 
 from routes import auth
 from utils.auth import create_access_token
+from signin_attempts_uncounted import signin_attempts_uncounted  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("signin_attempts_uncounted")
 
 EMAIL = "owner@partner.example"
 CREATED = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc)

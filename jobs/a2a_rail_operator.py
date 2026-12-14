@@ -7,6 +7,17 @@
         [--legacy-unconfirmed] [--apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code <code>
          --expected-state-entered-at <iso> --expected-token-digest16 <hex> --expected-task-digest16 <hex>
          --expected-pending-write <w|none>]
+    python -m jobs.a2a_rail_operator close-held-wait --purchase-id ap_... [evidence ...]
+        [--apply --operator <handle> --expect-env <PIVOTA_ENV> --expected-code <code> --expected-state-entered-at <iso>
+         --expected-pending-write <w> --expected-pending-write-at <iso>]
+
+CLOSE-HELD-WAIT (services/payment_orchestration/a2a_rail_held_wait_close.py). A purchase held before any card or token because
+its card request's answer was never recorded ends as `failed` / `operator_confirmed_not_charged`, on the provider's WRITTEN
+statement that nothing was authorized or charged and no order was placed. Off unless
+A2A_RAIL_OPERATOR_CLOSE_HELD_WAIT_ENABLED is on in this process's env; refused before any read otherwise. It never calls the
+provider. Its record is migration 308's append-only row, written with the transition; until 308 is applied the apply refuses
+(`held_wait_close_audit_not_ready`). One statement closes one wait (`evidence_already_used`). Evidence: as below, with --provider-reference-kind conversation_id (only: it names one purchase) and --attest-no-charge
+as well.
 
 CLOSE-DECLINED (services/payment_orchestration/a2a_rail_decline_close.py). A held checkout the provider has
 confirmed IN WRITING was declined (no authorization approved or captured, no order at the merchant) ends as
@@ -57,6 +68,11 @@ is configured and refuses on an answer that reports payment (with no client, or 
   * `--provider-checked`: the operator's statement that they checked the provider's side for this purchase.
 The write is a compare-and-swap on `--expected-code` (the hold code the operator read): a row that moved
 since, or that a worker holds right now, is not touched.
+
+THE LIST SHOWS EVERY ROW THAT IS HELD, up to --limit of each kind, the oldest first: the held checkouts, and (with `ended_by`) a
+write a crashed step left pending and an answer that reported money moving, in any state, which no command ends but a card
+terms' wait (CLOSE-HELD-WAIT; a VIC order's row says what it is). THE ALERT FIRED AND ITS ROW IS NOT HERE: look at that purchase at once. Its hold may never have been written (the line then
+ends `unconfirmed`), and the worker may be going on with it.
 
 THE LIST IS READ-ONLY AND PII-FREE: ids, states, codes, whether a task id is recorded, times. Never the
 buyer's email, address, member id, token id or any URL.
@@ -118,6 +134,16 @@ def _parser() -> argparse.ArgumentParser:
     close.add_argument("--expected-token-digest16")
     close.add_argument("--expected-task-digest16")
     close.add_argument("--expected-pending-write")
+    wait = commands.add_parser("close-held-wait", help="close a held card request (dry run by default)")
+    wait.add_argument("--purchase-id", required=True)
+    for name in _EVIDENCE_ARGS + _WAIT_EXPECTED_ARGS:
+        wait.add_argument("--" + name.replace("_", "-"))
+    wait.add_argument("--attest-no-authorization", action="store_true")
+    wait.add_argument("--attest-no-charge", action="store_true")
+    wait.add_argument("--attest-no-merchant-order", action="store_true")
+    wait.add_argument("--apply", action="store_true")
+    wait.add_argument("--operator")
+    wait.add_argument("--expect-env")
     return parser
 
 
@@ -131,13 +157,22 @@ def _apply_guard_problem(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+#: On a listed row that resolve-held and close-declined refuse: the operator is told, not left to try.
+NO_COMMAND = "no command ends this row: a person decides (docs/agent_purchases_routes.md, Held A2A checkouts)"
+VIC_ORDER = "a VIC order: no command here ends it, and its step has its own holds; a person decides"
+WAIT_COMMAND = "close-held-wait, if its preview takes the row, on the provider's written statement and the owner's word; nothing else"
+
+
 async def _held(limit: int) -> List[Dict[str, Any]]:
     import db.a2a_rail_ledger as ledger
+    from services.payment_orchestration import a2a_rail_held_wait_close as wait_close
     from services.payment_orchestration import a2a_rail_worker as worker
 
-    codes = worker.held_checkout_codes()
-    rows = await ledger.list_paying_checkouts(limit=limit)
-    return [row for row in rows if str(row.get("last_error_code") or "") in codes]
+    held = await ledger.list_paying_checkouts(codes=worker.held_checkout_codes(), limit=limit)
+    unread = await ledger.list_unread_holds(limit=limit)
+    for row in unread:
+        row["ended_by"] = VIC_ORDER if row.pop("vic") else WAIT_COMMAND if wait_close.may_close(row) else NO_COMMAND
+    return held + unread
 
 
 #: `run(client=...)` default: the configured rail client (a2a_rail.from_env). A caller passing None means none.
@@ -163,6 +198,7 @@ _EVIDENCE_ARGS = ("evidence_reference", "evidence_file_sha256", "evidence_observ
                   "provider_reference")
 _EXPECTED_ARGS = ("expected_code", "expected_state_entered_at", "expected_token_digest16", "expected_task_digest16",
                   "expected_pending_write")
+_WAIT_EXPECTED_ARGS = ("expected_code", "expected_state_entered_at", "expected_pending_write", "expected_pending_write_at")
 
 
 def _evidence(args: argparse.Namespace) -> Any:
@@ -246,6 +282,69 @@ async def _close_declined(args: argparse.Namespace, out, client: Any) -> int:
     return emit(result, EXIT_OK if result["outcome"] in ("resolved", "already_resolved") else EXIT_REFUSED)
 
 
+async def _close_held_wait(args: argparse.Namespace, out) -> int:
+    """close-held-wait: the preview (default) or the apply. Every refusal is named; nothing else is printed."""
+    import db.a2a_rail_ledger as ledger
+    from services.payment_orchestration import a2a_rail_held_wait_close as wait
+
+    def emit(payload: Dict[str, Any], code: int) -> int:
+        print(json.dumps(payload, default=str, sort_keys=True), file=out)
+        return code
+
+    evidence = expected = None
+    try:
+        if all(getattr(args, a) for a in _EVIDENCE_ARGS):
+            evidence = wait.evidence_from(
+                reference=args.evidence_reference, file_sha256=args.evidence_file_sha256,
+                observed_at=args.evidence_observed_at, provider_reference_kind=args.provider_reference_kind,
+                provider_reference=args.provider_reference, attests_no_authorization=args.attest_no_authorization,
+                attests_no_charge=args.attest_no_charge, attests_no_merchant_order=args.attest_no_merchant_order)
+        if args.apply:
+            # Every apply guard before anything is read.
+            if evidence is None or not all(getattr(args, a) for a in _WAIT_EXPECTED_ARGS):
+                return emit({"outcome": "refused", "reason": "--apply needs the full evidence and every --expected-* fence"},
+                            EXIT_BAD_ARGS)
+            if not args.operator:
+                return emit({"outcome": "refused", "reason": "--apply needs --operator"}, EXIT_BAD_ARGS)
+            if args.expect_env is None or args.expect_env != os.environ.get("PIVOTA_ENV"):
+                return emit({"outcome": "refused", "reason": "--expect-env must equal this process's PIVOTA_ENV exactly"},
+                            EXIT_BAD_ARGS)
+            expected = wait.expected_from(
+                code=args.expected_code, state_entered_at=args.expected_state_entered_at,
+                pending_write=args.expected_pending_write, pending_write_at=args.expected_pending_write_at)
+    except wait.CloseRefused as refusal:
+        return emit({"outcome": "refused", "reason": refusal.reason}, EXIT_BAD_ARGS)
+    if args.apply:
+        result = await wait.close(args.purchase_id, expected=expected, evidence=evidence, operator=args.operator)
+        return emit(result, EXIT_OK if result["outcome"] in ("resolved", "already_resolved") else EXIT_REFUSED)
+    row = await ledger.get_held_wait_candidate(args.purchase_id)
+    fence = wait.fence_view(row)
+    preview: Dict[str, Any] = {"outcome": "dry_run", "fence": fence,
+                               "on_close": "the purchase ends failed / operator_confirmed_not_charged: its buyer is told they "
+                                           "weren't charged; nothing is sent to the provider"}
+    if evidence is None:
+        preview.update(eligible=False, reason="evidence_not_given")
+        return emit(preview, EXIT_REFUSED)
+    try:
+        wait.provider_origin()
+        wait.decide(row, evidence=evidence, operator=args.operator or "preview",
+                    expected=wait.expected_from(
+                        code=fence.get("code") or "none", state_entered_at=fence.get("state_entered_at"),
+                        pending_write=fence.get("pending_write") or "none", pending_write_at=fence.get("pending_write_at"))
+                    if fence.get("state_entered_at") and fence.get("pending_write_at") else _no_fence(wait))
+    except wait.CloseRefused as refusal:
+        preview.update(eligible=False, reason=refusal.reason)
+        return emit(preview, EXIT_REFUSED)
+    preview.update(eligible=True, reason="eligible")
+    return emit(preview, EXIT_OK)
+
+
+def _no_fence(wait: Any) -> Any:
+    """A fence nothing matches, so a preview of a row without one names the row's own refusal."""
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return wait.expected_from(code="none", state_entered_at=epoch, pending_write="none", pending_write_at=epoch)
+
+
 async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -260,6 +359,14 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
         if not close.enabled():
             # Off: refused before any read.
             print(json.dumps({"outcome": "refused", "reason": "close_declined_disabled"}), file=out)
+            return EXIT_REFUSED
+
+    if args.command == "close-held-wait":
+        from services.payment_orchestration import a2a_rail_held_wait_close as wait
+
+        if not wait.enabled():
+            # Off: refused before any read.
+            print(json.dumps({"outcome": "refused", "reason": "close_held_wait_disabled"}), file=out)
             return EXIT_REFUSED
 
     if args.command == "resolve-held" and args.apply and args.lookup:
@@ -280,6 +387,8 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
             for row in await _held(args.limit):
                 print(json.dumps(row, default=str, sort_keys=True), file=out)
             return EXIT_OK
+        if args.command == "close-held-wait":
+            return await _close_held_wait(args, out)
         if args.command == "close-declined":
             return await _close_declined(args, out, client)
         import db.a2a_rail_ledger as ledger
