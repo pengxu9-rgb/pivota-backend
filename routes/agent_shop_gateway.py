@@ -170,6 +170,8 @@ from services.handover_variant_identity import (
     url_named_variant_id,
 )
 from services.shopify_variant_identity import (
+    named_verified_cart_variant_id,
+    product_js_url,
     sole_stamped_variant_id,
     storefront_is_shopify,
 )
@@ -4151,6 +4153,62 @@ def _seed_offer_variant_id(v: Dict[str, Any]) -> str:
     return str(raw).strip()
 
 
+def _scoped_shopify_offer_entry(
+    row: Dict[str, Any], seed_data: Dict[str, Any], variants: List[Dict[str, Any]], *,
+    named: Optional[str], resolver: HandoverVariantResolver,
+) -> Optional[Dict[str, Any]]:
+    """Recover the named storefront option of a single-variant seed after a page-wide SKU refresh.
+
+    The page may describe every shade by its SKU. Only the one stamped snapshot entry can
+    join that SKU to a storefront id. Do not rename siblings by position, title, or price.
+    Project a copy for this read. The existing live, inventory and checkout gates still apply.
+    """
+    target = sole_stamped_variant_id(seed_data)
+    attached = row.get("attached_variant_id") or seed_data.get("attached_variant_id")
+    if (not target or str(seed_data.get("selected_variant_id") or "") != target
+            or (attached and canonical_variant_id(attached) != target)
+            or (named and canonical_variant_id(named) != target)):
+        return None
+    if seed_data["snapshot"].get("storefront_platform") != "shopify":
+        return None
+    snapshot = seed_data["snapshot"]["variants"][0]
+    sku = str(snapshot.get("sku") or "").strip()
+    if (not sku or sku == target or _live_lookup_variant_id(snapshot) != target
+            or canonical_variant_id(snapshot.get("variant_id") or snapshot.get("id")) != target):
+        return None
+    urls = [row.get("canonical_url"), row.get("destination_url")]
+    if any(url_named_variant_id(url) != target for url in urls):
+        return None
+    product = product_js_url(urls[0])
+    if not product or product != product_js_url(urls[1]):
+        return None
+    if named_verified_cart_variant_id(
+        seed_data, product_urls=urls, shop_domain=row.get("domain"),
+    ) != target:
+        return None
+    key = _handover_product_key(row, seed_data)
+    catalog_ids = [candidate.variant_id for candidate in resolver.candidates_for(key)]
+    if catalog_ids.count(target) != 1 or canonical_variant_id(sku) in catalog_ids:
+        return None
+    matches = [v for v in variants if stored_entry_answers_to(v, sku) or stored_entry_answers_to(v, target)]
+    if len(matches) != 1:
+        return None
+    entry = matches[0]
+    if _seed_offer_variant_id(entry) != sku or entry.get("variant_id_provenance") or entry.get("url_source"):
+        return None
+    if stored_entry_variant_ids(entry) - {sku, target}:
+        return None
+    if any(entry.get(k) and canonical_variant_id(entry[k]) != target
+           for k in ("shopify_variant_id", "source_variant_id")):
+        return None
+    if (not snapshot.get("title") or entry.get("title") != snapshot["title"]
+            or any(v.get("url") and (url_named_variant_id(v["url"]) != target
+                                     or product_js_url(v["url"]) != product)
+                   for v in (snapshot, entry))):
+        return None
+    return {**entry, "sku": sku, "variant_id": target}
+
+
 def _representative_seed_variant(
     variants: List[Dict[str, Any]], row: Dict[str, Any], seed_data: Dict[str, Any], stock: Any
 ) -> Optional[Dict[str, Any]]:
@@ -5687,6 +5745,12 @@ async def _handle_offers_resolve(
                 and canonical_variant_id(sku_id) == scoped_listing.variants[0][0]
             ):
                 continue
+
+            scoped_entry = _scoped_shopify_offer_entry(
+                row_dict, seed_data, variants, named=sku_id, resolver=_handover_resolver,
+            )
+            if scoped_entry is not None:
+                variants = [scoped_entry]
 
             matched_variants: List[Dict[str, Any]] = []
             if sku_id:
