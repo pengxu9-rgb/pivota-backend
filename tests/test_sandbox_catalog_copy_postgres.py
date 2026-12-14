@@ -194,6 +194,64 @@ async def test_round_trip_copies_catalog_values_exactly(db, tmp_path):
     assert str(await db.fetchval("SELECT price FROM %s.catalog_offers WHERE offer_id='o-p1'" % DST)) == "12.3400"
 
 
+_EVIDENCE_TABLES = ("relgraph_reviewed_ingredient_evidence", "relgraph_reviewed_seller_evidence")
+
+
+async def _evidence_fixture(db, table):
+    for schema in (SRC, DST):
+        await db.execute(f"CREATE TABLE {schema}.{table} (evidence_id text PRIMARY KEY, "
+                         "identity_key text NOT NULL, source_url text, proof jsonb NOT NULL)")
+    # A statement trigger catches even a DELETE matching zero rows.
+    await db.execute(f"""
+        CREATE FUNCTION {DST}.deny_mutation() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'immutable'; END $$;
+        CREATE TRIGGER protect BEFORE UPDATE OR DELETE OR TRUNCATE ON {DST}.{table}
+            FOR EACH STATEMENT EXECUTE FUNCTION {DST}.deny_mutation();
+        INSERT INTO {SRC}.{table} VALUES ('a', 'key', NULL, '{{"item": 12}}');
+    """)
+    return [s for s in C.CATALOG_TABLES if s.name in ("catalog_merchants", table)]
+
+
+@pytest.mark.parametrize("table", _EVIDENCE_TABLES)
+async def test_append_only_evidence_reruns_without_mutation_and_adds_new_ids(db, tmp_path, table):
+    specs = await _evidence_fixture(db, table)
+    store = C.LocalDirStore(tmp_path)
+    await C.export_catalog(db, store, stamp="20261201T0100Z", specs=specs, schema=SRC)
+    for written in (1, 0):
+        report = await C.import_catalog(db, store, specs=specs, schema=DST)
+        assert report["tables"][table] == {"deleted": 0, "written": written, "rows": 1}
+    await db.execute(f"INSERT INTO {SRC}.{table} VALUES ('b', 'key', 'https://example.org', '{{}}')")
+    await C.export_catalog(db, store, stamp="20261202T0100Z", specs=specs, schema=SRC)
+    report = await C.import_catalog(db, store, specs=specs, schema=DST)
+    assert report["tables"][table] == {"deleted": 0, "written": 1, "rows": 2}
+    assert await _rows(db, DST, table, ["*"], "evidence_id") == await _rows(db, SRC, table, ["*"], "evidence_id")
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("""UPDATE {src} SET proof='{{"item": 13}}'""", "differs from export"),
+    ("UPDATE {src} SET source_url=''", "differs from export"),
+    ("DELETE FROM {src}", "rows after import"),
+    ("DROP TABLE {src}", "omits existing"),
+    ("ALTER TABLE {src} DROP COLUMN evidence_id", "requires evidence_id"),
+    ("ALTER TABLE {src} DROP COLUMN source_url", "requires all columns"),
+    ("ALTER TABLE {dst} DROP CONSTRAINT {table}_pkey", "requires evidence_id"),
+])
+async def test_append_only_evidence_refuses_drift_atomically(db, tmp_path, change, reason):
+    table = _EVIDENCE_TABLES[1]
+    specs = await _evidence_fixture(db, table)
+    store = C.LocalDirStore(tmp_path)
+    await C.export_catalog(db, store, stamp="20261201T0100Z", specs=specs, schema=SRC)
+    await C.import_catalog(db, store, specs=specs, schema=DST)
+    initial = await _rows(db, DST, table, ["*"], "evidence_id")
+    await db.execute(f"UPDATE {SRC}.catalog_merchants SET merchant_name='new name'")
+    await db.execute(change.format(src=f"{SRC}.{table}", dst=f"{DST}.{table}", table=table))
+    await C.export_catalog(db, store, stamp="20261202T0100Z", specs=specs, schema=SRC)
+    with pytest.raises(C.CopyRefused, match=reason):
+        await C.import_catalog(db, store, specs=specs, schema=DST)
+    assert await _rows(db, DST, table, ["*"], "evidence_id") == initial
+    assert await db.fetchval(f"SELECT merchant_name FROM {DST}.catalog_merchants WHERE merchant_id='m1'") == "Brand One"
+
+
 async def test_no_personal_data_or_secret_leaves_prod(db, tmp_path):
     store = C.LocalDirStore(tmp_path)
     await _export(db, store)
@@ -1427,3 +1485,101 @@ async def test_an_export_with_the_placeholder_carries_no_staff_identity_and_impo
     assert "staff-4" not in data and "internal note SECRET" not in data and data.count('"sandbox copy"') == 2
     await C.import_catalog(db, store, specs=[QUARANTINE], schema=DST)
     assert [r[3] for r in await _quarantine_rows(db)] == ["sandbox copy", "sandbox copy"]
+
+
+# The focused refresh must work from a real scrubbed drop without running delete-missing.
+async def _example_drop(db, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from jobs import sandbox_catalog_proofs as proofs
+
+    stamp = "20261214T0200Z"
+    now = datetime.now(timezone.utc)
+    url = "https://store.example/products/blush"
+    for schema, age in ((SRC, 1), (DST, 250)):
+        await db.execute(f"""
+            DROP TABLE {schema}.external_product_seeds;
+            CREATE TABLE {schema}.external_product_seeds(
+                id text PRIMARY KEY, domain text, market text, status text, canonical_url text,
+                destination_url text, attached_product_key text, seed_data jsonb, updated_at timestamptz DEFAULT now());
+        """)
+        for key in ("a", "b"):
+            p = dict(source="products_js_v1", scope="named_variant", currency="USD",
+                     available=True, checked_at=(now - timedelta(hours=age)).isoformat(),
+                     variant_id="1234", price_minor=1199, price_source="products_json_v1",
+                     product_js_url=url + ".js", live_variant_count=2)
+            seed = dict(untouched=schema, snapshot=dict(
+                variants=[dict(shopify_variant_id="1234")], shopify_cart_proof=p,
+                shopify_cart_variant_proofs={"1234": dict(p, scope="buyer_selected_variant")}))
+            await db.execute(f"""INSERT INTO {schema}.external_product_seeds
+                (id,domain,market,status,canonical_url,destination_url,attached_product_key,seed_data)
+                VALUES ($1,'store.example','US','active',$2,$2,$1,$3)""", key, url, json.dumps(seed))
+    await db.execute(f"""
+        CREATE TABLE {DST}.tierb_cart_link_eligibility(
+          shop_domain text, market text, verdict text, checked_at timestamptz);
+        INSERT INTO {DST}.tierb_cart_link_eligibility VALUES ('store.example','US','ELIGIBLE',now());
+        ALTER TABLE {DST}.catalog_products ADD COLUMN source_ref text, ADD COLUMN source_domain text,
+          ADD COLUMN platform text, ADD COLUMN source_system text, ADD COLUMN product_key text,
+          ADD COLUMN suppressed_at timestamptz, ADD COLUMN suppression_reason text;
+        INSERT INTO {DST}.catalog_merchants(merchant_id) VALUES ('shop');
+        INSERT INTO {DST}.catalog_products(product_id, merchant_id, title, source_ref, source_domain, platform,
+          source_system,product_key)
+          SELECT id,'shop','blush',id,domain,'external_seed','external_product_seeds_mirror_v1',id
+          FROM {DST}.external_product_seeds;
+        CREATE TABLE {DST}.catalog_skus AS SELECT product_key, product_key AS sku_key,
+          '1234'::text AS source_variant_id, suppressed_at, suppression_reason FROM {DST}.catalog_products;
+        ALTER TABLE {DST}.catalog_offers ADD COLUMN sku_key text, ADD COLUMN product_key text,
+          ADD COLUMN market text, ADD COLUMN availability text, ADD COLUMN suppressed_at timestamptz,
+          ADD COLUMN suppression_reason text, ADD COLUMN merchant_effective_price numeric, ADD COLUMN list_price numeric;
+        INSERT INTO {DST}.catalog_offers(offer_id,product_id,merchant_id,product_key,sku_key,market,availability,
+          currency,price,merchant_effective_price)
+          SELECT product_key,product_key,'shop',product_key,sku_key,'US','in_stock','USD',11.99,11.99 FROM {DST}.catalog_skus;
+    """)
+    specs = [s for s in C.CATALOG_TABLES if s.name == "external_product_seeds"]
+    store = C.LocalDirStore(tmp_path)
+    await C.export_catalog(db, store, stamp=stamp, specs=specs, schema=SRC)
+    return await proofs.read_pairs(store, stamp, ["a", "b"], specs=specs)
+
+
+async def test_refresh_only_imports_verified_pairs(db, tmp_path):
+    from jobs import sandbox_catalog_proofs as proofs
+
+    pairs = await _example_drop(db, tmp_path)
+    before = await _rows(db, DST, "external_product_seeds", ["*"], "id")
+    assert (await proofs.refresh(db, pairs, schema=DST))["would_change"] == 2
+    assert before == await _rows(db, DST, "external_product_seeds", ["*"], "id")
+    assert (await proofs.refresh(db, {"a": pairs["a"]}, apply=True, schema=DST))["changed"] == 1
+    after = await _rows(db, DST, "external_product_seeds", ["*"], "id")
+    assert before[1] == after[1]
+    expected = json.loads(before[0][-2])
+    expected["snapshot"]["shopify_cart_proof"], expected["snapshot"]["shopify_cart_variant_proofs"] = pairs["a"]
+    assert json.loads(after[0][-2]) == expected
+    assert before[0][-1] == after[0][-1]
+    assert (await proofs.refresh(db, {"a": pairs["a"]}, apply=True, schema=DST))["changed"] == 0
+
+
+@pytest.mark.parametrize("fault", ["sku", "quote", "stale", "future", "scope", "different_url", "price", "stock", "hidden", "id"])
+async def test_bad_second_proof_rolls_back_first(db, tmp_path, fault):
+    from jobs import sandbox_catalog_proofs as proofs
+
+    pairs = await _example_drop(db, tmp_path)
+    proof, selected = pairs["b"]
+    if fault == "sku":
+        await db.execute(f"UPDATE {DST}.catalog_skus SET source_variant_id='4567' WHERE product_key='b'")
+    elif fault == "quote":
+        await db.execute(f"UPDATE {DST}.catalog_offers SET merchant_effective_price=19.99 WHERE product_key='b'")
+    elif fault == "hidden":
+        await db.execute(f"UPDATE {DST}.catalog_products SET suppressed_at=now() WHERE source_ref='b'")
+    elif fault == "scope":
+        selected["1234"]["scope"] = "named_variant"
+    elif fault == "different_url":
+        await db.execute(f"UPDATE {DST}.external_product_seeds SET canonical_url='https://store.example/products/lip' WHERE id='b'")
+    else:
+        edits = dict(stale={"checked_at": "2000-01-01T00:00:00+00:00"},
+                     future={"checked_at": "2100-01-01T00:00:00+00:00"},
+                     price={"price_minor": 1299}, stock={"available": False}, id={"variant_id": "3456"})
+        for part in (proof, selected["1234"]):
+            part.update(edits[fault])
+    before = await _rows(db, DST, "external_product_seeds", ["*"], "id")
+    with pytest.raises(C.CopyRefused):
+        await proofs.refresh(db, pairs, apply=True, schema=DST)
+    assert before == await _rows(db, DST, "external_product_seeds", ["*"], "id")
