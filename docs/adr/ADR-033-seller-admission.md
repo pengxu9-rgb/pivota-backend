@@ -1,8 +1,79 @@
 # ADR-033: A seller is shown for a brand only after it is admitted; matching says what an item is, admission says who may sell it
 
-**Status:** Accepted by the owner, 2026-11-26, with Amendment 1 below, and amended by the owner on 2026-11-29 (Amendments 2 and 3) 2026-12-01 (Amendment 4) and 2026-12-07 (Amendment 5). Nothing here is built or switched on yet; phases 1 to 3 are to be built. Before acceptance it was Proposed (draft 7), 2026-11-23. The owner answered the questions at the end on 2026-11-23; Amendment 1 changes the answers to questions 1 and 3. Draft 2 answered a first independent review. Draft 3 answers a second: the owner's 2026-07-27 direction that crawled merchants are real is now followed, so sellers already served stay served and the default-deny applies to sellers nobody chose; admission is enforced where a seller enters and exclusion where a seller is emitted or used; the brand key is one named function; the existing official-domain tables are reused; and a person can exclude a seller from the first phase. Draft 4 answers a third: one cut-off and one meaning of "first seen"; entry is enforced where a seller record is minted and an offer is written; a job a person queued admits its seller once the checks pass; a marketplace host never gets a blanket admission; and an exclusion is stored with its own reason on seeds and offers. Draft 5 answers a fourth: entry and exclusion are enforced in the database, because dozens of writers in two repositories touch these tables; a queued job counts as a person's choice only when the job records who queued it and where the domain came from; and the exclusion mark is its own column. Draft 6 defines that database rule: when it fires, what it looks up, which tables it guards, and where its mode is held. Draft 7 records the owner's answers to all eight questions.
+**Status:** Accepted by the owner, 2026-11-26, with Amendment 1 below, and amended by the owner on 2026-11-29 (Amendments 2 and 3) 2026-12-01 (Amendment 4), 2026-12-07 (Amendment 5) and 2026-12-14 (Amendment 6). Nothing here is built or switched on yet; phases 1 to 3 are to be built. Before acceptance it was Proposed (draft 7), 2026-11-23. The owner answered the questions at the end on 2026-11-23; Amendment 1 changes the answers to questions 1 and 3. Draft 2 answered a first independent review. Draft 3 answers a second: the owner's 2026-07-27 direction that crawled merchants are real is now followed, so sellers already served stay served and the default-deny applies to sellers nobody chose; admission is enforced where a seller enters and exclusion where a seller is emitted or used; the brand key is one named function; the existing official-domain tables are reused; and a person can exclude a seller from the first phase. Draft 4 answers a third: one cut-off and one meaning of "first seen"; entry is enforced where a seller record is minted and an offer is written; a job a person queued admits its seller once the checks pass; a marketplace host never gets a blanket admission; and an exclusion is stored with its own reason on seeds and offers. Draft 5 answers a fourth: entry and exclusion are enforced in the database, because dozens of writers in two repositories touch these tables; a queued job counts as a person's choice only when the job records who queued it and where the domain came from; and the exclusion mark is its own column. Draft 6 defines that database rule: when it fires, what it looks up, which tables it guards, and where its mode is held. Draft 7 records the owner's answers to all eight questions.
 
 **Decision owner:** Founder. **Runtime owners:** the backend owner (the admission record, review queue, signals, reconciler), the gateway owner (reading admissions on the request path, lane filters).
+
+## Amendment 6 (owner, 2026-12-14): a completed order verifies a seller's checkout and brings its catalogue in
+
+*Decided by the owner on 2026-12-14. Where it conflicts with the amendments or the text below, this amendment governs. Companion: ADR-029 Amendment 3. Nothing here is built or switched on.*
+
+**What the owner decided:**
+- a seller whose checkout a real order went through is checkout-verified for that market, and its products are brought into the index;
+- what counts is a paid, completed order. A checkout that reached the payment step and was not paid is a lower fact, and never verifies;
+- coverage grows from orders, not from probing stores a source found;
+- the platform catalog and search only lead a buyer's checkout to a store. What we store comes from the seller's own store.
+
+The items below carry that out.
+
+1. **Checkout-verified is the proof state's first good order.**
+   - A good order is ADR-029 Amendment 3 item 6's: the rail worker's terminal success, with the merchant's order number reported and a charged total equal to the approved total. Each purchase counts once, by its id.
+   - It is held on that item's proof-state row, one per (canonical domain, market). No other table records it. The row is not built yet. ADR-029 names migration 310 for it, but 310 became the seller exclusion guard, so the row takes its own migration.
+   - A seller is checkout-verified in a market while its proof state there has at least one good order and is not `blocked`. `proven` still needs 3 good orders, and the trial limits are unchanged.
+   - It is per market: an order shipped in the US verifies the US only.
+   - Only the rail worker's terminal states write it, as ADR-029 says. A purchase closed by hand does not count (question 2 below).
+
+2. **It says the checkout works, not that the seller may sell a brand.**
+   - It is not one of S2's tiers, and a completed order is never evidence under S3: a store whose checkout works can still sell an item that is not genuine.
+   - It needs no gate of its own. An order is placed only with a seller already admitted for that brand and market (ADR-029 Amendment 3, item 5), so every checkout-verified seller holds an admission for at least the brand it sold.
+   - It ends at once when the seller's admission is withdrawn, the seller is excluded, its pair is pulled, or its proof state becomes `blocked`, as Amendment 5 item 3 does for buyable. It ends in that market only, unless the cause covers every market.
+
+3. **A checkout that reached payment is `checkout_reachable`, and never verifies.**
+   - These are the facts the checks already write, with nothing paid: the cart-link eligibility job's `ELIGIBLE` verdict (the store's cart link landed on its checkout with the chosen variant), and the purchasability sweep's fact that the checkout offers a card.
+   - It stays an input to buyable (ADR-029 Amendment 3, item 5).
+   - It never writes checkout-verified, never starts item 5's ingest, and is never shown as verified.
+
+4. **Checkout-verified sellers join the checks.**
+   - On a seller's first good order in a market, the backend adds that (domain, market) to the input of the cart-link eligibility job and of the merchant protocol profile census, as admission does (Amendment 5, item 2).
+   - That input becomes one stored list, read by both jobs, in place of `config/tierb_cart_link_merchants.json`. The file's merchants are loaded once as the list's first rows, and the file is retired.
+   - A domain leaves the list when its checkout-verified ends (item 2), or when an operator removes it with a typed reason.
+   - These domains count as Pivota's own for the preflight's rule that it never runs over a domain someone else supplied: our own buyer's order put them there.
+   - No store is checked only because a source found it.
+   - Both jobs pace per host and per run. The crawl network once drew an IP-wide 429 at about 37 domains in a minute, so the limits are set from that when built, and changing them needs no amendment.
+
+5. **The catalogue comes in after the first good order.**
+   - **Order:** first the product that was bought, with its variants. Then the rest of the seller's catalogue, in pages, from the seller's own door (UCP search or lookup) or its own storefront, paced as item 4 says.
+   - **Each stored row records** the source that first found the seller and the purchase that verified it.
+   - **Nothing is copied from the source's own answer:** no platform catalog text, and no search-grounded text or link (S3; Amendment 4, item 6).
+   - **Storing is not showing** (Amendment 4, item 1). The catalogue is stored first in its own ingest tables.
+     - Rows go to seeds, offers and catalog products only for brands the seller is admitted for in that market.
+     - The rest stay stored and counted, and are written if the seller is admitted for that brand later.
+   - **Dropped and counted before anything is stored,** as Amendment 4 item 3 says: a marketplace host, an excluded seller, a quarantined domain, a test merchant, an international domain.
+   - **The index finds and ranks; it never decides a purchase.** A purchase still rests on a fresh live read at the seller's door (ADR-029 Amendment 3, items 2 and 3).
+   - **When checkout-verified ends,** the ingest stops for that seller and market. Rows already written stay under admission's rules, and are no longer bought inside the agent.
+
+6. **What buyers and partners are told.**
+   - An offer may carry it as a fact about buying: "checkout verified by Pivota", or "buyable through AgenPaz".
+   - Never "approved", "partner", "authorised", or any word that says the seller agreed to anything with us or that the item is genuine. S4's rule stands: no tier is shown to an agent.
+   - Inside Pivota, "approved" may mean checkout-verified.
+
+7. **No buyer data is kept on it.** The record keeps the purchase id only: no buyer email, phone or address (owner, 2026-12-10).
+
+8. **Switches.** Both are off by default, and each flip is the owner's go.
+   - `CHECKOUT_VERIFIED_RECORD` (off, on): writes item 1, and item 4's list entry.
+   - `CHECKOUT_VERIFIED_INGEST` (off, report, on): `report` reads and counts the catalogue and stores nothing; `on` stores it as item 5 says.
+
+9. **Questions for the owner.**
+   1. **The stored-proof fallback at purchase.** When the seller's door does not answer at purchase (no door, a 429, a timeout), the variant proof stored on the seed decides, up to 7 days old (`services/a2a_door_live_proof.py`). Proposed: 24 hours. It is decided when the door read is switched on.
+   2. **A purchase closed by hand.** Whether a close by an operator counts as a good order when it records the merchant's order number and a charged total equal to the approved total.
+   3. **The first ingest's size per seller.** Proposed: at most 5,000 products in the first pass, then the rest on later runs.
+
+10. **Text this amendment overrides:**
+    - Amendment 5 item 4's "Seeds, offers and catalog products still wait for `enforce_new`", for a checkout-verified seller's rows of brands it is admitted for in that market (item 5);
+    - ADR-029 Amendment 3 item 6's "(migration 310)" (item 1);
+    - the hand-kept file as the cart-link job's only input (item 4).
+
+    Everything else stands.
 
 ## Amendment 5 (owner, 2026-12-07): a live seller that becomes buyable
 
