@@ -11,9 +11,12 @@ import time
 from dataclasses import dataclass
 
 from db import vic_authorizations as ledger
-from services.payment_orchestration import router, vic_review_binding as reviews
+from services.payment_orchestration import router, saved_card_evidence as ev, vic_review_binding as reviews
 from services.payment_orchestration.vic_approval import Approval, verify_approval
 from services.payment_orchestration.vic_provider import Request, Response, VICProvider, validate_request
+
+
+REMEDIATION_ENABLED = "AGENPAS_VIC_REMEDIATION_ENABLED"
 
 
 class Unavailable(Exception):
@@ -32,18 +35,21 @@ def _now() -> int:
     return int(time.time())
 
 
-def _gate() -> None:
+def _gate(*, remediation: bool = False) -> None:
+    # Only authenticated readback and cancellation may remain available
+    # during a shutdown. Both issuance switches are required for any issue.
+    enabled = os.getenv(reviews.ENABLED) == "1" and os.getenv(ev.ENABLED) == "1"
+    if not enabled and not (remediation and os.getenv(REMEDIATION_ENABLED) == "1"):
+        raise Unavailable
     # Never call a provider inside a caller transaction that could roll
     # back our idempotency key after an external side effect.
-    if os.getenv(reviews.ENABLED) != "1" or ledger.database.connection()._transaction_stack:
+    if ledger.database.connection()._transaction_stack:
         raise Unavailable
 
 
 async def _owner(cookie: str) -> tuple[str, str]:
-    _gate()
+    _gate(remediation=True)
     try:
-        from services.payment_orchestration import saved_card_evidence as ev
-
         buyer = await ev._buyer(cookie)
         if _now() >= buyer.valid_until:
             raise Unavailable
@@ -104,9 +110,10 @@ class Lifecycle:
     async def _observe(self, request: Request, *, send: bool, deadline: int | None = None) -> Outcome:
         """Exactly one write opportunity per reservation. All other attempts are reads."""
         status = "unknown"
+        remediation = not send or request.operation == "revoke"
         if send:
             try:
-                _gate()
+                _gate(remediation=remediation)
                 eligible = await ledger.claim_write(request)
             except Exception:
                 # A duplicate, uncertain commit or failed claim cannot
@@ -119,7 +126,7 @@ class Lifecycle:
                     # Only the committed claim owner can prove no send.
                     status = await ledger.record(request, Response(request, "declined"))
                     return Outcome(request.authorization_id, request.operation_id, status)
-            _gate()
+            _gate(remediation=remediation)
             validate_request(request, now=_now(), reconciliation=not send)
             if send:
                 method = {"create": self._provider.create_reusable, "draw": self._provider.draw,
@@ -145,10 +152,14 @@ class Lifecycle:
             entry = await ledger.find_purchase(agent_id=agent, owner_hash=owner, purchase_id=purchase_id)
             if not entry:
                 raise Unavailable
-            # A pre-claim read has no provider outcome to reconcile yet.
-            # Recording unknown here could consume the owner's only send.
-            if entry.status in ("sending", "issued", "declined"):
+            if entry.status in ("issued", "declined"):
                 return _safe(entry)
+            if entry.status == "sending":
+                # Do not steal an active owner's pre-claim window. Once
+                # frozen, a stranded reservation can be reconciled safely.
+                scope = ledger.Scope(agent, owner, entry.request.authorization_id)
+                if (await ledger.balance(scope))["state"] != "revoking":
+                    return _safe(entry)
             return await self._observe(entry.request, send=False)
         except Exception:
             raise Unavailable from None
@@ -161,16 +172,21 @@ class Lifecycle:
             raise Unavailable from None
 
     async def revoke(self, *, cookie: str, authorization_id: str) -> Outcome:
-        """Freeze locally before remote revocation. Repeat to resume after a held draw."""
+        """Revoke an identified root without releasing or hiding an outstanding draw."""
         try:
             scope = ledger.Scope(*await _owner(cookie), authorization_id)
             request = await ledger.stop(scope)
             if request:
-                return await self._observe(request, send=True)
-            previous = await ledger.find_revoke(scope)
-            if previous and previous.status not in ("sending", "revoked"):
-                return await self._observe(previous.request, send=False)
-            return _safe(previous) if previous else Outcome(
-                authorization_id, None, (await ledger.balance(scope))["state"])
+                result = await self._observe(request, send=True)
+            else:
+                previous = await ledger.find_revoke(scope)
+                if not previous:
+                    return Outcome(authorization_id, None, (await ledger.balance(scope))["state"])
+                result = (_safe(previous) if previous.status in ("sending", "revoked")
+                          else await self._observe(previous.request, send=False))
+            if result.status == "revoked" and (await ledger.balance(scope))["state"] == "revoking":
+                # Provider grant closed, but unresolved issuance still holds capacity.
+                return Outcome(authorization_id, result.operation_id, "revoking")
+            return result
         except Exception:
             raise Unavailable from None
