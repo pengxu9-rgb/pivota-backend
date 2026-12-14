@@ -309,3 +309,54 @@ async def test_terminal_conflict_blocks_further_draws_without_reversing_history(
     assert (await ledger.operation(_ONE, req.operation_id)).status == first.status
     assert await _try_start(_ONE, **_order(3)) is None
     assert "vic_conflicting_terminal_outcomes" in caplog.text and "vault_" not in caplog.text
+
+
+@pytest.mark.parametrize("stop_while_pending", [False, True])
+async def test_late_create_after_refusal_can_only_be_revoked(vic_db, monkeypatch, caplog, stop_while_pending):
+    req = await ledger.start(_ONE, **_first())
+    if stop_while_pending:
+        assert await ledger.stop(_ONE) is None
+    assert await ledger.record(req, Response(req, "declined")) == "declined"
+    assert (await ledger.balance(_ONE))["state"] == ("revoked" if stop_while_pending else "declined")
+    assert await ledger.stop(_ONE) is None
+    before = await ledger.operation(_ONE, req.operation_id)
+    if stop_while_pending:
+        monkeypatch.setattr(ledger, "_now", lambda: 201)
+    issued = _issued(req, 1)
+    with pytest.raises(ValueError):
+        await ledger.record(req, replace(issued, passkey_verified=False))
+    assert await ledger.stop(_ONE) is None
+    assert await race(*(ledger.record(req, issued) for _ in range(3))) == ["conflict"] * 3
+    # A second contradictory root must never replace the first verified alias.
+    assert await ledger.record(req, _issued(req, 2)) == "conflict"
+    held = await ledger.balance(_ONE)
+    assert held == dict(state="revoking", issued_minor=100, reserved_minor=0,
+                        remaining_minor=900, limit_minor=1000, currency="USD", expires_at=200)
+    assert await _try_start(_ONE, **_order(3)) is None
+    assert await ledger.operation(_ONE, req.operation_id) == before
+    with pytest.raises(ledger.Conflict):
+        await ledger.stop(replace(_ONE, owner_hash="f" * 64))
+    requests = await race(ledger.stop(_ONE), ledger.stop(_ONE))
+    revoke, = [r for r in requests if r]
+    assert revoke.operation == "revoke" and revoke.authorization_ref == issued.authorization_ref
+    assert await ledger.record(revoke, Response(
+        revoke, "revoked", authorization_ref=revoke.authorization_ref)) == "revoked"
+    assert await ledger.record(req, issued) == "conflict"
+    assert await ledger.stop(_ONE) is None
+    assert (await ledger.balance(_ONE)) == {**held, "state": "revoked"}
+    assert await ledger.operation(_ONE, req.operation_id) == before
+    assert "vic_conflicting_terminal_outcomes" in caplog.text and "vault_" not in caplog.text
+
+
+async def test_late_create_cannot_adopt_another_grants_alias(vic_db, caplog):
+    await _active()
+    req = await ledger.start(_TWO, **_first(2))
+    assert await ledger.record(req, Response(req, "declined")) == "declined"
+    with pytest.raises(ledger.Conflict) as exc:
+        await ledger.record(req, replace(_issued(req, 2), authorization_ref=_alias(101)))
+    assert exc.value.__context__ is None and "vault_" not in str(exc.value) + caplog.text
+    assert (await ledger.balance(_TWO))["state"] == "declined"
+    assert (await ledger.balance(_ONE))["state"] == "active"
+    assert await ledger.stop(_TWO) is None
+    assert await ledger.record(req, _issued(req, 2)) == "conflict"
+    assert (await ledger.stop(_TWO)).authorization_ref == _alias(102)

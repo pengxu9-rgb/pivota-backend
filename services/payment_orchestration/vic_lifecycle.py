@@ -104,15 +104,19 @@ class Lifecycle:
     async def _observe(self, request: Request, *, send: bool, deadline: int | None = None) -> Outcome:
         """Exactly one write opportunity per reservation. All other attempts are reads."""
         status = "unknown"
+        if send:
+            try:
+                _gate()
+                eligible = await ledger.claim_write(request)
+            except Exception:
+                # A duplicate, uncertain commit or failed claim cannot
+                # overwrite a concurrent issuer's observation.
+                return Outcome(request.authorization_id, request.operation_id, status)
         try:
-            _gate()
             if send and request.operation != "revoke":
-                scope = ledger.Scope(request.agent_id, request.owner_hash, request.authorization_id)
-                current = await ledger.balance(scope)
-                expected = "pending" if request.operation == "create" else "active"
-                if (current["state"] != expected or deadline is None or _now() >= deadline
+                if (not eligible or deadline is None or _now() >= min(deadline, request.expires_at)
                         or not router.amount_ok(request.amount_minor, request.currency)):
-                    # The reservation owner knows it has not sent anything.
+                    # Only the committed claim owner can prove no send.
                     status = await ledger.record(request, Response(request, "declined"))
                     return Outcome(request.authorization_id, request.operation_id, status)
             _gate()
@@ -131,7 +135,7 @@ class Lifecycle:
             try:
                 status = await ledger.record(request, Response(request, "unknown"))
             except Exception:
-                pass  # A durable 'sending' row is also a hold.
+                pass  # The claim itself is already a durable hold.
         return Outcome(request.authorization_id, request.operation_id, status)
 
     async def recover(self, *, cookie: str, purchase_id: str) -> Outcome:
@@ -141,7 +145,9 @@ class Lifecycle:
             entry = await ledger.find_purchase(agent_id=agent, owner_hash=owner, purchase_id=purchase_id)
             if not entry:
                 raise Unavailable
-            if entry.status in ("issued", "declined"):
+            # A pre-claim read has no provider outcome to reconcile yet.
+            # Recording unknown here could consume the owner's only send.
+            if entry.status in ("sending", "issued", "declined"):
                 return _safe(entry)
             return await self._observe(entry.request, send=False)
         except Exception:
@@ -162,7 +168,7 @@ class Lifecycle:
             if request:
                 return await self._observe(request, send=True)
             previous = await ledger.find_revoke(scope)
-            if previous and previous.status != "revoked":
+            if previous and previous.status not in ("sending", "revoked"):
                 return await self._observe(previous.request, send=False)
             return _safe(previous) if previous else Outcome(
                 authorization_id, None, (await ledger.balance(scope))["state"])
