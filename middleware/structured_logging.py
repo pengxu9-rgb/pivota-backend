@@ -23,7 +23,10 @@ REDACTED_HEADER_NAMES = frozenset(
      "x-pivota-buyer-token",
      # O-04: the issuing-agent assertion names an OWNER on the money routes, and a checkout token opens an
      # order: a logged copy of either is an acting-as capability within its window.
-     "x-pivota-issuing-agent", "x-checkout-token"}
+     "x-pivota-issuing-agent", "x-checkout-token",
+     # utils/purchase_gateway_channel.py, services/a2a_door_live_proof.py: the gateway's Google-signed identity token,
+     # a bearer credential for the purchase channel (and the ops routes) until it expires.
+     "x-pivota-gateway-identity"}
 )
 
 

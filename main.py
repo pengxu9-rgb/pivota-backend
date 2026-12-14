@@ -1241,6 +1241,9 @@ app.include_router(agent_commerce_reap_router)
 # GET /agent/v2/commerce/purchases[/{id}]: the rail-neutral purchase read (payment orchestration
 # P0). Read-only; dark (404) unless AGENT_PURCHASE_LEDGER_ENABLED, read per request.
 app.include_router(agent_commerce_purchases_router)
+if is_sandbox():
+    from routes.sandbox_checkout_examples import router as sandbox_checkout_examples_router
+    app.include_router(sandbox_checkout_examples_router)
 app.include_router(offer_trace_router)
 # POST /agent/v2/storefront-handoffs[/read]: the UCP storefront hand-off record (FIX_PLAN O-02), written
 # and read by the gateway for the partner it vouches for. Dark (404) unless
@@ -2326,6 +2329,15 @@ async def app_lifespan(_app: FastAPI):
         key_last_used_drainer = start_key_last_used_drainer()
     except Exception as exc:  # noqa: BLE001 - a usage stamp must never stop the boot
         logger.warning("agent key last-used drainer not started: %s", exc)
+    # Google's certs for the gateway identity checks, fetched once on a daemon thread when either check is configured,
+    # so the first purchase after a deploy verifies from a warm cache with no network wait
+    # (utils/purchase_gateway_channel.py). Never blocks or fails the boot.
+    try:
+        from utils.purchase_gateway_channel import prewarm_at_start
+
+        prewarm_at_start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gateway identity certs pre-warm not started: %s", type(exc).__name__)
     try:
         yield
     finally:
