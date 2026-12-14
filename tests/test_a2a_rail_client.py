@@ -145,8 +145,18 @@ def test_the_allowed_hosts_are_accepted_case_insensitively():
     assert a2a.validate_base_url("https://RAIL-DEV.test") == "https://rail-dev.test"
 
 
+def test_sandbox_checks_reject_the_other_allowed_origin(monkeypatch):
+    monkeypatch.setattr(a2a, "SANDBOX_HOST_SHA256", hashlib.sha256(b"rail-dev.test").hexdigest())
+    assert a2a.validate_sandbox_base_url("https://RAIL-DEV.test/") == BASE
+    with pytest.raises(a2a.A2ARailConfigError):
+        a2a.validate_sandbox_base_url("https://rail.test")
+    with pytest.raises(a2a.A2ARailConfigError):
+        a2a.validate_sandbox_base_url(BASE + "/a2a")
+
+
 def test_the_shipped_allowlist_is_two_sha256_digests_and_rejects_other_hosts(monkeypatch):
     assert len(SHIPPED_DIGESTS) == 2
+    assert a2a.SANDBOX_HOST_SHA256 in SHIPPED_DIGESTS
     assert all(re.fullmatch(r"[0-9a-f]{64}", d) for d in SHIPPED_DIGESTS)
     monkeypatch.setattr(a2a, "ALLOWED_HOST_SHA256", SHIPPED_DIGESTS)
     for host in TEST_HOSTS + ("evil.example",):
