@@ -1,6 +1,7 @@
 """Sandbox contract tests. Every HTTP request terminates inside the test."""
 from dataclasses import replace
 import json
+import logging
 import secrets
 
 import httpx
@@ -70,6 +71,16 @@ async def test_no_fallback_to_other_credentials(sandbox, monkeypatch, name, valu
 async def test_exact_test_origin_only(sandbox, monkeypatch, origin):
     monkeypatch.setenv(sb.PREFIX + "BASE_URL", origin)
     assert not await sb.check_member() and not sandbox[0]
+
+
+@pytest.mark.parametrize("logger", ["httpcore.http11", "httpcore.http2", "httpcore.connection", "httpcore"])
+async def test_wire_debug_blocks_before_request_even_with_inherited_logging(sandbox, caplog, logger):
+    calls, replies = sandbox
+    replies.append(httpx.Response(302, headers={"location": "https://example.test/private-ticket",
+                                                "set-cookie": "test=private-cookie"}))
+    caplog.set_level(logging.DEBUG, logger=logger)
+    assert not sb.configured() and not await sb.check_member()
+    assert not calls and "private-ticket" not in caplog.text and "private-cookie" not in caplog.text
 
 
 async def test_probe_scoped_and_never_prints_private_values(sandbox, caplog):

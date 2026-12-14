@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -33,6 +34,14 @@ def _get(name: str) -> str:
     return os.getenv(PREFIX + name, "")
 
 
+def _wire_debug() -> bool:
+    # httpcore may log complete response headers (including Location and
+    # Set-Cookie) before we can reject even a redirect. Check effective
+    # levels, including any inherited from an ancestor or the root logger.
+    return any(logging.getLogger(name).isEnabledFor(logging.DEBUG)
+               for name in ("httpcore.connection", "httpcore.http11", "httpcore.http2"))
+
+
 def _origin() -> str:
     raw = _get("BASE_URL")
     if (os.getenv("PIVOTA_ENV") != "test" or platform.platform_env() != "test"
@@ -41,7 +50,7 @@ def _origin() -> str:
             or any(os.getenv(k, "").strip().lower() not in ("", "test")
                    for k in ("ENVIRONMENT", "APP_ENV", "NODE_ENV"))
             or _get("ENABLED") != "1" or os.getenv("TEST_ALLOW_NETWORK") != "1"
-            or os.getenv("SSLKEYLOGFILE") or not re.fullmatch(r"https://[a-z0-9.-]+", raw)
+            or _wire_debug() or os.getenv("SSLKEYLOGFILE") or not re.fullmatch(r"https://[a-z0-9.-]+", raw)
             or a2a_rail.validate_sandbox_base_url(raw) != raw):
         raise Unavailable
     return raw
@@ -110,7 +119,7 @@ async def _request(*, req: Request | None = None, action: str = "probe", lookup_
         )
         async with asyncio.timeout(8):
             async with httpx.AsyncHTTPTransport(verify=True, trust_env=False, retries=0) as transport:
-                if deadline is not None and int(time.time()) >= deadline:
+                if _wire_debug() or (deadline is not None and int(time.time()) >= deadline):
                     raise Unavailable
                 response = await transport.handle_async_request(request)
                 try:

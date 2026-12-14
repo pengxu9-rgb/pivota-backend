@@ -15,7 +15,7 @@ Run in a clean, local backend checkout with the test dependencies installed. Use
 | AGENPAS_VIC_SANDBOX_API_KEY | Dedicated sandbox token-service key |
 | AGENPAS_VIC_SANDBOX_MEMBER_ID | Known test member for this token-service registration |
 
-Leave every payment, VIC issue, remediation and sandbox write flag unset. No existing A2A or production credential is read as a fallback.
+Leave every payment, VIC issue, remediation and sandbox write flag unset. Use a dedicated process without wire debug logging or TLS key logging. The probe refuses these settings because HTTP library logs can expose challenge links or cookies before a redirect is rejected. No existing A2A or production credential is read as a fallback.
 
 - `python -m scripts.ops.evonet_vic_sandbox_check` checks local configuration only. It exits 2 if unavailable.
 - With the approved test identity, `python -m scripts.ops.evonet_vic_sandbox_check --check-member` sends one GET to the token service's member-filtered payment-methods list. Exit 0 means the list call was accepted, even for an empty result. Exit 1 means unverified. No response fields are printed. This check cannot prove VIC eligibility, card mapping, passkey behavior or payment success.
