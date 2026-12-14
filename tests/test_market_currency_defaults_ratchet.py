@@ -144,6 +144,7 @@ ROUTE_SEED_FILES = (
     "routes/reap_return.py",
     "routes/reap_webhooks.py",
     "routes/refund_api.py",
+    "routes/sandbox_checkout_examples.py",
 )
 
 #: EVERY other file in routes/, filed under the reason it is not a partner door. The seeds above
