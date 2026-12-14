@@ -1,6 +1,7 @@
 """Live check of the A2A rail worker's first step against the provider's SANDBOX. Opt-in, read-only.
 
-Skipped unless A2A_RAIL_SANDBOX=1 (same variables as tests/test_a2a_rail_sandbox.py). The purchase is
+Set TEST_ALLOW_NETWORK=1 for live requests. Skipped unless A2A_RAIL_SANDBOX=1
+(same variables as tests/test_a2a_rail_sandbox.py). The purchase is
 pointed at the sandbox member (A2A_RAIL_SANDBOX_MEMBER), which already holds an ACTIVE card, so the one
 step taken is a card-list READ and a local transition to `quoting`: nothing is written on the rail.
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,14 +50,25 @@ async def test_the_first_step_reads_the_live_card_list_and_moves_to_quoting():
     row = await ledger.create_purchase(
         agent_id="agent_sandbox", agent_user_ref_hash="s" * 64, merchant_domain="brand.example",
         checkout_url="https://brand.example/cart/1:1", currency="USD", our_price_minor=100,
-        buyer_email=None)  # no email: if the step tried to bind a card it would refuse, not write
+        buyer_email="buyer@example.test",
+        shipping_address={"firstName": "Test", "lastName": "Buyer", "addressLine1": "1 Example St",
+                          "city": "Example", "state": "CA", "postalCode": "94105", "country": "US"})
     await database.execute("UPDATE a2a_rail_purchases SET member_id = :m WHERE id = :i", {"m": member, "i": row["id"]})
     [claimed] = [r for r in await ledger.claim_due_purchases("sandbox-w", limit=50) if r["id"] == row["id"]]
-    client = a2a_rail.A2ARailClient(_env("A2A_RAIL_SANDBOX_BASE_URL"), _key())
-    assert await worker.step(client, claimed, "sandbox-w") == "method_ready"
+    origin = a2a_rail.validate_sandbox_base_url(_env("A2A_RAIL_SANDBOX_BASE_URL"))
+    client = a2a_rail.A2ARailClient(origin, _key())
+
+    # Satisfy the worker's local contact check while allowing only a method-list request to leave this test.
+    async def list_methods(*, member_id, context_id, component, action, payload):
+        assert member_id == member and (component, action) == ("payment.method-view", "submit")
+        assert payload == {"list_statuses": worker._LIST_ALL}
+        return await client.send_action(member_id=member_id, context_id=context_id, component=component,
+                                        action=action, payload=payload)
+
+    reader = SimpleNamespace(context_for=client.context_for, send_action=list_methods)
+    assert await worker.step(reader, claimed, "sandbox-w") == "method_ready"
     after = await ledger.get_purchase_internal(row["id"])
     assert after["state"] == "quoting" and after["payment_method_id"] and after["pending_write"] is None
-
 
 
 @pytest.mark.skipif(os.getenv("A2A_RAIL_SANDBOX_WRITES") != "1",
@@ -67,7 +80,8 @@ async def test_the_card_list_filter_the_worker_sends_lists_a_pending_card():
     import uuid
 
     member = os.getenv("A2A_RAIL_SANDBOX_MEMBER") or "pivota-sandbox-buyer-1"
-    client = a2a_rail.A2ARailClient(_env("A2A_RAIL_SANDBOX_BASE_URL"), _key())
+    origin = a2a_rail.validate_sandbox_base_url(_env("A2A_RAIL_SANDBOX_BASE_URL"))
+    client = a2a_rail.A2ARailClient(origin, _key())
     added = await client.send_action(
         member_id=member, context_id=client.context_for(member, f"contract_{uuid.uuid4().hex[:12]}"),
         component=worker.ADD_METHOD[0], action=worker.ADD_METHOD[1],

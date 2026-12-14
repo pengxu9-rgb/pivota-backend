@@ -105,9 +105,10 @@ _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: SHA-256 of the provider's production and test host names (lower case). The API key is only ever
 #: sent to a host whose digest is here. Digests, not names: the provider is configured, not named.
+SANDBOX_HOST_SHA256 = "bcf3f60bf2bb69a3cc84a31d9b8ab40d35dc639deb33c2140479e93aeb636607"
 ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     "c91cff4b3b7cf1ed9344a5334df60dc9751db61743bd7a41d082c35345097d7b",
-    "a88fafbb95893904e7dcc07c3937e4119093120255ea2ca530ac27b11e865b97",
+    SANDBOX_HOST_SHA256,
 })
 #: The currency measured on the rail: USD. The rail's `token-setup` takes `amount_cents` and no currency,
 #: so the amount is minor units of whatever currency the rail assumes. The create route, the router and the
@@ -313,6 +314,14 @@ def validate_base_url(raw: str) -> str:
     if _host_digest(parsed.hostname or "") not in ALLOWED_HOST_SHA256:
         raise A2ARailConfigError(f"{A2A_RAIL_BASE_URL_ENV} host is not an allowed rail host")
     return f"https://{parsed.hostname.lower()}"
+
+
+def validate_sandbox_base_url(raw: str) -> str:
+    """Require the test origin even if the production host is a valid rail endpoint."""
+    origin = validate_base_url(raw)
+    if _host_digest(urlparse(origin).hostname or "") != SANDBOX_HOST_SHA256:
+        raise A2ARailConfigError("Expected the sandbox rail host")
+    return origin
 
 
 @dataclass(frozen=True)
