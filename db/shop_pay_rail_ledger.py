@@ -36,6 +36,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence
 
+from db import shop_pay_rail_stops as stops
 from db.database import IS_POSTGRES, database
 from db.reap_agentic_ledger import _bind_dt, _decode_dt, _states_in
 
@@ -285,6 +286,11 @@ async def ensure_shop_pay_rail_schema() -> None:
                 logger.error(
                     "shop_pay_purchases: SHOP_PAY_RAIL_SCHEMA_ENABLED is on but migration 316's tables are not applied; "
                     "production never applies them at boot. The Shop Pay rail fails closed until its kit applies it.")
+            elif await heal_still_needed(stops.STOPS_TABLE_ABSENT):
+                # Not an error for the rail: only the one complete needs it, and every begin is refused without it.
+                logger.warning(
+                    "shop_pay_rail_stops: migration 323 is not applied; no Shop Pay complete can begin until its kit "
+                    "applies it (production never applies it at boot).")
             return
         await database.execute(_CREATE_PURCHASES_PG)
         # Built only while missing, under the heal lock_timeout (see db/agent_purchase_ledger).
@@ -298,6 +304,7 @@ async def ensure_shop_pay_rail_schema() -> None:
         await _heal_guarded("shop_pay_purchases", _GUARD_TRIGGER_MISSING,
                             _GUARD_FUNCTION_PG + ";\n" + _CREATE_GUARD_TRIGGER_PG + ";")
         await database.execute(_CREATE_WORKER_HEARTBEAT_PG)
+        await stops.ensure_shop_pay_rail_stops_schema(postgres_build=True)
     else:
         await database.execute(_CREATE_PURCHASES_SQLITE)
         await database.execute(_CREATE_PURCHASES_OWNER_INDEX)
@@ -305,6 +312,7 @@ async def ensure_shop_pay_rail_schema() -> None:
         await database.execute(_CREATE_PURCHASES_STORE_CHECKOUT_INDEX)
         await database.execute(_CREATE_GUARD_TRIGGER_SQLITE)
         await database.execute(_CREATE_WORKER_HEARTBEAT_SQLITE)
+        await stops.ensure_shop_pay_rail_stops_schema(postgres_build=False)
 
 
 # ── decoding and validation ──────────────────────────────────────────────────────────────────
@@ -656,8 +664,9 @@ _BEGIN_COMPLETE_SQL = """
        AND pay_checkout_fingerprint = :checkout_fingerprint
        AND pay_confirmed_at > clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')
        AND complete_started_at IS NULL
+       AND NOT {active_stop}
     RETURNING *
-"""
+""".format(active_stop=stops.ACTIVE_STOP_EXISTS)
 _BEGIN_COMPLETE_SQL_SQLITE = _BEGIN_COMPLETE_SQL.replace(
     "clock_timestamp() - (:tap_max_age_seconds * INTERVAL '1 second')",
     "datetime('now', '-' || :tap_max_age_seconds || ' seconds')",
@@ -670,7 +679,8 @@ async def begin_complete_as_holder(
     """Enter `completing` and stamp the journal, in one statement, BEFORE the one complete_checkout is sent. Only
     for the checkout version the buyer tapped Pay on (`checkout_fingerprint`, the sender's fresh read). None means
     DO NOT SEND: the state moved, the claim was lost, the tap is missing or older than `tap_max_age_seconds` (database
-    time), or the buyer confirmed another version."""
+    time), the buyer confirmed another version, or a stop is active (db/shop_pay_rail_stops: read in this same
+    statement, so a stop committed before it is never raced). A missing stop table makes the statement fail: raise."""
     if type(tap_max_age_seconds) is not int or not 1 <= tap_max_age_seconds <= 3600:
         raise ValueError("tap_max_age_seconds is out of range")
     values = {
@@ -924,6 +934,29 @@ async def release_claim(
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_RELEASE_SQL, values))
     return _purchase(await database.fetch_one(_RELEASE_SQL_SQLITE, values))
+
+
+# ── held completes, for the alert (H6) ─────────────────────────────────────────────────────────
+
+_LONG_HELD_SQL = """
+    SELECT count(*) AS held, min(complete_started_at) AS oldest_started_at, min(id) AS first_id
+      FROM shop_pay_purchases
+     WHERE state = 'completing'
+       AND complete_started_at < clock_timestamp() - (:older_than_seconds * INTERVAL '1 second')
+"""
+_LONG_HELD_SQL_SQLITE = _LONG_HELD_SQL.replace(
+    "clock_timestamp() - (:older_than_seconds * INTERVAL '1 second')",
+    "datetime('now', '-' || :older_than_seconds || ' seconds')")
+
+
+async def long_held_completing(*, older_than_seconds: int) -> Dict[str, Any]:
+    """How many purchases have sat in `completing` (a complete begun, its outcome not known) for longer than
+    `older_than_seconds`, the oldest's start and the lowest such id. Read only; raises on a database error."""
+    values = {"older_than_seconds": _limit(older_than_seconds, 7 * 86400)}
+    row = await database.fetch_one(_LONG_HELD_SQL if IS_POSTGRES else _LONG_HELD_SQL_SQLITE, values)
+    found = dict(row) if row is not None else {}
+    return {"held": int(found.get("held") or 0), "oldest_started_at": _decode_dt(found.get("oldest_started_at")),
+            "first_id": found.get("first_id")}
 
 
 # ── the worker's heartbeat ───────────────────────────────────────────────────────────────────

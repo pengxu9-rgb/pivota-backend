@@ -277,6 +277,13 @@ async def _resolve(host: str) -> List[str]:
     return [info[4][0] for info in infos if info and len(info) > 4 and info[4]]
 
 
+async def resolve_public_addresses(host: str) -> List[str]:
+    """The name's addresses from ONE resolver call, when every one passes the range rules (``check_addresses``);
+    otherwise :class:`PinnedFetchRefused`. For a caller that pins its own connection to them (the Shop Pay rail's
+    store calls, services/payment_orchestration/shop_pay_complete)."""
+    return check_addresses(await _resolve(str(host or "").lower()))
+
+
 # --- the connection -------------------------------------------------------------------------------------------
 
 

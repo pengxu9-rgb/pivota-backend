@@ -26,9 +26,10 @@ module writes carries the token, the address or the store's free text.
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import db.shop_pay_rail_ledger as ledger
 from services.payment_orchestration import shop_pay_complete as store
@@ -42,6 +43,11 @@ PURCHASE_CEILING_SECONDS = 2 * 3600
 PAY_MARGIN_SECONDS = 120
 #: Longer than one step can take (two store calls at 12 s, the database writes): a lease this old is taken back.
 STALE_LEASE_SECONDS = 600
+#: A tick starts no new step after this (L4). One step makes at most two store calls, each ended within
+#: shop_pay_complete.CALL_DEADLINE_SECONDS (25 s), plus its database writes: a step is under ~60 s, so a tick ends
+#: under ~210 s, inside its 300 s run deadline (services/audit_scheduler). A step is never cut in the middle: a
+#: deadline that cancelled one after the journal would leave a `completing` row nobody knows was sent.
+TICK_STEP_BUDGET_SECONDS = 150.0
 
 
 def _now() -> datetime:
@@ -173,14 +179,27 @@ async def _step_pay(row: Dict[str, Any], worker_id: str) -> str:
     return await _release(row, worker_id, outcome.code, outcome.retry_seconds)
 
 
-async def run_tick(worker_id: str, *, limit: int = 10) -> Dict[str, int]:
-    """Claim up to `limit` due purchases and step each once. A step that raises is logged with the purchase id and
-    its lease is given back (a `completing` row stays held: nothing is resent)."""
+async def run_tick(worker_id: str, *, limit: int = 10, budget_seconds: float = TICK_STEP_BUDGET_SECONDS,
+                   clock: Callable[[], float] = time.monotonic) -> Dict[str, int]:
+    """Claim up to `limit` due purchases and step each once, starting no step after `budget_seconds`: the claims
+    not stepped are given back at once (`deferred`), never left to go stale. A step that raises is logged with the
+    purchase id and its lease is given back (a `completing` row stays held: nothing is resent)."""
     counts: Counter = Counter()
     reclaimed = await ledger.release_stale_claims(max_age_seconds=STALE_LEASE_SECONDS)
     if reclaimed:
         counts["stale_leases_reclaimed"] += reclaimed
-    for row in await ledger.claim_due_purchases(worker_id, limit=limit):
+    deadline = clock() + max(0.0, budget_seconds)
+    claimed = await ledger.claim_due_purchases(worker_id, limit=limit)
+    for index, row in enumerate(claimed):
+        if clock() >= deadline:
+            for left in claimed[index:]:
+                try:
+                    # No code: the release keeps the row's own (the create's marker above all).
+                    await ledger.release_claim(left["id"], worker_id, next_poll_at=_later(5))
+                except Exception:  # noqa: BLE001 - the lease goes stale and is taken back
+                    pass
+            counts["deferred"] += len(claimed) - index
+            break
         try:
             counts[(await step(row, worker_id)).split(":", 1)[0]] += 1
         except Exception as err:  # noqa: BLE001 - one purchase never stops the tick

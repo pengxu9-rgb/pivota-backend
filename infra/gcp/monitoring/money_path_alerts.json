@@ -1,6 +1,6 @@
 {
   "_about": [
-    "Freshness alert DEFINITIONS (FIX_PLAN R-03, over the protocol directory), and the A2A buyer-contact purge's went-silent alert. Data only: nothing in the repo applies this file on deploy.",
+    "Freshness alert DEFINITIONS (FIX_PLAN R-03, over the protocol directory), and the A2A buyer-contact purge's went-silent alert. Data only: nothing in the repo applies this file on deploy. Also the Shop Pay rail's money alerts (ADR-036): a complete held too long, a completed amount other than the buyer's tap, and a stop written.",
     "Apply with ALERT_EMAIL=... infra/gcp/apply_money_path_alerts.sh prod|staging (ALERT_EMAIL is required for both); it creates or updates each log metric, then each policy, and never deletes anything. On staging it renames every \"prod:\" display name to \"staging:\" (as setup_monitoring.sh does), and on an update it keeps the policy's current `enabled` value, so a policy an operator disabled stays disabled.",
     "Every metric filter keys on lines written by utils/money_alerts.py (or the check's own summary line) through the pivota logger, which Cloud Run stores as textPayload; tests/test_money_path_alerts.py, tests/test_freshness_directory_check.py and tests/test_a2a_rail_contact_purge.py evaluate each filter against lines the real producers emit.",
     "${CHANNEL} is replaced by the apply script with the email notification channel for ALERT_EMAIL (setup_monitoring.sh creates it)."
@@ -30,6 +30,21 @@
       "name": "a2a_rail_contact_purge_heartbeat",
       "description": "One line per finished run of the A2A buyer-contact purge (jobs/a2a_rail_contact_purge, every 15 min on the worker); a disabled, failed or killed run writes none (input of the went-silent policy).",
       "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"a2a_rail_contact_purge: {\""
+    },
+    {
+      "name": "shop_pay_completing_held_long",
+      "description": "ADR-036 H6: Shop Pay purchases in `completing` (a complete_checkout begun, its outcome unknown) for over 15 min; one line per worker tick at most every 10 min while any is (jobs/shop_pay_rail_purchase_poll, runs with the worker's flag off too)",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"shop_pay_completing_held_long\\\"\""
+    },
+    {
+      "name": "shop_pay_completed_amount_mismatch",
+      "description": "ADR-036: a store completed a Shop Pay purchase for a total or currency other than the buyer's Pay tap (services/payment_orchestration/shop_pay_complete); the sender also writes a stop",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"shop_pay_completed_amount_mismatch\\\"\""
+    },
+    {
+      "name": "shop_pay_complete_stopped",
+      "description": "ADR-036 H5: a Shop Pay stop row was written (db/shop_pay_rail_stops): no complete begins until a person clears it",
+      "filter": "resource.type=\"cloud_run_revision\" AND textPayload:\"money_alert: \" AND textPayload:\"\\\"event\\\":\\\"shop_pay_complete_stopped\\\"\""
     }
   ],
   "alert_policies": [
@@ -149,6 +164,120 @@
             "duration": "300s",
             "evaluationInterval": "60s",
             "disableMetricValidation": true
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: Shop Pay complete held too long",
+      "documentation": {
+        "content": "A Shop Pay purchase has been in `completing` for over 15 minutes: its one complete_checkout was sent, or may have been, and no outcome is known (no order webhook reads Shop Pay orders yet). The worker reads it with the buyer's token while that lasts (60 min), never resends. The line names `held`, `oldest_minutes` and `first_purchase_id`. Check the purchase's `last_error_code` (held_* names why), the store's admin for an order under the checkout, and the worker (SHOP_PAY_RAIL_WORKER_ENABLED, /__scheduler_health shop_pay_rail_purchase_poll). Consider a stop (scripts/ops/shop_pay_complete_stop.py) while it is open. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: Shop Pay complete held too long",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/shop_pay_completing_held_long\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "600s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: Shop Pay completed amount differs from the tap",
+      "documentation": {
+        "content": "A store completed a Shop Pay purchase for a total or currency other than what the buyer tapped Pay on. The order exists (the purchase is `completed` with last_error_code `completed_amount_mismatch`) and the sender has written a stop: NO further Shop Pay purchase begins until a person clears it (scripts/ops/shop_pay_complete_stop.py clear). Compare the order with the purchase's pay_total_minor / pay_currency, contact the buyer, then clear with a note. Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: Shop Pay completed amount differs from the tap",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/shop_pay_completed_amount_mismatch\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "300s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
+          }
+        }
+      ],
+      "notificationChannels": [
+        "${CHANNEL}"
+      ],
+      "alertStrategy": {
+        "autoClose": "3600s"
+      }
+    },
+    {
+      "displayName": "prod: Shop Pay completes stopped",
+      "documentation": {
+        "content": "A Shop Pay stop row was written (db/shop_pay_rail_stops; `stop_trigger` operator or amount_mismatch, `reason`, `purchase_id`): no Shop Pay complete begins until a person clears it. Purchases already `completing` are still read. Status and clear: scripts/ops/shop_pay_complete_stop.py (a gated one-off). Definitions: infra/gcp/monitoring/money_path_alerts.json.",
+        "mimeType": "text/markdown"
+      },
+      "combiner": "OR",
+      "conditions": [
+        {
+          "displayName": "prod: Shop Pay completes stopped",
+          "conditionThreshold": {
+            "filter": "metric.type=\"logging.googleapis.com/user/shop_pay_complete_stopped\" AND resource.type=\"cloud_run_revision\"",
+            "aggregations": [
+              {
+                "alignmentPeriod": "300s",
+                "perSeriesAligner": "ALIGN_SUM",
+                "crossSeriesReducer": "REDUCE_SUM",
+                "groupByFields": [
+                  "resource.label.service_name"
+                ]
+              }
+            ],
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0.0,
+            "duration": "0s",
+            "trigger": {
+              "count": 1
+            }
           }
         }
       ],

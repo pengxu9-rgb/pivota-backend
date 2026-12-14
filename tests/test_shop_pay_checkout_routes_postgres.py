@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import asyncio
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -32,7 +33,7 @@ def _env(monkeypatch):
     monkeypatch.setenv(store.MAX_TOTAL_ENV, "USD:10000")
     monkeypatch.setenv(router.SHOP_PAY_RAIL_ENABLED_ENV, "on")
     monkeypatch.setenv(router.SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
-    monkeypatch.setattr(store, "resolves_only_public", lambda host: True)
+    monkeypatch.setattr(store, "_resolve_public", lambda host: asyncio.sleep(0, result=["192.0.2.10"]))
     monkeypatch.setattr(purchase_consent, "config", lambda: SimpleNamespace(terms_version="terms-pg"))
 
 
@@ -47,7 +48,7 @@ async def test_review_and_tap_on_postgres(db, monkeypatch):  # noqa: F811
     shop = FakeStore()
     real = httpx.AsyncClient
     monkeypatch.setattr(store, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **kw)))
+        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **{k: v for k, v in kw.items() if not (k == "transport" and type(v).__name__ == "_PinnedTransport")})))
     row = await ledger.create_purchase(agent_id=AGENT, agent_user_ref_hash=OWNER, merchant_domain=STORE,
                                        checkout_url=f"https://{STORE}/cart/4242:1", market="US", currency="USD",
                                        our_price_minor=1999)

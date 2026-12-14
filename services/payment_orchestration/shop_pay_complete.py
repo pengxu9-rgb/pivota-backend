@@ -14,6 +14,12 @@ is `complete_checkout`. So the rail's calls go through `_post` here, which reuse
 domain check, the public-address check, the apex<->www hop, the bounded read, the envelope reader) and follows no
 discovered endpoint: the pinned Shopify path, or nothing.
 
+THE CONNECTION IS PINNED (L3). The store's name is resolved ONCE per host and every address checked
+(services/pinned_fetch.resolve_public_addresses: global unicast only, no address that embeds an IPv4 one); the
+connection then goes to one of those addresses by number, with TLS SNI and certificate checked against the name. A DNS
+answer that changes after the check (rebinding) cannot move a request that carries the buyer's token. One call, its
+one apex<->www hop included, ends within CALL_DEADLINE_SECONDS.
+
 ── THE ONE SEND PATH ────────────────────────────────────────────────────────────────────────────
 
 `complete_checkout` reaches the wire only through `_send_complete`, which only `complete_once` calls. `_post` refuses
@@ -21,7 +27,9 @@ that tool unless it is handed `_COMPLETE_PASS`, an object no other function name
 holds it to that). `complete_once` refuses unless EVERY one of these holds, in this order, before anything is sent:
 
   1. the sender flag (SHOP_PAY_COMPLETE_ENABLED) is on, the kill switch (SHOP_PAY_COMPLETE_KILL_SWITCH) is off, and
-     the rail flag (SHOP_PAY_RAIL_ENABLED) is on;
+     the rail flag (SHOP_PAY_RAIL_ENABLED) is on; and no stop row is active (db/shop_pay_rail_stops: the RUNTIME
+     kill switch, no deploy needed; unreadable is stopped). The flags are read again right before the journal, and
+     the journal's own statement refuses while a stop is active, so a stop written at any moment before it is kept;
   2. a total cap is set for the purchase's currency (SHOP_PAY_COMPLETE_MAX_TOTAL_MINOR, `USD:5000`); unset: refused;
   3. the purchase is an `sp_` row this worker holds, in `awaiting_pay`, with its checkout and the buyer's Pay tap
      and no journal stamp; its market, its agent and (when the fence is set) its store are on the pilot lists;
@@ -32,7 +40,10 @@ holds it to that). `complete_once` refuses unless EVERY one of these holds, in t
      entry, type `shop_pay`, by `id`, with no `credential` member). Nothing else can be sent: `_send_complete`
      builds the instrument from those three strings and has no parameter for a card, a token or a credential;
   7. the journal is written (db/shop_pay_rail_ledger.begin_complete_as_holder: `completing` and
-     `complete_started_at` in one statement, for that fingerprint). None: nothing is sent.
+     `complete_started_at` in one statement, for that fingerprint, while no stop is active). None: nothing is sent.
+
+A store's completed total or currency other than the buyer's tap writes a stop itself (trigger `amount_mismatch`):
+no further purchase is begun until a person has looked and cleared it.
 
 Then ONE `complete_checkout`, keyed `pvt-<sp id>-complete` (derived, never regenerated). Never resent.
 
@@ -61,12 +72,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
 import db.shop_pay_rail_ledger as ledger
+from db import shop_pay_rail_stops as stops
 from services import merchant_ucp_checkout as ucp_transport
+from services import pinned_fetch
 from services import ucp_request_signing
-from services.agent_card_issuance import resolves_only_public, validate_merchant_domain
+from services.agent_card_issuance import validate_merchant_domain
 from services import offer_payments
 from services.payment_orchestration import router, shop_pay_login
 
@@ -93,6 +107,8 @@ NOTHING_CHARGED_CODES: FrozenSet[str] = frozenset()
 BUYER_STEP_HOSTS = frozenset({"shop.app"})
 
 _TIMEOUT_SECONDS = 12.0
+#: One store call end to end (resolve, connect, the hop, the body): the worker's tick budget counts on it.
+CALL_DEADLINE_SECONDS = 25.0
 _TOOLS = frozenset({"create_checkout", "get_checkout", "complete_checkout"})
 #: The one object that lets `_post` send `complete_checkout`. Named only by `_post` and `_send_complete`.
 _COMPLETE_PASS = object()
@@ -136,11 +152,52 @@ class StoreCallError(Exception):
 
 # ── the transport ────────────────────────────────────────────────────────────────────────────
 
-async def _public(host: str) -> bool:
+async def _resolve_public(host: str) -> List[str]:
+    """The host's addresses, resolved once and every one public; [] when it fails or any address is refused."""
     try:
-        return bool(await asyncio.to_thread(resolves_only_public, host))
-    except (ValueError, UnicodeError, OSError):
-        return False
+        return list(await pinned_fetch.resolve_public_addresses(host))
+    except Exception:  # noqa: BLE001 - a refused or failed name is not public
+        return []
+
+
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
+    """Connects a host ONLY to the addresses checked for it (`pins`, host -> addresses): no second lookup."""
+
+    def __init__(self, pins: Dict[str, List[str]]) -> None:
+        self._pins = pins
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host: str, port: int, timeout: Optional[float] = None,
+                          local_address: Optional[str] = None, socket_options: Any = None) -> Any:
+        addresses = self._pins.get(str(host).lower()) or []
+        if port != 443 or not addresses:
+            raise httpcore.ConnectError("host not pinned")
+        failure: Optional[Exception] = None
+        for address in addresses:
+            try:
+                return await self._inner.connect_tcp(address, port, timeout=timeout, local_address=local_address,
+                                                     socket_options=socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as err:
+                failure = err
+        raise failure or httpcore.ConnectError("no address")
+
+    async def connect_unix_socket(self, path: str, timeout: Optional[float] = None,
+                                  socket_options: Any = None) -> Any:
+        raise httpcore.ConnectError("unix sockets are not used")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _PinnedTransport(httpx.AsyncHTTPTransport):
+    """httpx's transport over a pool whose every connection goes through `_PinnedBackend`. The URL keeps the
+    name, so TLS SNI, the certificate check and the Host header are the name's."""
+
+    def __init__(self, pins: Dict[str, List[str]]) -> None:
+        super().__init__(http1=True, http2=False, retries=0, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=pinned_fetch._ssl_context(), http1=True, http2=False, retries=0, max_connections=2,
+            network_backend=_PinnedBackend(pins))
 
 
 def _codes(message: str) -> Tuple[str, ...]:
@@ -166,8 +223,10 @@ async def _post(
     if not bearer:
         raise StoreCallError("no_buyer_token")
     domain = validate_merchant_domain(merchant_domain)
-    if not domain or not await _public(domain):
+    addresses = await _resolve_public(domain) if domain else []
+    if not domain or not addresses:
         raise StoreCallError("merchant_domain_not_public")
+    pins: Dict[str, List[str]] = {domain: addresses}
     meta = dict(ucp_transport.build_meta())
     if idempotency_key:
         meta["idempotency-key"] = idempotency_key
@@ -189,9 +248,11 @@ async def _post(
         out["Authorization"] = f"Bearer {bearer}"
         return out
 
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
-            url = f"https://{domain}{ucp_transport._MCP_PATH}"
+    async def exchange() -> Tuple[str, Any]:
+        host = domain
+        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False,
+                                     transport=_PinnedTransport(pins)) as client:
+            url = f"https://{host}{ucp_transport._MCP_PATH}"
             headers = headers_for(url)
             started = datetime.now(timezone.utc)
             try:
@@ -203,13 +264,20 @@ async def _post(
                 if tool == "complete_checkout":
                     await offer_payments.shop_dispatch(idempotency_key, started)
             if resp.status_code in ucp_transport._HOP_STATUSES and tool != "complete_checkout":
-                sibling = ucp_transport._sibling_host(domain, resp.headers.get("location", ""))
-                if not (sibling and validate_merchant_domain(sibling) == sibling and await _public(sibling)):
+                sibling = ucp_transport._sibling_host(host, resp.headers.get("location", ""))
+                sibling_addresses = (await _resolve_public(sibling)
+                                     if sibling and validate_merchant_domain(sibling) == sibling else [])
+                if not sibling_addresses:
                     raise StoreCallError(f"http_{resp.status_code}")
+                pins[sibling] = sibling_addresses
                 url = f"https://{sibling}{ucp_transport._MCP_PATH}"
-                domain = sibling
+                host = sibling
                 resp = await ucp_transport._read_bounded(client, "POST", url, content=body_bytes,
                                                          headers=headers_for(url))
+        return host, resp
+
+    try:
+        domain, resp = await asyncio.wait_for(exchange(), timeout=CALL_DEADLINE_SECONDS)
     except StoreCallError:
         raise
     except Exception as err:  # noqa: BLE001 - every transport failure is "we do not know"
@@ -512,7 +580,7 @@ def _gate_refusal(row: Dict[str, Any], worker_id: str) -> Optional[str]:
     if str(row.get("agent_id") or "") not in router.shop_pay_pilot_agents():
         return "agent_not_in_pilot"
     fence = router.shop_pay_merchants()
-    if fence and str(row.get("merchant_domain") or "") not in fence:
+    if fence and router.canonical_shop_pay_merchant(row.get("merchant_domain")) not in fence:
         return "merchant_not_in_pilot"
     return None
 
@@ -523,6 +591,8 @@ async def complete_once(row: Dict[str, Any], worker_id: str) -> Outcome:
     refusal = _gate_refusal(row, worker_id)
     if refusal:
         return Outcome(refusal, retry_seconds=300)
+    if await stops.complete_stopped():
+        return Outcome("complete_stopped", retry_seconds=300)
     token = shop_pay_login.open_buyer_token(row)
     if token is None:
         return Outcome("buyer_token_gone")
@@ -540,8 +610,15 @@ async def complete_once(row: Dict[str, Any], worker_id: str) -> Outcome:
             or fresh.currency != row.get("pay_currency") or fresh.instrument is None
             or fresh.instrument.label != row.get("pay_instrument_label")):
         return Outcome("checkout_changed", retry_seconds=30)
-    begun = await ledger.begin_complete_as_holder(row["id"], worker_id, checkout_fingerprint=fp,
-                                                  tap_max_age_seconds=PAY_TAP_MAX_AGE_SECONDS)
+    # The fresh read took up to a call's deadline: the flags are read again (the stop is read by the begin itself).
+    if not sender_enabled() or not router._on(router.SHOP_PAY_RAIL_ENABLED_ENV):
+        return Outcome("complete_sender_off", retry_seconds=300)
+    try:
+        begun = await ledger.begin_complete_as_holder(row["id"], worker_id, checkout_fingerprint=fp,
+                                                      tap_max_age_seconds=PAY_TAP_MAX_AGE_SECONDS)
+    except Exception as err:  # noqa: BLE001 - no journal we know of: nothing is sent (a lost commit is read, not resent)
+        logger.error("shop_pay_complete: begin failed purchase=%s error_type=%s", row["id"], type(err).__name__)
+        return Outcome("journal_not_written", retry_seconds=60)
     if begun is None:
         return Outcome("journal_not_written", retry_seconds=30)
     # ── the journal is written: from here a complete may reach the store, and nothing below raises ──
@@ -630,12 +707,29 @@ async def _settle(row: Dict[str, Any], worker_id: str, outcome: Outcome, *, fail
         written = None
     if written is None:
         return await _hold(row, worker_id, "held_settle_not_written", 60)
+    if flag == COMPLETED_AMOUNT_MISMATCH:
+        await _stop_after_mismatch(row)
     if failed or flag:
         await offer_payments.observe("shop_pay", row["id"], "declined" if failed else "conflict")
     else:
         await offer_payments.observe("shop_pay", row["id"], "rail_completed",
                                      amount_minor=row.get("pay_total_minor"), currency=row.get("pay_currency"))
     return outcome
+
+
+async def _stop_after_mismatch(row: Dict[str, Any]) -> None:
+    """A store charged other than the buyer's tap: alert, and stop every further begin until a person clears it.
+    Never raises (the order exists and is already recorded)."""
+    from utils import money_alerts
+
+    money_alerts.emit("shop_pay_completed_amount_mismatch", purchase_id=row["id"],
+                      tapped_minor=row.get("pay_total_minor"), tapped_currency=row.get("pay_currency"))
+    try:
+        await stops.stop_completes(stop_trigger="amount_mismatch", reason=COMPLETED_AMOUNT_MISMATCH,
+                                   stopped_by="shop_pay_complete", purchase_id=row["id"])
+    except Exception as err:  # noqa: BLE001 - the alert above still pages
+        logger.error("shop_pay_complete: stop after mismatch not written purchase=%s error_type=%s", row["id"],
+                     type(err).__name__)
 
 
 async def _hold(row: Dict[str, Any], worker_id: str, code: str, retry_seconds: int) -> Outcome:

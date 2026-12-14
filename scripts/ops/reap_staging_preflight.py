@@ -445,6 +445,8 @@ _LINKS = (
     Link("agent_purchases", ("rail_purchase_id",), "a2a_rail_purchases", ("id",), up=False),
     Link("agent_purchases", ("rail_purchase_id",), "shop_pay_purchases", ("id",), up=False),
     Link("shop_pay_purchases", _REF, "buyer_identity_links", _REF, down=False),
+    # A stop row (migration 323) names the Shop Pay purchase that tripped it, when one did.
+    Link("shop_pay_rail_stops", ("purchase_id",), "shop_pay_purchases", ("id",), up=False),
     Link("agent_purchase_events", ("purchase_id",), "agent_purchases", ("id",), up=False),
     Link("agent_purchase_events", ("purchase_id",), "reap_agentic_purchases", ("id",), up=False),
     Link("agent_purchase_events", ("purchase_id",), "a2a_rail_purchases", ("id",), up=False),
@@ -2138,6 +2140,7 @@ shop_checkouts: checkout_id_hash pivota_account_id agent_client_id link_id shop_
 shop_link_attempts: attempt_id ticket_hash state_hash=t pivota_account_id agent_client_id code_verifier_ct=t nonce_hash=t created_at expires_at connect_clicked_at consumed_at outcome
 shop_login_otps: id channel email_normalized=c phone=c otp_code=f ip_address=c created_at expires_at consumed_at attempt_count max_attempts
 shop_pay_purchases: id agent_id agent_user_ref_hash=f state merchant_domain checkout_url=l product_key product_name variant_title quantity market currency our_price_minor consent_version store_checkout_id=l store_total_minor store_shipping_minor store_tax_minor pay_confirmed_at pay_total_minor pay_currency pay_instrument_label=k pay_checkout_fingerprint pay_terms_version complete_started_at buyer_action_kind buyer_action_url=l buyer_action_expires_at merchant_order_id merchant_order_status_url=l refusal_reason last_error_code buyer_token_ciphertext=t buyer_token_expires_at attempts next_poll_at claimed_by claimed_at created_at updated_at state_entered_at terminal_at
+shop_pay_rail_stops: stop_id scope stop_trigger reason purchase_id stopped_by created_at cleared_at cleared_by clear_note
 shop_pay_rail_worker_heartbeat: id ticked_at
 shop_user_memberships: id user_id merchant_id role permissions created_at updated_at
 shop_user_passwords: user_id password_hash=t created_at updated_at

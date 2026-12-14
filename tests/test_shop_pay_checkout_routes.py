@@ -5,6 +5,7 @@ tests/test_shop_pay_rail_worker.py; the review then reads that store live, and t
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sys
@@ -49,7 +50,7 @@ def _env(monkeypatch):
     monkeypatch.setenv(router.SHOP_PAY_RAIL_PILOT_AGENT_IDS_ENV, AGENT)
     monkeypatch.delenv(router.SHOP_PAY_RAIL_MARKETS_ENV, raising=False)
     monkeypatch.delenv(router.SHOP_PAY_RAIL_MERCHANTS_ENV, raising=False)
-    monkeypatch.setattr(store, "resolves_only_public", lambda host: True)
+    monkeypatch.setattr(store, "_resolve_public", lambda host: asyncio.sleep(0, result=["192.0.2.10"]))
     monkeypatch.setattr(purchase_consent, "config", lambda: SimpleNamespace(terms_version=TERMS))
 
 
@@ -57,7 +58,7 @@ def _env(monkeypatch):
 async def _db():
     if not database.is_connected:
         await database.connect()
-    for table in ("shop_pay_purchases", "shop_pay_rail_worker_heartbeat"):
+    for table in ("shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "shop_pay_rail_stops"):
         await database.execute(f"DROP TABLE IF EXISTS {table}")
     await ensure_required_schema_light()
     await purchases.ensure_agent_purchase_schema()
@@ -70,7 +71,7 @@ def fake(monkeypatch):
     shop = FakeStore()
     real = httpx.AsyncClient
     monkeypatch.setattr(store, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **kw)))
+        AsyncClient=lambda **kw: real(transport=httpx.MockTransport(shop.handler), **{k: v for k, v in kw.items() if not (k == "transport" and type(v).__name__ == "_PinnedTransport")})))
     return shop
 
 
