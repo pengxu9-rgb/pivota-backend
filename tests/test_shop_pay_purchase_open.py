@@ -325,6 +325,24 @@ async def test_a_changed_price_is_refused_before_any_write(client, stubs):
     assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
 
 
+@pytest.mark.parametrize("settle_skipped", [False, True])
+async def test_gateway_only_enforce_opens_no_shop_pay_purchase_without_the_identity(
+        client, stubs, monkeypatch, settle_skipped):
+    """AGENT_PURCHASE_GATEWAY_ONLY=enforce (utils/purchase_gateway_channel.py): a request with no gateway identity is
+    the 403 and opens nothing on this rail. `settle_skipped` simulates a future path that never settles the deferred
+    refusal: the Shop Pay open point still refuses it, before the click, the purchase and the key."""
+    from utils import purchase_gateway_channel as channel
+
+    monkeypatch.setenv(channel.AGENT_PURCHASE_GATEWAY_ONLY_ENV, "enforce")
+    if settle_skipped:
+        monkeypatch.setattr(channel, "settle_deferred", lambda *a, **k: None)
+    resp = await client.post(BASE, body())
+    detail = resp.json().get("detail")
+    assert resp.status_code == 403 and isinstance(detail, dict) and detail.get("error") == "gateway_required", resp.text
+    assert stubs.clicks == [] and stubs.reap == []
+    assert await _count("shop_pay_purchases") == 0 and await _count("reap_agentic_purchase_keys") == 0
+
+
 # ── the read ─────────────────────────────────────────────────────────────────────────────────
 
 
