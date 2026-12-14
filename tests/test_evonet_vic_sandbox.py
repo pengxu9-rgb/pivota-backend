@@ -2,7 +2,6 @@
 from dataclasses import replace
 import json
 import logging
-import secrets
 
 import httpx
 import pytest
@@ -16,7 +15,8 @@ from tests.test_vic_provider import CREATE, DRAW, REVOKE
 
 _ORIGIN = "https://agent-testing.agenzo.com"
 _PENDING_TEST = replace(_PENDING, payment_url=_ORIGIN + "/challenge?ticket=private")
-_KEY = secrets.token_hex(20)
+# Fixed, so parametrize ids (one embeds the key) are identical in every sweep shard.
+_KEY = "5a" * 20
 _IDS = dict(member_id="pvm_test", method_id="pm_1", provider_id="store_1", root_id=None)
 
 
