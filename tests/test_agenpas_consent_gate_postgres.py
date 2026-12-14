@@ -106,6 +106,17 @@ async def _checks(database, table: str):
     return [tuple(r._mapping.values()) for r in rows]
 
 
+async def _apply_317(database, twin: str) -> None:
+    """Migration 317 on a twin table, part by part as its kit runs it (each part one transaction)."""
+    from db.sql_migrations import split_parts
+
+    text = (_REPO / "db/migrations/317_agent_purchase_consents_shop_pay.sql.disabled").read_text("utf-8")
+    for _name, _mode, statements in split_parts(text.replace("agent_purchase_consents", twin)):
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+
+
 async def test_the_migration_and_the_module_build_the_same_table(_db):
     database = _db
     twin = "agent_purchase_consents_mig289"
@@ -117,6 +128,8 @@ async def test_the_migration_and_the_module_build_the_same_table(_db):
         async with database.transaction():  # 293's SET LOCAL lock_timeout needs one
             for statement in [s.strip() for s in sql.split(";") if s.strip()]:
                 await database.execute(statement)
+        # 317 is hand-applied (.disabled): the module's table is 289 + 293 + 317.
+        await _apply_317(database, twin)
         assert await _columns(database, twin) == await _columns(database, "agent_purchase_consents")
         assert await _checks(database, twin) == await _checks(database, "agent_purchase_consents")
         assert await _check_defs(database, twin) == await _check_defs(database, "agent_purchase_consents")
@@ -129,7 +142,7 @@ async def test_the_migration_and_the_module_build_the_same_table(_db):
         await database.execute(f"DROP TABLE IF EXISTS {twin}")
 
 
-async def test_the_boot_heal_widens_a_289_table_keeping_its_rows_then_takes_the_new_step(_db):
+async def test_the_boot_heal_widens_a_289_table_keeping_its_rows_then_takes_the_new_step(_db, monkeypatch):
     # Prod's table was built by the boot heal with the 289 CHECK. ensure_agent_purchase_consents_schema (what
     # db/schema_guard.ensure_required_schema_light runs at every boot, fast mode included) must widen it in place.
     import db.agent_purchase_consents as consents_db
@@ -154,6 +167,15 @@ async def test_the_boot_heal_widens_a_289_table_keeping_its_rows_then_takes_the_
         "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = to_regclass('agent_purchase_consents') "
         "AND conname = 'ck_agent_purchase_consents_step'"))["def"]
     assert "'shipping_address'" in step_check and "'card_binding'" in step_check and "'approval'" in step_check
+    # 293's widening stops there: the Shop Pay sign-in waits for 317 (SHOP_PAY_RAIL_SCHEMA_ENABLED on, as its kit sets).
+    with pytest.raises(Exception):
+        await _record(rail="shop_pay", step="wallet_sign_in", epoch=0, rail_purchase_id="sp_" + "b" * 24)
+    monkeypatch.setenv("SHOP_PAY_RAIL_SCHEMA_ENABLED", "true")
+    await consents_db.ensure_agent_purchase_consents_schema()
+    row, created = await _record(rail="shop_pay", step="wallet_sign_in", epoch=0, rail_purchase_id="sp_" + "b" * 24)
+    assert created is True and (row["rail"], row["step"]) == ("shop_pay", "wallet_sign_in")
+    rows = await database.fetch_all("SELECT id FROM agent_purchase_consents WHERE agent_id = :a", {"a": AGENT})
+    assert len(rows) == 4
 
 
 async def test_the_migration_widens_a_289_table_with_rows_and_matches_the_heal(_db):
@@ -182,6 +204,8 @@ async def test_the_migration_widens_a_289_table_with_rows_and_matches_the_heal(_
                     await database.execute(statement)
         assert [r["id"] for r in await database.fetch_all(f"SELECT id FROM {twin} ORDER BY id")] == ["pcn_old_1", "pcn_old_2"]
         await database.execute(insert, dict(base, id="pcn_new_1", rail="a2a", rp="ap_new", step="shipping_address", epoch=0))
+        await _apply_317(database, twin)
+        await database.execute(insert, dict(base, id="pcn_new_2", rail="shop_pay", rp="sp_new", step="wallet_sign_in", epoch=0))
         assert await _check_defs(database, twin) == await _check_defs(database, "agent_purchase_consents")
     finally:
         await database.execute(f"DROP TABLE IF EXISTS {twin}")

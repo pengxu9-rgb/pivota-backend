@@ -1053,7 +1053,10 @@ HOLD_REASONS = {
     "reap_checkout_dispatch_resolution_audit": "append-only audit",
     "reap_checkout_manual_resolution_audit": "append-only audit",
     "reap_unopened_attempt_retirements": "kept for the lifetime of the request keys",
+    "saved_card_reviews": "one decision per purchase, bound to the buyer, card and exact reviewed facts",
     "shop_account_claims": "the claim is the primary key, and is what stops a second account linking the login",
+    "vic_authorizations": "a reusable spending authorization and its balance must stay bound to the buyer",
+    "vic_operations": "replay and reconciliation evidence for the authorization and each draw",
 }
 #: Tables where only the `!` columns are held and the rest is cleared. The app itself rewrites this payload
 #: in place for a GDPR request (routes/webhook_routes.py), and leaves the hash beside it.
@@ -2108,6 +2111,7 @@ reviews_invitation_shortlinks: id code=l merchant_id order_id invitation_token=l
 routing_logs: id merchant_id agent_id order_id considered_psps chosen_psp decision_trace merchant_rules_applied agent_rules_applied conflict_detected resolution_method execution_time_ms created_at resolved_by revenue_calculated
 routing_migration_log: id migration_type old_table new_table records_migrated migration_date notes
 routing_policies: id owner_type owner_id policy is_active priority created_by created_at updated_at
+saved_card_reviews: agent_id card_handle!k currency decided_at expires_at facts_digest!f issued_at offer_digest!f owner_hash!f privacy_version purchase_id!f rail_purchase_id!f review_id!f session_hash!f status terms_version total_minor
 sandbox_agent_links: created_at id prod_agent_id sandbox_agent_id status unlinked_at user_id
 sandbox_agent_owners: agent_id created_at owner_ref
 scheduler_job_slots: job_id slot_date attempts first_started_at last_started_at completed_at
@@ -2162,6 +2166,8 @@ ugc_questions: id user_id subject_type subject_id question=x risk_flags=x status
 user_subscriptions: id merchant_id plan_id stripe_subscription_id status started_at current_period_start current_period_end cancel_at_period_end canceled_at created_at updated_at
 users: id email=c password_hash=t full_name=c role merchant_id active created_at updated_at last_login permissions
 verification_runs: verify_id audit_run_id merchant_id product_key execution_route_id verifier_id status evidence_jsonb error_message last_checked_at created_at completed_at claimed_by_worker claimed_until retry_count max_retries not_before idempotency_key
+vic_authorizations: agent_id authorization_id!f authorization_ref!f card_ref!f consent_digest!f created_at currency expires_at issued_minor limit_minor merchant owner_hash!f reserved_minor state updated_at
+vic_operations: amount_minor authorization_id!f challenge_ref!f created_at credential_ref!f facts_digest!f kind operation_id!f purchase_id!f rail_purchase_id!f review_expires_at review_id!f status updated_at
 wallet_verification_logs: log_id wallet_id verification_method result details created_at
 webhook_events: id event_id event_type psp_type order_id reference=f payload=x headers=x status processed_at error_message=x signature_verified signature_header=t retry_count last_retry_at received_at created_at updated_at
 webhook_outbox: id event_type payload=x webhook_url merchant_id status attempts max_attempts next_attempt_at last_attempt_at last_error=x response_status response_body=x request_id checkout_session_id order_id created_at completed_at

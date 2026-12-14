@@ -288,6 +288,13 @@ VALUES: Dict[Any, Any] = {
     ("reap_agentic_enrollments", "status"): "'dead'",
     # 320's CHECK wants a grant's interval to end after it starts.
     ("offer_graph_grants", "valid_until"): "now() + interval '1 day'",
+    # 322 keeps a credential on an issued operation or a challenge on a waiting one, never both.
+    ("vic_authorizations", "state"): "'active'", ("vic_authorizations", "currency"): "'USD'",
+    ("vic_authorizations", "expires_at"): "1000", ("vic_authorizations", "limit_minor"): "5000",
+    ("vic_authorizations", "consent_digest"): "md5(random()::text) || md5(random()::text)",
+    ("vic_operations", "amount_minor"): "2500",
+    ("vic_operations", "kind"): "'draw'", ("vic_operations", "status"): "'issued'",
+    ("vic_operations", "review_expires_at"): "100", ("vic_operations", "challenge_ref"): "NULL",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
     ("agent_webhook_deliveries", "status"): "'delivered'", ("authorization_tokens", "used_at"): "now()",
@@ -298,6 +305,9 @@ VALUES: Dict[Any, Any] = {
     ("payments", "status"): "'succeeded'", ("refund_records", "status"): "'completed'",
     ("refund_retry_queue", "retry_count"): "3", ("refund_retry_queue", "max_retries"): "3",
     ("reviews_invitation_send_jobs", "status"): "'sent'", ("webhook_outbox", "status"): "'completed'",
+    # 321 requires expiry after issue, and no decision time on a pending review.
+    ("saved_card_reviews", "issued_at"): "1", ("saved_card_reviews", "expires_at"): "301",
+    ("saved_card_reviews", "currency"): "'USD'", ("saved_card_reviews", "status"): "'pending'",
     ("shop_login_otps", "consumed_at"): "now()", ("x402_transactions", "status"): "'settled'",
     ("shop_account_links", "status"): "'revoked'", ("shop_account_links", "revoked_at"): "now()",
     ("shop_account_links", "refresh_token_ct"): "NULL", ("shop_account_links", "claimed_sub_hash"): "NULL",
@@ -518,6 +528,24 @@ async def test_without_held_rows_the_scrub_ends_clear_and_is_idempotent(db):
 
 
 @on_one_loop
+async def test_scrub_preserves_saved_card_evidence_even_without_a_held_rail(db):
+    # The review ID is the primary key. Clearing the fixed-width handles or digests
+    # would also break their checks and sever the binding to what the buyer saw.
+    table = "saved_card_reviews"
+    await _fill(db, table)
+    await _fill(db, table, status="'confirmed'", decided_at="2")
+    read = "SELECT * FROM saved_card_reviews ORDER BY review_id"
+    before = await db.fetch(read)
+    assert {row["status"] for row in before} == {"pending", "confirmed"}
+    code, lines = await _run(db, "scrub", "--apply", only=[table])
+    assert code == P.EXIT_STOP, lines
+    _no_values(lines)
+    assert {"saved_card_reviews.review_id", "saved_card_reviews.owner_hash",
+            "saved_card_reviews.card_handle", "saved_card_reviews.facts_digest"} <= _named(lines, "HELD ")
+    assert await db.fetch(read) == before
+
+
+@on_one_loop
 async def test_a_known_table_outside_public_does_not_stop_the_scrub_and_is_not_touched(db):
     """Staging has agent_center.* tables with registry lines. scrub --apply locked them as public."schema.table" and
     aborted (2026-12-08). They are known, and never planned, locked, held or analyzed."""
@@ -553,6 +581,23 @@ async def test_one_held_row_alone_is_a_stop_that_names_it(db, table):
         assert not any(ln.startswith("CLEAR") for ln in lines)
         _no_values(lines)
     assert await db.fetchval(row) == before
+
+
+@on_one_loop
+async def test_scrub_holds_the_vic_balance_and_outstanding_challenge_together(db):
+    await _fill(db, "vic_authorizations", authorization_id="'va_test'", reserved_minor="2500")
+    await _fill(db, "vic_operations", authorization_id="'va_test'", amount_minor="2500",
+                status="'challenge'", credential_ref="NULL", challenge_ref=f"'{BUYER}'")
+    tables = ("vic_authorizations", "vic_operations")
+    before = await _snapshot(db)
+    code, lines = await _run(db, "scrub", "--apply", only=tables)
+    assert code == P.EXIT_STOP, lines
+    _no_values(lines)
+    assert {"vic_authorizations.authorization_ref", "vic_authorizations.consent_digest", "vic_operations.challenge_ref",
+            "vic_operations.facts_digest"} <= _named(lines, "HELD ")
+    after = await _snapshot(db)
+    for table in tables:
+        assert before[table] and after[table] == before[table]
 
 
 @on_one_loop
