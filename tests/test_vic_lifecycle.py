@@ -222,3 +222,88 @@ async def test_concurrent_repeats_never_submit_twice(rig):
     assert len(rig.fake.calls) == 1
     assert {result.operation_id for result in results if result} == {rig.fake.calls[0][1]}
     assert (await rig.api.balance(**_GRANT))["issued_minor"] == 100
+
+
+async def _pause_before_claim(rig, monkeypatch, kind):
+    async def pause(request, *, send, deadline=None):
+        assert send
+        return request, deadline
+
+    if kind != "create":
+        await rig.api.submit(**rig.order())
+    rig.fake.calls.clear()
+    with monkeypatch.context() as m:
+        m.setattr(rig.api, "_observe", pause)
+        if kind == "revoke":
+            return await rig.api.revoke(**_GRANT)
+        return await rig.api.submit(**rig.order(1 if kind == "create" else 2))
+
+
+@pytest.mark.parametrize("kind", ["create", "draw", "revoke"])
+async def test_same_committed_operation_gets_one_provider_write(rig, monkeypatch, kind):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, kind)
+    # A concurrent status request in the commit-to-claim gap cannot
+    # consume the only send or mistake an absent token for a refusal.
+    if kind == "revoke":
+        before = await rig.api.revoke(**_GRANT)
+    else:
+        before = await rig.api.recover(cookie="buyer", purchase_id=req.purchase_id)
+    assert before.status == "unknown" and not rig.fake.calls
+    rig.fake.answers = ["timeout"]
+
+    async def submit_again():
+        return await rig.api._observe(req, send=True, deadline=deadline)
+
+    results = await race(*(submit_again() for _ in range(4)))
+    assert {r.status for r in results} == {"unknown"}
+    assert rig.fake.calls == [(kind, req.operation_id)]
+    assert not any(rig.fake.in_transaction)
+    assert (await submit_again()).status == "unknown"
+    balance = await rig.api.balance(**_GRANT)
+    assert balance["reserved_minor"] == (req.amount_minor or 0)
+    rig.fake.answers = ["revoked" if kind == "revoke" else "issued"]
+    if kind == "revoke":
+        resolved = await rig.api.revoke(**_GRANT)
+    else:
+        resolved = await rig.api.recover(cookie="buyer", purchase_id=req.purchase_id)
+    assert resolved.status == ("revoked" if kind == "revoke" else "issued")
+    assert (await submit_again()).status == "unknown"
+    assert rig.fake.calls == [(kind, req.operation_id), ("read", req.operation_id)]
+
+
+@pytest.mark.parametrize("change", ["stop", "expired", "terminal", "unknown", "challenge"])
+async def test_stale_send_cannot_steal_a_hold_or_send_after_stop(rig, monkeypatch, change):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, "draw")
+    if change == "stop":
+        assert (await rig.api.revoke(**_GRANT)).status == "revoking"
+    elif change == "expired":
+        rig.now[0] = deadline
+        deadline += 500  # An erroneous caller cannot extend the persisted quote.
+    elif change == "terminal":
+        await ledger.record(req, Response(req, "declined"))
+    elif change == "challenge":
+        await ledger.record(req, Response(req, "challenge", challenge_ref="vault_" + "c" * 32))
+    else:
+        await ledger.record(req, Response(req, "unknown"))
+    outcome = await rig.api._observe(req, send=True, deadline=deadline)
+    assert not outcome.payment_authorized and not rig.fake.calls
+    balance = await rig.api.balance(**_GRANT)
+    assert balance["reserved_minor"] == (100 if change in ("unknown", "challenge") else 0)
+    assert balance["issued_minor"] == 100
+    if change == "stop":
+        assert balance["state"] == "revoking"
+    scope = ledger.Scope(req.agent_id, req.owner_hash, req.authorization_id)
+    assert (await ledger.operation(scope, req.operation_id)).status == (
+        change if change in ("unknown", "challenge") else "declined")
+
+
+async def test_wrong_scope_or_outer_transaction_cannot_consume_write_claim(rig, monkeypatch):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, "create")
+    for swapped in (replace(req, amount_minor=99), replace(req, owner_hash="8" * 64)):
+        with pytest.raises(ledger.Conflict):
+            await ledger.claim_write(swapped)
+    async with rig.db.transaction():
+        with pytest.raises(ledger.Conflict):
+            await ledger.claim_write(req)
+    result = await rig.api._observe(req, send=True, deadline=deadline)
+    assert result.status == "issued" and len(rig.fake.calls) == 1
