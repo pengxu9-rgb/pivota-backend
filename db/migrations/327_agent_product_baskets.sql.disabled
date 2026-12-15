@@ -1,0 +1,99 @@
+-- HAND-APPLIED ONLY. This file is outside the boot runner. Use the gated
+-- scripts/ops/apply_parted_migration.py workflow only after separate approval.
+-- A basket started by a partner agent (create_basket, ADR-035 D7): products
+-- from up to 5 stores, one buyer approval with a limit per store. One row per
+-- (agent, buyer, client_reference) in agent_product_baskets, one row per store
+-- in agent_product_basket_stores. The basket holds no money and no card data:
+-- it records what the buyer approved (each store's limit, their total and a
+-- digest of every line) and, per store, the purchase opened under it. No buyer
+-- email, phone or address; `data` is the line snapshot and the buyer's picks,
+-- cleared 72 hours after expiry. Charging is not granted here: each store's
+-- purchase, its rail and its gates still decide.
+-- Reversal: down/327_agent_product_baskets_down.sql (empty tables only).
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-tables transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agent_product_baskets (
+    basket_id VARCHAR(28) PRIMARY KEY NOT NULL CHECK (length(basket_id) = 28),
+    agent_id VARCHAR(128) NOT NULL,
+    agent_user_ref_hash VARCHAR(64) NOT NULL CHECK (length(agent_user_ref_hash) = 64),
+    client_reference VARCHAR(128) NOT NULL CHECK (length(client_reference) BETWEEN 1 AND 128),
+    gateway_user_ref VARCHAR(72) NOT NULL,
+    phase VARCHAR(16) NOT NULL
+        CHECK (phase IN ('choosing', 'ready', 'approved', 'placing', 'finished', 'closed')),
+    version BIGINT NOT NULL CHECK (version >= 1),
+    store_count SMALLINT NOT NULL CHECK (store_count BETWEEN 1 AND 5),
+    data TEXT,
+    approved_at BIGINT,
+    line_set_digest VARCHAR(64) CHECK (line_set_digest IS NULL OR length(line_set_digest) = 64),
+    display_hash VARCHAR(64) CHECK (display_hash IS NULL OR length(display_hash) = 64),
+    total_limit_minor BIGINT CHECK (total_limit_minor IS NULL OR total_limit_minor BETWEEN 1 AND 9007199254740991),
+    consent_version VARCHAR(40) CHECK (consent_version IS NULL OR length(consent_version) BETWEEN 1 AND 40),
+    approval_expires_at BIGINT,
+    created_at BIGINT NOT NULL CHECK (created_at > 0),
+    updated_at BIGINT NOT NULL CHECK (updated_at >= created_at),
+    expires_at BIGINT NOT NULL CHECK (expires_at > created_at),
+    UNIQUE (agent_id, agent_user_ref_hash, client_reference),
+    -- An approval is all six facts or none.
+    CHECK ((approved_at IS NULL) = (line_set_digest IS NULL)
+       AND (approved_at IS NULL) = (display_hash IS NULL)
+       AND (approved_at IS NULL) = (total_limit_minor IS NULL)
+       AND (approved_at IS NULL) = (consent_version IS NULL)
+       AND (approved_at IS NULL) = (approval_expires_at IS NULL)),
+    CHECK (approval_expires_at IS NULL OR approval_expires_at > approved_at),
+    -- Nothing is placed without the buyer's one approval.
+    CHECK (phase NOT IN ('approved', 'placing', 'finished') OR approved_at IS NOT NULL)
+);
+
+CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
+    basket_id VARCHAR(28) NOT NULL REFERENCES public.agent_product_baskets (basket_id) ON DELETE CASCADE,
+    store_no SMALLINT NOT NULL CHECK (store_no BETWEEN 1 AND 5),
+    merchant_domain VARCHAR(253) NOT NULL,
+    state VARCHAR(12) NOT NULL
+        CHECK (state IN ('pending', 'approved', 'placing', 'placed', 'paused', 'failed', 'skipped')),
+    version BIGINT NOT NULL CHECK (version >= 1),
+    limit_minor BIGINT CHECK (limit_minor IS NULL OR limit_minor BETWEEN 1 AND 9007199254740991),
+    limit_approved_at BIGINT,
+    idempotency_key VARCHAR(40) NOT NULL UNIQUE CHECK (length(idempotency_key) = 40),
+    purchase_id VARCHAR(64) UNIQUE,
+    reason VARCHAR(40),
+    updated_at BIGINT NOT NULL CHECK (updated_at > 0),
+    PRIMARY KEY (basket_id, store_no),
+    UNIQUE (basket_id, merchant_domain),
+    -- A store's limit and the time the buyer approved it come together.
+    CHECK ((limit_minor IS NULL) = (limit_approved_at IS NULL)),
+    -- No store is placed, paused or failed without an approved limit.
+    CHECK (state IN ('pending', 'skipped') OR limit_minor IS NOT NULL),
+    -- A purchase id exists once placing began, and stays (a re-approved or skipped store keeps the last one).
+    CHECK (state <> 'placing' OR purchase_id IS NOT NULL),
+    CHECK (purchase_id IS NULL OR state <> 'pending'),
+    -- A stop names its reason.
+    CHECK (state NOT IN ('paused', 'failed', 'skipped') OR reason IS NOT NULL)
+);
+
+-- Refuse an older or partial table missing a uniqueness guarantee (before indexing it).
+DO $shape$
+BEGIN
+    IF (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.agent_product_baskets'::regclass
+           AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (basket_id)', 'UNIQUE (agent_id, agent_user_ref_hash, client_reference)'
+           )) <> 2
+       OR (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.agent_product_basket_stores'::regclass
+           AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (basket_id, store_no)', 'UNIQUE (basket_id, merchant_domain)',
+               'UNIQUE (idempotency_key)', 'UNIQUE (purchase_id)'
+           )) <> 4 THEN
+        RAISE EXCEPTION '327 refused: agent_product_baskets needs its basket, client-reference, store, key and purchase uniqueness';
+    END IF;
+END
+$shape$;
+
+CREATE INDEX IF NOT EXISTS agent_product_baskets_expires_at_idx
+    ON public.agent_product_baskets (expires_at);
