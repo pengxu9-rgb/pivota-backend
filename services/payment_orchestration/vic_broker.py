@@ -16,6 +16,7 @@ Only `vault_` aliases leave; provider ids, the passkey link and any credential s
 from __future__ import annotations
 
 import hmac
+import os
 import re
 import time
 
@@ -25,6 +26,19 @@ from services.payment_orchestration.evonet_vic import Receipt, Route
 from services.payment_orchestration.vic_provider import Request, Response, validate_request
 
 _MEMBER = re.compile(r"pvm_[0-9a-f]{24}")
+PROVIDER_ENV = "AGENPAS_VIC_TOKEN_PROVIDER_ID"
+ALLOW_DEFAULT_STORE_ENV = "AGENPAS_VIC_TOKEN_ALLOW_DEFAULT_STORE"
+
+
+def _store_route() -> str:
+    """The store a new grant is created in: an explicit provider id, or the account's default store only when
+    both the id and a separate switch say so (the rule be#3139 set for the laptop sandbox). Never empty."""
+    value = os.getenv(PROVIDER_ENV, "")
+    if value == wire.SANDBOX_DEFAULT_STORE:
+        _require(os.getenv(ALLOW_DEFAULT_STORE_ENV) == "1")
+        return value
+    _require(wire._identifier(value))
+    return value
 _EXPECTED = {"create": ("PENDING", "ACTIVE"), "draw": ("ACTIVE",), "revoke": ("REVOKED",)}
 
 
@@ -99,7 +113,7 @@ class Broker:
         if req.operation == "create":
             buyer = await _buyer(self._cookie)
             member, method = await _card_for(req, op["rail_purchase_id"], buyer)
-            provider, root, reference = None, None, req.purchase_id
+            provider, root, reference = _store_route(), None, req.purchase_id
         else:
             grant = await store.grant(req.authorization_id)
             _require(grant is not None and grant["grant_alias"] == req.authorization_ref

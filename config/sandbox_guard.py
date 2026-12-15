@@ -373,6 +373,9 @@ _FLAGS_ALLOWED_ON = frozenset({
     # The provision service's own switch (routes/sandbox_provision.py): it writes only the sandbox
     # database (test agents, ak_test_ keys, issuers) and fetches a JWKS through the pinned fetcher.
     "SANDBOX_PROVISION_ENABLED",
+    # The product-link lane (routes/agent_commerce_purchases.py `_link_rail`): in the sandbox it runs on the
+    # simulated Reap rail above, for the agents on AGENT_PURCHASE_LINK_PILOT_AGENT_IDS. The A2A rules stay.
+    "AGENT_PURCHASE_LINK_PREPARE_ENABLED",
 })
 #: Settings that hold one PEM public key (the provision service's pinned verification keys).
 _PEM_PUBLIC_KEY_SETTINGS = frozenset({"SANDBOX_PROVISION_PUBLIC_KEY_1", "SANDBOX_PROVISION_PUBLIC_KEY_2"})

@@ -186,7 +186,7 @@ class TokenClient:
             raise Inconclusive()
         try:
             return wire.parse(status, raw, request=req, member_id=member_id, method_id=method_id,
-                              provider_id=provider_id, root_id=root_id, read=True)
+                              provider_id=provider_id, root_id=root_id, lookup_id=lookup_id)
         except ValueError:
             raise Inconclusive() from None
 

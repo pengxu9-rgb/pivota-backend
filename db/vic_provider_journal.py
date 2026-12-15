@@ -136,9 +136,10 @@ async def claim(*, operation_id: str, authorization_id: str, kind: str, member_i
     """Insert the operation's scope once. False = already claimed: an uncertain attempt is never re-claimed."""
     for value in (operation_id, authorization_id, member_id, method_id):
         _check_id(value)
-    for value in (provider_id, reference):
-        if value is not None:
-            _check_id(value)
+    if provider_id != "@default":  # the default-store marker (evonet_vic_wire.SANDBOX_DEFAULT_STORE)
+        _check_id(provider_id)
+    if reference is not None:
+        _check_id(reference)
     if root_token_id is not None:
         _check_id(root_token_id, _TOKEN)
     if kind not in ("create", "draw", "revoke") or (kind == "create") != (root_token_id is None) \

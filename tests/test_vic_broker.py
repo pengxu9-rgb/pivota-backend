@@ -46,6 +46,8 @@ async def broker_db(vic_db, monkeypatch):
     for module in (store, vic_broker):
         monkeypatch.setattr(module, "_now", lambda: 100)
     monkeypatch.setenv(store.KEY_ENV, KEY)
+    monkeypatch.setenv(vic_broker.PROVIDER_ENV, "@default")
+    monkeypatch.setenv(vic_broker.ALLOW_DEFAULT_STORE_ENV, "1")
 
     async def buyer(_cookie):
         return Buyer
@@ -68,6 +70,9 @@ class Provider:
     def put(self, token_id, status, *, reference, amount=100, **extra):
         nt = {"brand": "Visa", "dynamic_data_type": "DAVV", "expiry_date": "12/30", "value": "", "cvv": "",
               "cryptogram": ""}
+        if status == "PENDING":
+            # Measured (be#3139): a status read before the passkey carries this exact empty placeholder.
+            nt = dict(brand="", eci="", cryptogram="", expiry_date="", value="", dynamic_data_type="TAVV", cvv="")
         if status == "ACTIVE":
             nt.update(value="TOKEN-FIXTURE", cvv="CVV-FIXTURE")
         self.tokens[token_id] = dict(id=token_id, type="network_token", status=status, member_id=MEMBER,
@@ -129,7 +134,7 @@ async def test_create_route_comes_from_our_records_and_is_claimed_once(broker_db
     broker = make(provider)
     req = await _claimed_create()
     route = await broker.claim(req)
-    assert route == Route(request=req, member_id=MEMBER, method_id=METHOD, provider_id=None,
+    assert route == Route(request=req, member_id=MEMBER, method_id=METHOD, provider_id="@default",
                           review_id=_order(1)["review"].review_id, root_id=None)
     with pytest.raises(vic_broker.BrokerRefused):
         await broker.claim(req)  # never re-claim an uncertain attempt
@@ -375,3 +380,22 @@ async def test_pinned_fields_and_the_refusing_rollback(broker_db, provider):
             for sql in statements:
                 await broker_db.execute(sql.replace("public.", schema + "."))
     await _apply_324(broker_db, schema)  # re-entry is a no-op
+
+
+async def test_the_store_is_explicit_or_the_opted_in_default(broker_db, provider, monkeypatch):
+    broker = make(provider)
+    for value, allow, ok in (("store_1", "", True), ("@default", "1", True), ("@default", "", False),
+                             ("@default", "true", False), ("", "1", False), ("a b", "1", False)):
+        monkeypatch.setenv(vic_broker.PROVIDER_ENV, value)
+        monkeypatch.setenv(vic_broker.ALLOW_DEFAULT_STORE_ENV, allow)
+        if ok:
+            assert vic_broker._store_route() == value
+        else:
+            with pytest.raises(vic_broker.BrokerRefused):
+                vic_broker._store_route()
+    monkeypatch.setenv(vic_broker.PROVIDER_ENV, "@default")
+    monkeypatch.setenv(vic_broker.ALLOW_DEFAULT_STORE_ENV, "")
+    req = await _claimed_create()
+    with pytest.raises(vic_broker.BrokerRefused):
+        await broker.claim(req)
+    assert await broker_db.fetch_val("SELECT count(*) FROM vic_provider_journal") == 0
