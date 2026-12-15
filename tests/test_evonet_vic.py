@@ -206,9 +206,50 @@ async def test_shopping_agent_two_signed_orders_and_revocation(case, visa, trial
     assert "vault_" not in outputs
 
 
+@pytest.mark.parametrize("initial_status", ["challenge", "unknown"])
+async def test_pending_status_read_without_link_preserves_hold_until_verified(case, visa, trial, initial_status):
+    _, scope, broker, signed = trial
+    client = adapter.EvonetVIC(cookie=case.cookie, authority=broker, transport=httpx.MockTransport(broker.respond))
+    service = vic.Lifecycle(client)
+    approval = await signed(visa, "create")
+
+    def create(request):
+        key = request.headers["Idempotency-Key"]
+        # The broker always recorded the ID, even if its initial proof was unavailable.
+        broker.ids[key] = _ROOT
+        if initial_status == "challenge":
+            broker.attest(broker.routes[key], _PENDING)
+        return _reply(_PENDING)
+
+    broker.responses.append(create)
+    initial = await service.submit(**visa, approval=approval)
+    assert initial.status == initial_status and not initial.payment_authorized
+    route = broker.routes[initial.operation_id]
+    pending = Observation(_ROOT, "PENDING")
+    # Even an independently supplied challenge-shaped receipt for this URL-less
+    # response cannot cause a new challenge to be created or displayed.
+    broker.attest(route, pending)
+    broker.responses.extend([lambda _: _reply(pending), lambda _: _reply(pending)])
+    assert await client.reconcile(route.request) == vic.Response(route.request, "pending")
+    recover = dict(cookie=case.cookie, purchase_id=case.pid)
+    assert await service.recover(**recover) == initial
+    assert await service.submit(**visa, approval=approval) == initial
+    balance = await service.balance(**scope)
+    assert balance["state"] == "pending" and balance["reserved_minor"] == 9600 and balance["issued_minor"] == 0
+    broker.attest(route, _FIRST, verified=True)
+    broker.responses.append(lambda _: _reply(_FIRST))
+    issued = await service.recover(**recover)
+    assert issued.status == "issued" and not issued.payment_authorized
+    assert await service.recover(**recover) == issued
+    assert (await service.balance(**scope))["remaining_minor"] == 10400
+    assert [(c.method, c.url.path) for c in broker.calls] == [
+        ("POST", _PATH + "/create"), *[("GET", _PATH + "/" + _ROOT)] * 3,
+    ]
+
+
 @pytest.mark.parametrize("fault", ["lost", "redirect", "response_mismatch", "untrusted_origin",
                                    "wrong_card", "gate_closed", "expiry", "oversize", "early_active",
-                                   "swapped_proof", "missing_proof", "mismatched_route"])
+                                   "swapped_proof", "missing_proof", "mismatched_route", "missing_challenge_url"])
 async def test_no_credential_no_release_no_repeat_write(case, visa, trial, monkeypatch, fault):
     _, scope, broker, signed = trial
     service = _service(case, broker)
@@ -224,6 +265,10 @@ async def test_no_credential_no_release_no_repeat_write(case, visa, trial, monke
         route = broker.routes[request.headers["Idempotency-Key"]]
         if fault == "untrusted_origin":
             bad = replace(_PENDING, payment_url="https://agent-dev.agenzo.com.evil.example/t")
+            broker.attest(route, bad)
+            return _reply(bad)
+        if fault == "missing_challenge_url":
+            bad = replace(_PENDING, payment_url=None)
             broker.attest(route, bad)
             return _reply(bad)
         if fault == "early_active":

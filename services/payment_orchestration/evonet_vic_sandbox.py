@@ -109,6 +109,7 @@ async def _request(*, req: Request | None = None, action: str = "probe", lookup_
                     or member_id != _member() or method_id != _get("METHOD_ID")
                     or req.merchant != _get("MERCHANT")
                     or provider_id != _get("PROVIDER_ID") or req.agent_id != os.getenv(evidence.AGENT)
+                    or (provider_id == wire.SANDBOX_DEFAULT_STORE and _get("ALLOW_DEFAULT_STORE") != "1")
                     or (not read and action != "revoke"
                         and (type(deadline) is not int or deadline > req.expires_at or int(time.time()) >= deadline))):
                 raise Unavailable
@@ -116,6 +117,10 @@ async def _request(*, req: Request | None = None, action: str = "probe", lookup_
                                  method_id=method_id, root_id=root_id, provider_id=provider_id)
             if message.method != ("GET" if read else "POST"):
                 raise Unavailable
+            if action == "create":
+                # The test operator opens the one-time passkey link locally.
+                # Avoid an unsolicited email and a second competing entry.
+                message.body["notify_cardholder"] = False
         request = httpx.Request(
             message.method, origin + message.path, json=message.body,
             headers={**message.headers, "X-Api-Key": _key(), "Accept-Encoding": "identity", "User-Agent": USER_AGENT},
@@ -173,7 +178,7 @@ class SandboxTransport:
         try:
             ids = dict(member_id=member_id, method_id=method_id, provider_id=provider_id, root_id=root_id)
             status, raw = await _request(req=req, action=action, lookup_id=lookup_id, deadline=deadline, **ids)
-            observed = wire.parse(status, raw, request=req, **ids)
+            observed = wire.parse(status, raw, request=req, lookup_id=lookup_id, **ids)
             if observed.payment_url and not observed.payment_url.startswith(_origin() + "/"):
                 raise Unavailable
             return observed
