@@ -3,12 +3,17 @@
 -- A basket started by a partner agent (create_basket, ADR-035 D7): products
 -- from up to 5 stores, one buyer approval with a limit per store. One row per
 -- (agent, buyer, client_reference) in agent_product_baskets, one row per store
--- in agent_product_basket_stores. The basket holds no money and no card data:
+-- in agent_product_basket_stores, one row per proof of the buyer's presence in
+-- agent_product_basket_proofs (ADR-035 D7.1). The basket holds no money and no card data:
 -- it records what the buyer approved (each store's limit, their total and a
 -- digest of every line) and, per store, the purchase opened under it. No buyer
 -- email, phone or address; `data` is the line snapshot and the buyer's picks,
 -- cleared 72 hours after expiry. Charging is not granted here: each store's
 -- purchase, its rail and its gates still decide.
+-- NO LIMIT WITHOUT THE BUYER (D7.1): every store limit names the proof it was
+-- approved under (a passkey or wallet sign-in the backend's own verifier
+-- confirmed), in the same basket; a proof is a row keyed by its reference, so
+-- the same proof can never be written for a second approval or re-approval.
 -- Reversal: down/327_agent_product_baskets_down.sql (empty tables only).
 -- schema-guard-exempt: this migration adds no column to an existing table.
 -- The IN checks compare as text with text literals (`state::text IN ('x'::text, ...)`): a varchar IN list is
@@ -50,6 +55,18 @@ CREATE TABLE IF NOT EXISTS public.agent_product_baskets (
     CHECK (phase::text NOT IN ('approved'::text, 'placing'::text, 'finished'::text) OR approved_at IS NOT NULL)
 );
 
+CREATE TABLE IF NOT EXISTS public.agent_product_basket_proofs (
+    presence_ref VARCHAR(64) PRIMARY KEY NOT NULL CHECK (length(presence_ref) BETWEEN 8 AND 64),
+    basket_id VARCHAR(28) NOT NULL REFERENCES public.agent_product_baskets (basket_id) ON DELETE CASCADE,
+    -- 0: the basket's one approval (every store's first limit); 1-5: that store's own re-approval.
+    store_no SMALLINT NOT NULL CHECK (store_no BETWEEN 0 AND 5),
+    kind VARCHAR(16) NOT NULL CHECK (kind::text IN ('vic_passkey'::text, 'wallet_sign_in'::text)),
+    -- What the proof covered: the basket's total, or the store's new limit.
+    limit_minor BIGINT NOT NULL CHECK (limit_minor BETWEEN 1 AND 9007199254740991),
+    created_at BIGINT NOT NULL CHECK (created_at > 0),
+    UNIQUE (basket_id, presence_ref)
+);
+
 CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     basket_id VARCHAR(28) NOT NULL REFERENCES public.agent_product_baskets (basket_id) ON DELETE CASCADE,
     store_no SMALLINT NOT NULL CHECK (store_no BETWEEN 1 AND 5),
@@ -64,11 +81,16 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     reason VARCHAR(40),
     -- What a paused store's checkout asked, above its limit: the amount its own new approval must cover.
     asked_minor BIGINT CHECK (asked_minor IS NULL OR asked_minor BETWEEN 1 AND 9007199254740991),
+    -- The proof the store's current limit was approved under: the basket's, or the store's own re-approval's.
+    limit_presence_ref VARCHAR(64),
     updated_at BIGINT NOT NULL CHECK (updated_at > 0),
     PRIMARY KEY (basket_id, store_no),
+    FOREIGN KEY (basket_id, limit_presence_ref)
+        REFERENCES public.agent_product_basket_proofs (basket_id, presence_ref),
     UNIQUE (basket_id, merchant_domain),
-    -- A store's limit and the time the buyer approved it come together.
-    CHECK ((limit_minor IS NULL) = (limit_approved_at IS NULL)),
+    -- A store's limit, the time the buyer approved it and the proof of the buyer's presence come together.
+    CHECK ((limit_minor IS NULL) = (limit_approved_at IS NULL)
+       AND (limit_minor IS NULL) = (limit_presence_ref IS NULL)),
     -- No store is placed, paused or failed without an approved limit.
     CHECK (state::text IN ('pending'::text, 'skipped'::text) OR limit_minor IS NOT NULL),
     -- A purchase id exists once placing began, and stays (a re-approved or skipped store keeps the last one).
@@ -96,11 +118,21 @@ BEGIN
            AND pg_catalog.pg_get_constraintdef(oid) IN (
                'PRIMARY KEY (basket_id, store_no)', 'UNIQUE (basket_id, merchant_domain)',
                'UNIQUE (idempotency_key)', 'UNIQUE (purchase_id)'
-           )) <> 4 THEN
-        RAISE EXCEPTION '327 refused: agent_product_baskets needs its basket, client-reference, store, key and purchase uniqueness';
+           )) <> 4
+       OR (SELECT count(DISTINCT pg_catalog.pg_get_constraintdef(oid)) FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'public.agent_product_basket_proofs'::regclass
+           AND NOT condeferrable
+           AND pg_catalog.pg_get_constraintdef(oid) IN (
+               'PRIMARY KEY (presence_ref)', 'UNIQUE (basket_id, presence_ref)'
+           )) <> 2 THEN
+        RAISE EXCEPTION '327 refused: agent_product_baskets needs its basket, client-reference, proof, store, key and purchase uniqueness';
     END IF;
 END
 $shape$;
 
 CREATE INDEX IF NOT EXISTS agent_product_baskets_expires_at_idx
     ON public.agent_product_baskets (expires_at);
+
+-- One basket-wide approval proof per basket.
+CREATE UNIQUE INDEX IF NOT EXISTS agent_product_basket_proofs_one_approval_idx
+    ON public.agent_product_basket_proofs (basket_id) WHERE store_no = 0;

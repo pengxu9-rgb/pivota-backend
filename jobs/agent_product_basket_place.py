@@ -62,7 +62,13 @@ async def _drive(due: Mapping[str, Any], placer: Optional[placing.StorePlacer], 
         if placer is None:
             continue
         if state == "approved":
-            opened = await placer.open(basket, store)
+            # Only under the proof of the buyer's presence the store's limit names (ADR-035 D7.1); the database
+            # already refuses a limit without one, this refuses a proof that cannot be read back.
+            proof = await baskets.proof(basket_id=basket["basket_id"], presence_ref=store.get("limit_presence_ref"))
+            if proof is None:
+                await _store_move(basket, store, "skipped", now, counts, reason="presence_missing")
+                continue
+            opened = await placer.open(basket, store, proof)
             if isinstance(opened, placing.Opened):
                 await _store_move(basket, store, "placing", now, counts, purchase_id=opened.purchase_id)
             elif isinstance(opened, placing.Refused):

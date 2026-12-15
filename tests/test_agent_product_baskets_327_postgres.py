@@ -1,6 +1,6 @@
 """Migration 327 (the basket ledger, ADR-035 D7) as its kit applies it, on a throwaway PostgreSQL database: part by
-part through scripts/ops/apply_parted_migration.py, twice; the down file refuses while either table holds a row and
-drops both once both are empty; and a real pg_dump + pg_restore of both tables brings back the same columns,
+part through scripts/ops/apply_parted_migration.py, twice; the down file refuses while any of its three tables holds a
+row and drops them once all are empty; and a real pg_dump + pg_restore of the tables brings back the same columns,
 constraints, indexes and rows, with every CHECK still enforced on the restored copy."""
 
 import os
@@ -20,8 +20,10 @@ _UP = _ROOT / "db/migrations/327_agent_product_baskets.sql.disabled"
 _DOWN = _ROOT / "db/migrations/down/327_agent_product_baskets_down.sql"
 _RUNNER = _ROOT / "scripts/ops/apply_parted_migration.py"
 _SAFE_DB_MARKERS = ("_test", "dialect_check")
-_TABLES = ("agent_product_baskets", "agent_product_basket_stores")
-_DROP = "DROP TABLE IF EXISTS public.agent_product_basket_stores, public.agent_product_baskets"
+_TABLES = ("agent_product_baskets", "agent_product_basket_proofs", "agent_product_basket_stores")
+_DROP = ("DROP TABLE IF EXISTS public.agent_product_basket_stores, public.agent_product_basket_proofs, "
+         "public.agent_product_baskets")
+_IN = "('agent_product_baskets', 'agent_product_basket_proofs', 'agent_product_basket_stores')"
 _BSK = "bsk_" + "a" * 24
 
 _ROWS = [
@@ -30,12 +32,15 @@ _ROWS = [
         total_limit_minor, consent_version, approval_expires_at, created_at, updated_at, expires_at)
         VALUES ('{_BSK}', 'agent_327_pg', repeat('b', 64), 'ref-327', 'usr_fixtureFixture01', 'placing', 5, 2,
         '{{"lines": []}}', 1200, repeat('c', 64), repeat('d', 64), 4160, 'agenpaz-basket-v1', 3000, 1000, 1300, 90000)""",
+    f"""INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at)
+        VALUES ('vpk_basket_whole', '{_BSK}', 0, 'vic_passkey', 4160, 1200),
+               ('vpk_store_one_again', '{_BSK}', 1, 'vic_passkey', 2240, 1250)""",
     f"""INSERT INTO public.agent_product_basket_stores (basket_id, store_no, merchant_domain, state, version, limit_minor,
-        limit_approved_at, idempotency_key, purchase_id, reason, asked_minor, updated_at) VALUES
-        ('{_BSK}', 1, 'goods.example', 'placed', 4, 2240, 1200, 'bpk_' || repeat('1', 36), 'ap_' || repeat('1', 24),
-         NULL, NULL, 1300),
+        limit_approved_at, idempotency_key, purchase_id, reason, asked_minor, limit_presence_ref, updated_at) VALUES
+        ('{_BSK}', 1, 'goods.example', 'placed', 4, 2240, 1250, 'bpk_' || repeat('1', 36), 'ap_' || repeat('1', 24),
+         NULL, NULL, 'vpk_store_one_again', 1300),
         ('{_BSK}', 2, 'shop.example', 'paused', 4, 1920, 1200, 'bpk_' || repeat('2', 36), 'ap_' || repeat('2', 24),
-         'over_limit', 2110, 1300)""",
+         'over_limit', 2110, 'vpk_basket_whole', 1300)""",
 ]
 # Rows the code never writes; each must be refused (on the source and on the restored copy).
 _BAD = [
@@ -43,6 +48,14 @@ _BAD = [
     "UPDATE public.agent_product_basket_stores SET asked_minor = NULL WHERE store_no = 2",   # a pause without its ask
     "UPDATE public.agent_product_basket_stores SET asked_minor = 3000 WHERE store_no = 1",   # an ask on a placed store
     "UPDATE public.agent_product_baskets SET display_hash = NULL",                           # half an approval
+    "UPDATE public.agent_product_basket_stores SET limit_presence_ref = NULL WHERE store_no = 2",  # a limit, no proof
+    "UPDATE public.agent_product_basket_stores SET limit_presence_ref = 'vpk_not_written' WHERE store_no = 2",
+    "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+    f"VALUES ('vpk_basket_whole', '{_BSK}', 2, 'vic_passkey', 1, 1)",                         # one proof twice
+    "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+    f"VALUES ('vpk_second_whole', '{_BSK}', 0, 'vic_passkey', 1, 1)",                         # two basket approvals
+    "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+    f"VALUES ('vpk_partner_signed', '{_BSK}', 1, 'partner_signed', 1, 1)",                    # a kind not admitted
 ]
 
 _SHAPE_SQL = {
@@ -50,19 +63,21 @@ _SHAPE_SQL = {
         SELECT table_name || '.' || column_name AS k,
                concat_ws(' | ', data_type, character_maximum_length, is_nullable, column_default) AS v
           FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name IN ('agent_product_baskets', 'agent_product_basket_stores')""",
+         WHERE table_schema = 'public' AND table_name IN """ + _IN + """""",
     "indexes": """
         SELECT indexname AS k, indexdef AS v FROM pg_catalog.pg_indexes
-         WHERE schemaname = 'public' AND tablename IN ('agent_product_baskets', 'agent_product_basket_stores')""",
+         WHERE schemaname = 'public' AND tablename IN """ + _IN + """""",
     "constraints": """
         SELECT k.conrelid::regclass::text || ' ' || pg_catalog.pg_get_constraintdef(k.oid) AS k,
                k.contype::text || ' | ' || k.convalidated AS v
           FROM pg_catalog.pg_constraint k
          WHERE k.conrelid IN (pg_catalog.to_regclass('public.agent_product_baskets'),
+                              pg_catalog.to_regclass('public.agent_product_basket_proofs'),
                               pg_catalog.to_regclass('public.agent_product_basket_stores'))""",
     "rows": """
         SELECT 'all' AS k, md5(string_agg(t, '|' ORDER BY t)) AS v FROM (
             SELECT b::text AS t FROM public.agent_product_baskets b
+            UNION ALL SELECT p::text FROM public.agent_product_basket_proofs p
             UNION ALL SELECT s::text FROM public.agent_product_basket_stores s) x""",
 }
 
@@ -117,6 +132,9 @@ async def test_327_applies_twice_and_its_down_refuses_until_both_tables_are_empt
     code, printed = _run(_DOWN)
     assert code != 0 and "327 down refused: agent_product_basket_stores is not empty" in printed, printed
     await db.execute("DELETE FROM public.agent_product_basket_stores")
+    code, printed = _run(_DOWN)
+    assert code != 0 and "327 down refused: agent_product_basket_proofs is not empty" in printed, printed
+    await db.execute("DELETE FROM public.agent_product_basket_proofs")
     code, printed = _run(_DOWN)
     assert code != 0 and "327 down refused: agent_product_baskets is not empty" in printed, printed
     assert await db.fetch_val("SELECT count(*) FROM public.agent_product_baskets") == 1, "a refusal drops nothing"

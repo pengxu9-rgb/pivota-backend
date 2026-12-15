@@ -42,24 +42,42 @@ GATEWAY READ/STATE   /agent/internal/commerce/baskets (the buyer's page, server 
                             200 the basket | 409 basket_stale (lost the compare-and-set, or the phase does not take
                             that action: re-read) | 400 invalid_basket_state | 404.
 
-GATEWAY APPROVE   POST /agent/internal/commerce/baskets/{basket_id}/approve (the buyer's one "Approve up to $X").
+THE BUYER IS PRESENT AT THE MONEY STEP (ADR-035 D7.1). The page's link is a bearer link the agent also holds, so it
+proves nothing about the buyer. Approve and reapprove each need a proof of the buyer's presence (a passkey or a wallet
+sign-in) that services/agent_basket_presence's verifier confirms for EXACTLY that scope; the ledger keeps each proof
+single-use (agent_product_basket_proofs, keyed by its reference). With no verifier (today), the start answers 503
+buyer_presence_unavailable and approve/reapprove answer 403 buyer_presence_required, writing nothing.
+
+GATEWAY PRESENCE START   POST /agent/internal/commerce/baskets/{basket_id}/presence
+  BODY    exactly the approval terms below without presence_ref; the same checks as approve. 200 {presence_ref, kind,
+          step}: the provider-side step for these terms (the page hands `step` to the buyer) | 409 the approve
+          refusals, or buyer_presence_refused {reason} | 503 buyer_presence_unavailable.
+
+GATEWAY APPROVE   POST /agent/internal/commerce/baskets/{basket_id}/approve (the buyer's one "Confirm with passkey").
   PRE     the basket is `ready`: every store left has a current check in `data.checks` (written by the per-store
           check, the next step): {lines: [{line_no, variant_id, unit_minor, quantity}], limit_minor, checked_until}.
           The page reads `checks`, `limits` and `line_set_digest` from GET while ready, shows them, and echoes them.
-  BODY    exactly {version, limits: {"<store_no>": minor}, line_set_digest, display_hash, consent_version}.
+  BODY    exactly {version, limits: {"<store_no>": minor}, line_set_digest, display_hash, consent_version,
+          presence_ref}: presence_ref is the reference the presence start answered, after the buyer's passkey.
           consent_version is CONSENT_VERSION; display_hash is the page's hash of what the approval screen said.
   CHECK   the digest and every store's limit are recomputed here from the basket's own lines and checks; the body
           must equal them (else 409 basket_changed), every check must be current (else 409 check_expired), and the
-          body's version must be the basket's (else 409 basket_stale).
-  WRITE   ready -> approved with every store's limit, in one transaction (db approve()). Nothing is charged, drawn or
+          body's version must be the basket's (else 409 basket_stale). Then the verifier must confirm presence_ref
+          for exactly these terms (else 403 buyer_presence_required).
+  WRITE   ready -> approved with every store's limit under that proof, in one transaction (db approve()). Nothing is charged, drawn or
           opened here: placing each store is phase B2, after the provider answers (ADR-035 D7).
-  REPLAY  an approved (or later) basket answers 200 again for the same digest, display hash and consent; anything
-          else 409 basket_stale.
+  REPLAY  an approved (or later) basket answers 200 again for the same digest, display hash, consent and its own
+          proof's reference; anything else 409 basket_stale.
 
 GATEWAY PAUSED STORE   a store whose checkout asked more than its limit (M4) waits for the buyer, alone:
-  POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/reapprove  {store_version, limit_minor}
-          limit_minor must be exactly what the store asked (`asked_minor`, shown on the page): paused -> approved
-          with that limit, the store's window restarted; the placing driver opens it again.
+  POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/presence   {store_version, limit_minor}
+          starts the store's own passkey (a new single-store instruction) for exactly what it asked; answers as the
+          basket's presence start.
+  POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/reapprove  {store_version, limit_minor,
+          presence_ref}
+          limit_minor must be exactly what the store asked (`asked_minor`, shown on the page), and the verifier must
+          confirm presence_ref for that store and limit (else 403 buyer_presence_required): paused -> approved with
+          that limit under its own proof, the store's window restarted; the placing driver opens it again.
   POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/skip       {store_version}
           paused -> skipped `buyer_skipped`; nothing is charged there.
 
@@ -82,6 +100,7 @@ from fastapi.responses import JSONResponse
 
 import db.agent_product_baskets as baskets
 import routes.agent_commerce_reap as reap_routes
+import services.agent_basket_presence as presence
 import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
 from routes import agent_product_selections as selection_routes
@@ -122,7 +141,8 @@ _GATEWAY_ROUTE = "baskets.create"
 #: What the buyer approves on the basket page (ADR-035 D7): one approval, a limit per store.
 CONSENT_VERSION = "agenpaz-basket-v1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
-_APPROVE_KEYS = frozenset({"version", "limits", "line_set_digest", "display_hash", "consent_version"})
+_TERMS_KEYS = frozenset({"version", "limits", "line_set_digest", "display_hash", "consent_version"})
+_APPROVE_KEYS = _TERMS_KEYS | {"presence_ref"}
 
 
 def is_enabled() -> bool:
@@ -491,8 +511,11 @@ async def update_basket(
     return _ok(_page_view(moved))
 
 
-def _approve_body(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if body is None or set(body) != _APPROVE_KEYS or type(body["version"]) is not int:
+def _approve_body(body: Optional[Dict[str, Any]], keys: frozenset = _APPROVE_KEYS) -> Optional[Dict[str, Any]]:
+    if body is None or set(body) != keys or type(body["version"]) is not int:
+        return None
+    if "presence_ref" in keys and not (type(body["presence_ref"]) is str
+                                       and baskets._PRESENCE_REF.fullmatch(body["presence_ref"])):
         return None
     limits = body["limits"]
     if not isinstance(limits, dict) or not 1 <= len(limits) <= baskets.MAX_STORES:
@@ -509,11 +532,105 @@ def _approve_body(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return body
 
 
-def _same_approval(basket: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
-    limits = {str(s["store_no"]): s["limit_minor"] for s in basket["stores"] if s["limit_minor"] is not None}
+async def _same_approval(basket: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
+    """The body is the basket's recorded approval: its terms and the reference of its own proof (store_no 0). The
+    limits compared are those written by the approval, never a store's later re-approval."""
+    proof = await baskets.proof(basket_id=basket["basket_id"], presence_ref=body["presence_ref"])
+    if proof is None or proof["store_no"] != 0:
+        return False
+    limits = {str(s["store_no"]): s["limit_minor"] for s in basket["stores"]
+              if s["limit_minor"] is not None and s["limit_presence_ref"] == proof["presence_ref"]}
     return ((basket["line_set_digest"], basket["display_hash"], basket["consent_version"])
             == (body["line_set_digest"], body["display_hash"], body["consent_version"])
-            and limits == body["limits"])
+            and limits == {n: v for n, v in body["limits"].items() if n in limits})
+
+
+def _basket_scope(basket: Mapping[str, Any], terms: Mapping[str, Any], display_hash: str) -> presence.Scope:
+    limits = {int(n): v for n, v in terms["limits"].items()}
+    return presence.Scope(
+        basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=0, limits=limits,
+        merchants={s["store_no"]: s["merchant_domain"] for s in basket["stores"] if s["store_no"] in limits},
+        total_minor=sum(limits.values()), window_seconds=baskets.APPROVAL_SECONDS,
+        line_set_digest=terms["line_set_digest"], display_hash=display_hash)
+
+
+def _store_scope(basket: Mapping[str, Any], store: Mapping[str, Any], limit_minor: int) -> presence.Scope:
+    number = store["store_no"]
+    return presence.Scope(
+        basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=number, limits={number: limit_minor},
+        merchants={number: store["merchant_domain"]}, total_minor=limit_minor,
+        window_seconds=baskets.APPROVAL_SECONDS)
+
+
+def _presence_required() -> JSONResponse:
+    # The one refusal for a missing, unverified, mismatched or used proof: it says nothing about which.
+    return _error(403, "buyer_presence_required")
+
+
+async def _confirmed(scope: presence.Scope, presence_ref: str) -> Optional[presence.Verified]:
+    """The verifier's confirmation of exactly this scope and reference, or None (no verifier, refused, unknown)."""
+    checker = presence.verifier()
+    if checker is None:
+        return None
+    answer = await checker.confirm(scope, presence_ref)
+    if (not isinstance(answer, presence.Verified) or answer.presence_ref != presence_ref
+            or answer.kind not in presence.KINDS):
+        return None
+    return answer
+
+
+async def _started(scope: presence.Scope) -> JSONResponse:
+    checker = presence.verifier()
+    if checker is None:
+        return _error(503, "buyer_presence_unavailable")
+    answer = await checker.start(scope)
+    if isinstance(answer, presence.Refused):
+        return _error(409, "buyer_presence_refused", reason=answer.reason)
+    if (not isinstance(answer, presence.Challenge) or answer.kind not in presence.KINDS
+            or not baskets._PRESENCE_REF.fullmatch(str(answer.presence_ref)) or not isinstance(answer.step, Mapping)):
+        return _error(503, "buyer_presence_unavailable")
+    return _ok({"presence_ref": answer.presence_ref, "kind": answer.kind, "step": dict(answer.step)})
+
+
+async def _ready_terms(scoped: tuple, body: Mapping[str, Any], now: int):
+    """(basket, terms) for a ready basket whose current terms equal the body, or an error response."""
+    basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+    if basket is None:
+        return _error(404, "basket_not_found")
+    if basket["phase"] != "ready" or basket["version"] != body["version"]:
+        return _error(409, "basket_stale")
+    terms = _approval_terms(basket, now)
+    if terms is None or terms["limits"] != body["limits"] or terms["line_set_digest"] != body["line_set_digest"]:
+        return _error(409, "basket_changed")
+    if terms["expired"]:
+        return _error(409, "check_expired")
+    return basket, terms
+
+
+@internal_router.post("/{basket_id}/presence")
+async def start_basket_presence(
+    basket_id: str,
+    request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """Start the buyer's passkey (or wallet sign-in) for exactly the approval screen's terms (ADR-035 D7.1)."""
+    if not str(x_agenpas_agent_id or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, x_agenpas_agent_id)
+    if scoped is None:
+        return _error(404, "basket_not_found")
+    body = _approve_body(await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES), _TERMS_KEYS)
+    if body is None:
+        return _error(400, "invalid_basket_state")
+    try:
+        found = await _ready_terms(scoped, body, _now())
+        if isinstance(found, JSONResponse):
+            return found
+        basket, terms = found
+        return await _started(_basket_scope(basket, terms, body["display_hash"]))
+    except Exception as exc:
+        logger.warning("baskets: presence start failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
 
 
 @internal_router.post("/{basket_id}/approve")
@@ -522,7 +639,8 @@ async def approve_basket(
     request: Request,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
 ):
-    """The buyer's one approval of every store's limit. Records it and nothing else (see the module docstring)."""
+    """The buyer's one approval of every store's limit, under a confirmed proof of the buyer's presence. Records it
+    and nothing else (see the module docstring)."""
     if not str(x_agenpas_agent_id or ""):
         return _error(400, "agent_id_required")
     scoped = _scoped(basket_id, x_agenpas_agent_id)
@@ -537,24 +655,26 @@ async def approve_basket(
         if basket is None:
             return _error(404, "basket_not_found")
         if basket["approved_at"] is not None:
-            if not _same_approval(basket, body):
+            # A replay answers only the approval's own proof.
+            if not await _same_approval(basket, body):
                 return _error(409, "basket_stale")
             return _ok(_page_view(basket))
-        if basket["phase"] != "ready" or basket["version"] != body["version"]:
-            return _error(409, "basket_stale")
-        terms = _approval_terms(basket, now)
-        if terms is None or terms["limits"] != body["limits"] or terms["line_set_digest"] != body["line_set_digest"]:
-            return _error(409, "basket_changed")
-        if terms["expired"]:
-            return _error(409, "check_expired")
+        found = await _ready_terms(scoped, body, now)
+        if isinstance(found, JSONResponse):
+            return found
+        basket, terms = found
+        confirmed = await _confirmed(_basket_scope(basket, terms, body["display_hash"]), body["presence_ref"])
+        if confirmed is None:
+            return _presence_required()
         approved = await baskets.approve(
             basket_id=scoped[0], agent_id=scoped[1], expected_version=body["version"], now=now,
             line_set_digest=terms["line_set_digest"], display_hash=body["display_hash"],
-            consent_version=CONSENT_VERSION, limits={int(n): v for n, v in terms["limits"].items()})
+            consent_version=CONSENT_VERSION, limits={int(n): v for n, v in terms["limits"].items()},
+            presence_kind=confirmed.kind, presence_ref=confirmed.presence_ref)
         if approved is None:
-            # Lost the compare-and-set: a concurrent approval of the same terms is still this buyer's answer.
+            # Lost the compare-and-set: a concurrent approval under the same proof is still this buyer's answer.
             again = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
-            if again is not None and again["approved_at"] is not None and _same_approval(again, body):
+            if again is not None and again["approved_at"] is not None and await _same_approval(again, body):
                 return _ok(_page_view(again))
             return _error(409, "basket_stale")
     except Exception as exc:
@@ -587,17 +707,25 @@ async def reapprove_basket_store(
     basket_id: str, store_no: int, request: Request,
     x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
 ):
-    """The buyer's own approval of what a paused store asked (M4). Records it; the placing driver does the rest."""
+    """The buyer's own approval of what a paused store asked (M4), under its own confirmed proof of the buyer's
+    presence (a new single-store instruction, ADR-035 D7.1). Records it; the placing driver does the rest."""
     try:
-        found = await _paused_store(basket_id, store_no, x_agenpas_agent_id, request, {"store_version", "limit_minor"})
+        found = await _paused_store(basket_id, store_no, x_agenpas_agent_id, request,
+                                    {"store_version", "limit_minor", "presence_ref"})
         if isinstance(found, JSONResponse):
             return found
         basket, store, body = found
         if type(body["limit_minor"]) is not int or body["limit_minor"] != store["asked_minor"]:
             return _error(409, "basket_changed")
+        if not (type(body["presence_ref"]) is str and baskets._PRESENCE_REF.fullmatch(body["presence_ref"])):
+            return _error(400, "invalid_basket_state")
+        confirmed = await _confirmed(_store_scope(basket, store, body["limit_minor"]), body["presence_ref"])
+        if confirmed is None:
+            return _presence_required()
         moved = await baskets.reapprove_store(
             basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=store_no,
-            expected_version=store["version"], now=_now(), limit_minor=body["limit_minor"])
+            expected_version=store["version"], now=_now(), limit_minor=body["limit_minor"],
+            presence_kind=confirmed.kind, presence_ref=confirmed.presence_ref)
         if moved is None:
             return _error(409, "basket_stale")
         again = await baskets.read(basket_id=basket["basket_id"], agent_id=basket["agent_id"])
@@ -605,6 +733,25 @@ async def reapprove_basket_store(
         logger.warning("baskets: reapprove failed error_type=%s", type(exc).__name__)
         return _error(503, "temporarily_unavailable")
     return _ok(_page_view(again))
+
+
+@internal_router.post("/{basket_id}/stores/{store_no}/presence")
+async def start_store_presence(
+    basket_id: str, store_no: int, request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """Start the buyer's passkey for a paused store's own new limit (exactly what it asked)."""
+    try:
+        found = await _paused_store(basket_id, store_no, x_agenpas_agent_id, request, {"store_version", "limit_minor"})
+        if isinstance(found, JSONResponse):
+            return found
+        basket, store, body = found
+        if type(body["limit_minor"]) is not int or body["limit_minor"] != store["asked_minor"]:
+            return _error(409, "basket_changed")
+        return await _started(_store_scope(basket, store, body["limit_minor"]))
+    except Exception as exc:
+        logger.warning("baskets: store presence start failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
 
 
 @internal_router.post("/{basket_id}/stores/{store_no}/skip")

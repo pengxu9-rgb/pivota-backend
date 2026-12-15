@@ -39,6 +39,7 @@ from db.database import IS_POSTGRES, database
 
 TABLE = "agent_product_baskets"
 STORES = "agent_product_basket_stores"
+PROOFS = "agent_product_basket_proofs"
 
 MAX_STORES = 5
 #: The buyer's approval is usable this long (owner decision, 2026-12-15).
@@ -79,6 +80,9 @@ _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _CONSENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _PURCHASE = re.compile(r"(?:ap|pp)_[0-9a-f]{24}")
+_PRESENCE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,63}")
+#: The proof kinds migration 327 admits (ADR-035 D7.1); services/agent_basket_presence.KINDS is the same list.
+PRESENCE_KINDS = ("vic_passkey", "wallet_sign_in")
 
 
 async def ensure_schema() -> None:
@@ -87,11 +91,15 @@ async def ensure_schema() -> None:
 
     source = Path(__file__).with_name("migrations") / "327_agent_product_baskets.sql.disabled"
     wanted = ("CREATE TABLE IF NOT EXISTS public.agent_product_baskets",
+              "CREATE TABLE IF NOT EXISTS public.agent_product_basket_proofs",
               "CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores",
-              "CREATE INDEX IF NOT EXISTS agent_product_baskets_expires_at_idx")
+              "CREATE INDEX IF NOT EXISTS agent_product_baskets_expires_at_idx",
+              "CREATE UNIQUE INDEX IF NOT EXISTS agent_product_basket_proofs_one_approval_idx")
     for sql in split_statements(source.read_text(encoding="utf-8")):
         if any(w in sql for w in wanted):
-            sql = sql.replace("public.agent_product_basket_stores", STORES).replace("public.agent_product_baskets", TABLE)
+            sql = (sql.replace("public.agent_product_basket_stores", STORES)
+                   .replace("public.agent_product_basket_proofs", PROOFS)
+                   .replace("public.agent_product_baskets", TABLE))
             # SQLite has no `::` cast; the text comparison it stands for is SQLite's own.
             await database.execute(sql if IS_POSTGRES else sql.replace("::text", ""))
 
@@ -278,9 +286,18 @@ _APPROVE = f"""
 _APPROVE_STORE = f"""
     UPDATE {STORES}
        SET state = 'approved', version = version + 1, updated_at = :now, limit_minor = :limit_minor,
-           limit_approved_at = :now
+           limit_approved_at = :now, limit_presence_ref = :presence_ref
      WHERE basket_id = :basket_id AND store_no = :store_no AND state = 'pending'
  RETURNING store_no
+"""
+
+# A proof is written once: its reference is the primary key, so a second approval or re-approval naming it writes
+# nothing (ADR-035 D7.1, single use held by the database, not only by the verifier).
+_PROOF = f"""
+    INSERT INTO {PROOFS} (presence_ref, basket_id, store_no, kind, limit_minor, created_at)
+    VALUES (:presence_ref, :basket_id, :store_no, :kind, :limit_minor, :now)
+    ON CONFLICT DO NOTHING
+ RETURNING presence_ref
 """
 
 
@@ -288,18 +305,35 @@ class _Lost(Exception):
     pass
 
 
+def _presence(kind: Any, ref: Any) -> bool:
+    return kind in PRESENCE_KINDS and _str(ref, _PRESENCE_REF)
+
+
+async def proof(*, basket_id: str, presence_ref: Any) -> dict | None:
+    """The proof a store's limit names, in its own basket, or None."""
+    if not (_str(basket_id, _ID) and _str(presence_ref, _PRESENCE_REF)):
+        return None
+    row = await database.fetch_one(
+        f"SELECT * FROM {PROOFS} WHERE basket_id = :basket_id AND presence_ref = :presence_ref",
+        {"basket_id": basket_id, "presence_ref": presence_ref})
+    return dict(row) if row is not None else None
+
+
 async def approve(
     *, basket_id: str, agent_id: str, expected_version: int, now: int, line_set_digest: str, display_hash: str,
-    consent_version: str, limits: Mapping[int, int],
+    consent_version: str, limits: Mapping[int, int], presence_kind: str, presence_ref: str,
 ) -> dict | None:
-    """Write the buyer's one approval: ready -> approved, and every listed store pending -> approved with its limit,
-    in one transaction. Every store not listed must already be skipped, and at least one store must be listed.
-    Returns the basket, or None if anything lost or was malformed (and then nothing was written).
+    """Write the buyer's one approval: ready -> approved, the proof of the buyer's presence (store_no 0, the total),
+    and every listed store pending -> approved with its limit under that proof, in one transaction. Every store not
+    listed must already be skipped, and at least one store must be listed. The caller has had the proof confirmed by
+    the presence verifier (services/agent_basket_presence). Returns the basket, or None if anything lost, the proof
+    was already used, or the input was malformed (and then nothing was written).
     """
     if not (_str(basket_id, _ID) and _str(agent_id, _AGENT) and type(expected_version) is int
             and expected_version >= 1 and _time(now) and _str(line_set_digest, _HASH) and _str(display_hash, _HASH)
             and _str(consent_version, _CONSENT) and isinstance(limits, Mapping) and 1 <= len(limits) <= MAX_STORES
-            and all(type(n) is int and 1 <= n <= MAX_STORES and _minor(v) for n, v in limits.items())):
+            and all(type(n) is int and 1 <= n <= MAX_STORES and _minor(v) for n, v in limits.items())
+            and _presence(presence_kind, presence_ref)):
         return None
     total = sum(limits.values())
     if not _minor(total):
@@ -314,6 +348,11 @@ async def approve(
             })
             if row is None:
                 raise _Lost
+            written = await database.fetch_one(_PROOF, {
+                "presence_ref": presence_ref, "basket_id": basket_id, "store_no": 0, "kind": presence_kind,
+                "limit_minor": total, "now": now})
+            if written is None:
+                raise _Lost
             current = await database.fetch_all(_STORES_OF, {"basket_id": basket_id})
             numbers = {s["store_no"] for s in current}
             if not set(limits) <= numbers or any(
@@ -321,7 +360,8 @@ async def approve(
                 raise _Lost
             for number, limit in sorted(limits.items()):
                 done = await database.fetch_one(_APPROVE_STORE, {
-                    "basket_id": basket_id, "store_no": number, "limit_minor": limit, "now": now})
+                    "basket_id": basket_id, "store_no": number, "limit_minor": limit, "now": now,
+                    "presence_ref": presence_ref})
                 if done is None:
                     raise _Lost
     except _Lost:
@@ -400,7 +440,7 @@ async def advance_store(
 _REAPPROVE = f"""
     UPDATE {STORES}
        SET state = 'approved', version = version + 1, updated_at = :now, limit_minor = :limit_minor,
-           limit_approved_at = :now, reason = NULL, asked_minor = NULL
+           limit_approved_at = :now, reason = NULL, asked_minor = NULL, limit_presence_ref = :presence_ref
      WHERE basket_id = :basket_id AND store_no = :store_no AND version = :version AND state = 'paused'
        AND :limit_minor > limit_minor AND :limit_minor >= asked_minor
        AND EXISTS (SELECT 1 FROM {TABLE} b WHERE b.basket_id = :basket_id AND b.agent_id = :agent_id
@@ -411,20 +451,34 @@ _REAPPROVE = f"""
 
 async def reapprove_store(
     *, basket_id: str, agent_id: str, store_no: int, expected_version: int, now: int, limit_minor: int,
+    presence_kind: str, presence_ref: str,
 ) -> dict | None:
-    """The buyer's own approval of a paused store's new, higher limit (at least what it asked): paused -> approved,
-    and its window restarts.
+    """The buyer's own approval of a paused store's new, higher limit (at least what it asked): paused -> approved
+    under its own new proof of presence (store_no, the new limit), and its window restarts. A proof already used
+    (by the basket's approval or any re-approval) writes nothing.
 
     The basket's approval record is not rewritten; the store row carries its own new limit and time. The purchase
     the store tried is kept on the row until its next placing names a new one. Returns the store row, or None.
     """
     if not (_str(basket_id, _ID) and _str(agent_id, _AGENT) and type(store_no) is int and 1 <= store_no <= MAX_STORES
-            and type(expected_version) is int and expected_version >= 1 and _time(now) and _minor(limit_minor)):
+            and type(expected_version) is int and expected_version >= 1 and _time(now) and _minor(limit_minor)
+            and _presence(presence_kind, presence_ref)):
         return None
-    row = await database.fetch_one(_REAPPROVE, {
-        "basket_id": basket_id, "agent_id": agent_id, "store_no": store_no, "version": expected_version,
-        "now": now, "limit_minor": limit_minor})
-    return dict(row) if row is not None else None
+    try:
+        async with database.transaction():
+            written = await database.fetch_one(_PROOF, {
+                "presence_ref": presence_ref, "basket_id": basket_id, "store_no": store_no, "kind": presence_kind,
+                "limit_minor": limit_minor, "now": now})
+            if written is None:
+                raise _Lost
+            row = await database.fetch_one(_REAPPROVE, {
+                "basket_id": basket_id, "agent_id": agent_id, "store_no": store_no, "version": expected_version,
+                "now": now, "limit_minor": limit_minor, "presence_ref": presence_ref})
+            if row is None:
+                raise _Lost  # rolls the proof back: a refused re-approval leaves no row
+    except _Lost:
+        return None
+    return dict(row)
 
 
 _DUE = f"""

@@ -21,12 +21,14 @@ _UP = _MIGRATIONS / "327_agent_product_baskets.sql.disabled"
 _DOWN = _MIGRATIONS / "down" / "327_agent_product_baskets_down.sql"
 _T = "agent_product_baskets"
 _S = "agent_product_basket_stores"
+_P = "agent_product_basket_proofs"
 
 _SCOPE = dict(agent_id="agent_chance_us", agent_user_ref_hash="b" * 64, client_reference="chat-42/basket-1")
 _NEW = dict(**_SCOPE, gateway_user_ref="usr_fixtureFixture01", merchant_domains=["goods.example", "shop.example"],
             now=1_000, expires_at=1_000 + 24 * 3600,
             data={"lines": [{"store_no": 1, "picks": {"Size": "M"}}, {"store_no": 2, "picks": {}}]})
-_APPROVAL = dict(line_set_digest="a" * 64, display_hash="d" * 64, consent_version="agenpaz-basket-v1")
+_APPROVAL = dict(line_set_digest="a" * 64, display_hash="d" * 64, consent_version="agenpaz-basket-v1",
+                 presence_kind="vic_passkey")
 _PURCHASE_1 = "ap_" + "1" * 24
 _PURCHASE_2 = "ap_" + "2" * 24
 
@@ -36,7 +38,8 @@ async def _apply(db, schema, path):
     assert mode == "transaction"
     async with db.transaction():
         for sql in statements:
-            await db.execute(sql.replace(f"public.{_S}", f"{schema}.{_S}").replace(f"public.{_T}", f"{schema}.{_T}"))
+            await db.execute(sql.replace(f"public.{_S}", f"{schema}.{_S}").replace(f"public.{_P}", f"{schema}.{_P}")
+                             .replace(f"public.{_T}", f"{schema}.{_T}"))
 
 
 @pytest.fixture
@@ -81,8 +84,10 @@ def _move(basket, to_phase, now=1_100, **changes):
 
 
 def _approve(basket, limits, now=1_200, **over):
+    # Each basket's approval under its own proof of the buyer's presence (ADR-035 D7.1).
+    proof = {"presence_ref": "vpk_" + basket["basket_id"][4:]}
     return ledger.approve(basket_id=basket["basket_id"], agent_id=basket["agent_id"],
-                          expected_version=basket["version"], now=now, limits=limits, **{**_APPROVAL, **over})
+                          expected_version=basket["version"], now=now, limits=limits, **{**_APPROVAL, **proof, **over})
 
 
 def _store(basket, number, to_state, now=1_300, version=None, **kw):
@@ -129,7 +134,7 @@ async def test_baskets_are_scoped_by_agent(isolated_db):
                                 expected_version=1, to_phase="ready", now=1_100) is None
     ready = await _move(basket, "ready")
     assert await ledger.approve(basket_id=ready["basket_id"], agent_id="agent_other", expected_version=ready["version"],
-                                now=1_200, limits={1: 100, 2: 100}, **_APPROVAL) is None
+                                now=1_200, limits={1: 100, 2: 100}, presence_ref="vpk_scoped01", **_APPROVAL) is None
     assert await ledger.read_for_owner(**_SCOPE) == ready
 
 
@@ -231,12 +236,13 @@ async def test_a_paused_store_takes_only_a_higher_limit_through_its_own_approval
     assert (paused["reason"], paused["asked_minor"]) == ("over_limit", 2110)
     reapprove = lambda limit, version=paused["version"]: ledger.reapprove_store(  # noqa: E731
         basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=2, expected_version=version,
-        now=5_000, limit_minor=limit)
+        now=5_000, limit_minor=limit, presence_kind="vic_passkey", presence_ref="vpk_store2_first")
     assert await reapprove(1920) is None and await reapprove(1000) is None, "only upward"
     assert await reapprove(2000) is None, "and at least what the store asked"
     again = await reapprove(2110)
     assert again["state"] == "approved" and again["limit_minor"] == 2110 and again["limit_approved_at"] == 5_000
     assert again["reason"] is None and again["asked_minor"] is None and again["purchase_id"] == _PURCHASE_2
+    assert again["limit_presence_ref"] == "vpk_store2_first", "the store's new limit is under its own proof"
     late_for_basket = 1_200 + ledger.APPROVAL_SECONDS + 10
     placing2 = await _store(basket, 2, "placing", version=again["version"], purchase_id="ap_" + "3" * 24,
                             now=late_for_basket)
@@ -375,3 +381,96 @@ async def test_the_placing_driver_sees_only_approved_and_placing_baskets(isolate
     due = await ledger.due_for_placing()
     assert [d["basket_id"] for d in due] == [approved["basket_id"]] and created["basket_id"] not in str(due)
     assert await ledger.due_for_placing(limit=0) == [] and await ledger.due_for_placing(limit="5") == []
+
+
+async def _proofs(db, basket_id=None):
+    sql = f"SELECT presence_ref, basket_id, store_no, kind, limit_minor FROM {_P}"
+    rows = await db.fetch_all(sql + (" WHERE basket_id = :id" if basket_id else "") + " ORDER BY presence_ref",
+                              {"id": basket_id} if basket_id else {})
+    return [tuple(dict(r).values()) for r in rows]
+
+
+async def _tables(db):
+    """Every row of all three tables: what a refusal must leave exactly as it was."""
+    out = []
+    for table, key in ((_T, "basket_id"), (_S, "basket_id, store_no"), (_P, "presence_ref")):
+        out.append([tuple(dict(r).items()) for r in await db.fetch_all(f"SELECT * FROM {table} ORDER BY {key}")])
+    assert out[0], "the readback sees rows (a refusal compared against nothing would prove nothing)"
+    return out
+
+
+async def test_the_approval_writes_its_proof_and_every_store_limit_names_it(isolated_db):
+    db, _ = isolated_db
+    basket = await _approved()
+    ref = "vpk_" + basket["basket_id"][4:]
+    assert await _proofs(db, basket["basket_id"]) == [(ref, basket["basket_id"], 0, "vic_passkey", 2240 + 1920)]
+    assert [s["limit_presence_ref"] for s in basket["stores"]] == [ref, ref]
+    assert (await ledger.proof(basket_id=basket["basket_id"], presence_ref=ref))["store_no"] == 0
+    assert await ledger.proof(basket_id="bsk_" + "f" * 24, presence_ref=ref) is None, "only in its own basket"
+
+
+@pytest.mark.parametrize("over", [
+    {"presence_kind": "partner_signed"}, {"presence_kind": None}, {"presence_ref": "short"},
+    {"presence_ref": None}, {"presence_ref": "x" * 65}, {"presence_ref": "bad ref with spaces"},
+])
+async def test_no_approval_without_a_well_formed_proof(isolated_db, over):
+    db, _ = isolated_db
+    ready = await _move(await _created(), "ready")
+    before = await _tables(db)
+    assert await _approve(ready, {1: 2240, 2: 1920}, **over) is None
+    assert await _tables(db) == before, "a refused approval leaves no row and changes nothing"
+
+
+async def test_a_proof_backs_one_approval_or_one_reapproval_only(isolated_db):
+    db, _ = isolated_db
+    first = await _approved()
+    used = "vpk_" + first["basket_id"][4:]
+    other = await _move(await _created(client_reference="second"), "ready")
+    before = await _tables(db)
+    assert await _approve(other, {1: 2240, 2: 1920}, presence_ref=used) is None, "another basket cannot reuse it"
+    assert await _tables(db) == before, "and the refusal wrote nothing: the basket is still ready, no limit, no proof"
+
+    placing = await _store(first, 2, "placing", purchase_id=_PURCHASE_2)
+    paused = await _store(first, 2, "paused", version=placing["version"], reason="over_limit", asked_minor=2110)
+
+    def reapprove(ref, limit=2110, version=None):
+        return ledger.reapprove_store(basket_id=first["basket_id"], agent_id=first["agent_id"], store_no=2,
+                                      expected_version=version or paused["version"], now=5_000, limit_minor=limit,
+                                      presence_kind="vic_passkey", presence_ref=ref)
+
+    before = await _tables(db)
+    assert await reapprove(used) is None, "the basket's own proof cannot raise a store's limit"
+    assert await reapprove("vpk_store2_fresh", limit=2000) is None, "a refused re-approval..."
+    assert await _tables(db) == before, "...leaves no proof row behind (the proof insert rolls back)"
+    again = await reapprove("vpk_store2_fresh")
+    assert again["limit_presence_ref"] == "vpk_store2_fresh"
+    assert (await _proofs(db, first["basket_id"]))[-1] == ("vpk_store2_fresh", first["basket_id"], 2, "vic_passkey", 2110)
+    placing = await _store(first, 2, "placing", version=again["version"], purchase_id="ap_" + "3" * 24, now=5_100)
+    paused = await _store(first, 2, "paused", version=placing["version"], reason="over_limit", asked_minor=2500,
+                          now=5_200)
+    before = await _tables(db)
+    assert await reapprove("vpk_store2_fresh", limit=2500, version=paused["version"]) is None, "nor twice"
+    assert await _tables(db) == before
+    assert (await reapprove("vpk_store2_third", limit=2500, version=paused["version"]))["state"] == "approved"
+
+
+async def test_the_schema_holds_the_proof_rules_on_its_own(isolated_db):
+    db, _ = isolated_db
+    basket = await _approved()
+    ref = "vpk_" + basket["basket_id"][4:]
+    for sql in (
+        f"UPDATE {_S} SET limit_presence_ref = NULL WHERE basket_id = :id",                    # a limit without proof
+        f"INSERT INTO {_P} (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+        f"VALUES ('{ref}', :id, 1, 'vic_passkey', 5, 1)",                                      # the same proof twice
+        f"INSERT INTO {_P} (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+        f"VALUES ('vpk_second_whole', :id, 0, 'vic_passkey', 5, 1)",                           # a second approval proof
+        f"INSERT INTO {_P} (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+        f"VALUES ('vpk_partner_sig', :id, 1, 'partner_signed', 5, 1)",                         # a kind not admitted
+    ):
+        with pytest.raises(Exception):
+            await db.execute(sql, {"id": basket["basket_id"]})
+    if IS_POSTGRES:  # SQLite runs with foreign keys off
+        other = await _approved(client_reference="other")
+        with pytest.raises(Exception):
+            await db.execute(f"UPDATE {_S} SET limit_presence_ref = :ref WHERE basket_id = :id",
+                             {"ref": "vpk_" + other["basket_id"][4:], "id": basket["basket_id"]})

@@ -305,7 +305,8 @@ VALUES: Dict[Any, Any] = {
     ("payments", "status"): "'succeeded'", ("refund_records", "status"): "'completed'",
     ("refund_retry_queue", "retry_count"): "3", ("refund_retry_queue", "max_retries"): "3",
     ("reviews_invitation_send_jobs", "status"): "'sent'", ("webhook_outbox", "status"): "'completed'",
-    # 327: fixed-width ids and keys, an approval that is all six facts, and a store placed only with its limit.
+    # 327: fixed-width ids and keys, an approval that is all six facts, a store placed only with its limit and that
+    # limit's proof, and a proof of one kind the check admits.
     ("agent_product_baskets", "basket_id"): "'bsk_' || substr(md5(random()::text), 1, 24)",
     ("agent_product_baskets", "agent_user_ref_hash"): "md5(random()::text) || md5(random()::text)",
     ("agent_product_baskets", "line_set_digest"): "md5(random()::text) || md5(random()::text)",
@@ -321,6 +322,11 @@ VALUES: Dict[Any, Any] = {
     ("agent_product_basket_stores", "version"): "1", ("agent_product_basket_stores", "limit_minor"): "2240",
     ("agent_product_basket_stores", "limit_approved_at"): "1", ("agent_product_basket_stores", "updated_at"): "1",
     ("agent_product_basket_stores", "reason"): "NULL", ("agent_product_basket_stores", "asked_minor"): "NULL",
+    ("agent_product_basket_stores", "limit_presence_ref"): "'vpk_' || substr(md5(random()::text), 1, 24)",
+    ("agent_product_basket_proofs", "presence_ref"): "'vpk_' || substr(md5(random()::text), 1, 24)",
+    ("agent_product_basket_proofs", "basket_id"): "'bsk_' || substr(md5(random()::text), 1, 24)",
+    ("agent_product_basket_proofs", "store_no"): "1", ("agent_product_basket_proofs", "kind"): "'vic_passkey'",
+    ("agent_product_basket_proofs", "limit_minor"): "4160", ("agent_product_basket_proofs", "created_at"): "1",
     # 325: fixed-width ids, an approval that is all four facts, and a purchase id only on a started/closed row.
     ("agent_product_selections", "selection_id"): "'sel_' || substr(md5(random()::text), 1, 24)",
     ("agent_product_selections", "agent_user_ref_hash"): "md5(random()::text) || md5(random()::text)",

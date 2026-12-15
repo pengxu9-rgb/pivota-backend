@@ -13,7 +13,10 @@ A production placer waits on three things (see the shared basket build notes and
   3. the reusable VIC token build (draw single/reusable, revoke), owned by another session: reused, never forked.
 
 THE CONTRACT a placer keeps (the driver relies on it):
-  open(basket, store)     open the store's purchase under the store's own limit, idempotent on the store's
+  open(basket, store, proof)
+                          open the store's purchase under the store's own limit and ONLY under the instruction its
+                          `proof` names (agent_product_basket_proofs: the buyer's passkey or wallet sign-in the
+                          presence verifier confirmed, ADR-035 D7.1), idempotent on the store's
                           `idempotency_key` (a lost answer opens nothing new). Opened(purchase_id), or
                           Refused(reason) when NOTHING was opened (the store leaves the basket, uncharged), or None
                           when the outcome is unknown (the driver asks again next run).
@@ -61,7 +64,8 @@ Outcome = Optional[Union[Placed, Failed, OverLimit]]
 
 
 class StorePlacer(Protocol):
-    async def open(self, basket: Mapping[str, Any], store: Mapping[str, Any]) -> OpenResult: ...
+    async def open(self, basket: Mapping[str, Any], store: Mapping[str, Any],
+                   proof: Mapping[str, Any]) -> OpenResult: ...
 
     async def outcome(self, basket: Mapping[str, Any], store: Mapping[str, Any]) -> Outcome: ...
 
