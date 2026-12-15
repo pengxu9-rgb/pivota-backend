@@ -13,6 +13,7 @@ CHILD = "ptk_child"
 LINK = "https://verify.example.test/challenge?ticket=private"
 SCOPE = dict(now=100, member_id="pvm_member", method_id="pm_selected", provider_id="store_1")
 ACTIVE = dict(id=ROOT, status="ACTIVE", type="network_token", payment_brand="visa")
+ROUTE = {key: value for key, value in SCOPE.items() if key != "now"}
 
 
 def test_create_uses_exact_cents_scope_order_and_explicit_limit():
@@ -92,6 +93,29 @@ def test_only_minimal_observation_leaves_parser():
         Observation(ROOT, "REVOKED"))
 
 
+def test_pending_without_link_is_only_a_status_read_for_the_same_create():
+    raw = _reply(status="PENDING")
+    assert parse(200, raw, request=CREATE, lookup_id=ROOT, **ROUTE) == Observation(ROOT, "PENDING")
+    for args in (dict(request=CREATE, **ROUTE), dict(lookup_id=ROOT),
+                 dict(request=CREATE, lookup_id=CHILD, **ROUTE),
+                 dict(request=DRAW, root_id=CHILD, lookup_id=ROOT, **ROUTE),
+                 dict(request=REVOKE, root_id=ROOT, lookup_id=ROOT, **ROUTE)):
+        with pytest.raises(ValueError):
+            parse(200, raw, **args)
+
+
+@pytest.mark.parametrize("patch", [
+    {"payment_url": None}, {"payment_url": ""}, {"payment_url": "http://example.test/"},
+    {"payment_url": True}, {"member_id": "other"}, {"visa": {"status": "ACTIVE"}},
+    {"network_token": {}}, {"order_amount_cents": 999}, {"payment_brand": "mastercard"},
+    {"id": CHILD, "payment_url": LINK}, {"id": CHILD, "status": "ACTIVE"},
+])
+def test_pending_read_does_not_accept_invalid_url_or_conflicting_echoes(patch):
+    raw = _reply(**{"status": "PENDING", **patch})
+    with pytest.raises(ValueError):
+        parse(200, raw, request=CREATE, lookup_id=ROOT, **ROUTE)
+
+
 def test_scope_checked_against_provider_echoes_including_optional_visa_object():
     raw = _reply(id=CHILD, member_id="pvm_member", payment_method_id="pm_selected", currency="USD",
                  provider_id="store_1", external_transaction_id=DRAW.purchase_id, parent_payment_token_id=ROOT,
@@ -160,3 +184,60 @@ def test_malformed_or_ambiguous_envelopes_never_leak_parser_details(code, raw):
         parse(code, raw)
     assert str(error.value) == "invalid VIC token message"
     assert error.value.__context__ is None
+
+
+# Synthetic compact UUIDv4 including a long digit run with an invalid card checksum.
+_UUID_TOKEN = "ptk_1234567890124100ab123456789abcde"
+_EMPTY_PENDING = dict(brand="", eci="", cryptogram="", expiry_date="", value="", dynamic_data_type="TAVV", cvv="")
+
+
+def test_linkless_read_allows_only_exact_empty_credential_placeholder():
+    args = dict(request=CREATE, lookup_id=_UUID_TOKEN, **ROUTE)
+    fields = dict(id=_UUID_TOKEN, status="PENDING", network_token=_EMPTY_PENDING)
+    assert parse(200, _reply(**fields), **args) == Observation(_UUID_TOKEN, "PENDING")
+    assert build(CREATE, lookup_id=_UUID_TOKEN, root_id=None, **SCOPE).path == PATH + "/" + _UUID_TOKEN
+    for key in _EMPTY_PENDING:
+        bad = {**_EMPTY_PENDING, key: "unexpected"}
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**fields, "network_token": bad}), **args)
+    for changes in ({"payment_url": LINK}, {"status": "ACTIVE"}, {"status": "REVOKED"},
+                    {"network_token": {**_EMPTY_PENDING, "other": ""}}):
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**fields, **changes}), **args)
+    with pytest.raises(ValueError):
+        parse(200, _reply(**fields, payment_url=LINK), request=CREATE, **ROUTE)
+
+
+@pytest.mark.parametrize("token", [
+    _UUID_TOKEN.replace("4100", "4104"),  # checksum-valid 16 digits
+    _UUID_TOKEN.replace("4100ab", "41048b"),  # same checksum-valid prefix plus another digit
+    _UUID_TOKEN.replace("4100", "5100"), _UUID_TOKEN.replace("ab", "ff"),
+    _UUID_TOKEN[:-1], _UUID_TOKEN + "a", _UUID_TOKEN.upper(), "ptk_" + "1" * 32,
+    "ptk_1234567890124100890123456789abcd",
+])
+def test_long_numeric_token_fragments_remain_blocked_outside_constrained_uuid(token):
+    with pytest.raises(ValueError):
+        build(CREATE, lookup_id=token, root_id=None, **SCOPE)
+    with pytest.raises(ValueError):
+        parse(200, _reply(id=token))
+
+
+def test_draw_network_token_usage_must_agree_with_child():
+    args = dict(request=DRAW, root_id=ROOT, **ROUTE)
+    raw = _reply(id=CHILD, usage="single", visa={"usage": "reusable"}, network_token={"usage": "single"})
+    assert parse(200, raw, **args) == Observation(CHILD, "ACTIVE")
+    with pytest.raises(ValueError):
+        parse(200, _reply(id=CHILD, usage="single", network_token={"usage": "reusable"}), **args)
+
+
+@pytest.mark.parametrize("usage", ["single", "reusable"])
+@pytest.mark.parametrize("read", [True, False])
+def test_draw_usage_is_bound_to_a_distinct_child_on_write_and_read(usage, read):
+    args = dict(request=DRAW, root_id=ROOT, lookup_id=CHILD if read else None, **ROUTE)
+    child = dict(id=CHILD, usage=usage, network_token={"dynamic_data_type": "DAVV"})
+    assert parse(200, _reply(**child), **args) == Observation(CHILD, "ACTIVE")
+    other = "reusable" if usage == "single" else "single"
+    for changes in ({"id": ROOT}, {"parent_payment_token_id": CHILD}, {"usage": "other"}, {"usage": None},
+                    {"usage": True}, {"network_token": {"usage": other}}, {"visa": {"usage": "single"}}):
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**child, **changes}), **args)
