@@ -1,0 +1,84 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it: production skips
+-- startup migrations (SKIP_HEAVY_STARTUP_INIT) and the suffix keeps the file out of the runner wherever the full
+-- startup runs. It is applied by hand, as a gated one-off with its own go, with scripts/ops/apply_parted_migration.py
+-- (dry run by default; --apply), after its PR is deployed and BEFORE SHOP_PAY_COMPLETE_ENABLED goes on. Until it is
+-- applied no Shop Pay complete can begin (db/shop_pay_rail_stops.complete_stopped reads an unreadable table as
+-- stopped, and the begin's own statement names the table), so the code may ship first.
+--
+-- 323: THE SHOP PAY RAIL'S STOP ROWS (ADR-036, H5). The runtime kill switch for the rail's one complete_checkout: while
+-- a row is not cleared, db/shop_pay_rail_ledger.begin_complete_as_holder begins nothing (the stop is read in the same
+-- UPDATE that writes the journal). Written by an operator (scripts/ops/shop_pay_complete_stop.py) or by the sender
+-- on a completed amount other than the buyer's tap; cleared only by a named person with a note. At most one active
+-- row (a partial unique index). No buyer data: a purchase id, codes and the names of who stopped and cleared it.
+--
+-- ONE PART, ONE TRANSACTION. Both objects are new: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds: every column (name, type, length, NOT NULL), the constraint kinds (one primary key, four CHECKs) and the
+-- active-stop index (unique, partial). Any other shape raises, and the whole part rolls back with nothing changed.
+-- Rerunning it on the right shape changes nothing.
+--
+-- The trigger's list CHECK is written `stop_trigger::text IN (...)`, as in 311, 313 and 316: the one spelling
+-- PostgreSQL prints back the same after a dump and restore.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/323_shop_pay_rail_stops_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.shop_pay_rail_stops (
+    stop_id VARCHAR(40) PRIMARY KEY,
+    scope VARCHAR(16) NOT NULL DEFAULT 'complete' CONSTRAINT ck_shop_pay_rail_stops_scope CHECK (scope = 'complete'),
+    stop_trigger VARCHAR(16) NOT NULL
+        CONSTRAINT ck_shop_pay_rail_stops_trigger CHECK (stop_trigger::text IN ('operator', 'amount_mismatch')),
+    reason VARCHAR(64) NOT NULL,
+    purchase_id VARCHAR(40),
+    stopped_by VARCHAR(128) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+    cleared_at TIMESTAMPTZ,
+    cleared_by VARCHAR(128),
+    clear_note VARCHAR(500),
+    CONSTRAINT ck_shop_pay_rail_stops_cleared_by_person
+        CHECK (cleared_at IS NULL OR (cleared_by IS NOT NULL AND clear_note IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_shop_pay_rail_stops_active ON public.shop_pay_rail_stops (scope)
+ WHERE cleared_at IS NULL;
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+    found_index text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', ' ORDER BY c.column_name)
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'shop_pay_rail_stops';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = to_regclass('public.shop_pay_rail_stops') AND k.contype IN ('c', 'f', 'p', 'u');
+    SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
+      INTO found_index
+      FROM pg_catalog.pg_index i
+     WHERE i.indexrelid = to_regclass('public.uq_shop_pay_rail_stops_active')
+       AND i.indrelid = to_regclass('public.shop_pay_rail_stops') AND i.indisunique AND i.indpred IS NOT NULL;
+    IF found_columns IS DISTINCT FROM
+           'clear_note character varying(500), cleared_at timestamp with time zone, '
+        || 'cleared_by character varying(128), created_at timestamp with time zone not null, '
+        || 'purchase_id character varying(40), reason character varying(64) not null, '
+        || 'scope character varying(16) not null, stop_id character varying(40) not null, '
+        || 'stop_trigger character varying(16) not null, stopped_by character varying(128) not null'
+       OR found_constraints IS DISTINCT FROM 'cccp'
+       OR found_index IS NULL THEN
+        RAISE EXCEPTION '323 refused: public.shop_pay_rail_stops exists with another shape (columns %, constraints %, index %)',
+            found_columns, found_constraints, found_index;
+    END IF;
+END
+$shape$;

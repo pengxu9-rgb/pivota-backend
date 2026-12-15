@@ -65,13 +65,15 @@ async def rig(vic_db, vic_keys, monkeypatch):  # noqa: F811
     now = [100]
     service = lifecycle.Lifecycle(fake)
     monkeypatch.setenv(lifecycle.reviews.ENABLED, "1")
+    monkeypatch.setenv(lifecycle.ev.ENABLED, "1")
+    monkeypatch.delenv(lifecycle.REMEDIATION_ENABLED, raising=False)
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
     monkeypatch.delenv("A2A_RAIL_MAX_TOTAL_MINOR", raising=False)
     for mod in (ledger, lifecycle):
         monkeypatch.setattr(mod, "_now", lambda: now[0])
 
     async def owner(cookie):
-        lifecycle._gate()
+        lifecycle._gate(remediation=True)
         return BINDING.agent_id, BINDING.owner_hash if cookie == "buyer" else "6" * 64
 
     bindings = {}
@@ -154,18 +156,19 @@ async def test_crash_does_not_resend_and_stale_success_never_authorizes_payment(
 
 
 async def test_revoke_freezes_draws_while_answer_unclear_and_survives_revoke_timeout(rig):
-    rig.fake.answers = ["issued", "timeout", "issued", "timeout", "revoked"]
+    rig.fake.answers = ["issued", "timeout", "timeout", "issued", "revoked"]
     await rig.api.submit(**rig.order())
     second = rig.order(2)
-    await rig.api.submit(**second)
-    assert (await rig.api.revoke(**_GRANT)).status == "revoking"
+    draw = await rig.api.submit(**second)
+    waiting = await rig.api.revoke(**_GRANT)
+    assert waiting.status == "unknown"
+    assert (await rig.api.balance(**_GRANT))["state"] == "revoking"
     await rig.api.recover(cookie="buyer", purchase_id=second["purchase_id"])
     with pytest.raises(lifecycle.Unavailable):
         await rig.api.submit(**rig.order(3))
-    waiting = await rig.api.revoke(**_GRANT)
-    assert waiting.status == "unknown"
     assert (await rig.api.revoke(**_GRANT)).status == "revoked"
-    assert rig.fake.calls[-2:] == [("revoke", waiting.operation_id), ("read", waiting.operation_id)]
+    assert rig.fake.calls[-3:] == [
+        ("revoke", waiting.operation_id), ("read", draw.operation_id), ("read", waiting.operation_id)]
 
 
 async def test_foreign_buyer_cannot_recover_or_revoke(rig):
@@ -222,3 +225,160 @@ async def test_concurrent_repeats_never_submit_twice(rig):
     assert len(rig.fake.calls) == 1
     assert {result.operation_id for result in results if result} == {rig.fake.calls[0][1]}
     assert (await rig.api.balance(**_GRANT))["issued_minor"] == 100
+
+
+async def _pause_before_claim(rig, monkeypatch, kind):
+    captured = []
+
+    async def pause(request, *, send, deadline=None):
+        assert send
+        captured.append((request, deadline))
+        return lifecycle.Outcome(request.authorization_id, request.operation_id, "unknown")
+
+    if kind != "create":
+        await rig.api.submit(**rig.order())
+    rig.fake.calls.clear()
+    with monkeypatch.context() as m:
+        m.setattr(rig.api, "_observe", pause)
+        if kind == "revoke":
+            await rig.api.revoke(**_GRANT)
+        else:
+            await rig.api.submit(**rig.order(1 if kind == "create" else 2))
+    request, = captured
+    return request
+
+
+@pytest.mark.parametrize("kind", ["create", "draw", "revoke"])
+async def test_same_committed_operation_gets_one_provider_write(rig, monkeypatch, kind):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, kind)
+    # A concurrent status request in the commit-to-claim gap cannot
+    # consume the only send or mistake an absent token for a refusal.
+    if kind == "revoke":
+        before = await rig.api.revoke(**_GRANT)
+    else:
+        before = await rig.api.recover(cookie="buyer", purchase_id=req.purchase_id)
+    assert before.status == "unknown" and not rig.fake.calls
+    rig.fake.answers = ["timeout"]
+
+    async def submit_again():
+        return await rig.api._observe(req, send=True, deadline=deadline)
+
+    results = await race(*(submit_again() for _ in range(4)))
+    assert {r.status for r in results} == {"unknown"}
+    assert rig.fake.calls == [(kind, req.operation_id)]
+    assert not any(rig.fake.in_transaction)
+    assert (await submit_again()).status == "unknown"
+    balance = await rig.api.balance(**_GRANT)
+    assert balance["reserved_minor"] == (req.amount_minor or 0)
+    rig.fake.answers = ["revoked" if kind == "revoke" else "issued"]
+    if kind == "revoke":
+        resolved = await rig.api.revoke(**_GRANT)
+    else:
+        resolved = await rig.api.recover(cookie="buyer", purchase_id=req.purchase_id)
+    assert resolved.status == ("revoked" if kind == "revoke" else "issued")
+    assert (await submit_again()).status == "unknown"
+    assert rig.fake.calls == [(kind, req.operation_id), ("read", req.operation_id)]
+
+
+@pytest.mark.parametrize("change", ["stop", "expired", "terminal", "unknown", "challenge"])
+async def test_stale_send_cannot_steal_a_hold_or_send_after_stop(rig, monkeypatch, change):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, "draw")
+    if change == "stop":
+        rig.fake.answers = ["revoked"]
+        pending = await rig.api.revoke(**_GRANT)
+        assert pending.status == "revoking" and rig.fake.calls == [("revoke", pending.operation_id)]
+        rig.fake.calls.clear()
+    elif change == "expired":
+        rig.now[0] = deadline
+        deadline += 500  # An erroneous caller cannot extend the persisted quote.
+    elif change == "terminal":
+        await ledger.record(req, Response(req, "declined"))
+    elif change == "challenge":
+        await ledger.record(req, Response(req, "challenge", challenge_ref="vault_" + "c" * 32))
+    else:
+        await ledger.record(req, Response(req, "unknown"))
+    outcome = await rig.api._observe(req, send=True, deadline=deadline)
+    assert not outcome.payment_authorized and not rig.fake.calls
+    balance = await rig.api.balance(**_GRANT)
+    assert balance["reserved_minor"] == (100 if change in ("unknown", "challenge") else 0)
+    assert balance["issued_minor"] == 100
+    if change == "stop":
+        assert balance["state"] == "revoked"
+    scope = ledger.Scope(req.agent_id, req.owner_hash, req.authorization_id)
+    assert (await ledger.operation(scope, req.operation_id)).status == (
+        change if change in ("unknown", "challenge") else "declined")
+
+
+async def test_wrong_scope_or_outer_transaction_cannot_consume_write_claim(rig, monkeypatch):
+    req, deadline = await _pause_before_claim(rig, monkeypatch, "create")
+    for swapped in (replace(req, amount_minor=99), replace(req, owner_hash="8" * 64)):
+        with pytest.raises(ledger.Conflict):
+            await ledger.claim_write(swapped)
+    async with rig.db.transaction():
+        with pytest.raises(ledger.Conflict):
+            await ledger.claim_write(req)
+    result = await rig.api._observe(req, send=True, deadline=deadline)
+    assert result.status == "issued" and len(rig.fake.calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["abandoned", "claimed", "unconfirmed"])
+async def test_remote_revocation_is_not_blocked_by_a_stranded_draw(rig, monkeypatch, stage):
+    draw, deadline = await _pause_before_claim(rig, monkeypatch, "draw")
+    if stage == "claimed":
+        assert await ledger.claim_write(draw)  # process stops before provider I/O
+    elif stage == "unconfirmed":
+        rig.fake.answers = ["timeout"]
+        await rig.api._observe(draw, send=True, deadline=deadline)
+        rig.fake.calls.clear()
+    rig.fake.answers = ["revoked", "unknown", "declined"]
+    frozen = await rig.api.revoke(**_GRANT)
+    assert frozen.status == "revoking" and not frozen.payment_authorized
+    assert await rig.api.revoke(**_GRANT) == frozen
+    assert rig.fake.calls == [("revoke", frozen.operation_id)]
+    recover = dict(cookie="buyer", purchase_id=draw.purchase_id)
+    assert (await rig.api.recover(**recover)).status == "unknown"
+    assert (await rig.api.balance(**_GRANT))["reserved_minor"] == draw.amount_minor
+    assert (await rig.api.recover(**recover)).status == "declined"
+    assert (await rig.api.revoke(**_GRANT)).status == "revoked"
+    assert (await rig.api.balance(**_GRANT))["reserved_minor"] == 0
+    assert rig.fake.calls == [("revoke", frozen.operation_id), ("read", draw.operation_id), ("read", draw.operation_id)]
+
+
+@pytest.mark.parametrize("switch", [lifecycle.reviews.ENABLED, lifecycle.ev.ENABLED])
+async def test_remediation_is_default_off_scoped_and_can_never_issue(rig, monkeypatch, switch):
+    rig.fake.answers = ["issued", "timeout", "revoked", "issued"]
+    await rig.api.submit(**rig.order())
+    draw = await rig.api.submit(**rig.order(2))
+    monkeypatch.setenv(switch, "0")
+    for value in ("", "0", "true"):
+        monkeypatch.setenv(lifecycle.REMEDIATION_ENABLED, value)
+        with pytest.raises(lifecycle.Unavailable):
+            await rig.api.revoke(**_GRANT)
+    monkeypatch.setenv(lifecycle.REMEDIATION_ENABLED, "1")
+    with pytest.raises(lifecycle.Unavailable):
+        await rig.api.submit(**rig.order(3))
+    with pytest.raises(lifecycle.Unavailable):
+        await rig.api.revoke(**{**_GRANT, "cookie": "stranger"})
+    assert (await rig.api.balance(**_GRANT))["state"] == "active"
+    revoke = await rig.api.revoke(**_GRANT)
+    assert revoke.status == "revoking"
+    result = await rig.api.recover(cookie="buyer", purchase_id=rig.order(2)["purchase_id"])
+    assert result.status == "issued" and not result.payment_authorized
+    assert (await rig.api.balance(**_GRANT))["state"] == "revoked"
+    assert rig.fake.calls[2:] == [("revoke", revoke.operation_id), ("read", draw.operation_id)]
+
+
+async def test_shutdown_between_issue_claim_and_send_blocks_provider_write(rig, monkeypatch):
+    request, deadline = await _pause_before_claim(rig, monkeypatch, "draw")
+    claim = ledger.claim_write
+
+    async def shutdown(req):
+        eligible = await claim(req)
+        monkeypatch.setenv(lifecycle.reviews.ENABLED, "0")
+        monkeypatch.setenv(lifecycle.REMEDIATION_ENABLED, "1")
+        return eligible
+
+    monkeypatch.setattr(ledger, "claim_write", shutdown)
+    assert (await rig.api._observe(request, send=True, deadline=deadline)).status == "unknown"
+    assert not rig.fake.calls
+    assert (await rig.api.balance(**_GRANT))["reserved_minor"] == 100

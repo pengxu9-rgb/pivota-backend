@@ -476,6 +476,13 @@
       "reason": "Not the seed partition: incentive['market'] is the incentive row's own market."
     },
     {
+      "file": "routes/sandbox_checkout_examples.py",
+      "qualname": "<module>",
+      "rule": "S",
+      "finding": "N/A",
+      "reason": "Only tierb_cart_link_eligibility.market and catalog_offers.market are read here. No country or currency is inferred from external_product_seeds.market."
+    },
+    {
       "file": "services/retailer_ingest/pipeline.py",
       "qualname": "validate_options",
       "rule": "P",

@@ -84,7 +84,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
 from services.payment_orchestration import a2a_markets, a2a_rail, magento_acceptance
 
@@ -329,6 +329,17 @@ def shop_pay_merchants() -> FrozenSet[str]:
     return frozenset(out)
 
 
+def canonical_shop_pay_merchant(value: Any) -> Optional[str]:
+    """The fence's key for a store domain: canonical (lower case, `www.` removed), so `www.store.com` and
+    `store.com` are one store (L2). None for a domain that cannot be read: it is in no fence."""
+    from services.tierb_cart_link_merchants import canonical_merchant_domain
+
+    try:
+        return canonical_merchant_domain(value) or None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
 def shop_pay_unavailable_reason(
     *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
     worker_alive: bool, has_offer_code: bool = False,
@@ -350,7 +361,7 @@ def shop_pay_unavailable_reason(
     if a2a_markets.currency_for(market) != str(currency or "").upper():
         return "currency_market_mismatch"
     fence = shop_pay_merchants()
-    if fence and str(merchant_domain or "").lower() not in fence:
+    if fence and canonical_shop_pay_merchant(merchant_domain) not in fence:
         return "merchant_not_in_pilot"
     return None
 

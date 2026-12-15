@@ -74,7 +74,7 @@ def _env(monkeypatch):
 async def _db():
     if not database.is_connected:
         await database.connect()
-    for table in ("shop_pay_purchases", "shop_pay_rail_worker_heartbeat"):
+    for table in ("shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "shop_pay_rail_stops"):
         await database.execute(f"DROP TABLE IF EXISTS {table}")
     await ensure_required_schema_light()
     await purchases.ensure_agent_purchase_schema()

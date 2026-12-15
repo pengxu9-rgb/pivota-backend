@@ -57,7 +57,7 @@ ADDRESS = {"firstName": "Test", "lastName": "Buyer", "phone": "+15550100", "addr
 FACTS = {"shop_domain": SHOP, "our_price_minor": 2820, "currency": "USD", "market_country": "US",
          "product_name": "Lip Gloss", "product_key": "pk_1", "variant_title": "01 Rose"}
 
-_TABLES = ("agent_purchases", "shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "reap_agentic_purchase_keys",
+_TABLES = ("agent_purchases", "shop_pay_purchases", "shop_pay_rail_worker_heartbeat", "shop_pay_rail_stops", "reap_agentic_purchase_keys",
            "a2a_rail_purchases", "a2a_rail_worker_heartbeat", "a2a_rail_contact_purge_heartbeat")
 
 
@@ -323,6 +323,24 @@ async def test_a_changed_price_is_refused_before_any_write(client, stubs):
     resp = await client.post(BASE, body(expected_unit_price_minor=2821))
     assert resp.status_code == 409 and "price_changed" in resp.text
     assert stubs.clicks == [] and await _count("shop_pay_purchases") == 0
+
+
+@pytest.mark.parametrize("settle_skipped", [False, True])
+async def test_gateway_only_enforce_opens_no_shop_pay_purchase_without_the_identity(
+        client, stubs, monkeypatch, settle_skipped):
+    """AGENT_PURCHASE_GATEWAY_ONLY=enforce (utils/purchase_gateway_channel.py): a request with no gateway identity is
+    the 403 and opens nothing on this rail. `settle_skipped` simulates a future path that never settles the deferred
+    refusal: the Shop Pay open point still refuses it, before the click, the purchase and the key."""
+    from utils import purchase_gateway_channel as channel
+
+    monkeypatch.setenv(channel.AGENT_PURCHASE_GATEWAY_ONLY_ENV, "enforce")
+    if settle_skipped:
+        monkeypatch.setattr(channel, "settle_deferred", lambda *a, **k: None)
+    resp = await client.post(BASE, body())
+    detail = resp.json().get("detail")
+    assert resp.status_code == 403 and isinstance(detail, dict) and detail.get("error") == "gateway_required", resp.text
+    assert stubs.clicks == [] and stubs.reap == []
+    assert await _count("shop_pay_purchases") == 0 and await _count("reap_agentic_purchase_keys") == 0
 
 
 # ── the read ─────────────────────────────────────────────────────────────────────────────────

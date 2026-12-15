@@ -8,7 +8,13 @@ This is an internal, disabled coordinator. There is no runtime construction, pub
 2. Request an explicit reusable limit and expiry covering the first order, or a draw against that same grant. Require a first-party signed decision for each purchase and a separately signed merchant quote with enforceable exact total and expiry. A plain order review, chat response, last four digits, checkout link or logged-in session alone cannot request credentials.
 3. Reserve capacity inside the review transaction, then commit before invoking the provider. The first order requires a provider-verified passkey before activation. Draws require the same buyer, agent, card, merchant, USD currency and approved terms. A provider can still require a challenge. Never substitute a different card or payment method.
 4. Consume capacity only for validated issuance. A cancellation of the calling task, ambiguous response or invalid evidence retains the reservation. Read back using the existing operation key after a challenge, timeout or process restart. A mismatched final report freezes an active grant and records an error without exposing values. Investigate before any further action.
-5. Revoke locally first. An outstanding issue must be reconciled before provider revocation can start. A repeat of a sent revocation only checks status. An expired grant can still be revoked. Neither a receipt nor the remaining balance grants permission to pay. Issuance has no effect on the existing card picker, token worker, payment metrics or merchant conversion.
+5. Revoke locally first. Once a root alias is known, request provider revocation even if a draw is outstanding. Keep the grant frozen and preserve the hold until that draw is independently resolved. A pending create must be reconciled before its root can be revoked. A repeat of a sent revocation only checks status. An expired grant can still be revoked. Neither a receipt nor the remaining balance grants permission to pay. Issuance has no effect on the existing card picker, token worker, payment metrics or merchant conversion.
+
+## Shutdown and recovery
+
+Keep AGENPAS_VIC_REMEDIATION_ENABLED unset. This separate control permits only signed-in owner balance checks, recovery reads and revocation while issuance is off. Both issuance gates remain mandatory for new grants and draws. The provider adapter must separately permit a remediation operation. There is no public endpoint or job.
+
+The ledger records a verified remote revocation once. The buyer still sees revoking if exposure remains. A stale unclaimed draw can be read back after the freeze. No timeout releases capacity or causes a second write. A lost or interrupted revoke with no verified answer requires provider investigation. Preserve the operation key and reconcile any conflicting draw evidence manually.
 
 ## Trust boundaries
 

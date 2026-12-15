@@ -95,8 +95,21 @@ _STOP = """
      WHERE authorization_id = :authorization_id AND state IN ('active','pending','revoking')
 """
 _CLOSED = """
-    UPDATE vic_authorizations SET state = 'revoked', updated_at = :now
-     WHERE authorization_id = :authorization_id AND state = 'revoking' AND reserved_minor = 0
+    UPDATE vic_authorizations SET state = CASE WHEN reserved_minor = 0 THEN 'revoked' ELSE 'revoking' END,
+                                  updated_at = :now
+     WHERE authorization_id = :authorization_id AND state = 'revoking' AND authorization_ref IS NOT NULL
+     RETURNING authorization_id
+"""
+_CLAIM = """
+    UPDATE vic_operations SET status = 'unknown', updated_at = :now
+     WHERE authorization_id = :authorization_id AND operation_id = :operation_id
+       AND status = 'sending' RETURNING operation_id
+"""
+_LATE_CREATE = """
+    UPDATE vic_authorizations
+       SET state = 'revoking', authorization_ref = :alias, issued_minor = :amount, updated_at = :now
+     WHERE authorization_id = :authorization_id AND state IN ('declined','revoked')
+       AND authorization_ref IS NULL AND issued_minor = 0 AND reserved_minor = 0
      RETURNING authorization_id
 """
 _SETTLE = """
@@ -213,10 +226,11 @@ async def start(scope: Scope, review: Review, *, purchase_id: str, facts_digest:
 
 
 async def stop(scope: Scope) -> Request | None:
-    """Stop new draws first. Retry after the in-flight outcome is known.
+    """Freeze new draws and revoke a known root, even during a held draw.
 
-    None means no new send. A pending or lost revoke is reconciled by ID.
-    An expired grant may still need to be revoked at the provider.
+    A pending create has no root yet. Repeat after its verified result.
+    An expired grant may still need revocation. A previously sent revoke
+    can only be read back, never duplicated.
     """
     async with database.transaction():
         a = await _authorization(scope, lock=True)
@@ -224,12 +238,41 @@ async def stop(scope: Scope) -> Request | None:
             return None
         now = _now()
         await database.execute(_STOP, dict(authorization_id=scope.authorization_id, now=now))
-        if a["reserved_minor"] or await database.fetch_one(_REVOKE, dict(authorization_id=scope.authorization_id)):
+        if a["authorization_ref"] is None or await database.fetch_one(_REVOKE, dict(authorization_id=scope.authorization_id)):
             return None
         req = _request(a, dict(kind="revoke", operation_id="vop_" + secrets.token_hex(16)))
         validate_request(req, now=now)
         await _start(req, None, now)
         return req
+
+
+async def claim_write(req: Request) -> bool:
+    """Consume the one write opportunity before I/O. False means the winner must decline locally.
+
+    Only a newly committed reservation has status sending. Unknown is the
+    durable may-have-sent state, including a crash before the network call.
+    Losing callers raise Conflict and must never release the winner's hold.
+    """
+    _require(not database.connection()._transaction_stack)
+    validate_request(req, now=_now(), reconciliation=True)
+    scope = Scope(req.agent_id, req.owner_hash, req.authorization_id)
+    async with database.transaction():
+        grant = await _authorization(scope, lock=True)
+        entry = await _entry(grant, req.operation_id)
+        now = _now()
+        _require(entry.request == req and entry.status == "sending")
+        if req.operation == "revoke":
+            _require(grant["state"] == "revoking" and grant["authorization_ref"] == req.authorization_ref)
+            eligible = True
+        else:
+            _require(grant["reserved_minor"] == req.amount_minor)
+            expected = "pending" if req.operation == "create" else "active"
+            _require(grant["state"] in (expected, "revoking"))
+            eligible = grant["state"] == expected and now < min(entry.review_expires_at, req.expires_at)
+        row = await database.fetch_one(_CLAIM, dict(authorization_id=req.authorization_id,
+                                                    operation_id=req.operation_id, now=now))
+        _require(row is not None)
+        return eligible
 
 
 async def record(req: Request, response: Response) -> str:
@@ -255,8 +298,23 @@ async def record(req: Request, response: Response) -> str:
                 if (entry.status != response.status or saved["credential_ref"] != response.credential_ref
                         or (response.authorization_ref is not None
                             and response.authorization_ref != a["authorization_ref"])):
-                    await database.execute(_STOP, dict(authorization_id=req.authorization_id, now=now))
                     logging.getLogger(__name__).error("vic_conflicting_terminal_outcomes")
+                    if (req.operation == "create" and entry.status == "declined"
+                            and response.status == "issued" and a["authorization_ref"] is None):
+                        # A stop while creation was pending can also have closed
+                        # this grant locally. Preserve the declined operation.
+                        # Count the late exposure and retain only the alias needed
+                        # for stop(). A provider-revoked grant keeps its alias.
+                        try:
+                            changed = await database.fetch_one(_LATE_CREATE, dict(
+                                authorization_id=req.authorization_id, now=now,
+                                amount=req.amount_minor, alias=response.authorization_ref))
+                        except Exception:
+                            # Unique constraint details can include the vault alias.
+                            changed = None
+                        _require(changed is not None)
+                    else:
+                        await database.execute(_STOP, dict(authorization_id=req.authorization_id, now=now))
                     return "conflict"
             return entry.status
         status = response.status
@@ -268,9 +326,16 @@ async def record(req: Request, response: Response) -> str:
             _require(response.passkey_verified)
         key = dict(authorization_id=req.authorization_id, now=now)
         if status == "revoked":
+            # The operation records the remote result once. An unresolved
+            # draw is a separate exposure, even after root revocation.
             _require(await database.fetch_one(_CLOSED, key) is not None)
         if status in ("issued", "declined"):
             state = "revoking" if a["state"] == "revoking" else "active"
+            if state == "revoking" and req.operation == "draw":
+                # Grant lock serializes both possible settlement orders.
+                revoke = await database.fetch_one(_REVOKE, dict(authorization_id=req.authorization_id))
+                if revoke and revoke["status"] == "revoked":
+                    state = "revoked"
             if status == "declined" and req.operation == "create":
                 state = "revoked" if state == "revoking" else "declined"
             settled = await database.fetch_one(_SETTLE, {

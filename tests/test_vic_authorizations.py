@@ -232,7 +232,8 @@ async def test_stop_immediately_freezes_allowance_and_reconciles_late_issue(vic_
     else:
         await _active()
         req = await ledger.start(_ONE, **_order(2))
-    assert await ledger.stop(_ONE) is None
+    started = await ledger.stop(_ONE)
+    assert (started is None) == revoke_first  # pending create has no known root
     assert (await ledger.balance(_ONE))["state"] == "revoking"
     with pytest.raises((ledger.Conflict, ValueError)):
         await ledger.start(_ONE, **_order(3))
@@ -241,7 +242,7 @@ async def test_stop_immediately_freezes_allowance_and_reconciles_late_issue(vic_
     balance = await ledger.balance(_ONE)
     assert balance["state"] == "revoking" and balance["issued_minor"] == (100 if revoke_first else 200)
     answers = await race(ledger.stop(_ONE), ledger.stop(_ONE))
-    revocation, = [r for r in answers if r]
+    revocation, = [r for r in (started, *answers) if r]
     assert revocation.operation == "revoke"
     assert await ledger.record(revocation, Response(revocation, "declined")) == "unknown"
     assert await ledger.stop(_ONE) is None
@@ -309,3 +310,148 @@ async def test_terminal_conflict_blocks_further_draws_without_reversing_history(
     assert (await ledger.operation(_ONE, req.operation_id)).status == first.status
     assert await _try_start(_ONE, **_order(3)) is None
     assert "vic_conflicting_terminal_outcomes" in caplog.text and "vault_" not in caplog.text
+
+
+@pytest.mark.parametrize("stop_while_pending", [False, True])
+async def test_late_create_after_refusal_can_only_be_revoked(vic_db, monkeypatch, caplog, stop_while_pending):
+    req = await ledger.start(_ONE, **_first())
+    if stop_while_pending:
+        assert await ledger.stop(_ONE) is None
+    assert await ledger.record(req, Response(req, "declined")) == "declined"
+    assert (await ledger.balance(_ONE))["state"] == ("revoked" if stop_while_pending else "declined")
+    assert await ledger.stop(_ONE) is None
+    before = await ledger.operation(_ONE, req.operation_id)
+    if stop_while_pending:
+        monkeypatch.setattr(ledger, "_now", lambda: 201)
+    issued = _issued(req, 1)
+    with pytest.raises(ValueError):
+        await ledger.record(req, replace(issued, passkey_verified=False))
+    assert await ledger.stop(_ONE) is None
+    assert await race(*(ledger.record(req, issued) for _ in range(3))) == ["conflict"] * 3
+    # A second contradictory root must never replace the first verified alias.
+    assert await ledger.record(req, _issued(req, 2)) == "conflict"
+    held = await ledger.balance(_ONE)
+    assert held == dict(state="revoking", issued_minor=100, reserved_minor=0,
+                        remaining_minor=900, limit_minor=1000, currency="USD", expires_at=200)
+    assert await _try_start(_ONE, **_order(3)) is None
+    assert await ledger.operation(_ONE, req.operation_id) == before
+    with pytest.raises(ledger.Conflict):
+        await ledger.stop(replace(_ONE, owner_hash="f" * 64))
+    requests = await race(ledger.stop(_ONE), ledger.stop(_ONE))
+    revoke, = [r for r in requests if r]
+    assert revoke.operation == "revoke" and revoke.authorization_ref == issued.authorization_ref
+    assert await ledger.record(revoke, Response(
+        revoke, "revoked", authorization_ref=revoke.authorization_ref)) == "revoked"
+    assert await ledger.record(req, issued) == "conflict"
+    assert await ledger.stop(_ONE) is None
+    assert (await ledger.balance(_ONE)) == {**held, "state": "revoked"}
+    assert await ledger.operation(_ONE, req.operation_id) == before
+    assert "vic_conflicting_terminal_outcomes" in caplog.text and "vault_" not in caplog.text
+
+
+async def test_late_create_cannot_adopt_another_grants_alias(vic_db, caplog):
+    await _active()
+    req = await ledger.start(_TWO, **_first(2))
+    assert await ledger.record(req, Response(req, "declined")) == "declined"
+    with pytest.raises(ledger.Conflict) as exc:
+        await ledger.record(req, replace(_issued(req, 2), authorization_ref=_alias(101)))
+    assert exc.value.__context__ is None and "vault_" not in str(exc.value) + caplog.text
+    assert (await ledger.balance(_TWO))["state"] == "declined"
+    assert (await ledger.balance(_ONE))["state"] == "active"
+    assert await ledger.stop(_TWO) is None
+    assert await ledger.record(req, _issued(req, 2)) == "conflict"
+    assert (await ledger.stop(_TWO)).authorization_ref == _alias(102)
+
+
+@pytest.mark.parametrize("terminal", ["issued", "declined"])
+@pytest.mark.parametrize("order", ["revoke_first", "draw_first", "concurrent"])
+async def test_revoke_and_held_draw_settle_independently(vic_db, terminal, order):
+    await _active()
+    draw = await ledger.start(_ONE, **_order(2))
+    assert await ledger.claim_write(draw)
+    await ledger.record(draw, Response(draw, "unknown"))
+    replies = await race(ledger.stop(_ONE), ledger.stop(_ONE))
+    revoke, = [r for r in replies if r]
+    assert await ledger.claim_write(revoke)
+    with pytest.raises(ledger.Conflict):
+        await ledger.claim_write(revoke)
+    closed = Response(revoke, "revoked", authorization_ref=revoke.authorization_ref)
+    result = _issued(draw, 2) if terminal == "issued" else Response(draw, "declined")
+    if order == "revoke_first":
+        assert await ledger.record(revoke, closed) == "revoked"
+        assert await ledger.stop(_ONE) is None
+        assert (await ledger.find_revoke(_ONE)).status == "revoked"
+        held = await ledger.balance(_ONE)
+        assert held["reserved_minor"] == 100 and held["state"] == "revoking"
+        assert await ledger.record(draw, Response(draw, "unknown")) == "unknown"
+        assert await ledger.balance(_ONE) == held
+        await ledger.record(draw, result)
+    elif order == "draw_first":
+        await ledger.record(draw, result)
+        assert (await ledger.balance(_ONE))["state"] == "revoking"
+        await ledger.record(revoke, closed)
+    else:
+        assert await race(ledger.record(draw, result), ledger.record(revoke, closed)) == [terminal, "revoked"]
+    assert await ledger.record(draw, result) == terminal
+    assert await ledger.record(revoke, closed) == "revoked"
+    final = await ledger.balance(_ONE)
+    assert final["reserved_minor"] == 0 and final["state"] == "revoked"
+    assert final["issued_minor"] == (200 if terminal == "issued" else 100)
+    assert await _try_start(_ONE, **_order(3)) is None
+
+
+@pytest.mark.parametrize("damage", ["amount", "state", "revoke_state", "lost_update"])
+async def test_claim_refuses_inconsistent_or_lost_reservation(vic_db, monkeypatch, damage):
+    await _active()
+    if damage == "revoke_state":
+        request = await ledger.stop(_ONE)
+        await vic_db.execute("UPDATE vic_authorizations SET state = 'active'")
+    else:
+        request = await ledger.start(_ONE, **_order(2))
+        if damage == "amount":
+            await vic_db.execute("UPDATE vic_authorizations SET reserved_minor = 99")
+        elif damage == "state":
+            await vic_db.execute("UPDATE vic_authorizations SET state = 'pending'")
+        else:
+            fetch = vic_db.fetch_one
+
+            async def lost_update(sql, values=None):
+                if sql == ledger._CLAIM:
+                    return None
+                return await fetch(sql, values)
+
+            monkeypatch.setattr(vic_db, "fetch_one", lost_update)
+    with pytest.raises(ledger.Conflict):
+        await ledger.claim_write(request)
+    assert (await ledger.operation(_ONE, request.operation_id)).status == "sending"
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="requires independent PostgreSQL grant locks")
+async def test_stop_cannot_overtake_claim_before_commit(vic_db, monkeypatch):
+    from asyncpg.exceptions import LockNotAvailableError
+
+    await _active()
+    req = await ledger.start(_ONE, **_order(2))
+    entry = ledger._entry
+    locked, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(grant, operation_id):
+        # Hold the claim after its grant read and before its operation update.
+        locked.set()
+        await resume.wait()
+        return await entry(grant, operation_id)
+
+    monkeypatch.setattr(ledger, "_entry", pause)
+    claimant = contextvars.Context().run(asyncio.create_task, ledger.claim_write(req))
+    try:
+        await asyncio.wait_for(locked.wait(), timeout=5)
+        # A missing FOR UPDATE on the claim would let stop() commit here.
+        with pytest.raises(LockNotAvailableError):
+            async with vic_db.transaction():
+                await vic_db.execute("SET LOCAL lock_timeout = '200ms'")
+                await ledger.stop(_ONE)
+    finally:
+        resume.set()
+        assert await asyncio.wait_for(claimant, timeout=5)
+    revoke = await ledger.stop(_ONE)
+    assert revoke.operation == "revoke" and (await ledger.balance(_ONE))["reserved_minor"] == 100

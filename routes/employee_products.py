@@ -1036,6 +1036,27 @@ def _variant_adoption_refusal(foreign_currencies: List[str]) -> Optional[Dict[st
     return {"reason": "currency_not_the_seeds", "currencies": foreign_currencies} if foreign_currencies else None
 
 
+def _would_replace_selected_shopify_variant(
+    seed_data: Dict[str, Any], incoming: List[Dict[str, Any]]
+) -> bool:
+    """A page can list many SKUs for one selected, storefront-stamped listing.
+
+    Keep its single stored option unless the read names only that same variant. This
+    guards automatic list replacement, not explicit edits or price/stock reconciliation.
+    """
+    from services.shopify_variant_identity import sole_stamped_variant_id
+
+    stored = _seed_variants(seed_data)
+    if len(stored) != 1:
+        return False
+    selected = sole_stamped_variant_id(seed_data)
+    if not selected or str(seed_data.get("selected_variant_id") or "") != selected:
+        return False
+    if _variant_identity_keys(stored[0]) != {selected}:
+        return False
+    return len(incoming) != 1 or _variant_identity_keys(incoming[0]) != {selected}
+
+
 def _should_overwrite_seed_variants(
     *,
     existing: List[Dict[str, Any]],
@@ -5767,7 +5788,7 @@ async def create_external_seed(
             seed_data["snapshot"]["description_refused_source"] = content["description_refused_source"]
         if body_variants is not None and body_variants:
             seed_data["variants"] = body_variants
-        elif snap_variants:
+        elif snap_variants and not _would_replace_selected_shopify_variant(seed_data, snap_variants):
             existing_variants = _seed_variants(seed_data)
             variant_adoption_refused = _variant_adoption_refusal(
                 _foreign_variant_currencies(
@@ -7936,7 +7957,7 @@ async def _refresh_external_seed_by_id(
         # A catalogue read RE-PRICES the stored variants (the reconcile below); it never replaces the
         # list. Titles, images and links of a catalogue variant are not what a page read adopts.
         pass
-    elif adoptable_variants:
+    elif adoptable_variants and not _would_replace_selected_shopify_variant(seed_data, adoptable_variants):
         existing_variants = _seed_variants(seed_data)
         product_title = seed_data.get("title") or snap_title
         if _should_overwrite_seed_variants(existing=existing_variants, incoming=adoptable_variants, product_title=product_title):
