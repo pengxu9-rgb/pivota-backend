@@ -36,6 +36,7 @@ def run(monkeypatch, case):  # noqa: F811
     """Run the job as if `later` seconds had passed since the rows were written."""
     log = Log()
     monkeypatch.setattr(job, "pivota_logger", log)
+    monkeypatch.setattr(job.money_alerts, "logger", log)
     monkeypatch.setenv(job.ENABLED_ENV, "1")
 
     async def go(later=job.SETTLE_S + 5):
@@ -119,7 +120,7 @@ async def test_an_old_challenge_is_counted_not_read(case, visa, hosted, run):
     assert result["read"] == {} and result["old_challenge"] == 1 and len(evonet.calls) == calls
     assert await _status(case, initial.operation_id) == "challenge"
     level, line = run.log.lines[-1]
-    assert level == "error" and line.startswith(job.ATTENTION) and "vop_" not in line
+    assert (level, line) == ("error", 'money_alert: {"count":1,"event":"vic_recovery_old_challenge"}')
 
 
 async def test_a_hold_no_read_can_settle_is_raised_for_an_operator(case, visa, hosted, run):
@@ -131,7 +132,7 @@ async def test_a_hold_no_read_can_settle_is_raised_for_an_operator(case, visa, h
     result = await run(later=job.STALE_S + 5)
     assert result["read"] == {"unknown": 1} and result["stale_unknown"] == 1
     assert await _status(case, drawn.operation_id) == "unknown"
-    assert run.log.lines[-1][0] == "error"
+    assert run.log.lines[-1] == ("error", 'money_alert: {"count":1,"event":"vic_recovery_stale_unknown"}')
 
 
 async def test_an_unresolved_journal_row_is_raised(case, visa, hosted, run):
@@ -140,6 +141,7 @@ async def test_an_unresolved_journal_row_is_raised(case, visa, hosted, run):
     await store.unresolved(drawn.operation_id)
     result = await run()
     assert result["unresolved"] == 1 and result["read"] == {"unknown": 1}  # an unresolved row is never adopted
+    assert run.log.lines[-1] == ("error", 'money_alert: {"count":1,"event":"vic_recovery_unresolved"}')
     assert await _status(case, drawn.operation_id) == "unknown"
 
 
@@ -149,6 +151,7 @@ async def test_a_bad_setting_skips_the_run_and_never_falls_back(case, visa, host
     calls = len(evonet.calls)
     monkeypatch.delenv(store.KEY_ENV)
     assert await run() == {"skipped": "config"}
+    assert run.log.lines == [("error", 'money_alert: {"event":"vic_recovery_unavailable","reason":"config"}')]
     monkeypatch.setenv(store.KEY_ENV, secrets.token_hex(32))
     monkeypatch.delenv(tokens.ENABLED_ENV)
     assert await run() == {"skipped": "hosted_off"}
@@ -256,3 +259,39 @@ async def test_the_adapter_never_routes_a_write_without_a_buyer(case, visa, host
     base = (await vic.ledger.operation(owner, issued.operation_id)).request
     assert (await reader.create_reusable(base)).status == "unknown"
     assert claims == []
+
+
+async def test_the_alert_filters_count_exactly_what_the_job_writes(case, visa, hosted, monkeypatch):
+    """The real producer through production's logging state; each metric filter of the definitions file, evaluated
+    whole (tests/test_reap_rail_alerts.matches), counts its own lines and nothing else."""
+    from pathlib import Path
+
+    from test_reap_rail_alerts import matches, worker_log
+
+    first, scope, signed, evonet = hosted
+    drawn = await _lost_draw(case, visa, hosted)
+    child = [t for t, v in evonet.tokens.items() if v["external_transaction_id"] != visa["purchase_id"]]
+    for token_id in child:
+        del evonet.tokens[token_id]
+    await store.unresolved(drawn.operation_id)
+    monkeypatch.setenv(job.ENABLED_ENV, "1")
+    real = job.time.time
+    monkeypatch.setattr(job, "_now", lambda: int(real()) + job.STALE_S + 5)
+    with worker_log() as lines:
+        await job.run_vic_recovery()
+    monkeypatch.delenv(store.KEY_ENV)
+    with worker_log() as broken:
+        assert await job.run_vic_recovery() == {"skipped": "config"}
+
+    defs = json.loads((Path(__file__).resolve().parents[1] / "infra/gcp/monitoring/money_path_alerts.json").read_text())
+    metrics = {m["name"]: m["filter"] for m in defs["log_metrics"] if m["name"].startswith("vic_recovery_")}
+
+    def hits(text):
+        entry = {"resource.type": "cloud_run_revision", "resource.labels.service_name": "worker", "textPayload": text}
+        return sorted(name for name, f in metrics.items() if matches(f, entry))
+
+    assert sorted(h for line in lines for h in hits(line)) == [
+        "vic_recovery_heartbeat", "vic_recovery_stale_unknown", "vic_recovery_unresolved"]
+    assert [h for line in broken for h in hits(line)] == ["vic_recovery_unavailable"]  # and no heartbeat
+    text = "\n".join(lines + broken)
+    assert drawn.operation_id not in text and "ptk_" not in text and "pvm_" not in text and "vau_" not in text

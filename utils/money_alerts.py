@@ -39,6 +39,10 @@ EVENTS = frozenset({
     "shop_pay_completing_held_long",         # ADR-036 H6: a Shop Pay complete begun, its outcome unknown too long
     "shop_pay_completed_amount_mismatch",    # ADR-036: a store completed for other than the buyer's tap
     "shop_pay_complete_stopped",             # ADR-036 H5: a stop row was written; no Shop Pay complete begins
+    "vic_recovery_stale_unknown",            # reusable Visa: a hold no read has settled for 30 minutes
+    "vic_recovery_unresolved",               # reusable Visa: a journal row tied to no single provider token
+    "vic_recovery_old_challenge",            # reusable Visa: a passkey challenge too old to settle by reading
+    "vic_recovery_unavailable",              # reusable Visa: the recovery job cannot build its reader
 })
 
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")

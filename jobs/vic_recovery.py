@@ -13,9 +13,11 @@ Each run, oldest change first, at most `MAX_PER_RUN` operations and `BUDGET_S` s
 - `sending` operations only once their grant is frozen (`revoking`), the rule the buyer's recover() keeps.
 Then sealed passkey links past their life are deleted (vic_provider_journal.purge_expired_challenges).
 
-Logs counts only, never an identifier. `stale_unknown` (a hold unknown for `STALE_S`), `old_challenge` and
-`unresolved` (a journal row tied to no single token) are for an operator; any of them non-zero logs
-`vic_recovery_attention` at ERROR, the line an alert can match.
+Logs counts only, never an identifier. The summary line (`vic_recovery: {...}`, finished runs only) is the
+heartbeat. `stale_unknown` (a hold unknown for `STALE_S`), `old_challenge` and `unresolved` (a journal row tied to
+no single token) are for an operator: each non-zero one is also a money alert line (utils/money_alerts,
+`vic_recovery_<name>`), and a reader that cannot be built is `vic_recovery_unavailable`. The policies that page
+on them: infra/gcp/monitoring/money_path_alerts.json.
 
 OFF BY DEFAULT: runs only with AGENPAS_VIC_RECOVERY_ENABLED=1, and reads only while the hosted client is on
 (AGENPAS_VIC_TOKEN_ENABLED) with the issuing or remediation switches the lifecycle already requires.
@@ -32,11 +34,11 @@ from collections import Counter
 from typing import Any, Dict
 
 from db import vic_authorizations as ledger, vic_provider_journal as journal
+from utils import money_alerts
 from utils.logger import logger as pivota_logger
 
 ENABLED_ENV = "AGENPAS_VIC_RECOVERY_ENABLED"
 SUMMARY_PREFIX = "vic_recovery: "
-ATTENTION = "vic_recovery_attention"
 
 SETTLE_S = 120
 CHALLENGE_WINDOW_S = 7200
@@ -60,8 +62,8 @@ async def run_vic_recovery() -> Dict[str, Any]:
     try:
         provider = vic_hosted.service_provider()
     except Exception:
-        # A bad setting: never fall back to another transport. The message names no key or URL.
-        pivota_logger.error("%s%s", SUMMARY_PREFIX, json.dumps({"skipped": "config"}))
+        # A bad setting: never fall back to another transport. No summary line: this run is no heartbeat.
+        money_alerts.emit("vic_recovery_unavailable", level="error", reason="config")
         return {"skipped": "config"}
     if provider is None:
         return {"skipped": "hosted_off"}
@@ -86,6 +88,7 @@ async def run_vic_recovery() -> Dict[str, Any]:
     result: Dict[str, Any] = {"read": dict(sorted(outcomes.items())), "purged_links": purged, **counts}
     line = json.dumps(result, sort_keys=True, separators=(",", ":"))
     pivota_logger.info("%s%s", SUMMARY_PREFIX, line)
-    if any(counts.values()):
-        pivota_logger.error("%s %s", ATTENTION, json.dumps(counts, sort_keys=True, separators=(",", ":")))
+    for name, count in sorted(counts.items()):
+        if count:
+            money_alerts.emit("vic_recovery_" + name, level="error", count=count)
     return result
