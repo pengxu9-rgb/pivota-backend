@@ -186,7 +186,7 @@ class EvonetVIC:
                 observed = await transport._observe(req, action=action, lookup_id=lookup_id, deadline=deadline, **ids)
             else:
                 status, raw = await self._exchange(message)
-                observed = wire.parse(status, raw, request=req, **ids)
+                observed = wire.parse(status, raw, request=req, lookup_id=lookup_id, **ids)
             # The pinned Visa create contract starts at the hosted challenge.
             # A lost response can still be accounted for by a verified read.
             if ((action == "create" and observed.status != "PENDING")
@@ -197,6 +197,10 @@ class EvonetVIC:
                     or (not sandbox and observed.payment_url is not None
                         and urlsplit(observed.payment_url).netloc != _TEST_HOST)):
                 return unknown
+            if observed.status == "PENDING" and observed.payment_url is None:
+                # Read-only status. Keep the original challenge and hold intact.
+                # An earlier receipt cannot turn this poll into a new challenge.
+                return Response(req, "pending") if read and req.operation == "create" else unknown
             if sandbox and await self._authority.journal(req.operation_id, observed) is not True:
                 return unknown
             # The verifier receives only the operation ID. Never ask it to

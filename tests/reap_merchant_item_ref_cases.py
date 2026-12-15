@@ -1104,6 +1104,27 @@ async def test_link_prepare_no_resolution_before_admission(client, monkeypatch, 
     assert response.status_code == 404 and error(response) == "not_available", response.text
 
 
+@pytest.mark.parametrize("markets, routed", [("US", False), ("US,CA", True)])
+async def test_link_prepare_takes_canada_only_once_ca_is_switched_on(client, monkeypatch, link_pilot, markets, routed):
+    # The link lane follows A2A_RAIL_MARKETS: a CA preview is dark until CA is on, and then reaches the router in
+    # CAD, the registry's currency for CA (the router's own per-market checks decide from there).
+    import routes.agent_commerce_purchases as unified
+
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    asked = []
+
+    def choose_rail(**facts):
+        asked.append((facts["market_country"], facts["currency"]))
+        return unified.rail_router.RailChoice(rail=None, basis="test", refusal="test")
+
+    monkeypatch.setattr(unified.rail_router, "choose_rail", choose_rail)
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="CA"))
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+    assert asked == ([("CA", "CAD")] if routed else [])
+
+
 @pytest.mark.parametrize("failure, status, reason", [
     ("price", 409, "row_price_ambiguous"), ("sku", 409, "row_currency_mismatch"),
     ("http", 400, "invalid_request"),

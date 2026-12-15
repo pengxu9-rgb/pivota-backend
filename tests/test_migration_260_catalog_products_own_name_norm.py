@@ -78,6 +78,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "321_saved_card_reviews.sql.disabled",
         "322_vic_reusable_authorizations.sql.disabled",
         "323_shop_pay_rail_stops.sql.disabled",
+        "325_agent_product_selections.sql.disabled",
         "329_a2a_hosted_terms_version.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)

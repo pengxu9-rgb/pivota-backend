@@ -2478,6 +2478,17 @@ async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, 
                         lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
     monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
     await a2a_ledger.ensure_a2a_rail_schema()
+    if IS_POSTGRES:
+        # 329 is hand-applied (no boot heal on Postgres): apply its one part as the one-off runner does.
+        from pathlib import Path
+
+        from db.sql_migrations import split_parts
+        up = Path(__file__).parents[1] / "db/migrations/329_a2a_hosted_terms_version.sql.disabled"
+        [(_name, mode, statements)] = split_parts(up.read_text())
+        assert mode == "transaction"
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
     monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v1")
     request = _policy_body()
     stale = await client.post(BASE, request)
