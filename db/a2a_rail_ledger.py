@@ -1505,6 +1505,11 @@ async def request_new_card(purchase_id: str, agent_id: str, agent_user_ref_hash:
         return None
     values = {"id": purchase_id, "agent_id": str(agent_id or "").strip(),
               "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+    if vic_checkout_enabled():
+        # The limit fence (migration 328): a new card leads to a token of its own, never for a limit purchase.
+        if IS_POSTGRES:
+            return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_FENCED_SQL, values))
+        return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_FENCED_SQL_SQLITE, values))
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL, values))
     return _purchase(await database.fetch_one(_REQUEST_NEW_CARD_SQL_SQLITE, values))
@@ -1553,9 +1558,176 @@ async def confirm_card_choice(
         "agent_user_ref_hash": str(agent_user_ref_hash or "").strip(),
         "method_id": method, "card_options": options_text,
     }
+    if vic_checkout_enabled():
+        # The limit fence (migration 328): never a card confirmed for a purchase paid from a limit.
+        if IS_POSTGRES:
+            return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_FENCED_SQL, values))
+        return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_FENCED_SQL_SQLITE, values))
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_SQL, values))
     return _purchase(await database.fetch_one(_CONFIRM_CARD_CHOICE_SQL_SQLITE, values))
+
+
+# ── THE LIMIT FENCE (migration 328, reusable Visa limits, PR 4; dark: AGENPAS_VIC_CHECKOUT_ENABLED) ──────────
+#
+# A purchase is paid EITHER by the rail's one-time token (the card choice, then the mint) OR by a draw on the buyer's
+# reusable Visa limit, never both. `payment_mode = 'limit'` is the fence, set by ONE compare-and-swap with the card
+# confirmation's own preconditions (waiting in `quoting`, unheld, no token, no pending write, not purged, unconfirmed, no
+# new card asked for, the cards as read), and only while it is NULL:
+#   - with the switch on, the confirmation and the new-card request refuse a limit row in their own SQL (the FENCED
+#     variants below), and choosing a limit refuses a confirmed row: whichever lands first wins;
+#   - the worker never mints a token for a limit row, switch on or off (a2a_rail_worker._limit_mode);
+#   - the draw runs only on a limit row under the worker's write-ahead (`vic.limit#draw`), and the move that hands its
+#     credential to the checkout (`start_limit_relay_as_holder`) requires no token, the limit mode and that write-ahead;
+#   - `release_limit` (a declined or expired limit create, back to the card choice) only while nothing is pending or
+#     drawn: still `quoting`, no pending write, no token, unconfirmed.
+# The saved-card review (saved_card_snapshot) does not read the column, so a fenced row can still be reviewed for the
+# limit's create. A row read without the column (328 not applied) reads as no limit: nothing here is called then, and
+# with the switch on every statement below fails (the caller answers "unavailable"): apply 328 before the switch.
+
+VIC_CHECKOUT_ENABLED_ENV = "AGENPAS_VIC_CHECKOUT_ENABLED"
+PAYMENT_MODE_LIMIT = "limit"
+
+
+def vic_checkout_enabled() -> bool:
+    """The reusable-Visa checkout's switch, read live. Exactly "1"."""
+    return os.getenv(VIC_CHECKOUT_ENABLED_ENV) == "1"
+
+
+def limit_mode(row: Optional[Mapping[str, Any]]) -> bool:
+    """The row is paid from a limit (whatever the switch says: the fence holds with it off too)."""
+    return bool(row) and row.get("payment_mode") == PAYMENT_MODE_LIMIT
+
+
+_CONFIRM_CARD_CHOICE_FENCED_SQL = _CONFIRM_CARD_CHOICE_SQL.replace(
+    "AND card_new_requested_at IS NULL\n", "AND card_new_requested_at IS NULL AND payment_mode IS NULL\n")
+_CONFIRM_CARD_CHOICE_FENCED_SQL_SQLITE = _CONFIRM_CARD_CHOICE_FENCED_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+_REQUEST_NEW_CARD_FENCED_SQL = _REQUEST_NEW_CARD_SQL.replace(
+    "AND card_options IS NOT NULL\n", "AND card_options IS NOT NULL AND payment_mode IS NULL\n")
+_REQUEST_NEW_CARD_FENCED_SQL_SQLITE = _REQUEST_NEW_CARD_FENCED_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+assert "payment_mode IS NULL" in _CONFIRM_CARD_CHOICE_FENCED_SQL and "payment_mode IS NULL" in _REQUEST_NEW_CARD_FENCED_SQL
+
+# The buyer chose "Set a spending limit" (the AgenPaz page's prepare): the card confirmation's own preconditions, and
+# no limit yet. Sets nothing the review reads; the row stays parked (its poll, its deadline, its park code).
+_CHOOSE_LIMIT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_mode = 'limit', updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND claimed_by IS NULL
+       AND card_new_requested_at IS NULL AND payment_mode IS NULL
+       AND card_options = :card_options
+       AND (buyer_action_expires_at IS NULL OR buyer_action_expires_at > clock_timestamp())
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CHOOSE_LIMIT_SQL_SQLITE = _CHOOSE_LIMIT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+# Back to "Pay for this item" (the limit's create was declined or expired): only while nothing is pending or drawn.
+# Due at once, so the worker parks it for the card choice again.
+_RELEASE_LIMIT_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_mode = NULL, next_poll_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash
+       AND state = 'quoting' AND payment_mode = 'limit' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND claimed_by IS NULL AND card_confirmed_at IS NULL
+    RETURNING *
+"""
+_RELEASE_LIMIT_SQL_SQLITE = _RELEASE_LIMIT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+# The worker's own choice (a standing limit covers this purchase, vic_autodraw.eligible): the held row, the same
+# preconditions as the buyer's, without the card list (the row may not have been parked yet).
+_CHOOSE_LIMIT_AS_HOLDER_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_mode = 'limit', updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder
+       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
+       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND card_new_requested_at IS NULL
+       AND payment_mode IS NULL
+       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
+    RETURNING *
+"""
+_CHOOSE_LIMIT_AS_HOLDER_SQL_SQLITE = _CHOOSE_LIMIT_AS_HOLDER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+# The worker's fall-back (a declined draw): the held row, nothing pending, no token.
+_RELEASE_LIMIT_AS_HOLDER_SQL = """
+    UPDATE a2a_rail_purchases
+       SET payment_mode = NULL, updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'quoting' AND payment_mode = 'limit'
+       AND pending_write IS NULL AND payment_token_id IS NULL
+    RETURNING *
+"""
+_RELEASE_LIMIT_AS_HOLDER_SQL_SQLITE = _RELEASE_LIMIT_AS_HOLDER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+# The draw is issued: in ONE statement the draw's write-ahead becomes the relay's and the row moves to
+# `awaiting_authorization` (the limit authorized it; no buyer page, no deadline: the relay's pending write keeps the
+# sweep off it). A crash anywhere after it leaves the relay's write pending: held, never resent (the worker's rule for
+# every relay). Before it, the draw's write: read again by purchase (vic_autodraw.draw is idempotent).
+_START_LIMIT_RELAY_SQL = """
+    UPDATE a2a_rail_purchases
+       SET state = 'awaiting_authorization',
+           pending_write = :relay_action, pending_write_at = clock_timestamp(),
+           buyer_action_kind = NULL, buyer_action_url = NULL, buyer_action_expires_at = NULL,
+           last_error_code = NULL,
+           state_entered_at = clock_timestamp(), updated_at = clock_timestamp()
+     WHERE id = :id AND claimed_by = :holder AND state = 'quoting' AND payment_mode = 'limit'
+       AND pending_write = :draw_action AND payment_token_id IS NULL AND card_confirmed_at IS NULL
+       AND contact_purged_at IS NULL
+    RETURNING *
+"""
+_START_LIMIT_RELAY_SQL_SQLITE = _START_LIMIT_RELAY_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
+
+
+def _owner_values(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Dict[str, Any]:
+    return {"id": _require(_ID_RE, purchase_id, "purchase_id"), "agent_id": str(agent_id or "").strip(),
+            "agent_user_ref_hash": str(agent_user_ref_hash or "").strip()}
+
+
+async def choose_limit(
+    purchase_id: str, agent_id: str, agent_user_ref_hash: str, *, options_text: str
+) -> Optional[Dict[str, Any]]:
+    """Set the limit fence on this owner's waiting purchase (the SQL above). None when it no longer waits with exactly
+    those cards, is confirmed, or already chose a limit: the caller re-reads to tell a repeat from a refusal. The caller
+    holds the purchase's action guard (services/payment_orchestration/vic_checkout.choose_limit)."""
+    if decode_card_options(options_text) is None:
+        raise ValueError("options_text must be the stored card list")
+    values = {**_owner_values(purchase_id, agent_id, agent_user_ref_hash), "card_options": options_text}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CHOOSE_LIMIT_SQL, values))
+    return _purchase(await database.fetch_one(_CHOOSE_LIMIT_SQL_SQLITE, values))
+
+
+async def release_limit(purchase_id: str, agent_id: str, agent_user_ref_hash: str) -> Optional[Dict[str, Any]]:
+    """Lift the fence (the SQL above). None when there is none, or a draw is pending or done."""
+    values = _owner_values(purchase_id, agent_id, agent_user_ref_hash)
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_RELEASE_LIMIT_SQL, values))
+    return _purchase(await database.fetch_one(_RELEASE_LIMIT_SQL_SQLITE, values))
+
+
+async def choose_limit_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:
+    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id")}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_CHOOSE_LIMIT_AS_HOLDER_SQL, values))
+    return _purchase(await database.fetch_one(_CHOOSE_LIMIT_AS_HOLDER_SQL_SQLITE, values))
+
+
+async def release_limit_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:
+    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id")}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_RELEASE_LIMIT_AS_HOLDER_SQL, values))
+    return _purchase(await database.fetch_one(_RELEASE_LIMIT_AS_HOLDER_SQL_SQLITE, values))
+
+
+async def start_limit_relay_as_holder(
+    purchase_id: str, worker_id: str, *, draw_action: str, relay_action: str
+) -> Optional[Dict[str, Any]]:
+    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id"),
+              "draw_action": _require(_ACTION_RE, draw_action, "draw_action"),
+              "relay_action": _require(_ACTION_RE, relay_action, "relay_action")}
+    if IS_POSTGRES:
+        return _purchase(await database.fetch_one(_START_LIMIT_RELAY_SQL, values))
+    return _purchase(await database.fetch_one(_START_LIMIT_RELAY_SQL_SQLITE, values))
 
 
 # The checkout path's order lock: Pivota's own order reference and the approval ceiling the token is
