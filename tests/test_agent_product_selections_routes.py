@@ -17,6 +17,7 @@ from db import agent_product_selections as ledger
 from routes.agent_auth import get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services.payment_orchestration import router as rail_router
+from utils import purchase_gateway_channel as gateway_channel
 from tests.test_agent_product_selections_db import isolated_db  # noqa: F401
 
 AGENT = "agent_chance_us"
@@ -26,6 +27,8 @@ URL = "https://shop.example/products/glow-serum"
 BODY = {"product_url": URL, "merchant_domain": "shop.example", "market_country": "US",
         "client_reference": "chat-42/msg-7", "gateway_user_ref": "usr_fixtureFixture01"}
 PARTNER = "/agent/v2/commerce/product-selections"
+#: Saved at import: a network guard another collected file installs swaps httpx.AsyncClient during a test.
+_HTTP = httpx.AsyncClient
 INTERNAL = "/agent/internal/commerce/product-selections"
 
 
@@ -62,7 +65,16 @@ def gates(monkeypatch):
     monkeypatch.setattr(route, "_now", lambda: 1_000)
     monkeypatch.setenv(route.ENABLED_ENV, "1")
     monkeypatch.setenv(route.INTERNAL_KEY_ENV, KEY)
-    monkeypatch.delenv("AGENT_PURCHASE_GATEWAY_ONLY", raising=False)
+    # The create takes the buyer's gateway ref only beside a verified gateway identity: shadow, and a fake verifier
+    # that accepts exactly the fixture's token (create() sends it unless told not to).
+    monkeypatch.setenv("AGENT_PURCHASE_GATEWAY_ONLY", "shadow")
+
+    async def verify(token):
+        if token == GATEWAY_TOKEN:
+            return gateway_channel.VERDICT_OK, {"email": "gateway@fixture.example"}, "fixture"
+        return "invalid", None, None
+
+    monkeypatch.setattr(gateway_channel, "verify", verify)
     return state
 
 
@@ -78,13 +90,17 @@ def _app(agent_id=AGENT, buyer="buyer-1", allowed=None):
 
 
 async def _call(app, method, path, body=None, headers=None):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://backend.example") as http:
+    async with _HTTP(transport=httpx.ASGITransport(app=app), base_url="https://backend.example") as http:
         content = body if isinstance(body, (str, bytes)) or body is None else json.dumps(body)
         return await http.request(method, path, content=content, headers=headers or {})
 
 
-async def create(app=None, body=BODY):
-    return await _call(app or _app(), "POST", PARTNER, body)
+GATEWAY_TOKEN = "fixture-gateway-identity"
+
+
+async def create(app=None, body=BODY, gateway=True):
+    headers = {gateway_channel.GATEWAY_IDENTITY_HEADER: GATEWAY_TOKEN} if gateway else {}
+    return await _call(app or _app(), "POST", PARTNER, body, headers)
 
 
 def page(agent=AGENT, key=KEY):
@@ -181,7 +197,7 @@ async def test_malformed_bodies_are_400_and_write_nothing(gates, isolated_db, ba
 
 async def test_the_create_is_gateway_only_when_enforced(gates, isolated_db, monkeypatch):
     monkeypatch.setenv("AGENT_PURCHASE_GATEWAY_ONLY", "enforce")
-    response = await create()
+    response = await create(gateway=False)
     assert response.status_code == 403
     assert await ledger.read_for_owner(agent_id=AGENT, agent_user_ref_hash=OWNER,
                                        client_reference=BODY["client_reference"]) is None
@@ -281,4 +297,23 @@ async def test_the_dial_off_is_a_missing_route_and_mount_registers_nothing(gates
     monkeypatch.setenv(route.ENABLED_ENV, "1")
     assert route.mount(bare) is True
     assert {r.path for r in bare.routes if "product-selections" in getattr(r, "path", "")} == {
-        PARTNER, f"{INTERNAL}/{{selection_id}}", f"{INTERNAL}/{{selection_id}}/state"}
+        PARTNER, f"{INTERNAL}/{{selection_id}}", f"{INTERNAL}/{{selection_id}}/state",
+        f"{INTERNAL}/{{selection_id}}/quote", f"{INTERNAL}/{{selection_id}}/eligibility",
+        f"{INTERNAL}/{{selection_id}}/approve"}
+
+
+@pytest.mark.parametrize("dial", ["off", "shadow", "enforce"])
+async def test_a_direct_caller_cannot_name_a_buyer_gateway_ref_whatever_the_dial(gates, isolated_db, monkeypatch, dial):
+    """be#3144 review (d): the body's gateway_user_ref is the gateway's word, taken only beside a verified gateway
+    identity; with the dial off nothing is verified, so the create is refused and nothing is written."""
+    monkeypatch.setenv("AGENT_PURCHASE_GATEWAY_ONLY", dial)
+    for gateway in (False,) if dial == "off" else (False, True):
+        response = await create(gateway=gateway)
+        if gateway:
+            assert response.status_code == 201, response.text
+        else:
+            assert response.status_code == 403
+            assert await ledger.read_for_owner(agent_id=AGENT, agent_user_ref_hash=OWNER,
+                                               client_reference=BODY["client_reference"]) is None
+    if dial == "off":  # a valid gateway token is not even read with the dial off: still refused
+        assert (await create()).status_code == 403

@@ -267,3 +267,16 @@ async def test_postgres_writes_under_an_empty_search_path(isolated_db):
                          {"id": row["selection_id"]})
     finally:
         await db.execute(f"SET search_path = {schema}")
+
+
+async def test_a_purchase_is_recorded_from_any_phase_a_refusal_moved_an_approved_row_to(isolated_db):
+    """be#3145 review: a purchase the key opened while a concurrent refusal moved the row on is still recorded, past
+    expiry too; a row that was never approved cannot be `started` from anywhere."""
+    row = await _created()
+    verified = await _move(row, "verified")
+    assert await _move(verified, "started", purchase_id="pp_" + "1" * 24) is None, "never approved"
+    starting = await _move(verified, "starting", approval=_APPROVAL)
+    refused = await _move(starting, "review_required")
+    late = _NEW["expires_at"] + 10
+    started = await _move(refused, "started", now=late, purchase_id="pp_" + "c" * 24)
+    assert started["phase"] == "started" and started["purchase_id"] == "pp_" + "c" * 24
