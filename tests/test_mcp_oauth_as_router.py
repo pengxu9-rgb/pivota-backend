@@ -366,3 +366,21 @@ def test_guest_deny_mints_no_subject(guest_client):
     assert "error=access_denied" in dec.headers["location"]
     # a deny must not set a guest cookie
     assert as_router.GUEST_COOKIE_NAME not in dec.headers.get("set-cookie", "")
+
+
+def test_purchase_client_requires_account_even_when_guests_enabled(guest_client, monkeypatch):
+    reg = guest_client.post("/oauth/register", json={"redirect_uris": [REDIRECT]})
+    client_id = reg.json()["client_id"]
+    _, challenge = pkce_pair()
+    signed = _authorize_and_get_signed(guest_client, client_id, challenge)
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    monkeypatch.setenv("MCP_PURCHASE_CLIENT_ID", client_id)
+    monkeypatch.delenv("MCP_OAUTH_AS_LOGIN_URL", raising=False)
+    auth = guest_client.get("/oauth/authorize", params={
+        "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
+        "scope": "pivota.checkout", "state": "g1", "code_challenge": challenge,
+        "code_challenge_method": "S256", "resource": RESOURCE})
+    assert auth.status_code == 401 and auth.json()["error"] == "login_required"
+    decision = guest_client.post("/oauth/authorize/decision",
+                                 data={"signed_request": signed, "decision": "approve", "state": "g1"})
+    assert decision.status_code == 401 and decision.json()["error"] == "login_required"

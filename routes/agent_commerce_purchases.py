@@ -56,6 +56,7 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -166,7 +167,7 @@ async def _unified_for(parent: Mapping[str, Any], agent_id: str, owner: str, con
 async def get_purchase(
     purchase_id: str,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     if not purchases.is_enabled():
         return _dark()
@@ -523,7 +524,7 @@ _GATEWAY_PREPARE_ROUTE = "purchases.prepare"
 async def prepare_purchase_link(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     """Preview a selection for the caller's product link.
 
@@ -554,6 +555,12 @@ async def prepare_purchase_link(
             return _dark()
 
         link_rail = _link_rail()
+        consent = {}
+        if isinstance(agent_user, OAuthBuyer):
+            version = hosted_terms()
+            if not version or link_rail != "a2a":
+                return _dark()
+            consent = {"consent_version": version, "consent_required": True, "consent_mode": "hosted"}
         # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
         # (the run-condition reader requires it), before resolving any catalog identity.
         route_facts = dict(
@@ -573,7 +580,7 @@ async def prepare_purchase_link(
         if live is not None:
             if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
                 raise reap_svc.PurchaseRefused("amount_over_limit")
-            return JSONResponse(content={"execution_rail": choice.rail, "selection": {
+            return JSONResponse(content={**consent, "execution_rail": choice.rail, "selection": {
                 "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
                 "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
                 "quantity": live.quantity, "unit_price_minor": live.unit_minor, "currency": currency,
@@ -605,7 +612,7 @@ async def prepare_purchase_link(
         # Server-side routing hint for the adapter. Carry that explicit preference on
         # create so a disabled pilot cannot silently fall back to a different provider.
         return JSONResponse(
-            content={"selection": selection, "execution_rail": choice.rail},
+            content={**consent, "selection": selection, "execution_rail": choice.rail},
             headers={"Cache-Control": "no-store"},
         )
     except reap_svc.PurchaseRefused as exc:
@@ -628,7 +635,7 @@ _GATEWAY_ROUTE = "purchases.create"
 async def create_purchase(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     """Open a purchase on the rail the router picks. MAKES NO RAIL CALL.
 
@@ -663,6 +670,11 @@ async def create_purchase(
         preference = payload.get("payment_preference")
         link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
         preferred = req.payment_preference.rail if req.payment_preference else None
+        hosted = isinstance(agent_user, OAuthBuyer)
+        if hosted and not (link_policy and preferred == "a2a" and req.product_url
+                           and req.item_source == "cart_link" and not req.magento_checkout
+                           and req.buyer.shipping_address and req.buyer.email):
+            return _dark()
         capture = shipping_capture.capture_enabled()
         capture_replay_only = not capture and (req.buyer.email is None or req.buyer.shipping_address is None)
         if capture_replay_only:
@@ -734,6 +746,11 @@ async def create_purchase(
             logger.warning("agent_purchases: replay names a rail this door does not open agent=%s", agent_id)
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
 
+        if hosted:
+            # Check only new attempts. Rotating the offered terms must never strand a replay.
+            if consent_version != hosted_terms() or req.buyer.consent_version != consent_version:
+                raise reap_svc.PurchaseRefused("consent_required")
+            request.state.hosted_terms = consent_version
         if req.expected_unit_price_minor is None:
             # A new attempt binds the money the buyer was shown (the Reap route's rule). Refused BEFORE
             # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
@@ -1156,8 +1173,14 @@ async def _commit_a2a_selection(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,
                 product_name=facts.get("product_name"), variant_title=facts.get("variant_title"),
-                consent_version=consent_version, buyer_email=stored_email, shipping_address=stored_address,
+                consent_version=None if getattr(request.state, "hosted_terms", None) else consent_version,
+                buyer_email=stored_email, shipping_address=stored_address,
             )
+            if getattr(request.state, "hosted_terms", None):
+                # Same transaction as creation. Missing migration rolls back the entire attempt.
+                await database.execute(
+                    "UPDATE a2a_rail_purchases SET hosted_terms_version = :v WHERE id = :id",
+                    {"v": request.state.hosted_terms, "id": row["id"]})
             if live is not None:
                 await live_link.save(row["id"], live, click_id)
             winner = await reap_routes._claim_idempotency_key(

@@ -2470,3 +2470,51 @@ def test_the_link_rail_is_a2a_everywhere_but_the_simulated_sandbox(monkeypatch):
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")
     monkeypatch.setattr(unified_routes, "is_sandbox", lambda: False)
     assert unified_routes._link_rail() == "a2a"
+
+
+async def test_oauth_hosted_link_does_not_record_acceptance_and_replays(client, stubs, monkeypatch):
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+    monkeypatch.setenv("MCP_PURCHASE_OAUTH_ENABLED", "1")
+    await a2a_ledger.ensure_a2a_rail_schema()
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "current-v1")
+    request = _policy_body()
+    stale = await client.post(BASE, request)
+    assert stale.status_code == 400 and not stubs.clicks
+    request["buyer"]["consent_version"] = "current-v1"
+    assert (await client.post(BASE, body())).status_code == 404
+    opened = await client.post(BASE, request)
+    assert opened.status_code == 202, opened.text
+    pid = opened.json()["purchase_id"]
+    row = await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id = :id", {"id": pid})
+    assert row["consented_at"] is None and row["consent_version"] is None
+    assert row["hosted_terms_version"] == "current-v1"
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
+    assert (await client.post(BASE, request)).json()["purchase_id"] == pid
+    assert (await client.post(BASE, dict(request, quantity=2))).status_code == 409
+    assert len(stubs.clicks) == 1
+
+
+async def test_hosted_prepare_returns_only_offered_version(client, stubs, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    _link_policy_stubs(monkeypatch)
+    monkeypatch.setitem(app.dependency_overrides, unified_routes.purchase_buyer,
+                        lambda: unified_routes.OAuthBuyer(agent_user_ref=USER_REF))
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: "terms-v3")
+    live = SimpleNamespace(unit_minor=2820, quantity=1, product_key="pk_1", variant_id=VARIANT,
+                           variant_key="sku", product_name="Lip Gloss", variant_title="01 Rose")
+    monkeypatch.setattr(unified_routes, "_unseen_link", AsyncMock(return_value=live))
+    payload = {k: v for k, v in _policy_body().items()
+               if k in {"merchant_domain", "product_url", "quantity", "variant_id", "item_source"}}
+    payload["market_country"] = "US"
+    preview = await client.post(BASE + "/prepare", payload)
+    assert preview.status_code == 200, preview.text
+    result = preview.json()
+    assert result["consent_version"] == "terms-v3" and result["consent_required"] is True
+    assert result["consent_mode"] == "hosted" and result["selection"]["unit_price_minor"] == 2820
+    monkeypatch.setattr(unified_routes, "hosted_terms", lambda: None)
+    assert (await client.post(BASE + "/prepare", payload)).status_code == 404
+    await _nothing_written()

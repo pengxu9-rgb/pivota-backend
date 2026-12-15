@@ -1,0 +1,2 @@
+-- Offered version only. The buyer's acceptance lives in agent_purchase_consents.
+ALTER TABLE a2a_rail_purchases ADD COLUMN IF NOT EXISTS hosted_terms_version VARCHAR(32);

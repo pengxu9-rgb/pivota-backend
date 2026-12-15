@@ -3475,6 +3475,11 @@ async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optiona
     """Take one step on a purchase this worker has claimed. Returns the outcome name. `vic` is the VIC
     order client; the VIC order step runs only with it AND its dial on."""
     s = _Step(client, row, worker, vic)
+    # Keep reconciliation of in-flight writes possible. Never initiate a new step
+    # under a disabled consent gate on a purchase without upstream acceptance.
+    if row.get("hosted_terms_version") and not row.get("pending_write") and not purchase_consent.gate_on():
+        await ledger.release_claim(s.id, worker, next_poll_at=_later(POLL_PARKED))
+        return "hosted_consent_unavailable"
     if "money_result_seen" in str(row.get("last_error_code") or ""):
         # An answer said money moved where none should have. Parked for a human, for good: nothing is
         # read, reconciled, resent or cleared here, whatever is pending.

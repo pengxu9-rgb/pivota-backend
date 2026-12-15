@@ -370,6 +370,11 @@ async def register(request: Request):
         return JSONResponse({"error": "invalid_client_metadata", "error_description": str(e)}, status_code=400)
 
 
+def _purchase_login_required(client_id: str) -> bool:
+    return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1"
+            and bool(client_id) and client_id == os.getenv("MCP_PURCHASE_CLIENT_ID"))
+
+
 @router.get("/oauth/authorize")
 async def authorize(request: Request):
     if not _enabled():
@@ -381,7 +386,7 @@ async def authorize(request: Request):
         return _err(e)
 
     subject = await resolve_buyer_subject(request)
-    if not subject and not core.guest_subjects_enabled():
+    if not subject and (_purchase_login_required(validated["client_id"]) or not core.guest_subjects_enabled()):
         return _login_redirect(request)
 
     # Either a logged-in buyer, or (guest mode) an anonymous visitor who will be assigned a
@@ -429,6 +434,9 @@ async def authorize_decision(
     # is minted ONLY on an explicit approve — a deny never creates one.
     subject = await resolve_buyer_subject(request)
     if not subject:
+        if _purchase_login_required(validated["client_id"]):
+            # The signed POST cannot be resumed by a redirect to a GET.
+            return JSONResponse({"error": "login_required"}, status_code=401)
         if not core.guest_subjects_enabled():
             return _login_redirect(request)
         subject = _read_guest_cookie(request) or core.new_guest_subject()
