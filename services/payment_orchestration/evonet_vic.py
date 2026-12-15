@@ -133,8 +133,12 @@ def _decision(route: Route, observed: wire.Observation, receipt: Receipt | None)
 class EvonetVIC:
     """Per-session adapter. Use only via Lifecycle, with a test authority."""
 
-    def __init__(self, *, cookie: str, authority: Authority,
+    def __init__(self, *, cookie: str | None, authority: Authority,
                  transport: httpx.MockTransport | SandboxTransport | tokens.TokenClient):
+        if cookie is None and (type(transport) is not tokens.TokenClient
+                               or getattr(authority, "read_only", None) is not True):
+            # No buyer: only the hosted recovery reader (vic_hosted.service_provider) may exist without one.
+            raise ValueError("VIC buyer session required")
         if type(transport) in (SandboxTransport, tokens.TokenClient):
             if not _has_broker(authority):
                 raise ValueError("VIC journal required")
@@ -165,6 +169,7 @@ class EvonetVIC:
         hosted = type(transport) is tokens.TokenClient
         journaled = sandbox or hosted
         if (not _enabled(action, hosted=hosted) or (not read and action != req.operation)
+                or (not read and self._cookie is None)
                 or (not journaled and type(transport) is not httpx.MockTransport)
                 or (sandbox and not transport.permitted(action))
                 or (journaled and not _has_broker(self._authority))):

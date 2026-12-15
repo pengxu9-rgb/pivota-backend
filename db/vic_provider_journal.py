@@ -115,7 +115,7 @@ _UNRESOLVED = """
 """
 _PURGE = """
     UPDATE vic_provider_journal SET challenge_cipher = NULL, challenge_expires_at = NULL, updated_at = :now
-     WHERE challenge_cipher IS NOT NULL AND challenge_expires_at <= :now
+     WHERE challenge_cipher IS NOT NULL AND challenge_expires_at <= :now RETURNING operation_id
 """
 
 
@@ -206,5 +206,12 @@ async def challenge_link(operation_id: str, challenge_alias: str) -> str | None:
 
 
 async def purge_expired_challenges() -> int:
-    return await database.execute(_PURGE, dict(now=_now())) or 0
+    # Counted by RETURNING: `execute` answers the last row id, not a row count (0 on PostgreSQL).
+    return len(await database.fetch_all(_PURGE, dict(now=_now())))
+
+
+async def count_unresolved() -> int:
+    """Rows the broker could not tie to one provider token: each needs an operator."""
+    return int(await database.fetch_val("SELECT count(*) FROM vic_provider_journal WHERE state = 'unresolved'")
+               or 0)
 
