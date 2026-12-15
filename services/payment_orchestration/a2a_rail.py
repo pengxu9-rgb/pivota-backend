@@ -110,12 +110,16 @@ ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
     "c91cff4b3b7cf1ed9344a5334df60dc9751db61743bd7a41d082c35345097d7b",
     SANDBOX_HOST_SHA256,
 })
-#: The currency measured on the rail: USD. The rail's `token-setup` takes `amount_cents` and no currency,
-#: so the amount is minor units of whatever currency the rail assumes. The create route, the router and the
-#: worker's token and ceiling steps take the currencies of the markets switched on instead
-#: (a2a_markets.enabled_currencies: this set by default); each market is switched on only after a sandbox
-#: token in its currency echoes the cap. This set stays the VIC order step's (vic_order.ORDER_CURRENCIES).
+#: The currency measured on the rail: USD. Without a currency field, `token-setup` reads `amount_cents` as USD
+#: cents. The create route, the router and the worker's token and ceiling steps take the currencies of the markets
+#: switched on instead (a2a_markets.enabled_currencies: this set by default). This set stays the VIC order step's
+#: (vic_order.ORDER_CURRENCIES).
 TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
+#: The currencies the rail's `token-setup` was measured to honour as a `currency` field, on the rail's sandbox:
+#: with `"currency": "CAD"` the approval page showed the amount in CAD, `amount_cents` read as CAD cents; without
+#: the field the same request was not in CAD (measured 2026-12-15). The worker sends the field for these, and
+#: mints nothing for another non-USD currency until it is measured the same way. USD sends no field (as before).
+TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
 TOKEN_PATH = "/orch-public/auth/token"
