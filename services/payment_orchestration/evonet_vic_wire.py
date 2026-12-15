@@ -46,13 +46,16 @@ def _token(value: object) -> bool:
 
 def _scope(req: Request, member_id: str | None, method_id: str | None, provider_id: str | None,
            root_id: str | None) -> None:
-    if (type(req) is not Request or not all(_identifier(v) for v in (member_id, method_id, provider_id))
+    # provider_id None = the developer's default store: the create body then omits it (measured 12-16 on the
+    # testing host: a create without it answers provider_id null). A named one must be configured for us.
+    if (type(req) is not Request or not all(_identifier(v) for v in (member_id, method_id))
+            or not (provider_id is None or _identifier(provider_id))
             or (req.operation == "create" and root_id is not None)
             or (req.operation != "create" and not _token(root_id))):
         raise ValueError(_INVALID)
 
 
-def build(req: Request, *, now: int, member_id: str, method_id: str, provider_id: str,
+def build(req: Request, *, now: int, member_id: str, method_id: str, provider_id: str | None,
           root_id: str | None, lookup_id: str | None = None) -> Wire:
     """Use trusted member, selected method and merchant routing from the adapter.
 
@@ -78,8 +81,9 @@ def build(req: Request, *, now: int, member_id: str, method_id: str, provider_id
         return Wire("POST", f"{_PATH}/{root_id}/visa/draw", headers, {**order, **visa})
     # The CLI has no caller-selected expiry. A separate verifier must enforce
     # the local deadline and verify the actual provider terms before use.
+    routing = {} if provider_id is None else {"provider_id": provider_id}
     return Wire("POST", f"{_PATH}/create", headers, {
-        **order, "type": "network_token", "payment_method_id": method_id, "provider_id": provider_id,
+        **order, "type": "network_token", "payment_method_id": method_id, **routing,
         "visa": {**visa, "merchant_order_id": req.purchase_id,
                  "usage": "reusable", "max_amount_cents": req.limit_minor},
     })
@@ -117,6 +121,13 @@ def _consistent(data: dict, expected: dict) -> bool:
     return all(type(data[k]) is type(expected[k]) and data[k] == expected[k] for k in data.keys() & expected.keys())
 
 
+_CREDENTIAL_FIELDS = ("value", "cvv", "cryptogram", "token_cryptogram", "number", "pan")
+
+
+def _emptied(nested: object) -> bool:
+    return type(nested) is dict and all(nested.get(k) in (None, "") for k in _CREDENTIAL_FIELDS)
+
+
 def _observation(envelope: object, expected: dict) -> Observation:
     if (type(envelope) is not dict or envelope.get("code") != "0000"
             or envelope.keys() - {"code", "message", "data"}):
@@ -132,7 +143,10 @@ def _observation(envelope: object, expected: dict) -> Observation:
     for field, value in (("type", "network_token"), ("payment_brand", "visa")):
         if (status != "REVOKED" or field in data) and data.get(field) != value:
             raise ValueError(_INVALID)
-    if "network_token" in data and status != "ACTIVE":
+    # A revoked token still carries its network_token object with the token number, security code and
+    # cryptogram emptied; brand, data type and the token's expiry date stay (measured 12-16 on the testing
+    # host, by GET and by list, root and drawn child alike). Only an ACTIVE token may hold a credential.
+    if "network_token" in data and status != "ACTIVE" and not _emptied(data["network_token"]):
         raise ValueError(_INVALID)
     for key in ("visa", "network_token"):
         if key not in data:
@@ -158,14 +172,17 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
     expected = {"dynamic_data_type": "DAVV", "usage": "reusable"}
     if request is not None:
         _scope(request, member_id, method_id, provider_id, root_id)
-        expected.update(
-            member_id=member_id, payment_method_id=method_id, provider_id=provider_id,
-            currency=request.currency, external_transaction_id=request.purchase_id,
-            merchant_order_id=request.purchase_id, idempotency_key=request.operation_id,
-            parent_payment_token_id=root_id if request.operation == "draw" else None,
-            order_amount_cents=request.amount_minor, amount_cents=request.amount_minor,
-            max_amount_cents=request.limit_minor,
-        )
+        expected.update(member_id=member_id, payment_method_id=method_id, provider_id=provider_id,
+                        currency=request.currency, idempotency_key=request.operation_id)
+        if request.operation != "revoke":
+            # A revoke answers with the ROOT's record, whose order fields are the create's (measured 12-16):
+            # they describe another operation, so they are not echoes of this one.
+            expected.update(
+                external_transaction_id=request.purchase_id, merchant_order_id=request.purchase_id,
+                parent_payment_token_id=root_id if request.operation == "draw" else None,
+                order_amount_cents=request.amount_minor, amount_cents=request.amount_minor,
+                max_amount_cents=request.limit_minor,
+            )
     elif any(v is not None for v in (member_id, method_id, provider_id, root_id)):
         raise ValueError(_INVALID)
     try:

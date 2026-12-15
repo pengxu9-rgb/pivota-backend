@@ -71,9 +71,15 @@ def test_reject_root_child_confusion_and_path_injection(req, root, lookup):
 
 @pytest.mark.parametrize("field", ["member_id", "method_id", "provider_id"])
 def test_reject_missing_or_malformed_identity_or_routing(field):
-    for bad in (None, True, "", "/path", "a&b", "m\n", "x" * 129):
+    for bad in ((None,) if field != "provider_id" else ()) + (True, "", "/path", "a&b", "m\n", "x" * 129):
         with pytest.raises(ValueError):
             build(CREATE, root_id=None, **{**SCOPE, field: bad})
+
+
+def test_no_provider_id_means_the_default_store_and_the_body_omits_it():
+    # Measured 12-16: a create without provider_id settles on the developer's default store (provider_id null).
+    body = build(CREATE, root_id=None, **{**SCOPE, "provider_id": None}).body
+    assert "provider_id" not in body and body["payment_method_id"] == "pm_selected"
 
 
 def _reply(**patch):
@@ -121,7 +127,9 @@ def test_reject_conflicting_echoes_even_when_token_and_status_match(patch):
 
 @pytest.mark.parametrize("patch", [
     {"status": "FAILED"}, {"status": "PAID"}, {"status": "active"}, {"status": True},
-    {"status": "PENDING"}, {"status": "REVOKED", "network_token": {}}, {"payment_url": LINK},
+    {"status": "PENDING"}, {"status": "REVOKED", "network_token": {"value": "private"}},
+    {"status": "REVOKED", "network_token": {"cvv": "123"}}, {"status": "REVOKED", "network_token": {"cryptogram": "x"}},
+    {"status": "REVOKED", "network_token": None}, {"status": "REVOKED", "network_token": "x"}, {"payment_url": LINK},
     {"id": None}, {"id": "ptk_"}, {"id": "ptk_1234567890123"}, {"id": "ptk_x/../y"},
     {"type": "vcn"}, {"payment_brand": "mastercard"}, {"network_token": {"brand": "other"}},
     {"network_token": {"status": "FAILED"}}, {"visa": {"status": "PENDING"}},
@@ -160,3 +168,59 @@ def test_malformed_or_ambiguous_envelopes_never_leak_parser_details(code, raw):
         parse(code, raw)
     assert str(error.value) == "invalid VIC token message"
     assert error.value.__context__ is None
+
+
+# --- Replies as the testing host sent them (12-16 write test; field names and statuses measured, values fake) --------
+
+MEASURED_ROOT = dict(
+    id=ROOT, type="network_token", payment_method_id="pm_selected", external_transaction_id=CREATE.purchase_id,
+    provider_id=None, status="ACTIVE", developer_id="dev_fixture", member_id="pvm_member",
+    created_at="2026-12-15T03:16:04+00:00", markup_fee_cents=0, markup_rate=0, preauth_total_cents=1500,
+    revoked_at="", revoked_reason=None, last_synced_at="2026-12-15T03:17:00+00:00", sync_lag_seconds=0,
+    network_token={"brand": "Visa", "eci": None, "cryptogram": "", "expiry_date": "12/30", "value": "TOKEN-FIXTURE",
+                   "dynamic_data_type": "DAVV", "cvv": "CVV-FIXTURE"},
+    payment_brand="visa", instruction_id="instr_fixture", transaction_reference_id="ref_fixture", usage="reusable",
+)
+EMPTIED = {"brand": "Visa", "eci": None, "cryptogram": "", "expiry_date": "12/30", "value": "", "dynamic_data_type": "DAVV",
+           "cvv": ""}  # measured: a revoked token keeps its expiry date; the number, code and cryptogram are emptied
+NO_STORE = dict(member_id="pvm_member", method_id="pm_selected", provider_id=None)
+
+
+def _env(data):
+    return json.dumps({"code": "0000", "message": "fixture", "data": data}).encode()
+
+
+def test_measured_create_challenge_parses():
+    raw = _env({"id": ROOT, "type": "network_token", "status": "PENDING", "payment_brand": "visa",
+                "payment_method_id": "pm_selected", "amount_cents": 1500, "currency": "USD", "usage": "reusable",
+                "payment_url": LINK, "payment_url_expires_in": 900})
+    assert parse(200, raw, request=CREATE, root_id=None, **NO_STORE) == Observation(ROOT, "PENDING", LINK)
+
+
+def test_measured_active_root_read_parses_and_drops_the_credential():
+    observed = parse(200, _env(MEASURED_ROOT), request=CREATE, root_id=None, **NO_STORE)
+    assert observed == Observation(ROOT, "ACTIVE")
+    assert "TOKEN-FIXTURE" not in repr(observed) and "CVV-FIXTURE" not in repr(observed)
+
+
+def test_measured_drawn_child_parses():
+    child = {**MEASURED_ROOT, "id": CHILD, "external_transaction_id": DRAW.purchase_id}
+    assert parse(200, _env(child), request=DRAW, root_id=ROOT, **NO_STORE) == Observation(CHILD, "ACTIVE")
+
+
+def test_measured_revoke_reply_parses_although_it_names_the_create_order():
+    # The revoke answers with the root's record: its order fields are the create's, its credential emptied.
+    revoked = {**MEASURED_ROOT, "status": "REVOKED", "revoked_at": "2026-12-15T03:29:33+00:00",
+               "revoked_reason": "fixture", "network_token": EMPTIED}
+    assert parse(200, _env(revoked), request=REVOKE, root_id=ROOT, **NO_STORE) == Observation(ROOT, "REVOKED")
+    for leak in ({"value": "TOKEN-FIXTURE"}, {"cvv": "1"}, {"cryptogram": "x"}, {"number": "x"}, {"pan": "x"}):
+        with pytest.raises(ValueError):
+            parse(200, _env({**revoked, "network_token": {**EMPTIED, **leak}}), request=REVOKE, root_id=ROOT,
+                  **NO_STORE)
+
+
+def test_a_revoke_reply_still_checks_member_method_and_store():
+    revoked = {**MEASURED_ROOT, "status": "REVOKED", "network_token": EMPTIED}
+    for patch in ({"member_id": "other"}, {"payment_method_id": "pm_other"}, {"provider_id": "store_1"}):
+        with pytest.raises(ValueError):
+            parse(200, _env({**revoked, **patch}), request=REVOKE, root_id=ROOT, **NO_STORE)
