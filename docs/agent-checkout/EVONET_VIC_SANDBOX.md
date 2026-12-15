@@ -1,6 +1,6 @@
 # Local Evonet VIC connection check
 
-Pivota has approval to test reusable Visa in sandbox. The exact credential, member and provider mapping still need verification. Keep the service off. Do not apply 321 or 322, register another agent, change hosted variables or connect merchant checkout as part of this work.
+Pivota has approval to test reusable Visa in sandbox. A direct test confirmed token API access for a designated staging identity on the default store. Verify the wallet member and explicit provider mapping independently before using the adapter. Keep the service off. Do not apply 321 or 322, register another agent, change hosted variables or connect merchant checkout as part of this work.
 
 ## Read-only check
 
@@ -28,4 +28,8 @@ The transport has no application factory or inbound route. An explicit local tes
 
 See [the VIC contract](EVONET_VIC_CONTRACT.md) for the broker obligations. The sandbox additionally requires a durable, one-to-one journal. It must record a mapping independently from proof verification. Unknown or inconsistent results retain the hold. A lookup may only read the original token. Never repeat a write to discover an ID. The HTTP response is insufficient evidence of a passkey, an authorized draw, grant-wide revocation, a charge or an order. No live broker, vault, redirect or payment is implemented here.
 
-Run `pytest -q tests/test_evonet_vic_sandbox.py` and `pytest -q tests/test_evonet_vic_sandbox_postgres.py` with disposable databases. Tests replace the socket transport with an in-memory peer before configuring synthetic settings. No provider access is needed.
+## Pending authorization reads
+
+The testing host can return PENDING without a challenge link when reading an existing authorization. Require a valid hosted link on the original create response. Only a status GET for the exact journaled create token may omit the field. Preserve the existing hold and challenge, including an unknown outcome after a lost reply. Never post again to obtain a new link. A pending read cannot issue a credential, extend the deadline or prove a passkey.
+
+Run `pytest -q tests/test_evonet_vic_sandbox.py tests/test_evonet_vic_sandbox_pending.py` and `pytest -q tests/test_evonet_vic_sandbox_postgres.py` with disposable databases. Tests replace the socket transport with an in-memory peer before configuring synthetic settings. No provider access is needed.

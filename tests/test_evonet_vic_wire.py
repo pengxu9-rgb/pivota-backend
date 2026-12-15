@@ -13,6 +13,7 @@ CHILD = "ptk_child"
 LINK = "https://verify.example.test/challenge?ticket=private"
 SCOPE = dict(now=100, member_id="pvm_member", method_id="pm_selected", provider_id="store_1")
 ACTIVE = dict(id=ROOT, status="ACTIVE", type="network_token", payment_brand="visa")
+ROUTE = {key: value for key, value in SCOPE.items() if key != "now"}
 
 
 def test_create_uses_exact_cents_scope_order_and_explicit_limit():
@@ -90,6 +91,29 @@ def test_only_minimal_observation_leaves_parser():
     assert asdict(active) == {"token_id": CHILD, "status": "ACTIVE", "payment_url": None}
     assert parse(200, b'{"code":"0000","data":{"id":"ptk_root","status":"REVOKED"}}') == (
         Observation(ROOT, "REVOKED"))
+
+
+def test_pending_without_link_is_only_a_status_read_for_the_same_create():
+    raw = _reply(status="PENDING")
+    assert parse(200, raw, request=CREATE, lookup_id=ROOT, **ROUTE) == Observation(ROOT, "PENDING")
+    for args in (dict(request=CREATE, **ROUTE), dict(lookup_id=ROOT),
+                 dict(request=CREATE, lookup_id=CHILD, **ROUTE),
+                 dict(request=DRAW, root_id=CHILD, lookup_id=ROOT, **ROUTE),
+                 dict(request=REVOKE, root_id=ROOT, lookup_id=ROOT, **ROUTE)):
+        with pytest.raises(ValueError):
+            parse(200, raw, **args)
+
+
+@pytest.mark.parametrize("patch", [
+    {"payment_url": None}, {"payment_url": ""}, {"payment_url": "http://example.test/"},
+    {"payment_url": True}, {"member_id": "other"}, {"visa": {"status": "ACTIVE"}},
+    {"network_token": {}}, {"order_amount_cents": 999}, {"payment_brand": "mastercard"},
+    {"id": CHILD, "payment_url": LINK}, {"id": CHILD, "status": "ACTIVE"},
+])
+def test_pending_read_does_not_accept_invalid_url_or_conflicting_echoes(patch):
+    raw = _reply(**{"status": "PENDING", **patch})
+    with pytest.raises(ValueError):
+        parse(200, raw, request=CREATE, lookup_id=ROOT, **ROUTE)
 
 
 def test_scope_checked_against_provider_echoes_including_optional_visa_object():

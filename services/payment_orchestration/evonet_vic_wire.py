@@ -45,10 +45,14 @@ def _token(value: object) -> bool:
 
 
 def _scope(req: Request, member_id: str | None, method_id: str | None, provider_id: str | None,
-           root_id: str | None) -> None:
+           root_id: str | None, lookup_id: str | None) -> None:
     if (type(req) is not Request or not all(_identifier(v) for v in (member_id, method_id, provider_id))
             or (req.operation == "create" and root_id is not None)
             or (req.operation != "create" and not _token(root_id))):
+        raise ValueError(_INVALID)
+    if lookup_id is not None and (not _token(lookup_id)
+                                  or (req.operation == "draw" and lookup_id == root_id)
+                                  or (req.operation == "revoke" and lookup_id != root_id)):
         raise ValueError(_INVALID)
 
 
@@ -60,11 +64,8 @@ def build(req: Request, *, now: int, member_id: str, method_id: str, provider_id
     historical API has no documented lookup by our operation key.
     """
     validate_request(req, now=now, reconciliation=lookup_id is not None)
-    _scope(req, member_id, method_id, provider_id, root_id)
+    _scope(req, member_id, method_id, provider_id, root_id, lookup_id)
     if lookup_id is not None:
-        if (not _token(lookup_id) or (req.operation == "draw" and lookup_id == root_id)
-                or (req.operation == "revoke" and lookup_id != root_id)):
-            raise ValueError(_INVALID)
         return Wire("GET", f"{_PATH}/{lookup_id}", {}, None)
 
     headers = {"Idempotency-Key": req.operation_id}
@@ -117,7 +118,7 @@ def _consistent(data: dict, expected: dict) -> bool:
     return all(type(data[k]) is type(expected[k]) and data[k] == expected[k] for k in data.keys() & expected.keys())
 
 
-def _observation(envelope: object, expected: dict) -> Observation:
+def _observation(envelope: object, expected: dict, *, create_read: bool) -> Observation:
     if (type(envelope) is not dict or envelope.get("code") != "0000"
             or envelope.keys() - {"code", "message", "data"}):
         raise ValueError(_INVALID)
@@ -143,7 +144,9 @@ def _observation(envelope: object, expected: dict) -> Observation:
             raise ValueError(_INVALID)
     url = data.get("payment_url")
     if status == "PENDING":
-        if not _challenge(url):
+        # The original POST supplies the challenge. A GET for that same
+        # authorization can omit it while the passkey check is pending.
+        if (not create_read or "payment_url" in data) and not _challenge(url):
             raise ValueError(_INVALID)
     elif url is not None:
         raise ValueError(_INVALID)
@@ -151,13 +154,14 @@ def _observation(envelope: object, expected: dict) -> Observation:
 
 
 def parse(status_code: int, raw: bytes, *, request: Request | None = None, member_id: str | None = None,
-          method_id: str | None = None, provider_id: str | None = None, root_id: str | None = None) -> Observation:
-    """Project a bounded success envelope. Treat every error as inconclusive."""
+          method_id: str | None = None, provider_id: str | None = None, root_id: str | None = None,
+          lookup_id: str | None = None) -> Observation:
+    """Project a bounded success envelope. For GET, require the journaled ID to match."""
     if type(status_code) is not int or not 200 <= status_code < 300 or type(raw) is not bytes or len(raw) > 65_536:
         raise ValueError(_INVALID)
     expected = {"dynamic_data_type": "DAVV", "usage": "reusable"}
     if request is not None:
-        _scope(request, member_id, method_id, provider_id, root_id)
+        _scope(request, member_id, method_id, provider_id, root_id, lookup_id)
         expected.update(
             member_id=member_id, payment_method_id=method_id, provider_id=provider_id,
             currency=request.currency, external_transaction_id=request.purchase_id,
@@ -166,11 +170,16 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
             order_amount_cents=request.amount_minor, amount_cents=request.amount_minor,
             max_amount_cents=request.limit_minor,
         )
-    elif any(v is not None for v in (member_id, method_id, provider_id, root_id)):
+    elif any(v is not None for v in (member_id, method_id, provider_id, root_id, lookup_id)):
         raise ValueError(_INVALID)
     try:
-        return _observation(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
-                                       parse_constant=_reject_number, parse_float=_reject_number), expected)
+        envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
+                              parse_constant=_reject_number, parse_float=_reject_number)
+        create_read = request is not None and request.operation == "create" and lookup_id is not None
+        observed = _observation(envelope, expected, create_read=create_read)
+        if lookup_id is not None and observed.token_id != lookup_id:
+            raise ValueError(_INVALID)
+        return observed
     except (ValueError, RecursionError):
         # Discard decoder exceptions, which can contain the entire response.
         pass
