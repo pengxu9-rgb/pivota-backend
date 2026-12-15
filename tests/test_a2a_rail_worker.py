@@ -1956,3 +1956,71 @@ def test_a_random_id_never_says_a_number():
     for n in ("4399", "4444", "1881", "731", "422", "4250", "4650", "78799", "5732", "10115", "737"):
         assert not says_number(text, n), n
     assert "731" in text  # and the text is not empty of digits
+
+
+# ---- the token step names the amount's currency outside USD (measured on the sandbox 2026-12-15 for CAD) ----------
+
+
+_MARKET_ADDRESS = {"USD": ADDRESS, "CAD": {**ADDRESS, "city": "Placeholder City", "country": "CA"},
+                   "SGD": {**ADDRESS, "city": "Placeholder City", "country": "SG"}}
+
+
+async def _locked_in(currency, monkeypatch, markets="US,CA,SG"):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", markets)
+    pid = await _locked()
+    # A purchase in that market's currency, shipped inside that market.
+    await database.execute("UPDATE a2a_rail_purchases SET currency = :c, shipping_address = CAST(:a AS JSON) "
+                           "WHERE id = :i", {"c": currency, "a": json.dumps(_MARKET_ADDRESS[currency]), "i": pid})
+    return pid
+
+
+async def test_a_cad_token_request_and_the_pickers_select_both_name_cad(monkeypatch):
+    pid = await _locked_in("CAD", monkeypatch)
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        "payment.token-setup#submit", _methods(VISA)).on("payment.method-list#select-method", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit", "payment.method-list#select-method"]
+    _, setup, _ = rail.sent[1]
+    _, select, _ = rail.sent[2]
+    assert setup == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
+                     "currency": "CAD"}
+    assert select == {"id": "pm_visa", "payment_brand": "visa", "currency": "CAD"}
+
+
+async def test_a_cad_token_request_answered_with_its_page_sends_no_select(monkeypatch):
+    pid = await _locked_in("CAD", monkeypatch)
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
+    assert rail.sent[1][1]["currency"] == "CAD"
+
+
+async def test_a_usd_token_request_is_byte_for_byte_what_it_was(monkeypatch):
+    pid = await _locked_in("USD", monkeypatch)
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on(
+        "payment.token-setup#submit", _methods(VISA)).on("payment.method-list#select-method", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa"}
+    assert rail.sent[2][1] == {"id": "pm_visa", "payment_brand": "visa"}
+
+
+async def test_a_market_that_is_on_but_whose_currency_field_is_unmeasured_mints_nothing(monkeypatch):
+    pid = await _locked_in("SGD", monkeypatch)  # SG switched on; SGD was never measured with the field
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    assert await _step(rail, pid) == "failed"
+    assert rail.actions() == ["payment.method-view#submit"]  # the card read only: no token request
+    assert (await _row(pid))["last_error_code"] == "token_currency_unmeasured"
+
+
+async def test_a_cad_purchase_whose_market_is_off_is_still_refused_as_before(monkeypatch):
+    pid = await _locked_in("CAD", monkeypatch, markets="US,CA")
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")  # CA off again after the purchase locked
+    rail = Rail().on("payment.method-view#submit", _methods(VISA))
+    await _step(rail, pid)
+    assert "payment.token-setup#submit" not in rail.actions()
+
+
+def test_the_measured_currency_field_set_is_cad_only_and_never_usd():
+    assert a2a_rail.TOKEN_CURRENCY_FIELD == frozenset({"CAD"})
+    assert "USD" not in a2a_rail.TOKEN_CURRENCY_FIELD
+    assert a2a_rail.TOKEN_CURRENCIES == frozenset({"USD"})  # the VIC order set is not widened here
