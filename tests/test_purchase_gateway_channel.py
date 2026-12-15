@@ -656,14 +656,19 @@ def test_only_the_two_creates_defer_their_refusal():
     assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 5
     assert sorted(deferring) == ["_GATEWAY_CREATE_ROUTE", "_GATEWAY_ROUTE"]
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}  # the mounted handlers (the suite's stubs swap module names)
-    for name, handler in (("purchases", endpoints["/agent/v2/commerce/purchases"]),
-                          ("reap", endpoints["/agent/v2/commerce/reap/purchases"])):
-        body_src = inspect.getsource(handler)
+    # The A2A create's body is `_create_attempt` (shared with the product-selection approve, Chance fix plan step 4):
+    # the mounted handler must hand over to it, and the lookup-then-settle order is pinned there.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    create_src = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    attempt_src = inspect.getsource(unified_routes._create_attempt)
+    reap_src = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
+    # (name, where the lookup and its settle sit, the whole create: the handler's refusal branch settles too)
+    for name, body_src, whole in (("purchases", attempt_src, create_src + attempt_src), ("reap", reap_src, reap_src)):
         lookup = body_src.index("_replayed_purchase_id(")
         settle = body_src.index("gateway_channel.settle_deferred(")
         assert lookup < settle, f"{name}: the deferred refusal must be settled after the key lookup"
         # ... and before anything else the create decides.
-        assert body_src.count("gateway_channel.settle_deferred(") == 2, name
+        assert whole.count("gateway_channel.settle_deferred(") == 2, name
 
 
 # ── review round 1: a newly published key, the open points, warm = cache-only, off = untouched ──────────────
@@ -870,7 +875,9 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
     for write in ("await _buyer_id_for(", "await _record_cart_link_click(", "svc.start_purchase(",
                   "_record_purchase_parent("):
         assert point < reap.index(write), write
-    create = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    # The create's body is `_create_attempt` (Chance fix plan step 4); the handler hands it the request.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    create = inspect.getsource(unified_routes._create_attempt)
     assert "request=request" in create[create.index("_open_a2a_purchase("):]
 
 
