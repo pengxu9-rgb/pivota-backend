@@ -6,13 +6,13 @@ import httpx
 import pytest
 
 from services.payment_orchestration import evonet_vic_token_client as tc
-from services.payment_orchestration.evonet_vic_wire import Observation
+from services.payment_orchestration.evonet_vic_wire import SANDBOX_DEFAULT_STORE, Observation
 from tests.test_evonet_vic_wire import EMPTIED, LINK, MEASURED_ROOT, ROOT, CHILD
 from tests.test_vic_provider import CREATE, DRAW, REVOKE
 
 KEY = "k" * 40
 TEST_ORIGIN = "https://agent-testing.agenzo.com"
-IDS = dict(member_id="pvm_member", method_id="pm_selected", provider_id=None)
+IDS = dict(member_id="pvm_member", method_id="pm_selected", provider_id=SANDBOX_DEFAULT_STORE)
 
 
 def client(handler):
