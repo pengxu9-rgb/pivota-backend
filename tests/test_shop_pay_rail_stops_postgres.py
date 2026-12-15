@@ -5,8 +5,8 @@ What only Postgres shows: that 323 (the file, as its gated one-off applies it) a
 under an empty search_path and refuses a table of another shape with nothing changed; that one active stop is all
 the partial index admits and `stop_completes` answers None on the second; that the begin's own UPDATE refuses while a
 stop is active and raises while the table is missing; that the down file is one statement, refuses while any stop row
-exists and drops the empty table; and that a real pg_dump and pg_restore brings the table and its index back as they
-were, the one-active rule included.
+exists or outside READ COMMITTED and drops the empty table; and that a real pg_dump and pg_restore brings the
+table and its index back as they were, the one-active rule included.
 
     DATABASE_URL=postgresql://postgres@localhost:5432/shoppay_test_dialect_check \\
         python -m pytest tests/test_shop_pay_rail_stops_postgres.py
@@ -267,6 +267,19 @@ async def test_323_down_refuses_while_a_stop_row_exists_and_drops_the_empty_tabl
     code, printed = _run(_DOWN)
     assert code == 0, "the down file on an absent table changes nothing and succeeds"
 
+
+
+@pytest.mark.parametrize("level", ["repeatable read", "serializable"])
+async def test_323_down_refuses_outside_read_committed_and_keeps_the_table(db, level):
+    """Under REPEATABLE READ or SERIALIZABLE the row check would read the snapshot taken before the LOCK and could miss
+    a stop row committed just before it: the down file refuses there, even on an empty table, and drops nothing."""
+    assert _run(_UP)[0] == 0
+    code, printed = _run(_DOWN, options="-c default_transaction_isolation=" + level.replace(" ", "\\ "))
+    assert code != 0 and "323 down refused: run it in READ COMMITTED" in printed, printed
+    assert (await db.fetch_one("SELECT to_regclass('public.shop_pay_rail_stops') AS t"))["t"] is not None
+    code, printed = _run(_DOWN, options="-c search_path=")
+    assert code == 0, printed
+    assert (await db.fetch_one("SELECT to_regclass('public.shop_pay_rail_stops') AS t"))["t"] is None
 
 async def test_323_survives_a_real_pg_dump_and_pg_restore(db):
     import asyncpg

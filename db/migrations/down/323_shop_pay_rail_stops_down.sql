@@ -5,13 +5,19 @@
 -- Applied like 323, as a gated one-off under its own go, by scripts/ops/apply_parted_migration.py (dry run first):
 --     scripts/ops/run_oneoff_job.sh scripts/ops/apply_parted_migration.py db/migrations/down/323_shop_pay_rail_stops_down.sql
 --     scripts/ops/run_oneoff_job.sh scripts/ops/apply_parted_migration.py db/migrations/down/323_shop_pay_rail_stops_down.sql --apply
--- One part, one transaction: a refusal or a lock timeout rolls all of it back.
+-- One part, one transaction: a refusal or a lock timeout rolls all of it back. It runs only in READ COMMITTED (under
+-- REPEATABLE READ or SERIALIZABLE the row check reads the snapshot taken before the LOCK, and could miss a stop row
+-- committed just before it) and pins its own search_path.
 
 -- @part 1-down transaction
 DO $down$
 BEGIN
-    SET LOCAL lock_timeout = '5s';
-    IF to_regclass('public.shop_pay_rail_stops') IS NOT NULL THEN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '323 down refused: run it in READ COMMITTED';
+    END IF;
+    IF pg_catalog.to_regclass('public.shop_pay_rail_stops') IS NOT NULL THEN
         LOCK TABLE public.shop_pay_rail_stops IN ACCESS EXCLUSIVE MODE;
         IF EXISTS (SELECT 1 FROM public.shop_pay_rail_stops) THEN
             RAISE EXCEPTION '323 down refused: public.shop_pay_rail_stops holds stop rows';
