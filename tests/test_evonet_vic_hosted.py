@@ -33,6 +33,8 @@ class Evonet:
         token_id = "ptk_" + secrets.token_hex(16).replace("0", "a")
         nt = {"brand": "Visa", "dynamic_data_type": "DAVV", "expiry_date": "12/30", "value": "", "cvv": "",
               "cryptogram": ""}
+        if status == "PENDING":  # measured (be#3139): the exact empty placeholder before the passkey
+            nt = dict(brand="", eci="", cryptogram="", expiry_date="", value="", dynamic_data_type="TAVV", cvv="")
         self.tokens[token_id] = dict(id=token_id, type="network_token", status=status, payment_brand="visa",
                                      member_id=body["member_id"],
                                      payment_method_id=self.tokens[root]["payment_method_id"] if root
@@ -45,7 +47,8 @@ class Evonet:
 
     def activate(self, token_id):
         self.tokens[token_id]["status"] = "ACTIVE"
-        self.tokens[token_id]["network_token"].update(value="TOKEN-FIXTURE", cvv="CVV-FIXTURE")
+        self.tokens[token_id]["network_token"] = {"brand": "Visa", "dynamic_data_type": "DAVV", "expiry_date": "12/30",
+                                                  "value": "TOKEN-FIXTURE", "cvv": "CVV-FIXTURE", "cryptogram": ""}
 
     def _end(self, token_id):
         self.tokens[token_id]["status"] = "REVOKED"
@@ -69,7 +72,9 @@ class Evonet:
                 return httpx.Response(400, json={"code": "1400", "message": "Something new.", "data": {}})
             token_id = self._new("PENDING", body)
             link = f"https://{HOST}/passkey?ticket=" + secrets.token_hex(8)
-            return self._ok({**self.tokens[token_id], "payment_url": link, "payment_url_expires_in": 900})
+            # Measured: the create's answer carries the link and no credential object.
+            answer = {k: v for k, v in self.tokens[token_id].items() if k != "network_token"}
+            return self._ok({**answer, "payment_url": link, "payment_url_expires_in": 900})
         root = path.split("/")[1]
         if path.endswith("/visa/draw"):
             mode = self.mode.pop("draw", "ok")
@@ -100,6 +105,8 @@ async def hosted(trial, case, isolated_db, monkeypatch):  # noqa: F811
     monkeypatch.setenv(store.KEY_ENV, secrets.token_hex(32))
     monkeypatch.setenv(tokens.ENABLED_ENV, "1")
     monkeypatch.setenv(adapter.HOSTED_WRITES, "1")
+    monkeypatch.setenv(vic_broker.PROVIDER_ENV, "@default")
+    monkeypatch.setenv(vic_broker.ALLOW_DEFAULT_STORE_ENV, "1")
     monkeypatch.setenv(tokens.BASE_URL_ENV, "https://" + HOST)
     monkeypatch.setenv(tokens.API_KEY_ENV, "k" * 40)
     monkeypatch.setattr(tokens, "is_production_runtime", lambda: False)
@@ -135,7 +142,7 @@ async def test_create_passkey_draw_and_revoke_through_the_hosted_client(case, vi
     first, scope, signed, evonet = hosted
     root, issued = await _granted(case, visa, hosted)
     row = await store.row(issued.operation_id)
-    assert (row["member_id"], row["method_id"], row["provider_id"]) == (first["member_id"], "pm_1", None)
+    assert (row["member_id"], row["method_id"], row["provider_id"]) == (first["member_id"], "pm_1", "@default")
     assert row["challenge_cipher"] is None and row["passkey_seen_at"] is not None
     assert (await vic.ledger.balance(vic.ledger.Scope(*(await vic._owner(case.cookie)),
                                                       scope["authorization_id"])))["remaining_minor"] == 10400
