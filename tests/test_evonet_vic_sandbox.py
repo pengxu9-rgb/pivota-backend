@@ -92,6 +92,8 @@ async def test_probe_scoped_and_never_prints_private_values(sandbox, caplog):
     assert request.method == "GET" and not request.content
     assert str(request.url) == _ORIGIN + "/api/token/v1/payment-methods?member_id=pvm_test"
     assert request.headers["x-api-key"] == _KEY and "Authorization" not in request.headers
+    # The token host's edge refuses a request with no User-Agent (403 text/html, measured 12-16).
+    assert request.headers["user-agent"] == sb.USER_AGENT == "pivota-backend"
     assert _KEY not in caplog.text and "private" not in caplog.text and "pvm_test" not in caplog.text
 
 
@@ -198,7 +200,8 @@ async def test_account_flow_through_real_transport_with_mocked_socket(sandbox, c
     assert recovered.status == "issued" and not recovered.payment_authorized
     assert (await service.balance(**scope))["remaining_minor"] == 800
     assert [c.method for c in calls] == ["POST", "GET", "GET", "POST", "GET"]
-    assert all(c.headers["x-api-key"] == _KEY and c.url.host == "agent-testing.agenzo.com" for c in calls)
+    assert all(c.headers["x-api-key"] == _KEY and c.url.host == "agent-testing.agenzo.com"
+               and c.headers["user-agent"] == sb.USER_AGENT for c in calls)
     assert json.loads(calls[0].content)["payment_method_id"] == "pm_1"
     assert calls[3].url.path.endswith("/ptk_first/visa/draw")
     assert _KEY not in caplog.text and _FIRST.token_id not in caplog.text and _PENDING_TEST.payment_url not in caplog.text
