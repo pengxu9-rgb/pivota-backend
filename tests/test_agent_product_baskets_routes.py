@@ -1,0 +1,401 @@
+"""routes/agent_product_baskets.py (ADR-035 D7, phase B1): the partner create (replay first, the lane's gates, a
+failing store leaves at once, gateway only) and the gateway page's read/state (the selection page's key,
+agent-scoped, CAS; the agent's lines are never rewritten). The ledger is real (SQLite or the PostgreSQL gate); the
+lane's gates are stubbed where the selection route calls them."""
+
+import copy
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+import routes.agent_commerce_purchases as door
+import routes.agent_product_baskets as route
+import routes.agent_product_selections as selection_routes
+import services.reap_agentic_purchase as reap_svc
+from db import agent_product_baskets as ledger
+from routes.agent_auth import get_agent_context
+from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from tests.test_agent_product_baskets_db import isolated_db  # noqa: F401
+
+AGENT = "agent_chance_us"
+OWNER = "b" * 64
+KEY = "k" * 40
+TEE = "https://goods.example/products/pocket-tee"
+TINT = "https://shop.example/products/lip-tint"
+BALM = "https://shop.example/products/lip-balm"
+BODY = {"market_country": "US", "client_reference": "chat-42/basket-1", "gateway_user_ref": "usr_fixtureFixture01",
+        "items": [{"product_url": TEE, "merchant_domain": "goods.example", "suggested_variant_id": "101"},
+                  {"product_url": TINT, "merchant_domain": "shop.example"},
+                  {"product_url": BALM, "merchant_domain": "shop.example", "quantity": 2}]}
+PARTNER = "/agent/v2/commerce/baskets"
+INTERNAL = "/agent/internal/commerce/baskets"
+#: Saved at import: a network guard another collected file installs swaps httpx.AsyncClient during a test.
+_HTTP = httpx.AsyncClient
+
+
+@pytest.fixture
+def gates(monkeypatch):
+    """The lane open for AGENT and every store passing. Tests close one gate at a time."""
+    state = SimpleNamespace(prepare=True, refusals={}, calls=[])
+
+    async def owner_hash(agent_user, agent_id):
+        if agent_user is None:
+            raise reap_svc.PurchaseRefused("agent_user_required")
+        return OWNER if agent_user.agent_user_ref == "buyer-1" else "c" * 64
+
+    async def store_gates(context, host):
+        state.calls.append(host)
+        refusal = state.refusals.get(host)
+        if refusal == "dark":
+            return selection_routes._error(404, "not_available")
+        if refusal:
+            raise reap_svc.PurchaseRefused(refusal)
+        return None
+
+    monkeypatch.setattr(door, "_owner_hash", owner_hash)
+    monkeypatch.setattr(door, "_link_prepare_enabled", lambda agent_id: state.prepare and agent_id == AGENT)
+    monkeypatch.setattr(selection_routes, "_store_gates", store_gates)
+    monkeypatch.setattr(route, "_now", lambda: 1_000)
+    monkeypatch.setenv(route.ENABLED_ENV, "1")
+    monkeypatch.setenv(selection_routes.INTERNAL_KEY_ENV, KEY)
+    monkeypatch.delenv("AGENT_PURCHASE_GATEWAY_ONLY", raising=False)
+    return state
+
+
+def _app(agent_id=AGENT, buyer="buyer-1"):
+    app = FastAPI()
+    app.include_router(route.partner_router)
+    app.include_router(route.internal_router)
+    app.dependency_overrides[get_agent_context] = lambda: SimpleNamespace(
+        agent_id=agent_id, agent={"agent_id": agent_id}, allowed_merchants=None)
+    app.dependency_overrides[get_agent_user_context] = lambda: (
+        AgentUserContext(agent_user_ref=buyer, issuer="https://issuer.example", subject=buyer) if buyer else None)
+    return app
+
+
+async def _call(app, method, path, body=None, headers=None):
+    async with _HTTP(transport=httpx.ASGITransport(app=app), base_url="https://backend.example") as http:
+        content = body if isinstance(body, (str, bytes)) or body is None else json.dumps(body)
+        return await http.request(method, path, content=content, headers=headers or {})
+
+
+async def create(app=None, body=BODY):
+    return await _call(app or _app(), "POST", PARTNER, body)
+
+
+def page(agent=AGENT, key=KEY):
+    return {"X-Internal-Key": key, "X-Agenpas-Agent-Id": agent}
+
+
+async def state(basket_id, body, agent=AGENT):
+    return await _call(_app(), "POST", f"{INTERNAL}/{basket_id}/state", body, page(agent))
+
+
+async def test_create_groups_lines_by_store_and_a_replay_returns_the_same_basket(gates, isolated_db):
+    first = await create()
+    assert first.status_code == 201, first.text
+    view = first.json()
+    assert view["status"] == "awaiting_buyer" and view["phase"] == "choosing" and view["version"] == 1
+    assert view["expires_at"] == 1_000 + 24 * 3600
+    assert [(s["store_no"], s["merchant_domain"], s["state"]) for s in view["stores"]] == [
+        (1, "goods.example", "pending"), (2, "shop.example", "pending")]
+    assert [(line["line_no"], line["store_no"], line["quantity"]) for line in view["lines"]] == [
+        (1, 1, 1), (2, 2, 1), (3, 2, 2)]
+    assert set(view) == {"basket_id", "status", "phase", "version", "expires_at", "stores", "lines"}
+    assert first.headers["cache-control"] == "no-store"
+    assert gates.calls == ["goods.example", "shop.example"], "each store's gates once, in order"
+    gates.prepare = False  # a replay answers whatever the gates say today: it opens nothing
+    again = await create()
+    assert again.status_code == 200 and again.json() == view
+
+
+async def test_other_lines_under_the_same_reference_are_a_conflict(gates, isolated_db):
+    assert (await create()).status_code == 201
+    for items in (BODY["items"][:2], [*BODY["items"][:2], {**BODY["items"][2], "quantity": 3}]):
+        other = await create(body={**BODY, "items": items})
+        assert (other.status_code, other.json()) == (409, {"error": "idempotency_conflict"})
+
+
+async def test_the_reference_is_per_buyer_and_the_lane_per_agent(gates, isolated_db):
+    a = (await create()).json()["basket_id"]
+    b = (await create(_app(buyer="buyer-2"))).json()["basket_id"]
+    assert a != b
+    off = await create(_app(agent_id="agent_other"))
+    assert (off.status_code, off.json()) == (404, {"error": "not_available"})
+    assert (await create(_app(buyer=None))).json() == {"error": "agent_user_required"}
+
+
+async def test_a_failing_store_leaves_the_basket_at_once_and_all_failing_writes_nothing(gates, isolated_db):
+    gates.refusals = {"shop.example": "merchant_not_purchasable"}
+    view = (await create()).json()
+    assert [(s["state"], s["reason"]) for s in view["stores"]] == [
+        ("pending", None), ("skipped", "merchant_not_purchasable")]
+    gates.refusals = {"goods.example": "dark", "shop.example": "dark"}
+    none = await create(body={**BODY, "client_reference": "chat-42/basket-2"})
+    assert (none.status_code, none.json()) == (404, {"error": "not_available"})
+    gates.refusals = {"goods.example": "merchant_not_eligible", "shop.example": "dark"}
+    first = await create(body={**BODY, "client_reference": "chat-42/basket-3"})
+    assert first.json() == {"error": "merchant_not_eligible"}
+    for ref in ("chat-42/basket-2", "chat-42/basket-3"):
+        assert await ledger.read_for_owner(agent_id=AGENT, agent_user_ref_hash=OWNER, client_reference=ref) is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda b: b.update(market_country="CA"),
+    lambda b: b.update(extra=1),
+    lambda b: b.pop("gateway_user_ref"),
+    lambda b: b.update(items=[]),
+    lambda b: b.update(items=[{"product_url": TEE, "merchant_domain": "goods.example"}] * 2),
+    lambda b: b.update(items=[{"product_url": f"https://s{i}.example/products/p", "merchant_domain": f"s{i}.example"}
+                              for i in range(6)]),
+    lambda b: b.update(items=[{"product_url": f"https://goods.example/products/p{i}",
+                               "merchant_domain": "goods.example"} for i in range(21)]),
+    lambda b: b["items"][0].update(merchant_domain="shop.example"),
+    lambda b: b["items"][0].update(product_url="https://goods.example/collections/all"),
+    lambda b: b["items"][0].update(product_url="http://goods.example/products/pocket-tee"),
+    lambda b: b["items"][0].update(quantity=0),
+    lambda b: b["items"][0].update(quantity=11),
+    lambda b: b["items"][0].update(quantity="2"),
+    lambda b: b["items"][0].update(suggested_variant_id=101),
+    lambda b: b["items"][0].update(note="gift"),
+])
+async def test_create_refuses_malformed_bodies(gates, isolated_db, change):
+    body = copy.deepcopy(BODY)
+    change(body)
+    response = await create(body=body)
+    assert (response.status_code, response.json()) == (400, {"error": "invalid_request"})
+
+
+async def test_the_www_host_and_its_bare_domain_are_one_store(gates, isolated_db):
+    items = [{"product_url": "https://www.shop.example/products/lip-tint", "merchant_domain": "www.shop.example"},
+             {"product_url": BALM, "merchant_domain": "shop.example"}]
+    view = (await create(body={**BODY, "items": items})).json()
+    assert [line["store_no"] for line in view["lines"]] == [1, 1] and len(view["stores"]) == 1
+
+
+async def test_the_page_reads_its_own_view_scoped_by_agent_and_key(gates, isolated_db):
+    basket_id = (await create()).json()["basket_id"]
+    read = await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page())
+    assert read.status_code == 200
+    view = read.json()
+    assert view["gateway_user_ref"] == "usr_fixtureFixture01" and view["page"] == {} and view["approval"] is None
+    assert all(s["limit_minor"] is None for s in view["stores"])
+    assert "agent_user_ref_hash" not in view and "idempotency_key" not in json.dumps(view)
+    assert (await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page(agent="agent_other"))).status_code == 404
+    assert (await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page(key="x" * 40))).status_code == 401
+    assert (await _call(_app(), "GET", f"{INTERNAL}/bsk_nothere", headers=page())).status_code == 404
+
+
+async def test_a_draft_replaces_only_the_page_snapshot_and_a_stale_version_loses(gates, isolated_db):
+    view = (await create()).json()
+    page_data = {"picks": {"2": {"Format": "Refill only"}}, "lines": "not the agent's lines"}
+    saved = await state(view["basket_id"], {"version": 1, "action": "draft", "data": page_data})
+    assert saved.status_code == 200, saved.text
+    after = saved.json()
+    assert after["version"] == 2 and after["page"] == page_data and after["lines"] == view["lines"]
+    stale = await state(view["basket_id"], {"version": 1, "action": "draft", "data": {}})
+    assert (stale.status_code, stale.json()) == (409, {"error": "basket_stale"})
+    assert (await state(view["basket_id"], {"version": 2, "action": "draft",
+                                            "data": {"email": "x@example.com"}})).status_code == 400
+
+
+async def test_remove_store_takes_one_store_out_but_never_the_last(gates, isolated_db):
+    view = (await create()).json()
+    removed = await state(view["basket_id"], {"version": 1, "action": "remove_store", "store_no": 2})
+    assert removed.status_code == 200, removed.text
+    after = removed.json()
+    assert after["version"] == 2 and [(s["state"], s["reason"]) for s in after["stores"]] == [
+        ("pending", None), ("skipped", "buyer_removed")]
+    last = await state(view["basket_id"], {"version": 2, "action": "remove_store", "store_no": 1})
+    assert (last.status_code, last.json()) == (409, {"error": "basket_stale"})
+    again = await state(view["basket_id"], {"version": 2, "action": "remove_store", "store_no": 2})
+    assert again.status_code == 409
+
+
+async def test_cancel_closes_and_a_closed_basket_takes_nothing(gates, isolated_db):
+    view = (await create()).json()
+    closed = await state(view["basket_id"], {"version": 1, "action": "cancel"})
+    assert closed.status_code == 200 and closed.json()["status"] == "closed"
+    late = await state(view["basket_id"], {"version": 2, "action": "draft", "data": {}})
+    assert late.status_code == 409
+
+
+@pytest.mark.parametrize("body", [
+    {"version": 1, "action": "approve"},
+    {"version": "1", "action": "cancel"},
+    {"version": 1, "action": "cancel", "data": {}},
+    {"version": 1, "action": "draft"},
+    {"version": 1, "action": "draft", "data": []},
+    {"version": 1, "action": "draft", "data": {"x": "y" * (64 * 1024)}},
+    {"version": 1, "action": "remove_store"},
+    {"version": 1, "action": "remove_store", "store_no": 6},
+    {"version": 1, "action": "remove_store", "store_no": 1, "data": {}},
+])
+async def test_state_refuses_malformed_bodies(gates, isolated_db, body):
+    basket_id = (await create()).json()["basket_id"]
+    response = await state(basket_id, body)
+    assert (response.status_code, response.json()) == (400, {"error": "invalid_basket_state"})
+
+
+async def test_the_dial_off_answers_as_a_path_that_does_not_exist(gates, isolated_db, monkeypatch):
+    basket_id = (await create()).json()["basket_id"]
+    monkeypatch.delenv(route.ENABLED_ENV)
+    assert (await create()).json() == {"detail": "Not Found"}
+    assert (await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page())).json() == {"detail": "Not Found"}
+    assert route.mount(FastAPI()) is False
+    monkeypatch.setenv(route.ENABLED_ENV, "1")
+    assert route.mount(FastAPI()) is True
+
+
+def test_the_partner_create_runs_behind_the_gateway_channel():
+    from utils import purchase_gateway_channel as channel
+
+    create_route = next(r for r in route.partner_router.routes if "POST" in r.methods)
+    labels = [channel.channel_route(d.call) for d in create_route.dependant.dependencies]
+    assert "baskets.create" in labels
+
+
+# ── the approval ─────────────────────────────────────────────────────────────────────────────────────────────
+
+CHECKS = {
+    "1": {"lines": [{"line_no": 1, "variant_id": "101", "unit_minor": 1600, "quantity": 1}],
+          "limit_minor": 2240, "checked_until": 1_900},
+    "2": {"lines": [{"line_no": 2, "variant_id": "201", "unit_minor": 1400, "quantity": 1},
+                    {"line_no": 3, "variant_id": "301", "unit_minor": 500, "quantity": 2}],
+          "limit_minor": 3100, "checked_until": 1_900},
+}
+SHOWN = "e" * 64
+
+
+async def _ready(checks=CHECKS):
+    """A basket the per-store check (the next step) has made ready: its checks written straight to the ledger."""
+    view = (await create()).json()
+    basket = await ledger.read(basket_id=view["basket_id"], agent_id=AGENT)
+    data = {**basket["data"], "checks": checks}
+    return await ledger.advance(basket_id=basket["basket_id"], agent_id=AGENT, expected_version=basket["version"],
+                                to_phase="ready", now=1_000, data=data)
+
+
+async def _terms(basket_id):
+    return (await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page())).json()["terms"]
+
+
+async def approve(basket_id, body, agent=AGENT):
+    return await _call(_app(), "POST", f"{INTERNAL}/{basket_id}/approve", body, page(agent))
+
+
+def _body(basket, terms, **over):
+    return {"version": basket["version"], "limits": terms["limits"], "line_set_digest": terms["line_set_digest"],
+            "display_hash": SHOWN, "consent_version": route.CONSENT_VERSION, **over}
+
+
+async def test_the_page_reads_the_terms_only_while_ready(gates, isolated_db):
+    view = (await create()).json()
+    assert await _terms(view["basket_id"]) is None
+    basket = await _ready()
+    terms = await _terms(basket["basket_id"])
+    assert terms["limits"] == {"1": 2240, "2": 3100} and terms["total_limit_minor"] == 5340
+    assert terms["consent_version"] == "agenpaz-basket-v1" and terms["expired"] is False
+    assert len(terms["line_set_digest"]) == 64
+
+
+async def test_approve_records_the_one_approval_and_every_store_limit(gates, isolated_db):
+    basket = await _ready()
+    terms = await _terms(basket["basket_id"])
+    response = await approve(basket["basket_id"], _body(basket, terms))
+    assert response.status_code == 200, response.text
+    view = response.json()
+    assert view["status"] == "placing" and view["phase"] == "approved"
+    assert view["approval"]["total_limit_minor"] == 5340 and view["approval"]["display_hash"] == SHOWN
+    assert view["approval"]["line_set_digest"] == terms["line_set_digest"]
+    assert view["approval"]["approval_expires_at"] == 1_000 + ledger.APPROVAL_SECONDS
+    assert [(s["state"], s["limit_minor"]) for s in view["stores"]] == [("approved", 2240), ("approved", 3100)]
+    assert all(s["purchase_id"] is None for s in view["stores"]), "nothing is placed in phase B1"
+    again = await approve(basket["basket_id"], _body(basket, terms))
+    assert again.status_code == 200 and again.json() == view, "the same approval replays"
+    other = await approve(basket["basket_id"], _body(basket, terms, display_hash="f" * 64))
+    assert (other.status_code, other.json()) == (409, {"error": "basket_stale"})
+
+
+async def test_the_body_must_echo_the_recomputed_terms(gates, isolated_db):
+    basket = await _ready()
+    terms = await _terms(basket["basket_id"])
+    for over, error in (
+        ({"limits": {"1": 2240, "2": 9999}}, "basket_changed"),
+        ({"limits": {"1": 2240}}, "basket_changed"),
+        ({"line_set_digest": "0" * 64}, "basket_changed"),
+        ({"version": basket["version"] + 1}, "basket_stale"),
+    ):
+        response = await approve(basket["basket_id"], _body(basket, terms, **over))
+        assert (response.status_code, response.json()) == (409, {"error": error}), over
+    assert (await ledger.read(basket_id=basket["basket_id"], agent_id=AGENT))["approved_at"] is None
+
+
+async def test_an_expired_check_or_a_draft_blocks_the_approval(gates, isolated_db, monkeypatch):
+    basket = await _ready()
+    terms = await _terms(basket["basket_id"])
+    monkeypatch.setattr(route, "_now", lambda: 1_900)
+    late = await approve(basket["basket_id"], _body(basket, terms))
+    assert (late.status_code, late.json()) == (409, {"error": "check_expired"})
+    monkeypatch.setattr(route, "_now", lambda: 1_000)
+    drafted = await state(basket["basket_id"], {"version": basket["version"], "action": "draft", "data": {}})
+    assert drafted.json()["checks"] == {} and drafted.json()["terms"] is None, "a change drops the checks"
+    stale = await approve(basket["basket_id"], _body(basket, terms, version=drafted.json()["version"]))
+    assert (stale.status_code, stale.json()) == (409, {"error": "basket_stale"})
+
+
+async def test_a_removed_store_is_not_in_the_terms(gates, isolated_db):
+    view = (await create()).json()
+    removed = (await state(view["basket_id"], {"version": 1, "action": "remove_store", "store_no": 2})).json()
+    basket = await ledger.read(basket_id=view["basket_id"], agent_id=AGENT)
+    ready = await ledger.advance(basket_id=basket["basket_id"], agent_id=AGENT, expected_version=removed["version"],
+                                 to_phase="ready", now=1_000, data={**basket["data"], "checks": {"1": CHECKS["1"]}})
+    terms = await _terms(ready["basket_id"])
+    assert terms["limits"] == {"1": 2240}
+    approved = (await approve(ready["basket_id"], _body(ready, terms))).json()
+    assert [(s["state"], s["limit_minor"]) for s in approved["stores"]] == [("approved", 2240), ("skipped", None)]
+
+
+@pytest.mark.parametrize("checks", [
+    {"1": CHECKS["1"]},
+    {**CHECKS, "1": {**CHECKS["1"], "limit_minor": 1000}},
+    {**CHECKS, "1": {**CHECKS["1"], "lines": [{**CHECKS["1"]["lines"][0], "variant_id": "0"}]}},
+    {**CHECKS, "1": {**CHECKS["1"], "lines": [{**CHECKS["1"]["lines"][0], "quantity": 2}]}},
+    {**CHECKS, "2": {**CHECKS["2"], "lines": CHECKS["2"]["lines"][:1]}},
+])
+async def test_a_check_that_does_not_cover_every_line_gives_no_terms(gates, isolated_db, checks):
+    basket = await _ready(checks)
+    assert await _terms(basket["basket_id"]) is None
+    body = {"version": basket["version"], "limits": {"1": 2240, "2": 3100}, "line_set_digest": "a" * 64,
+            "display_hash": SHOWN, "consent_version": route.CONSENT_VERSION}
+    response = await approve(basket["basket_id"], body)
+    assert (response.status_code, response.json()) == (409, {"error": "basket_changed"})
+
+
+@pytest.mark.parametrize("over", [
+    {"consent_version": "agenpas-selection-v1"},
+    {"display_hash": "E" * 64},
+    {"limits": {"6": 100}},
+    {"limits": {"1": 0}},
+    {"limits": []},
+    {"extra": 1},
+])
+async def test_approve_refuses_malformed_bodies(gates, isolated_db, over):
+    basket = await _ready()
+    body = {"version": basket["version"], "limits": {"1": 2240, "2": 3100}, "line_set_digest": "a" * 64,
+            "display_hash": SHOWN, "consent_version": route.CONSENT_VERSION, **over}
+    response = await approve(basket["basket_id"], body)
+    assert (response.status_code, response.json()) == (400, {"error": "invalid_basket_state"})
+
+
+async def test_concurrent_approvals_of_the_same_terms_all_answer_the_approval(gates, isolated_db):
+    from tests.test_agent_product_baskets_db import race
+
+    basket = await _ready()
+    terms = await _terms(basket["basket_id"])
+    results = await race(*(approve(basket["basket_id"], _body(basket, terms)) for _ in range(3)))
+    assert [r.status_code for r in results] == [200, 200, 200]
+    assert len({json.dumps(r.json(), sort_keys=True) for r in results}) == 1

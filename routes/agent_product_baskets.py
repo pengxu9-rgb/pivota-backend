@@ -1,0 +1,546 @@
+"""Baskets (ADR-035 D7, phase B1): the partner create and the gateway page's read/state, dark.
+
+A partner agent hands Pivota products from up to 5 stores for its signed-in buyer; the buyer finishes choosing and
+approves once on a Pivota page. The basket's only state is backend rows (db/agent_product_baskets.py, migration 327).
+These routes write and read them. Nothing here quotes a price, records the approval, opens a purchase or calls a
+rail: the per-store check and the approval are the next step.
+
+PARTNER CREATE   POST /agent/v2/commerce/baskets (the gateway's `create_basket` tool).
+  AUTH    agent key + the buyer's JWT, through the gateway only (utils/purchase_gateway_channel, route
+          "baskets.create"): the same credentials as the product-selection create.
+  BODY    exactly {market_country: "US", client_reference, gateway_user_ref, items}. `items`: 1 to 20, each exactly
+          {product_url, merchant_domain, suggested_variant_id?, quantity?}. product_url is the gateway's canonical
+          form, https://<host>/products/<handle>, on merchant_domain's host; quantity 1 to 10 (default 1). At most 5
+          stores, in the order they first appear; one line per (product, variant). Anything else: 400
+          invalid_request.
+  REPLAY  looked up FIRST by (agent, buyer, client_reference): the same lines answer the current basket, whatever the
+          gates say today (it opens nothing); other lines under the same reference are 409 idempotency_conflict.
+  GATES   for a new basket only. The lane's own, for the agent (`_link_prepare_enabled`, merchant scope): closed is
+          the dark 404 and nothing is written. Then each store's, as the selection create runs them: a store that
+          fails leaves the basket at once, its row `skipped` with the reason (ADR-035 D7: a failing store leaves
+          before the approval, and the buyer approves only what is left). Every store failing: nothing is written
+          and the first store's refusal answers.
+  ANSWER  201 created | 200 replayed: {basket_id, status, phase, version, expires_at, stores, lines}. `status` is
+          what the partner shows: awaiting_buyer (choosing, ready), placing (approved, placing), finished, closed.
+          `stores`: [{store_no, merchant_domain, state, reason, purchase_id}]. No buyer data, no picks.
+
+GATEWAY READ/STATE   /agent/internal/commerce/baskets (the buyer's page, server to server).
+  AUTH    the product-selection page's own internal key (AGENPAS_INTERNAL_SELECTION_KEY, same rules): the basket page
+          is served by the same gateway page server.
+  SCOPE   `X-Agenpas-Agent-Id`, the agent id the gateway verified on the signed basket link. Every read and write is
+          scoped by (agent id, basket id): another agent's basket and none are the same 404.
+  GET  /{basket_id}         the basket for the page: the partner fields plus the page's snapshot, the approval, each
+                            store's limit and gateway_user_ref. Never the owner hash or a store's open key.
+  POST /{basket_id}/state   exactly {version, action, data?, store_no?}:
+                            "draft" {data}: replace the page's own snapshot (`data.page`, <= 64 KiB); the lines the
+                            agent sent are never rewritten. choosing or ready -> choosing: any change invalidates the
+                            stores' checks.
+                            "cancel": choosing or ready -> closed.
+                            "remove_store" {store_no}: the buyer takes a store out before the approval: choosing or
+                            ready -> choosing, then that store pending -> skipped (reason buyer_removed). The last
+                            store left is not removed: cancel instead.
+                            200 the basket | 409 basket_stale (lost the compare-and-set, or the phase does not take
+                            that action: re-read) | 400 invalid_basket_state | 404.
+
+GATEWAY APPROVE   POST /agent/internal/commerce/baskets/{basket_id}/approve (the buyer's one "Approve up to $X").
+  PRE     the basket is `ready`: every store left has a current check in `data.checks` (written by the per-store
+          check, the next step): {lines: [{line_no, variant_id, unit_minor, quantity}], limit_minor, checked_until}.
+          The page reads `checks`, `limits` and `line_set_digest` from GET while ready, shows them, and echoes them.
+  BODY    exactly {version, limits: {"<store_no>": minor}, line_set_digest, display_hash, consent_version}.
+          consent_version is CONSENT_VERSION; display_hash is the page's hash of what the approval screen said.
+  CHECK   the digest and every store's limit are recomputed here from the basket's own lines and checks; the body
+          must equal them (else 409 basket_changed), every check must be current (else 409 check_expired), and the
+          body's version must be the basket's (else 409 basket_stale).
+  WRITE   ready -> approved with every store's limit, in one transaction (db approve()). Nothing is charged, drawn or
+          opened here: placing each store is phase B2, after the provider answers (ADR-035 D7).
+  REPLAY  an approved (or later) basket answers 200 again for the same digest, display hash and consent; anything
+          else 409 basket_stale.
+
+DIAL   AGENT_PRODUCT_BASKET_ENABLED, default off, read when the app is built (`mount`) and per request, as the
+       product-selection dial. The tables (migration 327) are hand-applied; the dial must not be turned on before.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from typing import Any, Dict, List, Mapping, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+
+import db.agent_product_baskets as baskets
+import routes.agent_commerce_reap as reap_routes
+import services.reap_agentic_purchase as reap_svc
+from routes import agent_commerce_purchases as purchases_door
+from routes import agent_product_selections as selection_routes
+from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from utils import purchase_gateway_channel as gateway_channel
+
+logger = logging.getLogger(__name__)
+
+ENABLED_ENV = "AGENT_PRODUCT_BASKET_ENABLED"
+#: The buyer's basket session: the picker's (Peng, 2026-12-15: 24 hours).
+BASKET_LIFETIME_SECONDS = selection_routes.SELECTION_LIFETIME_SECONDS
+MAX_LINES = 20
+MAX_QUANTITY = 10
+MAX_PAGE_BYTES = 64 * 1024
+_CREATE_BODY_MAX_BYTES = 16 * 1024
+_STATE_BODY_MAX_BYTES = MAX_PAGE_BYTES + 1024
+_TRUTHY = frozenset({"1", "true", "on", "yes"})
+
+#: The ledger's own agent rule (alphanumeric first), so the route and the table never disagree.
+_AGENT_ID_RE = baskets._AGENT
+_BASKET_ID_RE = re.compile(r"^bsk_[0-9a-f]{24}\Z")
+_PRODUCT_URL_RE = re.compile(
+    r"^https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})/products/[a-z0-9_-]{1,255}\Z")
+_VARIANT_RE = re.compile(r"^[1-9][0-9]{0,19}\Z")
+_CREATE_KEYS = frozenset({"market_country", "client_reference", "gateway_user_ref", "items"})
+_ITEM_KEYS = frozenset({"product_url", "merchant_domain", "suggested_variant_id", "quantity"})
+_ITEM_REQUIRED = frozenset({"product_url", "merchant_domain"})
+_STATE_KEYS = frozenset({"version", "action", "data", "store_no"})
+
+_PARTNER_STATUS = {
+    "choosing": "awaiting_buyer", "ready": "awaiting_buyer", "approved": "placing", "placing": "placing",
+    "finished": "finished", "closed": "closed",
+}
+_BEFORE_APPROVAL = ("choosing", "ready")
+
+_GATEWAY_ROUTE = "baskets.create"
+#: What the buyer approves on the basket page (ADR-035 D7): one approval, a limit per store.
+CONSENT_VERSION = "agenpaz-basket-v1"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_APPROVE_KEYS = frozenset({"version", "limits", "line_set_digest", "display_hash", "consent_version"})
+
+
+def is_enabled() -> bool:
+    return (os.getenv(ENABLED_ENV) or "").strip().lower() in _TRUTHY
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _enabled() -> None:
+    # Off: exactly what FastAPI answers for a path it does not have.
+    if not is_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+
+# Guards on the ROUTERS, so a route added later inherits them. The dial runs first.
+partner_router = APIRouter(
+    prefix="/agent/v2/commerce/baskets",
+    tags=["agent-baskets"],
+    dependencies=[Depends(_enabled)],
+)
+internal_router = APIRouter(
+    prefix="/agent/internal/commerce/baskets",
+    tags=["agent-internal-baskets"],
+    dependencies=[Depends(_enabled), Depends(selection_routes._require_internal_key)],
+)
+
+
+def mount(app: Any) -> bool:
+    """Register both routers on `app` only while the dial is on (read now, at build)."""
+    if not is_enabled():
+        return False
+    app.include_router(partner_router)
+    app.include_router(internal_router)
+    return True
+
+
+def _error(status_code: int, error: str, **extra: Any) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": error, **extra},
+                        headers={"Cache-Control": "no-store"})
+
+
+def _ok(view: Dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=view, headers={"Cache-Control": "no-store"})
+
+
+def _lines(basket: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return list(((basket.get("data") or {}).get("lines")) or [])
+
+
+def _partner_view(basket: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "basket_id": basket["basket_id"],
+        "status": _PARTNER_STATUS[basket["phase"]],
+        "phase": basket["phase"],
+        "version": basket["version"],
+        "expires_at": basket["expires_at"],
+        "stores": [{"store_no": s["store_no"], "merchant_domain": s["merchant_domain"], "state": s["state"],
+                    "reason": s["reason"], "purchase_id": s["purchase_id"]} for s in basket["stores"]],
+        "lines": _lines(basket),
+    }
+
+
+def _open_stores(basket: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    return [s for s in basket["stores"] if s["state"] != "skipped"]
+
+
+def _checks(basket: Mapping[str, Any]) -> Dict[str, Any]:
+    checks = (basket.get("data") or {}).get("checks")
+    return checks if isinstance(checks, dict) else {}
+
+
+def _approval_terms(basket: Mapping[str, Any], now: int) -> Optional[Dict[str, Any]]:
+    """What the buyer approves, recomputed from the basket's own lines and checks: {limits, line_set_digest} for
+    every store left, or None when a store has no usable check. `expired` is set when a check ran out."""
+    lines = _lines(basket)
+    checks = _checks(basket)
+    limits: Dict[str, int] = {}
+    entries: List[List[Any]] = []
+    expired = False
+    for store in _open_stores(basket):
+        number = store["store_no"]
+        check = checks.get(str(number))
+        if not isinstance(check, dict):
+            return None
+        limit, until, checked = check.get("limit_minor"), check.get("checked_until"), check.get("lines")
+        if type(limit) is not int or not 0 < limit < 2**53 or type(until) is not int or not isinstance(checked, list):
+            return None
+        own = [line for line in lines if line["store_no"] == number]
+        by_no = {c.get("line_no"): c for c in checked if isinstance(c, dict)}
+        if set(by_no) != {line["line_no"] for line in own} or len(by_no) != len(checked):
+            return None
+        for line in own:
+            c = by_no[line["line_no"]]
+            variant, unit, quantity = c.get("variant_id"), c.get("unit_minor"), c.get("quantity")
+            if not (type(variant) is str and _VARIANT_RE.fullmatch(variant) and type(unit) is int
+                    and 0 < unit < 2**53 and quantity == line["quantity"]):
+                return None
+            entries.append([number, line["line_no"], line["product_url"], variant, quantity, unit])
+        if limit < sum(by_no[line["line_no"]]["unit_minor"] * line["quantity"] for line in own):
+            return None
+        limits[str(number)] = limit
+        expired = expired or until <= now
+    if not limits:
+        return None
+    canonical = json.dumps(sorted(entries), separators=(",", ":"), ensure_ascii=True)
+    return {"limits": limits, "line_set_digest": hashlib.sha256(canonical.encode("ascii")).hexdigest(),
+            "expired": expired}
+
+
+def _page_view(basket: Mapping[str, Any]) -> Dict[str, Any]:
+    approval = None
+    if basket.get("approved_at") is not None:
+        approval = {key: basket[key] for key in ("line_set_digest", "display_hash", "total_limit_minor",
+                                                 "consent_version", "approved_at", "approval_expires_at")}
+    view = _partner_view(basket)
+    limits = {s["store_no"]: (s["limit_minor"], s["limit_approved_at"]) for s in basket["stores"]}
+    for store in view["stores"]:
+        store["limit_minor"], store["limit_approved_at"] = limits[store["store_no"]]
+    return {
+        **view,
+        "agent_id": basket["agent_id"],
+        "gateway_user_ref": basket["gateway_user_ref"],
+        "page": (basket.get("data") or {}).get("page") or {},
+        "approval": approval,
+        "checks": _checks(basket),
+        "terms": _terms_view(basket),
+    }
+
+
+def _terms_view(basket: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    # What the approval screen shows and echoes, only while the basket is ready to approve.
+    if basket["phase"] != "ready":
+        return None
+    terms = _approval_terms(basket, _now())
+    if terms is None:
+        return None
+    return {"limits": terms["limits"], "total_limit_minor": sum(terms["limits"].values()),
+            "line_set_digest": terms["line_set_digest"], "consent_version": CONSENT_VERSION,
+            "expired": terms["expired"]}
+
+
+def _items(raw: Any) -> Optional[List[Dict[str, Any]]]:
+    """The agent's items as canonical lines, or None if any is malformed. Stores are numbered in order of first
+    appearance; a (product, variant) appears once."""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_LINES:
+        return None
+    stores: Dict[str, int] = {}
+    seen = set()
+    lines: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not (_ITEM_REQUIRED <= set(item) <= _ITEM_KEYS):
+            return None
+        url, host = item["product_url"], item["merchant_domain"]
+        variant, quantity = item.get("suggested_variant_id"), item.get("quantity", 1)
+        if type(url) is not str or type(host) is not str:
+            return None
+        match = _PRODUCT_URL_RE.fullmatch(url)
+        host = host.lower()
+        if match is None or match.group(1).removeprefix("www.") != host.removeprefix("www."):
+            return None
+        if variant is not None and not (type(variant) is str and _VARIANT_RE.fullmatch(variant)):
+            return None
+        if type(quantity) is not int or not 1 <= quantity <= MAX_QUANTITY:
+            return None
+        if (url, variant) in seen:
+            return None
+        seen.add((url, variant))
+        key = host.removeprefix("www.")
+        if key not in stores:
+            if len(stores) == baskets.MAX_STORES:
+                return None
+            stores[key] = len(stores) + 1
+        lines.append({"line_no": len(lines) + 1, "store_no": stores[key], "merchant_domain": host,
+                      "product_url": url, "suggested_variant_id": variant, "quantity": quantity})
+    return lines
+
+
+def _create_fields(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if body is None or set(body) != _CREATE_KEYS or body["market_country"] != "US":
+        return None
+    if not (type(body["client_reference"]) is str and type(body["gateway_user_ref"]) is str):
+        return None
+    lines = _items(body["items"])
+    if lines is None:
+        return None
+    domains: Dict[int, str] = {}
+    for line in lines:
+        domains.setdefault(line["store_no"], line["merchant_domain"])
+    return {"client_reference": body["client_reference"], "gateway_user_ref": body["gateway_user_ref"],
+            "lines": lines, "merchant_domains": [domains[n] for n in sorted(domains)]}
+
+
+async def _store_refusal(context: AgentContext, host: str) -> Optional[str]:
+    """One store's gates, as the selection create runs them. None: passed; else the reason it leaves the basket."""
+    try:
+        refused = await selection_routes._store_gates(context, host)
+    except reap_svc.PurchaseRefused as exc:
+        return "not_available" if exc.reason == "not_available_on_this_rail" else str(exc.reason)
+    if refused is not None:
+        return json.loads(refused.body).get("error") or "not_available"
+    return None
+
+
+@partner_router.post("", dependencies=[Depends(gateway_channel.require_gateway_channel(
+    _GATEWAY_ROUTE, agent_context=Depends(get_agent_context)))])
+async def create_basket(
+    request: Request,
+    context: AgentContext = Depends(get_agent_context),
+    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+):
+    agent_id = str(context.agent_id)
+    try:
+        owner = await purchases_door._owner_hash(agent_user, agent_id)
+        fields = _create_fields(await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES))
+        if fields is None:
+            return _error(400, "invalid_request")
+        scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
+        existing = await baskets.read_for_owner(**scope)
+        if existing is not None:
+            if _lines(existing) != fields["lines"]:
+                return _error(409, "idempotency_conflict")
+            return _ok(_partner_view(existing))
+
+        if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
+            return _error(404, "not_available")
+        refusals = [await _store_refusal(context, host) for host in fields["merchant_domains"]]
+        if all(refusals):
+            first = refusals[0]
+            return _error(404, "not_available") if first == "not_available" else reap_routes._refused(
+                reap_svc.PurchaseRefused(first))
+        now = _now()
+        opened = await baskets.open_or_get(
+            **scope, gateway_user_ref=fields["gateway_user_ref"], merchant_domains=fields["merchant_domains"],
+            now=now, expires_at=now + BASKET_LIFETIME_SECONDS, data={"lines": fields["lines"], "page": {}},
+        )
+        if opened is None:
+            return _error(400, "invalid_request")
+        kind, basket = opened
+        if kind == "conflict" or (kind == "existing" and _lines(basket) != fields["lines"]):
+            return _error(409, "idempotency_conflict")
+        if kind == "created":
+            for store, reason in zip(basket["stores"], refusals):
+                if reason:
+                    await baskets.advance_store(
+                        basket_id=basket["basket_id"], agent_id=agent_id, store_no=store["store_no"],
+                        expected_version=store["version"], to_state="skipped", now=now, reason=reason)
+            basket = await baskets.read(basket_id=basket["basket_id"], agent_id=agent_id)
+        return _ok(_partner_view(basket), 201 if kind == "created" else 200)
+    except reap_svc.PurchaseRefused as exc:
+        return reap_routes._refused(exc)
+    except Exception as exc:  # Driver errors may carry bind values: never log the raw error.
+        logger.warning("baskets: create failed error_type=%s", type(exc).__name__)
+        return _error(503, "basket_unavailable")
+
+
+def _scoped(basket_id: str, agent_id: Optional[str]) -> Optional[tuple]:
+    agent = str(agent_id or "")
+    if not _BASKET_ID_RE.fullmatch(basket_id) or not _AGENT_ID_RE.fullmatch(agent):
+        return None
+    return basket_id, agent
+
+
+@internal_router.get("/{basket_id}")
+async def read_basket(
+    basket_id: str,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    if not str(x_agenpas_agent_id or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, x_agenpas_agent_id)
+    if scoped is None:
+        return _error(404, "basket_not_found")
+    try:
+        basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+    except Exception as exc:
+        logger.warning("baskets: read failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    if basket is None:
+        return _error(404, "basket_not_found")
+    return _ok(_page_view(basket))
+
+
+def _state_body(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if body is None or not ({"version", "action"} <= set(body) <= _STATE_KEYS) or type(body["version"]) is not int:
+        return None
+    action = body["action"]
+    extra = set(body) - {"version", "action"}
+    if action == "draft":
+        page = body.get("data")
+        if extra != {"data"} or not isinstance(page, dict):
+            return None
+        if len(json.dumps(page, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > MAX_PAGE_BYTES:
+            return None
+    elif action == "cancel":
+        if extra:
+            return None
+    elif action == "remove_store":
+        number = body.get("store_no")
+        if extra != {"store_no"} or type(number) is not int or not 1 <= number <= baskets.MAX_STORES:
+            return None
+    else:
+        return None
+    return body
+
+
+@internal_router.post("/{basket_id}/state")
+async def update_basket(
+    basket_id: str,
+    request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    if not str(x_agenpas_agent_id or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, x_agenpas_agent_id)
+    if scoped is None:
+        return _error(404, "basket_not_found")
+    body = _state_body(await selection_routes._json_body(request, _STATE_BODY_MAX_BYTES))
+    if body is None:
+        return _error(400, "invalid_basket_state")
+    action, now = body["action"], _now()
+    move = dict(basket_id=scoped[0], agent_id=scoped[1], expected_version=body["version"], now=now)
+    try:
+        current = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+        if current is None:
+            return _error(404, "basket_not_found")
+        if action == "draft":
+            try:
+                data = {"lines": _lines(current), "page": body["data"]}
+                baskets.encode_data(data)
+            except ValueError:
+                return _error(400, "invalid_basket_state")
+            moved = await baskets.advance(**move, to_phase="choosing", from_phases=_BEFORE_APPROVAL, data=data)
+        elif action == "cancel":
+            moved = await baskets.advance(**move, to_phase="closed", from_phases=_BEFORE_APPROVAL)
+        else:
+            number = body["store_no"]
+            store = next((s for s in current["stores"] if s["store_no"] == number), None)
+            others = [s for s in current["stores"] if s["store_no"] != number and s["state"] != "skipped"]
+            if store is None or store["state"] != "pending" or not others:
+                return _error(409, "basket_stale")
+            moved = await baskets.advance(**move, to_phase="choosing", from_phases=_BEFORE_APPROVAL)
+            if moved is not None:
+                skipped = await baskets.advance_store(
+                    basket_id=scoped[0], agent_id=scoped[1], store_no=number, expected_version=store["version"],
+                    to_state="skipped", now=now, reason="buyer_removed")
+                if skipped is None:
+                    return _error(409, "basket_stale")
+                moved = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+    except Exception as exc:
+        logger.warning("baskets: state write failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    if moved is None:
+        return _error(409, "basket_stale")
+    return _ok(_page_view(moved))
+
+
+def _approve_body(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if body is None or set(body) != _APPROVE_KEYS or type(body["version"]) is not int:
+        return None
+    limits = body["limits"]
+    if not isinstance(limits, dict) or not 1 <= len(limits) <= baskets.MAX_STORES:
+        return None
+    for number, limit in limits.items():
+        if number not in {str(n) for n in range(1, baskets.MAX_STORES + 1)}:
+            return None
+        if type(limit) is not int or not 0 < limit < 2**53:
+            return None
+    if not all(type(body[k]) is str and _HEX64_RE.fullmatch(body[k]) for k in ("line_set_digest", "display_hash")):
+        return None
+    if body["consent_version"] != CONSENT_VERSION:
+        return None
+    return body
+
+
+def _same_approval(basket: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
+    limits = {str(s["store_no"]): s["limit_minor"] for s in basket["stores"] if s["limit_minor"] is not None}
+    return ((basket["line_set_digest"], basket["display_hash"], basket["consent_version"])
+            == (body["line_set_digest"], body["display_hash"], body["consent_version"])
+            and limits == body["limits"])
+
+
+@internal_router.post("/{basket_id}/approve")
+async def approve_basket(
+    basket_id: str,
+    request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """The buyer's one approval of every store's limit. Records it and nothing else (see the module docstring)."""
+    if not str(x_agenpas_agent_id or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, x_agenpas_agent_id)
+    if scoped is None:
+        return _error(404, "basket_not_found")
+    body = _approve_body(await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES))
+    if body is None:
+        return _error(400, "invalid_basket_state")
+    now = _now()
+    try:
+        basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+        if basket is None:
+            return _error(404, "basket_not_found")
+        if basket["approved_at"] is not None:
+            if not _same_approval(basket, body):
+                return _error(409, "basket_stale")
+            return _ok(_page_view(basket))
+        if basket["phase"] != "ready" or basket["version"] != body["version"]:
+            return _error(409, "basket_stale")
+        terms = _approval_terms(basket, now)
+        if terms is None or terms["limits"] != body["limits"] or terms["line_set_digest"] != body["line_set_digest"]:
+            return _error(409, "basket_changed")
+        if terms["expired"]:
+            return _error(409, "check_expired")
+        approved = await baskets.approve(
+            basket_id=scoped[0], agent_id=scoped[1], expected_version=body["version"], now=now,
+            line_set_digest=terms["line_set_digest"], display_hash=body["display_hash"],
+            consent_version=CONSENT_VERSION, limits={int(n): v for n, v in terms["limits"].items()})
+        if approved is None:
+            # Lost the compare-and-set: a concurrent approval of the same terms is still this buyer's answer.
+            again = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+            if again is not None and again["approved_at"] is not None and _same_approval(again, body):
+                return _ok(_page_view(again))
+            return _error(409, "basket_stale")
+    except Exception as exc:
+        logger.warning("baskets: approve failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    return _ok(_page_view(approved))
