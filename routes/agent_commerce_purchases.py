@@ -471,7 +471,11 @@ def _link_prepare_enabled(agent_id: str) -> bool:
 
 
 def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
-    return market == "US" and currency == "USD" and a2a_markets.market_enabled(market)
+    """The product-link lane takes the markets the A2A rail takes (`A2A_RAIL_MARKETS`), each in its own registry
+    currency only: CA in CAD once CA is switched on, never CA in USD. With the setting unset, the US in USD only,
+    as before. The router still applies every per-market check of a plain create (fence, currency, caps)."""
+    expected = a2a_markets.currency_for(market)
+    return expected is not None and currency == expected and a2a_markets.market_enabled(market)
 
 
 def _require_link_selector(req: Any) -> None:
