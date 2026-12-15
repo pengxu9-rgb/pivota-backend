@@ -79,7 +79,7 @@ async def test_default_store_read_of_original_and_child(sandbox, monkeypatch, dr
 
     assert await read() == obs
     for changes in ({"provider_id": "store_1"}, {"provider_id": "@default"}, {"provider_id": ""},
-                    {"usage": "reusable" if draw else "single"}, {"member_id": "other"},
+                    {"usage": "unknown" if draw else "single"}, {"member_id": "other"},
                     {"visa": {"usage": "single"}}, {"external_transaction_id": "other"}):
         with pytest.raises(sb.Unavailable):
             await read(**changes)

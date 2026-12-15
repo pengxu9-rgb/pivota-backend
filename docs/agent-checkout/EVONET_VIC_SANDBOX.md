@@ -32,7 +32,7 @@ See [the VIC contract](EVONET_VIC_CONTRACT.md) for the broker obligations. The s
 
 Use an explicit configured provider ID by default. To exercise the designated sandbox account's default store, both the trusted route and `AGENPAS_VIC_SANDBOX_PROVIDER_ID` must specify the reserved marker `@default` and `AGENPAS_VIC_SANDBOX_ALLOW_DEFAULT_STORE` must be `1`. An empty ID never selects a store. The marker never leaves the adapter. The create request omits the provider field for that route only. A null provider echo conflicts with a named provider. A named echo conflicts with the default store. A missing echo proves no association.
 
-Sandbox creates suppress email delivery because the operator opens the one-time passkey link directly. The top-level usage on a draw refers to the single-use child. Its Visa authorization remains reusable. Neither observation replaces independent proof of scope, limits or eligibility.
+Sandbox creates suppress email delivery because the operator opens the one-time passkey link directly. In separate tests the draw returned top-level usage `single` with `is_last=true` and `reusable` with the parameter omitted. The adapter accepts both labels only on a distinct draw token. Always bind future draws to the original grant in the vault. Neither label proves parentage, remaining capacity, expiry, eligibility or the right to reuse a credential.
 
 ## Pending authorization reads
 

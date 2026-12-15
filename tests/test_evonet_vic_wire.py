@@ -228,3 +228,16 @@ def test_draw_network_token_usage_must_agree_with_child():
     assert parse(200, raw, **args) == Observation(CHILD, "ACTIVE")
     with pytest.raises(ValueError):
         parse(200, _reply(id=CHILD, usage="single", network_token={"usage": "reusable"}), **args)
+
+
+@pytest.mark.parametrize("usage", ["single", "reusable"])
+@pytest.mark.parametrize("read", [True, False])
+def test_draw_usage_is_bound_to_a_distinct_child_on_write_and_read(usage, read):
+    args = dict(request=DRAW, root_id=ROOT, lookup_id=CHILD if read else None, **ROUTE)
+    child = dict(id=CHILD, usage=usage, network_token={"dynamic_data_type": "DAVV"})
+    assert parse(200, _reply(**child), **args) == Observation(CHILD, "ACTIVE")
+    other = "reusable" if usage == "single" else "single"
+    for changes in ({"id": ROOT}, {"parent_payment_token_id": CHILD}, {"usage": "other"}, {"usage": None},
+                    {"usage": True}, {"network_token": {"usage": other}}, {"visa": {"usage": "single"}}):
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**child, **changes}), **args)

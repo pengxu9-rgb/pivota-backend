@@ -153,10 +153,18 @@ def _observation(envelope: object, expected: dict, *, create_read: bool, draw: b
             or envelope.keys() - {"code", "message", "data"}):
         raise ValueError(_INVALID)
     data = envelope.get("data")
-    # The draw token is single-use. Its parent Visa authorization stays
-    # reusable. A nested visa.usage echo still describes that authorization.
-    token_scope = {**expected, "usage": "single"} if draw else expected
-    if type(data) is not dict or not _token(data.get("id")) or not _consistent(data, token_scope):
+    if type(data) is not dict or not _token(data.get("id")):
+        raise ValueError(_INVALID)
+    # Observed draw responses used "single" on a final draw and "reusable"
+    # on a regular draw. Neither authorizes another draw or a new parent.
+    # A nested visa.usage still refers to the reusable grant.
+    token_scope = expected
+    if draw:
+        usage = data.get("usage", "single")
+        if data["id"] == expected["parent_payment_token_id"] or usage not in ("single", "reusable"):
+            raise ValueError(_INVALID)
+        token_scope = {**expected, "usage": usage}
+    if not _consistent(data, token_scope):
         raise ValueError(_INVALID)
     status = data.get("status")
     if status not in ("PENDING", "ACTIVE", "REVOKED"):
