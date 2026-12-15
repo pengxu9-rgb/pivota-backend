@@ -210,6 +210,7 @@ def test_linkless_read_allows_only_exact_empty_credential_placeholder():
 
 @pytest.mark.parametrize("token", [
     _UUID_TOKEN.replace("4100", "4104"),  # checksum-valid 16 digits
+    _UUID_TOKEN.replace("4100ab", "41048b"),  # same checksum-valid prefix plus another digit
     _UUID_TOKEN.replace("4100", "5100"), _UUID_TOKEN.replace("ab", "ff"),
     _UUID_TOKEN[:-1], _UUID_TOKEN + "a", _UUID_TOKEN.upper(), "ptk_" + "1" * 32,
     "ptk_1234567890124100890123456789abcd",

@@ -38,7 +38,7 @@ Sandbox creates suppress email delivery because the operator opens the one-time 
 
 The testing host can return PENDING without a challenge link when reading an existing authorization. Require a valid hosted link on the original create response. Only a status GET for the exact journaled create token may omit the field. Preserve the existing hold and challenge, including an unknown outcome after a lost reply. Never post again to obtain a new link. A pending read cannot issue a credential, extend the deadline or prove a passkey.
 
-The sandbox status GET for a pending token can include a placeholder with empty credential fields and a TAVV label. Only the exact empty shape on a linkless pending create read is ignored. Active responses still reject TAVV. A token reference can contain a long numeric run inside a compact UUIDv4. The parser accepts that narrow shape only when the run fails the card checksum. Treat any other rejected reference as an unknown outcome and investigate without a second write.
+The sandbox status GET for a pending token can include a placeholder with empty credential fields and a TAVV label. Only the exact empty shape on a linkless pending create read is ignored. Active responses still reject TAVV. A token reference can contain a long numeric run inside a compact UUIDv4. The parser accepts that narrow shape only when no 13–19 digit substring passes the card checksum. Treat any other rejected reference as an unknown outcome and investigate without a second write.
 
 The create response can omit the order, member and store echoes. Before handing a challenge to a tester, use a separate scoped GET to verify the original token, member, method, store and order. No write response or polling result substitutes for broker evidence.
 

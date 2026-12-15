@@ -59,8 +59,16 @@ def _token(value: object) -> bool:
         return True
     # The testing host also issues compact UUIDv4 references. Random hex
     # occasionally includes a long run of digits. Keep this exception narrow.
-    return (re.fullmatch(r"ptk_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}", value) is not None
-            and all(len(run) <= 19 and not _card_like(run) for run in runs))
+    if not re.fullmatch(r"ptk_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}", value):
+        return False
+    for run in runs:
+        if len(run) > 19:
+            return False
+        # Adjacent digits must not hide a valid checksum inside a longer run.
+        for start in range(len(run) - 12):
+            if any(_card_like(run[start:end]) for end in range(start + 13, len(run) + 1)):
+                return False
+    return True
 
 
 def _scope(req: Request, member_id: str | None, method_id: str | None, provider_id: str | None,
