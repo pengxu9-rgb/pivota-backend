@@ -1165,7 +1165,9 @@ async def _start_token(s: _Step) -> str:
             # The picker mints the credential too. Whether it reads `dynamic_data_type` is NOT measured; sent
             # the same way. If it is ignored and a TAVV comes back, the card is unmappable: nothing is sent.
             select["dynamic_data_type"] = DYNAMIC_DATA_TYPE
-        # The picker's select mints the token, so it names the amount's currency too.
+        # The picker's select mints the token, so it names the amount's currency too. Whether the select READS the
+        # field is NOT measured (only token-setup was, and the measure's answers came without the picker); sent the
+        # same way, like DAVV above. To be measured on the sandbox before a market other than the US goes on.
         select.update(currency_field)
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result)

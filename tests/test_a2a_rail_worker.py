@@ -2016,8 +2016,10 @@ async def test_a_cad_purchase_whose_market_is_off_is_still_refused_as_before(mon
     pid = await _locked_in("CAD", monkeypatch, markets="US,CA")
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US")  # CA off again after the purchase locked
     rail = Rail().on("payment.method-view#submit", _methods(VISA))
-    await _step(rail, pid)
+    assert await _step(rail, pid) == "failed"
     assert "payment.token-setup#submit" not in rail.actions()
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("failed", "token_currency_unsupported")
 
 
 def test_the_measured_currency_field_set_is_cad_only_and_never_usd():
