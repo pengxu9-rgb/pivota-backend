@@ -569,7 +569,9 @@ async def test_from_gateway_reuses_a_verified_identity_without_verifying_again(m
 
 
 def test_the_create_hands_its_request_state_to_from_gateway():
-    src = inspect.getsource(unified_routes.create_purchase)
+    # The create's attempt lives in `_create_attempt` (shared with a product selection's approve), handed this request.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(unified_routes.create_purchase)
+    src = inspect.getsource(unified_routes._create_attempt)
     assert "door_live_proof.from_gateway(request.headers, state=request.state)" in src
 
 

@@ -26,6 +26,8 @@ URL = "https://shop.example/products/glow-serum"
 BODY = {"product_url": URL, "merchant_domain": "shop.example", "market_country": "US",
         "client_reference": "chat-42/msg-7", "gateway_user_ref": "usr_fixtureFixture01"}
 PARTNER = "/agent/v2/commerce/product-selections"
+#: Saved at import: a network guard another collected file installs swaps httpx.AsyncClient during a test.
+_HTTP = httpx.AsyncClient
 INTERNAL = "/agent/internal/commerce/product-selections"
 
 
@@ -78,7 +80,7 @@ def _app(agent_id=AGENT, buyer="buyer-1", allowed=None):
 
 
 async def _call(app, method, path, body=None, headers=None):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://backend.example") as http:
+    async with _HTTP(transport=httpx.ASGITransport(app=app), base_url="https://backend.example") as http:
         content = body if isinstance(body, (str, bytes)) or body is None else json.dumps(body)
         return await http.request(method, path, content=content, headers=headers or {})
 
@@ -281,4 +283,6 @@ async def test_the_dial_off_is_a_missing_route_and_mount_registers_nothing(gates
     monkeypatch.setenv(route.ENABLED_ENV, "1")
     assert route.mount(bare) is True
     assert {r.path for r in bare.routes if "product-selections" in getattr(r, "path", "")} == {
-        PARTNER, f"{INTERNAL}/{{selection_id}}", f"{INTERNAL}/{{selection_id}}/state"}
+        PARTNER, f"{INTERNAL}/{{selection_id}}", f"{INTERNAL}/{{selection_id}}/state",
+        f"{INTERNAL}/{{selection_id}}/quote", f"{INTERNAL}/{{selection_id}}/eligibility",
+        f"{INTERNAL}/{{selection_id}}/approve"}

@@ -56,7 +56,8 @@ _USER_REF = re.compile(r"usr_[A-Za-z0-9_-]{8,64}")
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _PRODUCT_URL = re.compile(r"https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})/products/[a-z0-9_-]{1,255}")
 _VARIANT = re.compile(r"[1-9][0-9]{0,19}")
-_PURCHASE = re.compile(r"pp_[0-9a-f]{24}")
+#: The id the create answered (the A2A rail id, as start_purchase gives it and get_order reads it), or a parent id.
+_PURCHASE = re.compile(r"(?:ap|pp)_[0-9a-f]{24}")
 # Keys that would put buyer contact data in `data`. Matched case-insensitively at any depth.
 _CONTACT_KEYS = frozenset({
     "email", "customer_email", "buyer_email", "phone", "phone_number", "address", "shipping_address",
