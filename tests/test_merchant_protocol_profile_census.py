@@ -1807,7 +1807,10 @@ def test_a_shopify_store_at_its_own_currency_is_domestic(monkeypatch):
     ("CAD", "1.36135", "CA", "converted", "seen_market"),   # Shopify's conversion of another base currency
     ("CAD", 1, "CA", "domestic", "seen_market"),            # a number, as some themes write it
     ("USD", "1.0", "US", "other", "seen_other"),            # the job was seen as a US visitor
-    ("CAD", "1e3", None, "converted", None),                # a rate that is not a plain number is not read
+    ("CAD", "1e3", None, "unread", None),                   # a rate that is not a plain number is not read,
+    ("CAD", None, "CA", "unread", "seen_market"),           # nor a missing one, nor 0: CAD, but domestic or
+    ("CAD", "0", "CA", "unread", "seen_market"),            # converted cannot be told (review of 2026-12-15)
+    ("USD", "1e3", "US", "other", "seen_other"),            # another currency is other whatever its rate
     (None, "1.0", "CA", "unread", "seen_market"),
 ])
 def test_how_a_shopify_page_is_classed(monkeypatch, currency, rate, country, kind, seen):
@@ -1819,8 +1822,10 @@ def test_how_a_shopify_page_is_classed(monkeypatch, currency, rate, country, kin
         assert got.summary[seen] == 1
     else:
         assert got.summary["seen_market"] == got.summary["seen_other"] == 0
-    if rate == "1e3":
+    if rate in ("1e3", None):
         assert row["rate"] is None
+    if currency == "CAD" and kind == "unread":
+        assert row["cur"] == "CAD"  # the currency read is still printed
 
 
 def test_a_page_that_is_not_shopify_is_unread_but_its_price_currencies_are_listed(monkeypatch):
@@ -1833,14 +1838,44 @@ def test_a_page_that_is_not_shopify_is_unread_but_its_price_currencies_are_liste
     assert row["page_cur"] == ["USD", "CAD", "EUR", "GBP"]  # distinct, in order, at most four
 
 
+@pytest.mark.parametrize("meta,expected", [
+    ('<meta property="og:price:currency" content="CAD">', ["CAD"]),
+    ('<meta content="CAD" property="og:price:currency">', ["CAD"]),    # content first (review of 2026-12-15)
+    ("<meta content='CAD' name='og:price:currency'>", ["CAD"]),
+    ('<meta content="cad" property="og:price:currency">', []),
+    ('<meta content="CAD" property="og:price:amount">', []),
+])
+def test_og_price_currency_is_read_in_either_attribute_order(monkeypatch, meta, expected):
+    _, got = _market_census(monkeypatch, {("shop-a.example", H): _home(shop=False, extra=meta)})
+    assert got.row("shop-a.example")["page_cur"] == expected
+
+
 def test_a_market_subfolder_redirect_is_followed_once_and_rebuilt(monkeypatch):
     net, got = _market_census(monkeypatch, {
         ("shop-a.example", H): _redirect("https://shop-a.example/en-ca/?utm=1#x", status=302),
-        ("shop-a.example", "/en-ca"): _home(),
+        ("shop-a.example", "/en-ca/"): _home(),
     })
-    assert net.urls()[-2:] == ["https://shop-a.example/", "https://shop-a.example/en-ca"]
+    # Asked as the redirect wrote it, trailing slash kept (a store that serves only "/en-ca/" would
+    # otherwise answer "/en-ca" with a second redirect, refused); query and fragment dropped.
+    assert net.urls()[-2:] == ["https://shop-a.example/", "https://shop-a.example/en-ca/"]
     assert _mkt(got.row("shop-a.example"))["mkt_loc"] == "en-ca"
     assert got.row("shop-a.example")["mkt"] == "domestic"
+
+
+@pytest.mark.parametrize("location,asked", [
+    ("/en-ca", "https://shop-a.example/en-ca"),
+    ("/en-ca/", "https://shop-a.example/en-ca/"),
+    ("/fr-ca/?country=CA", "https://shop-a.example/fr-ca/"),
+    ("/ca", "https://shop-a.example/ca"),
+])
+def test_a_relative_subfolder_redirect_is_this_hosts_and_is_followed(monkeypatch, location, asked):
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", H): _redirect(location),
+        ("shop-a.example", asked.split("shop-a.example", 1)[1]): _home(),
+    })
+    assert net.urls()[-2:] == ["https://shop-a.example/", asked]
+    assert got.row("shop-a.example")["mkt"] == "domestic"
+    assert got.row("shop-a.example")["mkt_loc"] == asked.rstrip("/").rsplit("/", 1)[1]
 
 
 def test_the_www_sibling_root_is_followed(monkeypatch):
@@ -1857,6 +1892,7 @@ def test_the_www_sibling_root_is_followed(monkeypatch):
     "https://shop-a.example/collections/all", "https://shop-a.example/en-ca/collections",
     "https://shop-a.example/EN-CA", "https://shop-a.example/en_ca", "https://shop-a.example/",
     "https://shop-a.example/cart", "//shop-a.example/en-ca", "", "https://user@other.example/en-ca",
+    "/", "/cart", "/en-ca/collections", "en-ca", "/EN-CA", "/en-ca//", "//other.example/en-ca", "///en-ca",
 ])
 def test_any_other_home_redirect_is_refused_and_not_requested(monkeypatch, location):
     net, got = _market_census(monkeypatch, {("shop-a.example", H): _redirect(location)})
@@ -1892,6 +1928,21 @@ def test_robots_that_disallow_the_subfolder_keep_the_hop_unasked(monkeypatch):
     assert "https://shop-a.example/en-ca" not in net.urls()
     assert (got.row("shop-a.example")["mkt_home"], got.row("shop-a.example")["mkt_loc"]) == (
         "robots_disallowed", "en-ca")
+
+
+@pytest.mark.parametrize("rule,location,asked", [
+    ("Disallow: /en-ca/\n", "/en-ca/", False),
+    ("Disallow: /en-ca$\n", "/en-ca/", True),   # the path asked is the one robots.txt is asked about
+    ("Disallow: /en-ca/\n", "/en-ca", True),
+])
+def test_robots_is_asked_about_the_subfolder_as_it_will_be_requested(monkeypatch, rule, location, asked):
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\n" + rule),
+        ("shop-a.example", H): _redirect(location),
+        ("shop-a.example", location): _home(),
+    })
+    assert (("https://shop-a.example" + location) in net.urls()) is asked
+    assert got.row("shop-a.example")["mkt_home"] == (200 if asked else "robots_disallowed")
 
 
 def test_unreadable_robots_asks_no_home_page(monkeypatch):
@@ -1984,6 +2035,15 @@ def test_a_market_the_registry_does_not_list_is_refused_before_any_request(monke
     assert any(x.startswith(f"{census.REFUSED_PREFIX}bad_market") for x in got.lines)
 
 
+def test_market_with_store_is_refused_before_anything_is_read(monkeypatch):
+    net = Net({("shop-a.example", H): _home()})
+    got = _run(monkeypatch, net, ["--domains", "shop-a.example", "--market", "CA", "--store"])
+    assert net.requests == [] and net.resolved == []
+    assert got.code == census.EXIT_REFUSED
+    assert got.lines == [f"{census.REFUSED_PREFIX}market_with_store --market is a measure and is not taken with "
+                         "--store; nothing was read"]
+
+
 def test_a_lower_case_market_is_its_registry_entry(monkeypatch):
     _, got = _market_census(monkeypatch, {("shop-a.example", H): _home("SGD", "1.0", "SG")}, market="sg")
     assert _plan(got)["market"] == "SG" and _plan(got)["currency"] == "SGD"
@@ -2014,6 +2074,8 @@ def _big_sleep(net: Net):
 def test_the_home_url_builder_takes_the_root_and_market_subfolders_only():
     assert census.home_url("shop-a.example") == "https://shop-a.example/"
     assert census.home_url("shop-a.example", "fr-ca") == "https://shop-a.example/fr-ca"
+    assert census.home_url("shop-a.example", "fr-ca", True) == "https://shop-a.example/fr-ca/"
+    assert census.home_url("shop-a.example", "fr-ca", "yes") == "https://shop-a.example/fr-ca"  # only True
     for locale in ("en-ca/x", "EN-CA", "en_ca", "..", "en-ca?x=1", "", "eng", "e"):
         with pytest.raises(ValueError):
             census.home_url("shop-a.example", locale)

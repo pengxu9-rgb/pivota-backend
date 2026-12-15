@@ -47,6 +47,13 @@ AGENPAS_ENABLED: "1"
 AGENPAS_PUBLIC_BASE_URL: "@@AGENPAZ_PUBLIC_URL@@"
 AGENPAS_CONSENT_ENABLED: "true"
 AGENPAS_RAILS: "reap"
+# Product-link purchases (prepare_purchase + a URL start_purchase) on the simulated Reap rail: the gateway names
+# that rail only under PIVOTA_ENV=sandbox (mcp-server/src/purchaseLink.js linkRail). The buyer-page checks need the
+# page's hosts and the two AgenPaz internal keys (secrets/gateway.list) to LIST the tools.
+AGENT_PURCHASE_LINK_ENABLED: "1"
+AGENT_PURCHASE_LINK_RAIL: "reap"
+AGENPAS_HOSTED_HOSTS: "sandbox.collect.prava.space"
+AGENPAS_LEGAL_HOSTS: "pivota.cc,merchant.pivota.cc"
 AGENT_CHECKOUT_STRICT: "1"
 AGENT_CHECKOUT_STRICT_SUBMIT_PAYMENT_ENABLED: "1"
 AGENT_CHECKOUT_ALLOW_TEST_IDENTITY: "0"
