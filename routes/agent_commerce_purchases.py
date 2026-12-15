@@ -69,6 +69,8 @@ from services.payment_orchestration import a2a_shipping_address as shipping_capt
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration.rails import A2A_STATE_MAP, RAIL_ID_PREFIX, SHOP_PAY_STATE_MAP
 from utils import purchase_gateway_channel as gateway_channel
+from config.platform import is_sandbox
+from config.sandbox_identity import SANDBOX_PROJECT
 
 logger = logging.getLogger(__name__)
 
@@ -440,14 +442,32 @@ async def _a2a_agent_may_run(route_facts: Mapping[str, Any], *, merchant_host: s
 
 
 _PREPARE_ENABLED = "AGENT_PURCHASE_LINK_PREPARE_ENABLED"
+#: The link lane's pilot agents IN THE SANDBOX ONLY, where the lane runs on the simulated Reap rail
+#: (`_link_rail`). Not `A2A_`-prefixed: the sandbox refuses every A2A setting. Never read in production.
+_SANDBOX_PILOT_AGENTS = "AGENT_PURCHASE_LINK_PILOT_AGENT_IDS"
+
+
+def _link_rail() -> str:
+    """The rail the product-link lane runs on. "reap" ONLY in the sandbox project with the Reap rail simulated to
+    COMPLETED (the sandbox's own checks, as routes/sandbox_checkout_examples.py), where the A2A rail is forbidden and
+    nothing is charged or ordered. Everywhere else "a2a", exactly as before."""
+    if (is_sandbox() and os.getenv("GOOGLE_CLOUD_PROJECT") == SANDBOX_PROJECT
+            and os.getenv("REAP_AGENTIC_SIMULATE_CHECKOUT") == "COMPLETED"):
+        return "reap"
+    return "a2a"
+
+
+def _sandbox_link_agents() -> frozenset:
+    return frozenset(p.strip() for p in (os.getenv(_SANDBOX_PILOT_AGENTS) or "").split(",") if p.strip())
 
 
 def _link_prepare_enabled(agent_id: str) -> bool:
-    return (
-        (os.getenv(_PREPARE_ENABLED) or "").strip().lower() in {"1", "true", "yes", "on"}
-        and rail_router.is_enabled() and purchases.is_enabled()
-        and rail_router.a2a_create_dials_on() and agent_id in rail_router.pilot_agents()
-    )
+    if not ((os.getenv(_PREPARE_ENABLED) or "").strip().lower() in {"1", "true", "yes", "on"}
+            and rail_router.is_enabled() and purchases.is_enabled()):
+        return False
+    if _link_rail() == "reap":
+        return reap_svc.is_enabled() and agent_id in _sandbox_link_agents()
+    return rail_router.a2a_create_dials_on() and agent_id in rail_router.pilot_agents()
 
 
 def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
@@ -533,21 +553,23 @@ async def prepare_purchase_link(
             # Shopify-only preview: a WooCommerce seller is never looked up as a Shopify listing.
             return _dark()
 
-        # Ask the same policy as an explicit A2A create. Do this outside the snapshot
+        link_rail = _link_rail()
+        # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
         # (the run-condition reader requires it), before resolving any catalog identity.
         route_facts = dict(
             agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
             item_source=req.item_source, currency=currency, has_offer_code=False,
-            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred="a2a"),
+            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=link_rail),
         )
         choice = rail_router.choose_rail(
-            **route_facts, preferred="a2a",
-            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred="a2a"),
+            **route_facts, preferred=link_rail,
+            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=link_rail),
         )
-        if choice.rail != "a2a":
+        if choice.rail != link_rail:
             return _dark()
 
-        live = await _unseen_link(req, context, merchant_host, merchant_domain, market)
+        # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
+        live = await _unseen_link(req, context, merchant_host, merchant_domain, market) if link_rail == "a2a" else None
         if live is not None:
             if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
                 raise reap_svc.PurchaseRefused("amount_over_limit")
@@ -727,7 +749,7 @@ async def create_purchase(
             # after the owner's exact replay above and before any Shopify read (env only, nothing read).
             return _dark()
         if link_policy and (
-            preferred != "a2a" or req.item_source != "cart_link" or not product_url
+            preferred != _link_rail() or req.item_source != "cart_link" or not product_url
             or not _link_prepare_enabled(agent_id)
             or not _link_market_enabled(market_country, req.expected_currency)
         ):
@@ -758,11 +780,12 @@ async def create_purchase(
             shop_pay_worker_alive=await _shop_pay_worker_alive(agent_id=agent_id, preferred=preferred),
         )
         if link_policy:
-            if choice.rail != "a2a":
+            if choice.rail != _link_rail():
                 return _dark()
             # Policy pinned this rail, not the buyer. Preserve that distinction in the ledger.
             choice = rail_router.RailChoice(
-                rail=choice.rail, basis="orchestrator_selected_rail", dropped={"reap": "link_policy"},
+                rail=choice.rail, basis="orchestrator_selected_rail",
+                dropped={("a2a" if choice.rail == "reap" else "reap"): "link_policy"},
             )
         if choice.rail == "reap":
             # The Reap route writes this purchase's parent row. The decision travels to it on the

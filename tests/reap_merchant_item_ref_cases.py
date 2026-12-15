@@ -1183,3 +1183,71 @@ async def test_link_prepare_scope_change_allows_same_owner_replay_but_no_new_pur
     assert denied.status_code == 404, denied.text
     assert await database.fetch_val("SELECT COUNT(*) FROM reap_agentic_purchases") == 1
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 1
+
+
+# THE SANDBOX RUNS THE LINK LANE ON THE SIMULATED REAP RAIL (routes/agent_commerce_purchases.py `_link_rail`): only in
+# the sandbox project with the Reap rail simulated to COMPLETED, for the agents on its own pilot list. Every A2A
+# setting is unset there, as the sandbox guard requires. The same catalog checks pick the same selection.
+@pytest.fixture
+def sandbox_link(monkeypatch, link_pilot, prepare_auth_agent):
+    import routes.agent_commerce_purchases as unified
+
+    monkeypatch.setattr(unified, "is_sandbox", lambda: True)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")
+    monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", "COMPLETED")
+    monkeypatch.setenv("REAP_AGENTIC_ENABLED", "1")
+    for name in ("A2A_RAIL_ENABLED", "A2A_RAIL_CREATE_ENABLED", "A2A_RAIL_PILOT_AGENT_IDS", "A2A_RAIL_MERCHANTS",
+                 "A2A_RAIL_MARKETS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", prepare_auth_agent)
+
+    async def no_a2a_read():
+        raise AssertionError("the sandbox link lane read the A2A worker's heartbeat")
+
+    monkeypatch.setattr(unified, "_a2a_heartbeats_fresh", no_a2a_read)
+
+
+async def test_sandbox_link_prepare_answers_the_reap_rail_with_the_same_selection(client, monkeypatch, sandbox_link):
+    await seed(monkeypatch)
+    response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
+    assert response.status_code == 200, response.text
+    assert response.json()["execution_rail"] == "reap"
+    assert response.json()["selection"] == {
+        "item_source": "cart_link", "product_key": PRODUCT, "variant_id": VARIANT, "variant_key": SKU,
+        "merchant_domain": DOMAIN, "market": "US", "quantity": 1, "unit_price_minor": 1399,
+        "currency": "USD", "product_name": "Lip Ink", "variant_title": None,
+    }
+
+
+@pytest.mark.parametrize("gate", [
+    "not_sandbox", "other_project", "not_simulated", "reap_off", "not_on_sandbox_pilot", "prepare_off",
+])
+async def test_sandbox_link_prepare_is_dark_unless_every_sandbox_condition_holds(
+        client, monkeypatch, sandbox_link, gate):
+    import routes.agent_commerce_purchases as unified
+
+    await seed(monkeypatch)
+    if gate == "not_sandbox":
+        monkeypatch.setattr(unified, "is_sandbox", lambda: False)
+    elif gate == "other_project":
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-prod")
+    elif gate == "not_simulated":
+        monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", "")
+    elif gate == "reap_off":
+        monkeypatch.setenv("REAP_AGENTIC_ENABLED", "0")
+    elif gate == "not_on_sandbox_pilot":
+        monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_someone_else")
+    else:
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
+    assert response.status_code == 404, response.text
+    assert "selection" not in response.text
+
+
+async def test_outside_the_sandbox_the_sandbox_pilot_list_opens_nothing(client, monkeypatch, link_pilot):
+    # Production: the A2A pilot list is the only one read; naming an agent on the sandbox's list changes nothing.
+    await seed(monkeypatch)
+    monkeypatch.delenv("A2A_RAIL_PILOT_AGENT_IDS")
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_anyone")
+    response = await client.post(LINK_PREPARE, json=url_body(URL + "?variant=" + VARIANT))
+    assert response.status_code == 404, response.text
