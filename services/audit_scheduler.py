@@ -73,6 +73,9 @@ Job registration happens at start-up time. Currently registers:
 - `agent_product_selection_purge` — cron at :11/:26/:41/:56: clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
+- `agent_product_basket_purge` — cron at :13/:43: clear basket snapshots and delete never-approved baskets
+  72 h after expiry (jobs/agent_product_basket_purge). Inert until migration 327 is applied; on by
+  default; AGENT_PRODUCT_BASKET_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -303,6 +306,8 @@ _JOB_RUN_DEADLINES = {
     "login_otp_purge": 120,
     # One transaction of two statements on one table (bounded by the table); no outside call.
     "agent_product_selection_purge": 120,
+    # Three statements on the two basket tables (one transaction); no outside call.
+    "agent_product_basket_purge": 120,
 }
 
 
@@ -771,6 +776,21 @@ async def start_scheduler() -> None:
             "cron",
             minute="11,26,41,56",
             id="agent_product_selection_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Basket snapshots and never-approved baskets, 72 h after expiry (jobs/agent_product_basket_purge).
+        # Skips until migration 327 is applied; AGENT_PRODUCT_BASKET_PURGE_DISABLED (checked inside the job)
+        # is the off switch.
+        from jobs.agent_product_basket_purge import run_agent_product_basket_purge
+        _add_job(
+            run_agent_product_basket_purge,
+            "cron",
+            minute="13,43",
+            id="agent_product_basket_purge",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=900,

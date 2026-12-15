@@ -326,3 +326,24 @@ async def test_postgres_writes_under_an_empty_search_path(isolated_db):
                          {"id": basket["basket_id"]})
     finally:
         await db.execute(f"SET search_path = {schema}")
+
+
+async def test_the_scheduled_purge_skips_until_installed_and_honours_its_off_switch(isolated_db, monkeypatch):
+    import time
+
+    import jobs.agent_product_basket_purge as job
+
+    db, _ = isolated_db
+    monkeypatch.setattr(job.baskets, "database", db)
+    unused = await _created(client_reference="job-unused")
+    monkeypatch.setattr(time, "time", lambda: _NEW["expires_at"] + ledger.RETENTION_SECONDS + 0.5)
+    monkeypatch.setenv(job.DISABLED_ENV, "1")
+    assert await job.run_agent_product_basket_purge() == {"skipped": "disabled"}
+    monkeypatch.delenv(job.DISABLED_ENV)
+    assert await job.run_agent_product_basket_purge() == {"deleted": 1, "cleared": 0}
+    assert await _read(unused) is None
+
+    async def absent():
+        return False
+    monkeypatch.setattr(job, "_installed", absent)
+    assert await job.run_agent_product_basket_purge() == {"skipped": "not_installed"}
