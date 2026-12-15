@@ -23,6 +23,10 @@ from utils.runtime_safety import is_production_runtime
 
 
 PREFIX = "AGENPAS_VIC_SANDBOX_"
+# The token host's edge answers 403 text/html to a request with no User-Agent (measured 12-16 on the testing host:
+# the same member GET is 403 without one and 200 with one). httpx.AsyncClient adds a default; a bare transport
+# does not, so name the client explicitly. A fixed product token: no version, host or environment detail.
+USER_AGENT = "pivota-backend"
 REMEDIATION = "AGENPAS_VIC_REMEDIATION_ENABLED"
 
 
@@ -114,7 +118,7 @@ async def _request(*, req: Request | None = None, action: str = "probe", lookup_
                 raise Unavailable
         request = httpx.Request(
             message.method, origin + message.path, json=message.body,
-            headers={**message.headers, "X-Api-Key": _key(), "Accept-Encoding": "identity"},
+            headers={**message.headers, "X-Api-Key": _key(), "Accept-Encoding": "identity", "User-Agent": USER_AGENT},
             extensions={"timeout": dict(connect=3., read=5., write=3., pool=1.)},
         )
         async with asyncio.timeout(8):
