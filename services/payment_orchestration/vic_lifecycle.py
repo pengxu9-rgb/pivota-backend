@@ -17,6 +17,9 @@ from services.payment_orchestration.vic_provider import Request, Response, VICPr
 
 
 REMEDIATION_ENABLED = "AGENPAS_VIC_REMEDIATION_ENABLED"
+#: One provider call, end to end. The hosted client waits up to 60 s for a write's answer (a draw took over 20 s
+#: on the testing host); cutting it shorter only turns an answer into "unknown" and a later read.
+PROVIDER_TIMEOUT_S = 75
 
 
 class Unavailable(Exception):
@@ -133,7 +136,7 @@ class Lifecycle:
                           "revoke": self._provider.revoke}[request.operation]
             else:
                 method = self._provider.reconcile
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(PROVIDER_TIMEOUT_S):
                 answer = await method(request)
             status = await ledger.record(request, answer)
         except Exception:

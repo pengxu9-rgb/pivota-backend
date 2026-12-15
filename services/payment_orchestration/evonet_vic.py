@@ -1,8 +1,9 @@
-"""Shopping Agent adapter for the Agenzo token API, offline or explicit local sandbox.
+"""Shopping Agent adapter for the Agenzo token API: offline (mock), laptop sandbox, or hosted.
 
-The token API and the A2A worker are separate. There is no production
-transport, registration, checkout, charge, runtime factory or fallback.
-We require independent vault evidence even for an HTTP 200 with ACTIVE.
+The token API and the A2A worker are separate. There is no checkout or charge
+here. We require independent vault evidence even for an HTTP 200 with ACTIVE.
+The hosted transport (evonet_vic_token_client.TokenClient) needs the broker
+(vic_broker.Broker) and its own switches; it is constructed only by vic_hosted.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from services.payment_orchestration import evonet_vic_review, evonet_vic_wire as wire
+from services.payment_orchestration import evonet_vic_review, evonet_vic_token_client as tokens, evonet_vic_wire as wire
 from services.payment_orchestration import saved_card_evidence, vic_review_binding
 from services.payment_orchestration.evonet_vic_sandbox import REMEDIATION, SandboxTransport
 from services.payment_orchestration.vic_provider import Request, Response, checked_response, validate_request
@@ -87,9 +88,18 @@ def _now() -> int:
     return int(time.time())
 
 
-def _enabled(action: str) -> bool:
+#: Writes (create, draw, revoke) on the hosted transport need this on top of AGENPAS_VIC_TOKEN_ENABLED, so reads
+#: and recovery can be switched on first.
+HOSTED_WRITES = "AGENPAS_VIC_TOKEN_WRITES_ENABLED"
+
+
+def _enabled(action: str, *, hosted: bool = False) -> bool:
     issuing = os.getenv(vic_review_binding.ENABLED) == "1" and os.getenv(saved_card_evidence.ENABLED) == "1"
     remediation = action in ("read", "revoke") and os.getenv(REMEDIATION) == "1"
+    if hosted:
+        # The client's own configuration pins the host to the runtime (production host only in production).
+        return (os.getenv(tokens.ENABLED_ENV) == "1" and (issuing or remediation)
+                and (action == "read" or os.getenv(HOSTED_WRITES) == "1"))
     return os.getenv("PIVOTA_ENV") == "test" and (issuing or remediation)
 
 
@@ -108,7 +118,10 @@ def _decision(route: Route, observed: wire.Observation, receipt: Receipt | None)
             or type(receipt.grant_revoked) is not bool):
         raise ValueError
     _check_route(req, receipt.route)
-    if receipt.route != route or receipt.observation != observed:
+    # A read of a PENDING token carries no link while the create's answer does (measured 12-16): the token and
+    # its status must agree, the link is the journal's.
+    if (receipt.route != route or receipt.observation.token_id != observed.token_id
+            or receipt.observation.status != observed.status):
         raise ValueError
     answer = checked_response(req, receipt.decision, now=_now())
     expected = {"PENDING": "challenge", "ACTIVE": "issued", "REVOKED": "revoked"}[observed.status]
@@ -120,10 +133,11 @@ def _decision(route: Route, observed: wire.Observation, receipt: Receipt | None)
 class EvonetVIC:
     """Per-session adapter. Use only via Lifecycle, with a test authority."""
 
-    def __init__(self, *, cookie: str, authority: Authority, transport: httpx.MockTransport | SandboxTransport):
-        if type(transport) is SandboxTransport:
+    def __init__(self, *, cookie: str, authority: Authority,
+                 transport: httpx.MockTransport | SandboxTransport | tokens.TokenClient):
+        if type(transport) in (SandboxTransport, tokens.TokenClient):
             if not _has_broker(authority):
-                raise ValueError("sandbox VIC journal required")
+                raise ValueError("VIC journal required")
         elif type(transport) is not httpx.MockTransport or authority is None:
             raise ValueError("offline VIC transport required")
         self._transport = transport
@@ -148,9 +162,12 @@ class EvonetVIC:
         unknown = Response(req, "unknown")
         transport = self._transport
         sandbox = type(transport) is SandboxTransport
-        if (not _enabled(action) or (not read and action != req.operation)
-                or (not sandbox and type(transport) is not httpx.MockTransport)
-                or (sandbox and (not transport.permitted(action) or not _has_broker(self._authority)))):
+        hosted = type(transport) is tokens.TokenClient
+        journaled = sandbox or hosted
+        if (not _enabled(action, hosted=hosted) or (not read and action != req.operation)
+                or (not journaled and type(transport) is not httpx.MockTransport)
+                or (sandbox and not transport.permitted(action))
+                or (journaled and not _has_broker(self._authority))):
             return unknown
         try:
             lookup_id = None
@@ -178,12 +195,27 @@ class EvonetVIC:
                     member_id=route.member_id, method_id=route.method_id)
                 if _now() >= min(deadline, req.expires_at):
                     return unknown
-            if not _enabled(action) or self._transport is not transport:
+            if not _enabled(action, hosted=hosted) or self._transport is not transport:
+                return unknown
+            if journaled and not _has_broker(self._authority):
                 return unknown
             if sandbox:
-                if not _has_broker(self._authority):
-                    return unknown
                 observed = await transport._observe(req, action=action, lookup_id=lookup_id, deadline=deadline, **ids)
+            elif hosted:
+                if deadline is not None and _now() >= deadline:
+                    return unknown
+                try:
+                    if read:
+                        observed = await transport.read(req, now=_now(), lookup_id=lookup_id, **ids)
+                    else:
+                        observed = await transport.send(req, now=_now(), **ids)
+                except tokens.Refused as refused:
+                    # Definite: nothing was issued. Over limit (the provider's leftover PENDING re-authorization
+                    # has no credential and is never shown to anyone) or the grant is no longer active. Anything
+                    # else stays unknown and is read again.
+                    if action in ("create", "draw") and refused.reason in ("over_limit", "not_active"):
+                        return checked_response(req, Response(req, "declined"), now=_now())
+                    return unknown
             else:
                 status, raw = await self._exchange(message)
                 observed = wire.parse(status, raw, request=req, **ids)
@@ -194,10 +226,13 @@ class EvonetVIC:
                     or (read and observed.token_id != lookup_id)
                     or (req.operation == "revoke" and observed.token_id != route.root_id)
                     or (req.operation == "draw" and observed.token_id == route.root_id)
-                    or (not sandbox and observed.payment_url is not None
-                        and urlsplit(observed.payment_url).netloc != _TEST_HOST)):
+                    or (not journaled and observed.payment_url is not None
+                        and urlsplit(observed.payment_url).netloc != _TEST_HOST)
+                    # Measured: the passkey page is served by the token API's own host.
+                    or (hosted and observed.payment_url is not None
+                        and urlsplit(observed.payment_url).netloc != transport.host)):
                 return unknown
-            if sandbox and await self._authority.journal(req.operation_id, observed) is not True:
+            if journaled and await self._authority.journal(req.operation_id, observed) is not True:
                 return unknown
             # The verifier receives only the operation ID. Never ask it to
             # echo this response, the request or a locally inferred status.

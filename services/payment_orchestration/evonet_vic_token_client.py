@@ -121,6 +121,11 @@ class TokenClient:
     def __repr__(self) -> str:
         return "TokenClient(<configured>)"
 
+    @property
+    def host(self) -> str:
+        """The allowlisted host (no key, no path). The passkey page is served from it (measured)."""
+        return httpx.URL(self._origin).host
+
     async def _exchange(self, method: str, path: str, *, headers: dict, body: dict | None, write: bool,
                         cap: int) -> tuple[int, bytes, str]:
         read_timeout = WRITE_READ_TIMEOUT_S if write else READ_TIMEOUT_S

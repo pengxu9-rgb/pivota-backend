@@ -169,7 +169,7 @@ class SandboxTransport:
         try:
             ids = dict(member_id=member_id, method_id=method_id, provider_id=provider_id, root_id=root_id)
             status, raw = await _request(req=req, action=action, lookup_id=lookup_id, deadline=deadline, **ids)
-            observed = wire.parse(status, raw, request=req, **ids)
+            observed = wire.parse(status, raw, request=req, read=action == "read", **ids)
             if observed.payment_url and not observed.payment_url.startswith(_origin() + "/"):
                 raise Unavailable
             return observed
