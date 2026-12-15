@@ -20,6 +20,7 @@ import db.agents as agents_db
 import routes.agent_commerce_purchases as door
 import routes.agent_commerce_reap as reap_routes
 import routes.agent_product_selections as route
+import services.purchase_request_fingerprint as request_fingerprint
 import services.reap_agentic_purchase as reap_svc
 from db import agent_product_selections as ledger
 from db.database import database
@@ -317,3 +318,197 @@ async def test_a_malformed_approval_is_400(page, bad):
     view = await quoted(page)
     response = await call(f"/{view['selection_id']}/approve", approval(view, **bad))
     assert response.json() == {"error": "invalid_selection_state"}
+
+
+# ── be#3145 review: the key first, proof before review_required ─────────────────────────────────────────────────
+
+
+OTHER = "49922977038614"
+
+
+async def _approve(view, **over):
+    return await call(f"/{view['selection_id']}/approve", approval(view, **over))
+
+
+async def _row(view):
+    return await ledger.read(selection_id=view["selection_id"], agent_id=AGENT)
+
+
+async def _open_but_lose_the_started_write(view, monkeypatch) -> str:
+    real_advance = ledger.advance
+
+    async def no_started(**kwargs):
+        if kwargs["to_phase"] == "started":
+            raise RuntimeError("the database went away")
+        return await real_advance(**kwargs)
+
+    monkeypatch.setattr(ledger, "advance", no_started)
+    first = await _approve(view)
+    monkeypatch.setattr(ledger, "advance", real_advance)
+    assert first.status_code == 200 and (await _row(view))["phase"] == "starting"
+    return first.json()["purchase"]["purchase_id"]
+
+
+@pytest.mark.parametrize("switch", ["lane_off", "agent_inactive", "agent_gone", "door_dark", "no_merchant_scope"])
+async def test_a_retry_from_starting_answers_the_keys_purchase_whatever_was_switched_off_since(page, monkeypatch, switch):
+    """The reviewer's probe: the first approve opened ap_, the `started` write failed, an operator switched something
+    off, the retry came. Before: RETRY 404, PHASE review_required, PURCHASES 1. Now: the key row first, no gate."""
+    view = await quoted(page)
+    purchase_id = await _open_but_lose_the_started_write(view, monkeypatch)
+    if switch == "lane_off":
+        monkeypatch.setattr(door, "_link_prepare_enabled", lambda agent_id: False)
+    elif switch == "agent_inactive":
+        page.agents[AGENT]["is_active"] = False
+    elif switch == "agent_gone":
+        del page.agents[AGENT]
+    elif switch == "door_dark":
+        monkeypatch.setenv(door.purchases.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "0")
+    else:
+        monkeypatch.setattr(route, "has_no_merchant_scope", lambda context: True)
+    retry = await _approve(view)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["phase"] == "started" and retry.json()["purchase_id"] == purchase_id
+    assert retry.json()["purchase"]["purchase_id"] == purchase_id
+    assert len(await a2a_rows()) == 1 and len(page.stubs.clicks) == 1
+    # A different approval on the recorded row is stale; the row is not stuck and no second purchase comes of it.
+    other = await _approve(view, variant_id=OTHER)
+    assert (other.status_code, other.json()) == (409, {"error": "selection_stale"})
+    assert len(await a2a_rows()) == 1
+
+
+@pytest.mark.parametrize("door_on", [True, False])
+async def test_a_purchase_the_owner_view_cannot_read_is_outcome_unknown_never_review_required(page, monkeypatch, door_on):
+    """A 404 is not proof: the dark replay answers `_dark()` for an ap_ its owner view cannot see, and `_a2a_accepted`
+    answers purchase_not_found. Either way the row stays `starting` (503)."""
+    view = await quoted(page)
+    await _open_but_lose_the_started_write(view, monkeypatch)
+    if not door_on:
+        monkeypatch.setenv(door.purchases.AGENT_PURCHASE_LEDGER_ENABLED_ENV, "0")
+
+    async def unseen(**kwargs):
+        return None
+
+    monkeypatch.setattr(door.a2a_purchase_view, "owner_view", unseen)
+    retry = await _approve(view)
+    assert (retry.status_code, retry.json()) == (503, {"error": "checkout_outcome_unknown"})
+    assert (await _row(view))["phase"] == "starting"
+    if not door_on:
+        return  # with the door off the lane gate refuses first; the key row case above is the dark one
+    # ... and the 404 straight from the create (the key row aside) is judged by its body.
+    monkeypatch.setattr(route, "_key_purchase", lambda row: _none())
+
+    async def not_found(**kwargs):
+        return reap_routes._not_found()
+
+    monkeypatch.setattr(door, "_create_attempt", not_found)
+    assert (await _approve(view)).json() == {"error": "checkout_outcome_unknown"}
+    assert (await _row(view))["phase"] == "starting"
+
+
+async def _none():
+    return None
+
+
+async def test_an_unjudgeable_key_fingerprint_keeps_starting(page, monkeypatch):
+    view = await quoted(page)
+
+    async def no_fingerprint_key(**kwargs):
+        raise reap_svc.PurchaseRefused(request_fingerprint.REFUSAL, "no purchase request hash key")
+
+    monkeypatch.setattr(reap_routes, "_replayed_purchase_id", no_fingerprint_key)
+    response = await _approve(view)
+    assert (response.status_code, response.json()) == (503, {"error": "checkout_outcome_unknown"})
+    assert (await _row(view))["phase"] == "starting" and await a2a_rows() == []
+
+
+async def test_an_unreadable_key_row_keeps_starting_and_opens_nothing(page, monkeypatch):
+    view = await quoted(page)
+    real = database.fetch_one
+
+    async def broken(query, *args, **kwargs):
+        if "FROM reap_agentic_purchase_keys" in str(query) and "idempotency_key = :idempotency_key" in str(query) \
+                and "request_hash" not in str(query):
+            raise RuntimeError("the database went away")
+        return await real(query, *args, **kwargs)
+
+    monkeypatch.setattr(database, "fetch_one", broken)
+    response = await _approve(view)
+    assert (response.status_code, response.json()) == (503, {"error": "checkout_outcome_unknown"})
+    assert (await _row(view))["phase"] == "starting" and await a2a_rows() == []
+
+
+async def test_a_refusal_that_races_an_open_answers_the_purchase_not_review_required(page, monkeypatch):
+    """`_definite_refusal` reads the key row right before the move: a refusal raised after the key opened a purchase
+    (here: the create opens it, then a later step refuses) records the purchase instead."""
+    view = await quoted(page)
+    real = door._create_attempt
+
+    async def open_then_refuse(**kwargs):
+        await real(**kwargs)
+        raise reap_svc.PurchaseRefused("merchant_not_eligible")
+
+    monkeypatch.setattr(door, "_create_attempt", open_then_refuse)
+    response = await _approve(view)
+    assert response.status_code == 200, response.text
+    assert response.json()["phase"] == "started" and len(await a2a_rows()) == 1
+
+
+async def test_a_purchase_opened_while_a_concurrent_refusal_moved_the_row_on_is_still_recorded(page, monkeypatch):
+    view = await quoted(page)
+    real = door._create_attempt
+
+    async def refused_meanwhile(**kwargs):
+        answer = await real(**kwargs)
+        row = await _row(view)  # another approve's refusal won the CAS while this one was opening
+        assert await ledger.advance(selection_id=row["selection_id"], agent_id=AGENT, expected_version=row["version"],
+                                    to_phase="review_required", from_phases=("starting",), now=1_000)
+        return answer
+
+    monkeypatch.setattr(door, "_create_attempt", refused_meanwhile)
+    response = await _approve(view)
+    assert response.status_code == 200, response.text
+    row = await _row(view)
+    assert row["phase"] == "started" and row["purchase_id"] == response.json()["purchase"]["purchase_id"]
+
+
+async def test_a_reapprove_after_review_required_with_another_variant_opens_it_once(page, monkeypatch):
+    """review_required now means the key opened nothing, so the re-approve (the same key, another variant and so
+    another request hash) opens its purchase: no idempotency_conflict, no row stuck in `starting`."""
+    view = await quoted(page)
+    page.agents[AGENT]["is_active"] = False
+    gone = await _approve(view)
+    assert (gone.status_code, gone.json()) == (404, {"error": "not_available"})
+    row = await _row(view)
+    assert row["phase"] == "review_required" and await key_rows() == []
+    page.agents[AGENT]["is_active"] = True
+    real_catalog = reap_routes._load_cart_link_item
+
+    async def sku(**kwargs):  # the store's second variant, as the catalog would name it
+        return f"sku:{kwargs['variant_id']}" if kwargs.get("variant_id") == OTHER else None
+
+    monkeypatch.setattr(reap_routes, "_resolve_selected_variant_key", sku)
+
+    async def either_variant(**kwargs):
+        facts, merchant, variant, basis = await real_catalog(**kwargs)
+        return facts, merchant, (OTHER if OTHER in str(kwargs.get("variant_key")) else variant), basis
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", either_variant)
+    drafted = await call(f"/{view['selection_id']}/state", {"version": row["version"], "action": "draft", "data": {}})
+    assert drafted.status_code == 200, drafted.text
+    requote = await call(f"/{view['selection_id']}/quote", {"version": drafted.json()["version"], "variant_id": OTHER})
+    assert requote.status_code == 200, requote.text
+    again = await call(f"/{view['selection_id']}/approve", approval(requote.json(), variant_id=OTHER))
+    assert again.status_code == 200, again.text
+    assert again.json()["phase"] == "started" and len(await a2a_rows()) == 1
+    assert [k["idempotency_key"] for k in await key_rows()] == [row["idempotency_key"]]
+
+
+@pytest.mark.parametrize("switch", ["market_off", "woo"])
+async def test_eligibility_runs_prepares_lane_checks_first(page, monkeypatch, switch):
+    row = await opened(page)
+    if switch == "market_off":
+        monkeypatch.setattr(door, "_link_market_enabled", lambda market, currency: False)
+    else:
+        monkeypatch.setattr(route.woo_cart, "is_woo_merchant", lambda domain: True)
+    response = await call(f"/{row['selection_id']}/eligibility", {"variant_ids": [VARIANT]})
+    assert (response.status_code, response.json()) == (404, {"error": "not_available"})

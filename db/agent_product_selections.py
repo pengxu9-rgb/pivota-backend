@@ -10,8 +10,12 @@ Rules the code keeps (the migration's CHECKs keep the ones a database can):
 - `idempotency_key` is minted once, at insert, and never changes. Opening the purchase reuses it, so a retry after a
   lost answer (or a crash between the CAS to `starting` and the purchase call) replays the same purchase instead of
   opening a second one. That is why `starting -> starting` is allowed: it is the retry, not a new attempt.
-- The approval (variant, unit price, display hash, time) is written once, on the move to `starting`, and never
-  rewritten.
+- The approval (variant, unit price, display hash, time) is written on each move from `verified` to `starting`, never
+  by the `starting -> starting` retry. A re-approve after `review_required` rewrites it under the SAME key; the route
+  moves a row to `review_required` only once the key row proves that key opened nothing
+  (routes/agent_product_selections._definite_refusal), so the rewritten approval can never sit beside a purchase.
+- A purchase the row's key opened is recorded (`-> started`) from any phase the row may have moved to while it was
+  opening (`starting`, `review_required`, `choosing`, `verified`), and past `expires_at` too: the purchase is real.
 - No buyer contact is ever stored: `data` refuses contact-shaped keys, and is cleared 72 hours after expiry.
 
 Callers supply server time in whole Unix seconds. Callers derive `agent_user_ref_hash` from the verified buyer token; this
@@ -33,11 +37,11 @@ TABLE = "agent_product_selections"
 PHASES = ("choosing", "verified", "starting", "started", "review_required", "closed")
 # from -> allowed to. A move to the same phase is a draft or re-quote (choosing/verified) or the open retry (starting).
 _TRANSITIONS: dict[str, frozenset[str]] = {
-    "choosing": frozenset({"choosing", "verified", "closed"}),
-    "verified": frozenset({"choosing", "verified", "starting", "closed"}),
+    "choosing": frozenset({"choosing", "verified", "started", "closed"}),
+    "verified": frozenset({"choosing", "verified", "starting", "started", "closed"}),
     "starting": frozenset({"starting", "started", "review_required"}),
     "started": frozenset({"closed"}),
-    "review_required": frozenset({"choosing", "closed"}),
+    "review_required": frozenset({"choosing", "started", "closed"}),
     "closed": frozenset(),
 }
 # Columns a transition may set, besides phase/version/updated_at. Everything else is fixed at insert.
@@ -50,6 +54,9 @@ MAX_LIFETIME_SECONDS = 7 * 24 * 3600
 
 _ID = re.compile(r"sel_[0-9a-f]{24}")
 _AGENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
+#: THE agent-id rule of the selection routes and this ledger (ids are minted `agent_<hex>`, db/agents.py); the gateway's
+#: selection token (src/selection/token.js AGENT_RE) carries the same rule.
+AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}\Z")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _CLIENT_REF = re.compile(r"[!-~]{1,128}")
 _USER_REF = re.compile(r"usr_[A-Za-z0-9_-]{8,64}")
@@ -204,7 +211,8 @@ async def advance(
     `from_phases` narrows where the move may start (default: every phase `to_phase` is reachable from). Allowed
     `changes`: data (mapping or None), offer_expires_at (int or None), approval ({variant_id, unit_minor,
     display_hash}, only on the move into `starting` from `verified`), purchase_id (only on the move to `started`).
-    A selection past `expires_at` takes only `closed`, and a `starting`/`started` one may still finish.
+    A selection past `expires_at` takes only `closed` and `started` (the purchase exists), and a `starting` one may
+    still finish.
     """
     if not (_str(selection_id, _ID) and _str(agent_id, _AGENT) and type(expected_version) is int
             and expected_version >= 1 and to_phase in _TRANSITIONS and _time(now) and set(changes) <= _WRITABLE):
@@ -257,7 +265,9 @@ async def advance(
 
     # Phase names come from the fixed tuple above, never from the caller's text.
     source_list = ", ".join(f"'{p}'" for p in PHASES if p in sources)
-    live = "" if to_phase == "closed" or sources <= {"starting", "started"} else " AND :now < expires_at"
+    live = "" if to_phase in ("closed", "started") or sources <= {"starting", "started"} else " AND :now < expires_at"
+    if to_phase == "started":
+        live += " AND approved_at IS NOT NULL"  # only a row that was approved can have opened a purchase
     sql = (f"UPDATE {TABLE} SET {', '.join(sets)}"
            f" WHERE selection_id = :selection_id AND agent_id = :agent_id AND version = :version"
            f" AND phase IN ({source_list}){live} RETURNING *")

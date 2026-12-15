@@ -68,6 +68,7 @@ from fastapi.responses import JSONResponse
 import db.agent_product_selections as selections
 import routes.agent_commerce_reap as reap_routes
 import routes.agent_commerce_woo_cart as woo_cart
+import services.purchase_request_fingerprint as request_fingerprint
 import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
@@ -89,7 +90,8 @@ _CREATE_BODY_MAX_BYTES = 4 * 1024
 _STATE_BODY_MAX_BYTES = selections.MAX_DATA_BYTES + 1024
 _TRUTHY = frozenset({"1", "true", "on", "yes"})
 
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
+# ONE agent-id rule, the ledger's (ids are minted `agent_<hex>`): an id the ledger would refuse is refused at the door.
+_AGENT_ID_RE = selections.AGENT_ID_RE
 _SELECTION_ID_RE = re.compile(r"^sel_[0-9a-f]{24}\Z")
 _CREATE_KEYS = frozenset({"product_url", "merchant_domain", "market_country", "client_reference",
                           "gateway_user_ref", "suggested_variant_id"})
@@ -262,6 +264,13 @@ async def create_product_selection(
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ):
     agent_id = str(context.agent_id)
+    # THE BUYER'S GATEWAY REF IS THE GATEWAY'S WORD. `gateway_user_ref` (usr_...) is the gateway's own session ref, which
+    # the buyer JWT cannot bind (that token carries the partner's user ref): it is accepted only on a request whose
+    # gateway identity VERIFIED (dial shadow or enforce, a valid Google-signed gateway token), never from a direct
+    # caller, whatever the dial. The page routes below are server to server (the internal key) and carry no buyer
+    # binding of their own BY DESIGN: the gateway's selection token binds the buyer there.
+    if gateway_channel.verified_identity(request.state) is None:
+        raise gateway_channel.gateway_required()
     try:
         owner = await purchases_door._owner_hash(agent_user, agent_id)
         fields = _create_fields(await _json_body(request, _CREATE_BODY_MAX_BYTES))
@@ -496,6 +505,9 @@ async def product_selection_eligibility(
         host, market = row["merchant_domain"], "US"
         domain = reap_routes._merchant_domain_key(host)
         currency = a2a_markets.currency_for(market)
+        # Prepare's lane checks, in its order (`_store_gates`): the market's switch and the Shopify-only lane.
+        if not purchases_door._link_market_enabled(market, currency) or woo_cart.is_woo_merchant(domain):
+            return _error(404, "not_available")
         _, _, normalized = reap_routes._product_selector(_prepare_body(row, ids[0]), host)
         eligible, refused = [], {}
         async with database.transaction():
@@ -534,12 +546,112 @@ def _same_approval(row: Mapping[str, Any], approval: Mapping[str, Any]) -> bool:
         approval["variant_id"], approval["unit_minor"], approval["display_hash"])
 
 
+class _OutcomeUnknown(Exception):
+    """What the row's open key opened cannot be read now: the row stays `starting` and the answer is 503."""
+
+
+_KEY_ROW_SQL = """
+    SELECT purchase_id FROM reap_agentic_purchase_keys
+     WHERE agent_id = :agent_id AND agent_user_ref_hash = :agent_user_ref_hash AND idempotency_key = :idempotency_key
+"""
+
+
+async def _key_purchase(row: Mapping[str, Any]) -> Optional[str]:
+    """What the row's own open key opened, read from the key row itself (reap_agentic_purchase_keys, the one table
+    every rail's open writes its key to): scoped to the row's agent and owner hash, with NO request hash, NO dial and NO
+    lane or agent gate, so it answers the same whatever an operator switched since the first approve.
+
+    A rail purchase id; None ONLY when the key opened nothing (no key row, or a refusal tombstone or retirement marker,
+    which name no purchase). Anything else raises `_OutcomeUnknown`: never a guess either way."""
+    from db.database import database
+
+    try:
+        found = await database.fetch_one(_KEY_ROW_SQL, {
+            "agent_id": row["agent_id"], "agent_user_ref_hash": row["agent_user_ref_hash"],
+            "idempotency_key": row["idempotency_key"]})
+    except Exception as exc:
+        logger.warning("product_selections: key row unreadable error_type=%s", type(exc).__name__)
+        raise _OutcomeUnknown() from None
+    if found is None:
+        return None
+    stored = str(dict(found).get("purchase_id") or "").strip()
+    if reap_routes._RAIL_PURCHASE_ID_RE.fullmatch(stored):
+        return stored
+    if stored.startswith(reap_routes._REFUSED_KEY_PREFIX):
+        return None
+    logger.warning("product_selections: key row names no purchase and no refusal")
+    raise _OutcomeUnknown()
+
+
+async def _record_started(row: Mapping[str, Any], purchase: Dict[str, Any]) -> JSONResponse:
+    """A purchase is open under the row's key: record it (-> started) and answer it. If the CAS from `starting` lost,
+    the row is read again; a row a concurrent refusal moved on (review_required, or a draft or quote after it) while
+    this purchase was opening is moved to `started` too, since the key row proves the purchase. A failed write leaves
+    the row as it is: the next approve's key lookup records it."""
+    purchase_id = purchase.get("purchase_id")
+    try:
+        started = await selections.advance(
+            selection_id=row["selection_id"], agent_id=row["agent_id"], expected_version=row["version"],
+            to_phase="started", from_phases=("starting",), now=_now(), purchase_id=purchase_id)
+        if started is None:  # another approve recorded it first, or a refusal moved the row on
+            started = await selections.read(selection_id=row["selection_id"], agent_id=row["agent_id"])
+            if started is not None and started["phase"] in _BEHIND_AN_OPEN_PURCHASE and not started["purchase_id"]:
+                started = await selections.advance(
+                    selection_id=started["selection_id"], agent_id=started["agent_id"],
+                    expected_version=started["version"], to_phase="started", from_phases=_BEHIND_AN_OPEN_PURCHASE,
+                    now=_now(), purchase_id=purchase_id) or started
+        if started is None:
+            started = row
+    except Exception as exc:
+        # The purchase is open; the row stays as it is and the next approve's key lookup records it.
+        logger.warning("product_selections: started write deferred error_type=%s", type(exc).__name__)
+        started = row
+    return _ok({**_page_view(started), "purchase": purchase})
+
+
+#: Phases a row can be in while a purchase its key opened is not yet recorded on it.
+_BEHIND_AN_OPEN_PURCHASE = ("starting", "review_required", "choosing", "verified")
+
+
+async def _answer_key_purchase(row: Mapping[str, Any], purchase_id: str) -> JSONResponse:
+    """The key opened `purchase_id`: answer it from the owner view (a read: no dial, no gate) and record it. A
+    selection opens on the A2A rail only, so any other rail's id, or a purchase the owner view cannot read, is the
+    outcome-unknown 503 and the row stays where it is: never review_required while a purchase exists."""
+    if not purchase_id.startswith("ap_"):
+        logger.warning("product_selections: the open key names a purchase on another rail")
+        return _error(503, "checkout_outcome_unknown")
+    try:
+        response = await purchases_door._a2a_accepted(purchase_id, row["agent_id"], row["agent_user_ref_hash"])
+    except Exception as exc:
+        logger.warning("product_selections: owner view unreadable error_type=%s", type(exc).__name__)
+        return _error(503, "checkout_outcome_unknown")
+    if response.status_code != 202:
+        return _error(503, "checkout_outcome_unknown")
+    return await _record_started(row, json.loads(response.body))
+
+
 async def _definite_refusal(row: Mapping[str, Any], response: JSONResponse) -> JSONResponse:
-    """Nothing was opened under the row's key: the selection waits for the buyer again (starting -> review_required)."""
+    """starting -> review_required ONLY WITH PROOF that the row's key opened nothing: the key row is read again right
+    before the move. A purchase under the key is answered and recorded instead; an unreadable key row keeps `starting`
+    (503). Re-approving from review_required reuses the key, so a second purchase can never come of it either."""
+    try:
+        existing = await _key_purchase(row)
+    except _OutcomeUnknown:
+        return _error(503, "checkout_outcome_unknown")
+    if existing is not None:
+        return await _answer_key_purchase(row, existing)
     await selections.advance(
         selection_id=row["selection_id"], agent_id=row["agent_id"], expected_version=row["version"],
         to_phase="review_required", from_phases=("starting",), now=_now())
     return response
+
+
+def _error_code(response: JSONResponse) -> Optional[str]:
+    try:
+        body = json.loads(response.body)
+    except (ValueError, TypeError):
+        return None
+    return body.get("error") if isinstance(body, dict) else None
 
 
 @internal_router.post("/{selection_id}/approve")
@@ -599,7 +711,17 @@ async def approve_product_selection(
 
 async def _open_from_selection(row: Dict[str, Any], consent_version: str, request: Request) -> JSONResponse:
     """`row` is in `starting` with its approval. The partner create's attempt, as the gateway's link-lane
-    start_purchase builds it (mcp-server/src/orchestratedPurchaseTool.js, collect_shipping)."""
+    start_purchase builds it (mcp-server/src/orchestratedPurchaseTool.js, collect_shipping).
+
+    THE KEY FIRST, before the agent, lane or any dial: a retry from `starting` (a lost answer, a failed `started`
+    write) whose key already opened a purchase gets THAT purchase, even after an operator switched the lane or the
+    agent off since. Only a key that opened nothing goes on to the gates and the open."""
+    try:
+        existing = await _key_purchase(row)
+    except _OutcomeUnknown:
+        return _error(503, "checkout_outcome_unknown")
+    if existing is not None:
+        return await _answer_key_purchase(row, existing)
     try:
         context = await _agent_context(row["agent_id"], request)
     except _Answer as answer:
@@ -632,6 +754,8 @@ async def _open_from_selection(row: Dict[str, Any], consent_version: str, reques
     except reap_svc.PurchaseRefused as exc:
         if purchases_door._names_the_callers_purchase(exc):
             return reap_routes._refused(exc)  # a purchase exists under the key: never review_required
+        if exc.reason == request_fingerprint.REFUSAL:
+            return _error(503, "checkout_outcome_unknown")  # the key could not be judged: outcome unknown, stays starting
         if exc.reason == "not_available_on_this_rail":
             return await _definite_refusal(row, _error(404, "not_available"))
         return await _definite_refusal(row, reap_routes._refused(exc))
@@ -640,20 +764,11 @@ async def _open_from_selection(row: Dict[str, Any], consent_version: str, reques
         return _error(503, "checkout_outcome_unknown")
 
     if response.status_code == 202:
-        purchase = json.loads(response.body)
-        purchase_id = purchase.get("purchase_id")
-        try:
-            started = await selections.advance(
-                selection_id=row["selection_id"], agent_id=row["agent_id"], expected_version=row["version"],
-                to_phase="started", from_phases=("starting",), now=_now(), purchase_id=purchase_id)
-            if started is None:  # another approve recorded it first
-                started = await selections.read(selection_id=row["selection_id"], agent_id=row["agent_id"])
-        except Exception as exc:
-            # The purchase is open; the row stays `starting` and the next approve replays it and records it.
-            logger.warning("product_selections: started write deferred error_type=%s", type(exc).__name__)
-            started = row
-        return _ok({**_page_view(started), "purchase": purchase})
-    if response.status_code == 404:
-        # The dark door: its replay found no purchase under the key, so nothing was opened.
+        return await _record_started(row, json.loads(response.body))
+    if response.status_code == 404 and _error_code(response) == "not_available":
+        # The door's dark 404 or a gate's: not proof by itself (the dark replay answers it for an `ap_` its owner view
+        # cannot see), so `_definite_refusal` reads the key row before any move.
         return await _definite_refusal(row, _error(404, "not_available"))
+    if response.status_code == 404:
+        return _error(503, "checkout_outcome_unknown")  # e.g. purchase_not_found from a replay: never review_required
     return response
