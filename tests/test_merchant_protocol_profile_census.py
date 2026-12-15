@@ -1799,7 +1799,7 @@ def test_a_shopify_store_at_its_own_currency_is_domestic(monkeypatch):
                                         "shopify", "seen_market", "seen_other")} == {
         "mkt_domestic": 1, "mkt_converted": 0, "mkt_other": 0, "mkt_unread": 0,
         "shopify": 1, "seen_market": 1, "seen_other": 0}
-    assert _plan(got) == {"domains": 1, "max_requests": 10, "pace_seconds": 1, "deadline_seconds": 1500,
+    assert _plan(got) == {"domains": 1, "max_requests": 12, "pace_seconds": 1, "deadline_seconds": 1500,
                           "market": "CA", "currency": "CAD"}
 
 
@@ -1878,13 +1878,79 @@ def test_a_relative_subfolder_redirect_is_this_hosts_and_is_followed(monkeypatch
     assert got.row("shop-a.example")["mkt_loc"] == asked.rstrip("/").rsplit("/", 1)[1]
 
 
-def test_the_www_sibling_root_is_followed(monkeypatch):
+def test_the_www_sibling_root_is_followed_after_its_own_robots(monkeypatch):
     net, got = _market_census(monkeypatch, {
         ("shop-a.example", H): _redirect("https://www.shop-a.example/"),
         ("www.shop-a.example", H): _home(),
     })
-    assert net.urls()[-1] == "https://www.shop-a.example/"
+    # The row read shop-a.example's robots.txt; the sibling's is read before its home page.
+    assert net.urls()[-3:] == ["https://shop-a.example/", "https://www.shop-a.example/robots.txt",
+                               "https://www.shop-a.example/"]
     assert got.row("shop-a.example")["mkt"] == "domestic"
+
+
+@pytest.mark.parametrize("sibling_robots,location,code", [
+    (_robots("User-agent: *\nDisallow: /$\n"), "https://www.shop-a.example/", "robots_disallowed"),
+    (_robots("User-agent: *\nDisallow: /en-ca\n"), "https://www.shop-a.example/en-ca", "robots_disallowed"),
+    (_raw(500), "https://www.shop-a.example/", "robots_unavailable"),
+    (_redirect("https://elsewhere.example/robots.txt"), "https://www.shop-a.example/en-ca/", "robots_unavailable"),
+])
+def test_the_siblings_robots_decide_its_home_page(monkeypatch, sibling_robots, location, code):
+    # shop-a.example's own robots.txt allows everything (404); the sibling's does not, or cannot be read.
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", H): _redirect(location),
+        ("www.shop-a.example", R): sibling_robots,
+        ("www.shop-a.example", H): _home(), ("www.shop-a.example", "/en-ca"): _home(),
+        ("www.shop-a.example", "/en-ca/"): _home(),
+    })
+    assert "https://www.shop-a.example/robots.txt" in net.urls()
+    assert net.urls()[-1] != location
+    assert all(u != location for u in net.urls())
+    assert (got.row("shop-a.example")["mkt_home"], got.row("shop-a.example")["mkt"]) == (code, "unread")
+
+
+def test_a_hop_to_the_host_whose_robots_the_row_read_reads_none_again(monkeypatch):
+    # robots.txt redirected to www, so www answered it for both names: www's home page redirecting to
+    # the apex asks for no robots.txt again, and neither does a subfolder on the same host.
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", R): _redirect("https://www.shop-a.example/robots.txt"),
+        ("www.shop-a.example", R): _robots("User-agent: *\nAllow: /\n"),
+        ("www.shop-a.example", H): _redirect("https://shop-a.example/en-ca"),
+        ("shop-a.example", "/en-ca"): _home(),
+    })
+    assert sum(1 for u in net.urls() if u.endswith("/robots.txt")) == 2  # the first and its one hop
+    assert net.urls()[-2:] == ["https://www.shop-a.example/", "https://shop-a.example/en-ca"]
+    assert got.row("shop-a.example")["mkt"] == "domestic"
+    net, _ = _market_census(monkeypatch, {
+        ("shop-a.example", H): _redirect("/en-ca"), ("shop-a.example", "/en-ca"): _home()})
+    assert sum(1 for u in net.urls() if u.endswith("/robots.txt")) == 1
+    # ...and www, which answered robots.txt, redirecting to its own subfolder reads none again either.
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", R): _redirect("https://www.shop-a.example/robots.txt"),
+        ("www.shop-a.example", R): _robots("User-agent: *\nAllow: /\n"),
+        ("www.shop-a.example", H): _redirect("/en-ca/"),
+        ("www.shop-a.example", "/en-ca/"): _home(),
+    })
+    assert sum(1 for u in net.urls() if u.endswith("/robots.txt")) == 2
+    assert net.urls()[-1] == "https://www.shop-a.example/en-ca/"
+    assert got.row("shop-a.example")["mkt"] == "domestic"
+
+
+def test_the_siblings_robots_at_the_deadline_asks_nothing_more(monkeypatch):
+    net = Net({("www.shop-a.example", H): _home()})
+
+    def home_then_late(request: httpx.Request) -> httpx.Response:
+        net.now += 10_000  # the deadline passes while the first home page answers
+        return _redirect("https://www.shop-a.example/")(request)
+
+    net.routes[("shop-a.example", H)] = home_then_late
+    monkeypatch.setenv(census.FLAG, "on")
+    lines: List[str] = []
+    census.main(["--domains", "shop-a.example", "--market", "CA"], out=lines.append, **net.seams())
+    row = Run(0, lines).row("shop-a.example")
+    assert "https://www.shop-a.example/robots.txt" not in net.urls()
+    assert "https://www.shop-a.example/" not in net.urls()
+    assert (row["mkt_home"], row["mkt"]) == (None, "unread")
 
 
 @pytest.mark.parametrize("location", [
@@ -1899,6 +1965,26 @@ def test_any_other_home_redirect_is_refused_and_not_requested(monkeypatch, locat
     assert sum(1 for r in net.requests if r.url.path not in (R, U, A)) == 1
     assert got.row("shop-a.example")["mkt_home"] == "redirect_refused"
     assert got.row("shop-a.example")["mkt"] == "unread"
+
+
+@pytest.mark.parametrize("location,loc", [
+    ("https://shop-a.example/en-us", "en-us"), ("/en-us/", "en-us"), ("/us", "us"), ("/fr", "fr"),
+    ("https://www.shop-a.example/en-gb", "en-gb"), ("/ca-fr", "ca-fr"),
+])
+def test_another_markets_subfolder_is_recorded_and_not_asked(monkeypatch, location, loc):
+    net, got = _market_census(monkeypatch, {("shop-a.example", H): _redirect(location),
+                                            ("shop-a.example", "/" + loc): _home("USD")})
+    assert sum(1 for r in net.requests if r.url.path not in (R, U, A)) == 1  # the home page only
+    row = got.row("shop-a.example")
+    assert (row["mkt_home"], row["mkt_loc"], row["mkt"]) == ("redirect_other_market", loc, "unread")
+
+
+@pytest.mark.parametrize("location", ["/ca", "/en-ca", "/fr-ca/"])
+def test_this_markets_subfolders_are_followed(monkeypatch, location):
+    net, got = _market_census(monkeypatch, {("shop-a.example", H): _redirect(location),
+                                            ("shop-a.example", location): _home()})
+    assert net.urls()[-1] == "https://shop-a.example" + location
+    assert got.row("shop-a.example")["mkt"] == "domestic"
 
 
 def test_a_second_home_redirect_is_refused(monkeypatch):
@@ -1996,7 +2082,7 @@ def test_with_woo_a_store_api_product_gives_the_currency(monkeypatch):
     assert _mkt(got.row("shop-a.example")) == {
         "mkt_home": 200, "mkt_loc": None, "plat": "woocommerce", "cur": "CAD", "rate": None, "seen": None,
         "page_cur": [], "woo_cur": "CAD", "mkt": "domestic"}
-    assert _plan(got)["max_requests"] == 12
+    assert _plan(got)["max_requests"] == 14
 
 
 @pytest.mark.parametrize("woo,wp_route", [(False, _json(WP_WOO)), (True, _raw(404))])
