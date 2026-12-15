@@ -2,8 +2,8 @@
 
 A partner agent hands Pivota products from up to 5 stores for its signed-in buyer; the buyer finishes choosing and
 approves once on a Pivota page. The basket's only state is backend rows (db/agent_product_baskets.py, migration 327).
-These routes write and read them. Nothing here quotes a price, records the approval, opens a purchase or calls a
-rail: the per-store check and the approval are the next step.
+These routes write and read them: the per-store check prices each store's lines, the approval writes every store's
+limit, and the placing driver (jobs/agent_product_basket_place) opens the purchases. Nothing here calls a rail.
 
 PARTNER CREATE   POST /agent/v2/commerce/baskets (the gateway's `create_basket` tool).
   AUTH    agent key + the buyer's JWT, through the gateway only (utils/purchase_gateway_channel, route
@@ -42,6 +42,16 @@ GATEWAY READ/STATE   /agent/internal/commerce/baskets (the buyer's page, server 
                             200 the basket | 409 basket_stale (lost the compare-and-set, or the phase does not take
                             that action: re-read) | 400 invalid_basket_state | 404.
 
+GATEWAY CHECK   POST /agent/internal/commerce/baskets/{basket_id}/check (one store, the buyer's variants for its lines).
+  BODY    exactly {version, store_no, variants: {"<line_no>": "<variant_id>"}} for every line of that store.
+  CHECK   each line through the product-link preview the selection quote runs (`_prepare_link_selection`: the lane's,
+          the store's and the seller's gates, the live or indexed price), at the line's quantity; one currency for
+          the store. The store's limit is the single checkout's own ceiling (`checkout_ceiling`, allowance_v1: the
+          items, a tax allowance and ONE shipping allowance per store).
+  WRITE   data.checks[store_no] = {lines, currency, limit_minor, parts, checked_until (+QUOTE_TTL)}; the basket goes
+          `ready` once every store left has a check, else stays `choosing`. A refusal names the line
+          ({error, line_no}) and changes nothing; the buyer changes that line's pick or removes the store.
+
 THE BUYER IS PRESENT AT THE MONEY STEP (ADR-035 D7.1). The page's link is a bearer link the agent also holds, so it
 proves nothing about the buyer. Approve and reapprove each need a proof of the buyer's presence (a passkey or a wallet
 sign-in) that services/agent_basket_presence's verifier confirms for EXACTLY that scope; the ledger keeps each proof
@@ -54,8 +64,8 @@ GATEWAY PRESENCE START   POST /agent/internal/commerce/baskets/{basket_id}/prese
           refusals, or buyer_presence_refused {reason} | 503 buyer_presence_unavailable.
 
 GATEWAY APPROVE   POST /agent/internal/commerce/baskets/{basket_id}/approve (the buyer's one "Confirm with passkey").
-  PRE     the basket is `ready`: every store left has a current check in `data.checks` (written by the per-store
-          check, the next step): {lines: [{line_no, variant_id, unit_minor, quantity}], limit_minor, checked_until}.
+  PRE     the basket is `ready`: every store left has a current check in `data.checks` (written by GATEWAY CHECK
+          above): {lines: [{line_no, variant_id, unit_minor, quantity}], limit_minor, checked_until}.
           The page reads `checks`, `limits` and `line_set_digest` from GET while ready, shows them, and echoes them.
   BODY    exactly {version, limits: {"<store_no>": minor}, line_set_digest, display_hash, consent_version,
           presence_ref}: presence_ref is the reference the presence start answered, after the buyer's passkey.
@@ -509,6 +519,122 @@ async def update_basket(
     if moved is None:
         return _error(409, "basket_stale")
     return _ok(_page_view(moved))
+
+
+QUOTE_TTL_SECONDS = 15 * 60
+
+
+def _check_body(body: Optional[Dict[str, Any]], basket: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    if body is None or set(body) != {"version", "store_no", "variants"} or type(body["version"]) is not int:
+        return None
+    number, variants = body["store_no"], body["variants"]
+    if type(number) is not int or not isinstance(variants, dict):
+        return None
+    own = [line for line in _lines(basket) if line["store_no"] == number]
+    if not own or set(variants) != {str(line["line_no"]) for line in own}:
+        return None
+    if not all(type(v) is str and _VARIANT_RE.fullmatch(v) for v in variants.values()):
+        return None
+    return {"version": body["version"], "store_no": number, "own": own, "variants": variants}
+
+
+class _LineRefused(Exception):
+    def __init__(self, response: JSONResponse):
+        super().__init__()
+        self.response = response
+
+
+async def _priced_line(context: AgentContext, line: Mapping[str, Any], variant: str) -> Dict[str, Any]:
+    """One line through the selection quote's own preview. A refusal names the line."""
+    request = reap_routes.PreparePurchaseSelectionRequest(
+        item_source="cart_link", merchant_domain=line["merchant_domain"], product_url=line["product_url"],
+        variant_id=variant, quantity=line["quantity"], market_country="US")
+    try:
+        prepared = await purchases_door._prepare_link_selection(context, request)
+    except reap_svc.PurchaseRefused as exc:
+        reason = "not_available" if exc.reason == "not_available_on_this_rail" else exc.reason
+        raise _LineRefused(_error(409, reason, line_no=line["line_no"]))
+    if prepared.status_code != 200:
+        raise _LineRefused(_error(409, "not_available", line_no=line["line_no"]))
+    selected = json.loads(prepared.body)["selection"]
+    unit, currency = selected.get("unit_price_minor"), selected.get("currency")
+    if str(selected.get("variant_id")) != variant:
+        raise _LineRefused(_error(409, "row_variant_unverified", line_no=line["line_no"]))
+    if type(unit) is not int or not 0 < unit < 2**53 or not isinstance(currency, str):
+        raise _LineRefused(_error(409, "price_unavailable", line_no=line["line_no"]))
+    return {"line_no": line["line_no"], "variant_id": variant, "unit_minor": unit, "quantity": line["quantity"],
+            "currency": currency, "product_name": selected.get("product_name"),
+            "variant_title": selected.get("variant_title")}
+
+
+def _store_limit(items_minor: int, currency: str) -> Dict[str, Any]:
+    """The single checkout's own ceiling over the store's items: one tax allowance, one shipping allowance."""
+    from services.payment_orchestration import a2a_rail_worker as worker
+
+    try:
+        ceiling, source = worker.checkout_ceiling({"currency": currency, "our_price_minor": items_minor, "quantity": 1})
+    except worker.CeilingRefused as exc:
+        raise _LineRefused(_error(409, str(exc.code).lower()))
+    parts = worker.allowance_parts({"ceiling_source": source, "quoted_total_minor": ceiling, "currency": currency,
+                                    "our_price_minor": items_minor, "quantity": 1})
+    return {"limit_minor": ceiling, "parts": parts}
+
+
+@internal_router.post("/{basket_id}/check")
+async def check_basket_store(
+    basket_id: str,
+    request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """One store's lines priced and its limit set (see the module docstring)."""
+    if not str(x_agenpas_agent_id or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, x_agenpas_agent_id)
+    if scoped is None:
+        return _error(404, "basket_not_found")
+    raw = await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES)
+    try:
+        basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+        if basket is None:
+            return _error(404, "basket_not_found")
+        body = _check_body(raw, basket)
+        if body is None:
+            return _error(400, "invalid_basket_state")
+        store = next((s for s in basket["stores"] if s["store_no"] == body["store_no"]), None)
+        if (basket["phase"] not in _BEFORE_APPROVAL or basket["version"] != body["version"]
+                or store is None or store["state"] != "pending"):
+            return _error(409, "basket_stale")
+        context = await selection_routes._agent_context(basket["agent_id"], request)
+        priced = [await _priced_line(context, line, body["variants"][str(line["line_no"])]) for line in body["own"]]
+        currencies = {p["currency"] for p in priced}
+        if len(currencies) != 1:
+            return _error(409, "currency_mismatch")
+        currency = currencies.pop()
+        limit = _store_limit(sum(p["unit_minor"] * p["quantity"] for p in priced), currency)
+        now = _now()
+        data = dict(basket["data"] or {})
+        checks = dict(_checks(basket))
+        checks[str(body["store_no"])] = {
+            "lines": [{k: p[k] for k in ("line_no", "variant_id", "unit_minor", "quantity", "product_name",
+                                          "variant_title")} for p in priced],
+            "currency": currency, "limit_minor": limit["limit_minor"], "parts": limit["parts"],
+            "checked_until": now + QUOTE_TTL_SECONDS,
+        }
+        data["checks"] = checks
+        open_stores = {str(s["store_no"]) for s in _open_stores(basket)}
+        to_phase = "ready" if open_stores <= set(checks) else "choosing"
+        updated = await baskets.advance(basket_id=scoped[0], agent_id=scoped[1], expected_version=body["version"],
+                                        to_phase=to_phase, now=now, data=data)
+        if updated is None:
+            return _error(409, "basket_stale")
+    except selection_routes._Answer as answer:
+        return answer.response
+    except _LineRefused as refused:
+        return refused.response
+    except Exception as exc:
+        logger.warning("baskets: check failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    return _ok(_page_view(updated))
 
 
 def _approve_body(body: Optional[Dict[str, Any]], keys: frozenset = _APPROVE_KEYS) -> Optional[Dict[str, Any]]:
