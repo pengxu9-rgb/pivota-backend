@@ -760,21 +760,22 @@ requires of it:
   a prod key into a trusted voucher here. Agents exist in the sandbox only through step 14.
 
 **Check:** the import prints `DONE` (exit 0; `REFUSED` is exit 2) and its row counts match the
-manifest. **Rollback for all of step 10:** re-create the database
-(`gcloud --project "$SANDBOX_PROJECT" sql databases delete pivota --instance sandbox-pg`, then
-`bootstrap_sandbox.sh sql`), and start again at 10a.
-No daily schedule (decided 2026-12-06): the copy is refreshed by hand, by running 10c again. In
-the sandbox a Tier B cart-link verdict stays fresh for 30 days (`TIERB_CART_LINK_MAX_AGE_HOURS=720`
-in the web/worker profiles, ENV_PROFILE.md; 48 h everywhere else, db/tierb_cart_link_eligibility.py),
-counted from when prod last checked the store. So run 10c again within about four weeks of the last
-copy, or the copied merchants leave the cart-link path.
-**Known limit of a re-run (not yet fixed):** `relgraph_reviewed_ingredient_evidence` and
-`relgraph_reviewed_seller_evidence` are append-only in the schema (row triggers refuse UPDATE and
-DELETE, a statement trigger refuses TRUNCATE). The first import only inserts, so it passes. A second
-import updates the rows it already wrote and deletes the ones prod no longer has, so while either
-table holds rows a re-run of 10c FAILS on those triggers. The import is one transaction: it rolls back
-whole and the sandbox keeps the previous copy. Until the import handles these two tables, refresh by
-re-creating the database and starting again at 10a (the rollback above), not by re-running 10c.
+manifest. The import runs in one transaction. On a refusal retain the last successful
+copy, resolve the cause and retry. A database rebuild destroys developers’ keys and test
+orders. Reserve it for a failed initial bootstrap before onboarding anyone.
+
+**Refresh by hand** (owner decision, 2026-12-06). There are two independent deadlines.
+Tier B merchant eligibility lasts 30 days in the sandbox, measured from the store check.
+A Shopify cart proof lasts **seven days** from its own storefront observation. A newer
+import time does not renew either. Check both before advertising a working purchase example.
+Plan the next refresh before the earlier deadline. See [catalog refresh checks](../../../docs/sandbox/catalog_copy.md#refresh-checks).
+
+A repeated import preserves the two append-only relgraph reviewed evidence tables. It
+inserts new evidence IDs and verifies the complete result against the staged copy. An
+edited or missing record aborts the transaction. For all other mirrored tables the
+delete-missing policy still applies. Check dependent rows and cascading foreign keys
+before a full refresh on a shared sandbox. Never drop a trigger or reset the sandbox to
+make a refresh pass.
 
 ## Step 11. Deploy the release (web → worker → gateway → agenpaz)
 
