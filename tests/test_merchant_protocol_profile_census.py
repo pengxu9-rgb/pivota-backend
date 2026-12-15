@@ -1987,6 +1987,21 @@ def test_this_markets_subfolders_are_followed(monkeypatch, location):
     assert got.row("shop-a.example")["mkt"] == "domestic"
 
 
+@pytest.mark.parametrize("second", ["https://www.shop-a.example/en-ca", "https://www.shop-a.example/en-us"])
+def test_a_second_redirect_reads_nothing_about_its_target(monkeypatch, second):
+    # home -> /en-ca -> www/en-ca: the one hop is spent, so www's robots.txt (which would disallow) is not read,
+    # nothing more is asked, and the row says what is true: the redirect was refused (review of 2026-12-15).
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", H): _redirect("/en-ca"),
+        ("shop-a.example", "/en-ca"): _redirect(second),
+        ("www.shop-a.example", R): _robots("User-agent: *\nDisallow: /\n"),
+        ("www.shop-a.example", "/en-ca"): _home(), ("www.shop-a.example", "/en-us"): _home(),
+    })
+    assert all("www.shop-a.example" not in u for u in net.urls())
+    row = got.row("shop-a.example")
+    assert (row["mkt_home"], row["mkt_loc"], row["mkt"]) == ("redirect_refused", "en-ca", "unread")
+
+
 def test_a_second_home_redirect_is_refused(monkeypatch):
     net, got = _market_census(monkeypatch, {
         ("shop-a.example", H): _redirect("https://shop-a.example/en-ca"),

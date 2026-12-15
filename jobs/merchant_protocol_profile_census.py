@@ -172,7 +172,10 @@ on the same host ("/en-ca/"); nothing else is followed. A subfolder of another m
 asked: `mkt_home` says `redirect_other_market` and `mkt_loc` says where the store sent this visitor.
 When the redirect goes to the www sibling (or the apex) and that host's robots.txt was not the one this
 row read, its robots.txt is read first (with its one redirect, under the same guards and pace) and must
-allow the path; one it cannot read allows nothing (`robots_unavailable`). No
+allow the path; one it cannot read allows nothing (`robots_unavailable`). That read happens at most once
+per row; if the sibling's robots.txt redirects back to the first host, that host's file is fetched again
+through the redirect. A second redirect is refused (`redirect_refused`) without reading anything about
+it, robots.txt included. No
 cart, checkout, account or search path is ever asked: Shopify's default robots.txt disallows /cart, so
 the cart's currency is never read. Each row ends with nine more keys:
 
@@ -206,6 +209,8 @@ storing run's requests stay what they were.
 Known limits of `--market` (review of 2026-12-15):
   * a one-part subfolder is read as a country (`/ca`), never as a language (`/fr`): a store that sends a
     Canadian visitor to `/fr` is `redirect_other_market`.
+  * a subfolder that puts the country first (`/ca-en`, `/ca-fr`) is `redirect_other_market`, and one in
+    capitals (`/EN-CA`) is `redirect_refused`. Both are undercounts: such a store's Canadian page is not read.
   * `priceCurrency` is read only as a JSON key, and `og:price:currency` only as a meta tag whose
     `property` (or `name`) and `content` sit next to each other, in either order.
 
@@ -891,6 +896,8 @@ async def fetch_home(
             return Fetched("fetch_failed", None, None), locale
         if status not in _REDIRECT_STATUSES:
             return Fetched(status, body, host), locale
+        if _attempt != "first":
+            break  # the one hop is spent: nothing about this second redirect is read, robots.txt included
         hop = home_redirect(host, location or "")
         if hop is None:
             return Fetched("redirect_refused", None, None), locale
@@ -1352,15 +1359,14 @@ async def run(
                             if robots.host:
                                 read[robots.host] = robots
 
+                            # fetch_home asks this at most once (for its one hop), so a host not in
+                            # `read` is fetched at most once per row.
                             async def allows(on: str, path: str, _read: Dict[str, Fetched] = read) -> Optional[str]:
                                 fetched_robots = _read.get(on)
                                 if fetched_robots is None:
                                     fetched_robots = await fetch_well_known(client, on, ROBOTS_PATH, **ask)
                                     if fetched_robots.code == CODE_DEADLINE:
                                         return CODE_DEADLINE
-                                    _read[on] = fetched_robots
-                                    if fetched_robots.host:
-                                        _read.setdefault(fetched_robots.host, fetched_robots)
                                 on_state, on_allowed, _ = read_robots(on, fetched_robots, (path,))
                                 if on_allowed.get(path) is True:
                                     return None
