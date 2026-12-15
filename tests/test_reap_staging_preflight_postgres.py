@@ -295,6 +295,12 @@ VALUES: Dict[Any, Any] = {
     ("vic_operations", "amount_minor"): "2500",
     ("vic_operations", "kind"): "'draw'", ("vic_operations", "status"): "'issued'",
     ("vic_operations", "review_expires_at"): "100", ("vic_operations", "challenge_ref"): "NULL",
+    # 324: a verified draw's row. A draw names its root and reference, holds no grant/challenge alias or link.
+    ("vic_provider_journal", "kind"): "'draw'", ("vic_provider_journal", "state"): "'verified'",
+    ("vic_provider_journal", "observed"): "'ACTIVE'", ("vic_provider_journal", "grant_alias"): "NULL",
+    ("vic_provider_journal", "challenge_alias"): "NULL", ("vic_provider_journal", "challenge_cipher"): "NULL",
+    ("vic_provider_journal", "challenge_expires_at"): "NULL", ("vic_provider_journal", "pending_seen_at"): "NULL",
+    ("vic_provider_journal", "passkey_seen_at"): "NULL",
     ("acp_checkout_sessions", "status"): "'completed'", ("acp_delegate_allowances", "used"): "true",
     ("agent_issued_cards", "status"): "'revoked'", ("agent_purchase_events", "status"): "'handed_over'",
     ("agent_webhook_deliveries", "status"): "'delivered'", ("authorization_tokens", "used_at"): "now()",

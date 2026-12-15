@@ -128,7 +128,7 @@ def _emptied(nested: object) -> bool:
     return type(nested) is dict and all(nested.get(k) in (None, "") for k in _CREDENTIAL_FIELDS)
 
 
-def _observation(envelope: object, expected: dict) -> Observation:
+def _observation(envelope: object, expected: dict, *, read: bool = False) -> Observation:
     if (type(envelope) is not dict or envelope.get("code") != "0000"
             or envelope.keys() - {"code", "message", "data"}):
         raise ValueError(_INVALID)
@@ -157,7 +157,9 @@ def _observation(envelope: object, expected: dict) -> Observation:
             raise ValueError(_INVALID)
     url = data.get("payment_url")
     if status == "PENDING":
-        if not _challenge(url):
+        # A read of a PENDING token carries no link (measured 12-16 by GET and by list); only the create's own
+        # answer does. A link that IS present must still be well formed.
+        if not _challenge(url) and not (read and url is None):
             raise ValueError(_INVALID)
     elif url is not None:
         raise ValueError(_INVALID)
@@ -165,7 +167,8 @@ def _observation(envelope: object, expected: dict) -> Observation:
 
 
 def parse(status_code: int, raw: bytes, *, request: Request | None = None, member_id: str | None = None,
-          method_id: str | None = None, provider_id: str | None = None, root_id: str | None = None) -> Observation:
+          method_id: str | None = None, provider_id: str | None = None, root_id: str | None = None,
+          read: bool = False) -> Observation:
     """Project a bounded success envelope. Treat every error as inconclusive."""
     if type(status_code) is not int or not 200 <= status_code < 300 or type(raw) is not bytes or len(raw) > 65_536:
         raise ValueError(_INVALID)
@@ -187,7 +190,8 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
         raise ValueError(_INVALID)
     try:
         return _observation(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
-                                       parse_constant=_reject_number, parse_float=_reject_number), expected)
+                                       parse_constant=_reject_number, parse_float=_reject_number), expected,
+                            read=read)
     except (ValueError, RecursionError):
         # Discard decoder exceptions, which can contain the entire response.
         pass
