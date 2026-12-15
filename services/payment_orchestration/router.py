@@ -31,6 +31,11 @@ the answer.
      currency_unsupported     the shown currency is not the currency of a market switched on for the
                               rail (a2a_markets.enabled_currencies, `A2A_RAIL_MARKETS`: USD only by
                               default; the rail's amount has no currency field)
+     currency_unmeasured      the shown currency's market is switched on, but the rail's token step was never
+                              measured to read that currency (it is neither USD nor in
+                              a2a_rail.TOKEN_CURRENCY_FIELD): the worker would mint nothing for it
+                              (`token_currency_unmeasured`), so the rail is not taken. With no choice the
+                              request goes to Reap, as for a market that is off.
      currency_market_mismatch the shown currency is not the market's own (a2a_markets.currency_for): a CA
                               purchase shown in USD never takes the rail
      amount_limit_unset       A2A_RAIL_MAX_TOTAL_MINOR is SET but names no usable cap ("lots", "USD:0"): what
@@ -287,6 +292,11 @@ def a2a_unavailable_reason(
         return "merchant_not_proven"
     if str(currency or "").upper() not in a2a_markets.enabled_currencies():
         return "currency_unsupported"
+    if str(currency).upper() != "USD" and str(currency).upper() not in a2a_rail.TOKEN_CURRENCY_FIELD:
+        # The market is on, but the rail's token step was never measured to read this currency
+        # (a2a_rail.TOKEN_CURRENCY_FIELD): the worker would refuse it only after the purchase was opened, a card
+        # bound and perhaps the buyer's choice awaited. Dropped here instead, before anything is written.
+        return "currency_unmeasured"
     if a2a_markets.currency_for(market_country) != str(currency or "").upper():
         return "currency_market_mismatch"
     if cap_set() and not max_total_minor():
