@@ -41,9 +41,26 @@ def _identifier(value: object) -> bool:
     return type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value) is not None
 
 
+def _card_like(digits: str) -> bool:
+    # Keep checksum-valid digit sequences out of the token path even inside
+    # a UUID. The rightmost digit is the check digit.
+    total = 0
+    for i, char in enumerate(reversed(digits)):
+        x = int(char) * (2 if i % 2 else 1)
+        total += x - 9 if x > 9 else x
+    return total % 10 == 0
+
+
 def _token(value: object) -> bool:
-    return (_identifier(value) and value.startswith("ptk_") and len(value) > 4
-            and not re.search(r"[0-9]{13,}", value))
+    if not _identifier(value) or not value.startswith("ptk_") or len(value) <= 4:
+        return False
+    runs = re.findall(r"[0-9]{13,}", value)
+    if not runs:
+        return True
+    # The testing host also issues compact UUIDv4 references. Random hex
+    # occasionally includes a long run of digits. Keep this exception narrow.
+    return (re.fullmatch(r"ptk_[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}", value) is not None
+            and all(len(run) <= 19 and not _card_like(run) for run in runs))
 
 
 def _scope(req: Request, member_id: str | None, method_id: str | None, provider_id: str | None,
@@ -141,13 +158,20 @@ def _observation(envelope: object, expected: dict, *, create_read: bool, draw: b
     for field, value in (("type", "network_token"), ("payment_brand", "visa")):
         if (status != "REVOKED" or field in data) and data.get(field) != value:
             raise ValueError(_INVALID)
-    if "network_token" in data and status != "ACTIVE":
-        raise ValueError(_INVALID)
     for key in ("visa", "network_token"):
         if key not in data:
             continue
         nested = data[key]
-        if (type(nested) is not dict or not _consistent(nested, expected)
+        if key == "network_token" and status != "ACTIVE":
+            # On a status-only GET the testing host includes this exact
+            # placeholder before the passkey. No credential or proof exists.
+            empty = dict(brand="", eci="", cryptogram="", expiry_date="", value="",
+                         dynamic_data_type="TAVV", cvv="")
+            if status == "PENDING" and create_read and "payment_url" not in data and nested == empty:
+                continue
+            raise ValueError(_INVALID)
+        nested_scope = expected if key == "visa" else token_scope
+        if (type(nested) is not dict or not _consistent(nested, nested_scope)
                 or ("status" in nested and nested["status"] != status)):
             raise ValueError(_INVALID)
     url = data.get("payment_url")

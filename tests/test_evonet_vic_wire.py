@@ -184,3 +184,46 @@ def test_malformed_or_ambiguous_envelopes_never_leak_parser_details(code, raw):
         parse(code, raw)
     assert str(error.value) == "invalid VIC token message"
     assert error.value.__context__ is None
+
+
+# Synthetic compact UUIDv4 including a long digit run with an invalid card checksum.
+_UUID_TOKEN = "ptk_1234567890124100ab123456789abcde"
+_EMPTY_PENDING = dict(brand="", eci="", cryptogram="", expiry_date="", value="", dynamic_data_type="TAVV", cvv="")
+
+
+def test_linkless_read_allows_only_exact_empty_credential_placeholder():
+    args = dict(request=CREATE, lookup_id=_UUID_TOKEN, **ROUTE)
+    fields = dict(id=_UUID_TOKEN, status="PENDING", network_token=_EMPTY_PENDING)
+    assert parse(200, _reply(**fields), **args) == Observation(_UUID_TOKEN, "PENDING")
+    assert build(CREATE, lookup_id=_UUID_TOKEN, root_id=None, **SCOPE).path == PATH + "/" + _UUID_TOKEN
+    for key in _EMPTY_PENDING:
+        bad = {**_EMPTY_PENDING, key: "unexpected"}
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**fields, "network_token": bad}), **args)
+    for changes in ({"payment_url": LINK}, {"status": "ACTIVE"}, {"status": "REVOKED"},
+                    {"network_token": {**_EMPTY_PENDING, "other": ""}}):
+        with pytest.raises(ValueError):
+            parse(200, _reply(**{**fields, **changes}), **args)
+    with pytest.raises(ValueError):
+        parse(200, _reply(**fields, payment_url=LINK), request=CREATE, **ROUTE)
+
+
+@pytest.mark.parametrize("token", [
+    _UUID_TOKEN.replace("4100", "4104"),  # checksum-valid 16 digits
+    _UUID_TOKEN.replace("4100", "5100"), _UUID_TOKEN.replace("ab", "ff"),
+    _UUID_TOKEN[:-1], _UUID_TOKEN + "a", _UUID_TOKEN.upper(), "ptk_" + "1" * 32,
+    "ptk_1234567890124100890123456789abcd",
+])
+def test_long_numeric_token_fragments_remain_blocked_outside_constrained_uuid(token):
+    with pytest.raises(ValueError):
+        build(CREATE, lookup_id=token, root_id=None, **SCOPE)
+    with pytest.raises(ValueError):
+        parse(200, _reply(id=token))
+
+
+def test_draw_network_token_usage_must_agree_with_child():
+    args = dict(request=DRAW, root_id=ROOT, **ROUTE)
+    raw = _reply(id=CHILD, usage="single", visa={"usage": "reusable"}, network_token={"usage": "single"})
+    assert parse(200, raw, **args) == Observation(CHILD, "ACTIVE")
+    with pytest.raises(ValueError):
+        parse(200, _reply(id=CHILD, usage="single", network_token={"usage": "reusable"}), **args)
