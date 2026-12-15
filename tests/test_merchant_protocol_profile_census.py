@@ -1762,9 +1762,10 @@ def _home(currency: Optional[str] = "CAD", rate: Any = "1.0", country: Optional[
 
 
 def _market_census(monkeypatch, routes: Dict[Any, Any], domains: str = "shop-a.example",
-                   market: str = "CA", woo: bool = False):
+                   market: str = "CA", woo: bool = False, pin: bool = False):
     net = Net(routes)
-    argv = ["--domains", domains] + (["--woo"] if woo else []) + (["--market", market] if market else [])
+    argv = (["--domains", domains] + (["--woo"] if woo else []) + (["--market", market] if market else [])
+            + (["--pin-country"] if pin else []))
     return net, _run(monkeypatch, net, argv)
 
 
@@ -2193,3 +2194,111 @@ def test_market_keys_never_touch_the_stored_fact(monkeypatch):
     marked = census.checkout_check({**census.empty_row("shop-a.example"), "ucp": 404, "acp": 404,
                                     "mkt": "domestic", "cur": "CAD", "plat": "shopify"})
     assert plain == marked
+
+
+# ── --pin-country: the home page asked as /?country=<market> (2026-12-15) ─────────────────────
+
+
+def test_a_pinned_run_asks_the_home_page_with_the_country_and_says_so_in_the_plan(monkeypatch):
+    net, got = _market_census(monkeypatch, {("shop-a.example", H): _home()}, pin=True)
+    homes = [r for r in net.requests if r.url.path == "/"]
+    assert [str(r.url) for r in homes] == ["https://shop-a.example/?country=CA"]
+    assert all("cookie" not in {k.lower() for k in r.headers} for r in net.requests)
+    assert all(r.method == "GET" for r in net.requests)
+    plan = _plan(got)
+    assert (plan["market"], plan["currency"], plan["pin"]) == ("CA", "CAD", "CA")
+    assert plan["max_requests"] == _plan(_market_census(monkeypatch, {}, pin=False)[1])["max_requests"]
+    assert got.row("shop-a.example")["mkt"] == "domestic" and got.summary["seen_market"] == 1
+
+
+def test_an_unpinned_market_run_asks_the_bare_root_and_has_no_pin(monkeypatch):
+    net, got = _market_census(monkeypatch, {("shop-a.example", H): _home()})
+    assert "https://shop-a.example/" in net.urls()
+    assert not any("country=" in u for u in net.urls())
+    assert "pin" not in _plan(got)
+
+
+@pytest.mark.parametrize("location,asked", [
+    ("/en-ca", "https://shop-a.example/en-ca?country=CA"),
+    ("https://shop-a.example/en-ca/?country=CA&utm=1", "https://shop-a.example/en-ca/?country=CA"),
+    ("https://www.shop-a.example/", "https://www.shop-a.example/?country=CA"),
+])
+def test_the_pinned_hop_carries_the_country_too(monkeypatch, location, asked):
+    path = asked.split(".example", 1)[1].split("?", 1)[0]
+    host = asked.split("//", 1)[1].split("/", 1)[0]
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", H): _redirect(location), (host, path): _home()}, pin=True)
+    assert net.urls()[-1] == asked
+    assert got.row("shop-a.example")["mkt_home"] == 200
+
+
+def test_a_pinned_page_that_redirects_to_its_own_bare_root_is_refused(monkeypatch):
+    # A store that drops the query by sending the visitor back to "/" (with a cookie we never send)
+    # is a loop: recorded, not followed.
+    net, got = _market_census(monkeypatch, {("shop-a.example", H): _redirect("/")}, pin=True)
+    assert [u for u in net.urls() if "robots" not in u and "well-known" not in u] == [
+        "https://shop-a.example/?country=CA"]
+    assert got.row("shop-a.example")["mkt_home"] == "redirect_refused"
+
+
+@pytest.mark.parametrize("rule,asked", [
+    ("Disallow: /*?country=\n", False),
+    ("Disallow: /*country=\n", False),
+    ("Disallow: /$\n", True),          # the bare root only: "/?country=CA" is another path
+    ("Disallow: /cart\n", True),
+])
+def test_robots_is_asked_about_the_pinned_path_with_its_query(monkeypatch, rule, asked):
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\n" + rule), ("shop-a.example", H): _home()}, pin=True)
+    assert ("https://shop-a.example/?country=CA" in net.urls()) is asked
+    assert got.row("shop-a.example")["mkt_home"] == (200 if asked else "robots_disallowed")
+
+
+def test_robots_is_asked_about_the_pinned_hop_with_its_query(monkeypatch):
+    net, got = _market_census(monkeypatch, {
+        ("shop-a.example", R): _robots("User-agent: *\nDisallow: /en-ca?country=\n"),
+        ("shop-a.example", H): _redirect("/en-ca"),
+        ("shop-a.example", "/en-ca"): _home(),
+    }, pin=True)
+    assert not any("/en-ca" in u for u in net.urls())
+    assert (got.row("shop-a.example")["mkt_home"], got.row("shop-a.example")["mkt_loc"]) == (
+        "robots_disallowed", "en-ca")
+
+
+def test_pin_without_market_is_refused_before_anything_is_read(monkeypatch):
+    net = Net({("shop-a.example", H): _home()})
+    got = _run(monkeypatch, net, ["--domains", "shop-a.example", "--pin-country"])
+    assert net.requests == [] and net.resolved == []
+    assert got.code == census.EXIT_REFUSED
+    assert got.lines == [f"{census.REFUSED_PREFIX}pin_without_market --pin-country is taken only with --market; "
+                         "nothing was read"]
+
+
+def test_pin_with_store_is_refused_before_anything_is_read(monkeypatch):
+    net = Net({("shop-a.example", H): _home()})
+    got = _run(monkeypatch, net, ["--domains", "shop-a.example", "--market", "CA", "--pin-country", "--store"])
+    assert net.requests == [] and net.resolved == []
+    assert got.code == census.EXIT_REFUSED
+
+
+def test_a_pinned_store_that_does_not_serve_the_market_is_seen_elsewhere(monkeypatch):
+    _, got = _market_census(monkeypatch, {("shop-a.example", H): _home("USD", "1.0", "US")}, pin=True)
+    row = got.row("shop-a.example")
+    assert (row["seen"], row["cur"], row["mkt"]) == ("US", "USD", "other")
+    assert got.summary["seen_other"] == 1
+
+
+def test_the_home_path_builder_pins_only_a_two_letter_country():
+    assert census.home_path() == "/"
+    assert census.home_path(None, False, "CA") == "/?country=CA"
+    assert census.home_path("en-ca", False, "CA") == "/en-ca?country=CA"
+    assert census.home_path("en-ca", True, "CA") == "/en-ca/?country=CA"
+    assert census.home_url("shop-a.example", None, False, "CA") == "https://shop-a.example/?country=CA"
+    for bad in ("ca", "CAN", "C", "", "C&", "CA&x=1", "ＣＡ", 1):
+        with pytest.raises(ValueError):
+            census.home_path(None, False, bad)
+
+
+def test_run_refuses_a_pin_without_a_market():
+    with pytest.raises(ValueError):
+        asyncio.run(census.run([], out=lambda _: None, pin_country=True))
