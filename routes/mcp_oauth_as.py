@@ -15,6 +15,7 @@ import hmac
 import html
 import json
 import os
+import secrets
 import time
 from hashlib import sha256
 from typing import Any, Dict, List, Optional
@@ -373,6 +374,78 @@ async def register(request: Request):
 def _purchase_login_required(client_id: str) -> bool:
     return (os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1"
             and bool(client_id) and client_id == os.getenv("MCP_PURCHASE_CLIENT_ID"))
+
+
+def _authorize_return(nxt: str) -> Optional[str]:
+    """The login page's `next`, only when it is this AS's own authorize URL on the configured public origin."""
+    from urllib.parse import urlsplit
+
+    from config.settings import resolve_public_api_base_url
+
+    base = urlsplit(resolve_public_api_base_url().rstrip("/"))
+    try:
+        got = urlsplit(nxt)
+    except ValueError:
+        return None
+    if (got.scheme != base.scheme or got.netloc != base.netloc or got.path != "/oauth/authorize"
+            or got.fragment or not got.query or len(nxt) > 4096 or any(c in nxt for c in "\\\r\n\t\"'<> ")):
+        return None
+    return nxt
+
+
+_LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>Sign in to Pivota</title><style nonce="{nonce}">
+body{{font-family:-apple-system,system-ui,sans-serif;max-width:24rem;margin:3rem auto;padding:0 1rem;color:#111}}
+input,button{{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;margin:.4rem 0}}
+button{{background:#111;color:#fff;border:0;border-radius:6px}}#err{{color:#b00020;min-height:1.2em}}[hidden]{{display:none}}
+</style></head><body><h2>Sign in to Pivota</h2>
+<p>Sign in with your email to connect your Pivota account.</p>
+<form id="a"><input id="email" type="email" autocomplete="email" required placeholder="you@example.com">
+<button type="submit">Email me a code</button></form>
+<form id="b" hidden><input id="otp" inputmode="numeric" autocomplete="one-time-code" required minlength="4" maxlength="12"
+placeholder="Code from the email"><button type="submit">Sign in</button></form>
+<p id="err" role="alert"></p>
+<script nonce="{nonce}" id="next" type="application/json">{next_json}</script>
+<script nonce="{nonce}">
+(function(){{
+var next=JSON.parse(document.getElementById('next').textContent),err=document.getElementById('err'),email='';
+function post(path,body){{return fetch(path,{{method:'POST',credentials:'same-origin',
+headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});}}
+document.getElementById('a').addEventListener('submit',function(e){{e.preventDefault();err.textContent='';
+email=document.getElementById('email').value.trim();
+post('/accounts/auth/login',{{channel:'email',email:email}}).then(function(r){{
+if(!r.ok){{err.textContent='Could not send a code. Check the email and try again.';return;}}
+document.getElementById('a').hidden=true;document.getElementById('b').hidden=false;}},
+function(){{err.textContent='Network error. Try again.';}});}});
+document.getElementById('b').addEventListener('submit',function(e){{e.preventDefault();err.textContent='';
+post('/accounts/auth/verify',{{channel:'email',email:email,otp:document.getElementById('otp').value.trim()}}).then(function(r){{
+if(!r.ok){{err.textContent='That code did not work. Try again.';return;}}window.location.replace(next);}},
+function(){{err.textContent='Network error. Try again.';}});}});
+}})();
+</script></body></html>"""
+
+
+@router.get("/oauth/login")
+async def login_page(request: Request):
+    """Account sign-in for an authorize that needs a signed-in buyer (MCP_OAUTH_AS_LOGIN_URL). Served by this AS
+    itself, so the accounts cookie the verify call sets is host-only on THIS host, where /oauth/authorize reads it.
+    `next` must be this AS's own authorize URL; anything else is refused, never followed."""
+    if not _enabled():
+        return _not_found()
+    nxt = _authorize_return(request.query_params.get("next") or "")
+    if nxt is None:
+        return JSONResponse({"error": "invalid_request", "error_description": "bad next"}, status_code=400)
+    nonce = secrets.token_urlsafe(16)
+    next_json = json.dumps(nxt).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    resp = HTMLResponse(_LOGIN_PAGE.format(nonce=nonce, next_json=next_json))
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; "
+        "form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
 @router.get("/oauth/authorize")

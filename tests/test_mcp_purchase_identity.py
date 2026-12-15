@@ -55,6 +55,35 @@ async def test_gate_shutdown_parks_hosted_purchase(monkeypatch):
     monkeypatch.setattr(worker.purchase_consent, "gate_on", lambda: False)
     release = AsyncMock()
     monkeypatch.setattr(worker.ledger, "release_claim", release)
-    row = {"id": "ap_test", "member_id": "buyer", "hosted_terms_version": "v1", "state": "opened"}
-    assert await worker.step(Mock(), row, "worker") == "hosted_consent_unavailable"
-    release.assert_awaited_once()
+    for state in ("opened", "needs_payment_method", "quoting"):
+        release.reset_mock()
+        row = {"id": "ap_test", "member_id": "buyer", "hosted_terms_version": "v1", "state": state}
+        assert await worker.step(Mock(), row, "worker") == "hosted_consent_unavailable"
+        release.assert_awaited_once()
+        assert release.await_args.kwargs["last_error_code"] == "hosted_consent_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gate_shutdown_never_strands_an_approved_or_writing_hosted_purchase(monkeypatch):
+    monkeypatch.setattr(worker.purchase_consent, "gate_on", lambda: False)
+    monkeypatch.setattr(worker.ledger, "release_claim", AsyncMock())
+    seen = []
+
+    async def fake_step(s):
+        seen.append(s.row["state"])
+        return "handled"
+
+    monkeypatch.setitem(worker._STEPS, "awaiting_authorization", fake_step)
+    monkeypatch.setitem(worker._STEPS, "opened", fake_step)
+    approved = {"id": "ap_a", "member_id": "buyer", "hosted_terms_version": "v1", "state": "awaiting_authorization"}
+    assert await worker.step(Mock(), approved, "worker") != "hosted_consent_unavailable"
+    ordinary = {"id": "ap_o", "member_id": "buyer", "hosted_terms_version": None, "state": "opened"}
+    assert await worker.step(Mock(), ordinary, "worker") != "hosted_consent_unavailable"
+    assert seen == ["awaiting_authorization", "opened"]
+
+
+def test_sentry_redacts_the_purchase_bearers():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "config" / "sentry_config.py").read_text()
+    assert '"x-pivota-purchase-oauth"' in text and '"x-agent-user-jwt"' in text

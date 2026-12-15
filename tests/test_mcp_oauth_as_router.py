@@ -384,3 +384,32 @@ def test_purchase_client_requires_account_even_when_guests_enabled(guest_client,
     decision = guest_client.post("/oauth/authorize/decision",
                                  data={"signed_request": signed, "decision": "approve", "state": "g1"})
     assert decision.status_code == 401 and decision.json()["error"] == "login_required"
+
+
+def test_login_page_follows_only_this_as_authorize_url(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://api.pivota.cc")
+    good = "https://api.pivota.cc/oauth/authorize?response_type=code&client_id=c1&state=s"
+    page = client.get("/oauth/login", params={"next": good})
+    assert page.status_code == 200
+    csp = page.headers["content-security-policy"]
+    assert "default-src 'none'" in csp and "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert "'unsafe-inline'" not in csp and page.headers["cache-control"] == "no-store"
+    nonce = csp.split("'nonce-")[1].split("'")[0]
+    assert page.text.count(f'nonce="{nonce}"') == 3
+    assert json.dumps(good).replace("&", "\\u0026") in page.text
+    assert "/accounts/auth/login" in page.text and "/accounts/auth/verify" in page.text
+    for bad in ("", "https://evil.example/oauth/authorize?x=1", "https://api.pivota.cc.evil.example/oauth/authorize?x=1",
+                "http://api.pivota.cc/oauth/authorize?x=1", "https://api.pivota.cc/oauth/token?x=1",
+                "https://api.pivota.cc/oauth/authorize", "https://api.pivota.cc/oauth/authorize?x=1#f",
+                "//evil.example/oauth/authorize?x=1", "javascript:alert(1)",
+                "https://user@api.pivota.cc/oauth/authorize?x=1", "https://api.pivota.cc/oauth/authorize?x=</script>",
+                "https://api.pivota.cc/oauth/authorize?x=\"", "https://api.pivota.cc:8443/oauth/authorize?x=1"):
+        refused = client.get("/oauth/login", params={"next": bad})
+        assert refused.status_code == 400, bad
+        assert "<script" not in refused.text
+
+
+def test_login_page_is_dark_with_the_as(client, monkeypatch):
+    monkeypatch.setenv("MCP_OAUTH_AS_ENABLED", "0")
+    assert client.get("/oauth/login", params={
+        "next": "https://api.pivota.cc/oauth/authorize?x=1"}).status_code == 404

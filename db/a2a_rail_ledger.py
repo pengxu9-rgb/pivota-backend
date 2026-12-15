@@ -333,13 +333,6 @@ async def ensure_a2a_rail_schema() -> None:
         # A lock-free catalog check first; the ALTER (ACCESS EXCLUSIVE) runs only while a column is
         # missing, under schema_guard's lock_timeout. A timeout defers the heal to the next boot: only
         # the dark checkout step needs these columns.
-        if os.getenv("MCP_PURCHASE_OAUTH_ENABLED") == "1":
-            hosted_column = "ALTER TABLE IF EXISTS a2a_rail_purchases ADD COLUMN IF NOT EXISTS hosted_terms_version VARCHAR(32);"
-            for statement in guarded_add_columns(hosted_column):
-                try:
-                    await database.execute(statement)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("a2a hosted terms column unavailable error_type=%s", type(exc).__name__)
         for statement in guarded_add_columns(_HEAL_CHECKOUT_COLUMNS_PG + ";"):
             try:
                 await database.execute(statement)

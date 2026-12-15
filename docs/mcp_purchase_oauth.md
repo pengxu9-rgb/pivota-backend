@@ -14,12 +14,14 @@ The OAuth grant authorizes connector access. It does not accept purchase terms.
 2. Use the normal PR and merge workflow to roll out the backend and worker first.
    Verify the worker build includes the hosted consent guard. Keep the existing
    gateway-only policy, merchant eligibility, heartbeat, internal read, hosted
-   consent and approval gates enabled. Check schema migration 324 or the guarded
-   startup heal before admitting traffic.
+   consent and approval gates enabled. Apply migration 329 (hand-applied, gated) before
+   admitting traffic; there is no startup heal on PostgreSQL.
 3. Configure `MCP_PURCHASE_CLIENT_ID`, `MCP_PURCHASE_AGENT_ID` and
    `MCP_PURCHASE_RESOURCE=https://commerce.mcp.pivota.cc/mcp` on both services.
    The backend needs its own OAuth issuer, signing key, allowed resource and
-   `MCP_OAUTH_AS_LOGIN_URL` with the existing account-cookie return flow.
+   `MCP_OAUTH_AS_LOGIN_URL=https://api.pivota.cc/oauth/login`: the AS's own sign-in page, so the
+   accounts cookie lands on the AS host where `/oauth/authorize` reads it. It follows `next` only
+   to this AS's own authorize URL.
    Set `MCP_PURCHASE_OAUTH_ENABLED=1` on the backend before enabling the gateway.
    Keep the agent key and client secret in separate secret bindings. Do not
    log or expose the bearer token carried in `X-Pivota-Purchase-OAuth`.
@@ -44,3 +46,7 @@ The 30-minute link expiry does not close the ledger row. The A2A sweep considers
 buyer deadlines, stale waits (default 24 hours) and an absolute pre-pay lifetime
 (default 48 hours), excluding unsafe states such as unresolved writes. Verify the
 terminal state and the deployment gate before considering cleanup complete.
+
+Access tokens live one hour and are not checked against revocation. To cut a
+client off at once, deactivate its agent binding (`scripts/agent_oauth_client.py disable`):
+every purchase call then refuses, because the client no longer maps to the pilot agent.

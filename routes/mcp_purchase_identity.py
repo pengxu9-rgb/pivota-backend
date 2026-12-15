@@ -9,7 +9,7 @@ from fastapi import Depends, HTTPException, Request
 
 from routes.agent_auth import AgentContext, get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
-from services import issuing_agent_assertion, mcp_oauth_as
+from services import buyer_access_token, issuing_agent_assertion, mcp_oauth_as
 from services.payment_orchestration import purchase_consent
 
 
@@ -36,16 +36,18 @@ async def purchase_buyer(
             or not os.getenv("MCP_OAUTH_AS_PRIVATE_KEY_PEM", "").strip()):
         raise denied
     try:
+        # The shared verifier: RS256 under our own kid and PEM, one string audience among the allowed resources,
+        # our issuer, an access token of at most the minted lifetime, 8 KB at most, no guest subject, the scope.
+        verified = buyer_access_token.verify_buyer_access_token(tokens[0], required_scope="pivota.checkout")
+        # Signature already verified above: read the claims it does not return, for exact equality.
+        claims = jwt.decode(tokens[0], options={"verify_signature": False})
         issuer = mcp_oauth_as.issuer()
-        key = jwt.PyJWK.from_dict(mcp_oauth_as.build_jwks()["keys"][0])
-        claims = jwt.decode(tokens[0], key.key, algorithms=["RS256"], audience=resource, issuer=issuer,
-                            options={"strict_aud": True, "require": ["iat", "exp", "nbf", "sub", "jti"]})
-        sub = claims["sub"]
-        if (claims.get("token_type") != "access" or claims.get("client_id") != client
-                or not isinstance(sub, str) or not sub.strip() or mcp_oauth_as.is_guest_subject(sub)
-                or not isinstance(claims.get("scope"), str) or "pivota.checkout" not in claims["scope"].split()):
+        sub = verified.account_id
+        if (claims.get("aud") != resource or verified.client_id != client or claims.get("sub") != sub
+                or not isinstance(claims.get("jti"), str) or not claims["jti"]):
             raise denied
-    except (jwt.PyJWTError, mcp_oauth_as.McpOAuthAsError, ValueError, TypeError, KeyError):
+    except (buyer_access_token.BuyerTokenError, jwt.PyJWTError, mcp_oauth_as.McpOAuthAsError, ValueError, TypeError,
+            KeyError):
         raise denied from None
     agent = await issuing_agent_assertion.agent_for_oauth_client(issuer, client)
     if not agent or agent != str(context.agent_id) or agent != os.getenv("MCP_PURCHASE_AGENT_ID"):
