@@ -30,8 +30,9 @@ checks every file's sha256 and row count and every value against the scrub in on
 then in ONE transaction: stages each table (streamed again from the same object generation, its
 sha256 re-checked), deletes the
 sandbox rows the new copy no longer has (children first), upserts the rest (parents first), bumps
-serial sequences, and checks each table's row count equals the manifest's. Any mismatch rolls the
-whole import back and the previous copy stays.
+serial sequences, and checks each table's row count equals the manifest's. Reviewed evidence is
+append-only: insert new IDs and require the result to match every staged field. Any mismatch
+rolls the whole import back and the previous copy stays.
 
 PRICES keep their values. Freshness is the gateway's call (decision 4: copied prices are treated as
 fresh in the sandbox and every answer is marked sandbox:true).
@@ -165,6 +166,13 @@ BLOCKER_DETAIL_EXPR = ("CASE WHEN pg_catalog.strpos(blocker_detail, '%s') > 0 TH
 #: so it is never copied: dropped from each of the three tables it is on (jobs/sandbox_catalog_columns.py says so
 #: beside them). A sandbox row is unmarked.
 EXCLUSION_MARK_COLUMN = "excluded_by_admission_id"
+
+# Gateway migrations 062 and 063 prohibit changing or deleting reviewed evidence. Keep this
+# policy in the importer, independent of what a manifest says about a table's columns.
+APPEND_ONLY_EVIDENCE = frozenset({
+    "relgraph_reviewed_ingredient_evidence",
+    "relgraph_reviewed_seller_evidence",
+})
 
 CATALOG_TABLES: Tuple[TableSpec, ...] = (
     # --- the catalog itself ---------------------------------------------------------------
@@ -1824,11 +1832,25 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
                     await conn.execute("UPDATE %s SET %s = %s" % (_q(stage), _q(column), expr))
             filled[name] = [c for c in spec.fill_when_absent if c not in columns and c in target]
             staged[name] = stage
+        # An optional evidence table can be absent on first import, but its disappearance
+        # cannot silently leave a populated target out of sync with the source.
+        for spec in specs:
+            name = spec.name
+            if name in APPEND_ONLY_EVIDENCE and name not in entries and await _table_columns(conn, schema, name):
+                if await conn.fetchval("SELECT EXISTS (SELECT FROM %s.%s)" % (_q(schema), _q(name))):
+                    raise CopyRefused("table %s: export omits existing append-only evidence" % name)
         # Delete what the new copy no longer has, children first.
         for name in reversed(order):
             pk = await _primary_key(conn, schema, name)
             columns = entries[name]["columns"]
             stage = staged[name]
+            if name in APPEND_ONLY_EVIDENCE:
+                if pk != ["evidence_id"] or "evidence_id" not in columns:
+                    raise CopyRefused("table %s: append-only evidence requires evidence_id primary key" % name)
+                if set(columns) != set(await _table_columns(conn, schema, name)):
+                    raise CopyRefused("table %s: append-only evidence requires all columns" % name)
+                report["tables"][name] = {"deleted": 0}
+                continue
             if pk and all(c in columns for c in pk):
                 match = " AND ".join("s.%s = t.%s" % (_q(c), _q(c)) for c in pk)
                 deleted = await conn.execute(
@@ -1850,7 +1872,7 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
             if pk and all(c in columns for c in pk):
                 rest = [c for c in written_columns if c not in pk]
                 conflict = ", ".join(_q(c) for c in pk)
-                if rest:
+                if rest and name not in APPEND_ONLY_EVIDENCE:
                     sql += " ON CONFLICT (%s) DO UPDATE SET %s" % (
                         conflict, ", ".join("%s = EXCLUDED.%s" % (_q(c), _q(c)) for c in rest))
                 else:
@@ -1861,6 +1883,15 @@ async def import_catalog(conn, store, *, stamp: Optional[str] = None,
             if count != entries[name]["rows"]:
                 raise CopyRefused("table %s: %d rows after import, manifest says %d"
                                   % (name, count, entries[name]["rows"]))
+            if name in APPEND_ONLY_EVIDENCE:
+                # DO NOTHING alone would hide edits to an existing ID. Equal row counts plus
+                # this multiset difference prove equality, even with NULLs or duplicate input.
+                fields = ", ".join(_q(c) for c in columns)
+                if await conn.fetchval(
+                    "SELECT EXISTS (SELECT %s FROM %s.%s EXCEPT ALL SELECT %s FROM %s)"
+                    % (fields, _q(schema), _q(name), fields, _q(staged[name]))
+                ):
+                    raise CopyRefused("table %s: append-only evidence differs from export" % name)
             report["tables"][name].update({"written": int(written.split()[-1]), "rows": int(count)})
     return report
 
