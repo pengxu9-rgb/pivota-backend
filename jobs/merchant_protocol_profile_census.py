@@ -206,6 +206,14 @@ touches `robots`, `err` or the stored fact. Without `--market` every line is wha
 `--market` is not taken with `--store` (refused before anything is read): it is a measure, and the
 storing run's requests stay what they were.
 
+PIN (`--pin-country`, only with `--market`; added 2026-12-15). Shopify places a visitor by its address,
+and a cloud job's address is mostly placed elsewhere (a run from a Canadian region was placed in CA on
+3 of 255 Shopify rows). With this option the home page is asked as `/?country=<CC>` (and its one hop as
+`/en-ca?country=<CC>`), the same `country=` the cart-link preflight pins on every read, so `seen` says
+whether the store serves that market rather than where the job's address was placed. robots.txt is asked
+about the path WITH its query; nothing else changes (no cookie, no POST, the same pace and request count).
+The plan line adds `"pin": "<CC>"`. Without the option every line is what it was before.
+
 Known limits of `--market` (review of 2026-12-15):
   * a one-part subfolder is read as a country (`/ca`), never as a language (`/fr`): a store that sends a
     Canadian visitor to `/fr` is `redirect_other_market`.
@@ -349,6 +357,7 @@ _TRANSPORT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _TLD_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 # A market subfolder the home page may redirect to: "ca", "en-ca", "fr-ca". Lower case only.
 _LOCALE_RE = re.compile(r"^[a-z]{2}(?:-[a-z]{2})?$")
+_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _RATE_RE = re.compile(r"^[0-9]{1,6}(?:\.[0-9]{1,12})?$")
 _SHOPIFY_SHOP_RE = re.compile(rb"Shopify\.shop\s*=\s*[\"']")
@@ -812,17 +821,30 @@ async def fetch_well_known(
 # ── --market: the home page ──────────────────────────────────────────────────────────────────
 
 
-def home_url(domain: str, locale: Optional[str] = None, slash: bool = False) -> str:
+def home_path(locale: Optional[str] = None, slash: bool = False, country: Optional[str] = None) -> str:
+    """The home page's path as it is asked AND as robots.txt is asked about it: "/", "/en-ca", "/en-ca/",
+    each with "?country=CA" when `country` is given (`--pin-country`). Nothing else (no other query, no
+    deeper path) is built."""
+    if locale is None:
+        path = HOME_PATH
+    elif not isinstance(locale, str) or not _LOCALE_RE.fullmatch(locale):
+        raise ValueError("not a market subfolder")
+    else:
+        path = f"/{locale}" + ("/" if slash is True else "")
+    if country is None:
+        return path
+    if not isinstance(country, str) or not _COUNTRY_RE.fullmatch(country):
+        raise ValueError("not a two-letter country")
+    return f"{path}?country={country}"
+
+
+def home_url(domain: str, locale: Optional[str] = None, slash: bool = False, country: Optional[str] = None) -> str:
     """THE ONLY HOME-PAGE URL BUILDER: the root of a validated bare hostname, or a market subfolder
-    of it that `_LOCALE_RE` admits ("en-ca"), with a trailing slash when `slash` is True ("en-ca/").
-    Nothing else (no query, no deeper path) is built."""
+    of it that `_LOCALE_RE` admits ("en-ca"), with a trailing slash when `slash` is True ("en-ca/"),
+    and "?country=CA" when `country` is given. Nothing else is built (see `home_path`)."""
     if not isinstance(domain, str) or validate_merchant_domain(domain) != domain:
         raise ValueError("not a bare public hostname")
-    if locale is None:
-        return f"https://{domain}{HOME_PATH}"
-    if not isinstance(locale, str) or not _LOCALE_RE.fullmatch(locale):
-        raise ValueError("not a market subfolder")
-    return f"https://{domain}/{locale}" + ("/" if slash is True else "")
+    return f"https://{domain}{home_path(locale, slash, country)}"
 
 
 def home_redirect(host: str, location: str) -> Optional[Tuple[str, Optional[str], bool]]:
@@ -865,13 +887,16 @@ async def fetch_home(
     timeout: float = REQUEST_TIMEOUT_SECONDS,
     deadline: Optional[Deadline] = None,
     market: Optional[str] = None,
+    pin: Optional[str] = None,
 ) -> Tuple[Fetched, Optional[str]]:
     """The home page, with the one redirect `home_redirect` permits. `allowed(host, path)` is the
     robots.txt rule of that host for that path: None when it allows it, else the code to record; it is
     asked again before the hop is requested (the hop's host may be the sibling, whose robots.txt the
     caller reads then). With `market`, a subfolder whose last part is not that market is not asked
-    (`redirect_other_market`). Returns (what was fetched, the subfolder followed or None). The same
-    guards as `fetch_well_known`, before every request. Never raises."""
+    (`redirect_other_market`). With `pin` ("CA"), every request, the hop included, carries
+    "?country=CA" and robots.txt is asked about the path with it. Returns (what was fetched, the
+    subfolder followed or None). The same guards as `fetch_well_known`, before every request. Never
+    raises."""
     host, locale, slash = domain, None, False
     for _attempt in ("first", "one-hop"):
         try:
@@ -883,7 +908,7 @@ async def fetch_home(
             if answer is not True:
                 code = CODE_UNRESOLVABLE if answer == CODE_UNRESOLVABLE else CODE_NOT_PUBLIC
                 return Fetched(code, None, None), locale
-            url = home_url(host, locale, slash)
+            url = home_url(host, locale, slash, pin)
             await pacer.wait()
             if deadline is not None and deadline.passed():
                 return Fetched(CODE_DEADLINE, None, None), locale
@@ -904,7 +929,7 @@ async def fetch_home(
         host, locale, slash = hop
         if locale is not None and market is not None and locale.rsplit("-", 1)[-1] != market.lower():
             return Fetched(CODE_OTHER_MARKET, None, None), locale
-        refused = await allowed(host, HOME_PATH if locale is None else f"/{locale}" + ("/" if slash else ""))
+        refused = await allowed(host, home_path(locale, slash, pin))
         if refused is not None:
             return Fetched(refused, None, None), locale
     return Fetched("redirect_refused", None, None), locale
@@ -1285,6 +1310,7 @@ async def run(
     woo: bool = False,
     market: Optional[str] = None,
     currency: Optional[str] = None,
+    pin_country: bool = False,
 ) -> Dict[str, int]:
     """Census the planned domains (see `plan_domains`) and print the plan, the rows, the totals and
     the done line through `out`. `transport`, `resolver`, `clock` and `sleep` are test seams; left
@@ -1295,6 +1321,10 @@ async def run(
     rows: List[Dict[str, Any]] = []
     if (market is None) != (currency is None):
         raise ValueError("a market and its currency go together")
+    if pin_country and market is None:
+        raise ValueError("a pinned country needs a market")
+    pin = market if pin_country else None
+    asked_home = home_path(None, False, pin)  # "/" or "/?country=CA": robots.txt is asked about this
     per_domain = (MAX_REQUESTS_PER_DOMAIN + (MAX_WOO_REQUESTS_PER_DOMAIN if woo else 0)
                   + (MAX_MARKET_REQUESTS_PER_DOMAIN if market else 0))
     plan: Dict[str, Any] = {
@@ -1305,6 +1335,8 @@ async def run(
     }
     if market:
         plan.update(market=market, currency=currency)
+    if pin:
+        plan.update(pin=pin)
     out(_line(PLAN_PREFIX, plan))
     deadline = Deadline(deadline_seconds, clock)
     # trust_env=False: no proxy and no .netrc credential from the environment reaches a request.
@@ -1327,7 +1359,7 @@ async def run(
                         if market:
                             row.update(market_fields(robots, None, None, currency))
                     else:
-                        extra = ((WP_JSON_PATH,) if woo else ()) + ((HOME_PATH,) if market else ()) + (
+                        extra = ((WP_JSON_PATH,) if woo else ()) + ((asked_home,) if market else ()) + (
                             (WOO_PRICES_PATH,) if market and woo else ())
                         state, allowed, why = read_robots(domain, robots, extra)
                         refusal = CODE_ROBOTS_UNAVAILABLE if state == ROBOTS_UNAVAILABLE else CODE_ROBOTS_DISALLOWED
@@ -1372,8 +1404,9 @@ async def run(
                                     return None
                                 return CODE_ROBOTS_UNAVAILABLE if on_state == ROBOTS_UNAVAILABLE else CODE_ROBOTS_DISALLOWED
 
-                            if allowed[HOME_PATH] is True:
-                                home, locale = await fetch_home(client, host, allowed=allows, market=market, **ask)
+                            if allowed[asked_home] is True:
+                                home, locale = await fetch_home(client, host, allowed=allows, market=market,
+                                                                pin=pin, **ask)
                             else:
                                 home, locale = (refusal, None), None
                             prices: Optional[Sequence[Any]] = None
@@ -1479,6 +1512,9 @@ async def amain(args: Any, *, out: Callable[[str], None], **seams: Any) -> int:
         out(f"{REFUSED_PREFIX}bad_deadline --deadline-seconds must be above 0 and at most 86400")
         return EXIT_REFUSED
     market_args: Dict[str, Any] = {}
+    if getattr(args, "pin_country", False) and not getattr(args, "market", ""):
+        out(f"{REFUSED_PREFIX}pin_without_market --pin-country is taken only with --market; nothing was read")
+        return EXIT_REFUSED
     if getattr(args, "market", "") and getattr(args, "store", False):
         out(f"{REFUSED_PREFIX}market_with_store --market is a measure and is not taken with --store; nothing was read")
         return EXIT_REFUSED
@@ -1491,6 +1527,8 @@ async def amain(args: Any, *, out: Callable[[str], None], **seams: Any) -> int:
             out(f"{REFUSED_PREFIX}bad_market {market_registry.market_echo(args.market)} is not a registry market; nothing was read")
             return EXIT_REFUSED
         market_args = {"market": code, "currency": entry["currency"]}
+        if getattr(args, "pin_country", False):
+            market_args["pin_country"] = True
     if not getattr(args, "store", False):
         await run(planned, out=out, deadline_seconds=args.deadline_seconds, woo=bool(getattr(args, "woo", False)),
                   **market_args, **seams)
@@ -1499,7 +1537,8 @@ async def amain(args: Any, *, out: Callable[[str], None], **seams: Any) -> int:
 
 
 async def _run_storing(planned: Sequence[Optional[str]], args: Any, *, out: Callable[[str], None],
-                       market: Optional[str] = None, currency: Optional[str] = None, **seams: Any) -> int:
+                       market: Optional[str] = None, currency: Optional[str] = None,
+                       pin_country: bool = False, **seams: Any) -> int:
     """The same run, with each row's check stored. Refuses BEFORE the first request when the fact
     table cannot be read; connects only if nothing has and disconnects what it connected."""
     from db import merchant_agent_checkout_facts as facts  # noqa: PLC0415 - only a storing run needs it
@@ -1520,7 +1559,8 @@ async def _run_storing(planned: Sequence[Optional[str]], args: Any, *, out: Call
             return EXIT_REFUSED
         store = RowStore(facts.record_check)
         await run(planned, out=out, deadline_seconds=args.deadline_seconds, store=store,
-                  woo=bool(getattr(args, "woo", False)), market=market, currency=currency, **seams)
+                  woo=bool(getattr(args, "woo", False)), market=market, currency=currency,
+                  pin_country=pin_country, **seams)
         return EXIT_STORE_FAILED if store.counts["failed"] else EXIT_OK
     finally:
         if connected_here and database.is_connected:
@@ -1554,6 +1594,9 @@ def main(argv: Optional[List[str]] = None, *, out: Callable[[str], None] = _prin
     parser.add_argument("--market", default="",
                         help="a registry market (CA): also read the home page and print the currency this visitor "
                         "is charged in, against that market's currency (not with --store)")
+    parser.add_argument("--pin-country", action="store_true",
+                        help="with --market: ask the home page as /?country=<market>, so Shopify answers for that "
+                        "market and not for where this job's address is placed")
     args = parser.parse_args(argv)
 
     # httpx logs every request URL at INFO; this job's own lines are the whole output. The levels are
