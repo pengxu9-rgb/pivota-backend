@@ -295,3 +295,28 @@ async def test_the_alert_filters_count_exactly_what_the_job_writes(case, visa, h
     assert [h for line in broken for h in hits(line)] == ["vic_recovery_unavailable"]  # and no heartbeat
     text = "\n".join(lines + broken)
     assert drawn.operation_id not in text and "ptk_" not in text and "pvm_" not in text and "vau_" not in text
+
+
+async def test_day_one_switches_on_with_no_grants_read_nothing_and_page_nothing(hosted, monkeypatch):
+    """The prod turn-on: client, remediation and recovery on; writes and both issuing switches off; an empty
+    ledger. The run makes no provider call and writes only its summary (the heartbeat), never a money alert."""
+    from test_reap_rail_alerts import worker_log
+
+    first, scope, signed, evonet = hosted
+    await vic.ledger.database.execute("DELETE FROM vic_provider_journal")
+    for table in ("vic_operations", "vic_authorizations"):
+        await vic.ledger.database.execute(f"DELETE FROM {table}")
+    for name in (adapter.HOSTED_WRITES, "AGENPAS_VIC_REUSE_ENABLED", "AGENPAS_PSA_REVIEW_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(vic.REMEDIATION_ENABLED, "1")
+    monkeypatch.setenv(job.ENABLED_ENV, "1")
+    calls = len(evonet.calls)
+    with worker_log() as lines:
+        result = await job.run_vic_recovery()
+    assert result == {"read": {}, "purged_links": 0, "stale_unknown": 0, "old_challenge": 0, "unresolved": 0}
+    assert len(evonet.calls) == calls
+    assert [line for line in lines if "vic_recovery" in line or "money_alert" in line] == [
+        line for line in lines if line.endswith(
+            'vic_recovery: {"old_challenge":0,"purged_links":0,"read":{},"stale_unknown":0,"unresolved":0}')]
+    assert len([line for line in lines if "vic_recovery: {" in line]) == 1
+    assert not any("money_alert" in line for line in lines)
