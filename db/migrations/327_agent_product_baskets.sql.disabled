@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_proofs (
     basket_id VARCHAR(28) NOT NULL REFERENCES public.agent_product_baskets (basket_id) ON DELETE CASCADE,
     -- 0: the basket's one approval (every store's first limit); 1-5: that store's own re-approval.
     store_no SMALLINT NOT NULL CHECK (store_no BETWEEN 0 AND 5),
-    kind VARCHAR(16) NOT NULL CHECK (kind::text IN ('vic_passkey'::text, 'wallet_sign_in'::text)),
+    kind VARCHAR(16) NOT NULL CHECK (kind::text IN ('card_passkey'::text, 'wallet_sign_in'::text)),
     -- What the proof covered: the basket's total, or the store's new limit.
     limit_minor BIGINT NOT NULL CHECK (limit_minor BETWEEN 1 AND 9007199254740991),
     created_at BIGINT NOT NULL CHECK (created_at > 0),

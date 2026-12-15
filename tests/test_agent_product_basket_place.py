@@ -75,7 +75,7 @@ async def test_open_place_pause_reapprove_place_release_finish(isolated_db, fake
     paused = (await ledger.read(basket_id=basket["basket_id"], agent_id=basket["agent_id"]))["stores"][1]
     assert await ledger.reapprove_store(basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=2,
                                         expected_version=paused["version"], now=1_600, limit_minor=2110,
-                                        presence_kind="vic_passkey", presence_ref="vpk_store2_again")
+                                        presence_kind="card_passkey", presence_ref="vpk_store2_again")
     fake.outcomes = {1: placing.Placed(), 2: None}
     await job.run_agent_product_basket_place(now=1_700)
     phase, states = await _stores(basket)

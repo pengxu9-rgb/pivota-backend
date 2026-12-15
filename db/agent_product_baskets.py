@@ -82,7 +82,7 @@ _REASON = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _PURCHASE = re.compile(r"(?:ap|pp)_[0-9a-f]{24}")
 _PRESENCE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,63}")
 #: The proof kinds migration 327 admits (ADR-035 D7.1); services/agent_basket_presence.KINDS is the same list.
-PRESENCE_KINDS = ("vic_passkey", "wallet_sign_in")
+PRESENCE_KINDS = ("card_passkey", "wallet_sign_in")
 
 
 async def ensure_schema() -> None:

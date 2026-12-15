@@ -325,7 +325,7 @@ VALUES: Dict[Any, Any] = {
     ("agent_product_basket_stores", "limit_presence_ref"): "'vpk_' || substr(md5(random()::text), 1, 24)",
     ("agent_product_basket_proofs", "presence_ref"): "'vpk_' || substr(md5(random()::text), 1, 24)",
     ("agent_product_basket_proofs", "basket_id"): "'bsk_' || substr(md5(random()::text), 1, 24)",
-    ("agent_product_basket_proofs", "store_no"): "1", ("agent_product_basket_proofs", "kind"): "'vic_passkey'",
+    ("agent_product_basket_proofs", "store_no"): "1", ("agent_product_basket_proofs", "kind"): "'card_passkey'",
     ("agent_product_basket_proofs", "limit_minor"): "4160", ("agent_product_basket_proofs", "created_at"): "1",
     # 325: fixed-width ids, an approval that is all four facts, and a purchase id only on a started/closed row.
     ("agent_product_selections", "selection_id"): "'sel_' || substr(md5(random()::text), 1, 24)",

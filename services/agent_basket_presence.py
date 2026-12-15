@@ -7,10 +7,15 @@ live link, and could call the page's actions server to server. The backend, not 
 `verifier()` returns the configured PresenceVerifier, or None. Today it is ALWAYS None: no rail's verifier exists yet,
 so the start answers `buyer_presence_unavailable`, every approval and re-approval is refused with
 `buyer_presence_required`, and nothing is written. Verifiers to come:
-  - vic_passkey: the reusable VIC build (another session's, reused, never forked). One Visa Intelligent Commerce
-    instruction with a mandate per store for the basket's approval; a single-store instruction for a re-approval.
-    Its proof is the VIC broker's: Pivota's own read saw the create journaled PENDING and later ACTIVE
-    (`passkey_seen_at`); a create first seen ACTIVE never counts.
+  - card_passkey: the card network's own passkey, run through the A2A rail provider (Evonet), which is the agentic
+    token enabler for both networks: Visa Intelligent Commerce for a Visa card, Mastercard Agent Pay for a
+    Mastercard. Pivota calls neither network itself. For the basket's approval, one instruction with a mandate per
+    store; for a re-approval, a single-store instruction. Its proof is the broker's rule (the reusable VIC build,
+    reused, never forked; the Mastercard path the same way): Pivota's own read of the rail saw the create journaled
+    PENDING and later ACTIVE (`passkey_seen_at`); a create first seen ACTIVE never counts.
+    A passkey Pivota or AgenPaz registers itself NEVER counts: there are no buyer accounts, so it would be enrolled
+    through the basket link the agent also holds, and the agent could enrol its own. Only a passkey the network or
+    the card's issuer bound to the card, outside our link, proves the buyer.
   - wallet_sign_in: Shop Pay / Link, the wallet's own sign-in for that purchase.
   - partner_signed (a SEAM ONLY, not built): a partner that owns the buyer's session signs the basket id, the line-set
     digest, each store's limit, the total and an expiry (AP2 style); the verifier checks it against the key
@@ -39,7 +44,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Protocol, Union
 
 #: The kinds migration 327 admits (agent_product_basket_proofs.kind). `partner_signed` is not one of them.
-KINDS = ("vic_passkey", "wallet_sign_in")
+KINDS = ("card_passkey", "wallet_sign_in")
 
 
 @dataclass(frozen=True)

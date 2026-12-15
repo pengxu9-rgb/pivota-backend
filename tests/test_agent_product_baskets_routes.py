@@ -107,12 +107,12 @@ class FakeVerifier:
     async def start(self, scope):
         ref = f"vpk_fixture_{len(self.started) + 1:04d}"
         self.started[ref] = scope
-        return presence.Challenge(ref, "vic_passkey", {"challenge": "fixture"})
+        return presence.Challenge(ref, "card_passkey", {"challenge": "fixture"})
 
     async def confirm(self, scope, ref):
         self.confirms.append((scope, ref))
         if self.started.get(ref) == scope and ref in self.passed:
-            return presence.Verified(ref, "vic_passkey")
+            return presence.Verified(ref, "card_passkey")
         return presence.Refused("not_verified")
 
 
@@ -341,7 +341,7 @@ async def _passkey(gates, basket, terms, passed=True):
                           page())
     assert started.status_code == 200, started.text
     ref = started.json()["presence_ref"]
-    assert started.json() == {"presence_ref": ref, "kind": "vic_passkey", "step": {"challenge": "fixture"}}
+    assert started.json() == {"presence_ref": ref, "kind": "card_passkey", "step": {"challenge": "fixture"}}
     if passed:
         gates.verifier.passed.add(ref)
     return ref

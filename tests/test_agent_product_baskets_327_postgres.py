@@ -33,8 +33,8 @@ _ROWS = [
         VALUES ('{_BSK}', 'agent_327_pg', repeat('b', 64), 'ref-327', 'usr_fixtureFixture01', 'placing', 5, 2,
         '{{"lines": []}}', 1200, repeat('c', 64), repeat('d', 64), 4160, 'agenpaz-basket-v1', 3000, 1000, 1300, 90000)""",
     f"""INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at)
-        VALUES ('vpk_basket_whole', '{_BSK}', 0, 'vic_passkey', 4160, 1200),
-               ('vpk_store_one_again', '{_BSK}', 1, 'vic_passkey', 2240, 1250)""",
+        VALUES ('vpk_basket_whole', '{_BSK}', 0, 'card_passkey', 4160, 1200),
+               ('vpk_store_one_again', '{_BSK}', 1, 'card_passkey', 2240, 1250)""",
     f"""INSERT INTO public.agent_product_basket_stores (basket_id, store_no, merchant_domain, state, version, limit_minor,
         limit_approved_at, idempotency_key, purchase_id, reason, asked_minor, limit_presence_ref, updated_at) VALUES
         ('{_BSK}', 1, 'goods.example', 'placed', 4, 2240, 1250, 'bpk_' || repeat('1', 36), 'ap_' || repeat('1', 24),
@@ -51,11 +51,13 @@ _BAD = [
     "UPDATE public.agent_product_basket_stores SET limit_presence_ref = NULL WHERE store_no = 2",  # a limit, no proof
     "UPDATE public.agent_product_basket_stores SET limit_presence_ref = 'vpk_not_written' WHERE store_no = 2",
     "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
-    f"VALUES ('vpk_basket_whole', '{_BSK}', 2, 'vic_passkey', 1, 1)",                         # one proof twice
+    f"VALUES ('vpk_basket_whole', '{_BSK}', 2, 'card_passkey', 1, 1)",                         # one proof twice
     "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
-    f"VALUES ('vpk_second_whole', '{_BSK}', 0, 'vic_passkey', 1, 1)",                         # two basket approvals
+    f"VALUES ('vpk_second_whole', '{_BSK}', 0, 'card_passkey', 1, 1)",                         # two basket approvals
     "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
     f"VALUES ('vpk_partner_signed', '{_BSK}', 1, 'partner_signed', 1, 1)",                    # a kind not admitted
+    "INSERT INTO public.agent_product_basket_proofs (presence_ref, basket_id, store_no, kind, limit_minor, created_at) "
+    f"VALUES ('own_passkey_0001', '{_BSK}', 1, 'site_passkey', 1, 1)",                        # a passkey of our own
 ]
 
 _SHAPE_SQL = {
