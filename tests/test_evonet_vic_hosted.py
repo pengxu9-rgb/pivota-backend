@@ -30,7 +30,7 @@ class Evonet:
         self.tokens, self.calls, self.mode = {}, [], {}
 
     def _new(self, status, body, root=None, **extra):
-        token_id = "ptk_" + secrets.token_hex(16).replace("0", "a")
+        token_id = "ptk_" + "".join("a" if i % 4 == 0 else c for i, c in enumerate(secrets.token_hex(16)))
         nt = {"brand": "Visa", "dynamic_data_type": "DAVV", "expiry_date": "12/30", "value": "", "cvv": "",
               "cryptogram": ""}
         if status == "PENDING":  # measured (be#3139): the exact empty placeholder before the passkey
