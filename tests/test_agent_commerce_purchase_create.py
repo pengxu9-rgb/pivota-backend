@@ -2392,3 +2392,81 @@ def test_a_non_magento_fingerprint_is_byte_for_byte_the_one_before_the_magento_s
         merchant_domain="shop.example", product_key="pk_1", variant_key=None, quantity=1, email="ada@example.test",
         shipping_address=address, return_url="https://return.example/done", item_source="cart_link",
         expected_unit_price_minor=2820, expected_currency="USD", magento_checkout=None) == cart
+
+
+# THE SANDBOX'S LINK LANE (`unified_routes._link_rail`): a tagged start names the simulated Reap rail, and the door
+# hands it to the Reap route with the policy, not the buyer, recorded as the decider. Every other spelling is dark.
+def _sandbox_link_lane(monkeypatch):
+    monkeypatch.setattr(unified_routes, "is_sandbox", lambda: True)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")
+    monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", "COMPLETED")
+    monkeypatch.setenv("REAP_AGENTIC_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED", "1")
+    monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", AGENT)
+    for name in ("A2A_RAIL_ENABLED", rail_router.A2A_RAIL_CREATE_ENABLED_ENV, rail_router.A2A_RAIL_PILOT_AGENT_IDS_ENV,
+                 rail_router.A2A_RAIL_MERCHANTS_ENV, rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _sandbox_policy_body():
+    request = _policy_body()
+    request["payment_preference"]["rail"] = "reap"
+    return request
+
+
+async def test_in_the_sandbox_a_tagged_link_start_goes_to_the_simulated_reap_rail(client, stubs, monkeypatch):
+    _sandbox_link_lane(monkeypatch)
+    response = await client.post(BASE, _sandbox_policy_body())
+    assert response.status_code == 202 and response.json() == {"handled_by": "reap"}, response.text
+    assert len(stubs.reap) == 1 and stubs.reap[0]["product_url"] == f"https://{SHOP}/products/gloss"
+    routing = stubs.reap_routing[0]
+    assert routing["basis"] == "orchestrator_selected_rail" and routing["dropped"] == {"a2a": "link_policy"}
+    assert routing["market"] == "US"
+    assert not stubs.clicks and not stubs.catalog
+
+
+@pytest.mark.parametrize("case", [
+    "a2a_named", "not_sandbox", "other_project", "not_simulated", "reap_off", "not_on_sandbox_pilot", "prepare_off",
+    "country", "currency",
+])
+async def test_the_sandbox_link_lane_can_only_narrow(client, stubs, monkeypatch, case):
+    _sandbox_link_lane(monkeypatch)
+    request = _sandbox_policy_body()
+    if case == "a2a_named":
+        request["payment_preference"]["rail"] = "a2a"
+    elif case == "not_sandbox":
+        monkeypatch.setattr(unified_routes, "is_sandbox", lambda: False)
+    elif case == "other_project":
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-prod")
+    elif case == "not_simulated":
+        monkeypatch.delenv("REAP_AGENTIC_SIMULATE_CHECKOUT")
+    elif case == "reap_off":
+        monkeypatch.setenv("REAP_AGENTIC_ENABLED", "0")
+    elif case == "not_on_sandbox_pilot":
+        monkeypatch.setenv("AGENT_PURCHASE_LINK_PILOT_AGENT_IDS", "agent_other")
+    elif case == "prepare_off":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    elif case == "country":
+        request["buyer"]["shipping_address"]["country"] = "CA"
+    else:
+        request["expected_currency"] = "CAD"
+    response = await client.post(BASE, request)
+    assert response.status_code == 404, response.text
+    assert not stubs.reap and not stubs.clicks and not stubs.catalog
+    await _nothing_written()
+
+
+def test_the_link_rail_is_a2a_everywhere_but_the_simulated_sandbox(monkeypatch):
+    monkeypatch.setattr(unified_routes, "is_sandbox", lambda: True)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")
+    monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", "COMPLETED")
+    assert unified_routes._link_rail() == "reap"
+    for value in ("completed", "FAILED", ""):
+        monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", value)
+        assert unified_routes._link_rail() == "a2a"
+    monkeypatch.setenv("REAP_AGENTIC_SIMULATE_CHECKOUT", "COMPLETED")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-prod")
+    assert unified_routes._link_rail() == "a2a"
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "pivota-sandbox")
+    monkeypatch.setattr(unified_routes, "is_sandbox", lambda: False)
+    assert unified_routes._link_rail() == "a2a"
