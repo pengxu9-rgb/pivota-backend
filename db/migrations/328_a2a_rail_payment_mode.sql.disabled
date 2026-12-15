@@ -1,0 +1,44 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE AGENPAS_VIC_CHECKOUT_ENABLED goes on (with 321, 322 and 324).
+-- Rollback: down/328_a2a_rail_payment_mode_down.sql (refuses while any row is paid from a limit).
+--
+-- 328: THE LIMIT FENCE (reusable Visa limits, PR 4). A purchase is paid EITHER by the rail's one-time token OR by a
+-- draw on the buyer's reusable Visa limit, never both (db/a2a_rail_ledger.py, "THE LIMIT FENCE").
+--
+--   payment_mode  NULL: the one-time token (today's path). 'limit': paid from a limit; the card confirmation and the
+--                 new-card request refuse it, the worker never mints a token for it, and only the worker's draw
+--                 under its write-ahead may hand a credential to the checkout. Set by one compare-and-swap with the
+--                 card confirmation's own preconditions; written only by db/a2a_rail_ledger (choose_limit,
+--                 release_limit and their _as_holder twins). Never cleared by a terminal write: the receipt reads it.
+--
+-- Its own column because every other column of a waiting row is read by the saved-card review
+-- (services/payment_orchestration/saved_card_snapshot.py: the state, the park code, the card list, the deadline and
+-- every column it requires empty), which the limit's create must still pass on a fenced row; and the state column has
+-- a CHECK. No CHECK here: one writer validates the value, and the ADD stays catalog-only (no scan under the lock).
+--
+-- Nullable, no default: on Postgres 11+ a catalog-only change, no table rewrite. It takes ACCESS EXCLUSIVE for that
+-- instant, bounded by the lock_timeout below: retry the file on a lock timeout. ONE PART, ONE TRANSACTION. Every name
+-- is schema-qualified, so it means the same under an empty search_path and after a dump and restore. A column of that
+-- name in another shape raises, and the part rolls back with nothing changed; rerunning it changes nothing.
+-- schema-guard-exempt: read and written only with AGENPAS_VIC_CHECKOUT_ENABLED on, after this file is applied by hand; a row read without the column reads as "no limit" (the fence's code paths are off); kept off the self-heal so no boot path takes ACCESS EXCLUSIVE on a2a_rail_purchases.
+
+-- @part 1-column transaction
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE IF EXISTS public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(16);
+
+DO $check$
+BEGIN
+    IF pg_catalog.to_regclass('public.a2a_rail_purchases') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+         WHERE attrelid = 'public.a2a_rail_purchases'::pg_catalog.regclass AND attname = 'payment_mode'
+           AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef
+           AND pg_catalog.format_type(atttypid, atttypmod) = 'character varying(16)') THEN
+        RAISE EXCEPTION '328 refused: a2a_rail_purchases.payment_mode exists in another shape';
+    END IF;
+END
+$check$;
+
+COMMENT ON COLUMN public.a2a_rail_purchases.payment_mode IS
+  'NULL: paid by the rail one-time token. limit: paid from the buyer reusable Visa limit (PR 4 fence).';
