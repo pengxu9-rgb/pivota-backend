@@ -159,6 +159,45 @@ the database, and re-applies the placeholder and `realtime_enabled=false` itself
 streams the same object generation into COPY and checks its sha256 again at the end; a mismatch
 raises inside the COPY and rolls the import back.
 
+## Refresh checks
+
+The two reviewed evidence tables, `relgraph_reviewed_ingredient_evidence` and
+`relgraph_reviewed_seller_evidence`, are append-only. Each requires the complete
+column set and an `evidence_id` primary key. The importer inserts new IDs only.
+It compares **all** staged values, including nulls, with the resulting table.
+Changes, omissions and duplicate IDs fail the import and leave existing evidence intact.
+
+Before a full copy, inventory dependent foreign keys on mutable catalog tables.
+In particular, a removed merchant can still cascade to sandbox data. Check the source
+observation times as well as the export time. Merchant eligibility and variant proof
+expire independently. A successful search or an HTTP 200 does not prove checkout works.
+
+### Refresh checkout examples without replacing the catalog
+
+Use a recent, complete scrubbed export from the existing catalog drop. On the sandbox
+import job with the new image, pass the same UTC folder stamp for both commands.
+The first reads the staged examples and the sandbox in read-only mode. Check
+`would_change` and confirm the intended seed IDs before applying.
+
+```bash
+python -m jobs.sandbox_catalog_proofs --stamp "$STAMP" --seed-id "$SEED"
+python -m jobs.sandbox_catalog_proofs --stamp "$STAMP" --seed-id "$SEED" --apply
+```
+
+Repeat `--seed-id` for up to 20 active US examples with named variants. The importer
+checks the manifest, pinned file generation, digest, row count and scrub. It copies
+only a matching named proof and buyer-selected proof observed together in the past
+48 hours. Variant identity, URL, title, currency, price, stock and other proof fields
+must all agree with the sandbox record. A missing or changed match aborts the batch.
+Use the full review process for changed products or expired merchant eligibility.
+A second dry run against the same source should report zero changes.
+
+After refresh, use a sandbox key to look up a currently offered variant and confirm
+price and stock. Use a registered sandbox buyer to run `start_purchase`. Inspect
+`result.isError` and the tool result, complete the hosted test flow, poll `get_order`
+as instructed and verify both `completed` and the portal's `test_purchase_completed`.
+Keep store egress off and do not renew evidence by changing timestamps.
+
 ## Prod load and memory (S5)
 
 Nothing holds a table in memory, on either side. COPY's output is cut into whole CSV records
