@@ -11,6 +11,8 @@
 -- purchase, its rail and its gates still decide.
 -- Reversal: down/327_agent_product_baskets_down.sql (empty tables only).
 -- schema-guard-exempt: this migration adds no column to an existing table.
+-- The IN checks compare as text with text literals (`state::text IN ('x'::text, ...)`): a varchar IN list is
+-- stored as text a pg_dump/pg_restore round trip rewrites, which a schema comparison would read as drift.
 
 -- @part 1-tables transaction
 SET LOCAL lock_timeout = '3s';
@@ -23,7 +25,7 @@ CREATE TABLE IF NOT EXISTS public.agent_product_baskets (
     client_reference VARCHAR(128) NOT NULL CHECK (length(client_reference) BETWEEN 1 AND 128),
     gateway_user_ref VARCHAR(72) NOT NULL,
     phase VARCHAR(16) NOT NULL
-        CHECK (phase IN ('choosing', 'ready', 'approved', 'placing', 'finished', 'closed')),
+        CHECK (phase::text IN ('choosing'::text, 'ready'::text, 'approved'::text, 'placing'::text, 'finished'::text, 'closed'::text)),
     version BIGINT NOT NULL CHECK (version >= 1),
     store_count SMALLINT NOT NULL CHECK (store_count BETWEEN 1 AND 5),
     data TEXT,
@@ -45,7 +47,7 @@ CREATE TABLE IF NOT EXISTS public.agent_product_baskets (
        AND (approved_at IS NULL) = (approval_expires_at IS NULL)),
     CHECK (approval_expires_at IS NULL OR approval_expires_at > approved_at),
     -- Nothing is placed without the buyer's one approval.
-    CHECK (phase NOT IN ('approved', 'placing', 'finished') OR approved_at IS NOT NULL)
+    CHECK (phase::text NOT IN ('approved'::text, 'placing'::text, 'finished'::text) OR approved_at IS NOT NULL)
 );
 
 CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
@@ -53,7 +55,7 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     store_no SMALLINT NOT NULL CHECK (store_no BETWEEN 1 AND 5),
     merchant_domain VARCHAR(253) NOT NULL,
     state VARCHAR(12) NOT NULL
-        CHECK (state IN ('pending', 'approved', 'placing', 'placed', 'paused', 'failed', 'skipped')),
+        CHECK (state::text IN ('pending'::text, 'approved'::text, 'placing'::text, 'placed'::text, 'paused'::text, 'failed'::text, 'skipped'::text)),
     version BIGINT NOT NULL CHECK (version >= 1),
     limit_minor BIGINT CHECK (limit_minor IS NULL OR limit_minor BETWEEN 1 AND 9007199254740991),
     limit_approved_at BIGINT,
@@ -68,12 +70,12 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     -- A store's limit and the time the buyer approved it come together.
     CHECK ((limit_minor IS NULL) = (limit_approved_at IS NULL)),
     -- No store is placed, paused or failed without an approved limit.
-    CHECK (state IN ('pending', 'skipped') OR limit_minor IS NOT NULL),
+    CHECK (state::text IN ('pending'::text, 'skipped'::text) OR limit_minor IS NOT NULL),
     -- A purchase id exists once placing began, and stays (a re-approved or skipped store keeps the last one).
     CHECK (state <> 'placing' OR purchase_id IS NOT NULL),
     CHECK (purchase_id IS NULL OR state <> 'pending'),
     -- A stop names its reason.
-    CHECK (state NOT IN ('paused', 'failed', 'skipped') OR reason IS NOT NULL),
+    CHECK (state::text NOT IN ('paused'::text, 'failed'::text, 'skipped'::text) OR reason IS NOT NULL),
     -- Only a paused store asks for more, and always more than its limit.
     CHECK ((state = 'paused') = (asked_minor IS NOT NULL)),
     CHECK (asked_minor IS NULL OR asked_minor > limit_minor)

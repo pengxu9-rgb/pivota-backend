@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from db.agent_product_selections import _contact_free
-from db.database import database
+from db.database import IS_POSTGRES, database
 
 TABLE = "agent_product_baskets"
 STORES = "agent_product_basket_stores"
@@ -91,8 +91,9 @@ async def ensure_schema() -> None:
               "CREATE INDEX IF NOT EXISTS agent_product_baskets_expires_at_idx")
     for sql in split_statements(source.read_text(encoding="utf-8")):
         if any(w in sql for w in wanted):
-            await database.execute(sql.replace("public.agent_product_basket_stores", STORES)
-                                   .replace("public.agent_product_baskets", TABLE))
+            sql = sql.replace("public.agent_product_basket_stores", STORES).replace("public.agent_product_baskets", TABLE)
+            # SQLite has no `::` cast; the text comparison it stands for is SQLite's own.
+            await database.execute(sql if IS_POSTGRES else sql.replace("::text", ""))
 
 
 def _time(value: Any) -> bool:

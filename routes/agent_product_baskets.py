@@ -337,6 +337,14 @@ async def create_basket(
     context: AgentContext = Depends(get_agent_context),
     agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
 ):
+    # THE BUYER'S GATEWAY REF IS THE GATEWAY'S WORD (the product-selection create's rule, be#3145 follow-up).
+    # `gateway_user_ref` (usr_...) is the gateway's own session ref, which the buyer JWT cannot bind (that token carries
+    # the partner's user ref). It is accepted only on a request whose gateway identity VERIFIED (dial shadow or enforce,
+    # a valid Google-signed gateway token), never from a direct caller, whatever the dial. The basket's owner is still
+    # the JWT's (agent_user_ref_hash); the page routes are server to server and the gateway's basket token binds the
+    # buyer there.
+    if gateway_channel.verified_identity(request.state) is None:
+        raise gateway_channel.gateway_required()
     agent_id = str(context.agent_id)
     try:
         owner = await purchases_door._owner_hash(agent_user, agent_id)

@@ -312,9 +312,16 @@ async def test_postgres_up_and_down_are_reentrant_and_down_refuses_nonempty_tabl
     await db.execute(f"DROP TABLE {_T} CASCADE")
     await _apply(db, schema, _UP)
     await _apply(db, schema, _UP)
-    await _created()
-    with pytest.raises(Exception, match="327 down refused"):
+    basket = await _created()
+    with pytest.raises(Exception, match="327 down refused: agent_product_basket_stores is not empty"):
         await _apply(db, schema, _DOWN)
+    # A refusal rolls back whole: the stores table is still there. Empty it, and the baskets table refuses on its own.
+    await db.execute(f"DELETE FROM {_S} WHERE basket_id = :id", {"id": basket["basket_id"]})
+    with pytest.raises(Exception, match="327 down refused: agent_product_baskets is not empty"):
+        await _apply(db, schema, _DOWN)
+    assert await db.fetch_val(f"SELECT count(*) FROM {_T}") == 1
+    await db.execute(f"DELETE FROM {_T}")
+    await _apply(db, schema, _DOWN)
 
 
 @pytest.mark.skipif(not IS_POSTGRES, reason="PostgreSQL search_path")

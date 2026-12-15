@@ -18,6 +18,7 @@ import services.reap_agentic_purchase as reap_svc
 from db import agent_product_baskets as ledger
 from routes.agent_auth import get_agent_context
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
+from utils import purchase_gateway_channel as gateway_channel
 from tests.test_agent_product_baskets_db import isolated_db  # noqa: F401
 
 AGENT = "agent_chance_us"
@@ -61,7 +62,16 @@ def gates(monkeypatch):
     monkeypatch.setattr(route, "_now", lambda: 1_000)
     monkeypatch.setenv(route.ENABLED_ENV, "1")
     monkeypatch.setenv(selection_routes.INTERNAL_KEY_ENV, KEY)
-    monkeypatch.delenv("AGENT_PURCHASE_GATEWAY_ONLY", raising=False)
+    # The create takes the buyer's gateway ref only beside a verified gateway identity: shadow, and a fake verifier
+    # that accepts exactly the fixture's token (create() sends it unless told not to).
+    monkeypatch.setenv("AGENT_PURCHASE_GATEWAY_ONLY", "shadow")
+
+    async def verify(token):
+        if token == GATEWAY_TOKEN:
+            return gateway_channel.VERDICT_OK, {"email": "gateway@fixture.example"}, "fixture"
+        return "invalid", None, None
+
+    monkeypatch.setattr(gateway_channel, "verify", verify)
     return state
 
 
@@ -82,8 +92,12 @@ async def _call(app, method, path, body=None, headers=None):
         return await http.request(method, path, content=content, headers=headers or {})
 
 
-async def create(app=None, body=BODY):
-    return await _call(app or _app(), "POST", PARTNER, body)
+GATEWAY_TOKEN = "fixture-gateway-identity"
+
+
+async def create(app=None, body=BODY, gateway=True):
+    headers = {gateway_channel.GATEWAY_IDENTITY_HEADER: GATEWAY_TOKEN} if gateway else {}
+    return await _call(app or _app(), "POST", PARTNER, body, headers)
 
 
 def page(agent=AGENT, key=KEY):
@@ -449,3 +463,15 @@ async def test_the_buyer_skips_a_paused_store(gates, isolated_db):
     assert [(s["state"], s["reason"]) for s in skipped.json()["stores"]][1] == ("skipped", "buyer_skipped")
     again = await _call(_app(), "POST", url, {"store_version": paused["version"]}, page())
     assert (again.status_code, again.json()) == (409, {"error": "basket_stale"})
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_the_buyer_gateway_ref_is_taken_only_beside_a_verified_gateway(gates, isolated_db, monkeypatch, mode):
+    monkeypatch.setenv("AGENT_PURCHASE_GATEWAY_ONLY", mode)
+    for headers in ({}, {gateway_channel.GATEWAY_IDENTITY_HEADER: "not-the-gateway"}):
+        response = await _call(_app(), "POST", PARTNER, BODY, headers)
+        assert response.status_code == 403, (mode, headers, response.text)
+    assert await ledger.read_for_owner(agent_id=AGENT, agent_user_ref_hash=OWNER,
+                                       client_reference=BODY["client_reference"]) is None, "nothing was written"
+    verified = await create()
+    assert verified.status_code == (403 if mode == "off" else 201), (mode, verified.text)
