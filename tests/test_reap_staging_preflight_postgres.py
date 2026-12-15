@@ -320,7 +320,7 @@ VALUES: Dict[Any, Any] = {
     ("agent_product_basket_stores", "store_no"): "1", ("agent_product_basket_stores", "state"): "'placed'",
     ("agent_product_basket_stores", "version"): "1", ("agent_product_basket_stores", "limit_minor"): "2240",
     ("agent_product_basket_stores", "limit_approved_at"): "1", ("agent_product_basket_stores", "updated_at"): "1",
-    ("agent_product_basket_stores", "reason"): "NULL",
+    ("agent_product_basket_stores", "reason"): "NULL", ("agent_product_basket_stores", "asked_minor"): "NULL",
     # 325: fixed-width ids, an approval that is all four facts, and a purchase id only on a started/closed row.
     ("agent_product_selections", "selection_id"): "'sel_' || substr(md5(random()::text), 1, 24)",
     ("agent_product_selections", "agent_user_ref_hash"): "md5(random()::text) || md5(random()::text)",

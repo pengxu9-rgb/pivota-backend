@@ -56,6 +56,13 @@ GATEWAY APPROVE   POST /agent/internal/commerce/baskets/{basket_id}/approve (the
   REPLAY  an approved (or later) basket answers 200 again for the same digest, display hash and consent; anything
           else 409 basket_stale.
 
+GATEWAY PAUSED STORE   a store whose checkout asked more than its limit (M4) waits for the buyer, alone:
+  POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/reapprove  {store_version, limit_minor}
+          limit_minor must be exactly what the store asked (`asked_minor`, shown on the page): paused -> approved
+          with that limit, the store's window restarted; the placing driver opens it again.
+  POST /agent/internal/commerce/baskets/{basket_id}/stores/{store_no}/skip       {store_version}
+          paused -> skipped `buyer_skipped`; nothing is charged there.
+
 DIAL   AGENT_PRODUCT_BASKET_ENABLED, default off, read when the app is built (`mount`) and per request, as the
        product-selection dial. The tables (migration 327) are hand-applied; the dial must not be turned on before.
 """
@@ -233,9 +240,11 @@ def _page_view(basket: Mapping[str, Any]) -> Dict[str, Any]:
         approval = {key: basket[key] for key in ("line_set_digest", "display_hash", "total_limit_minor",
                                                  "consent_version", "approved_at", "approval_expires_at")}
     view = _partner_view(basket)
-    limits = {s["store_no"]: (s["limit_minor"], s["limit_approved_at"]) for s in basket["stores"]}
+    own = {s["store_no"]: s for s in basket["stores"]}
     for store in view["stores"]:
-        store["limit_minor"], store["limit_approved_at"] = limits[store["store_no"]]
+        row = own[store["store_no"]]
+        store.update(limit_minor=row["limit_minor"], limit_approved_at=row["limit_approved_at"],
+                     asked_minor=row["asked_minor"], version=row["version"])
     return {
         **view,
         "agent_id": basket["agent_id"],
@@ -544,3 +553,70 @@ async def approve_basket(
         logger.warning("baskets: approve failed error_type=%s", type(exc).__name__)
         return _error(503, "temporarily_unavailable")
     return _ok(_page_view(approved))
+
+
+async def _paused_store(basket_id: str, store_no: int, agent_header: Optional[str], request: Request, keys: set):
+    """The basket, the store and the body for a paused-store action, or an error response."""
+    if not str(agent_header or ""):
+        return _error(400, "agent_id_required")
+    scoped = _scoped(basket_id, agent_header)
+    if scoped is None or not 1 <= store_no <= baskets.MAX_STORES:
+        return _error(404, "basket_not_found")
+    body = await selection_routes._json_body(request, _CREATE_BODY_MAX_BYTES)
+    if body is None or set(body) != keys or type(body["store_version"]) is not int:
+        return _error(400, "invalid_basket_state")
+    basket = await baskets.read(basket_id=scoped[0], agent_id=scoped[1])
+    if basket is None:
+        return _error(404, "basket_not_found")
+    store = next((s for s in basket["stores"] if s["store_no"] == store_no), None)
+    if store is None or store["state"] != "paused" or store["version"] != body["store_version"]:
+        return _error(409, "basket_stale")
+    return basket, store, body
+
+
+@internal_router.post("/{basket_id}/stores/{store_no}/reapprove")
+async def reapprove_basket_store(
+    basket_id: str, store_no: int, request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """The buyer's own approval of what a paused store asked (M4). Records it; the placing driver does the rest."""
+    try:
+        found = await _paused_store(basket_id, store_no, x_agenpas_agent_id, request, {"store_version", "limit_minor"})
+        if isinstance(found, JSONResponse):
+            return found
+        basket, store, body = found
+        if type(body["limit_minor"]) is not int or body["limit_minor"] != store["asked_minor"]:
+            return _error(409, "basket_changed")
+        moved = await baskets.reapprove_store(
+            basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=store_no,
+            expected_version=store["version"], now=_now(), limit_minor=body["limit_minor"])
+        if moved is None:
+            return _error(409, "basket_stale")
+        again = await baskets.read(basket_id=basket["basket_id"], agent_id=basket["agent_id"])
+    except Exception as exc:
+        logger.warning("baskets: reapprove failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    return _ok(_page_view(again))
+
+
+@internal_router.post("/{basket_id}/stores/{store_no}/skip")
+async def skip_basket_store(
+    basket_id: str, store_no: int, request: Request,
+    x_agenpas_agent_id: Optional[str] = Header(None, alias="X-Agenpas-Agent-Id"),
+):
+    """The buyer skips a paused store: it leaves the basket uncharged."""
+    try:
+        found = await _paused_store(basket_id, store_no, x_agenpas_agent_id, request, {"store_version"})
+        if isinstance(found, JSONResponse):
+            return found
+        basket, store, _ = found
+        moved = await baskets.advance_store(
+            basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=store_no,
+            expected_version=store["version"], to_state="skipped", now=_now(), reason="buyer_skipped")
+        if moved is None:
+            return _error(409, "basket_stale")
+        again = await baskets.read(basket_id=basket["basket_id"], agent_id=basket["agent_id"])
+    except Exception as exc:
+        logger.warning("baskets: skip failed error_type=%s", type(exc).__name__)
+        return _error(503, "temporarily_unavailable")
+    return _ok(_page_view(again))

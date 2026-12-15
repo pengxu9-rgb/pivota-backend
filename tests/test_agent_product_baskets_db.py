@@ -223,16 +223,20 @@ async def test_a_store_is_placed_only_inside_its_window_and_ends_once(isolated_d
 async def test_a_paused_store_takes_only_a_higher_limit_through_its_own_approval(isolated_db):
     basket = await _approved()
     placing = await _store(basket, 2, "placing", purchase_id=_PURCHASE_2)
-    assert await _store(basket, 2, "paused", version=placing["version"]) is None, "a pause names its reason"
-    paused = await _store(basket, 2, "paused", version=placing["version"], reason="over_limit")
-    assert paused["reason"] == "over_limit"
+    assert await _store(basket, 2, "paused", version=placing["version"], asked_minor=2110) is None, "names its reason"
+    assert await _store(basket, 2, "paused", version=placing["version"], reason="over_limit") is None, "and the ask"
+    assert await _store(basket, 2, "paused", version=placing["version"], reason="over_limit",
+                        asked_minor=1920) is None, "only an ask above the limit pauses"
+    paused = await _store(basket, 2, "paused", version=placing["version"], reason="over_limit", asked_minor=2110)
+    assert (paused["reason"], paused["asked_minor"]) == ("over_limit", 2110)
     reapprove = lambda limit, version=paused["version"]: ledger.reapprove_store(  # noqa: E731
         basket_id=basket["basket_id"], agent_id=basket["agent_id"], store_no=2, expected_version=version,
         now=5_000, limit_minor=limit)
     assert await reapprove(1920) is None and await reapprove(1000) is None, "only upward"
+    assert await reapprove(2000) is None, "and at least what the store asked"
     again = await reapprove(2110)
     assert again["state"] == "approved" and again["limit_minor"] == 2110 and again["limit_approved_at"] == 5_000
-    assert again["reason"] is None and again["purchase_id"] == _PURCHASE_2
+    assert again["reason"] is None and again["asked_minor"] is None and again["purchase_id"] == _PURCHASE_2
     late_for_basket = 1_200 + ledger.APPROVAL_SECONDS + 10
     placing2 = await _store(basket, 2, "placing", version=again["version"], purchase_id="ap_" + "3" * 24,
                             now=late_for_basket)
@@ -347,3 +351,20 @@ async def test_the_scheduled_purge_skips_until_installed_and_honours_its_off_swi
         return False
     monkeypatch.setattr(job, "_installed", absent)
     assert await job.run_agent_product_basket_purge() == {"skipped": "not_installed"}
+
+
+async def test_skipping_a_paused_store_clears_its_ask(isolated_db):
+    basket = await _approved()
+    placing = await _store(basket, 2, "placing", purchase_id=_PURCHASE_2)
+    paused = await _store(basket, 2, "paused", version=placing["version"], reason="over_limit", asked_minor=2110)
+    skipped = await _store(basket, 2, "skipped", version=paused["version"], reason="buyer_skipped")
+    assert (skipped["state"], skipped["reason"], skipped["asked_minor"]) == ("skipped", "buyer_skipped", None)
+
+
+async def test_the_placing_driver_sees_only_approved_and_placing_baskets(isolated_db):
+    assert await ledger.due_for_placing() == []
+    created = await _created()
+    approved = await _approved(client_reference="approved")
+    due = await ledger.due_for_placing()
+    assert [d["basket_id"] for d in due] == [approved["basket_id"]] and created["basket_id"] not in str(due)
+    assert await ledger.due_for_placing(limit=0) == [] and await ledger.due_for_placing(limit="5") == []

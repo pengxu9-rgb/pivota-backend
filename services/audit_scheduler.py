@@ -73,6 +73,9 @@ Job registration happens at start-up time. Currently registers:
 - `agent_product_selection_purge` — cron at :11/:26/:41/:56: clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
+- `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
+  jobs/agent_product_basket_place). No placer exists yet, so it only expires stores whose approval window ran out.
+  Inert until migration 327 is applied; AGENT_PRODUCT_BASKET_PLACE_DISABLED is the off switch.
 - `agent_product_basket_purge` — cron at :13/:43: clear basket snapshots and delete never-approved baskets
   72 h after expiry (jobs/agent_product_basket_purge). Inert until migration 327 is applied; on by
   default; AGENT_PRODUCT_BASKET_PURGE_DISABLED is its off switch.
@@ -308,6 +311,7 @@ _JOB_RUN_DEADLINES = {
     "agent_product_selection_purge": 120,
     # Three statements on the two basket tables (one transaction); no outside call.
     "agent_product_basket_purge": 120,
+    "agent_product_basket_place": 50,
 }
 
 
@@ -794,6 +798,20 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Basket placing (ADR-035 D7, jobs/agent_product_basket_place): every minute. Skips until migration 327 is
+        # applied; AGENT_PRODUCT_BASKET_PLACE_DISABLED (checked inside the job) is the off switch.
+        from jobs.agent_product_basket_place import run_agent_product_basket_place
+        _add_job(
+            run_agent_product_basket_place,
+            "cron",
+            minute="*",
+            id="agent_product_basket_place",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=50,
             coalesce=True,
         )
 

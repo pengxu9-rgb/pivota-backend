@@ -19,7 +19,8 @@ Rules the code keeps (the migration's CHECKs keep the ones a database can):
 - A store's `idempotency_key` is minted at insert and never changes, so opening its purchase after a lost answer
   replays the same purchase.
 - A store is placed only within APPROVAL_SECONDS of its limit's approval. A paused store (its total came back above
-  its limit) takes a new limit only through its own approval, and that restarts its window.
+  its limit) records what it asked (`asked_minor`) and takes a new limit only through its own approval, at least
+  that amount, which restarts its window.
 - No buyer contact is ever stored: `data` refuses contact-shaped keys, and is cleared 72 hours after expiry.
 
 Callers supply server time in whole Unix seconds and derive `agent_user_ref_hash` from the verified buyer token.
@@ -329,7 +330,7 @@ async def approve(
 
 async def advance_store(
     *, basket_id: str, agent_id: str, store_no: int, expected_version: int, to_state: str, now: int,
-    purchase_id: str | None = None, reason: str | None = None,
+    purchase_id: str | None = None, reason: str | None = None, asked_minor: int | None = None,
 ) -> dict | None:
     """Compare-and-set one store transition. Returns the store row, or None if it lost, was not allowed or was
     malformed.
@@ -337,7 +338,8 @@ async def advance_store(
     - pending -> skipped while the basket is choosing or ready (the store left before the approval).
     - approved -> placing needs `purchase_id`, the basket approved or placing, and the store's limit approved less
       than APPROVAL_SECONDS ago.
-    - placing -> placed | failed | paused; failed and paused need a `reason`.
+    - placing -> placed | failed | paused; failed and paused need a `reason`; paused needs `asked_minor`, above the
+      store's limit (what its checkout asked).
     - approved | paused -> skipped needs a `reason`.
     The basket is scoped by `agent_id`; another agent's basket reads as missing.
     """
@@ -355,6 +357,8 @@ async def advance_store(
         return None
     if to_state in ("placed", "placing") and reason is not None:
         return None
+    if (asked_minor is not None) != (to_state == "paused") or (asked_minor is not None and not _minor(asked_minor)):
+        return None
     if not sources:
         return None
     params: dict[str, Any] = {"basket_id": basket_id, "agent_id": agent_id, "store_no": store_no,
@@ -364,6 +368,7 @@ async def advance_store(
     extra = ""
     if to_state == "skipped":
         sets.append("reason = :reason")
+        sets.append("asked_minor = NULL")
         params["reason"] = reason
         # Before the approval only a pending store leaves; after it, an approved or paused one.
         basket_ok = ("(s.state = 'pending' AND b.phase IN ('choosing', 'ready') AND :now < b.expires_at)"
@@ -374,9 +379,13 @@ async def advance_store(
         params["window"] = APPROVAL_SECONDS
         basket_ok = "b.phase IN ('approved', 'placing')"
         extra = " AND :now < limit_approved_at + :window"
-    elif to_state in ("failed", "paused"):
+    elif to_state == "failed":
         sets.append("reason = :reason")
         params["reason"] = reason
+    elif to_state == "paused":
+        sets += ["reason = :reason", "asked_minor = :asked_minor"]
+        params.update(reason=reason, asked_minor=asked_minor)
+        extra = " AND :asked_minor > limit_minor"
     sql = (f"UPDATE {STORES} SET {', '.join(sets)}"
            f" WHERE basket_id = :basket_id AND store_no = :store_no AND version = :version"
            f" AND state IN ({_in(sources, STATES)}){extra}"
@@ -390,9 +399,9 @@ async def advance_store(
 _REAPPROVE = f"""
     UPDATE {STORES}
        SET state = 'approved', version = version + 1, updated_at = :now, limit_minor = :limit_minor,
-           limit_approved_at = :now, reason = NULL
+           limit_approved_at = :now, reason = NULL, asked_minor = NULL
      WHERE basket_id = :basket_id AND store_no = :store_no AND version = :version AND state = 'paused'
-       AND :limit_minor > limit_minor
+       AND :limit_minor > limit_minor AND :limit_minor >= asked_minor
        AND EXISTS (SELECT 1 FROM {TABLE} b WHERE b.basket_id = :basket_id AND b.agent_id = :agent_id
                    AND b.phase IN ('approved', 'placing'))
  RETURNING *
@@ -402,7 +411,8 @@ _REAPPROVE = f"""
 async def reapprove_store(
     *, basket_id: str, agent_id: str, store_no: int, expected_version: int, now: int, limit_minor: int,
 ) -> dict | None:
-    """The buyer's own approval of a paused store's new, higher limit: paused -> approved, and its window restarts.
+    """The buyer's own approval of a paused store's new, higher limit (at least what it asked): paused -> approved,
+    and its window restarts.
 
     The basket's approval record is not rewritten; the store row carries its own new limit and time. The purchase
     the store tried is kept on the row until its next placing names a new one. Returns the store row, or None.
@@ -414,6 +424,21 @@ async def reapprove_store(
         "basket_id": basket_id, "agent_id": agent_id, "store_no": store_no, "version": expected_version,
         "now": now, "limit_minor": limit_minor})
     return dict(row) if row is not None else None
+
+
+_DUE = f"""
+    SELECT basket_id, agent_id FROM {TABLE}
+     WHERE phase IN ('approved', 'placing')
+     ORDER BY updated_at, basket_id
+     LIMIT :limit
+"""
+
+
+async def due_for_placing(*, limit: int = 50) -> list[dict]:
+    """Baskets the placing driver still has work on (approved or placing), the least recently touched first."""
+    if type(limit) is not int or not 1 <= limit <= 500:
+        return []
+    return [dict(row) for row in await database.fetch_all(_DUE, {"limit": limit})]
 
 
 _CLEAR_DATA = f"""

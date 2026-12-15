@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     idempotency_key VARCHAR(40) NOT NULL UNIQUE CHECK (length(idempotency_key) = 40),
     purchase_id VARCHAR(64) UNIQUE,
     reason VARCHAR(40),
+    -- What a paused store's checkout asked, above its limit: the amount its own new approval must cover.
+    asked_minor BIGINT CHECK (asked_minor IS NULL OR asked_minor BETWEEN 1 AND 9007199254740991),
     updated_at BIGINT NOT NULL CHECK (updated_at > 0),
     PRIMARY KEY (basket_id, store_no),
     UNIQUE (basket_id, merchant_domain),
@@ -71,7 +73,10 @@ CREATE TABLE IF NOT EXISTS public.agent_product_basket_stores (
     CHECK (state <> 'placing' OR purchase_id IS NOT NULL),
     CHECK (purchase_id IS NULL OR state <> 'pending'),
     -- A stop names its reason.
-    CHECK (state NOT IN ('paused', 'failed', 'skipped') OR reason IS NOT NULL)
+    CHECK (state NOT IN ('paused', 'failed', 'skipped') OR reason IS NOT NULL),
+    -- Only a paused store asks for more, and always more than its limit.
+    CHECK ((state = 'paused') = (asked_minor IS NOT NULL)),
+    CHECK (asked_minor IS NULL OR asked_minor > limit_minor)
 );
 
 -- Refuse an older or partial table missing a uniqueness guarantee (before indexing it).

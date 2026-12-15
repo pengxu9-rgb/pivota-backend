@@ -399,3 +399,53 @@ async def test_concurrent_approvals_of_the_same_terms_all_answer_the_approval(ga
     results = await race(*(approve(basket["basket_id"], _body(basket, terms)) for _ in range(3)))
     assert [r.status_code for r in results] == [200, 200, 200]
     assert len({json.dumps(r.json(), sort_keys=True) for r in results}) == 1
+
+
+# ── a paused store (M4) ──────────────────────────────────────────────────────────────────────────────────────
+
+async def _paused():
+    """An approved basket whose second store's checkout asked more than its limit (the placing driver's pause)."""
+    basket = await _ready()
+    approved = (await approve(basket["basket_id"], _body(basket, await _terms(basket["basket_id"])))).json()
+    store = approved["stores"][1]
+    placing_row = await ledger.advance_store(basket_id=basket["basket_id"], agent_id=AGENT, store_no=2,
+                                             expected_version=store["version"], to_state="placing", now=1_100,
+                                             purchase_id="ap_" + "9" * 24)
+    paused = await ledger.advance_store(basket_id=basket["basket_id"], agent_id=AGENT, store_no=2,
+                                        expected_version=placing_row["version"], to_state="paused", now=1_200,
+                                        reason="over_limit", asked_minor=store["limit_minor"] + 300)
+    return basket["basket_id"], paused
+
+
+async def test_the_buyer_approves_exactly_what_a_paused_store_asked(gates, isolated_db):
+    basket_id, paused = await _paused()
+    read = (await _call(_app(), "GET", f"{INTERNAL}/{basket_id}", headers=page())).json()
+    shown = read["stores"][1]
+    assert (shown["state"], shown["asked_minor"], shown["version"]) == ("paused", paused["asked_minor"], paused["version"])
+    url = f"{INTERNAL}/{basket_id}/stores/2/reapprove"
+    for body, expected in (
+        ({"store_version": paused["version"], "limit_minor": paused["asked_minor"] - 1}, (409, "basket_changed")),
+        ({"store_version": paused["version"] + 1, "limit_minor": paused["asked_minor"]}, (409, "basket_stale")),
+        ({"store_version": paused["version"]}, (400, "invalid_basket_state")),
+    ):
+        response = await _call(_app(), "POST", url, body, page())
+        assert (response.status_code, response.json()["error"]) == expected, body
+    assert (await _call(_app(), "POST", f"{INTERNAL}/{basket_id}/stores/1/reapprove",
+                        {"store_version": 1, "limit_minor": 1}, page())).status_code == 409, "store 1 is not paused"
+    ok = await _call(_app(), "POST", url, {"store_version": paused["version"], "limit_minor": paused["asked_minor"]}, page())
+    assert ok.status_code == 200, ok.text
+    store = ok.json()["stores"][1]
+    assert (store["state"], store["limit_minor"], store["asked_minor"]) == ("approved", paused["asked_minor"], None)
+    other = await _call(_app(), "POST", url, {"store_version": paused["version"], "limit_minor": paused["asked_minor"]},
+                        page(agent="agent_other"))
+    assert other.status_code == 404
+
+
+async def test_the_buyer_skips_a_paused_store(gates, isolated_db):
+    basket_id, paused = await _paused()
+    url = f"{INTERNAL}/{basket_id}/stores/2/skip"
+    skipped = await _call(_app(), "POST", url, {"store_version": paused["version"]}, page())
+    assert skipped.status_code == 200
+    assert [(s["state"], s["reason"]) for s in skipped.json()["stores"]][1] == ("skipped", "buyer_skipped")
+    again = await _call(_app(), "POST", url, {"store_version": paused["version"]}, page())
+    assert (again.status_code, again.json()) == (409, {"error": "basket_stale"})
