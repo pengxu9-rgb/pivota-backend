@@ -28,6 +28,12 @@ The transport has no application factory or inbound route. An explicit local tes
 
 See [the VIC contract](EVONET_VIC_CONTRACT.md) for the broker obligations. The sandbox additionally requires a durable, one-to-one journal. It must record a mapping independently from proof verification. Unknown or inconsistent results retain the hold. A lookup may only read the original token. Never repeat a write to discover an ID. The HTTP response is insufficient evidence of a passkey, an authorized draw, grant-wide revocation, a charge or an order. No live broker, vault, redirect or payment is implemented here.
 
+## Explicit test store selection
+
+Use an explicit configured provider ID by default. To exercise the designated sandbox account's default store, both the trusted route and `AGENPAS_VIC_SANDBOX_PROVIDER_ID` must specify the reserved marker `@default` and `AGENPAS_VIC_SANDBOX_ALLOW_DEFAULT_STORE` must be `1`. An empty ID never selects a store. The marker never leaves the adapter. The create request omits the provider field for that route only. A null provider echo conflicts with a named provider. A named echo conflicts with the default store. A missing echo proves no association.
+
+Sandbox creates suppress email delivery because the operator opens the one-time passkey link directly. The top-level usage on a draw refers to the single-use child. Its Visa authorization remains reusable. Neither observation replaces independent proof of scope, limits or eligibility.
+
 ## Pending authorization reads
 
 The testing host can return PENDING without a challenge link when reading an existing authorization. Require a valid hosted link on the original create response. Only a status GET for the exact journaled create token may omit the field. Preserve the existing hold and challenge, including an unknown outcome after a lost reply. Never post again to obtain a new link. A pending read cannot issue a credential, extend the deadline or prove a passkey.

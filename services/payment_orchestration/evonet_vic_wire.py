@@ -15,6 +15,8 @@ from services.payment_orchestration.vic_provider import Request, _merchant, vali
 
 _PATH = "/api/token/v1/payment-tokens"
 _INVALID = "invalid VIC token message"
+# Deliberately outside the provider ID alphabet. Never transmit the marker.
+SANDBOX_DEFAULT_STORE = "@default"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -46,7 +48,8 @@ def _token(value: object) -> bool:
 
 def _scope(req: Request, member_id: str | None, method_id: str | None, provider_id: str | None,
            root_id: str | None, lookup_id: str | None) -> None:
-    if (type(req) is not Request or not all(_identifier(v) for v in (member_id, method_id, provider_id))
+    if (type(req) is not Request or not all(_identifier(v) for v in (member_id, method_id))
+            or not (_identifier(provider_id) or type(provider_id) is str and provider_id == SANDBOX_DEFAULT_STORE)
             or (req.operation == "create" and root_id is not None)
             or (req.operation != "create" and not _token(root_id))):
         raise ValueError(_INVALID)
@@ -79,8 +82,10 @@ def build(req: Request, *, now: int, member_id: str, method_id: str, provider_id
         return Wire("POST", f"{_PATH}/{root_id}/visa/draw", headers, {**order, **visa})
     # The CLI has no caller-selected expiry. A separate verifier must enforce
     # the local deadline and verify the actual provider terms before use.
+    if provider_id != SANDBOX_DEFAULT_STORE:
+        order["provider_id"] = provider_id
     return Wire("POST", f"{_PATH}/create", headers, {
-        **order, "type": "network_token", "payment_method_id": method_id, "provider_id": provider_id,
+        **order, "type": "network_token", "payment_method_id": method_id,
         "visa": {**visa, "merchant_order_id": req.purchase_id,
                  "usage": "reusable", "max_amount_cents": req.limit_minor},
     })
@@ -118,12 +123,15 @@ def _consistent(data: dict, expected: dict) -> bool:
     return all(type(data[k]) is type(expected[k]) and data[k] == expected[k] for k in data.keys() & expected.keys())
 
 
-def _observation(envelope: object, expected: dict, *, create_read: bool) -> Observation:
+def _observation(envelope: object, expected: dict, *, create_read: bool, draw: bool) -> Observation:
     if (type(envelope) is not dict or envelope.get("code") != "0000"
             or envelope.keys() - {"code", "message", "data"}):
         raise ValueError(_INVALID)
     data = envelope.get("data")
-    if type(data) is not dict or not _token(data.get("id")) or not _consistent(data, expected):
+    # The draw token is single-use. Its parent Visa authorization stays
+    # reusable. A nested visa.usage echo still describes that authorization.
+    token_scope = {**expected, "usage": "single"} if draw else expected
+    if type(data) is not dict or not _token(data.get("id")) or not _consistent(data, token_scope):
         raise ValueError(_INVALID)
     status = data.get("status")
     if status not in ("PENDING", "ACTIVE", "REVOKED"):
@@ -163,7 +171,8 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
     if request is not None:
         _scope(request, member_id, method_id, provider_id, root_id, lookup_id)
         expected.update(
-            member_id=member_id, payment_method_id=method_id, provider_id=provider_id,
+            member_id=member_id, payment_method_id=method_id,
+            provider_id=None if provider_id == SANDBOX_DEFAULT_STORE else provider_id,
             currency=request.currency, external_transaction_id=request.purchase_id,
             merchant_order_id=request.purchase_id, idempotency_key=request.operation_id,
             parent_payment_token_id=root_id if request.operation == "draw" else None,
@@ -176,7 +185,8 @@ def parse(status_code: int, raw: bytes, *, request: Request | None = None, membe
         envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
                               parse_constant=_reject_number, parse_float=_reject_number)
         create_read = request is not None and request.operation == "create" and lookup_id is not None
-        observed = _observation(envelope, expected, create_read=create_read)
+        observed = _observation(envelope, expected, create_read=create_read,
+                                draw=request is not None and request.operation == "draw")
         if lookup_id is not None and observed.token_id != lookup_id:
             raise ValueError(_INVALID)
         return observed
