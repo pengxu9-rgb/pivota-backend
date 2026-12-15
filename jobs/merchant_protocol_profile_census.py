@@ -165,11 +165,17 @@ robots.txt rule, pace, guards and no-cookie rule:
     GET https://{domain}/wp-json/wc/store/v1/products?per_page=1&_fields=prices
                                               only with `--woo` and only when the row says woo=true
 
-The home page's one redirect may also go to a market subfolder of the same store (`/en-ca`, `/fr-ca`,
-`/ca`: one or two two-letter parts, with or without a trailing slash, asked as the redirect wrote it) on
-the same host or its www sibling, written in full or as a path on the same host ("/en-ca/"); nothing else
-is followed. Any such subfolder is followed, not only one naming the market (`/en-us` too): `mkt_loc`
-says where the store sent this visitor. No
+The home page's one redirect may also go to THIS market's subfolder of the same store (for CA: `/ca`,
+`/en-ca`, `/fr-ca`; one or two two-letter parts, the last naming the market, with or without a trailing
+slash, asked as the redirect wrote it) on the same host or its www sibling, written in full or as a path
+on the same host ("/en-ca/"); nothing else is followed. A subfolder of another market (`/en-us`) is not
+asked: `mkt_home` says `redirect_other_market` and `mkt_loc` says where the store sent this visitor.
+When the redirect goes to the www sibling (or the apex) and that host's robots.txt was not the one this
+row read, its robots.txt is read first (with its one redirect, under the same guards and pace) and must
+allow the path; one it cannot read allows nothing (`robots_unavailable`). That read happens at most once
+per row; if the sibling's robots.txt redirects back to the first host, that host's file is fetched again
+through the redirect. A second redirect is refused (`redirect_refused`) without reading anything about
+it, robots.txt included. No
 cart, checkout, account or search path is ever asked: Shopify's default robots.txt disallows /cart, so
 the cart's currency is never read. Each row ends with nine more keys:
 
@@ -194,14 +200,17 @@ the cart's currency is never read. Each row ends with nine more keys:
 
 and the totals with seven more: mkt_domestic, mkt_converted, mkt_other, mkt_unread, shopify,
 seen_market (rows whose `seen` is the market) and seen_other (a `seen` that is not). The plan line
-names the market and its currency, and a domain costs at most 4 more requests. None of these keys
+names the market and its currency, and a domain costs at most 6 more requests (the home page, the
+sibling's robots.txt and one Store API product, each with its one hop). None of these keys
 touches `robots`, `err` or the stored fact. Without `--market` every line is what it was before.
 `--market` is not taken with `--store` (refused before anything is read): it is a measure, and the
 storing run's requests stay what they were.
 
 Known limits of `--market` (review of 2026-12-15):
-  * the robots.txt obeyed for the home page and a subfolder is the one this row read, from the first
-    host or its www sibling: a store's apex and www are taken as one site, as for the well-known paths.
+  * a one-part subfolder is read as a country (`/ca`), never as a language (`/fr`): a store that sends a
+    Canadian visitor to `/fr` is `redirect_other_market`.
+  * a subfolder that puts the country first (`/ca-en`, `/ca-fr`) is `redirect_other_market`, and one in
+    capitals (`/EN-CA`) is `redirect_refused`. Both are undercounts: such a store's Canadian page is not read.
   * `priceCurrency` is read only as a JSON key, and `og:price:currency` only as a meta tag whose
     `property` (or `name`) and `content` sit next to each other, in either order.
 
@@ -259,7 +268,7 @@ MAX_DOMAINS_FILE_BYTES = 1024 * 1024
 DEFAULT_DEADLINE_SECONDS = 1500.0
 MAX_REQUESTS_PER_DOMAIN = 6  # three paths, and at most one redirect hop on each
 MAX_WOO_REQUESTS_PER_DOMAIN = 2  # with --woo: the one more path, and its one redirect hop
-MAX_MARKET_REQUESTS_PER_DOMAIN = 4  # with --market: the home page and one Store API product, each with its one hop
+MAX_MARKET_REQUESTS_PER_DOMAIN = 6  # with --market: the home page, the sibling's robots.txt and one Store API product, each with its one hop
 MAX_PAGE_CURRENCIES = 4
 WOO_STORE_NAMESPACE = "wc/store/v1"
 WOO_UCP_NAMESPACE = "wc/ucp/v1"
@@ -298,6 +307,7 @@ ROBOTS_UNAVAILABLE = "unavailable"
 CODE_ROBOTS_DISALLOWED = "robots_disallowed"
 CODE_ROBOTS_UNAVAILABLE = "robots_unavailable"
 CODE_DEADLINE = "deadline"
+CODE_OTHER_MARKET = "redirect_other_market"  # --market: the home page redirected to another market's subfolder
 CODE_UNRESOLVABLE = "unresolvable"
 CODE_NOT_PUBLIC = "not_public"
 
@@ -849,15 +859,19 @@ async def fetch_home(
     client: httpx.AsyncClient,
     domain: str,
     *,
-    allowed: Callable[[str], bool],
+    allowed: Callable[[str, str], Awaitable[Optional[str]]],
     resolver: Callable[[str], Any],
     pacer: Pacer,
     timeout: float = REQUEST_TIMEOUT_SECONDS,
     deadline: Optional[Deadline] = None,
+    market: Optional[str] = None,
 ) -> Tuple[Fetched, Optional[str]]:
-    """The home page, with the one redirect `home_redirect` permits; `allowed(path)` is the robots.txt
-    rule, asked again for a subfolder before it is requested. Returns (what was fetched, the subfolder
-    followed or None). The same guards as `fetch_well_known`, before every request. Never raises."""
+    """The home page, with the one redirect `home_redirect` permits. `allowed(host, path)` is the
+    robots.txt rule of that host for that path: None when it allows it, else the code to record; it is
+    asked again before the hop is requested (the hop's host may be the sibling, whose robots.txt the
+    caller reads then). With `market`, a subfolder whose last part is not that market is not asked
+    (`redirect_other_market`). Returns (what was fetched, the subfolder followed or None). The same
+    guards as `fetch_well_known`, before every request. Never raises."""
     host, locale, slash = domain, None, False
     for _attempt in ("first", "one-hop"):
         try:
@@ -882,12 +896,17 @@ async def fetch_home(
             return Fetched("fetch_failed", None, None), locale
         if status not in _REDIRECT_STATUSES:
             return Fetched(status, body, host), locale
+        if _attempt != "first":
+            break  # the one hop is spent: nothing about this second redirect is read, robots.txt included
         hop = home_redirect(host, location or "")
         if hop is None:
             return Fetched("redirect_refused", None, None), locale
         host, locale, slash = hop
-        if locale is not None and allowed(f"/{locale}" + ("/" if slash else "")) is not True:
-            return Fetched(CODE_ROBOTS_DISALLOWED, None, None), locale
+        if locale is not None and market is not None and locale.rsplit("-", 1)[-1] != market.lower():
+            return Fetched(CODE_OTHER_MARKET, None, None), locale
+        refused = await allowed(host, HOME_PATH if locale is None else f"/{locale}" + ("/" if slash else ""))
+        if refused is not None:
+            return Fetched(refused, None, None), locale
     return Fetched("redirect_refused", None, None), locale
 
 
@@ -1333,13 +1352,28 @@ async def run(
                             ucp_read = ucp[0] == 200 and parse_ucp_profile(ucp[1])["ok"] is True
                             row.update(woo_fields(wp, ucp_profile_read=ucp_read))
                         if market:
-                            # Last, on the same host, under the same robots rule (asked again for a
-                            # market subfolder); never part of `err` or of the stored fact.
-                            def allows(path: str, _fetched: Fetched = robots, _domain: str = domain) -> bool:
-                                return read_robots(_domain, _fetched, (path,))[1].get(path) is True
+                            # Last, on the same host, under the same robots rule (asked again for the
+                            # hop's path; the sibling's own robots.txt is read first when this row did
+                            # not read it); never part of `err` or of the stored fact.
+                            read: Dict[str, Fetched] = {domain: robots}
+                            if robots.host:
+                                read[robots.host] = robots
+
+                            # fetch_home asks this at most once (for its one hop), so a host not in
+                            # `read` is fetched at most once per row.
+                            async def allows(on: str, path: str, _read: Dict[str, Fetched] = read) -> Optional[str]:
+                                fetched_robots = _read.get(on)
+                                if fetched_robots is None:
+                                    fetched_robots = await fetch_well_known(client, on, ROBOTS_PATH, **ask)
+                                    if fetched_robots.code == CODE_DEADLINE:
+                                        return CODE_DEADLINE
+                                on_state, on_allowed, _ = read_robots(on, fetched_robots, (path,))
+                                if on_allowed.get(path) is True:
+                                    return None
+                                return CODE_ROBOTS_UNAVAILABLE if on_state == ROBOTS_UNAVAILABLE else CODE_ROBOTS_DISALLOWED
 
                             if allowed[HOME_PATH] is True:
-                                home, locale = await fetch_home(client, host, allowed=allows, **ask)
+                                home, locale = await fetch_home(client, host, allowed=allows, market=market, **ask)
                             else:
                                 home, locale = (refusal, None), None
                             prices: Optional[Sequence[Any]] = None
