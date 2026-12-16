@@ -2204,3 +2204,153 @@ async def test_known_item_in_canada_with_no_stored_cad_offer_is_priced_live_in_c
                                                                          expected_currency="USD"))
     assert usd.status_code == 404 and error(usd) == "not_available_on_this_rail", usd.text
     assert await _purchases() == opened_before and len(d.calls) == n + 1
+
+
+# ── the buyer picks the variant; the page pointer binds to the store; the header exemption is the known item's ─────
+
+OTHER_VARIANT = "40000000000009"
+
+
+def _store_variant(variant, *, available=True, amount="15.25"):
+    return {"id": "gid://shopify/ProductVariant/" + variant, "title": "Size " + variant[-1],
+            "availableForSale": available, "price": {"amount": amount, "currencyCode": "USD"},
+            "selectedOptions": [{"name": "Size", "value": variant[-1]}]}
+
+
+def _no_buyer_variant(**changes):
+    return {**{k: v for k, v in _gateway_create().items() if k != "variant_id"}, **changes}
+
+
+async def _add_known_sku(suffix, variant):
+    from reap_selection_prepare_cases import EXT, PRODUCT, SELLER
+
+    await database.execute(
+        "INSERT INTO catalog_skus (sku_key,product_key,merchant_id,platform,source_product_id,source_variant_id,title,"
+        "currency) VALUES (:sku,:pk,:seller,'external_seed',:ext,:variant,'Other','USD')",
+        {"sku": PRODUCT + "::" + suffix, "pk": PRODUCT, "seller": SELLER, "ext": EXT + suffix[-3:], "variant": variant})
+
+
+@pytest.mark.parametrize("store_sells", ["two_buyable", "one_buyable_other_sold_out", "none_listed"])
+async def test_known_item_with_no_buyer_variant_the_store_must_sell_exactly_one(client, known_item, store_sells):
+    """The buyer picks the variant (owner rule): a create naming none is bought only when the store's live answer
+    lists exactly one buyable variant, the one read. Two buyable variants (our catalog holds one) refuse
+    row_variant_ambiguous after that one read, with nothing written: the catalog never chooses for the buyer."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    variants = {"two_buyable": [_store_variant(VARIANT), _store_variant(OTHER_VARIANT)],
+                "one_buyable_other_sold_out": [_store_variant(VARIANT), _store_variant(OTHER_VARIANT, available=False)],
+                "none_listed": []}[store_sells]
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=variants)
+    before = await unchanged_state()
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="no-buyer-v"))
+    assert len(d.calls) == 1
+    if store_sells == "one_buyable_other_sold_out":
+        assert res.status_code == 202, res.text
+        row = await database.fetch_one("SELECT checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                       {"id": res.json()["purchase_id"]})
+        assert f"/cart/{VARIANT}:1?" in row["checkout_url"]
+        return
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert await _purchases() == d.shop.previous_purchases and await unchanged_state() == before
+
+
+async def test_known_item_spellings_of_one_stored_variant_never_hide_a_second(client, known_item):
+    """Three spellings of one stored variant (as a mirror writes them) and a second variant: every row is folded
+    before any is judged, so the catalog names two variants and refuses, before any store read."""
+    from reap_merchant_item_ref_cases import VARIANT
+    from reap_selection_prepare_cases import EXT
+
+    d = known_item
+    await _add_known_sku("sku_sp_a", VARIANT)
+    await _add_known_sku("sku_sp_b", "mirror:" + VARIANT)
+    await _add_known_sku("sku_sp_c", EXT + ":" + OTHER_VARIANT)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="spellings"))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 0
+
+
+async def test_known_item_more_stored_variants_than_it_reads_refuses(client, known_item, monkeypatch):
+    """A read that reaches its cap refuses (never judged on the rows it happened to read)."""
+    import routes.agent_commerce_purchases as door
+    from reap_merchant_item_ref_cases import VARIANT
+
+    d = known_item
+    monkeypatch.setattr(door, "_KNOWN_ITEM_VARIANTS_CAP", 2)
+    for n in range(3):
+        # Three spellings of the one variant the catalog already holds: one folded variant, but the cap is reached.
+        await _add_known_sku(f"sku_cap_{n}", f"mirror{n}:" + VARIANT)
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_no_buyer_variant(idempotency_key="cap"))
+    assert res.status_code == 409 and error(res) == "row_variant_ambiguous", res.text
+    assert len(d.calls) == 0
+
+
+@pytest.mark.parametrize("page", ["other_host", "suffix_host", "http", "locale", "port_userinfo"])
+async def test_known_item_the_page_pointer_binds_to_the_store(client, known_item, monkeypatch, page):
+    """Only an https /products/<handle> page on the store itself is a pointer: another host, a host that merely
+    starts with the store's, http or a locale path refuse row_not_found before any read; a port or userinfo is
+    dropped (the read goes to the store's own origin)."""
+    from reap_selection_prepare_cases import PRODUCT
+
+    d = known_item
+    _stored_price_loader_forbidden(monkeypatch)
+    url = {"other_host": "https://elsewhere.example/products/lip-ink",
+           "suffix_host": f"https://{DOMAIN}.elsewhere.example/products/lip-ink",
+           "http": f"http://{DOMAIN}/products/lip-ink",
+           "locale": f"https://{DOMAIN}/en-ca/products/lip-ink",
+           "port_userinfo": f"https://u@{DOMAIN}:8443/products/lip-ink"}[page]
+    await database.execute("UPDATE catalog_products SET canonical_url=NULL WHERE product_key=:p", {"p": PRODUCT})
+    await database.execute("UPDATE external_product_seeds SET destination_url=:u", {"u": url})
+    res = await client.post(DOOR, headers=_gateway_headers(), json=_gateway_create(idempotency_key="page-" + page))
+    if page == "port_userinfo":
+        assert res.status_code == 202 and str(d.calls[0].url).startswith(f"https://{DOMAIN}/"), res.text
+    else:
+        assert res.status_code == 409 and error(res) == "row_not_found" and not d.calls, res.text
+
+
+async def test_known_item_the_policy_header_exemption_is_the_known_items_only(client, known_item):
+    """Under the dial, a product link with the gateway's identity but no AgenPaz policy header is refused, preview
+    and create, with no store read: only a create naming our catalog's product_key goes without it."""
+    d = known_item
+    _market_response(d.shop, amount="14.50")
+    prepared = await client.post(LINK_PREPARE, headers=_gateway_headers(), json=dict(preview(), quantity=1))
+    selection = {"merchant_domain": DOMAIN, "product_key": None, "variant_id": VID, "quantity": 1,
+                 "unit_price_minor": 1450, "currency": "USD"}
+    started = await client.post(DOOR, headers=_gateway_headers(), json=_live_create(selection, URL, "no-header"))
+    assert prepared.status_code == 404 and started.status_code == 404, (prepared.text, started.text)
+    assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
+
+
+@pytest.mark.parametrize("signal", ["block", "negative_verdict"])
+async def test_known_item_a_selection_entry_checks_the_store_before_any_read(known_item, signal):
+    """A product selection's quote (the `selection` entry) asks the store's eligibility (its block, its verdict)
+    before any store read: a store that is not eligible is refused with no read."""
+    import routes.agent_commerce_purchases as door
+    import routes.agent_commerce_reap as reap_routes
+    import services.reap_agentic_purchase as reap_svc
+    from db import agenpaz_store_verdicts as verdicts
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT
+
+    d = known_item
+    if signal == "block":
+        d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False
+    else:
+        assert await verdicts.record_negative(DOMAIN, "US", "login_required", source="checkout")
+    pick = reap_routes.PreparePurchaseSelectionRequest(
+        item_source="cart_link", merchant_domain=DOMAIN, product_url=INDEXED_URL, variant_id=VARIANT, quantity=1,
+        market_country="US")
+    with pytest.raises(reap_svc.PurchaseRefused) as refused:
+        await door._prepare_link_selection(d.caller, pick, request=_selection_request(), selection=True)
+    assert refused.value.reason == "not_available_on_this_rail" and len(d.calls) == 0
+
+
+@pytest.mark.parametrize("rail", ["reap", "shop_pay"])
+async def test_known_item_is_never_opened_by_another_rail(client, known_item, monkeypatch, rail):
+    """A known item asking for another rail is refused (not_available_on_this_rail) with no store read: no other rail
+    may price it from the catalog."""
+    d = known_item
+    monkeypatch.setenv("REAP_RAIL_ENABLED", "1")
+    res = await client.post(DOOR, headers=_gateway_headers(),
+                            json=_gateway_create(idempotency_key="rail-" + rail, payment_preference={"rail": rail}))
+    assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
+    assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases

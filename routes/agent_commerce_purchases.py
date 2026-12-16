@@ -570,11 +570,15 @@ _KNOWN_ITEM_PAGES_SQL = """
     ORDER BY rank, seed_id
     LIMIT 20
 """
-#: The product's distinct storefront variants (a variant hint only when the buyer named none).
+#: The product's stored variant ids (where the live read starts when the buyer named none): a bounded, ordered read
+#: (the same rows on every engine); every row is folded (`_storefront_variant`) before any is judged, and a read that
+#: reaches the cap refuses, so no spelling of one variant can hide another.
+_KNOWN_ITEM_VARIANTS_CAP = 50
 _KNOWN_ITEM_VARIANTS_SQL = """
-    SELECT DISTINCT s.source_variant_id FROM catalog_skus s
+    SELECT s.source_variant_id FROM catalog_skus s
      WHERE s.product_key = :product_key AND s.suppression_reason IS NULL AND s.suppressed_at IS NULL
-     LIMIT 3
+     ORDER BY s.source_variant_id, s.sku_key
+     LIMIT :cap
 """
 
 
@@ -613,10 +617,13 @@ async def _known_item_pointer(req: Any, merchant_domain: str, product_key: str,
         if variant is None:
             raise reap_svc.PurchaseRefused("row_variant_unverified", "the named sku names no storefront variant")
         return page, variant
-    variants = {_storefront_variant(r["source_variant_id"])
-                for r in await database.fetch_all(_KNOWN_ITEM_VARIANTS_SQL, {"product_key": product_key})}
-    if len(variants) != 1 or None in variants:
+    rows = await database.fetch_all(_KNOWN_ITEM_VARIANTS_SQL,
+                                    {"product_key": product_key, "cap": _KNOWN_ITEM_VARIANTS_CAP + 1})
+    variants = {_storefront_variant(r["source_variant_id"]) for r in rows}
+    if len(rows) > _KNOWN_ITEM_VARIANTS_CAP or len(variants) != 1 or None in variants:
         raise reap_svc.PurchaseRefused("row_variant_ambiguous", "name the variant: the catalog cannot point at one")
+    # Only where the read starts: the buyer picks the variant, so the store must sell exactly this one (the caller's
+    # `one_variant` check on the live answer), never the catalog's choice among several.
     return page, variants.pop()
 
 
@@ -668,8 +675,12 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
 
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str,
-                       *, dynamic: bool = False) -> Optional[live_link.Selection]:
-    """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
+                       *, dynamic: bool = False, one_variant: bool = False) -> Optional[live_link.Selection]:
+    """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read.
+
+    `one_variant` (a known item whose buyer named no variant, live_link.KNOWN_ITEM): the buyer picks the variant, so
+    the store's live answer must list exactly one buyable variant, the one read; otherwise row_variant_ambiguous,
+    right after that one read, before anything else is read or written."""
     path = urlsplit(req.product_url).path
     store = live_link.link_source(host, dynamic=dynamic)
     # Under live_link.ANY_ITEM a dynamic link takes the live read whether or not the item is indexed, in any market
@@ -716,6 +727,9 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
             store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
             require_seller=require_seller, **({"market": market} if any_item else {}),
         )
+        if one_variant and selection is not None and (
+                {v["variant_id"] for v in selection.variants if v["available"]} != {selection.variant_id}):
+            raise reap_svc.PurchaseRefused("row_variant_ambiguous", "name the variant: the store sells more than one")
     except live_link.StorefrontApiAbsent:
         if not structured:
             raise
@@ -1386,7 +1400,8 @@ async def _open_a2a_purchase(
         _check_rider_read(req.door_read, admitted=rider_admitted, page_url=page, host=host,
                           variant=variant, market=market_country)
         pointer = SimpleNamespace(product_url=page, variant_id=variant, quantity=req.quantity)
-        live = await _unseen_link(pointer, context, host, merchant_domain, market_country, dynamic=True)
+        live = await _unseen_link(pointer, context, host, merchant_domain, market_country, dynamic=True,
+                                  one_variant=req.variant_id is None and variant_key is None)
         if live is None:
             raise reap_svc.PurchaseRefused("row_variant_unverified")
         reap_routes._require_selected_variant(live.variant_id, req.variant_id)

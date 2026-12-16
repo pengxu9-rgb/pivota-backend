@@ -849,8 +849,12 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   gateway's `start_purchase` for a catalog row) by an AgenPaz agent, and a
   product selection's quote and approve, take the live path. The catalog row is
   a pointer only: the store host, its product page (the row's own, else its
-  seed's) and a variant hint (the buyer's; else the named sku's; else the
-  product's only one). Price, currency, variant and stock come from the live
+  seed's, an https `/products/<handle>` page on that store only) and where the
+  read starts (the buyer's variant; else the named sku's; else the one variant
+  every stored spelling folds to, from a bounded, ordered read that refuses at
+  its cap). The buyer picks the variant: with none named, the store's live
+  answer must list exactly one buyable variant, the one read, else
+  `row_variant_ambiguous`. Price, currency, variant and stock come from the live
   read; no answer is a refusal, never the stored price, and no other rail may
   price it instead. The known-item create is admitted like a product link
   (gateway identity, verified key, the agent's grant, the store's checks) but
