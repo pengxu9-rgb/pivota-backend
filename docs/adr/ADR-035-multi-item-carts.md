@@ -1,6 +1,6 @@
 # ADR-035: Several items from one store in one purchase, only once a rail's quote names every line
 
-**Status:** Proposed, 2026-11-25. It records two owner decisions of 2026-11-25 (see "Owner decisions"): per-line quotes for one store, and several stores as several purchases (amendment 1, D6). Nothing here is built or switched on by this ADR. Until a rail meets D1, every purchase on that rail stays one line, exactly as today.
+**Status:** Proposed, 2026-11-25; amendment 2 (D7) 2026-12-15. It records the owner decisions of 2026-11-25 (per-line quotes for one store; several stores as several purchases, amendment 1, D6) and of 2026-12-15 (one approval for a basket across stores, with several lines per store, amendment 2, D7). Nothing here is built or switched on by this ADR. Outside a basket that D7 governs, until a rail meets D1 every purchase on that rail stays one line, exactly as today.
 
 **Decision owner:** Founder. **Runtime owners:** the backend's agent-purchase code owner (both rails, the unified ledger and the views) and the AgenPas gateway's code owner (the `start_purchase` tool, the buyer page), to be named at acceptance.
 
@@ -55,6 +55,16 @@ The owner accepted six recommendations on the same day. They are D6 below:
 
 What was ruled out above, one purchase per *line* of one store, is not this. Across stores, separate orders, shipping per store and stores that refuse on their own exist whatever Pivota builds.
 
+### 3. A basket: one approval, a limit per store (amendment 2)
+
+On 2026-12-15 the owner asked that a buyer who picks products from several stores in one chat approve once, and that the agentic payment's spending limits let the orders be placed at every store under that one authorization. The owner then decided:
+
+1. one approval may cover a basket across stores; every store is still its own order and its own charge;
+2. a store may carry several lines in a basket (this changes D1 for a basket, see D7);
+3. a store whose total exceeds its limit pauses for its own approval, and the other stores go ahead;
+4. the approval is usable for 30 minutes;
+5. agents start a basket with a new tool, `create_basket`; `create_product_selection` stays unchanged for one product.
+
 ## Decision
 
 ### D1. A rail may carry several lines only once its quote names every line
@@ -104,6 +114,18 @@ D1 governs purchases a payment partner places on a store's checkout from our car
 - **A cap.** At most 5 stores per group. A sixth is refused (`group_store_cap`).
 - **The page.** One group page lists the stores, each with its total and its own approve step. v1 approves store by store. One approval for all stores needs a yes to questions 11 and 13 and a later amendment.
 
+### D7. A basket: one approval, a limit per store (amendment 2)
+
+- **What stays from D6.** One purchase per store; each has its own order, charge, refunds and failure. No charge, token or credential covers two stores. At most 5 stores.
+- **What changes in D6.** One buyer approval may cover the group. The approval shows, before the buyer approves, each store's limit (its items at our checked price, plus a tax allowance and a shipping allowance, the same ceiling the single-store page shows as "You'll approve up to") and their total. The group gains one approval record: the line-set digest (every line of every store, sorted), each store's limit, the total, the card, the consent version and the time. Each store's purchase refers to that record instead of holding its own buyer approval. The rest of D6 holds: the group holds no money, and each store stands alone.
+- **Every store is checked before the approval is shown.** Each line is resolved and priced as one line is today. A store that fails leaves the basket with its reason before the approval, and the buyer approves only what is left.
+- **How the limit is enforced.** On the agentic-card lane, one Visa Intelligent Commerce instruction carries one mandate per store: the store's limit as `declineThreshold`, the store as `preferredMerchantName`, and an end time 30 minutes after the approval. One credential per store is drawn against its own mandate, and Visa checks the merchant and the amount per transaction and the sum across the instruction. Before each draw, Pivota also checks that the store's checkout total is within that store's limit; a store over its limit draws nothing.
+- **Several lines per store (this changes D1 for a basket).** No rail today names every line before the charge (D1, "Rail capability"). For a basket the owner accepted a weaker check at one store: every line is priced by our own check before the approval; the approval binds the line-set digest; the store's checkout total must be within the store's limit before the draw; and the lines go to Visa as the transaction's `products[]`. The risk D1 exists to close remains inside one store: a swap between lines at the same or a lower total is not caught before the charge. The store's limit bounds the amount at risk. Outside a basket, D1 is unchanged.
+- **A store over its limit.** That store is not charged and pauses. The buyer may approve that store's new amount alone, which is a new single-store approval (a Visa mandate cannot be changed), or skip it. The other stores are not affected.
+- **The rest of the approval.** When every store is placed, failed or skipped, the instruction is closed. Visa keeps a credential already issued valid at its store after a cancel, so the close comes only after every draw is resolved. An unused part is never drawn after the 30 minutes.
+- **The agent tool.** `create_basket` takes up to 5 stores and 20 lines in all, each line a product URL with the buyer's options or an explicit variant. It answers per line what is still to ask, and after the approval each store's `purchase_id`, which `get_order` follows as today.
+- **Capability and dials.** The agentic-card lane is basket-capable only when the A2A rail's provider passes one mandate per store and a draw per mandate, confirmed by a sandbox run that pays two different merchants under one approval (question 15). Until then the basket's ledger, tool and page may be built dark, and nothing is drawn. Everything is behind a dial, off by default; switching it on is the owner's go.
+
 ## Questions for the partners (not sent; to send once this ADR is accepted)
 
 Every answer is checked in a sandbox run before a lane is marked capable.
@@ -140,6 +162,10 @@ Every answer is checked in a sandbox run before a lane is marked capable.
 
 14. The quote's lifetime is the approval window. Can quotes for several stores be held open together while the buyer reviews all of them? If not, what is the longest window?
 
+**A basket (D7), the A2A rail's provider (sent by the owner 2026-12-15):**
+
+15. Can one token creation carry several Visa mandates, one per store, each with its own amount cap, merchant name and end time, and can each draw name its mandate? Is a reusable authorization tied to one merchant today? Can a mandate end after about 30 minutes? Does a revoke cancel the Visa instruction, and what does the buyer see on the passkey page?
+
 D6 works if 11 and 13 are answered "one approval per purchase": the page then shows one approve step per store.
 
 ## Open decisions (at acceptance)
@@ -159,6 +185,8 @@ D6 works if 11 and 13 are answered "one approval per purchase": the page then sh
 
 **D6, the group,** is independent of phases 1 to 5 and needs no partner answer: the group table, `group_ref`, `get_purchase_group` and the group page, behind a dial off by default. It is not built ahead of the single-line path's first supervised order (owner decision 2, point 5).
 
+**D7, the basket,** builds on D6's group and the single-product selection. Phase B1: the basket's ledger, `create_basket` and the basket page, dark, drawing nothing. Phase B2: payment, once question 15 is answered yes and a sandbox run pays two merchants under one approval. Phase B3: on, with the owner's go.
+
 ## Rail capability
 
 | Lane | Quote names every line | Evidence | Dial |
@@ -166,12 +194,14 @@ D6 works if 11 and 13 are answered "one approval per purchase": the page then sh
 | Reap discovery | Unknown (the 2026-09-18 sandbox quote carried no `items`) | none yet | not built |
 | Reap external checkout | Unknown | none yet | not built |
 | A2A rail (VIC) | No today (`items_minor` only) | `vic_order.py` | not built |
+| A2A rail (VIC), one approval across stores (D7) | Visa supports one mandate per store (Intelligent Commerce docs); the provider's pass-through is unknown | question 15 asked 2026-12-15 | not built |
 
 ## Consequences
 
 - No purchase gets a weaker check than today: a rail that cannot name every line never carries two.
 - Multi-item carts wait on the partners; the work starts with sending ten questions, not with code.
 - Phase 2 is safe to build ahead (one line still), and shortens the path once a partner says yes.
+- A basket (D7) trades a weaker check inside one store (no line echo before the charge) for one approval across stores; the store's limit bounds what that can cost. Its payment waits on question 15.
 - Several stores never wait on a partner: each store is today's purchase, and the group only shows them together. The cost is one approval per store until a partner allows one approval for several.
 
 ## Alternatives considered
