@@ -623,7 +623,8 @@ async def _known_item_pointer(req: Any, merchant_domain: str, product_key: str,
 async def _known_item_entry(request: Request, context: AgentContext, req: Any, host: str, market: str) -> bool:
     """Whether a create naming our catalog's product_key takes the live path (live_link.KNOWN_ITEM): an AgenPaz agent
     on the link lane, admitted as `_dynamic_link` admits a product link (but the policy header). A market the live
-    path does not serve is refused by name; False leaves the create exactly as it was."""
+    path does not serve is refused by name (a2a_markets.market_not_supported_refusal, main's one builder, #3168); False
+    leaves the create exactly as it was."""
     agent_id = str(context.agent_id)
     if not agenpaz.approved(agent_id) or _link_rail() != "a2a" or not _link_prepare_enabled(agent_id):
         return False

@@ -2014,8 +2014,15 @@ async def test_known_item_every_store_check_still_holds(client, known_item, monk
     assert res.status_code == expected[0], res.text
     if expected[1]:
         assert error(res) == expected[1]
+    if signal == "market":
+        # main's one builder (a2a_markets.market_not_supported_refusal, #3168), its canonical keys only.
+        details = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+        assert {k: details[k] for k in ("error", "field", "value", "supported_markets")} == {
+            "error": "market_not_supported", "field": "buyer.shipping_address.country", "value": "NZ",
+            "supported_markets": ["US"]}
+        assert not {"supported_currencies", "code", "problems"} & set(details), details
     assert len(d.calls) == 0 and await unchanged_state() == before
-    # Only the agent without the grant reaches the old path (the stored price, refused here as price_changed).
+    # Only the agent without the grant reaches the old path (the legacy gate, unreadable here, refuses it).
     # Not approved: the create is exactly the legacy one (its protocol gate, unreadable here, refuses before any
     # loader); every other signal refuses on the live path. Neither reads a stored price.
     assert loader.await_count == 0
