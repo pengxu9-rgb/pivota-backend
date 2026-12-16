@@ -70,7 +70,7 @@ Job registration happens at start-up time. Currently registers:
   (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
 - `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
-- `agent_product_selection_purge` — cron at :11/:26/:41/:56: clear product-selection snapshots and delete selections
+- `agent_product_selection_purge` — cron at :06/:21/:51/:56 (outside the :26-:44 DDL window): clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
 - `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
@@ -779,11 +779,11 @@ async def start_scheduler() -> None:
         _add_job(
             run_agent_product_selection_purge,
             "cron",
-            minute="11,26,41,56",
+            minute="6,21,51,56",
             id="agent_product_selection_purge",
             replace_existing=True,
             max_instances=1,
-            misfire_grace_time=900,
+            misfire_grace_time=240,  # a late :21 run starts by :25, never inside the :26-:44 DDL window
             coalesce=True,
         )
 

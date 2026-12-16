@@ -1482,6 +1482,7 @@ def test_hand_applied_migrations_are_in_the_fixture_and_retired_ones_are_not(pre
     assert "327_agent_product_baskets.sql.disabled" in names
     # 329 is the ChatGPT purchase's hosted-terms column, applied before MCP_PURCHASE_OAUTH_ENABLED: one part.
     assert "329_a2a_hosted_terms_version.sql.disabled" in names
+    assert "330_agenpaz_seller.sql.disabled" in names
     # Exact names: 014/015/017 have ACTIVE successors under the same number.
     for retired in ("002_production_tables", "007_agents_management_upgrade",
                     "014_dual_sided_revenue", "015_agent_portal_settlement",

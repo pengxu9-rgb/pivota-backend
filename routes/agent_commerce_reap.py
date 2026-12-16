@@ -219,6 +219,8 @@ _REFUSAL_STATUS: Dict[str, int] = {
     # The A2A door's market refusals (services/payment_orchestration/a2a_shipping_address).
     "shipping_country_unsupported": 400,
     "shipping_market_unknown": 400,
+    # The market refusal (services/payment_orchestration/a2a_markets.py `market_not_supported_refusal`).
+    "market_not_supported": 400,
     "invalid_return_url": 400,
     "currency_unsupported": 400,
     # An offer code Reap's field cannot carry (empty, whitespace only, over 128 characters, a
@@ -315,6 +317,10 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "shipping_country_unsupported" and isinstance(markets, tuple) and markets:
         # Set only by the A2A door, from `a2a_markets.enabled_markets()`: the markets switched on (our codes).
         content["markets"] = list(markets)
+    market_refusal = getattr(exc, "market_refusal", None)
+    if reason == "market_not_supported" and isinstance(market_refusal, dict):
+        # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
+        content.update(market_refusal)
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
         content=content,
@@ -752,16 +758,7 @@ def _cart_market_currency(market_country: str, market_currency: Optional[str]) -
 #: THE PRIMARY KEY'S LEADING COLUMN IS NO LONGER USABLE FOR THIS READ, and that is accepted
 #: knowingly: the table is an allowlist of tens of hand-written rows, and a scan of it costs
 #: less than the second spelling rule it would take to keep the index.
-_ELIGIBILITY_SQL = """
-    SELECT merchant_domain, product_key, variant_key, market_country, enabled,
-           accept_variant_labels, also_accept_domains
-      FROM reap_agentic_eligibility
-     WHERE CASE WHEN lower(merchant_domain) LIKE 'www.%'
-                THEN substr(lower(merchant_domain), 5)
-                ELSE lower(merchant_domain) END = :merchant_domain
-       AND market_country = :market_country
-       AND product_key IN (:merchant_row, :product_key)
-"""
+_ELIGIBILITY_SQL = ledger.MERCHANT_ELIGIBILITY_SQL
 
 
 def _decode_alias_list(value: Any) -> Tuple[str, ...]:
@@ -834,19 +831,7 @@ async def _refuse_if_merchant_disabled(*, merchant_domain: str, market_country: 
     made that the likely path rather than a corner. "Off" is a statement about the merchant, not
     about one lane. The same folded match and the same market conjunct as `_eligibility`.
     """
-    rows = await database.fetch_all(
-        _ELIGIBILITY_SQL,
-        {
-            "merchant_domain": merchant_domain,
-            "market_country": market_country,
-            "merchant_row": _MERCHANT_ROW,
-            "product_key": _MERCHANT_ROW,
-        },
-    )
-    if any(
-        str(dict(r).get("product_key") or "") == _MERCHANT_ROW and not bool(dict(r).get("enabled"))
-        for r in rows
-    ):
+    if await ledger.merchant_disabled(merchant_domain, market_country):
         raise svc.PurchaseRefused(
             "merchant_disabled", "an eligibility row for this domain and market is disabled"
         )
@@ -3232,12 +3217,16 @@ def _not_found() -> JSONResponse:
 
 async def _checked_cart_selection(
     *, context: AgentContext, merchant_host: str, market: str, product_key: str,
-    variant_id: str, market_currency: Optional[str] = None,
+    variant_id: str, market_currency: Optional[str] = None, door_read: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, str]:
     """Price the exact selected variant, inside the caller's read-only snapshot after admission.
 
     Both prepare routes require the same seller, offer and currency agreement. A2A supplies
     its own market currency just as its create route does.
+
+    `door_read`: a product selection's live read of this variant at the store's own UCP door
+    (routes/agent_product_selections.py, only while A2A_DOOR_LIVE_PROOF_ENABLED is on), handed to
+    `_load_cart_link_item` exactly as the A2A create hands its own. None: the call is the call it was.
     """
     product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_host))
     if product is None:
@@ -3259,6 +3248,7 @@ async def _checked_cart_selection(
     facts, seller, resolved_id, _seed_kind = await _load_cart_link_item(
         merchant_domain=merchant_host, product_key=product_key,
         variant_key=resolved_key, market_country=market, priced_sku=priced, market_currency=market_currency,
+        **({"door_read": door_read} if door_read is not None else {}),
     )
     _require_selected_variant(resolved_id, variant_id)
     await _check_priced_sku(

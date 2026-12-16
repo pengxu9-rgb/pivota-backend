@@ -1101,6 +1101,12 @@ async def test_link_prepare_no_resolution_before_admission(client, monkeypatch, 
     else:
         monkeypatch.setenv("A2A_RAIL_MARKETS", "CA")
     response = await client.post(LINK_PREPARE, json=url_body())
+    if failure == "market":
+        # A market the rail does not serve is named (with the markets on), still before any resolution.
+        assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+        assert response.json()["detail"] == {
+            "error": "market_not_supported", "field": "market_country", "value": "US", "supported_markets": ["CA"]}
+        return
     assert response.status_code == 404 and error(response) == "not_available", response.text
 
 
@@ -1121,8 +1127,209 @@ async def test_link_prepare_takes_canada_only_once_ca_is_switched_on(client, mon
 
     monkeypatch.setattr(unified.rail_router, "choose_rail", choose_rail)
     response = await client.post(LINK_PREPARE, json=url_body(market_country="CA"))
-    assert response.status_code == 404 and error(response) == "not_available", response.text
+    if routed:
+        assert response.status_code == 404 and error(response) == "not_available", response.text
+    else:
+        # CA not switched on: named, never routed.
+        assert response.status_code == 400 and error(response) == "market_not_supported", response.text
     assert asked == ([("CA", "CAD")] if routed else [])
+
+
+# ── MARKET_NOT_SUPPORTED: a well-formed market the A2A rail does not serve (a2a_markets), named by its field ────────
+
+def _record_wire(name, response):
+    # The wire answers below, for the gateway's contract test (tests/market_not_supported_wire.py).
+    from tests.market_not_supported_wire import record_wire
+
+    record_wire(name, response)
+
+
+@pytest.mark.parametrize("sent, named", [("GB", "GB"), ("gb", "GB"), (" ca ", None), ("CA", "CA"), ("JP", "JP")])
+async def test_link_prepare_names_a_market_the_rail_does_not_serve(client, monkeypatch, link_pilot, sent, named):
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    response = await client.post(LINK_PREPARE, json=url_body(market_country=sent))
+    if named is None:
+        # Two letters means exactly two letters: a padded value is malformed, as before.
+        assert response.status_code == 400 and error(response) == "invalid_request", response.text
+    else:
+        assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+        assert response.json()["detail"] == {
+            "error": "market_not_supported", "field": "market_country", "value": named, "supported_markets": ["US"]}
+        # The app envelope carries the same data for a reader of `error.details`.
+        assert response.json()["error"]["details"] == response.json()["detail"]
+        if sent == "GB":
+            _record_wire("prepare_400_market_not_supported", response)
+    assert await unchanged_state() == before
+
+
+async def test_link_prepare_market_refusal_lists_the_markets_served(client, monkeypatch, link_pilot):
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    # On: US, JP, CA. Served (a2a_markets.served_markets): the US (USD) and CA (CAD, measured); JP's yen is not.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP,CA")
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="GB"))
+    assert response.status_code == 400 and response.json()["detail"]["supported_markets"] == ["CA", "US"]
+
+
+@pytest.mark.parametrize("url, bad", [(URL, {"market_country": "G1"}), (URL, {"market_country": "GBR"}),
+                                      (URL, {"market_country": ""}),
+                                      (URL.replace("https:", "http:"), {"market_country": "GB"}),
+                                      (URL, {"variant_id": "x", "market_country": "GB"})])
+async def test_link_prepare_malformed_beside_an_unsupported_market_is_invalid_request(
+        client, monkeypatch, link_pilot, url, bad):
+    # A malformed or missing field never becomes market_not_supported, whatever else the request says.
+    await seed(monkeypatch)
+    forbid_resolution(monkeypatch)
+    response = await client.post(LINK_PREPARE, json=url_body(url, **bad))
+    assert response.status_code == 400 and error(response) == "invalid_request", response.text
+
+
+@pytest.mark.parametrize("gate", ["AGENT_PURCHASE_LINK_PREPARE_ENABLED", "A2A_RAIL_PILOT_AGENT_IDS"])
+async def test_link_prepare_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate):
+    # The dark door hides whether this caller may use the lane at all: it answers first, market or not.
+    await seed(monkeypatch)
+    monkeypatch.delenv(gate, raising=False)
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="GB"))
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+async def test_link_prepare_woo_seller_is_refused_by_market_like_any_seller(client, monkeypatch, link_pilot):
+    # Since #3164 a WooCommerce seller is a store fact (its live page is read on the dynamic path), not a lane gate:
+    # an unserved market is refused by name before it, exactly as for any seller, and that refusal reads only the
+    # request, so it reveals nothing about the store. A served market still answers dark for it here.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    await seed(monkeypatch)
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="GB"))
+    assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="US"))
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+async def test_link_create_woo_seller_is_refused_by_market_like_any_seller(client, monkeypatch, link_pilot):
+    # The create's twin of the prepare test above: an unserved shipping country at a WooCommerce seller is refused by
+    # name before any store read, as at every seller; a served one answers dark, and nothing is read or written.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    answers = {}
+    for market in ("GB", "US"):
+        request = url_create_body(selected, f"woo-market-{market}")
+        request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+        request["buyer"]["shipping_address"]["country"] = market
+        response = await client.post(DOOR, json=request)
+        answers[market] = (response.status_code, error(response))
+    assert answers == {"GB": (400, "market_not_supported"), "US": (404, "not_available")}, answers
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+@pytest.mark.parametrize("gate, expected", [
+    ("not_pilot", (404, "not_available")), ("lane_off", (404, "not_available")),
+    ("wrong_rail", (404, "not_available")), ("not_cart_link", (404, "not_available")),
+    # A lane item named by URL is malformed (the URL is the cart-link lane's selector): refused as malformed first.
+    ("not_cart_link_by_url", (400, "invalid_request")),
+])
+async def test_link_create_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate, expected):
+    # The create's dark gates hide whether this caller may use the lane, on which rail, for which item, at which
+    # seller: each answers first, exactly as it does for a served market, and never `market_not_supported`.
+    from services.payment_orchestration import router as rails
+
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    if gate == "not_pilot":
+        monkeypatch.setenv(rails.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    elif gate == "lane_off":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    answers = {}
+    for market in ("GB", "US"):
+        request = url_create_body(selected, f"hidden-{gate}-{market}")
+        request["payment_preference"] = {"rail": "reap" if gate == "wrong_rail" else "a2a", "source": "link_policy"}
+        if gate.startswith("not_cart_link"):
+            request["item_source"] = "reap_variant"
+        if gate == "not_cart_link":
+            # The same item by its catalog key: a link-policy create that is not the lane's.
+            request.pop("product_url")
+            request.pop("variant_id")
+            request["product_key"] = selected["product_key"]
+            request["variant_key"] = selected["variant_key"]
+        request["buyer"]["shipping_address"]["country"] = market
+        response = await client.post(DOOR, json=request)
+        answers[market] = (response.status_code, error(response))
+    assert answers["GB"] == answers["US"] == expected, answers
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+async def test_link_create_names_a_shipping_country_the_rail_does_not_serve(client, monkeypatch, link_pilot):
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "market-not-served")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    request["buyer"]["shipping_address"]["country"] = "gb"
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+    assert response.json()["detail"] == {
+        "error": "market_not_supported", "field": "buyer.shipping_address.country", "value": "GB",
+        "supported_markets": ["US"]}
+    _record_wire("create_400_market_not_supported", response)
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+async def test_link_create_names_a_currency_whose_market_is_not_served(client, monkeypatch, link_pilot):
+    # No address (the buyer page collects it): the market is the currency's own. CAD names CA, which is not on.
+    import routes.agent_commerce_purchases as unified
+
+    await seed(monkeypatch)
+    monkeypatch.setattr(unified.shipping_capture, "capture_enabled", lambda: True)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "currency-not-served")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    request["expected_currency"] = "CAD"
+    del request["buyer"]["shipping_address"]
+    forbid_resolution(monkeypatch)
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+    assert response.json()["detail"] == {
+        "error": "market_not_supported", "field": "expected_currency", "value": "CAD",
+        "supported_markets": ["US"], "supported_currencies": ["USD"]}
+    _record_wire("create_400_market_not_supported_currency", response)
+
+
+async def test_link_create_a_served_market_in_another_currency_stays_dark(client, monkeypatch, link_pilot):
+    # Not a market question: the US in CAD is the existing dark answer, unchanged.
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "us-in-cad")
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    request["expected_currency"] = "CAD"
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+async def test_link_create_malformed_selector_beside_an_unsupported_country_is_invalid_request(
+        client, monkeypatch, link_pilot):
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    request = url_create_body(selected, "malformed-and-not-served", url=URL.replace("https:", "http:"))
+    request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    request["buyer"]["shipping_address"]["country"] = "GB"
+    response = await client.post(DOOR, json=request)
+    assert response.status_code == 400 and error(response) == "invalid_request", response.text
 
 
 @pytest.mark.parametrize("failure, status, reason", [

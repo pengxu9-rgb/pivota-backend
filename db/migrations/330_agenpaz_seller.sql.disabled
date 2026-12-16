@@ -1,0 +1,25 @@
+-- HAND-APPLIED ONLY (disabled for automatic startup migrations).
+-- Hand-applied before enabling AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS. NULL for every legacy purchase.
+-- Store the exact authorized seller so worker checks survive changes to rollout settings.
+-- Rerunnable, bounded metadata-only change. See down/330_agenpaz_seller_down.sql.
+
+-- @part 1-column transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+ALTER TABLE public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS agenpaz_seller_id pg_catalog.varchar(50);
+DO $shape$
+DECLARE
+    found_type text;
+    found_notnull boolean;
+    found_default boolean;
+BEGIN
+    SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, a.atthasdef
+      INTO found_type, found_notnull, found_default
+      FROM pg_catalog.pg_attribute a
+     WHERE a.attrelid = pg_catalog.to_regclass('public.a2a_rail_purchases')
+       AND a.attname = 'agenpaz_seller_id' AND NOT a.attisdropped;
+    IF found_type IS DISTINCT FROM 'character varying(50)' OR found_notnull OR found_default THEN
+        RAISE EXCEPTION '330: a2a_rail_purchases.agenpaz_seller_id has an unexpected shape';
+    END IF;
+END
+$shape$;
