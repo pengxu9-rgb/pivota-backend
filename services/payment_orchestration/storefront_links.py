@@ -1,4 +1,4 @@
-"""Cold product proofs for non-Shopify platforms with a deterministic checkout link."""
+"""Cold product proofs for non-Shopify platforms with native links or deferred carts."""
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +16,7 @@ import httpx
 from db.database import database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
-from services.payment_orchestration import agenpaz_eligibility as policy, shopify_link_evidence as live
+from services.payment_orchestration import agenpaz_eligibility as policy, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
@@ -34,13 +34,24 @@ def single_product_path(path: str) -> bool:
 
 def product_page(path: str) -> bool:
     """Read only product-shaped paths. Never read a cart or a supplied checkout URL."""
-    return single_product_path(path) or bool(
-        re.fullmatch(r"/(?:p|item|shop|store|products?)/[a-zA-Z0-9_-]+(?:[.]html)?/?", path)
-        and not re.search(r"/(?:cart|checkout|login|logout|account|admin|pay|payment|order|api)(?:[-./]|$)", path, re.I)
-    )
+    # Preserve the indexed route for locale/collection Shopify selectors.
+    if "/products/" in path and not path.startswith("/products/"):
+        return False
+    if (len(path) > 200 or not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/){0,4}[a-zA-Z0-9_-]+(?:[.]html)?/?", path)
+            or re.search(r"/(?:cart|basket|checkouts?|orders?|admin|api|account|login|logout|wp|payment|pay|internal|add-to-cart)(?:[-_./]|$)", path, re.I)):
+        return False
+    return (single_product_path(path) or path.rstrip("/").endswith(".html")
+            or (path.count("/") >= 2 and path.rstrip("/") != "/p" and path.rstrip("/").endswith("/p"))
+            or bool(re.search(r"/(?:p|item|shop|store|products?)/[a-zA-Z0-9_-]+", path)))
+
+
+def page_enabled() -> bool:
+    return enabled("structured") or enabled("formpost")
 
 
 def enabled(platform: str) -> bool:
+    if platform in ("formget", "formpost"):
+        return os.getenv("AGENPAZ_GUEST_CART_ENABLED") == "1"
     if platform == "structured":
         return os.getenv("AGENPAZ_STRUCTURED_LINK_ENABLED") == "1"
     if platform == "woocommerce":
@@ -203,8 +214,14 @@ def _page_item(raw: bytes, url: str, variant: str):
                 or sku != variant or product.get("hasVariant") or product.get("isVariantOf")
                 or page.forms or page.ids or "eligibleQuantity" in offer):
             raise ValueError()
-        checkout_path = _checkout_path(urlsplit(url).netloc, offer["checkoutPageURLTemplate"], variant)
-        platform = "structured"
+        host = urlsplit(url).netloc
+        if "checkoutPageURLTemplate" in offer:
+            checkout_path = _checkout_path(host, offer["checkoutPageURLTemplate"], variant)
+            platform = "structured"
+        else:
+            plan = cart_forms.parse(raw, host, variant)
+            checkout_path = plan.binding
+            platform = "form" + plan.method.lower()
     money = offer.get("priceSpecification", offer)
     if money is not offer and ("price" in offer or money.get("@type") != "PriceSpecification"):
         raise ValueError()
@@ -214,6 +231,13 @@ def _page_item(raw: bytes, url: str, variant: str):
     whole, _, cents = price.partition(".")
     minor = int(whole) * 100 + int(cents.ljust(2, "0"))
     return platform, product["name"], product["brand"]["name"], minor, sku, checkout_path
+
+
+def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
+    binding = [platform, host, path, variant, sku, name, brand]
+    if checkout_path:
+        binding.append(checkout_path)
+    return platform + "." + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
 
 
 async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False,
@@ -227,7 +251,7 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         woo = woo_path(url) and (enabled("woocommerce") if not existing else original_platform == "woocommerce")
         if woo:
             fetch_path, mime = "/wp-json/wc/store/v1/products/" + variant, "application/json"
-        elif product_page(path) and (existing or enabled("structured") or
+        elif product_page(path) and (existing or page_enabled() or
                                      (single_product_path(path) and enabled("bigcommerce"))):
             fetch_path, mime = path, "text/html"
         else:
@@ -239,7 +263,7 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         try:
             raw, observed = await asyncio.wait_for(_read(host, fetch_path, mime), timeout=2.25)
         except _NoStoreApi:
-            if existing or woo_only or not woo or not enabled("structured") or not product_page(path):
+            if existing or woo_only or not woo or not page_enabled() or not product_page(path):
                 raise
             woo = False
             raw, observed = await asyncio.wait_for(_read(host, path, "text/html"), timeout=2.25)
@@ -257,11 +281,8 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
             raise ValueError()
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
         await policy.require_seller(host, seller, brand=brand, worker=existing)
-        binding = [platform, host, path, variant, sku, name, brand]
-        if checkout_path:
-            binding.append(checkout_path)
-        identity = json.dumps(binding).encode()
-        store = live.Store(host, host, platform + "." + hashlib.sha256(identity).hexdigest(), seller)
+        store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
+        store = live.Store(host, host, store_id, seller)
         if (not live._public_host(host, existing=True, dynamic=True)
                 or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
             raise ValueError()
@@ -279,6 +300,11 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
     host = selection.store.merchant_domain
     if selection.quantity != 1 or not re.fullmatch(r"clk_[A-Za-z0-9_-]{6,64}", click_id):
         return None
+    if selection.platform in ("formget", "formpost") and product_page(selection.handle):
+        # Non-secret ledger anchor only. The worker must replace this before relay.
+        if not enabled(selection.platform) or not selection.checkout_path:
+            return None
+        return f"https://{host}{selection.handle}"
     if selection.platform == "structured" and selection.checkout_path:
         url = f"https://{host}{selection.checkout_path}"
         if _checkout_path(host, url, selection.variant_id) != selection.checkout_path:

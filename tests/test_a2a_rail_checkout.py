@@ -5824,3 +5824,70 @@ async def test_guest_card_uses_partner_setup_without_protocol_discovery(monkeypa
                               "checkout.confirm#cancel" if change else "checkout.confirm#confirm"]
     condition.checkout_facts.run_condition_answer.assert_not_awaited()
     condition.agent_blocks.clear_answer.assert_awaited()
+
+
+@pytest.mark.parametrize("answer,success,fail", [(_token_result(), True, False), (_token_result(), False, True),
+                                                  (_token_result(status="PENDING"), False, False),
+                                                  (_token_result(token="ptk_other"), False, False)])
+async def test_guest_cart_requires_this_approval_and_never_relays_the_anchor(monkeypatch, answer, success, fail):
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import guest_cart
+
+    anchor = "https://merchant.example/item/new-shade"
+    resolved = "https://merchant.example/checkout/opaquecheckout"
+    provider = _Provider(answer, _confirm_with({"note": resolved}))
+    req = guest_cart.CartRequest("ap_000000000000000000000001", "fixture", guest_cart.FORM_PREFIX + "post.x:1",
+                                 "merchant.example", anchor)
+    resolve = AsyncMock(return_value=resolved, side_effect=TimeoutError() if fail else None)
+    monkeypatch.setattr(guest_cart, "resolve", resolve)
+    relay = await _relay(provider, setup=_setup(cart_request=req, checkout_url=anchor))
+    assert anchor not in str(provider.sent()) and resolved not in repr(relay)
+    if success:
+        assert relay.checkout.card("checkout.confirm") is not None
+        assert resolved not in str(relay.checkout.card("checkout.confirm").data)
+    if fail:
+        assert relay.refused == "cart_unavailable" and len(provider.sent()) == 1
+        resolve.assert_awaited_once_with(req)
+    elif not success:
+        assert relay.checkout is None
+        resolve.assert_not_awaited()
+        assert len(provider.sent()) == 1
+    else:
+        resolve.assert_awaited_once_with(req)
+        assert provider.sent()[1]["payload"]["checkout_url"] == resolved
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_guest_cart_worker_holds_write_and_substitutes_once(monkeypatch, fail):
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import guest_cart
+
+    pid = await _approving()
+    anchor = "https://merchant.example/item/one"
+    key = guest_cart.FORM_PREFIX + "post.fixture:123"
+    await database.execute("""UPDATE a2a_rail_purchases SET product_key=:key, checkout_url=:url WHERE id=:pid""",
+                           {"key": key, "url": anchor, "pid": pid})
+    monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=None))
+    target = "https://merchant.example/checkout/ephemeralkey123"
+    calls = []
+
+    async def build(req):
+        assert req == guest_cart.CartRequest(pid, W, key, "merchant.example", anchor)
+        row = await _row(pid)
+        assert row["pending_write"] == worker.CHECKOUT_RELAY_PAID_ACTION and row["claimed_by"] == W
+        calls.append(req.purchase)
+        if fail:
+            raise TimeoutError(target)
+        return target
+
+    monkeypatch.setattr(guest_cart, "resolve", build)
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == ("failed" if fail else "placing")
+    assert calls == [pid]
+    assert target not in await _stored_text() and anchor not in str(rail.sent)
+    if fail:
+        assert rail.actions() == ["payment.visa-action-required#paid"]
+        row = await _row(pid)
+        assert row["last_error_code"] == "guest_cart_unavailable" and row["pending_write"] is None
+    else:
+        assert rail.sent[1]["payload"]["checkout_url"] == target

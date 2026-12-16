@@ -241,6 +241,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from dataclasses import replace
 import logging
 import os
 import re
@@ -251,7 +252,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 import db.a2a_rail_ledger as ledger
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
-from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_markets, guest_cart
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration import shopify_link_evidence as live_link
@@ -465,6 +466,9 @@ class _Step:
     async def relay(self, pair: Tuple[str, str], setup: Any):
         """Send `pair` (`paid` or the await poll) through the transport's checkout relay: when the answer
         is this purchase's ACTIVE token, the transport sets the checkout up with it in the same call."""
+        if guest_cart.required(self.row):
+            setup = replace(setup, cart_request=guest_cart.CartRequest(
+                self.id, self.worker, self.row["product_key"], self.row["merchant_domain"], setup.checkout_url))
         return await self.client.relay_token_to_checkout(
             member_id=str(self.row["member_id"]), context_id=self.pay_context, component=pair[0], action=pair[1],
             payload={}, expected_token_id=str(self.row.get("payment_token_id") or ""),
@@ -2705,6 +2709,12 @@ async def _token_approved(s: _Step, *, resolves: Optional[str], relay: Any) -> s
         # The dial is on but the setup could not be built (checked again here: the contact may have gone).
         code = SHIPPING_MARKET_MISMATCH if _market_mismatch(s.row) else CHECKOUT_CONTACT_INCOMPLETE
         return await _token_failed(s, "awaiting_authorization", code, resolves=resolves)
+    if relay.refused == "cart_unavailable":
+        # A timeout can leave a merchant cart behind. Never expose a retry window.
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["awaiting_authorization"], to_state="failed",
+            last_error_code="guest_cart_unavailable", resolves_write=resolves)
+        return await _settled(s, moved, "failed")
     if relay.refused is not None:
         # This purchase's ACTIVE token, in a shape the checkout card cannot be made from: nothing was sent.
         logger.warning("a2a_rail_worker: approved token not relayable purchase=%s reason=%s", s.id, relay.refused)
@@ -3460,6 +3470,8 @@ async def _quoting(s: _Step) -> str:
         # It waited for the buyer's card, and the choice is off now: it no longer waits, so the wait's deadline goes.
         s.row = await ledger.end_card_choice_wait_as_holder(s.id, s.worker) or s.row
     row = s.row
+    if guest_cart.required(row) and (_vic_on(s) or not a2a_rail.checkout_step_enabled() or not token_step_enabled()):
+        return await _token_failed(s, "quoting", "guest_cart_relay_required")
     if _vic_on(s) and not row.get("payment_token_id"):
         return await _start_vic_order(s)
     checkout_path = a2a_rail.checkout_step_enabled() and token_step_enabled()

@@ -86,7 +86,7 @@ import urllib.parse
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from config.platform import is_production as _platform_is_production
@@ -823,12 +823,16 @@ def checkout_shipping(value: Any) -> Optional[Dict[str, str]]:
     return out
 
 
+if TYPE_CHECKING:
+    from services.payment_orchestration.guest_cart import CartRequest
+
+
 @dataclass(frozen=True)
 class CheckoutSetup:
     """What the relay sends with the token: everything but the card, which only this module builds.
     The buyer's address and name are kept out of repr, so an error message cannot quote them."""
 
-    checkout_url: str
+    checkout_url: str = field(repr=False)
     shipping: Mapping[str, str] = field(repr=False)
     cardholder_name: str = field(repr=False)
     #: Deterministic per purchase (the provider lists it as required), so a repeat is one checkout.
@@ -839,6 +843,7 @@ class CheckoutSetup:
     #: The purchase's currency. Outside USD no prose amount can be verified (none is measured): any amount-shaped
     #: text part refuses (checkout_amounts.text_amount_shaped). None (not given) is read as "not USD": refused too.
     currency: Optional[str] = None
+    cart_request: Optional[CartRequest] = field(default=None, repr=False)
 
 
 def _setup_problem(setup: Any) -> Optional[str]:
@@ -869,7 +874,7 @@ class TokenRelay:
     token     the answer to the token step that was sent (`paid` or the await poll)
     checkout  the answer to `checkout.setup#submit`, or None when it was not sent
     refused   why it was not sent although the answer was THIS purchase's ACTIVE token (a code:
-              `network_token_missing`, `davv_missing`, `card_unmappable`); None otherwise
+              `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`); None otherwise
     """
 
     token: A2AResult
@@ -1276,8 +1281,22 @@ class A2ARailClient:
             if card is None:
                 relay.refused = "card_unmappable"
                 return relay
+            url = setup.checkout_url
+            if setup.cart_request is not None:
+                # The resolver has no access to the approval, card, shipping or partner context.
+                from services.payment_orchestration import guest_cart
+                try:
+                    req = setup.cart_request
+                    if (not isinstance(req, guest_cart.CartRequest) or req.anchor != url
+                            or setup.idempotency_key != f"pvt-{req.purchase}-checkout"):
+                        raise ValueError()
+                    url = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
+                except Exception:
+                    # No setup sent. Never fall back to the anchor or retry a possibly created cart.
+                    relay.refused = "cart_unavailable"
+                    return relay
             checkout_payload = {
-                "checkout_url": setup.checkout_url,
+                "checkout_url": url,
                 "shipping": checkout_shipping(setup.shipping),
                 "card": card,
                 "idempotency_key": setup.idempotency_key,
@@ -1288,6 +1307,9 @@ class A2ARailClient:
 
             def _read_setup_answer(result: A2AResult, body: Any) -> None:
                 _scrub_values(result, known)
+                if setup.cart_request is not None:
+                    # The partner may echo a bearer checkout URL or just its opaque key.
+                    _scrub_values(result, {"value": url, "cryptogram": re.split(r"[/=?]", url)[-1]})
                 # The answer's prose: read for amounts HERE, with the token's own values removed first, and
                 # only a yes/no kept. Prose never leaves this module (rule 1).
                 result.text_amounts_refused = _text_parts_refused(body, known, ceiling, currency)

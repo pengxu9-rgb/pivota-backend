@@ -538,7 +538,7 @@ def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     if woo_cart.is_woo_merchant(domain):
         return dynamic and storefront_links.woo_path(url) and storefront_links.enabled("woocommerce")
     if storefront_links.product_page(path) and not path.startswith("/products/"):
-        return dynamic and (storefront_links.enabled("structured")
+        return dynamic and (storefront_links.page_enabled()
                             or (storefront_links.woo_path(url) and storefront_links.enabled("woocommerce"))
                             or (storefront_links.single_product_path(path) and storefront_links.enabled("bigcommerce")))
     return True
@@ -562,7 +562,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
 
     if dynamic and "/products/" not in path:
         return await page_selection()
-    structured = dynamic and storefront_links.enabled("structured") and storefront_links.product_page(path)
+    structured = dynamic and storefront_links.page_enabled() and storefront_links.product_page(path)
     if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
         if not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2], req.variant_id):
             return await page_selection()
@@ -1264,7 +1264,7 @@ async def _commit_a2a_selection(
     quote = facts.get("door_quote")
     routing = rail_router.decision_record(choice, market_country=market_country)
     if dynamic:
-        routing["policy"] = "agenpaz_guest_card_v3"
+        routing["policy"] = "agenpaz_guest_cart_v4"
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()

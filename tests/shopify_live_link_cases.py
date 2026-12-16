@@ -871,12 +871,16 @@ async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monk
         await clear()
 
 
-@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured"])
+@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured", "formget", "formpost"])
 async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatch):
     d = dynamic_shop
     woo = platform == "woocommerce"
-    generic = platform == "structured"
+    generic = platform not in ("woocommerce", "bigcommerce")
+    form = platform.startswith("form")
+    monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
     path = "/product/new-shade/" if woo else ("/item/new-shade" if generic else "/new-shade/")
+    if form:
+        path = "/catalog/product/new-shade.html"
     url = f"https://{DOMAIN}{path}"
     monkeypatch.delenv(live._PUBLIC_SWITCH)
     monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
@@ -895,6 +899,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
 
     if generic:
         ld.update({"@context": "https://schema.org", "sku": VID})
+    if platform == "structured":
         ld["offers"]["checkoutPageURLTemplate"] = "https://" + DOMAIN + "/checkout?items={VARIANT_ID_1}:{Quantity_1}"
 
     async def respond(request):
@@ -907,6 +912,8 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
           <script type="application/ld+json">{json.dumps(ld)}</script>'''
         if generic:
             html = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        if form:
+            html += f'<form method="{platform[4:]}" action="/basket/add"><input name="id" value="{VID}"></form>'
         return httpx.Response(200, headers={**headers, "Content-Type": "text/html"}, text=html)
 
     def offline(**kw):
@@ -936,7 +943,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     pid = res.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
     assert row["product_key"].startswith(live.OTHER_PREFIX)
-    expected = {"woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
+    expected = {"formget": path, "formpost": path, "woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
                 "structured": f"/checkout?items={VID}:1&pvt_click_id=clk_"}
     assert row["checkout_url"].startswith("https://" + DOMAIN + expected[platform])
     assert len(requests) == 3
@@ -951,6 +958,26 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     row["checkout_url"] += "&sku=wrong"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
     row["checkout_url"] = cart
+    if form:
+        from services.payment_orchestration import guest_cart
+        req = guest_cart.CartRequest(pid, "holder", row["product_key"], DOMAIN, cart)
+        built = []
+
+        async def build(session, item):
+            built.append(item["variant_id"])
+            return session.origin + "/checkout/fixturecheckout"
+
+        monkeypatch.setattr(guest_cart, "_form", build)
+        with pytest.raises(ValueError):
+            await guest_cart.resolve(req)
+        await database.execute("""UPDATE a2a_rail_purchases SET state='awaiting_authorization',
+            payment_token_id='ptk_fixture', claimed_by='holder', pending_write='checkout.relay#paid'
+            WHERE id=:pid""", {"pid": pid})
+        with pytest.raises(ValueError):
+            await guest_cart.resolve(guest_cart.CartRequest(pid, "other", row["product_key"], DOMAIN, cart))
+        assert not built
+        assert await guest_cart.resolve(req) == "https://" + DOMAIN + "/checkout/fixturecheckout"
+        assert built == [VID]
     product["prices"]["price"] = "1475"
     if generic:
         ld["offers"]["checkoutPageURLTemplate"] = "https://" + DOMAIN + "/cart/{id}"
