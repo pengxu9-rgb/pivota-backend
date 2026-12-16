@@ -654,6 +654,24 @@ the original tagged A2A link request can still recover that buyer's purchase wit
 the same key and fingerprint. This recovery is read-only. It cannot open a purchase
 or switch rails. A changed fingerprint under the same owner's key returns 409.
 
+**400 `market_not_supported`** (preview and tagged create): the request names a well-formed market
+that the A2A rail has not switched on (`A2A_RAIL_MARKETS`, see "A2A markets"). Decided from the request
+and that setting alone, after every malformed-request check (a malformed market or selector is still
+`invalid_request`) and after the gates that hide scope, store eligibility or a seller (the dark 404s,
+`seller_excluded` and the rest answer as before); on create, after the key lookup, so a retry replays.
+Nothing is read from a store and nothing is written. The body names the field and the markets on:
+
+```json
+{"error": "market_not_supported", "field": "market_country", "value": "GB", "supported_markets": ["US"]}
+```
+
+`field` is `market_country` (preview), `buyer.shipping_address.country` (create with an address), or
+`expected_currency` (create with no address, where the currency names the market; the body then adds
+`supported_currencies`). `value` is the code, upper-cased. A served market in another currency (the US in
+CAD) is unchanged: the dark 404. The gateway relays this as `MARKET_NOT_SUPPORTED`
+(PIVOTA-Agent `docs/orchestrated-purchase-tool.md`). Catalog-ID creates keep their own market answers
+(`shipping_country_unsupported` on the A2A door, the router's `not_available_on_this_rail`).
+
 New URL purchases on both existing paths recheck the agent's access to the resolved
 seller even when the agent skips preview. This protection applies with preview off.
 Existing same-owner attempts replay before the new seller checks.

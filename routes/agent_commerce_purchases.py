@@ -479,6 +479,26 @@ def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
     return expected is not None and currency == expected and a2a_markets.market_enabled(market)
 
 
+#: A product-link purchase for a market the A2A rail does not serve (`a2a_markets.enabled_markets()`): a well-formed
+#: two-letter market, or the currency naming one, that is not switched on. Answered by name (400), with the markets
+#: that ARE on, so a partner can tell it from a malformed call. A malformed market is still `invalid_request`, and the
+#: gates that hide scope, store eligibility or a seller (`not_available_on_this_rail`, the dark 404, `seller_excluded`)
+#: answer first, unchanged: this one is decided from the request and our configuration alone, never from a store.
+MARKET_NOT_SUPPORTED = "market_not_supported"
+
+
+def _market_not_supported(field: str, value: str) -> reap_svc.PurchaseRefused:
+    """The refusal, with its data for the wire (`reap_routes._refused`): the request field that named the market,
+    its value (a code that already passed its format check), and the markets on, from `a2a_markets` (with their
+    currencies when the market came from the currency). The refusal's message carries no request value."""
+    refused = reap_svc.PurchaseRefused(MARKET_NOT_SUPPORTED, "the A2A rail's markets do not include this one")
+    data = {"field": field, "value": value, "supported_markets": sorted(a2a_markets.enabled_markets())}
+    if field == "expected_currency":
+        data["supported_currencies"] = sorted(a2a_markets.enabled_currencies())
+    refused.market_refusal = data
+    return refused
+
+
 def _require_link_selector(req: Any) -> None:
     """Pilot restrictions in addition to the common URL, host and embedded variant checks."""
     if ("product_key" in req.model_fields_set or not req.product_url
@@ -568,6 +588,9 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
     _require_link_selector(req)
     market = req.market_country.upper()
     currency = a2a_markets.currency_for(market)
+    if not a2a_markets.market_enabled(market):
+        # Well formed (two letters, checked by the caller), and not a market the rail serves: refused by name.
+        raise _market_not_supported("market_country", market)
     if not _link_market_enabled(market, currency):
         return _dark()
     if woo_cart.is_woo_merchant(merchant_domain):
@@ -815,11 +838,18 @@ async def _create_attempt(
     if link_policy and (
         preferred != _link_rail() or req.item_source != "cart_link" or not product_url
         or not _link_prepare_enabled(agent_id)
-        or not _link_market_enabled(market_country, req.expected_currency)
+        or (a2a_markets.market_enabled(market_country)
+            and not _link_market_enabled(market_country, req.expected_currency))
     ):
         return _dark()
     if link_policy:
         _require_link_selector(req)
+        if not a2a_markets.market_enabled(market_country):
+            # A market not on, from the address (two letters, checked above) or from the currency: refused by name,
+            # after the key lookup (a retry replays) and every malformed-request check, before any read or write.
+            raise (_market_not_supported("buyer.shipping_address.country", market_country)
+                   if req.buyer.shipping_address is not None
+                   else _market_not_supported("expected_currency", str(req.expected_currency)))
     magento_refusals = None
     if req.magento_checkout:
         if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
