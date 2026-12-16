@@ -172,6 +172,9 @@ async def _waiting(**kw):
     row = await ledger.transition_as_holder(row["id"], "w1", from_states=["opened"], to_state="awaiting_shop_login",
                                             buyer_action_kind="wallet_sign_in")
     await ledger.release_claim(row["id"], "w1")
+    # The row AS STORED after the release: release_claim writes updated_at too, so the row transition_as_holder returned
+    # is one write stale, and a second boundary between the two writes read as "begin wrote the row" (a 1 s flake).
+    row = await ledger.get_purchase_internal(row["id"])
     parent_id = purchases.new_purchase_id()
     await database.execute(
         "INSERT INTO agent_purchases (id, rail, executor, rail_purchase_id, agent_id, agent_user_ref_hash,"
