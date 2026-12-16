@@ -675,7 +675,8 @@ currency (JP while the yen is unmeasured) is not listed; it is not refused here 
 
 `field` is `market_country` (preview and the product-selection create), `buyer.shipping_address.country`
 (create with an address), or `expected_currency` (create with no address, where the currency names the
-market; the body then adds `supported_currencies`, the currencies of the markets on). `value` is the code, upper-cased. A served market in
+market; the body then adds `supported_currencies`, the currencies of those served markets). The body
+carries exactly these keys (and the app's `error`); the gateway reads exactly them. `value` is the code, upper-cased. A served market in
 another currency (the US in CAD) is unchanged: the dark 404. The product-selection create still takes the
 US only: a served market other than the US is `invalid_request`, as before. The gateway relays this as
 `MARKET_NOT_SUPPORTED` (PIVOTA-Agent `docs/orchestrated-purchase-tool.md`). Catalog-ID creates keep their

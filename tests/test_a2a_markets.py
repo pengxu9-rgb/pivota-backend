@@ -304,6 +304,32 @@ def test_served_markets_are_on_and_in_a_currency_the_token_step_reads(monkeypatc
     assert markets.served_markets() <= markets.enabled_markets()
 
 
+def test_served_markets_reads_the_measured_currencies_per_call(monkeypatch):
+    # No caching at import: a change to a2a_rail.TOKEN_CURRENCY_FIELD (or the setting) is read on the next call.
+    monkeypatch.setenv(markets.MARKETS_ENV, "US,JP")
+    assert markets.served_markets() == {"US"}
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
+    assert markets.served_markets() == {"US", "JP"}
+    monkeypatch.setenv(markets.MARKETS_ENV, "JP")
+    assert markets.served_markets() == {"JP"}
+
+
+def test_the_markets_module_loads_neither_the_rail_client_nor_the_reap_module():
+    # The rail's lowest layers import this module to learn which markets are on: it must not pull in the rail
+    # client (a2a_rail) or the Reap purchase module at import. Both are imported inside the functions that need them.
+    import subprocess
+
+    root = os.path.join(os.path.dirname(__file__), "..")
+    code = ("import sys; import services.payment_orchestration.a2a_markets; "
+            "print(sorted(m for m in ('services.payment_orchestration.a2a_rail', 'services.reap_agentic_purchase') "
+            "if m in sys.modules))")
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    env["PYTHONPATH"] = root
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip() == "[]"
+
+
 def test_served_markets_is_the_routers_currency_rule(monkeypatch):
     # Every market in the table, all on: served exactly when its one currency is USD or measured, as the router's
     # `currency_unmeasured` drop reads it.
@@ -321,6 +347,15 @@ def test_served_markets_is_the_routers_currency_rule(monkeypatch):
     ("CA,US", "expected_currency", "AUD",
      {"field": "expected_currency", "value": "AUD", "supported_markets": ["CA", "US"],
       "supported_currencies": ["CAD", "USD"]}),
+    # JP on, its yen unmeasured: enabled_currencies() names JPY, the refusal does not (only served markets' currencies).
+    ("US,JP,CA", "expected_currency", "AUD",
+     {"field": "expected_currency", "value": "AUD", "supported_markets": ["CA", "US"],
+      "supported_currencies": ["CAD", "USD"]}),
+    ("US,JP", "expected_currency", "GBP",
+     {"field": "expected_currency", "value": "GBP", "supported_markets": ["US"], "supported_currencies": ["USD"]}),
+    # Prod today (A2A_RAIL_MARKETS unset): the US only, in USD.
+    (None, "expected_currency", "CAD",
+     {"field": "expected_currency", "value": "CAD", "supported_markets": ["US"], "supported_currencies": ["USD"]}),
 ])
 def test_the_market_refusal_has_one_shape(monkeypatch, setting, field, value, data):
     if setting is None:
@@ -328,8 +363,16 @@ def test_the_market_refusal_has_one_shape(monkeypatch, setting, field, value, da
     else:
         monkeypatch.setenv(markets.MARKETS_ENV, setting)
     refused = markets.market_not_supported_refusal(field, value)
-    # supported_markets is served_markets(), not the plain list of markets on (JP on, its yen unmeasured: not listed).
+    # Exactly these keys: supported_currencies only for the currency field.
+    assert set(refused.market_refusal) == (
+        {"field", "value", "supported_markets", "supported_currencies"} if field == "expected_currency"
+        else {"field", "value", "supported_markets"})
+    # supported_markets is served_markets(), not the plain list of markets on (JP on, its yen unmeasured: not listed);
+    # supported_currencies is those markets' currencies, never enabled_currencies().
     assert refused.market_refusal["supported_markets"] == sorted(markets.served_markets())
+    if field == "expected_currency":
+        assert refused.market_refusal["supported_currencies"] == sorted(
+            {markets.currency_for(m) for m in markets.served_markets()})
     assert type(refused) is reap_svc.PurchaseRefused
     assert refused.reason == markets.MARKET_NOT_SUPPORTED == "market_not_supported"
     assert refused.market_refusal == data
