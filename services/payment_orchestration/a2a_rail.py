@@ -120,9 +120,13 @@ TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: the field the same request was not in CAD (measured 2026-12-15). Through the card picker too: the token-setup's
 #: currency survives the picker (12.38 CAD), and the picker's select ignores its own `currency` field (12.37 USD
 #: when only the select named CAD; sandbox, measured 2026-12-15). So the token-setup's field is the one that counts.
+#: SGD and AUD the same way (sandbox, measured 2026-12-16, production's shape: the card named, DAVV, the currency):
+#: the approval pages showed 12.41 SGD and 12.42 AUD for amount_cents 1241 and 1242, read as cents. NZD is NOT
+#: here: the same request was accepted, but the provider's approval page refused it ("Currency NZD is not supported
+#: for Visa hosted payment", 2026-12-16), so an NZD purchase could never be approved on this path.
 #: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
 #: same way. USD sends no field (as before).
-TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD"})
+TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD", "SGD", "AUD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
 TOKEN_PATH = "/orch-public/auth/token"
