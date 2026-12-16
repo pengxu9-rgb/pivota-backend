@@ -654,7 +654,7 @@ the original tagged A2A link request can still recover that buyer's purchase wit
 the same key and fingerprint. This recovery is read-only. It cannot open a purchase
 or switch rails. A changed fingerprint under the same owner's key returns 409.
 
-**400 `market_not_supported`** (preview and tagged create): the request
+**400 `market_not_supported`** (preview, tagged create, and the product-selection create): the request
 names a well-formed market that the A2A rail has not switched on (`A2A_RAIL_MARKETS`, see "A2A markets").
 The check runs after the agent and lane dark gates (the lane on for this agent, merchant scope, the
 tagged lane's own dials, the Shopify-only lane: each still the dark 404, market or not) and every
@@ -669,10 +669,11 @@ One builder answers it everywhere (`services/payment_orchestration/a2a_markets.p
 {"error": "market_not_supported", "field": "market_country", "value": "GB", "supported_markets": ["US"]}
 ```
 
-`field` is `market_country` (preview), `buyer.shipping_address.country`
+`field` is `market_country` (preview and the product-selection create), `buyer.shipping_address.country`
 (create with an address), or `expected_currency` (create with no address, where the currency names the
 market; the body then adds `supported_currencies`). `value` is the code, upper-cased. A served market in
-another currency (the US in CAD) is unchanged: the dark 404. The gateway relays this as
+another currency (the US in CAD) is unchanged: the dark 404. The product-selection create still takes the
+US only: a served market other than the US is `invalid_request`, as before. The gateway relays this as
 `MARKET_NOT_SUPPORTED` (PIVOTA-Agent `docs/orchestrated-purchase-tool.md`). Catalog-ID creates keep their
 own market answers (`shipping_country_unsupported` on the A2A door, which the gateway also relays as
 `MARKET_NOT_SUPPORTED` with its `markets`; the router's `not_available_on_this_rail`).

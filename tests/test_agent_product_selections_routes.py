@@ -178,7 +178,10 @@ async def test_no_merchant_scope_and_no_buyer_are_refused(gates, isolated_db):
 
 
 @pytest.mark.parametrize("bad", [
-    {**BODY, "market_country": "CA"},
+    # Not exactly "US", and not a well-formed market the rail does not serve (that is market_not_supported, below).
+    {**BODY, "market_country": "us"}, {**BODY, "market_country": " GB"}, {**BODY, "market_country": "GB "},
+    {**BODY, "market_country": "GBR"}, {**BODY, "market_country": "G1"}, {**BODY, "market_country": ""},
+    {**BODY, "market_country": 1},
     {**BODY, "product_url": "https://shop.example/collections/x/products/glow-serum"},
     {**BODY, "product_url": "https://shop.example/products/glow-serum?variant=1"},
     {**BODY, "merchant_domain": "other.example"},
@@ -190,9 +193,108 @@ async def test_no_merchant_scope_and_no_buyer_are_refused(gates, isolated_db):
     "not json",
     json.dumps(BODY) + " " * 5000,
 ])
-async def test_malformed_bodies_are_400_and_write_nothing(gates, isolated_db, bad):
+async def test_malformed_bodies_are_400_and_write_nothing(gates, isolated_db, monkeypatch, bad):
+    monkeypatch.delenv("A2A_RAIL_MARKETS", raising=False)
     response = await create(body=bad)
     assert (response.status_code, response.json()) == (400, {"error": "invalid_request"})
+
+
+# ── MARKET_NOT_SUPPORTED: a well-formed market the A2A rail does not serve, named in prepare's place ──
+
+
+def _with_envelope(app):
+    """The app as main.py serves it: ErrorHandlerMiddleware re-wraps every 4xx (the gateway reads either shape)."""
+    from middleware.error_handler import ErrorHandlerMiddleware
+
+    app.add_middleware(ErrorHandlerMiddleware)
+    return app
+
+
+async def _nothing_written():
+    assert await ledger.read_for_owner(agent_id=AGENT, agent_user_ref_hash=OWNER,
+                                       client_reference=BODY["client_reference"]) is None
+
+
+@pytest.mark.parametrize("sent, named", [("GB", "GB"), ("gb", "GB"), ("CA", "CA"), ("JP", "JP")])
+async def test_an_unserved_market_is_named_and_nothing_is_written_or_read(
+        gates, isolated_db, monkeypatch, sent, named):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    response = await create(body={**BODY, "market_country": sent})
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "market_not_supported", "field": "market_country", "value": named,
+                               "supported_markets": ["US"]}
+    assert gates.calls == []  # the store is never read
+    await _nothing_written()
+
+
+async def test_the_refusal_lists_the_markets_on_and_reaches_the_wire_in_the_apps_envelope(
+        gates, isolated_db, monkeypatch):
+    from tests.market_not_supported_wire import record_wire
+
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    response = await create(_with_envelope(_app()), body={**BODY, "market_country": "GB"})
+    assert response.status_code == 400, response.text
+    data = {"error": "market_not_supported", "field": "market_country", "value": "GB", "supported_markets": ["US"]}
+    assert response.json()["detail"] == response.json()["error"]["details"] == data
+    record_wire("selection_400_market_not_supported", response)
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP,CA")
+    listed = await create(body={**BODY, "market_country": "GB"})
+    assert listed.json()["supported_markets"] == ["CA", "JP", "US"]
+
+
+async def test_a_served_market_other_than_the_us_is_still_invalid_request(gates, isolated_db, monkeypatch):
+    # Which markets this route takes is unchanged: the US only.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    response = await create(body={**BODY, "market_country": "CA"})
+    assert (response.status_code, response.json()) == (400, {"error": "invalid_request"})
+    await _nothing_written()
+
+
+@pytest.mark.parametrize("gate", ["lane_off", "not_pilot", "no_merchant_scope", "woo_seller"])
+async def test_the_hidden_gates_answer_before_the_market(gates, isolated_db, monkeypatch, gate):
+    # The agent and lane dark gates hide whether this caller may use the lane at all (or at a WooCommerce seller):
+    # each answers first, exactly as it does for the US, and never market_not_supported.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    app = _app()
+    if gate == "lane_off":
+        gates.prepare = False
+    elif gate == "not_pilot":
+        app = _app(agent_id="agent_other")
+    elif gate == "no_merchant_scope":
+        app = _app(allowed=[])
+    else:
+        gates.woo = True
+    answers = {}
+    for market in ("GB", "US"):
+        response = await create(app, body={**BODY, "market_country": market,
+                                           "client_reference": f"hidden-{gate}-{market}"})
+        answers[market] = (response.status_code, response.json())
+    assert answers["GB"] == answers["US"] == (404, {"error": "not_available"}), answers
+    assert gates.calls == []
+
+
+@pytest.mark.parametrize("close", ["us_switched_off", "rail", "merchant_not_eligible"])
+async def test_the_store_seller_and_rail_gates_answer_after_the_market(gates, isolated_db, monkeypatch, close):
+    # Prepare's order: the market is named before the US switch, the rail router and the store's eligibility.
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    if close == "us_switched_off":
+        gates.market = False
+    elif close == "rail":
+        gates.rail = "reap"
+    else:
+        gates.store_refusal = close
+    response = await create(body={**BODY, "market_country": "GB"})
+    assert (response.status_code, response.json()["error"]) == (400, "market_not_supported"), response.text
+    assert gates.calls == []
+    await _nothing_written()
+
+
+async def test_an_unserved_market_never_replays_a_references_row(gates, isolated_db, monkeypatch):
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US")
+    assert (await create()).status_code == 201
+    again = await create(body={**BODY, "market_country": "GB"})
+    assert (again.status_code, again.json()["error"]) == (400, "market_not_supported"), again.text
+    assert (await create()).status_code == 200  # the US request still replays its row
 
 
 async def test_the_create_is_gateway_only_when_enforced(gates, isolated_db, monkeypatch):

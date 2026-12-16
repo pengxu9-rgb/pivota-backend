@@ -305,8 +305,9 @@ def test_the_market_refusal_is_built_in_one_place():
     import inspect
 
     import routes.agent_commerce_purchases as purchases_door
+    import routes.agent_product_selections as selections_route
 
-    for module in (purchases_door,):
+    for module in (purchases_door, selections_route):
         source = inspect.getsource(module)
         assert "a2a_markets.market_not_supported_refusal(" in source, module.__name__
         assert "market_refusal =" not in source and "PurchaseRefused(MARKET_NOT_SUPPORTED" not in source, module.__name__
