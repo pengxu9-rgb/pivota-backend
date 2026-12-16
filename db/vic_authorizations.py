@@ -372,3 +372,40 @@ async def find_revoke(scope: Scope) -> Entry | None:
     a = await _authorization(scope)
     op = await database.fetch_one(_REVOKE, dict(authorization_id=scope.authorization_id))
     return await _entry(a, op["operation_id"]) if op is not None else None
+
+
+# --- Recovery without a buyer (jobs/vic_recovery) ----------------------------------------------------------------
+
+_OPEN = """
+    SELECT a.agent_id, a.owner_hash, o.authorization_id, o.operation_id FROM vic_operations o
+      JOIN vic_authorizations a ON a.authorization_id = o.authorization_id
+     WHERE o.status IN ('sending','unknown','challenge') AND o.updated_at <= :settled
+       AND (o.status <> 'challenge' OR o.updated_at >= :challenge_floor)
+       AND (o.status <> 'sending' OR a.state = 'revoking')
+     ORDER BY o.updated_at, o.operation_id LIMIT :limit
+"""
+_ATTENTION = """
+    SELECT COALESCE(SUM(CASE WHEN status IN ('sending','unknown') AND created_at <= :stale THEN 1 ELSE 0 END), 0)
+               AS stale_unknown,
+           COALESCE(SUM(CASE WHEN status = 'challenge' AND updated_at < :challenge_floor THEN 1 ELSE 0 END), 0)
+               AS old_challenge
+      FROM vic_operations WHERE status IN ('sending','unknown','challenge')
+"""
+
+
+async def open_operations(*, settled_before: int, challenge_since: int, limit: int) -> list[tuple[Scope, str]]:
+    """Operations whose outcome a read could still settle, oldest change first: unknown ones; challenges still
+    within `challenge_since` (an unchanged challenge read leaves updated_at alone, and the passkey link dies
+    after 15 minutes, so an older one cannot move); `sending` only once its grant is frozen (`revoking`), the
+    rule recover() keeps so a live claim's pre-send window is never read. Nothing changed after
+    `settled_before` (a write may still be answering)."""
+    _require(all(type(v) is int for v in (settled_before, challenge_since, limit)) and 0 < limit <= 500)
+    rows = await database.fetch_all(_OPEN, dict(settled=settled_before, challenge_floor=challenge_since,
+                                                limit=limit))
+    return [(Scope(r["agent_id"], r["owner_hash"], r["authorization_id"]), r["operation_id"]) for r in rows]
+
+
+async def attention(*, stale_before: int, challenge_since: int) -> dict:
+    """Counts for an operator: holds still unknown since `stale_before`, challenges too old to move."""
+    row = await database.fetch_one(_ATTENTION, dict(stale=stale_before, challenge_floor=challenge_since))
+    return dict(stale_unknown=int(row["stale_unknown"]), old_challenge=int(row["old_challenge"]))

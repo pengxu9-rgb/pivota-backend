@@ -70,6 +70,8 @@ Job registration happens at start-up time. Currently registers:
   (db/purchase_key_retention), once PURCHASE_KEY_HASH_SPEND_ENABLED is on (off by default).
 - `login_otp_purge` — cron at :07/:22/:37/:52: delete email login codes that expired more than 70
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
+- `vic_recovery` — cron every 5 minutes: READ the reusable-Visa operations whose answer was lost, with no
+  buyer present (jobs/vic_recovery). Off by default: AGENPAS_VIC_RECOVERY_ENABLED=1 turns it on.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -298,6 +300,9 @@ _JOB_RUN_DEADLINES = {
     "a2a_rail_contact_purge": 120,
     # At most 20 bounded DELETEs of <= 500 rows each on one table; no outside call.
     "login_otp_purge": 120,
+    # At most 20 operations, none started after 180 s (one makes at most three reads of at most 20 s each),
+    # two counts, one DELETE.
+    "vic_recovery": 300,
 }
 
 
@@ -754,6 +759,20 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=900,
+            coalesce=True,
+        )
+
+        # Reusable-Visa operations whose answer was lost, read with no buyer present (jobs/vic_recovery). Reads
+        # only. Off unless AGENPAS_VIC_RECOVERY_ENABLED=1 (checked inside the job, so registering it is inert).
+        from jobs.vic_recovery import run_vic_recovery
+        _add_job(
+            run_vic_recovery,
+            "cron",
+            minute="1,6,11,16,21,26,31,36,41,46,51,56",
+            id="vic_recovery",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=300,
             coalesce=True,
         )
 

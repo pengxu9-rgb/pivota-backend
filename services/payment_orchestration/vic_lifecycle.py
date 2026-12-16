@@ -167,6 +167,21 @@ class Lifecycle:
         except Exception:
             raise Unavailable from None
 
+    async def recover_unattended(self, scope: ledger.Scope, operation_id: str) -> Outcome:
+        """The recovery job's read (jobs/vic_recovery), with no buyer present: the operation's own key, the same
+        rules as recover(), never a write. The scope comes from the ledger row itself; nothing is returned to
+        anyone but the job, and the ledger records only what a verified receipt says."""
+        try:
+            _gate(remediation=True)
+            entry = await ledger.operation(scope, operation_id)
+            if entry.status in ("issued", "declined", "revoked"):
+                return _safe(entry)
+            if entry.status == "sending" and (await ledger.balance(scope))["state"] != "revoking":
+                return _safe(entry)
+            return await self._observe(entry.request, send=False)
+        except Exception:
+            raise Unavailable from None
+
     async def balance(self, *, cookie: str, authorization_id: str) -> dict:
         """Return accounting amounts without card, review, credential or buyer identifiers."""
         try:
