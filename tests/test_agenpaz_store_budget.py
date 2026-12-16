@@ -679,3 +679,55 @@ def test_a_confirm_card_for_another_merchant_is_never_our_stores_verdict():
         assert worker._guest_card_store_reason(SimpleNamespace(cards=[card]), HOST) is None
         data["merchant"] = None
         assert worker._guest_card_store_reason(SimpleNamespace(cards=[card]), HOST) is None
+
+
+
+async def test_a_completed_checkout_clears_the_item_signals_before_it():
+    from db import agenpaz_store_verdicts as verdicts
+    from tests.store_check_fixtures import product_rows
+
+    one, two = verdicts.item_ref(HOST, "/item/one", "1"), verdicts.item_ref(HOST, "/item/two", "2")
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight", product=one)
+    assert await verdicts.record_negative(HOST, "CA", "card_not_accepted", source="first_sight", product=one)
+    assert await verdicts.record_positive(HOST, "US", source="checkout")
+    assert await product_rows() == [(HOST, "CA", "card_not_accepted")]  # only this market's are cleared
+    # The old item again, then a new one: one item after the checkout each time, never the store's negative...
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="checkout", product=one)
+    assert (await verdicts.standing(HOST, "US")).negative is None
+    assert await verdicts.record_positive(HOST, "US", source="checkout")
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="checkout", product=two)
+    assert (await verdicts.standing(HOST, "US")).negative is None
+    # ...until a second item after it.
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="checkout", product=one)
+    assert (await verdicts.standing(HOST, "US")).negative == "card_not_accepted"
+
+
+async def test_mixed_item_reasons_give_the_store_the_one_most_items_gave():
+    from db import agenpaz_store_verdicts as verdicts
+
+    refs = [verdicts.item_ref(HOST, f"/item/{n}", str(n)) for n in range(1, 4)]
+    assert await verdicts.record_negative(HOST, "US", "guest_cart_unavailable", source="checkout", product=refs[0])
+    assert await verdicts.record_negative(HOST, "US", "guest_cart_unavailable", source="checkout", product=refs[1])
+    await _shift(60)  # the cart refusals are older
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight", product=refs[2])
+    assert (await verdicts.standing(HOST, "US")).negative == "guest_cart_unavailable"
+
+
+async def test_mixed_item_reasons_on_a_tie_give_the_latest():
+    from db import agenpaz_store_verdicts as verdicts
+
+    one, two = verdicts.item_ref(HOST, "/item/one", "1"), verdicts.item_ref(HOST, "/item/two", "2")
+    assert await verdicts.record_negative(HOST, "US", "guest_cart_unavailable", source="checkout", product=one)
+    await _shift(60)
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight", product=two)
+    assert (await verdicts.standing(HOST, "US")).negative == "card_not_accepted"
+
+
+def test_one_item_has_one_name_whoever_sees_it():
+    from db import agenpaz_store_verdicts as verdicts
+
+    name = verdicts.item_ref(HOST, "/products/lip-ink", "123")
+    assert name == verdicts.item_ref("WWW." + HOST + ".", "/products/lip-ink/", " 123 ")
+    assert name == verdicts.item_ref("www." + HOST, "lip-ink", "123")  # a Shopify handle is its /products/ page
+    assert name != verdicts.item_ref(HOST, "/products/lip-ink", "124")
+    assert verdicts.item_ref(HOST, "", "1") is None and verdicts.item_ref(HOST, "/x", None) is None

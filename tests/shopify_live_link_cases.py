@@ -1099,6 +1099,11 @@ async def test_first_sight_structured_page_requires_absent_native_api(
     # This item's own Offer names no card: the item's signal, not yet the store's.
     rows = await verdict_rows(), await product_rows()
     assert all(row[2] == "positive" for row in rows[0]) and rows[1] == [(DOMAIN, "US", "card_not_accepted")], rows
+    from db import agenpaz_store_verdicts as verdicts
+
+    # Named as the worker names it (verdicts.item_ref): the host, the page's path and the variant.
+    assert await database.fetch_val("SELECT product_ref FROM agenpaz_store_verdicts WHERE product_ref <> ''") == (
+        verdicts.product_ref(verdicts.item_ref(DOMAIN, path, VID)))
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
     assert await product_rows() == [(DOMAIN, "US", "card_not_accepted")]  # the same item again: still one
     assert len(reads) == 3

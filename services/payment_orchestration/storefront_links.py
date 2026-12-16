@@ -381,7 +381,7 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         raise
     except StoreSide as exc:
         await verdicts.record_negative(host, "US", exc.reason, source="checkout" if existing else "first_sight",
-                                       product=path.rstrip("/") + "#" + variant)
+                                       product=verdicts.item_ref(host, path, variant))
         raise PurchaseRefused("row_variant_unverified") from None
     except Exception:
         raise PurchaseRefused("row_variant_unverified") from None
