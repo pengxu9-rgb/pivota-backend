@@ -311,19 +311,30 @@ class StorefrontApiAbsent(PurchaseRefused):
 
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
                  market: Optional[str] = None) -> tuple[dict, int]:
-    """One bounded read. A public host never receives a credential, cookie or buyer details. `market` (under
-    `ANY_ITEM`, a dynamic public host only) reads in that country's context, with every variant."""
-    headers = {"Cache-Control": "no-cache"}
+    """One bounded read (2.25 s). A public host never receives a credential, cookie or buyer details. `market`
+    (under `ANY_ITEM`, a dynamic public host only) reads in that country's context, with every variant. A cold store
+    read is one request from the shared outbound budget (an installed store's API is not), charged BEFORE the read's
+    timeout: a slow budget is a 429 retry, never this read's failure."""
     if market is not None and not (isinstance(store, PublicHost) and store.dynamic):
         raise PurchaseRefused("row_variant_unverified")
     if isinstance(store, PublicHost):
         host = store.merchant_domain
         if token is not None or not _public_host(host, existing=True, dynamic=store.dynamic):
             raise PurchaseRefused("row_variant_unverified")
-        # A cold store read: one request from the shared outbound budget (an installed store's API is not).
         from services.payment_orchestration import store_fetch_budget
 
-        await store_fetch_budget.spend(host)
+        return await store_fetch_budget.metered(
+            host, lambda answered: _post(store, None, gid, answered, market), 2.25)
+    if not token:
+        raise PurchaseRefused("row_variant_unverified")
+    return await asyncio.wait_for(_post(store, token, gid, lambda: None, market), timeout=2.25)
+
+
+async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answered,
+                market: Optional[str]) -> tuple[dict, int]:
+    headers = {"Cache-Control": "no-cache"}
+    if isinstance(store, PublicHost):
+        host = store.merchant_domain
         addresses = await pinned_fetch.resolve_public_addresses(host)
         if store.dynamic:
             refused = pinned_fetch.refused_lb_ip_digests()
@@ -333,8 +344,6 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
         headers.update({"User-Agent": "PivotaAgent/1.0", "Accept-Encoding": "identity"})
         query = _PUBLIC_QUERY if market is None else _MARKET_QUERY
     else:
-        if not token:
-            raise PurchaseRefused("row_variant_unverified")
         host = store.shop_domain
         transport = None
         headers["X-Shopify-Storefront-Access-Token"] = token
@@ -346,6 +355,7 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str,
         async with client.stream(
             "POST", url, headers=headers, json={"query": query, "variables": variables},
         ) as reply:
+            answered()
             if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
                     and "X-Shopify-API-Version" not in reply.headers):
                 raise StorefrontApiAbsent("row_variant_unverified")
@@ -460,9 +470,7 @@ async def _fresh_proof(store: Store, handle: str, variant: str, quantity: int, *
         raise PurchaseRefused("not_available_on_this_rail")
     token = await _store_token(store)
     started = time.monotonic()
-    data, observed = await asyncio.wait_for(
-        _fetch(store, token, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
-    )
+    data, observed = await _fetch(store, token, "gid://shopify/ProductVariant/" + variant)
     selection = _parse(data, observed, started, store, handle, variant, quantity)
     if (await _known(store, handle, variant, selection.product_id)
             or configured_store(store.merchant_domain, existing=existing) != store
@@ -485,10 +493,8 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
             or currency is None or (market is not None and not source.dynamic)):
         raise PurchaseRefused("row_variant_unverified")
     started = time.monotonic()
-    data, observed = await asyncio.wait_for(
-        _fetch(source, None, "gid://shopify/ProductVariant/" + variant, *(() if market is None else (market,))),
-        timeout=2.25,
-    )
+    data, observed = await _fetch(source, None, "gid://shopify/ProductVariant/" + variant,
+                                  *(() if market is None else (market,)))
     shop = data["shop"]
     shop_id = re.fullmatch(r"gid://shopify/Shop/([1-9][0-9]{0,19})", shop["id"])
     name = shop["name"]

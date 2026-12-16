@@ -735,21 +735,35 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   `AGENPAZ_STORE_POSITIVE_HOURS` (default 24). With no verdict, the request's
   first store read is a first-sight check. A passed check or a completed
   checkout records a positive. A negative is recorded only for the store's own
-  refusal: `card_not_accepted` (its Offer lists no card, or the checkout card
-  says so), `login_required`, `no_guest_checkout`, `guest_cart_unavailable` (a
-  fresh 401, 403 or 405 on a cart action), `checkout_pay_disabled`. Our own
-  errors, timeouts, store 5xx and 429 answers and the budget below record
-  nothing.
+  refusal: `card_not_accepted` (the item's Offer names only methods that are
+  certainly not cards, read after the variant and stock match, or the checkout
+  card for this merchant says so), `login_required` (a redirect to the store's
+  sign-in page or the checkout card says so; a password box on a page is not),
+  `no_guest_checkout`, `guest_cart_unavailable` (a fresh 401 on a cart action),
+  `checkout_pay_disabled`. Card names match in any case and spelling; a
+  method we cannot place records nothing. `card_not_accepted` and
+  `guest_cart_unavailable` speak for one item: each is kept for that item and
+  becomes the store's negative only when a second distinct item says it too. A
+  first-sight negative never replaces an unexpired checkout positive. Our own
+  errors, timeouts, a 403 (a WAF or challenge), a 405, a captcha or challenge
+  at checkout, store 5xx and 429 answers, a confirm card naming another
+  merchant and the budget below record nothing.
 - **One shared store budget** (`store_fetch_budget`, rows of
   `crawl_egress_pacer`): one first sight per store host per
   `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600);
   `AGENPAZ_STORE_HOST_PER_MINUTE` (default 12) requests per host, web and
-  worker together, of which the web may use all but
-  `AGENPAZ_STORE_HOST_WORKER_RESERVE` (default 4); and
-  `AGENPAZ_STORE_AGENT_PER_HOUR` (default 120) requests per agent. A refusal is
-  429 `store_check_rate_limited` with `Retry-After` and `retry_after_seconds`.
-  The worker reserves a guest cart's six requests before the relay and, over
-  budget, holds the purchase with nothing sent.
+  worker together; the web also has its own rate of that less
+  `AGENPAZ_STORE_HOST_WORKER_RESERVE` (default 4) a minute, so the worker's
+  reserve holds under sustained preview load;
+  `AGENPAZ_STORE_AGENT_PER_HOUR` (default 120) requests per agent (the worker's
+  are counted, never refused, and never reset the hour); and
+  `AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR` (default 30) first sights per
+  agent. A first sight is given back when the store never answered. Reads are
+  charged before their own timeout: a slow budget is a 429, never a refused
+  item. A refusal is 429 `store_check_rate_limited` with `Retry-After` (until
+  every bucket admits) and `retry_after_seconds`. The worker reserves a guest
+  cart's six requests before the relay and, over budget, holds the purchase
+  with nothing sent.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run

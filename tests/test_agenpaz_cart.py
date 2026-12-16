@@ -43,7 +43,7 @@ def test_cart_resolution_rejects_ambiguous_or_unsafe_forms(change):
 
 
 @pytest.mark.parametrize("case", ["ok", "get", "checkout_entry", "changed_total", "wrong_price", "wrong_sku", "multiple", "cross_origin",
-                                   "session_only", "challenge", "cookie_only", "login", "stale", "drift",
+                                   "session_only", "challenge", "cookie_only", "login", "password_box", "stale", "drift",
                                    "no_proof", "redirect", "switched_off", "action_changed", "timeout"])
 async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, case, caplog):
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "0" if case == "switched_off" else "1")
@@ -97,6 +97,8 @@ async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, ca
         line = {"@type": "OrderItem", "orderQuantity": 1, "orderedItem": PRODUCT}
         if case == "redirect":
             return _response(status=302, Location="/pay")
+        if case == "login":
+            return _response(status=302, Location="/account/login?checkout_url=" + TARGET)
         if case == "cookie_only":
             return _response(status=401)
         doc = {"@type": "Order", "@context": "https://schema.org", "orderedItem": [line] * (2 if case == "multiple" else 1)}
@@ -105,16 +107,18 @@ async def test_cart_resolution_follows_only_verified_guest_steps(monkeypatch, ca
             body = body.replace("123", "456")
         if case == "wrong_price":
             body = body.replace("14.50", "1.00")
-        if case == "login":
-            body += '<input type="password">'
+        if case == "password_box":
+            body += '<input type="password">'  # a sign-in box on the page is no login gate
         return _response("" if case == "no_proof" else body, Age="3" if case == "stale" else "0")
 
     session = cart._Session(httpx.MockTransport(respond), HOST)
-    if case in ("ok", "get", "checkout_entry"):
+    if case in ("ok", "get", "checkout_entry", "password_box"):
         assert await cart._form(session, item) == ORIGIN + TARGET
     else:
-        with pytest.raises((ValueError, httpx.ReadTimeout)):
+        with pytest.raises((ValueError, httpx.ReadTimeout)) as raised:
             await cart._form(session, item)
+        # Only a redirect to the store's sign-in is its login gate; a 403 challenge is never its verdict.
+        assert isinstance(raised.value, cart.links.StoreSide) is (case == "login")
     assert sent.count("/cart/add") == int(case not in ("action_changed", "drift", "switched_off"))
     assert TARGET not in caplog.text and "private" not in caplog.text
 

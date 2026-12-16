@@ -7,11 +7,19 @@ tolerance), held in the database so every web and worker instance shares them:
     worker) marks the host as needing one (`need_first_sight`); it is charged with the FIRST store request the
     same scope then makes to that host, so a path that reads no store (an indexed item) spends none;
   * REQUESTS, per store host: at most `AGENPAZ_STORE_HOST_PER_MINUTE` (default 12) store requests a minute,
-    web and worker together. The web may use only the first `per_minute - AGENPAZ_STORE_HOST_WORKER_RESERVE`
-    (default reserve 4) of them, so a purchase the buyer already approved is not starved by new previews;
+    web and worker together (the shared host bucket). THE WORKER'S RESERVE IS A RATE, NOT A BURST: the web is
+    also charged to a web-only bucket of its own at `per_minute - AGENPAZ_STORE_HOST_WORKER_RESERVE` (default
+    reserve 4) a minute, so however long previews run at full rate, `reserve` requests a minute of the shared
+    bucket stay free for purchases the buyer already approved (a guest cart's 6 included);
   * FETCHES, per agent: at most `AGENPAZ_STORE_AGENT_PER_HOUR` (default 120) store requests an hour on an
     agent's web calls. The worker's requests for that agent's purchases are COUNTED against it (charged
-    without the check): a purchase already admitted is never refused for its agent's hourly count.
+    without the check): a purchase already admitted is never refused for its agent's hourly count;
+  * FIRST SIGHTS, per agent: at most `AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR` (default 30) first-sight
+    checks an hour, so one agent cannot lock many stores' first-sight slots.
+
+A FIRST SIGHT IS KEPT ONLY WHEN THE STORE ANSWERED. Charged with the request, it is given back
+(`refund_first_sight`) when the request failed on our side before the store sent any answer (no connection, our
+timeout before its headers): the store's slot is not locked by our own failure.
 
 WHERE THE COUNTERS LIVE. Rows of `crawl_egress_pacer` (migration 251, db/crawl_egress_pacer), the table the
 crawl's Shopify-edge pacer already keeps its shared schedule in, under bucket names of their own
@@ -21,7 +29,8 @@ writes only its own bucket ("shopify_edge") by primary key, so these rows never 
 A REFUSAL is `StoreCheckRateLimited` (a PurchaseRefused, reason `store_check_rate_limited`) carrying
 `retry_after` whole seconds; the routes answer 429 with a Retry-After header (routes/agent_commerce_reap._refused).
 Nothing is fetched after a refusal. The counters a refused take would have charged are left as they were: all
-of one take's buckets are charged in one transaction, or none.
+of one take's buckets are charged in one transaction, or none. A take slower than `TAKE_TIMEOUT_SECONDS` is a
+refusal too (a retry, never the store's or the item's fault); the callers charge BEFORE their own read timeout.
 
 UNCOUNTABLE IS REFUSED. A database error, or a missing table, refuses (retry after 30 s) and logs; it never
 lets a request out unmetered.
@@ -29,11 +38,14 @@ lets a request out unmetered.
 THE CALLER'S SCOPE. Which agent, and whether this is the worker, come from `scope` (a ContextVar) set at the
 route and worker step entries. A fetch with no scope is charged to its host only, with the web's limit.
 
-A ROW THAT LOOKS POISONED HEALS. A "next free" instant further out than twice the bucket's whole window (a
-lowered dial, a clock step) restarts at now instead of refusing for hours.
+A ROW THAT LOOKS POISONED HEALS. A "next free" instant further out than the heal horizon (twice the bucket's
+whole window, and never less than its tolerance plus the largest charge) restarts at now instead of refusing for
+hours. A charge made without the check (the worker's, on its agent) never fills a row past that horizon (it is
+capped just inside it): however many purchases the worker runs, the agent's hour is never reset by them.
 """
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import math
@@ -49,11 +61,16 @@ logger = logging.getLogger(__name__)
 REASON = "store_check_rate_limited"
 PREFIX = "store_check:"
 DB_FAILURE_RETRY_SECONDS = 30
+#: The largest one take may be (a guest cart, a2a_rail_worker.GUEST_CART_REQUESTS). Every bucket's heal horizon is at
+#: least its tolerance plus this many units, so a whole cart never reads as a poisoned row.
+LARGEST_UNITS = 6
+TAKE_TIMEOUT_SECONDS = 2.0
 
 FIRST_SIGHT_SECONDS = "AGENPAZ_STORE_FIRST_SIGHT_SECONDS"
 HOST_PER_MINUTE = "AGENPAZ_STORE_HOST_PER_MINUTE"
 HOST_WORKER_RESERVE = "AGENPAZ_STORE_HOST_WORKER_RESERVE"
 AGENT_PER_HOUR = "AGENPAZ_STORE_AGENT_PER_HOUR"
+AGENT_FIRST_SIGHTS_PER_HOUR = "AGENPAZ_STORE_AGENT_FIRST_SIGHTS_PER_HOUR"
 
 #: name -> (default, lowest, highest). Zero, negative, NaN or unparsable is a typo: the default, logged.
 _DIALS = {
@@ -61,6 +78,7 @@ _DIALS = {
     HOST_PER_MINUTE: (12, 1, 120),
     HOST_WORKER_RESERVE: (4, 0, 119),
     AGENT_PER_HOUR: (120, 1, 10000),
+    AGENT_FIRST_SIGHTS_PER_HOUR: (30, 1, 1000),
 }
 
 
@@ -132,15 +150,27 @@ _TAKE = """
      {where}
     RETURNING next_free_epoch
     """
+# A charge made without the check (the worker's, on its agent) counts, never refused, and never pushes the row past
+# its heal horizon: a row a force charge filled stays refused until it drains, never reads as poisoned and resets.
+_TAKE_FORCE = """
+    INSERT INTO crawl_egress_pacer AS p (bucket, next_free_epoch, leases, updated_at)
+    VALUES (:bucket, {now} + {least}(CAST(:span AS DOUBLE PRECISION), CAST(:cap AS DOUBLE PRECISION)), 1,
+            CURRENT_TIMESTAMP)
+    ON CONFLICT (bucket) DO UPDATE
+       SET next_free_epoch = {least}({base} + CAST(:span AS DOUBLE PRECISION), {now} + CAST(:cap AS DOUBLE PRECISION)),
+           leases = p.leases + 1,
+           updated_at = CURRENT_TIMESTAMP
+    RETURNING next_free_epoch
+    """
 _CHECK = "WHERE {base} + CAST(:span AS DOUBLE PRECISION) - {now} <= CAST(:limit AS DOUBLE PRECISION)"
 _READ = "SELECT next_free_epoch, {now} AS db_now FROM crawl_egress_pacer WHERE bucket = :bucket"
 
 
 def _sql(template: str, *, checked: bool = True) -> str:
-    now, greatest = (_NOW_PG, "GREATEST") if IS_POSTGRES else (_NOW_SQLITE, "MAX")
+    now, greatest, least = (_NOW_PG, "GREATEST", "LEAST") if IS_POSTGRES else (_NOW_SQLITE, "MAX", "MIN")
     base = _BASE.format(now=now, greatest=greatest)
     where = _CHECK.format(base=base, now=now) if checked else ""
-    return template.format(now=now, base=base, where=where)
+    return template.format(now=now, base=base, where=where, least=least)
 
 
 async def _take(charges: list[_Charge], db: Any = None) -> None:
@@ -155,9 +185,10 @@ async def _take(charges: list[_Charge], db: Any = None) -> None:
         async with db.transaction():
             for charge in sorted(charges, key=lambda c: c.bucket):
                 span = charge.interval * charge.units
-                params = {"bucket": charge.bucket, "span": span, "heal": 2 * charge.window}
+                params = {"bucket": charge.bucket, "span": span, "heal": _heal(charge)}
                 if charge.force:
-                    await db.fetch_one(_sql(_TAKE, checked=False), params)
+                    params["cap"] = _heal(charge) - charge.interval
+                    await db.fetch_one(_sql(_TAKE_FORCE, checked=False), params)
                     continue
                 # Admitted while the LAST unit of this charge starts within the caller's tolerance of now. A charge
                 # larger than the whole tolerance is admitted only on an idle bucket.
@@ -174,19 +205,54 @@ async def _take(charges: list[_Charge], db: Any = None) -> None:
         logger.error("store_fetch_budget: budget unreadable error_type=%s; refused", type(exc).__name__)
         raise StoreCheckRateLimited(DB_FAILURE_RETRY_SECONDS, "budget_unreadable") from None
     if refused is not None:
-        raise StoreCheckRateLimited(math.ceil(refused))
+        raise StoreCheckRateLimited(math.ceil(await _longest_wait(charges, db, refused)))
+
+
+async def _longest_wait(charges: list[_Charge], db: Any, first: float) -> float:
+    """After a refusal (rolled back): the wait until EVERY bucket of the take would admit it, so a Retry-After is
+    not answered by another refusal. The first refusal's wait when the buckets cannot be read."""
+    longest = first
+    try:
+        for charge in charges:
+            if charge.force:
+                continue
+            state = await db.fetch_one(_sql(_READ), {"bucket": charge.bucket})
+            if state is None:
+                continue
+            span = charge.interval * charge.units
+            ahead = max(0.0, float(state["next_free_epoch"]) - float(state["db_now"]))
+            if ahead > _heal(charge):
+                continue  # this row heals at the next take
+            longest = max(longest, ahead + span - max(charge.tolerance + charge.interval, span))
+    except Exception as exc:  # noqa: BLE001 - the first refusal's wait stands
+        logger.warning("store_fetch_budget: retry not widened error_type=%s", type(exc).__name__)
+    return max(1.0, longest)
 
 
 class _Rollback(Exception):
     pass
 
 
-def _host_charge(host: str, worker: bool, units: int) -> _Charge:
+def _heal(charge: _Charge) -> float:
+    """How far ahead a bucket's next free instant may be before the row reads as poisoned: twice its window, and
+    never less than its tolerance plus the largest take (a whole guest cart) and one unit."""
+    return max(2 * charge.window, charge.tolerance + (LARGEST_UNITS + 1) * charge.interval)
+
+
+def _host_charges(host: str, worker: bool, units: int) -> list[_Charge]:
+    """The shared host bucket (web and worker, `per_minute`), and for the web its own bucket at the web's rate
+    (`per_minute - reserve`): the worker's reserve holds however long the web runs at its full rate."""
     per_minute = dial(HOST_PER_MINUTE)
     reserve = min(dial(HOST_WORKER_RESERVE), per_minute - 1)
-    allowed = per_minute if worker else per_minute - reserve
     interval = 60.0 / per_minute
-    return _Charge(PREFIX + "host:" + fold(host), interval, (allowed - 1) * interval, 60.0, units=units)
+    allowed = per_minute if worker else per_minute - reserve
+    # On the shared bucket the web stops `reserve` units short of its burst; its own bucket caps its rate.
+    shared = _Charge(PREFIX + "host:" + fold(host), interval, (allowed - 1) * interval, 60.0, units=units)
+    if worker:
+        return [shared]
+    web_interval = 60.0 / allowed
+    return [shared, _Charge(PREFIX + "web:" + fold(host), web_interval, (allowed - 1) * web_interval, 60.0,
+                            units=units)]
 
 
 def _agent_charge(agent_id: str, worker: bool, units: int) -> _Charge:
@@ -201,23 +267,74 @@ def _first_sight_charge(key: str) -> _Charge:
     return _Charge(PREFIX + "first:" + key, seconds, 0.0, seconds)
 
 
+def _agent_first_sight_charge(agent_id: str) -> _Charge:
+    per_hour = dial(AGENT_FIRST_SIGHTS_PER_HOUR)
+    interval = 3600.0 / per_hour
+    return _Charge(PREFIX + "agentfirst:" + agent_id, interval, (per_hour - 1) * interval, 3600.0)
+
+
 async def spend(host: str, units: int = 1) -> None:
     """Before `units` requests to `host`. Raises StoreCheckRateLimited; returns when they may go out. The first
     request after `need_first_sight` also charges the host's first-sight bucket, in the same all-or-none take."""
-    if type(units) is not int or units < 1:
+    if type(units) is not int or not 1 <= units <= LARGEST_UNITS:
         raise ValueError("units")
     current = scope.get()
     worker = bool(current and current.worker)
     key = fold(host)
-    charges = [_host_charge(host, worker, units)]
+    charges = _host_charges(host, worker, units)
     if current is not None and current.agent_id:
         charges.append(_agent_charge(current.agent_id, worker, units))
     first = current is not None and key in current.pending and key not in current.first_sight
     if first:
         charges.append(_first_sight_charge(key))
-    await _take(charges)
+        if current.agent_id:
+            charges.append(_agent_first_sight_charge(current.agent_id))
+    try:
+        await asyncio.wait_for(_take(charges), timeout=TAKE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.error("store_fetch_budget: budget take timed out; refused")
+        raise StoreCheckRateLimited(DB_FAILURE_RETRY_SECONDS, "budget_slow") from None
     if first:
         current.first_sight.add(key)
+
+
+_REFUND = """UPDATE crawl_egress_pacer SET next_free_epoch = next_free_epoch - CAST(:span AS DOUBLE PRECISION),
+                                    updated_at = CURRENT_TIMESTAMP
+              WHERE bucket = :bucket"""
+
+
+async def refund_first_sight(host: str) -> None:
+    """The request this scope charged a first sight with failed on OUR side before the store answered: give the
+    store's first-sight slot (and the agent's first-sight count) back, and leave the host pending so the next
+    request is the first sight. Nothing when no first sight was charged. Never raises."""
+    current = scope.get()
+    key = fold(host)
+    if current is None or key not in current.first_sight:
+        return
+    current.first_sight.discard(key)
+    charges = [_first_sight_charge(key)]
+    if current.agent_id:
+        charges.append(_agent_first_sight_charge(current.agent_id))
+    try:
+        async with database.transaction():
+            for charge in charges:
+                await database.execute(_REFUND, {"bucket": charge.bucket, "span": charge.interval})
+    except Exception as exc:  # noqa: BLE001 - a lost refund only delays the store's next first sight
+        logger.warning("store_fetch_budget: first sight not refunded error_type=%s", type(exc).__name__)
+
+
+async def metered(host: str, read: Any, timeout: float, units: int = 1) -> Any:
+    """Charge `units` requests to `host`, THEN run `read(answered)` within `timeout`: a slow budget is a 429 retry,
+    never the read's timeout. `read` calls `answered()` once the store sent any answer (its status line); when it
+    fails before that, a first sight this charged is refunded (`refund_first_sight`)."""
+    await spend(host, units)
+    seen: list = []
+    try:
+        return await asyncio.wait_for(read(lambda: seen.append(True)), timeout=timeout)
+    except BaseException:
+        if not seen:
+            await refund_first_sight(host)
+        raise
 
 
 def need_first_sight(host: str) -> None:

@@ -80,15 +80,20 @@ async def _call(action, body):
             return result
 
 
-async def inspect_product(host, path, variant):
+async def inspect_product(host, path, variant, *, timeout=3):
     platform = strategy()
     if not platform:
         raise ValueError()
-    # The browser service reads the store page for us: one request from the shared outbound budget.
+    # The browser service reads the store page for us: one request from the shared outbound budget, charged before
+    # the read's own timeout. A browser answer means the store was reached (the service read its page).
     from services.payment_orchestration import store_fetch_budget
 
-    await store_fetch_budget.spend(host)
-    proof = await _call("inspect", dict(host=host, path=path, variant=variant, strategy=platform))
+    async def read(answered):
+        proof = await _call("inspect", dict(host=host, path=path, variant=variant, strategy=platform))
+        answered()
+        return proof
+
+    proof = await store_fetch_budget.metered(host, read, timeout)
     if (set(proof) != {"name", "brand", "unit", "control", "variant", "currency", "quantity", "observed"}
             or proof["variant"] != variant or proof["currency"] != "USD"
             or type(proof["quantity"]) is not int or proof["quantity"] != 1

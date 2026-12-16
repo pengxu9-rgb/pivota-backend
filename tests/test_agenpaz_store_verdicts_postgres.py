@@ -109,7 +109,8 @@ async def test_331_runs_twice_and_holds_under_an_empty_search_path(db):
     code, printed = _run(_UP)
     assert code == 0, printed
     built = await _shape(db)
-    assert set(built["columns"]) == {"store_host", "market_country", "verdict", "source", "reason", "checked_at"}
+    assert set(built["columns"]) == {"store_host", "market_country", "verdict", "source", "reason", "product_ref",
+                                     "checked_at"}
     code, printed = _run(_UP)
     assert code == 0, printed
     assert await _shape(db) == built
@@ -139,11 +140,31 @@ async def test_the_table_refuses_a_reason_that_is_not_the_stores(db, verdict, re
                          " VALUES ('shop.example', 'US', :v, 'checkout', :r)", {"v": verdict, "r": reason})
 
 
+@pytest.mark.parametrize("ref,verdict,reason", [("short", "negative", "card_not_accepted"),
+                                                ("0123456789abcdef", "negative", "login_required"),
+                                                ("0123456789abcdef", "positive", "checkout_completed")])
+async def test_an_item_row_holds_only_an_items_own_negative(db, ref, verdict, reason):
+    import asyncpg
+
+    assert _run(_UP)[0] == 0
+    with pytest.raises(asyncpg.CheckViolationError):
+        await db.execute("INSERT INTO public.agenpaz_store_verdicts (store_host, market_country, verdict, source, reason,"
+                         " product_ref) VALUES ('shop.example', 'US', :v, 'checkout', :r, :p)",
+                         {"v": verdict, "r": reason, "p": ref})
+
+
 async def test_the_recorders_and_the_reader_on_the_applied_file(db):
     from db import agenpaz_store_verdicts as verdicts
 
     assert _run(_UP)[0] == 0
-    assert await verdicts.record_negative("www.shop.example", "US", "card_not_accepted", source="first_sight")
+    assert await verdicts.record_negative("www.shop.example", "US", "card_not_accepted", source="first_sight",
+                                          product="/products/one#1")
+    assert await verdicts.standing("shop.example", "US") == verdicts.Standing()  # one item: not the store's yet
+    assert await verdicts.record_negative("shop.example", "US", "card_not_accepted", source="first_sight",
+                                          product="/products/one#1")
+    assert await verdicts.standing("shop.example", "US") == verdicts.Standing()  # the same item again
+    assert await verdicts.record_negative("shop.example", "US", "card_not_accepted", source="first_sight",
+                                          product="/products/two#2")
     assert (await verdicts.standing("shop.example", "US")).negative == "card_not_accepted"
     await verdicts.record_positive("shop.example", "US", source="first_sight")
     assert (await verdicts.standing("shop.example", "US")).negative == "card_not_accepted"
@@ -236,7 +257,7 @@ async def test_the_budget_holds_across_instances(db):
         await pool.connect()
 
     async def instance(pool):
-        charges = [budget._host_charge("race.example", False, 1), budget._agent_charge("agent_race", False, 1),
+        charges = [*budget._host_charges("race.example", False, 1), budget._agent_charge("agent_race", False, 1),
                    budget._first_sight_charge("race.example")]
         try:
             await budget._take(charges, db=pool)
@@ -257,4 +278,4 @@ async def test_the_budget_holds_across_instances(db):
     leases = {r["bucket"]: r["leases"] for r in await db.fetch_all(
         "SELECT bucket, leases FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%race%'")}
     assert leases == {"store_check:first:race.example": 1, "store_check:host:race.example": 1,
-                      "store_check:agent:agent_race": 1}
+                      "store_check:web:race.example": 1, "store_check:agent:agent_race": 1}
