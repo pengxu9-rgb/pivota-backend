@@ -5,8 +5,7 @@ uses once the broker (the journal and receipts the adapter requires) exists. It 
 requests and turns each answer into an `Observation`: it decides nothing about a purchase, and no credential,
 raw body or provider message ever leaves it.
 
-Measured on the provider's testing host on 2026-12-16 (reports/vic_reusable_launch_plan_2026_12_15.md, "Sandbox
-write test"), and each one is a rule here:
+Measured on the provider's testing host on 2026-12-16 (a sandbox write test), and each one is a rule here:
 
 1. The edge answers 403 text/html to a request with NO User-Agent. Every request names the client.
 2. A draw went through on the provider but its answer took over 20 s (the child token was found afterwards by
