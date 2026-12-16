@@ -97,6 +97,16 @@ def any_item() -> bool:
     return os.getenv(ANY_ITEM) == "1"
 
 
+#: Known items enter the live path too (default off; needs ANY_ITEM): a create naming our catalog's product_key, and a
+#: product selection's pick, are read live like a product link. The catalog row is a pointer only (host, page, variant
+#: hint); price, currency, variant and stock come from the live read; no answer is a refusal, never a stored price.
+KNOWN_ITEM = "AGENPAZ_KNOWN_ITEM_LIVE_ENTRY"
+
+
+def known_item_live() -> bool:
+    return any_item() and os.getenv(KNOWN_ITEM) == "1"
+
+
 def market_currency(market: Any) -> Optional[str]:
     """The currency a live purchase in `market` is priced in, or None when the market is not served
     (a2a_markets.served_markets: on, and in a currency the provider's token step reads)."""
