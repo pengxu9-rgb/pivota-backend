@@ -1635,20 +1635,6 @@ _RELEASE_LIMIT_SQL = """
 """
 _RELEASE_LIMIT_SQL_SQLITE = _RELEASE_LIMIT_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
 
-# The worker's own choice (a standing limit covers this purchase, vic_autodraw.eligible): the held row, the same
-# preconditions as the buyer's, without the card list (the row may not have been parked yet).
-_CHOOSE_LIMIT_AS_HOLDER_SQL = """
-    UPDATE a2a_rail_purchases
-       SET payment_mode = 'limit', updated_at = clock_timestamp()
-     WHERE id = :id AND claimed_by = :holder
-       AND state = 'quoting' AND pending_write IS NULL AND payment_token_id IS NULL
-       AND contact_purged_at IS NULL AND card_confirmed_at IS NULL AND card_new_requested_at IS NULL
-       AND payment_mode IS NULL
-       AND (last_error_code IS NULL OR last_error_code NOT LIKE '%money_result_seen%')
-    RETURNING *
-"""
-_CHOOSE_LIMIT_AS_HOLDER_SQL_SQLITE = _CHOOSE_LIMIT_AS_HOLDER_SQL.replace("clock_timestamp()", "CURRENT_TIMESTAMP")
-
 # The worker's fall-back (a declined draw): the held row, nothing pending, no token.
 _RELEASE_LIMIT_AS_HOLDER_SQL = """
     UPDATE a2a_rail_purchases
@@ -1703,13 +1689,6 @@ async def release_limit(purchase_id: str, agent_id: str, agent_user_ref_hash: st
     if IS_POSTGRES:
         return _purchase(await database.fetch_one(_RELEASE_LIMIT_SQL, values))
     return _purchase(await database.fetch_one(_RELEASE_LIMIT_SQL_SQLITE, values))
-
-
-async def choose_limit_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:
-    values = {"id": _require(_ID_RE, purchase_id, "purchase_id"), "holder": _require(_WORKER_RE, worker_id, "worker_id")}
-    if IS_POSTGRES:
-        return _purchase(await database.fetch_one(_CHOOSE_LIMIT_AS_HOLDER_SQL, values))
-    return _purchase(await database.fetch_one(_CHOOSE_LIMIT_AS_HOLDER_SQL_SQLITE, values))
 
 
 async def release_limit_as_holder(purchase_id: str, worker_id: str) -> Optional[Dict[str, Any]]:

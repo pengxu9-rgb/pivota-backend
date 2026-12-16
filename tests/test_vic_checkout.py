@@ -307,19 +307,20 @@ async def test_switch_off_a_limit_row_is_parked_with_nothing_drawn(monkeypatch):
     assert (await _row(pid))["last_error_code"] == worker.LIMIT_DISABLED
 
 
-# ── the worker's hook at the card-choice park ─────────────────────────────────────────────────
+# ── the card-choice park: the worker never chooses a limit, never draws on its own ─────────────
 
 
-async def test_not_eligible_parks_for_the_card_choice_as_before(monkeypatch):
+@pytest.mark.parametrize("eligible", [True, False])
+async def test_the_card_choice_park_asks_nothing_about_a_limit(monkeypatch, eligible):
     pid = await _waiting(park=False)
-    draws = Draws(monkeypatch, eligible=False)
+    draws = Draws(monkeypatch, eligible=eligible)
     rail = Rail().on("payment.method-view#submit", _methods(
         {"id": "pm_visa", "status": "ACTIVE", "payment_brand": "visa", "last4": "3478",
          "created_at": "2026-10-10T00:00:00Z"}))
     monkeypatch.setattr(worker.vic_order, "is_enabled", lambda: True)
     assert await worker.step(_client(rail), await _claimed(pid), W, vic=Vic()) == worker.CARD_CHOICE_REQUIRED
     assert rail.actions() == ["payment.method-view#submit"]
-    assert draws.asked == 1 and draws.calls == []
+    assert draws.asked == 0 and draws.calls == []
     assert (await _row(pid))["payment_mode"] is None
 
 
@@ -353,17 +354,83 @@ async def test_the_hook_does_not_ask_on_a_table_without_the_fence(monkeypatch):
     assert draws.asked == 0
 
 
-async def test_a_standing_limit_is_drawn_and_relayed_with_no_park(monkeypatch, caplog):
+async def test_a_standing_limit_is_never_drawn_by_the_worker_alone(monkeypatch, caplog):
+    """A standing limit that would cover the order (the draw port says eligible, every switch on): the purchase is
+    parked for the BUYER's card choice. The worker sets no limit mode, asks nothing and draws nothing; only the
+    buyer's own choice on the page can lead to a draw."""
     caplog.set_level(logging.DEBUG)
     pid = await _waiting(park=False)
     draws = Draws(monkeypatch, eligible=True)
-    rail = _placing_rail()
+    rail = Rail().on("payment.method-view#submit", _methods(
+        {"id": "pm_visa", "status": "ACTIVE", "payment_brand": "visa", "last4": "3478",
+         "created_at": "2026-10-10T00:00:00Z"})).on("checkout.setup#submit", CONFIRM_CARD)
     monkeypatch.setattr(worker.vic_order, "is_enabled", lambda: True)
-    assert await worker.step(_client(rail), await _claimed(pid), W, vic=Vic()) == "placing"
-    assert rail.actions() == ["checkout.setup#submit", "checkout.confirm#confirm"]
-    assert draws.calls == [pid] and draws.reads == 1
+    assert await worker.step(_client(rail), await _claimed(pid), W, vic=Vic()) == worker.CARD_CHOICE_REQUIRED
+    assert rail.actions() == ["payment.method-view#submit"]
+    assert draws.asked == 0 and draws.calls == [] and draws.reads == 0
     row = await _row(pid)
-    assert row["payment_mode"] == "limit" and row["state"] == "paying" and row["payment_token_id"] is None
+    assert (row["state"], row["payment_mode"], row["pending_write"], row["payment_token_id"]) == (
+        "quoting", None, None, None)
+    assert row["buyer_action_expires_at"] is not None and row["last_error_code"] == worker.CARD_CHOICE_REQUIRED
+    # The next tick, the same: still the buyer's to choose.
+    await _ago("next_poll_at", 1, pid)
+    rail = Rail().on("checkout.setup#submit", CONFIRM_CARD)
+    await worker.step(_client(rail), await _claimed(pid), W, vic=Vic())
+    assert draws.asked == 0 and draws.calls == [] and "checkout.setup#submit" not in rail.actions()
+    assert (await _row(pid))["payment_mode"] is None
+
+
+async def test_the_worker_has_no_way_to_choose_a_limit_itself():
+    assert not hasattr(ledger, "choose_limit_as_holder") and not hasattr(ledger, "_CHOOSE_LIMIT_AS_HOLDER_SQL")
+    for gone in ("_limit_autodraw", "_limit_draw_eligible"):
+        assert not hasattr(worker, gone), gone
+
+
+# ── production: the limit checkout is refused whatever the switches say ─────────────────────
+
+
+def _every_switch_on(monkeypatch):
+    monkeypatch.setenv(ledger.VIC_CHECKOUT_ENABLED_ENV, "1")
+    monkeypatch.setenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "1")
+    monkeypatch.setenv("AGENPAS_VIC_AUTODRAW_ENABLED", "1")
+    monkeypatch.setenv(ledger.CARD_PICKER_ENABLED_ENV, "1")
+    monkeypatch.setenv(purchase_consent.GATE_ENV, "1")
+
+
+async def test_in_production_the_limit_checkout_setup_is_refused_with_every_switch_on(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    _every_switch_on(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    assert a2a_rail.limit_checkout_refused_in_production() is False
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    assert a2a_rail.limit_checkout_refused_in_production() is True
+    rail, calls = Rail().on("checkout.setup#submit", CONFIRM_CARD), []
+
+    async def reader():
+        calls.append(1)
+        return DRAWN
+
+    with pytest.raises(a2a_rail.CheckoutStepRefused):
+        await _relay(rail, reader)
+    assert rail.sent == [] and calls == []
+    _no_drawn_values_in(caplog.text)
+
+
+async def test_in_production_the_worker_draws_nothing_for_a_limit_purchase(monkeypatch):
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    _every_switch_on(monkeypatch)
+    monkeypatch.setenv("PIVOTA_ENV", "production")
+    draws = Draws(monkeypatch, eligible=True)
+    rail = Rail().on("payment.method-view#submit", _methods(
+        {"id": "pm_visa", "status": "ACTIVE", "payment_brand": "visa", "last4": "3478",
+         "created_at": "2026-10-10T00:00:00Z"})).on("checkout.setup#submit", CONFIRM_CARD)
+    monkeypatch.setattr(worker.vic_order, "is_enabled", lambda: True)
+    assert await worker.step(_client(rail), await _claimed(pid), W, vic=Vic()) == worker.CARD_CHOICE_REQUIRED
+    assert draws.asked == 0 and draws.calls == [] and draws.reads == 0
+    assert "checkout.setup#submit" not in rail.actions()
+    row = await _row(pid)
+    assert (row["payment_mode"], row["pending_write"]) == (None, None)  # back to the buyer's card choice
 
 
 # ── the draw and the relay ────────────────────────────────────────────────────────────────────
@@ -475,7 +542,7 @@ async def test_a_declined_draw_goes_back_to_the_card_choice(monkeypatch):
     assert (row["payment_mode"], row["pending_write"], row["last_error_code"]) == (
         None, None, worker.CARD_CHOICE_REQUIRED)
     assert draws.calls == [pid] and draws.reads == 0
-    # Asked once (the buyer's limit), not again in the same step after the fall-back.
+    # Asked once (the buyer's limit), never again: the card-choice park asks nothing about a limit.
     assert draws.asked == 1
     assert "checkout.setup#submit" not in rail.actions()
     assert await _confirm(pid) is not None

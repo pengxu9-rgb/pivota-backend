@@ -72,6 +72,11 @@ THE RULES THIS MODULE ENFORCES, each measured against the provider's sandbox on 
    token, the confirm that submits the order, the cancel) raise `CheckoutStepRefused` before any
    byte is sent unless A2A_RAIL_CHECKOUT_STEP_ENABLED is on, in every environment. The checkout
    READS (`checkout.await#poll`, `checkout.lookup#submit`) are not gated here: the worker decides.
+8. IN PRODUCTION THE LIMIT CHECKOUT IS REFUSED. `relay_credential_to_checkout` (the drawn credential's
+   `checkout.setup#submit`, reusable Visa limits, PR 4) raises `CheckoutStepRefused` before any check, read or
+   byte when the platform resolves to production (`limit_checkout_refused_in_production`), whatever
+   AGENPAS_VIC_CHECKOUT_ENABLED, A2A_RAIL_CHECKOUT_STEP_ENABLED or any other env says. The worker asks the
+   same function before a draw, so nothing is drawn there either.
 
 Dark by default: `from_env()` returns None unless A2A_RAIL_ENABLED is on and both
 A2A_RAIL_BASE_URL and A2A_RAIL_API_KEY are set.
@@ -308,6 +313,13 @@ def token_step_refused_in_production() -> bool:
     relay's dial is off. Read live from the environment on every call; no other flag, dial or kwarg
     overrides it (rule 6)."""
     return _platform_is_production() and not checkout_step_enabled()
+
+
+def limit_checkout_refused_in_production() -> bool:
+    """True when the limit checkout (`relay_credential_to_checkout`, the drawn credential's `checkout.setup#submit`)
+    must be refused: the platform resolves to production. Read live on every call; no flag, dial or kwarg overrides
+    it (rule 8). Lifting it is a reviewed code change, like rule 6's."""
+    return _platform_is_production()
 
 
 def _host_digest(host: str) -> str:
@@ -1342,7 +1354,11 @@ class A2ARailClient:
         passed; it returns an object with `number`, `expiry_mmyy`, `davv` and `brand` (vic_autodraw.DrawnCredential).
         The card is the same five keys, built by the same `checkout_card_from_network_token` (a DAVV only, never
         a cryptogram). Every check before the first byte raises (ValueError, CheckoutStepRefused); once the
-        reader is called nothing raises: a reader that fails or answers anything else is `refused`, nothing sent."""
+        reader is called nothing raises: a reader that fails or answers anything else is `refused`, nothing sent.
+        In production it is refused first, whatever every switch says (rule 8)."""
+        if limit_checkout_refused_in_production():
+            logger.error("a2a_rail: REFUSED the limit checkout.setup#submit in production; nothing was read or sent")
+            raise CheckoutStepRefused("the limit checkout is refused in production")
         if os.getenv(VIC_CHECKOUT_ENABLED_ENV) != "1":
             raise CheckoutStepRefused(f"the limit checkout is off ({VIC_CHECKOUT_ENABLED_ENV})")
         if not checkout_step_enabled():

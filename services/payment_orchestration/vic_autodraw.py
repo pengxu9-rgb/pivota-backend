@@ -6,17 +6,21 @@ here). Until then every function answers "no": nothing is eligible, nothing is d
 THE CONTRACT 5c MUST KEEP (the worker relies on each line; services/payment_orchestration/a2a_rail_worker.py,
 "THE LIMIT DRAW"):
 
+  THE RULE: every draw needs the buyer's own tap. An agent's "yes" is never enough; buyer presence is a passkey or a
+  wallet sign-in. The worker asks only for a purchase the BUYER put in limit mode ("Set a spending limit" on the
+  purchase page); it never chooses a limit itself and never draws on a standing grant alone.
+
   eligible(row)   -> bool. Read only. `row` is the worker's claimed a2a_rail_purchases row (full, PII included: never
-                     log or return it). True only when a credential for THIS purchase can be drawn now: a standing grant
-                     of the row's owner (agent_id + agent_user_ref_hash) for its merchant and card, active, unexpired,
-                     with capacity for the row's `quoted_total_minor`, OR (the buyer's own "Set a limit") the create for
-                     this purchase is issued. False once this purchase has a declined or revoked VIC operation: the
+                     log or return it), already in limit mode by the buyer's choice. True only when the buyer's own
+                     proof for THIS draw is recorded (this purchase, this merchant, the row's `quoted_total_minor`,
+                     one-time, short-lived) and the draw it allows can be made now. A standing grant with capacity is
+                     never enough by itself. False once this purchase has a declined or revoked VIC operation: the
                      worker asks again on every card-choice poll. Never raises (an exception reads as False).
   draw(row)       -> DrawResult. Called with the worker's write-ahead `vic.limit#draw` on the row. IDEMPOTENT PER
                      PURCHASE: a second call for the same row (a crash, an unseen answer, the next tick) returns the
                      first operation's outcome by a READ (vic_lifecycle.recover / recover_unattended), never a second
                      draw. The draw is for exactly the row's `quoted_total_minor`, in its currency, at its merchant; the
-                     quote attestation is signed by vic_quote_signer.sign, which re-reads this row.
+                     quote attestation is vic_quote_signer's, which re-reads this row.
                        issued       a credential exists for this purchase; `credential` reads it (below)
                        declined     definitely none (over the limit, expired, revoked, another store): the purchase
                                     falls back to "Pay for this item" (the card choice)
