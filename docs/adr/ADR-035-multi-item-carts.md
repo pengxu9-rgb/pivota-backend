@@ -168,11 +168,11 @@ Every answer is checked in a sandbox run before a lane is marked capable.
 **A basket (D7), the A2A rail's provider (sent by the owner 2026-12-15):**
 
 15. Can one token creation carry several Visa mandates, one per store, each with its own amount cap, merchant name and end time, and can each draw name its mandate? Is a reusable authorization tied to one merchant today? Can a mandate end after about 30 minutes? Does a revoke cancel the Visa instruction, and what does the buyer see on the passkey page?
-    *Answered 2026-12-16 (the provider, relayed by the owner), except where marked open:* a verification is not tied
-    to one merchant, but each merchant needs its own token, so the per-store mandates are one per token, not several
-    in one token creation. Each store's token carries its own amount cap, merchant name and an end about 30 minutes
-    out. A revoke cancels the instruction. Still open: whether revoking one store's token also cancels the other
-    stores' tokens under the same verification; what the buyer sees on the passkey page.
+    *Answered 2026-12-16 (the provider, relayed by the owner):* a verification is not tied to one merchant, but each
+    merchant needs its own token, so the per-store mandates are one per token, not several in one token creation.
+    Each store's token carries its own amount cap, merchant name and an end about 30 minutes out. A revoke cancels
+    the instruction; revoking one store's token does not cancel the other stores' tokens under the same
+    verification. On the passkey page the buyer sees a spending limit authorization.
 
 D6 works if 11 and 13 are answered "one approval per purchase": the page then shows one approve step per store.
 
