@@ -3220,12 +3220,16 @@ def _not_found() -> JSONResponse:
 
 async def _checked_cart_selection(
     *, context: AgentContext, merchant_host: str, market: str, product_key: str,
-    variant_id: str, market_currency: Optional[str] = None,
+    variant_id: str, market_currency: Optional[str] = None, door_read: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, str]:
     """Price the exact selected variant, inside the caller's read-only snapshot after admission.
 
     Both prepare routes require the same seller, offer and currency agreement. A2A supplies
     its own market currency just as its create route does.
+
+    `door_read`: a product selection's live read of this variant at the store's own UCP door
+    (routes/agent_product_selections.py, only while A2A_DOOR_LIVE_PROOF_ENABLED is on), handed to
+    `_load_cart_link_item` exactly as the A2A create hands its own. None: the call is the call it was.
     """
     product = await database.fetch_one(_CART_PRODUCT_SQL, _cart_product_params(product_key, merchant_host))
     if product is None:
@@ -3247,6 +3251,7 @@ async def _checked_cart_selection(
     facts, seller, resolved_id, _seed_kind = await _load_cart_link_item(
         merchant_domain=merchant_host, product_key=product_key,
         variant_key=resolved_key, market_country=market, priced_sku=priced, market_currency=market_currency,
+        **({"door_read": door_read} if door_read is not None else {}),
     )
     _require_selected_variant(resolved_id, variant_id)
     await _check_priced_sku(
