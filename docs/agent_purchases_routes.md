@@ -875,7 +875,10 @@ door, the address write, the router, the worker's token and ceiling steps and th
    opened (`currency_unmeasured`; with no choice the request goes to Reap), and the worker still refuses it before
    anything is sent (`token_currency_unmeasured`) for a purchase opened before its currency left the set.
    Measured for CAD on the sandbox (2026-12-15): with the field, the approval page showed the amount in CAD, read as
-   cents; without it, not in CAD. USD sends no field, as before.
+   cents; without it, not in CAD. USD sends no field, as before. Through the card picker (a token-setup that names
+   no card, then the picker's select): the select ignores currency (12.37 USD when only the select named CAD); the
+   token-setup's currency survives the picker (12.38 CAD). So the token-setup's field decides. The select still
+   names it: harmless, and the shape the rail answered with.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.
