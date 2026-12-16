@@ -2344,13 +2344,21 @@ async def test_known_item_a_selection_entry_checks_the_store_before_any_read(kno
     assert refused.value.reason == "not_available_on_this_rail" and len(d.calls) == 0
 
 
-@pytest.mark.parametrize("rail", ["reap", "shop_pay"])
+@pytest.mark.parametrize("rail", ["reap", "shop_pay", "router_picks_reap"])
 async def test_known_item_is_never_opened_by_another_rail(client, known_item, monkeypatch, rail):
     """A known item asking for another rail is refused (not_available_on_this_rail) with no store read: no other rail
-    may price it from the catalog."""
+    may price it from the catalog. The buyer's ask is refused before the router; `router_picks_reap` (the router
+    itself choosing another rail, which today's routing never does for a known item) reaches the backstop guard
+    after the router (`known_item and choice.rail != "a2a"`)."""
+    import routes.agent_commerce_purchases as door
+
     d = known_item
     monkeypatch.setenv("REAP_RAIL_ENABLED", "1")
+    if rail == "router_picks_reap":
+        monkeypatch.setattr(door.rail_router, "choose_rail", lambda **kwargs: door.rail_router.RailChoice(
+            rail="reap", basis="orchestrator_selected_rail", dropped={"a2a": "test"}))
+    preference = {} if rail == "router_picks_reap" else {"payment_preference": {"rail": rail}}
     res = await client.post(DOOR, headers=_gateway_headers(),
-                            json=_gateway_create(idempotency_key="rail-" + rail, payment_preference={"rail": rail}))
+                            json=_gateway_create(idempotency_key="rail-" + rail, **preference))
     assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
     assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
