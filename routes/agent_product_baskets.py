@@ -92,7 +92,7 @@ GATEWAY PAUSED STORE   a store whose checkout asked more than its limit (M4) wai
           paused -> skipped `buyer_skipped`; nothing is charged there.
 
 DIAL   AGENT_PRODUCT_BASKET_ENABLED, default off, read when the app is built (`mount`) and per request, as the
-       product-selection dial. The tables (migration 327) are hand-applied; the dial must not be turned on before.
+       product-selection dial; services/agent_basket_dial reads it for the routes and the basket crons alike. The tables (migration 327) are hand-applied; the dial must not be turned on before.
 """
 
 from __future__ import annotations
@@ -100,7 +100,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from typing import Any, Dict, List, Mapping, Optional
@@ -110,6 +109,7 @@ from fastapi.responses import JSONResponse
 
 import db.agent_product_baskets as baskets
 import routes.agent_commerce_reap as reap_routes
+import services.agent_basket_dial as dial
 import services.agent_basket_presence as presence
 import services.reap_agentic_purchase as reap_svc
 from routes import agent_commerce_purchases as purchases_door
@@ -120,7 +120,7 @@ from utils import purchase_gateway_channel as gateway_channel
 
 logger = logging.getLogger(__name__)
 
-ENABLED_ENV = "AGENT_PRODUCT_BASKET_ENABLED"
+ENABLED_ENV = dial.ENABLED_ENV
 #: The buyer's basket session: the picker's (Peng, 2026-12-15: 24 hours).
 BASKET_LIFETIME_SECONDS = selection_routes.SELECTION_LIFETIME_SECONDS
 MAX_LINES = 20
@@ -128,7 +128,6 @@ MAX_QUANTITY = 10
 MAX_PAGE_BYTES = 64 * 1024
 _CREATE_BODY_MAX_BYTES = 16 * 1024
 _STATE_BODY_MAX_BYTES = MAX_PAGE_BYTES + 1024
-_TRUTHY = frozenset({"1", "true", "on", "yes"})
 
 #: The ledger's own agent rule (alphanumeric first), so the route and the table never disagree.
 _AGENT_ID_RE = baskets._AGENT
@@ -155,17 +154,13 @@ _TERMS_KEYS = frozenset({"version", "limits", "line_set_digest", "display_hash",
 _APPROVE_KEYS = _TERMS_KEYS | {"presence_ref"}
 
 
-def is_enabled() -> bool:
-    return (os.getenv(ENABLED_ENV) or "").strip().lower() in _TRUTHY
-
-
 def _now() -> int:
     return int(time.time())
 
 
 def _enabled() -> None:
     # Off: exactly what FastAPI answers for a path it does not have.
-    if not is_enabled():
+    if not dial.is_enabled():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
@@ -184,7 +179,7 @@ internal_router = APIRouter(
 
 def mount(app: Any) -> bool:
     """Register both routers on `app` only while the dial is on (read now, at build)."""
-    if not is_enabled():
+    if not dial.is_enabled():
         return False
     app.include_router(partner_router)
     app.include_router(internal_router)

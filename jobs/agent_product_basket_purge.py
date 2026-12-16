@@ -11,6 +11,10 @@ two fixed minutes of every hour (services/audit_scheduler.py). Logs counts only.
 
 ON BY DEFAULT. AGENT_PRODUCT_BASKET_PURGE_DISABLED ("1", "true", "on", "yes", read per run) is the off switch.
 
+NOT behind the basket dial (AGENT_PRODUCT_BASKET_ENABLED), unlike the placing job: the 72 h deletion is a privacy
+promise (buyer data kept at most 72 h past expiry), so turning the dial off after real baskets exist, a rollback,
+must never pause it. On empty tables (327 applied, dial never on) a run writes nothing.
+
     POST /admin/scheduler/jobs/agent_product_basket_purge/run-now    # one forced run, same path
 """
 

@@ -13,7 +13,10 @@ Every write is the ledger's compare-and-set: two runs, or a run and the buyer's 
 Today the placer is always None, so the job opens and charges nothing: it only expires stores whose window ran out
 and finishes those baskets. Inert until migration 327 is applied.
 
-ON BY DEFAULT. AGENT_PRODUCT_BASKET_PLACE_DISABLED ("1", "true", "on", "yes", read per run) is the off switch.
+DARK WITH THE ROUTES. It runs only while AGENT_PRODUCT_BASKET_ENABLED is plainly on (services/agent_basket_dial, the
+routes' own reader). Off, it reads and writes nothing, not even the install check, so applying 327 starts nothing.
+
+AGENT_PRODUCT_BASKET_PLACE_DISABLED ("1", "true", "on", "yes", read per run) is its own off switch, read first.
 
     POST /admin/scheduler/jobs/agent_product_basket_place/run-now    # one forced run, same path
 """
@@ -28,6 +31,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from db import agent_product_baskets as baskets
 from jobs.agent_product_basket_purge import _installed
+from services import agent_basket_dial as dial
 from services import agent_basket_placing as placing
 from utils.logger import logger as pivota_logger
 
@@ -106,6 +110,8 @@ async def _drive(due: Mapping[str, Any], placer: Optional[placing.StorePlacer], 
 async def run_agent_product_basket_place(*, now: Optional[int] = None) -> Dict[str, Any]:
     if not is_enabled():
         return {"skipped": "disabled"}
+    if not dial.is_enabled():
+        return {"skipped": "dial_off"}
     if not await _installed():
         return {"skipped": "not_installed"}
     now = int(time.time()) if now is None else now

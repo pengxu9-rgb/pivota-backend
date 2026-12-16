@@ -5,10 +5,17 @@ import pytest
 
 import jobs.agent_product_basket_place as job
 from db import agent_product_baskets as ledger
+from services import agent_basket_dial as dial
 from services import agent_basket_placing as placing
 from tests.test_agent_product_baskets_db import _PURCHASE_1, _PURCHASE_2, _approved, isolated_db  # noqa: F401
 
 WINDOW_END = 1_200 + ledger.APPROVAL_SECONDS
+
+
+@pytest.fixture(autouse=True)
+def _dial_on(monkeypatch):
+    # The job runs only while the basket dial is on; the dial's own cases below turn it off.
+    monkeypatch.setenv(dial.ENABLED_ENV, "1")
 
 
 class FakePlacer:
@@ -163,3 +170,67 @@ async def test_one_failing_basket_does_not_stop_the_others(isolated_db, fake):
     result = await job.run_agent_product_basket_place(now=1_300)
     assert result["errors"] == 1 and result["store_placing"] == 2
     assert (await _stores(second))[0] == "placing"
+
+
+# ── the basket dial (AGENT_PRODUCT_BASKET_ENABLED): the job is dark with the routes ─────────────────────────────
+
+class _NoDatabase:
+    """Any read or write, the install check included, fails the test."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the job touched the database ({name}) with the dial off")
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "0", "false", "off", "no", "2", "enabled", "y", "t", "tru e",
+                                   "on1", "1 1", "yes please", "\u200b1"])
+async def test_with_the_dial_off_it_reads_and_writes_nothing(isolated_db, fake, monkeypatch, value):
+    basket = await _approved()
+    before = await _stores(basket)
+    if value is None:
+        monkeypatch.delenv(dial.ENABLED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(dial.ENABLED_ENV, value)
+    real = ledger.database
+    monkeypatch.setattr(ledger, "database", _NoDatabase())
+
+    def no_placer():
+        raise AssertionError("the job asked for a placer with the dial off")
+
+    monkeypatch.setattr(placing, "placer", no_placer)
+    assert await job.run_agent_product_basket_place(now=WINDOW_END) == {"skipped": "dial_off"}
+    monkeypatch.setattr(ledger, "database", real)
+    assert await _stores(basket) == before, "a store past its window is not expired while the dial is off"
+
+
+@pytest.mark.parametrize("value", ["1", "true", "on", "yes", " TRUE ", "On", "YES"])
+async def test_with_the_dial_plainly_on_it_runs_as_before(isolated_db, monkeypatch, value):
+    monkeypatch.delenv(job.DISABLED_ENV, raising=False)
+    monkeypatch.setenv(dial.ENABLED_ENV, value)
+    basket = await _approved()
+    assert await job.run_agent_product_basket_place(now=WINDOW_END) == {
+        "placer": False, "basket_finished": 1, "store_skipped": 2}
+    assert await _stores(basket) == ("finished", [("skipped", "approval_expired", None)] * 2)
+
+
+async def test_its_own_off_switch_still_wins_with_the_dial_on(isolated_db, monkeypatch):
+    monkeypatch.setenv(job.DISABLED_ENV, "1")
+    monkeypatch.setattr(ledger, "database", _NoDatabase())
+    assert await job.run_agent_product_basket_place(now=WINDOW_END) == {"skipped": "disabled"}
+
+
+async def test_the_job_and_the_routes_read_the_one_dial(isolated_db, monkeypatch):
+    """Not a copy: whatever services.agent_basket_dial answers, the routes and the job both follow."""
+    from fastapi import FastAPI
+
+    import routes.agent_product_baskets as route
+
+    assert route.ENABLED_ENV == dial.ENABLED_ENV == "AGENT_PRODUCT_BASKET_ENABLED"
+    monkeypatch.delenv(job.DISABLED_ENV, raising=False)
+    monkeypatch.setenv(dial.ENABLED_ENV, "1")
+    monkeypatch.setattr(dial, "is_enabled", lambda: False)
+    assert route.mount(FastAPI()) is False
+    assert await job.run_agent_product_basket_place(now=WINDOW_END) == {"skipped": "dial_off"}
+    monkeypatch.delenv(dial.ENABLED_ENV)
+    monkeypatch.setattr(dial, "is_enabled", lambda: True)
+    assert route.mount(FastAPI()) is True
+    assert (await job.run_agent_product_basket_place(now=WINDOW_END))["placer"] is False

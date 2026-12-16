@@ -75,7 +75,8 @@ Job registration happens at start-up time. Currently registers:
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
 - `agent_product_basket_place` — every minute: move approved baskets' stores through their purchases (ADR-035 D7,
   jobs/agent_product_basket_place). No placer exists yet, so it only expires stores whose approval window ran out.
-  Inert until migration 327 is applied; AGENT_PRODUCT_BASKET_PLACE_DISABLED is the off switch.
+  Inert until migration 327 is applied and while AGENT_PRODUCT_BASKET_ENABLED is off (read inside the job);
+  AGENT_PRODUCT_BASKET_PLACE_DISABLED is the off switch.
 - `agent_product_basket_purge` — cron at :13/:43: clear basket snapshots and delete never-approved baskets
   72 h after expiry (jobs/agent_product_basket_purge). Inert until migration 327 is applied; on by
   default; AGENT_PRODUCT_BASKET_PURGE_DISABLED is its off switch.
@@ -788,7 +789,7 @@ async def start_scheduler() -> None:
 
         # Basket snapshots and never-approved baskets, 72 h after expiry (jobs/agent_product_basket_purge).
         # Skips until migration 327 is applied; AGENT_PRODUCT_BASKET_PURGE_DISABLED (checked inside the job)
-        # is the off switch.
+        # is the off switch. Not behind AGENT_PRODUCT_BASKET_ENABLED: the 72 h deletion never pauses.
         from jobs.agent_product_basket_purge import run_agent_product_basket_purge
         _add_job(
             run_agent_product_basket_purge,
@@ -802,7 +803,8 @@ async def start_scheduler() -> None:
         )
 
         # Basket placing (ADR-035 D7, jobs/agent_product_basket_place): every minute. Skips until migration 327 is
-        # applied; AGENT_PRODUCT_BASKET_PLACE_DISABLED (checked inside the job) is the off switch.
+        # applied and while AGENT_PRODUCT_BASKET_ENABLED is off; AGENT_PRODUCT_BASKET_PLACE_DISABLED (both checked
+        # inside the job) is the off switch.
         from jobs.agent_product_basket_place import run_agent_product_basket_place
         _add_job(
             run_agent_product_basket_place,
