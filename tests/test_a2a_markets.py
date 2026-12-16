@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import services.reap_agentic_purchase as reap_svc  # noqa: E402
 from services import market_registry  # noqa: E402
 from services.payment_orchestration import a2a_markets as markets  # noqa: E402
+from services.payment_orchestration import a2a_rail  # noqa: E402
 from services.payment_orchestration import a2a_shipping_address as shipping  # noqa: E402
 from services.payment_orchestration import router as rail_router  # noqa: E402
 
@@ -278,10 +279,45 @@ def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped
 # product-selection create; another route's live path imports this exact name) ──
 
 
+# ── served_markets: on AND in a currency the rail's token step reads (USD, or a2a_rail.TOKEN_CURRENCY_FIELD) ──
+
+
+@pytest.mark.parametrize("setting, measured, served", [
+    (None, None, {"US"}),                    # unset: the US only, in USD
+    ("US,CA", None, {"US", "CA"}),           # on + USD; on + CAD (measured)
+    ("US,JP", None, {"US"}),                 # JP on, JPY neither USD nor measured: not served
+    ("US,JP,AU,HK", None, {"US"}),           # the same for every unmeasured currency
+    ("CA", None, {"CA"}),                    # the US off: not served, USD or not
+    ("JP", None, set()),                     # nothing served
+    ("US,JP", {"JPY"}, {"US", "JP"}),        # measured, the yen is served
+    ("US", {"JPY"}, {"US"}),                 # measured but off: not served
+    ("US,GB", None, {"US"}),                 # a code outside the table turns nothing on
+])
+def test_served_markets_are_on_and_in_a_currency_the_token_step_reads(monkeypatch, setting, measured, served):
+    if setting is None:
+        monkeypatch.delenv(markets.MARKETS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(markets.MARKETS_ENV, setting)
+    if measured:
+        monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | measured)
+    assert markets.served_markets() == frozenset(served)
+    assert markets.served_markets() <= markets.enabled_markets()
+
+
+def test_served_markets_is_the_routers_currency_rule(monkeypatch):
+    # Every market in the table, all on: served exactly when its one currency is USD or measured, as the router's
+    # `currency_unmeasured` drop reads it.
+    monkeypatch.setenv(markets.MARKETS_ENV, ",".join(markets.MARKETS))
+    assert markets.served_markets() == frozenset(
+        m for m in markets.MARKETS
+        if markets.currency_for(m) == "USD" or markets.currency_for(m) in a2a_rail.TOKEN_CURRENCY_FIELD)
+    assert markets.served_markets() == {"US", "CA"}  # today's measurements: USD and CAD
+
+
 @pytest.mark.parametrize("setting, field, value, data", [
     (None, "market_country", "GB", {"field": "market_country", "value": "GB", "supported_markets": ["US"]}),
     ("US,JP,CA", "buyer.shipping_address.country", "GB",
-     {"field": "buyer.shipping_address.country", "value": "GB", "supported_markets": ["CA", "JP", "US"]}),
+     {"field": "buyer.shipping_address.country", "value": "GB", "supported_markets": ["CA", "US"]}),
     ("CA,US", "expected_currency", "AUD",
      {"field": "expected_currency", "value": "AUD", "supported_markets": ["CA", "US"],
       "supported_currencies": ["CAD", "USD"]}),
@@ -292,6 +328,8 @@ def test_the_market_refusal_has_one_shape(monkeypatch, setting, field, value, da
     else:
         monkeypatch.setenv(markets.MARKETS_ENV, setting)
     refused = markets.market_not_supported_refusal(field, value)
+    # supported_markets is served_markets(), not the plain list of markets on (JP on, its yen unmeasured: not listed).
+    assert refused.market_refusal["supported_markets"] == sorted(markets.served_markets())
     assert type(refused) is reap_svc.PurchaseRefused
     assert refused.reason == markets.MARKET_NOT_SUPPORTED == "market_not_supported"
     assert refused.market_refusal == data

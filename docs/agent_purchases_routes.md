@@ -663,7 +663,11 @@ store, seller and rail gates (the rail router, the store's eligibility, `seller_
 It reads only the request and that setting, so it reveals nothing about a store or a seller. On create
 it runs after the key lookup, so a retry replays. Nothing is read from a store and nothing is written.
 One builder answers it everywhere (`services/payment_orchestration/a2a_markets.py`
-`market_not_supported_refusal`). The body names the field and the markets on:
+`market_not_supported_refusal`). The body names the field and the markets the rail serves
+(`served_markets`: switched on AND in a currency the rail's token step reads, USD or one measured in
+`a2a_rail.TOKEN_CURRENCY_FIELD`; today the US, plus CA when it is on). A market switched on in an unmeasured
+currency (JP while the yen is unmeasured) is not listed; it is not refused here either, and the router drops it
+(`currency_unmeasured`):
 
 ```json
 {"error": "market_not_supported", "field": "market_country", "value": "GB", "supported_markets": ["US"]}
@@ -671,7 +675,7 @@ One builder answers it everywhere (`services/payment_orchestration/a2a_markets.p
 
 `field` is `market_country` (preview and the product-selection create), `buyer.shipping_address.country`
 (create with an address), or `expected_currency` (create with no address, where the currency names the
-market; the body then adds `supported_currencies`). `value` is the code, upper-cased. A served market in
+market; the body then adds `supported_currencies`, the currencies of the markets on). `value` is the code, upper-cased. A served market in
 another currency (the US in CAD) is unchanged: the dark 404. The product-selection create still takes the
 US only: a served market other than the US is `invalid_request`, as before. The gateway relays this as
 `MARKET_NOT_SUPPORTED` (PIVOTA-Agent `docs/orchestrated-purchase-tool.md`). Catalog-ID creates keep their

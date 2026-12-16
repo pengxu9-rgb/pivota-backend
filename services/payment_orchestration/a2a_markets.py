@@ -41,6 +41,7 @@ import os
 from typing import Any, FrozenSet, Mapping, Optional, Tuple
 
 from services import market_registry
+from services.payment_orchestration import a2a_rail
 
 logger = logging.getLogger(__name__)
 
@@ -117,16 +118,27 @@ def market_enabled(market: Any) -> bool:
     return str(market or "").strip().upper() in enabled_markets()
 
 
+def served_markets() -> FrozenSet[str]:
+    """The markets the A2A rail serves now: switched on (`enabled_markets`) AND in a currency the rail's token step
+    reads: USD (no currency field), or one measured as a `currency` field (a2a_rail.TOKEN_CURRENCY_FIELD). A market
+    on in an unmeasured currency is not served: the router drops it (`currency_unmeasured`), the worker mints nothing.
+    One currency per market (`currency_for`, the market registry's), so the rule is per market."""
+    return frozenset(
+        market for market in enabled_markets()
+        if currency_for(market) == "USD" or currency_for(market) in a2a_rail.TOKEN_CURRENCY_FIELD)
+
+
 #: A purchase naming a market the A2A rail does not serve: a well-formed two-letter market, or the currency naming
 #: one, that is not switched on (`enabled_markets`). Answered by name (400, routes/agent_commerce_reap.py `_refused`),
-#: with the markets that ARE on, so a partner can tell it from a malformed call (still `invalid_request`).
+#: with the markets the rail serves (`served_markets`), so a partner can tell it from a malformed call (still
+#: `invalid_request`).
 MARKET_NOT_SUPPORTED = "market_not_supported"
 
 
 def market_not_supported_refusal(field: str, value: str) -> Any:
     """The refusal (`services.reap_agentic_purchase.PurchaseRefused`), with its data for the wire on `market_refusal`:
     the request field that named the market, its value (a code that already passed its format check), and the
-    markets on (with their currencies when the market came from the currency). Decided from the request and this
+    markets served (`served_markets`; with the currencies on when the market came from the currency). Decided from the request and this
     module's setting alone, never from a store or a seller. The refusal's message carries no request value.
 
     THE ONE BUILDER, for every route that answers it (the product-link prepare and create, routes/
@@ -136,7 +148,7 @@ def market_not_supported_refusal(field: str, value: str) -> Any:
     import services.reap_agentic_purchase as reap_svc
 
     refused = reap_svc.PurchaseRefused(MARKET_NOT_SUPPORTED, "the A2A rail's markets do not include this one")
-    data = {"field": field, "value": value, "supported_markets": sorted(enabled_markets())}
+    data = {"field": field, "value": value, "supported_markets": sorted(served_markets())}
     if field == "expected_currency":
         data["supported_currencies"] = sorted(enabled_currencies())
     refused.market_refusal = data

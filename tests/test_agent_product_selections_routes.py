@@ -237,9 +237,10 @@ async def test_the_refusal_lists_the_markets_on_and_reaches_the_wire_in_the_apps
     data = {"error": "market_not_supported", "field": "market_country", "value": "GB", "supported_markets": ["US"]}
     assert response.json()["detail"] == response.json()["error"]["details"] == data
     record_wire("selection_400_market_not_supported", response)
+    # On: US, JP, CA. Served (a2a_markets.served_markets): the US and CA; JP's yen is not measured.
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP,CA")
     listed = await create(body={**BODY, "market_country": "GB"})
-    assert listed.json()["supported_markets"] == ["CA", "JP", "US"]
+    assert listed.json()["supported_markets"] == ["CA", "US"]
 
 
 async def test_a_served_market_other_than_the_us_is_still_invalid_request(gates, isolated_db, monkeypatch):
