@@ -2940,6 +2940,22 @@ async def test_on_the_checkout_path_the_token_is_minted_with_a_davv(monkeypatch)
     assert rail.payload("payment.method-list#select-method")["dynamic_data_type"] == "DAVV"
 
 
+async def test_on_the_checkout_path_a_cad_token_and_its_pickers_select_carry_davv_and_cad(monkeypatch):
+    # The two fields go together: DAVV for the card form, the currency for the amount (measured 2026-12-15 for CAD).
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    pid = await _locked({**ADDRESS, "city": "Placeholder City", "region": "ON", "postalCode": "A1A 1A1",
+                         "phone": "+14165550100", "country": "CA"})
+    await database.execute("UPDATE a2a_rail_purchases SET currency = 'CAD' WHERE id = :i", {"i": pid})
+    picker = _task(_card("payment.method-list", {"methods": [VISA]}, ("select-method",), kind="list"))
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", picker).on(
+        "payment.method-list#select-method", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    setup = rail.payload("payment.token-setup#submit")
+    assert (setup["dynamic_data_type"], setup["currency"]) == ("DAVV", "CAD")
+    assert rail.payload("payment.method-list#select-method") == {
+        "id": "pm_visa", "payment_brand": "visa", "dynamic_data_type": "DAVV", "currency": "CAD"}
+
+
 async def test_off_the_checkout_path_the_mint_is_exactly_as_before(monkeypatch):
     monkeypatch.setenv(a2a_rail.A2A_RAIL_CHECKOUT_STEP_ENABLED_ENV, "0")
     pid = await _locked()
@@ -4972,6 +4988,13 @@ def jp_on(monkeypatch):
         monkeypatch.setenv(name, value)
 
 
+@pytest.fixture
+def jpy_field_measured(monkeypatch):
+    """As if the rail's `currency` field had been measured for JPY (a2a_rail.TOKEN_CURRENCY_FIELD): it is not yet,
+    so without this a yen purchase is refused before minting (`token_currency_unmeasured`)."""
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
+
+
 @pytest.mark.parametrize("text,currency,minor", [
     ("CA$25.00", "CAD", 2500), ("C$ 25.00", "CAD", 2500), ("CAD 25.00", "CAD", 2500), ("25.00 CAD", "CAD", 2500),
     ("$25.00", "CAD", None), ("A$12.30", "AUD", 1230), ("AU$1,234.56", "AUD", 123456), ("A$12.30", "CAD", None),
@@ -5036,6 +5059,15 @@ def test_a_ceiling_in_a_currency_whose_market_is_not_on_is_refused(monkeypatch, 
     assert (raised.value.code, raised.value.refused) == (worker.CHECKOUT_CURRENCY_UNSUPPORTED, True)
 
 
+@pytest.mark.usefixtures("jp_on")
+async def test_with_jp_on_but_its_currency_field_unmeasured_a_yen_purchase_locks_and_mints_nothing():
+    pid = await _jp_unlocked()
+    rail = _lock_rail()
+    assert await _step(rail, pid) == "failed"
+    assert "payment.token-setup#submit" not in rail.actions()
+    assert (await _row(pid))["last_error_code"] == "token_currency_unmeasured"
+
+
 async def _jp_unlocked():
     pid = (await ledger.create_purchase(
         agent_id="agent_w", agent_user_ref_hash="h" * 64, merchant_domain="merchant.example",
@@ -5045,7 +5077,7 @@ async def _jp_unlocked():
     return pid
 
 
-@pytest.mark.usefixtures("jp_on")
+@pytest.mark.usefixtures("jp_on", "jpy_field_measured")
 async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_yen_total():
     pid = await _jp_unlocked()
     rail = _lock_rail()
@@ -5053,6 +5085,7 @@ async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_ye
     expected = 4650 + 465 + 1500
     row = await _row(pid)
     assert (row["quoted_total_minor"], rail.payload("payment.token-setup#submit")["amount_cents"]) == (expected, expected)
+    assert rail.payload("payment.token-setup#submit")["currency"] == "JPY"
     await _ago("state_entered_at", worker.APPROVAL_SCHEDULE[0] + 1, pid)
     rail = _approved(Rail())
     assert await _step(rail, pid) == "placing"
@@ -5066,7 +5099,7 @@ async def test_a_yen_purchase_locks_and_mints_in_whole_yen_and_completes_on_a_ye
 
 @pytest.mark.parametrize("total,code", [("¥6,615", "checkout_total_unverified"), ("$66.15", "checkout_total_unverified"),
                                         ("JPY 6,616", "checkout_total_over_approved")])
-@pytest.mark.usefixtures("jp_on")
+@pytest.mark.usefixtures("jp_on", "jpy_field_measured")
 async def test_a_yen_total_that_does_not_read_as_yen_or_is_over_the_ceiling_is_held(total, code):
     pid = await _jp_unlocked()
     assert await _step(_lock_rail(), pid) == "approval_page_issued"
