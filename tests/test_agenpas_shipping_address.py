@@ -157,6 +157,16 @@ class Stubs:
         self.catalog_currency = []  # the `market_currency` the A2A route priced the cart link in
 
 
+@pytest.fixture
+def fields_measured(monkeypatch):
+    """As if the rail's token `currency` field had been measured for the yen, won and Hong Kong dollar
+    (a2a_rail.TOKEN_CURRENCY_FIELD; only CAD is). These tests are about the door's markets and addresses, and the
+    router drops an unmeasured currency before the door (`currency_unmeasured`)."""
+    from services.payment_orchestration import a2a_rail
+
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY", "KRW", "HKD"})
+
+
 @pytest.fixture(autouse=True)
 def stubs(monkeypatch):
     s = Stubs()
@@ -865,6 +875,7 @@ def test_only_the_country_refusal_carries_markets():
     assert json.loads(reap_routes._refused(plain).body) == {"error": "shipping_country_unsupported"}
 
 
+@pytest.mark.usefixtures("fields_measured")
 async def test_with_its_market_on_the_door_opens_a_yen_purchase_with_a_japanese_address(monkeypatch, stubs):
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US,JP")
     monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:JP")
@@ -947,6 +958,7 @@ def _kr_on(monkeypatch):
     monkeypatch.setitem(FACTS, "market_country", "KR")
 
 
+@pytest.mark.usefixtures("fields_measured")
 async def test_a_won_purchase_is_priced_in_won_though_the_reap_lane_does_not_sell_in_korea(monkeypatch, stubs):
     _kr_on(monkeypatch)
     assert "KR" not in reap_routes._MARKET_CURRENCY  # the Reap lane's markets, and the directory's, are unchanged
@@ -957,6 +969,7 @@ async def test_a_won_purchase_is_priced_in_won_though_the_reap_lane_does_not_sel
     assert stubs.catalog_currency == ["KRW"]
 
 
+@pytest.mark.usefixtures("fields_measured")
 async def test_with_no_address_a_won_purchase_takes_korea_as_its_market(monkeypatch, stubs):
     _kr_on(monkeypatch)
     pid = await _create(email=None, expected_currency="KRW")
@@ -978,6 +991,7 @@ HK_ADDRESS = {"firstName": "Pat", "lastName": "Example", "phone": "+85221234567"
               "city": "Kowloon", "country": "HK"}
 
 
+@pytest.mark.usefixtures("fields_measured")
 async def test_a_hong_kong_purchase_is_taken_with_no_postcode_and_none_is_stored(monkeypatch, stubs):
     monkeypatch.setenv("A2A_RAIL_MARKETS", "US,HK")
     monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, f"{SHOP}:HK")

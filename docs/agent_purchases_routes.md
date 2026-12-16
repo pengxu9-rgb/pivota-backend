@@ -871,7 +871,9 @@ door, the address write, the router, the worker's token and ceiling steps and th
 1. One token: the cap the provider echoes equals the `amount_cents` we sent, read in that currency's minor
    units (the yen and won cases decide between ×1 and ×100). Outside USD the worker names the currency on
    `token-setup` and on the picker's select (`"currency": "CAD"`), and only for a currency in
-   `a2a_rail.TOKEN_CURRENCY_FIELD`; another one is refused before anything is sent (`token_currency_unmeasured`).
+   `a2a_rail.TOKEN_CURRENCY_FIELD`. Another one never takes the rail: the router drops it before the purchase is
+   opened (`currency_unmeasured`; with no choice the request goes to Reap), and the worker still refuses it before
+   anything is sent (`token_currency_unmeasured`) for a purchase opened before its currency left the set.
    Measured for CAD on the sandbox (2026-12-15): with the field, the approval page showed the amount in CAD, read as
    cents; without it, not in CAD. USD sends no field, as before. Through the card picker (a token-setup that names
    no card, then the picker's select): the select ignores currency (12.37 USD when only the select named CAD); the

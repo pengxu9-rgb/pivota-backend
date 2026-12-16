@@ -35,7 +35,7 @@ import asyncio
 import logging
 import os
 import re
-from typing import Any, Dict, Literal, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
@@ -56,6 +56,7 @@ import services.reap_agentic_purchase as reap_svc
 from db.buyer_vault import resolve_agent_user_ref_hash
 from db.database import IS_POSTGRES, database
 from routes.agent_auth import AgentContext, get_agent_context, has_no_merchant_scope
+from routes.mcp_purchase_identity import OAuthBuyer, hosted_terms, purchase_buyer
 from routes.agent_user_auth import AgentUserContext, get_agent_user_context
 from services import a2a_door_live_proof as door_live_proof
 from services import offer_trace
@@ -166,7 +167,7 @@ async def _unified_for(parent: Mapping[str, Any], agent_id: str, owner: str, con
 async def get_purchase(
     purchase_id: str,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     if not purchases.is_enabled():
         return _dark()
@@ -471,7 +472,11 @@ def _link_prepare_enabled(agent_id: str) -> bool:
 
 
 def _link_market_enabled(market: str, currency: Optional[str]) -> bool:
-    return market == "US" and currency == "USD" and a2a_markets.market_enabled(market)
+    """The product-link lane takes the markets the A2A rail takes (`A2A_RAIL_MARKETS`), each in its own registry
+    currency only: CA in CAD once CA is switched on, never CA in USD. With the setting unset, the US in USD only,
+    as before. The router still applies every per-market check of a plain create (fence, currency, caps)."""
+    expected = a2a_markets.currency_for(market)
+    return expected is not None and currency == expected and a2a_markets.market_enabled(market)
 
 
 def _require_link_selector(req: Any) -> None:
@@ -523,7 +528,7 @@ _GATEWAY_PREPARE_ROUTE = "purchases.prepare"
 async def prepare_purchase_link(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     """Preview a selection for the caller's product link.
 
@@ -541,73 +546,7 @@ async def prepare_purchase_link(
             raise reap_svc.PurchaseRefused("invalid_request") from None
         if not req.product_url or not re.fullmatch(r"[A-Za-z]{2}", req.market_country):
             raise reap_svc.PurchaseRefused("invalid_request")
-        merchant_host = req.merchant_domain.lower()
-        merchant_domain = reap_routes._merchant_domain_key(merchant_host)
-        _, _, normalized = reap_routes._product_selector(req, merchant_host)
-        _require_link_selector(req)
-        market = req.market_country.upper()
-        currency = a2a_markets.currency_for(market)
-        if not _link_market_enabled(market, currency):
-            return _dark()
-        if woo_cart.is_woo_merchant(merchant_domain):
-            # Shopify-only preview: a WooCommerce seller is never looked up as a Shopify listing.
-            return _dark()
-
-        link_rail = _link_rail()
-        # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
-        # (the run-condition reader requires it), before resolving any catalog identity.
-        route_facts = dict(
-            agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
-            item_source=req.item_source, currency=currency, has_offer_code=False,
-            worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=link_rail),
-        )
-        choice = rail_router.choose_rail(
-            **route_facts, preferred=link_rail,
-            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=link_rail),
-        )
-        if choice.rail != link_rail:
-            return _dark()
-
-        # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
-        live = await _unseen_link(req, context, merchant_host, merchant_domain, market) if link_rail == "a2a" else None
-        if live is not None:
-            if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
-                raise reap_svc.PurchaseRefused("amount_over_limit")
-            return JSONResponse(content={"execution_rail": choice.rail, "selection": {
-                "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
-                "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
-                "quantity": live.quantity, "unit_price_minor": live.unit_minor, "currency": currency,
-                "product_name": live.product_name, "variant_title": live.variant_title,
-            }}, headers={"Cache-Control": "no-store"})
-
-        async with database.transaction():
-            if IS_POSTGRES:
-                await database.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            await _eligible_link_store(merchant_host, merchant_domain, market)
-            product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, normalized, market)
-            await reap_routes._refuse_if_seller_excluded(
-                merchant_domain=merchant_domain, market_country=market, product_key=product_key,
-            )
-            facts, resolved_id, variant_key = await reap_routes._checked_cart_selection(
-                context=context, merchant_host=merchant_host, market=market, product_key=product_key,
-                variant_id=req.variant_id, market_currency=currency,
-            )
-            if not rail_router.amount_ok(facts["our_price_minor"] * req.quantity, currency):
-                raise reap_svc.PurchaseRefused("amount_over_limit")
-            if not _link_prepare_enabled(agent_id):
-                return _dark()
-            selection = {
-                "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
-                "product_key": product_key, "variant_id": resolved_id, "variant_key": variant_key,
-                "quantity": req.quantity, "unit_price_minor": facts["our_price_minor"], "currency": currency,
-                "product_name": facts.get("product_name"), "variant_title": facts.get("variant_title"),
-            }
-        # Server-side routing hint for the adapter. Carry that explicit preference on
-        # create so a disabled pilot cannot silently fall back to a different provider.
-        return JSONResponse(
-            content={"selection": selection, "execution_rail": choice.rail},
-            headers={"Cache-Control": "no-store"},
-        )
+        return await _prepare_link_selection(context, req, hosted=isinstance(agent_user, OAuthBuyer))
     except reap_svc.PurchaseRefused as exc:
         if exc.reason == "not_available_on_this_rail":
             return _dark()
@@ -616,6 +555,87 @@ async def prepare_purchase_link(
         logger.warning("agent_purchases: link preparation failed error_type=%s", type(exc).__name__)
         return JSONResponse(status_code=503, content={"error": "selection_unavailable"})
 
+
+
+async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bool = False) -> JSONResponse:
+    """The preview, from the parsed body on: the store gates, the rail choice, the live or indexed selection. Moved out
+    of `prepare_purchase_link` unchanged so a product selection's quote (routes/agent_product_selections.py) prices
+    the buyer's pick through exactly these checks. 200 with `selection`, or the dark 404; refusals raise."""
+    agent_id = str(context.agent_id)
+    merchant_host = req.merchant_domain.lower()
+    merchant_domain = reap_routes._merchant_domain_key(merchant_host)
+    _, _, normalized = reap_routes._product_selector(req, merchant_host)
+    _require_link_selector(req)
+    market = req.market_country.upper()
+    currency = a2a_markets.currency_for(market)
+    if not _link_market_enabled(market, currency):
+        return _dark()
+    if woo_cart.is_woo_merchant(merchant_domain):
+        # Shopify-only preview: a WooCommerce seller is never looked up as a Shopify listing.
+        return _dark()
+
+    link_rail = _link_rail()
+    consent = {}
+    if hosted:
+        # An OAuth (ChatGPT) buyer: the preview names the hosted terms the buyer accepts later on AgenPas.
+        version = hosted_terms()
+        if not version or link_rail != "a2a":
+            return _dark()
+        consent = {"consent_version": version, "consent_required": True, "consent_mode": "hosted"}
+    # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
+    # (the run-condition reader requires it), before resolving any catalog identity.
+    route_facts = dict(
+        agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
+        item_source=req.item_source, currency=currency, has_offer_code=False,
+        worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=link_rail),
+    )
+    choice = rail_router.choose_rail(
+        **route_facts, preferred=link_rail,
+        agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=link_rail),
+    )
+    if choice.rail != link_rail:
+        return _dark()
+
+    # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
+    live = await _unseen_link(req, context, merchant_host, merchant_domain, market) if link_rail == "a2a" else None
+    if live is not None:
+        if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
+            raise reap_svc.PurchaseRefused("amount_over_limit")
+        return JSONResponse(content={**consent, "execution_rail": choice.rail, "selection": {
+            "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
+            "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
+            "quantity": live.quantity, "unit_price_minor": live.unit_minor, "currency": currency,
+            "product_name": live.product_name, "variant_title": live.variant_title,
+        }}, headers={"Cache-Control": "no-store"})
+
+    async with database.transaction():
+        if IS_POSTGRES:
+            await database.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        await _eligible_link_store(merchant_host, merchant_domain, market)
+        product_key = await reap_routes._resolve_link_for_agent(context, merchant_host, normalized, market)
+        await reap_routes._refuse_if_seller_excluded(
+            merchant_domain=merchant_domain, market_country=market, product_key=product_key,
+        )
+        facts, resolved_id, variant_key = await reap_routes._checked_cart_selection(
+            context=context, merchant_host=merchant_host, market=market, product_key=product_key,
+            variant_id=req.variant_id, market_currency=currency,
+        )
+        if not rail_router.amount_ok(facts["our_price_minor"] * req.quantity, currency):
+            raise reap_svc.PurchaseRefused("amount_over_limit")
+        if not _link_prepare_enabled(agent_id):
+            return _dark()
+        selection = {
+            "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
+            "product_key": product_key, "variant_id": resolved_id, "variant_key": variant_key,
+            "quantity": req.quantity, "unit_price_minor": facts["our_price_minor"], "currency": currency,
+            "product_name": facts.get("product_name"), "variant_title": facts.get("variant_title"),
+        }
+    # Server-side routing hint for the adapter. Carry that explicit preference on
+    # create so a disabled pilot cannot silently fall back to a different provider.
+    return JSONResponse(
+        content={**consent, "selection": selection, "execution_rail": choice.rail},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 #: Purchases are opened through the gateway (utils/purchase_gateway_channel.py, dial AGENT_PURCHASE_GATEWAY_ONLY).
@@ -628,7 +648,7 @@ _GATEWAY_ROUTE = "purchases.create"
 async def create_purchase(
     request: Request,
     context: AgentContext = Depends(get_agent_context),
-    agent_user: Optional[AgentUserContext] = Depends(get_agent_user_context),
+    agent_user: Optional[AgentUserContext] = Depends(purchase_buyer),
 ):
     """Open a purchase on the rail the router picks. MAKES NO RAIL CALL.
 
@@ -663,6 +683,11 @@ async def create_purchase(
         preference = payload.get("payment_preference")
         link_policy = isinstance(preference, dict) and preference.get("source") == "link_policy"
         preferred = req.payment_preference.rail if req.payment_preference else None
+        hosted = isinstance(agent_user, OAuthBuyer)
+        if hosted and not (link_policy and preferred == "a2a" and req.product_url
+                           and req.item_source == "cart_link" and not req.magento_checkout
+                           and req.buyer.shipping_address and req.buyer.email):
+            return _dark()
         capture = shipping_capture.capture_enabled()
         capture_replay_only = not capture and (req.buyer.email is None or req.buyer.shipping_address is None)
         if capture_replay_only:
@@ -672,180 +697,17 @@ async def create_purchase(
                 raise reap_svc.PurchaseRefused("invalid_request", "the request body did not validate")
             door_dark = True
 
-        # THE REAP ROUTE'S NORMALISATION, IN ITS ORDER, so the fingerprint below is byte-for-byte the
-        # one the Reap route computes for the same body: one key is one attempt on either rail.
-        consent_version = reap_routes._consent_version(req.buyer.consent_version)
-        offer_code = reap_routes._offer_code(req.offer_code)
-        merchant_host = reap_routes._identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
-        merchant_domain = reap_routes._merchant_domain_key(merchant_host)
-        product_key, hashed_product, product_url = reap_routes._product_selector(req, merchant_host)
-        if capture_replay_only:
-            _require_link_selector(req)
-        variant_key, hashed_variant = reap_routes._variant_selector(req)
-        # The market is the address's country. NEVER A DEFAULT: with no address (capture on) it is the one
-        # market of the purchase's own currency, and with no such market the purchase is refused by name. A
-        # request the router hands to Reap is refused there by Reap's own model, which needs the address.
-        if req.buyer.shipping_address is not None:
-            market_country = purchasability.normalize_market(req.buyer.shipping_address.country)
-            if market_country is None:
-                raise reap_svc.PurchaseRefused("invalid_address", "country must be two letters")
-        else:
-            market_country = shipping_capture.market_for_currency(req.expected_currency, _purchase_market_currency())
-            if market_country is None:
-                raise reap_svc.PurchaseRefused(
-                    shipping_capture.SHIPPING_MARKET_UNKNOWN, "no shipping address and no currency naming one market")
-        agent_id = str(context.agent_id)
-        owner = await resolve_agent_user_ref_hash(agent_id, agent_user_ref)
-        if not owner:
-            raise reap_svc.PurchaseRefused("agent_user_required")
-        idempotency_key = reap_routes._identifier(req.idempotency_key, "idempotency_key", max_chars=128)
-        shipping_address = (
-            reap_routes._buyer_address_for_client(req.buyer) if req.buyer.shipping_address is not None else {})
-        buyer_email = str(req.buyer.email or "").strip()
-        return_url = str(req.return_url or "").strip() or reap_routes._default_return_url()
-        request_hash = reap_routes._request_hash(
-            merchant_domain=merchant_domain, product_key=hashed_product, variant_key=hashed_variant,
-            quantity=int(req.quantity), email=buyer_email, shipping_address=shipping_address,
-            return_url=return_url, item_source=req.item_source, offer_code=offer_code,
-            expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
-            magento_checkout=req.magento_checkout.model_dump(mode="json") if req.magento_checkout else None,
-        )
+        async def owner_of(agent_id: str) -> str:
+            owner = await resolve_agent_user_ref_hash(agent_id, agent_user_ref)
+            if not owner:
+                raise reap_svc.PurchaseRefused("agent_user_required")
+            return owner
 
-        # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
-        replayed = await reap_routes._replayed_purchase_id(
-            agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key, request_hash=request_hash)
-        # GATEWAY-ONLY, settled HERE, after the key lookup and before every dial: a request without the gateway's
-        # identity (enforce) gets the purchase its own key opened, answered as any replay is (a Reap replay records
-        # the consent again), and opens nothing (utils/purchase_gateway_channel.py).
-        gateway_channel.settle_deferred(request, route=_GATEWAY_ROUTE, callers_purchase=bool(replayed))
-        if door_dark:
-            if capture_replay_only and not (replayed and replayed.startswith("ap_")):
-                return _dark()
-            return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
-        if replayed and replayed.startswith("rp_"):
-            # The original is a Reap purchase: the Reap route replays it (and records the consent).
-            return await reap_routes.start_reap_purchase(request, context, agent_user)
-        if replayed and replayed.startswith("ap_"):
-            return await _a2a_accepted(replayed, agent_id, owner)
-        if replayed and replayed.startswith("sp_"):
-            return await _shop_pay_accepted(replayed, agent_id, owner)
-        if replayed:
-            # A key naming a purchase on no rail this door opens is never answered as another rail's purchase.
-            logger.warning("agent_purchases: replay names a rail this door does not open agent=%s", agent_id)
-            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-
-        if req.expected_unit_price_minor is None:
-            # A new attempt binds the money the buyer was shown (the Reap route's rule). Refused BEFORE
-            # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
-            raise reap_svc.PurchaseRefused(
-                "invalid_request", "expected_unit_price_minor and expected_currency are required")
-        # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
-        # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
-        reap_routes._require_keyed_fingerprint(request_hash)
-        # Only new attempts reach here. Never require a fresh preview or a live pilot to
-        # recover an existing purchase. This policy adds restrictions to normal admission.
-        if link_policy and woo_cart.is_woo_merchant(merchant_domain):
-            # The tagged link lane is Shopify-only. A new tagged attempt at a WooCommerce seller ends here,
-            # after the owner's exact replay above and before any Shopify read (env only, nothing read).
-            return _dark()
-        if link_policy and (
-            preferred != _link_rail() or req.item_source != "cart_link" or not product_url
-            or not _link_prepare_enabled(agent_id)
-            or not _link_market_enabled(market_country, req.expected_currency)
-        ):
-            return _dark()
-        if link_policy:
-            _require_link_selector(req)
-        magento_refusals = None
-        if req.magento_checkout:
-            if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
-                raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-            try:
-                magento_refusals = await magento_acceptance.checkout_refusals(
-                    req.magento_checkout, host=merchant_host, market=market_country,
-                    currency=req.expected_currency, can_access=context.can_access_merchant,
-                )
-            except Exception as exc:
-                logger.warning("Magento partner evidence unavailable error_type=%s", type(exc).__name__)
-                raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
-        route_facts = dict(
-            agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
-            item_source=req.item_source, currency=str(req.expected_currency or ""),
-            worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
-            has_offer_code=offer_code is not None,
+        return await _create_attempt(
+            request=request, context=context, req=req, link_policy=link_policy, preferred=preferred, capture=capture,
+            capture_replay_only=capture_replay_only, door_dark=door_dark, owner_of=owner_of, hosted=hosted,
+            reap_handoff=lambda: reap_routes.start_reap_purchase(request, context, agent_user),
         )
-        choice = rail_router.choose_rail(
-            **route_facts, preferred=preferred, magento_refusals=magento_refusals,
-            agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
-            shop_pay_worker_alive=await _shop_pay_worker_alive(agent_id=agent_id, preferred=preferred),
-        )
-        if link_policy:
-            if choice.rail != _link_rail():
-                return _dark()
-            # Policy pinned this rail, not the buyer. Preserve that distinction in the ledger.
-            choice = rail_router.RailChoice(
-                rail=choice.rail, basis="orchestrator_selected_rail",
-                dropped={("a2a" if choice.rail == "reap" else "reap"): "link_policy"},
-            )
-        if choice.rail == "reap":
-            # The Reap route writes this purchase's parent row. The decision travels to it on the
-            # request's server-side state (nothing a caller sends reaches `request.state`), so the
-            # parent says the router chose Reap and why the other rail was dropped. Set ONLY here, for
-            # a request the router decided just now (the two other hand-overs in this function, a
-            # replay and a lost key race, carry none). The Reap route stores it only on a purchase
-            # THIS request opens: if the request then loses its key to an earlier one inside that
-            # route, it answers with that purchase and gives it at most a neutral `backfill` parent,
-            # never this decision. Best-effort, like the parent row itself
-            # (`reap_routes._record_purchase_parent`).
-            request.state.purchase_routing = rail_router.decision_record(choice, market_country=market_country)
-            return await reap_routes.start_reap_purchase(request, context, agent_user)
-        if choice.rail is None:
-            # WARNING, not INFO: prod drops module-logger INFO, and an operator needs to see why.
-            logger.warning("agent_purchases: explicit rail refused agent=%s reason=%s", agent_id, choice.refusal)
-            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-        if choice.rail == "shop_pay":
-            # ADR-036: taken only on an explicit choice, every router filter passing (its worker's heartbeat included).
-            try:
-                return await _open_shop_pay_purchase(
-                    req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host,
-                    merchant_domain=merchant_domain, product_key=product_key, product_url=product_url,
-                    variant_key=variant_key, market_country=market_country, consent_version=consent_version,
-                    idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, request=request,
-                )
-            except _LostKeyRace:
-                # A concurrent request with this key opened a Reap purchase first: Reap replays it.
-                return await reap_routes.start_reap_purchase(request, context, agent_user)
-        if choice.rail != "a2a":
-            # EXPLICIT, NOT A FALL-THROUGH: only the A2A rail is opened below; any other rail is refused by name.
-            logger.warning("agent_purchases: rail %s is not opened by this door agent=%s", choice.rail, agent_id)
-            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
-        if not a2a_markets.market_enabled(market_country):
-            # THE A2A RAIL'S MARKETS ARE SWITCHED ON ONE BY ONE, in code (not only by the router's merchant list):
-            # a market not on (`A2A_RAIL_MARKETS`, the US only by default), from the address or the currency, is
-            # refused by name on this rail.
-            # The refusal names the markets that ARE on (our own codes, never a request value), so the agent can tell
-            # the buyer where this route ships instead of guessing.
-            refused = reap_svc.PurchaseRefused(
-                shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED, "the A2A rail does not ship to this market")
-            refused.markets = tuple(sorted(a2a_markets.enabled_markets()))
-            raise refused
-        # A store's live read counts only from the gateway itself (services/a2a_door_live_proof.py `from_gateway`):
-        # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
-        door_read_from_gateway = (
-            req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
-            and await door_live_proof.from_gateway(request.headers, state=request.state))
-        try:
-            return await _open_a2a_purchase(
-                link_policy=link_policy,
-                req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
-                product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
-                consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
-                idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
-                door_read_from_gateway=door_read_from_gateway, request=request,
-            )
-        except _LostKeyRace:
-            # A concurrent request with this key opened a Reap purchase first: Reap replays it.
-            return await reap_routes.start_reap_purchase(request, context, agent_user)
     except reap_routes._PurchasePersistenceUnavailable:
         return JSONResponse(status_code=503, content={"error": "checkout_outcome_unknown"})
     except reap_svc.PurchaseRefused as exc:
@@ -857,6 +719,197 @@ async def create_purchase(
             # Dark: every refusal but the caller's own conflict is the dark door's one answer.
             return _dark()
         return reap_routes._refused(exc)
+
+
+async def _create_attempt(
+    *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
+    capture: bool, capture_replay_only: bool, door_dark: bool,
+    owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],
+    hosted: bool = False,
+) -> JSONResponse:
+    """The create's attempt, from the parsed body on: the normalisation, the key lookup, every dial and gate, the rail
+    choice and the open. Moved out of `create_purchase` unchanged so a product selection's approve
+    (routes/agent_product_selections.py) opens its purchase through exactly these checks. The two things a caller
+    supplies: `owner_of(agent_id)`, the buyer's owner hash (create: from the buyer's JWT; a selection: the hash stored
+    when the partner created it), and `reap_handoff()`, the answer when the Reap route owns the attempt (create: the
+    Reap route on this request; a selection: refused). Refusals raise `PurchaseRefused`; the caller answers them."""
+    # THE REAP ROUTE'S NORMALISATION, IN ITS ORDER, so the fingerprint below is byte-for-byte the
+    # one the Reap route computes for the same body: one key is one attempt on either rail.
+    consent_version = reap_routes._consent_version(req.buyer.consent_version)
+    offer_code = reap_routes._offer_code(req.offer_code)
+    merchant_host = reap_routes._identifier(req.merchant_domain, "merchant_domain", max_chars=255).lower()
+    merchant_domain = reap_routes._merchant_domain_key(merchant_host)
+    product_key, hashed_product, product_url = reap_routes._product_selector(req, merchant_host)
+    if capture_replay_only:
+        _require_link_selector(req)
+    variant_key, hashed_variant = reap_routes._variant_selector(req)
+    # The market is the address's country. NEVER A DEFAULT: with no address (capture on) it is the one
+    # market of the purchase's own currency, and with no such market the purchase is refused by name. A
+    # request the router hands to Reap is refused there by Reap's own model, which needs the address.
+    if req.buyer.shipping_address is not None:
+        market_country = purchasability.normalize_market(req.buyer.shipping_address.country)
+        if market_country is None:
+            raise reap_svc.PurchaseRefused("invalid_address", "country must be two letters")
+    else:
+        market_country = shipping_capture.market_for_currency(req.expected_currency, _purchase_market_currency())
+        if market_country is None:
+            raise reap_svc.PurchaseRefused(
+                shipping_capture.SHIPPING_MARKET_UNKNOWN, "no shipping address and no currency naming one market")
+    agent_id = str(context.agent_id)
+    owner = await owner_of(agent_id)
+    idempotency_key = reap_routes._identifier(req.idempotency_key, "idempotency_key", max_chars=128)
+    shipping_address = (
+        reap_routes._buyer_address_for_client(req.buyer) if req.buyer.shipping_address is not None else {})
+    buyer_email = str(req.buyer.email or "").strip()
+    return_url = str(req.return_url or "").strip() or reap_routes._default_return_url()
+    request_hash = reap_routes._request_hash(
+        merchant_domain=merchant_domain, product_key=hashed_product, variant_key=hashed_variant,
+        quantity=int(req.quantity), email=buyer_email, shipping_address=shipping_address,
+        return_url=return_url, item_source=req.item_source, offer_code=offer_code,
+        expected_unit_price_minor=req.expected_unit_price_minor, expected_currency=req.expected_currency,
+        magento_checkout=req.magento_checkout.model_dump(mode="json") if req.magento_checkout else None,
+    )
+
+    # THE KEY FIRST. Raises `idempotency_conflict` when this key was used for a different body.
+    replayed = await reap_routes._replayed_purchase_id(
+        agent_id=agent_id, agent_user_ref_hash=owner, idempotency_key=idempotency_key, request_hash=request_hash)
+    # GATEWAY-ONLY, settled HERE, after the key lookup and before every dial: a request without the gateway's
+    # identity (enforce) gets the purchase its own key opened, answered as any replay is (a Reap replay records
+    # the consent again), and opens nothing (utils/purchase_gateway_channel.py).
+    gateway_channel.settle_deferred(request, route=_GATEWAY_ROUTE, callers_purchase=bool(replayed))
+    if door_dark:
+        if capture_replay_only and not (replayed and replayed.startswith("ap_")):
+            return _dark()
+        return await _replay_while_dark(replayed, item_source=req.item_source, agent_id=agent_id, owner=owner)
+    if replayed and replayed.startswith("rp_"):
+        # The original is a Reap purchase: the Reap route replays it (and records the consent).
+        return await reap_handoff()
+    if replayed and replayed.startswith("ap_"):
+        return await _a2a_accepted(replayed, agent_id, owner)
+    if replayed and replayed.startswith("sp_"):
+        return await _shop_pay_accepted(replayed, agent_id, owner)
+    if replayed:
+        # A key naming a purchase on no rail this door opens is never answered as another rail's purchase.
+        logger.warning("agent_purchases: replay names a rail this door does not open agent=%s", agent_id)
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+
+    if hosted:
+        # Check only new attempts. Rotating the offered terms must never strand a replay.
+        if consent_version != hosted_terms() or req.buyer.consent_version != consent_version:
+            raise reap_svc.PurchaseRefused("consent_required")
+        request.state.hosted_terms = consent_version
+    if req.expected_unit_price_minor is None:
+        # A new attempt binds the money the buyer was shown (the Reap route's rule). Refused BEFORE
+        # the router, so its answer cannot be told apart by whether the merchant is on a rail's list.
+        raise reap_svc.PurchaseRefused(
+            "invalid_request", "expected_unit_price_minor and expected_currency are required")
+    # A NEW attempt writes a key row, which holds only a keyed fingerprint: with no key configured,
+    # 503 `request_fingerprint_unavailable` here, before the router and any write on either rail.
+    reap_routes._require_keyed_fingerprint(request_hash)
+    # Only new attempts reach here. Never require a fresh preview or a live pilot to
+    # recover an existing purchase. This policy adds restrictions to normal admission.
+    if link_policy and woo_cart.is_woo_merchant(merchant_domain):
+        # The tagged link lane is Shopify-only. A new tagged attempt at a WooCommerce seller ends here,
+        # after the owner's exact replay above and before any Shopify read (env only, nothing read).
+        return _dark()
+    if link_policy and (
+        preferred != _link_rail() or req.item_source != "cart_link" or not product_url
+        or not _link_prepare_enabled(agent_id)
+        or not _link_market_enabled(market_country, req.expected_currency)
+    ):
+        return _dark()
+    if link_policy:
+        _require_link_selector(req)
+    magento_refusals = None
+    if req.magento_checkout:
+        if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+        try:
+            magento_refusals = await magento_acceptance.checkout_refusals(
+                req.magento_checkout, host=merchant_host, market=market_country,
+                currency=req.expected_currency, can_access=context.can_access_merchant,
+            )
+        except Exception as exc:
+            logger.warning("Magento partner evidence unavailable error_type=%s", type(exc).__name__)
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
+    route_facts = dict(
+        agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
+        item_source=req.item_source, currency=str(req.expected_currency or ""),
+        worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
+        has_offer_code=offer_code is not None,
+    )
+    choice = rail_router.choose_rail(
+        **route_facts, preferred=preferred, magento_refusals=magento_refusals,
+        agent_may_run=await _a2a_agent_may_run(route_facts, merchant_host=merchant_host, preferred=preferred),
+        shop_pay_worker_alive=await _shop_pay_worker_alive(agent_id=agent_id, preferred=preferred),
+    )
+    if link_policy:
+        if choice.rail != _link_rail():
+            return _dark()
+        # Policy pinned this rail, not the buyer. Preserve that distinction in the ledger.
+        choice = rail_router.RailChoice(
+            rail=choice.rail, basis="orchestrator_selected_rail",
+            dropped={("a2a" if choice.rail == "reap" else "reap"): "link_policy"},
+        )
+    if choice.rail == "reap":
+        # The Reap route writes this purchase's parent row. The decision travels to it on the
+        # request's server-side state (nothing a caller sends reaches `request.state`), so the
+        # parent says the router chose Reap and why the other rail was dropped. Set ONLY here, for
+        # a request the router decided just now (the two other hand-overs in this function, a
+        # replay and a lost key race, carry none). The Reap route stores it only on a purchase
+        # THIS request opens: if the request then loses its key to an earlier one inside that
+        # route, it answers with that purchase and gives it at most a neutral `backfill` parent,
+        # never this decision. Best-effort, like the parent row itself
+        # (`reap_routes._record_purchase_parent`).
+        request.state.purchase_routing = rail_router.decision_record(choice, market_country=market_country)
+        return await reap_handoff()
+    if choice.rail is None:
+        # WARNING, not INFO: prod drops module-logger INFO, and an operator needs to see why.
+        logger.warning("agent_purchases: explicit rail refused agent=%s reason=%s", agent_id, choice.refusal)
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+    if choice.rail == "shop_pay":
+        # ADR-036: taken only on an explicit choice, every router filter passing (its worker's heartbeat included).
+        try:
+            return await _open_shop_pay_purchase(
+                req=req, agent_id=agent_id, owner=owner, merchant_host=merchant_host,
+                merchant_domain=merchant_domain, product_key=product_key, product_url=product_url,
+                variant_key=variant_key, market_country=market_country, consent_version=consent_version,
+                idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, request=request,
+            )
+        except _LostKeyRace:
+            # A concurrent request with this key opened a Reap purchase first: Reap replays it.
+            return await reap_handoff()
+    if choice.rail != "a2a":
+        # EXPLICIT, NOT A FALL-THROUGH: only the A2A rail is opened below; any other rail is refused by name.
+        logger.warning("agent_purchases: rail %s is not opened by this door agent=%s", choice.rail, agent_id)
+        raise reap_svc.PurchaseRefused("not_available_on_this_rail")
+    if not a2a_markets.market_enabled(market_country):
+        # THE A2A RAIL'S MARKETS ARE SWITCHED ON ONE BY ONE, in code (not only by the router's merchant list):
+        # a market not on (`A2A_RAIL_MARKETS`, the US only by default), from the address or the currency, is
+        # refused by name on this rail.
+        # The refusal names the markets that ARE on (our own codes, never a request value), so the agent can tell
+        # the buyer where this route ships instead of guessing.
+        refused = reap_svc.PurchaseRefused(
+            shipping_capture.SHIPPING_COUNTRY_UNSUPPORTED, "the A2A rail does not ship to this market")
+        refused.markets = tuple(sorted(a2a_markets.enabled_markets()))
+        raise refused
+    # A store's live read counts only from the gateway itself (services/a2a_door_live_proof.py `from_gateway`):
+    # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
+    door_read_from_gateway = (
+        req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
+        and await door_live_proof.from_gateway(request.headers, state=request.state))
+    try:
+        return await _open_a2a_purchase(
+            link_policy=link_policy,
+            req=req, context=context, owner=owner, merchant_host=merchant_host, merchant_domain=merchant_domain,
+            product_key=product_key, product_url=product_url, variant_key=variant_key, market_country=market_country,
+            consent_version=consent_version, buyer_email=buyer_email, shipping_address=shipping_address,
+            idempotency_key=idempotency_key, request_hash=request_hash, choice=choice, capture=capture,
+            door_read_from_gateway=door_read_from_gateway, request=request,
+        )
+    except _LostKeyRace:
+        # A concurrent request with this key opened a Reap purchase first: Reap replays it.
+        return await reap_handoff()
 
 
 _SHOP_PAY_CLICK_SURFACE = "shop_pay_cart_link"
@@ -1156,8 +1209,14 @@ async def _commit_a2a_selection(
                 agent_id=agent_id, agent_user_ref_hash=owner, merchant_domain=merchant_host, checkout_url=cart_url,
                 currency=currency, our_price_minor=unit_minor, quantity=int(req.quantity), product_key=product_key,
                 product_name=facts.get("product_name"), variant_title=facts.get("variant_title"),
-                consent_version=consent_version, buyer_email=stored_email, shipping_address=stored_address,
+                consent_version=None if getattr(request.state, "hosted_terms", None) else consent_version,
+                buyer_email=stored_email, shipping_address=stored_address,
             )
+            if getattr(request.state, "hosted_terms", None):
+                # Same transaction as creation. Missing migration rolls back the entire attempt.
+                await database.execute(
+                    "UPDATE a2a_rail_purchases SET hosted_terms_version = :v WHERE id = :id",
+                    {"v": request.state.hosted_terms, "id": row["id"]})
             if live is not None:
                 await live_link.save(row["id"], live, click_id)
             winner = await reap_routes._claim_idempotency_key(

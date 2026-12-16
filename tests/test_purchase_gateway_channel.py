@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from db.database import IS_POSTGRES  # noqa: E402
 import routes.agent_commerce_purchases as unified_routes  # noqa: E402
 import routes.agent_commerce_reap as reap_routes  # noqa: E402
+import routes.agent_product_selections as selection_routes  # noqa: E402
 import services.a2a_door_live_proof as door_live  # noqa: E402
 import utils.gateway_oidc_auth as gw  # noqa: E402
 import utils.purchase_gateway_channel as channel  # noqa: E402
@@ -569,7 +570,9 @@ async def test_from_gateway_reuses_a_verified_identity_without_verifying_again(m
 
 
 def test_the_create_hands_its_request_state_to_from_gateway():
-    src = inspect.getsource(unified_routes.create_purchase)
+    # The create's attempt lives in `_create_attempt` (shared with a product selection's approve), handed this request.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(unified_routes.create_purchase)
+    src = inspect.getsource(unified_routes._create_attempt)
     assert "door_live_proof.from_gateway(request.headers, state=request.state)" in src
 
 
@@ -595,8 +598,18 @@ async def test_the_dependency_stores_the_identity_only_when_it_verified(client, 
 
 #: POST routes on the two purchase routers that are deliberately NOT behind the gate. Adding one here is a
 #: decision, not a fix: it must open nothing.
+_SEL = "/agent/internal/commerce/product-selections/{selection_id}"
+_INTERNAL_PAGE = ("the AgenPas page's server-to-server call: the internal key (X-Internal-Key, constant-time) and the "
+                  "row's own agent; the buyer is bound by the gateway's selection token, never by a caller here")
 UNGATED_POSTS = {
     "/agent/v2/commerce/reap/purchases/recover": "read-only lookup of the caller's own attempt; opens nothing",
+    f"{_SEL}/state": _INTERNAL_PAGE + "; a draft or cancel of the row, opens nothing",
+    f"{_SEL}/quote": _INTERNAL_PAGE + "; the preview's price check, writes only the row's quote, opens nothing",
+    f"{_SEL}/eligibility": _INTERNAL_PAGE + "; read-only, opens nothing",
+    # OPENS A PURCHASE, on the INTERNAL key, not the gateway identity: the partner's create (gated below) stored the
+    # agent and the buyer's owner hash, and approve opens through `_create_attempt`, every gate of the partner create
+    # but the identity, which the page's server-to-server call cannot carry.
+    f"{_SEL}/approve": _INTERNAL_PAGE + "; OPENS the A2A purchase through the partner create's own `_create_attempt`",
 }
 EXPECTED_GATED = {
     "/agent/v2/commerce/purchases": "purchases.create",
@@ -604,6 +617,7 @@ EXPECTED_GATED = {
     "/agent/v2/commerce/reap/purchases": "reap.create",
     "/agent/v2/commerce/reap/purchases/prepare": "reap.prepare",
     "/agent/v2/commerce/reap/purchases/{purchase_id}/resume": "reap.resume",
+    "/agent/v2/commerce/product-selections": "product_selections.create",
 }
 
 
@@ -617,7 +631,9 @@ def _channel_dependencies(dependant) -> list:
 
 
 def _routes():
-    for router in (unified_routes.router, reap_routes.router):
+    # The product-selection routers too: the approve opens a purchase (be#3145 review).
+    for router in (unified_routes.router, reap_routes.router, selection_routes.partner_router,
+                   selection_routes.internal_router):
         for route in router.routes:
             if isinstance(route, APIRoute):
                 yield route
@@ -654,14 +670,19 @@ def test_only_the_two_creates_defer_their_refusal():
     assert len(re.findall(r"require_gateway_channel\(", src["purchases"] + src["reap"])) == 5
     assert sorted(deferring) == ["_GATEWAY_CREATE_ROUTE", "_GATEWAY_ROUTE"]
     endpoints = {r.path: r.endpoint for r in _routes() if "POST" in r.methods}  # the mounted handlers (the suite's stubs swap module names)
-    for name, handler in (("purchases", endpoints["/agent/v2/commerce/purchases"]),
-                          ("reap", endpoints["/agent/v2/commerce/reap/purchases"])):
-        body_src = inspect.getsource(handler)
+    # The A2A create's body is `_create_attempt` (shared with the product-selection approve, Chance fix plan step 4):
+    # the mounted handler must hand over to it, and the lookup-then-settle order is pinned there.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    create_src = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    attempt_src = inspect.getsource(unified_routes._create_attempt)
+    reap_src = inspect.getsource(endpoints["/agent/v2/commerce/reap/purchases"])
+    # (name, where the lookup and its settle sit, the whole create: the handler's refusal branch settles too)
+    for name, body_src, whole in (("purchases", attempt_src, create_src + attempt_src), ("reap", reap_src, reap_src)):
         lookup = body_src.index("_replayed_purchase_id(")
         settle = body_src.index("gateway_channel.settle_deferred(")
         assert lookup < settle, f"{name}: the deferred refusal must be settled after the key lookup"
         # ... and before anything else the create decides.
-        assert body_src.count("gateway_channel.settle_deferred(") == 2, name
+        assert whole.count("gateway_channel.settle_deferred(") == 2, name
 
 
 # ── review round 1: a newly published key, the open points, warm = cache-only, off = untouched ──────────────
@@ -868,7 +889,9 @@ def test_every_purchase_write_on_these_routes_sits_behind_an_open_point():
     for write in ("await _buyer_id_for(", "await _record_cart_link_click(", "svc.start_purchase(",
                   "_record_purchase_parent("):
         assert point < reap.index(write), write
-    create = inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    # The create's body is `_create_attempt` (Chance fix plan step 4); the handler hands it the request.
+    assert "_create_attempt(\n            request=request," in inspect.getsource(endpoints["/agent/v2/commerce/purchases"])
+    create = inspect.getsource(unified_routes._create_attempt)
     assert "request=request" in create[create.index("_open_a2a_purchase("):]
 
 
@@ -1041,3 +1064,12 @@ async def test_the_a2a_open_point_refuses_both_url_selections_that_skipped_the_s
     assert stubs.clicks == [] and link_lane.saved == []
     await _nothing_written()
     assert [_field(r, "outcome") for r in _lines(caplog)][-1] == "refused_at_open_point"
+
+
+def test_the_selection_approve_is_reached_only_with_the_internal_key():
+    """The allowlisted approve (and its siblings) sit behind the internal router's own key check, at the router."""
+    from fastapi.params import Depends as _Depends  # noqa: F401
+    calls = [d.dependency for d in selection_routes.internal_router.dependencies]
+    assert selection_routes._require_internal_key in calls and selection_routes._enabled in calls
+    approve = [r for r in selection_routes.internal_router.routes if r.path.endswith("/approve")]
+    assert len(approve) == 1 and "POST" in approve[0].methods

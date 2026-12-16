@@ -7,6 +7,13 @@
   ],
   "entries": [
     {
+      "file": "jobs/sandbox_catalog_proofs.py",
+      "qualname": "refresh",
+      "rule": "S",
+      "finding": "N/A",
+      "reason": "The US binding is on tierb_cart_link_eligibility.market. The offer must serve that market in USD. No seed partition is read."
+    },
+    {
       "file": "routes/employee_products.py",
       "qualname": "run_external_seed_machine_review",
       "rule": "S",
