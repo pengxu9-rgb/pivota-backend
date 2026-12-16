@@ -72,7 +72,7 @@ Job registration happens at start-up time. Currently registers:
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
 - `vic_recovery` — cron every 5 minutes: READ the reusable-Visa operations whose answer was lost, with no
   buyer present (jobs/vic_recovery). Off by default: AGENPAS_VIC_RECOVERY_ENABLED=1 turns it on.
-- `agent_product_selection_purge` — cron at :11/:26/:41/:56: clear product-selection snapshots and delete selections
+- `agent_product_selection_purge` — cron at :06/:21/:51/:56 (outside the :26-:44 DDL window): clear product-selection snapshots and delete selections
   that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
   table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
@@ -788,11 +788,11 @@ async def start_scheduler() -> None:
         _add_job(
             run_agent_product_selection_purge,
             "cron",
-            minute="11,26,41,56",
+            minute="6,21,51,56",
             id="agent_product_selection_purge",
             replace_existing=True,
             max_instances=1,
-            misfire_grace_time=900,
+            misfire_grace_time=240,  # a late :21 run starts by :25, never inside the :26-:44 DDL window
             coalesce=True,
         )
 

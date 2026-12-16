@@ -68,8 +68,12 @@ async def test_the_scheduler_registers_it_on_a_cron(monkeypatch):
     monkeypatch.setattr("apscheduler.schedulers.asyncio.AsyncIOScheduler", lambda *a, **k: rec)
     await sched.start_scheduler()
     (args, kwargs, fn), = [(a, k, f) for jid, a, k, f in rec.added if jid == job.JOB_ID]
-    assert args == ("cron",) and kwargs["minute"] == "11,26,41,56"
+    assert args == ("cron",) and kwargs["minute"] == "6,21,51,56"
     assert kwargs["max_instances"] == 1 and kwargs["coalesce"] is True
+    # every start, late ones included, stays outside the :26-:44 DDL window
+    assert kwargs["misfire_grace_time"] == 240
+    late = {(int(m) * 60 + s) // 60 for m in kwargs["minute"].split(",") for s in range(kwargs["misfire_grace_time"] + 1)}
+    assert not {m % 60 for m in late} & set(range(26, 45))
     assert getattr(fn, "__wrapped_job_id__", None) == job.JOB_ID
     assert sched._JOB_RUN_DEADLINES[job.JOB_ID] == 120
     assert job.JOB_ID in admin._RUNNABLE_JOB_IDS
