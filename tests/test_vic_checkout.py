@@ -30,7 +30,7 @@ from services.payment_orchestration import purchase_consent, vic_autodraw, vic_c
 # The checkout tests' fake rail, its answers and its autouse fixtures (the dials, the clean tables).
 from tests.test_a2a_rail_checkout import (  # noqa: E402,F401
     ADDRESS, CANCELLED, CONFIRM_CARD, EMAIL, SETUP_FORM, TOTAL, W, Rail, _ago, _checkout_await, _checkout_result, _client, _db,
-    _dials, _methods, _row, _step, _task, _card,
+    _dials, _documented_result, _methods, _row, _step, _task, _card,
 )
 
 pytestmark = pytest.mark.skipif(IS_POSTGRES, reason="the SQLite arm; Postgres runs them from the _postgres file")
@@ -943,6 +943,92 @@ async def test_an_operators_close_of_a_held_limit_checkout_works_with_the_switch
     row = await _row(pid)
     assert (row["state"], row["last_error_code"]) == ("failed", worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED)
     assert draws.released == [pid] and draws.revoked == [pid]
+
+
+async def _held_limit_checkout(monkeypatch):
+    """A limit checkout drawn and then held as CHECKOUT_SETUP_UNRESOLVED (capacity kept), two hours old."""
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    draws.capacity_answers = ("released", "revoked")
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization', pending_write = :w "
+                           "WHERE id = :i", {"w": worker.LIMIT_RELAY_ACTION, "i": pid})
+    assert await _step(Rail(), pid) == worker.CHECKOUT_SETUP_UNRESOLVED
+    await database.execute("UPDATE a2a_rail_purchases SET state_entered_at = :t WHERE id = :i",
+                           {"t": datetime.now(timezone.utc) - timedelta(hours=2), "i": pid})
+    assert draws.released == [] and draws.revoked == []
+    return pid, draws
+
+
+async def _operator_with(client, *argv):
+    import io
+
+    import jobs.a2a_rail_operator as operator
+
+    out = io.StringIO()
+    code = await operator.run(list(argv), out=out, client=client)
+    return code, [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+
+def _switch(monkeypatch, switch):
+    if switch == "off":
+        monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
+    assert ledger.vic_checkout_enabled() is (switch == "on")
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_held_limit_checkout_the_provider_reports_paid_is_never_closed_switch_on_or_off(monkeypatch, switch):
+    """PR 4 round 2: with the switch OFF the by-id read saw no row, so the apply skipped its own provider lookup and the
+    close (which takes limit rows whenever migration 328's column is there) ended a row the provider reports PAID,
+    gave its capacity back and revoked its drawn token. Now the read and the close share one rule: the lookup runs and
+    refuses, switch on or off."""
+    pid, draws = await _held_limit_checkout(monkeypatch)
+    _switch(monkeypatch, switch)
+    before = await _row(pid)
+    rail = Rail().on("checkout.lookup#submit", _documented_result(task="ckout_B"))
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.CHECKOUT_SETUP_UNRESOLVED)
+    code, [result] = await _operator_with(_client(rail), *resolve, *_APPLY)
+    assert (code, result["outcome"], result["reason"]) == (3, "refused", worker.OPERATOR_PAYMENT_REPORTED_BY_LOOKUP)
+    assert await _row(pid) == before  # nothing written
+    assert draws.released == [] and draws.revoked == []  # capacity unchanged, the drawn token not revoked
+    assert draws.calls == []
+
+
+async def test_with_the_switch_off_the_dry_run_and_list_held_show_a_held_limit_checkout(monkeypatch):
+    """The dry run and list-held see exactly the rows the close takes: with the switch off a held limit checkout is
+    listed and previewed as eligible (it was "not a held checkout" before), and the apply then closes it."""
+    pid, draws = await _held_limit_checkout(monkeypatch)
+    _switch(monkeypatch, "off")
+    code, rows = await _operator("list-held")
+    assert code == 0 and pid in [r["id"] for r in rows]
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.CHECKOUT_SETUP_UNRESOLVED)
+    code, [preview] = await _operator(*resolve)
+    assert (code, preview["outcome"], preview["eligible"]) == (0, "dry_run", True), preview
+    assert preview["row"] is not None and preview["row"]["id"] == pid
+    assert preview["code"] == worker.CHECKOUT_SETUP_UNRESOLVED
+    code, [result] = await _operator(*resolve, *_APPLY)
+    assert (code, result["outcome"]) == (0, "resolved"), result
+    assert draws.released == [pid] and draws.revoked == [pid]
+
+
+async def test_the_operator_never_closes_a_row_its_own_read_did_not_see(monkeypatch):
+    """Backstop: should the by-id read ever miss a row the close would take, the apply refuses before any write: the
+    row stays held, its capacity kept and its drawn token not revoked."""
+    pid, draws = await _held_limit_checkout(monkeypatch)
+    before = await _row(pid)
+
+    async def _misses(purchase_id):
+        return None
+
+    monkeypatch.setattr(ledger, "get_paying_checkout", _misses)
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.CHECKOUT_SETUP_UNRESOLVED)
+    code, [result] = await _operator(*resolve, *_APPLY)
+    import jobs.a2a_rail_operator as operator
+
+    assert (code, result["outcome"], result["reason"]) == (3, "refused", operator.ROW_NOT_READ)
+    assert await _row(pid) == before
+    assert draws.released == [] and draws.revoked == []
 
 
 async def test_in_production_a_pending_limit_draw_is_held_and_never_drawn(monkeypatch):

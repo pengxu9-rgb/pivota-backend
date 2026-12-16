@@ -1998,6 +1998,14 @@ async def _has_payment_mode_column() -> bool:
     return await database.fetch_one(sql) is not None
 
 
+async def held_limit_rows_included() -> bool:
+    """THE one rule for which `paying` checkouts the operator sees and closes: limit rows too whenever the switch is
+    on OR migration 328's column is there (a limit row drawn while the switch was on stays a person's to end after it
+    went off). The close, the by-id read (dry run and apply) and list-held all use it, so they see exactly the same
+    rows: an apply never closes a row its own read (and provider lookup) did not see."""
+    return vic_checkout_enabled() or await _has_payment_mode_column()
+
+
 async def operator_fail_held_checkout(
     purchase_id: str, *, expected_code: str, code: str, min_age_seconds: int
 ) -> Optional[Dict[str, Any]]:
@@ -2012,9 +2020,8 @@ async def operator_fail_held_checkout(
         "code": _require(_CODE_RE, code, "code"),
         "min_age_seconds": min_age_seconds,
     }
-    # A held limit checkout is closed with the switch OFF too (a row drawn while it was on stays a person's to end):
-    # the limit predicate whenever migration 328's column is there, not only while the switch is on.
-    limit_on = vic_checkout_enabled() or await _has_payment_mode_column()
+    # A held limit checkout is closed with the switch OFF too: the shared rule (`held_limit_rows_included`).
+    limit_on = await held_limit_rows_included()
     if IS_POSTGRES:
         sql = _OPERATOR_FAIL_HELD_CHECKOUT_LIMIT_SQL if limit_on else _OPERATOR_FAIL_HELD_CHECKOUT_SQL
     else:
@@ -2220,7 +2227,7 @@ async def get_paying_checkout(purchase_id: str) -> Optional[Dict[str, Any]]:
     """ONE `paying` checkout row by id (the preview's read), or None. PII-free columns only."""
     if not _ID_RE.match(str(purchase_id or "")):
         return None
-    sql = _GET_PAYING_CHECKOUT_LIMIT_SQL if vic_checkout_enabled() else _GET_PAYING_CHECKOUT_SQL
+    sql = _GET_PAYING_CHECKOUT_LIMIT_SQL if await held_limit_rows_included() else _GET_PAYING_CHECKOUT_SQL
     row = await database.fetch_one(sql, {"id": purchase_id})
     if row is None:
         return None
@@ -2238,7 +2245,7 @@ async def list_unread_holds(*, limit: int = 50) -> List[Dict[str, Any]]:
 async def list_paying_checkouts(*, codes: Iterable[str], limit: int = 50) -> List[Dict[str, Any]]:
     """The `paying` checkouts whose code is one of `codes`, the oldest first: chosen before the limit, so no other row takes a place."""
     values = {"codes": ",".join(sorted(codes)), "limit": _limit(limit, 500)}
-    limit_on = vic_checkout_enabled()
+    limit_on = await held_limit_rows_included()
     if IS_POSTGRES:
         sql = _LIST_PAYING_CHECKOUTS_LIMIT_SQL if limit_on else _LIST_PAYING_CHECKOUTS_SQL
     else:

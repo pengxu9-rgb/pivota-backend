@@ -169,6 +169,8 @@ NO_COMMAND = "no command ends this row: a person decides (docs/agent_purchases_r
 VIC_ORDER = "a VIC order: no command here ends it, and its step has its own holds; a person decides"
 LIMIT_UNSPENT_COMMAND = ("resolve-held --expected-code limit_draw_unspent: gives the drawn limit credential back (child "
                          "revoked, capacity returned once REVOKED is read), then ends it failed; nothing is sent")
+#: resolve-held --apply refused: the by-id read found no held checkout, so nothing it did not read is closed.
+ROW_NOT_READ = "row_not_read_as_a_held_checkout"
 WAIT_COMMAND = "close-held-wait, if its preview takes the row, on the provider's written statement and the owner's word; nothing else"
 
 
@@ -479,6 +481,11 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
                 print(json.dumps({"outcome": "refused", "reason": worker.OPERATOR_PAYMENT_REPORTED_BY_LOOKUP,
                                   "lookup": lookup}, default=str, sort_keys=True), file=out)
                 return EXIT_REFUSED
+        if row is None:
+            # Backstop: never close a row this command's own read did not see (its eligibility and provider lookup
+            # never ran on it). Nothing is written, revoked or given back.
+            print(json.dumps({"outcome": "refused", "reason": ROW_NOT_READ}, sort_keys=True), file=out)
+            return EXIT_REFUSED
         result = await worker.operator_fail_held_checkout(
             args.purchase_id, expected_code=args.expected_code, operator=args.operator)
         print(json.dumps(result, default=str, sort_keys=True), file=out)
