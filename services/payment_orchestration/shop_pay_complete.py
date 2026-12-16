@@ -72,13 +72,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-import httpcore
 import httpx
 
 import db.shop_pay_rail_ledger as ledger
 from db import shop_pay_rail_stops as stops
 from services import merchant_ucp_checkout as ucp_transport
 from services import pinned_fetch
+from services.payment_orchestration.pinned_store_transport import _PinnedBackend as _PinnedBackend, _PinnedTransport
 from services import ucp_request_signing
 from services.agent_card_issuance import validate_merchant_domain
 from services import offer_payments
@@ -158,46 +158,6 @@ async def _resolve_public(host: str) -> List[str]:
         return list(await pinned_fetch.resolve_public_addresses(host))
     except Exception:  # noqa: BLE001 - a refused or failed name is not public
         return []
-
-
-class _PinnedBackend(httpcore.AsyncNetworkBackend):
-    """Connects a host ONLY to the addresses checked for it (`pins`, host -> addresses): no second lookup."""
-
-    def __init__(self, pins: Dict[str, List[str]]) -> None:
-        self._pins = pins
-        self._inner = httpcore.AnyIOBackend()
-
-    async def connect_tcp(self, host: str, port: int, timeout: Optional[float] = None,
-                          local_address: Optional[str] = None, socket_options: Any = None) -> Any:
-        addresses = self._pins.get(str(host).lower()) or []
-        if port != 443 or not addresses:
-            raise httpcore.ConnectError("host not pinned")
-        failure: Optional[Exception] = None
-        for address in addresses:
-            try:
-                return await self._inner.connect_tcp(address, port, timeout=timeout, local_address=local_address,
-                                                     socket_options=socket_options)
-            except (httpcore.ConnectError, httpcore.ConnectTimeout) as err:
-                failure = err
-        raise failure or httpcore.ConnectError("no address")
-
-    async def connect_unix_socket(self, path: str, timeout: Optional[float] = None,
-                                  socket_options: Any = None) -> Any:
-        raise httpcore.ConnectError("unix sockets are not used")
-
-    async def sleep(self, seconds: float) -> None:
-        await self._inner.sleep(seconds)
-
-
-class _PinnedTransport(httpx.AsyncHTTPTransport):
-    """httpx's transport over a pool whose every connection goes through `_PinnedBackend`. The URL keeps the
-    name, so TLS SNI, the certificate check and the Host header are the name's."""
-
-    def __init__(self, pins: Dict[str, List[str]]) -> None:
-        super().__init__(http1=True, http2=False, retries=0, trust_env=False)
-        self._pool = httpcore.AsyncConnectionPool(
-            ssl_context=pinned_fetch._ssl_context(), http1=True, http2=False, retries=0, max_connections=2,
-            network_backend=_PinnedBackend(pins))
 
 
 def _codes(message: str) -> Tuple[str, ...]:

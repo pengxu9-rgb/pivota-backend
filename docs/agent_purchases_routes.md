@@ -667,12 +667,44 @@ submission. The backend never follows the link. The original indexed path remain
 available. A missing live proof, a catalog conflict, a suppressed product, a known but
 unpriced variant or an inconclusive store identity cannot authorize a live purchase.
 
-An operator must first verify the merchant installation, seller permissions and US
-checkout eligibility. The new table in `318_a2a_shopify_link_evidence.sql.disabled`
+Both modes require seller permissions and US checkout eligibility. The table in `318_a2a_shopify_link_evidence.sql.disabled`
 is a separate, manual prerequisite. All workers processing this queue must support
 live evidence before the API switch is enabled. An old worker cannot resolve a live
 product's exclusion brand from the catalog. Keep the table and compatible workers
 while any live attempt can still be processed, even after disabling new attempts.
+
+#### Public Shopify storefronts
+
+`AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` on web enables a tokenless
+[Storefront API](https://shopify.dev/docs/api/storefront/latest#tokenless-access)
+query for a single unit on eligible US storefronts. No merchant installation, Shopify
+token, product import or catalog write is required. The server accepts only exact
+hosts on the checked-in US Tier B list. Existing pilot agent, market, seller scope,
+merchant availability and exclusion checks still apply. The server resolves only
+public IPs, pins those addresses for HTTPS, and never follows redirects. The query
+contains the variant GID and US context. No buyer data or credentials are sent.
+
+The primary host, shop ID, product URL, product ID and variant must agree. The
+verified shop name and domain determine the observed seller via the pure ADR-009
+identity function. The vendor can differ from the shop. Check both names against
+exclusions and require the agent to have access to that seller. This switch cannot
+grant seller permissions. A configured installed shop cannot fall back to this path.
+
+Public reads never request inventory scope. The variant and product must be available
+for sale with no backorder, subscription, bundle or price break, and quantity rules
+must allow exactly the requested unit. A request for more than one unit on this path
+is refused. In the evidence table, `store_id=sf.<numeric Shopify shop ID>` identifies
+a public proof. Its `shop_domain` is the primary storefront host and `available=1`
+means that one unit was offered for sale. It is neither a count of stock on hand nor
+a reservation. The installed-shop path retains the numeric inventory check.
+
+Before activation verify migration 318 and compatible web and worker revisions,
+the agent's approved seller scope, and direct Storefront connectivity from both
+services. Keep the public switch off until those checks pass. On rollback turn off
+new starts first. In-flight orders still use the public proof on the worker, so
+retain the US host entry, compatible workers and evidence table while draining.
+
+#### Installed Shopify storefronts
 
 Set `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES` on the web service and every A2A worker
 to the same JSON list of exact bindings, for example
@@ -693,9 +725,11 @@ Shopify API. Use the full migration including `shop_domain` and `click_id`. A pa
 cannot enable new live selections. Only then can `AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED=1`
 on the web service admit new live selections.
 
+#### Shared purchase checks
+
 Prepare and each fresh tagged start independently issue one bounded, read-only
 [Storefront variant query](https://shopify.dev/docs/api/storefront/2026-04/objects/ProductVariant)
-on the configured Shopify host. Both require fresh US context, the primary domain,
+on the selected Shopify host. Both require fresh US context, the primary domain,
 exact online product URL, product and variant IDs, sellable stock for the requested
 quantity, compatible quantity rules and a positive USD price. Backorders, bundles,
 required subscriptions and volume pricing are outside this pilot. Inventory can include
@@ -709,7 +743,7 @@ purchase time and checks the exact cart, click, US address and seller exclusions
 the quote or token, before a relay that can start checkout, and immediately before a
 checkout confirmation, the worker also obtains a fresh Storefront proof. Each query has
 a 2.25 second deadline. A new observation must be at most 15 seconds old and match the
-original item, quantity, vendor and price. The store installation must still be active.
+original item, quantity, vendor and price. Installed shops must still have an active binding. Public shops must still return the same shop ID and seller.
 
 An unavailable proof before the quote, token or relay defers the send. A lost proof
 after setup invokes the existing journaled cancel in the same step, before confirmation.
@@ -879,6 +913,10 @@ door, the address write, the router, the worker's token and ceiling steps and th
    no card, then the picker's select): the select ignores currency (12.37 USD when only the select named CAD); the
    token-setup's currency survives the picker (12.38 CAD). So the token-setup's field decides. The select still
    names it: harmless, and the shape the rail answered with.
+   Measured for SGD and AUD on the sandbox (2026-12-16, production's shape): the approval pages showed 12.41 SGD
+   and 12.42 AUD for amount_cents 1241 and 1242. NZD was accepted by `token-setup`, but the provider's approval
+   page refused it ("Currency NZD is not supported for Visa hosted payment"), so NZD is not in the set and NZ
+   cannot go on this path.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.

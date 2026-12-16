@@ -171,11 +171,19 @@ Every answer is checked in a sandbox run before a lane is marked capable.
 **Several stores (D6), Reap:**
 
 11. Each checkout gets its own hosted approval page. Can one buyer approve two or more checkouts, one per store, on one page or with one passkey?
+    *Answered 2026-12-16 by the owner, by analogy (Reap is VIC-ready like the A2A rail's provider; not a statement from
+    Reap):* the same as 13. One Visa passkey verification with a spending limit can cover several stores' checkouts,
+    with one token per store.
 12. Can two or more checkouts on the same enrollment be open at the same time, each with its own single-use credential and amount?
+    *Answered 2026-12-16 by the owner, by the same analogy (see 11):* yes. Several checkouts on one enrollment can be
+    open at once, each with its own token and amount.
 
 **Several stores (D6), the A2A rail's provider:**
 
 13. Can token-setup mint several single-use tokens on one payment method at once, each bound to its own order and amount, under one buyer approval?
+    *Answered 2026-12-16 (the provider, relayed by the owner):* yes, by tokens, not by one token. One Visa passkey
+    verification with a spending limit can be used across several merchants, but each merchant needs its own token
+    to process. So a basket mints one token per store under the one verification, never one token for the basket.
 
 **Several stores (D6), both:**
 
@@ -184,8 +192,19 @@ Every answer is checked in a sandbox run before a lane is marked capable.
 **A basket (D7), the A2A rail's provider (sent by the owner 2026-12-15):**
 
 15. Can one token creation carry several Visa mandates, one per store, each with its own amount cap, merchant name and end time, and can each draw name its mandate? Is a reusable authorization tied to one merchant today? Can a mandate end after about 30 minutes? Does a revoke cancel the Visa instruction, and what does the buyer see on the passkey page?
+    *Answered 2026-12-16 (the provider, relayed by the owner):* a verification is not tied to one merchant, but each
+    merchant needs its own token, so the per-store mandates are one per token, not several in one token creation.
+    Each store's token carries its own amount cap, merchant name and an end about 30 minutes out. A revoke cancels
+    the instruction; revoking one store's token does not cancel the other stores' tokens under the same
+    verification. On the passkey page the buyer sees a spending limit authorization.
 
-D6 works if 11 and 13 are answered "one approval per purchase": the page then shows one approve step per store.
+11 and 13 are answered (11 by the owner, by analogy for Reap; 13 by the A2A rail's provider): one passkey
+verification with a spending limit spans every store in the basket, with one token per store under it, each with its
+own amount cap, merchant name and end (15). So a basket takes D7's single approval. Like every answer above, this is
+checked in a sandbox run before a lane is marked capable.
+
+*Note, kept only for a rail whose sandbox run disproves this:* if that rail allows only one approval per purchase
+(no verification across stores), D6 works with one approve step per store on the page.
 
 ## Open decisions (at acceptance)
 

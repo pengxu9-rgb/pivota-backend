@@ -500,7 +500,7 @@ async def _eligible_link_store(host: str, domain: str, market: str) -> None:
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
-    store = live_link.configured_store(host)
+    store = live_link.link_source(host)
     if not store or market != "US":
         return None
     await _eligible_link_store(host, domain, market)
@@ -510,8 +510,8 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     )
     if selection is not None:
         await _eligible_link_store(host, domain, market)
-        reap_routes._require_link_seller(context, store.merchant_id)
-        if not _link_prepare_enabled(str(context.agent_id)) or live_link.configured_store(host) != store:
+        reap_routes._require_link_seller(context, selection.store.merchant_id)
+        if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host) != store:
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
     return selection
@@ -557,10 +557,17 @@ async def prepare_purchase_link(
 
 
 
-async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bool = False) -> JSONResponse:
+async def _prepare_link_selection(
+    context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
+) -> JSONResponse:
     """The preview, from the parsed body on: the store gates, the rail choice, the live or indexed selection. Moved out
     of `prepare_purchase_link` unchanged so a product selection's quote (routes/agent_product_selections.py) prices
-    the buyer's pick through exactly these checks. 200 with `selection`, or the dark 404; refusals raise."""
+    the buyer's pick through exactly these checks. 200 with `selection`, or the dark 404; refusals raise.
+
+    `door_read` is ONLY a product selection's (its caller admits it: the internal selection key, the door_live flag);
+    the partner preview passes none. Given, the indexed check proves the pick by it (`_checked_cart_selection`), and a
+    store price the load accepted as a live quote (`door_quote`, A2A_DOOR_LIVE_QUOTE_ENABLED) is the price answered:
+    the one the create will charge (`_a2a_selection_money`)."""
     agent_id = str(context.agent_id)
     merchant_host = req.merchant_domain.lower()
     merchant_domain = reap_routes._merchant_domain_key(merchant_host)
@@ -619,15 +626,23 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
         facts, resolved_id, variant_key = await reap_routes._checked_cart_selection(
             context=context, merchant_host=merchant_host, market=market, product_key=product_key,
             variant_id=req.variant_id, market_currency=currency,
+            **({"door_read": door_read} if door_read is not None else {}),
         )
-        if not rail_router.amount_ok(facts["our_price_minor"] * req.quantity, currency):
+        unit_minor = facts["our_price_minor"]
+        door_quote = facts.get("door_quote")
+        if door_quote is not None:
+            # The create's own money rule (`_a2a_selection_money`): the store's quote, for this variant, in this currency.
+            if door_quote.variant_id != resolved_id or door_quote.currency != facts["currency"]:
+                raise reap_svc.PurchaseRefused("row_variant_unverified")
+            unit_minor = door_quote.quoted_unit_minor()
+        if not rail_router.amount_ok(unit_minor * req.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
         if not _link_prepare_enabled(agent_id):
             return _dark()
         selection = {
             "item_source": req.item_source, "merchant_domain": merchant_host, "market": market,
             "product_key": product_key, "variant_id": resolved_id, "variant_key": variant_key,
-            "quantity": req.quantity, "unit_price_minor": facts["our_price_minor"], "currency": currency,
+            "quantity": req.quantity, "unit_price_minor": unit_minor, "currency": currency,
             "product_name": facts.get("product_name"), "variant_title": facts.get("variant_title"),
         }
     # Server-side routing hint for the adapter. Carry that explicit preference on
@@ -725,14 +740,18 @@ async def _create_attempt(
     *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
     capture: bool, capture_replay_only: bool, door_dark: bool,
     owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],
-    hosted: bool = False,
+    hosted: bool = False, door_read_admitted: bool = False,
 ) -> JSONResponse:
     """The create's attempt, from the parsed body on: the normalisation, the key lookup, every dial and gate, the rail
     choice and the open. Moved out of `create_purchase` unchanged so a product selection's approve
     (routes/agent_product_selections.py) opens its purchase through exactly these checks. The two things a caller
     supplies: `owner_of(agent_id)`, the buyer's owner hash (create: from the buyer's JWT; a selection: the hash stored
     when the partner created it), and `reap_handoff()`, the answer when the Reap route owns the attempt (create: the
-    Reap route on this request; a selection: refused). Refusals raise `PurchaseRefused`; the caller answers them."""
+    Reap route on this request; a selection: refused). Refusals raise `PurchaseRefused`; the caller answers them.
+
+    `door_read_admitted`: the caller itself authenticated where `req.door_read` came from (a product selection's
+    approve: the AgenPas server, over the internal selection key), so it stands in for `door_live_proof.from_gateway`.
+    The door_live flag and a named `variant_id` are still required, and the read is still checked field by field."""
     # THE REAP ROUTE'S NORMALISATION, IN ITS ORDER, so the fingerprint below is byte-for-byte the
     # one the Reap route computes for the same body: one key is one attempt on either rail.
     consent_version = reap_routes._consent_version(req.buyer.consent_version)
@@ -897,7 +916,7 @@ async def _create_attempt(
     # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
     door_read_from_gateway = (
         req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
-        and await door_live_proof.from_gateway(request.headers, state=request.state))
+        and (door_read_admitted or await door_live_proof.from_gateway(request.headers, state=request.state)))
     try:
         return await _open_a2a_purchase(
             link_policy=link_policy,
