@@ -1664,6 +1664,10 @@ async def test_any_item_a_create_in_a_market_on_but_not_served_is_refused_by_nam
                  "unit_price_minor": 2100, "currency": currency}
     body = _live_create(selection, URL, "nz-on-unserved-" + named_by, country="NZ")
     if named_by == "currency":
+        # No address (the buyer page collects it, shipping capture on): the market is the currency's own.
+        import routes.agent_commerce_purchases as unified
+
+        monkeypatch.setattr(unified.shipping_capture, "capture_enabled", lambda: True)
         body["buyer"].pop("shipping_address")
     res = await client.post(DOOR, headers=d.headers, json=body)
     assert res.status_code == 400 and error(res) == "market_not_supported", res.text
