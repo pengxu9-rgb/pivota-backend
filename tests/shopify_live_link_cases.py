@@ -1556,3 +1556,21 @@ def test_www_policy_host_and_page_host_rules():
     assert policy.page_host_ok(WWW) is True
     for host in ("www.www." + DOMAIN, "shop." + DOMAIN + ".", "WWW." + DOMAIN, "127.0.0.1"):
         assert policy.page_host_ok(host) is False, host
+
+
+@pytest.mark.parametrize("spelling", ["trailing_slash", "upper_case_handle"])
+async def test_any_item_a_link_the_live_read_cannot_take_is_refused_not_priced_by_the_index(client, dynamic_shop,
+                                                                                          monkeypatch, spelling):
+    """An indexed item's link in a spelling the live read refuses to bind (a trailing slash, an upper-case handle)
+    is refused: the index resolves it, but the index never prices this path."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    url = INDEXED_URL + "/" if spelling == "trailing_slash" else INDEXED_URL.replace("lip-ink", "Lip-Ink")
+    on = await client.post(LINK_PREPARE, headers=d.headers, json=known_request(url))
+    monkeypatch.delenv(live.ANY_ITEM)
+    indexed = await client.post(LINK_PREPARE, headers=d.headers, json=known_request(url))
+    assert indexed.status_code == 200 and indexed.json()["selection"]["unit_price_minor"] == 1399, indexed.text
+    assert on.status_code in (404, 409) and "selection" not in on.text, on.text
