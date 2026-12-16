@@ -143,6 +143,41 @@ async def test_328_refuses_a_column_of_another_shape_and_changes_nothing(db):
     assert await _column(db) == "text | YES"  # concat_ws skips the NULL length
 
 
+async def _column_comment(db):
+    row = await db.fetch_one(
+        "SELECT pg_catalog.col_description(a.attrelid, a.attnum) AS c FROM pg_catalog.pg_attribute a"
+        " WHERE a.attrelid = pg_catalog.to_regclass('public.a2a_rail_purchases') AND a.attname = 'payment_mode'"
+        " AND NOT a.attisdropped")
+    return row["c"] if row else None
+
+
+@pytest.mark.parametrize("case", ["missing_value", "collation_c", "check"])
+async def test_328_refuses_a_column_the_ledger_would_misread_and_changes_nothing(db, case):
+    # Each passes the type, NOT NULL and default test; each reads differently from the column 328 adds: a dropped
+    # default leaves old rows reading it (a limit purchase that never chose a limit), another collation, a CHECK.
+    if case == "missing_value":
+        pid = await _a_row(db)
+        await db.execute("ALTER TABLE a2a_rail_purchases ADD COLUMN payment_mode VARCHAR(16) DEFAULT 'limit'")
+        await db.execute("ALTER TABLE a2a_rail_purchases ALTER COLUMN payment_mode DROP DEFAULT")
+        assert (await db.fetch_one("SELECT payment_mode AS m FROM a2a_rail_purchases WHERE id = :i", {"i": pid}))["m"] == "limit"
+    elif case == "collation_c":
+        await db.execute('ALTER TABLE a2a_rail_purchases ADD COLUMN payment_mode VARCHAR(16) COLLATE "C"')
+    else:
+        await db.execute("ALTER TABLE a2a_rail_purchases ADD COLUMN payment_mode VARCHAR(16) CHECK (payment_mode = 'limit')")
+    before = await _column(db)
+    code, printed = _run(_UP)
+    assert code != 0 and "328 refused" in printed, printed
+    assert await _column(db) == before == "character varying | 16 | YES"
+    assert await _column_comment(db) is None
+
+
+async def test_328_on_a_database_without_the_table_skips_every_statement(db):
+    await db.execute("DROP TABLE a2a_rail_purchases")
+    code, printed = _run(_UP)
+    assert code == 0, printed
+    assert (await db.fetch_one("SELECT pg_catalog.to_regclass('public.a2a_rail_purchases') IS NULL AS gone"))["gone"]
+
+
 async def test_328_down_refuses_while_a_limit_row_exists_and_drops_the_column(db):
     assert _run(_UP)[0] == 0
     pid = await _a_row(db, "limit")

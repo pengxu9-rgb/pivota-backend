@@ -20,7 +20,9 @@
 -- Nullable, no default: on Postgres 11+ a catalog-only change, no table rewrite. It takes ACCESS EXCLUSIVE for that
 -- instant, bounded by the lock_timeout below: retry the file on a lock timeout. ONE PART, ONE TRANSACTION. Every name
 -- is schema-qualified, so it means the same under an empty search_path and after a dump and restore. A column of that
--- name in another shape raises, and the part rolls back with nothing changed; rerunning it changes nothing.
+-- name in another shape raises, and the part rolls back with nothing changed; rerunning it changes nothing. Another
+-- shape: not VARCHAR(16), NOT NULL, a default, a stored missing value (a default added and dropped: old rows would read
+-- it), a collation other than its type's, or a CHECK on it. On a database without the table every statement skips.
 -- schema-guard-exempt: read and written only with AGENPAS_VIC_CHECKOUT_ENABLED on, after this file is applied by hand; a row read without the column reads as "no limit" (the fence's code paths are off); kept off the self-heal so no boot path takes ACCESS EXCLUSIVE on a2a_rail_purchases.
 
 -- @part 1-column transaction
@@ -28,17 +30,39 @@ SET LOCAL lock_timeout = '3s';
 
 ALTER TABLE IF EXISTS public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(16);
 
+-- The table is looked up with to_regclass when each block runs: a quoted name cast to regclass is resolved when the
+-- statement is parsed, so on a database without the table it would raise instead of skipping.
 DO $check$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.a2a_rail_purchases');
 BEGIN
-    IF pg_catalog.to_regclass('public.a2a_rail_purchases') IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_attribute
-         WHERE attrelid = 'public.a2a_rail_purchases'::pg_catalog.regclass AND attname = 'payment_mode'
-           AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef
-           AND pg_catalog.format_type(atttypid, atttypmod) = 'character varying(16)') THEN
+    IF rel IS NULL THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'payment_mode'
+           AND NOT a.attisdropped AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.atthasmissing
+           AND pg_catalog.format_type(a.atttypid, a.atttypmod) = 'character varying(16)'
+           AND a.attcollation = (SELECT t.typcollation FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid))
+       OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+         WHERE c.conrelid = rel AND c.contype = 'c' AND a.attname = 'payment_mode') THEN
         RAISE EXCEPTION '328 refused: a2a_rail_purchases.payment_mode exists in another shape';
     END IF;
 END
 $check$;
 
-COMMENT ON COLUMN public.a2a_rail_purchases.payment_mode IS
-  'NULL: paid by the rail one-time token. limit: paid from the buyer reusable Visa limit (PR 4 fence).';
+DO $comment$
+DECLARE
+    rel pg_catalog.regclass := pg_catalog.to_regclass('public.a2a_rail_purchases');
+BEGIN
+    IF rel IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = rel AND a.attname = 'payment_mode' AND NOT a.attisdropped) THEN
+        COMMENT ON COLUMN public.a2a_rail_purchases.payment_mode IS
+          'NULL: paid by the rail one-time token. limit: paid from the buyer reusable Visa limit (PR 4 fence).';
+    END IF;
+END
+$comment$;
