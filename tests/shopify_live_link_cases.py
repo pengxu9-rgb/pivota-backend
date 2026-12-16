@@ -1454,6 +1454,61 @@ async def test_any_item_thirty_other_brands_never_hide_the_items_own_excluded_br
     assert not any(str(b).startswith("Other Brand") for b in seen), seen
 
 
+@pytest.mark.parametrize("stored", [
+    "https://store.example/products/lip-ink/", "http://store.example/products/lip-ink",
+    "https://WWW.Store.Example/products/Lip-Ink#reviews", "https://store.example/en-ca/products/lip-ink",
+    "https://store.example/collections/lips/products/lip-ink?variant=40000000000001"])
+async def test_any_item_an_excluded_brand_on_any_stored_spelling_of_the_page_refuses(client, dynamic_shop, monkeypatch,
+                                                                                   stored):
+    """Stored URLs are not normalized: a row for the item's own page with none of its product or variant IDs, in
+    any of these spellings, is read, and its excluded brand refuses."""
+    from unittest.mock import AsyncMock
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    item = dict(await database.fetch_one("SELECT * FROM catalog_products WHERE source_domain=:h LIMIT 1",
+                                         {"h": DOMAIN}))
+    columns = list(item)
+    await database.execute(
+        f"INSERT INTO catalog_products ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)})",
+        dict(item, product_key=item["product_key"] + "_page_only", brand="Page Only Brand",
+             merchant_id="merch_page_only", canonical_url=stored, source_product_id="888001"))  # no id of the item
+
+    async def exclusion(**kwargs):
+        if kwargs.get("brand") == "Page Only Brand":
+            raise live.sx.SellerRefused("seller_excluded")
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+
+
+async def test_any_item_like_metacharacters_in_a_page_path_match_only_themselves(monkeypatch):
+    """A page path's own %, _ and \\ are literal in the index read: a row on another page that a wildcard would
+    match is never read."""
+    from unittest.mock import AsyncMock
+
+    host = "meta.example"
+    rows = {"lit": "/item/50%_off\\x", "pct": "/item/50Xoff\\x", "und": "/item/50%Zoff\\x", "bsl": "/item/50%_offYx"}
+    for key, page in rows.items():
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "meta_" + key, "m": "merch_meta_" + key, "b": "Brand " + key, "h": host,
+             "u": f"https://{host}{page}"})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    await live._index_exclusion(live.PublicHost(host, True), "unused", "1", path=rows["lit"], market="US")
+    assert seen == ["Brand lit"], seen
+
+
 async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
     from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
 

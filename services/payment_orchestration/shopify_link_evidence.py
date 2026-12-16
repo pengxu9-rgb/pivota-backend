@@ -279,9 +279,17 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
 _INDEX_EXCLUSION_ROWS = 200
 
 
-def _like_prefix(text: str) -> str:
-    """`text` as a LIKE prefix (ESCAPE '\\'): its own % and _ match only themselves."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+def _like(text: str) -> str:
+    """`text` for a LIKE pattern (ESCAPE '\\'): its own %, _ and \\ match only themselves."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _index_page(path: Optional[str], handle: str) -> str:
+    """The item's page path as stored URLs end with it: lower case, no trailing slash. A Shopify item is its
+    /products/<handle> (any locale or collection prefix before it is matched by the caller's leading %)."""
+    page = (path or "/products/" + handle).strip().lower().rstrip("/")
+    match = re.search(r"/products/[^/?#]+$", page)
+    return match.group(0) if match else page
 
 
 async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
@@ -291,21 +299,25 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
     brand do. Never a price, variant, stock or currency source, and an indexed match alone refuses nothing. Raises
     `PurchaseRefused` with the exclusion's code; an unreadable check refuses."""
     canonical = agenpaz_eligibility.policy_host(store.merchant_domain) or store.merchant_domain
-    page = (path or "/products/" + handle).lower()
-    exact = [f"https://{h}{page}" for h in (canonical, "www." + canonical)]
-    params = {"host": canonical, "www": "www." + canonical, "url": exact[0], "wurl": exact[1],
-              "query": _like_prefix(exact[0] + "?"), "wquery": _like_prefix(exact[1] + "?"), "vid": variant,
+    # Stored URLs are not normalized (any scheme, www or not, a locale or collection prefix, a trailing slash, a
+    # query or a fragment): match the item's page path at the END of the stored path, whatever comes before it,
+    # ended by nothing, "/", "?" or "#". Never a longer handle ("lip-ink-shade" is not "lip-ink").
+    page = _like(_index_page(path, handle))
+    params = {"host": canonical, "www": "www." + canonical, "end": "%" + page, "slash": "%" + page + "/%",
+              "query": "%" + page + "?%", "fragment": "%" + page + "#%", "vid": variant,
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
               "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
               "suffix": "%:" + variant}
-    # The item's own page exactly (optionally with a query), never a page whose path merely contains it; every
-    # match is read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
+    # The item's own page in any stored spelling, never a page whose handle merely starts with it; every match is
+    # read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
         """SELECT DISTINCT p.merchant_id, p.brand FROM catalog_products p
             WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
-              AND (lower(p.canonical_url) IN (:url, :wurl)
-                   OR lower(p.canonical_url) LIKE :query ESCAPE '\\' OR lower(p.canonical_url) LIKE :wquery ESCAPE '\\'
+              AND (lower(trim(p.canonical_url)) LIKE :end ESCAPE '\\'
+                   OR lower(trim(p.canonical_url)) LIKE :slash ESCAPE '\\'
+                   OR lower(trim(p.canonical_url)) LIKE :query ESCAPE '\\'
+                   OR lower(trim(p.canonical_url)) LIKE :fragment ESCAPE '\\'
                    OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
                                 AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))

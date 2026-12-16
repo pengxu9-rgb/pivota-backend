@@ -795,8 +795,10 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   the item is indexed. The live read is the only source of price, variant, stock
   and currency; the index never prices this path (no live read is a refusal).
   The index is read for exclusion signals only: the sellers and brands of the
-  indexed products matching the item (its own page exactly, optionally with a
-  query, or its product or variant ID) go through the seller-exclusion check,
+  indexed products matching the item (its own page in any stored spelling:
+  either scheme, www or not, any case, a locale or collection prefix before
+  `/products/<handle>`, a trailing slash, a query or a fragment; or its product
+  or variant ID) go through the seller-exclusion check,
   every one of them; more than 200 refuses as `seller_check_unavailable`. A
   Shopify store is read in the buyer's market (Storefront
   `@inContext(country:)`) and priced in its presentment currency, which must be
