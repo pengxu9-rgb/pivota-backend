@@ -708,7 +708,7 @@ while any live attempt can still be processed, even after disabling new attempts
 [Storefront API](https://shopify.dev/docs/api/storefront/latest#tokenless-access)
 query for a single unit on eligible US storefronts. No merchant installation, Shopify
 token, product import or catalog write is required. The server accepts only exact
-hosts on the checked-in US Tier B list. Existing pilot agent, market, seller scope,
+hosts on the checked-in US Tier B list unless the dynamic policy below applies. Existing pilot agent, market, seller scope,
 merchant availability and exclusion checks still apply. The server resolves only
 public IPs, pins those addresses for HTTPS, and never follows redirects. The query
 contains the variant GID and US context. No buyer data or credentials are sent.
@@ -716,7 +716,7 @@ contains the variant GID and US context. No buyer data or credentials are sent.
 The primary host, shop ID, product URL, product ID and variant must agree. The
 verified shop name and domain determine the observed seller via the pure ADR-009
 identity function. The vendor can differ from the shop. Check both names against
-exclusions and require the agent to have access to that seller. This switch cannot
+exclusions and require either existing seller access or the dynamic purchase grant. This switch cannot
 grant seller permissions. A configured installed shop cannot fall back to this path.
 
 Public reads never request inventory scope. The variant and product must be available
@@ -732,6 +732,143 @@ the agent's approved seller scope, and direct Storefront connectivity from both
 services. Keep the public switch off until those checks pass. On rollback turn off
 new starts first. In-flight orders still use the public proof on the worker, so
 retain the US host entry, compatible workers and evidence table while draining.
+
+#### AgenPaz first-sight eligibility for approved agents
+
+A product-link preview and a fresh tagged A2A start can check an unseen US
+store without prior checkout measurements, prior card observations, a merchant
+installation, a host allowlist entry or a catalog import. An affirmative preview
+means an item can be offered for review. The store, shipping and payment partner
+can still reject checkout. It makes no promise about a particular card.
+
+**Permission.** Set `AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS` on web to the exact
+approved IDs, also in `A2A_RAIL_PILOT_AGENT_IDS`. Leave empty during rollout.
+This purchase grant can exceed a nonempty catalog scope. It never mutates the
+scope. An explicitly empty scope, a checkout token and an unverified gateway
+are ineligible. Keep merchant-restricted agents out. ChatGPT uses the bound
+OAuth client and hosted terms. Chance.ai and future partners use their own
+approved API key, verified buyer JWT and consent record. No new permission
+applies to catalog calls, picker drafts or installed-shop credentials.
+
+**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: guest-browser-v5`
+with its purchase OIDC identity. Web independently verifies the identity, agent
+and buyer. An exact owner replay returns before fresh merchant reads.
+
+- Keep seller exclusions, operator vetoes, open rail blocks, quarantine,
+  marketplace, test-store and seller standing checks. Unreadable controls refuse
+  admission. Missing Tier B and card observations are allowed. Recent store-wide
+  refusals such as login required, no card payment or wrong market still veto
+  within the Tier B freshness window. Variant stock and price come from the item.
+- The approved guest-card path requires neither UCP nor ACP. A negative census
+  result, no published profile or an unavailable protocol service does not
+  block it. An open merchant block still wins. The separate legacy run
+  condition and other rails keep their policy. There is no new discovery
+  endpoint, discovery key, relay requirement or protocol request.
+- Preview reads the item without creating a guest cart or testing a card.
+  A fresh start repeats admission and price checks before opening a purchase,
+  with the exact seller persisted by migration 330. The worker rechecks
+  the seller, item and bound checkout link or form even while grants drain.
+- The payment partner runs guest checkout with the buyer-authorized card.
+  Before the A2A checkout confirm action, require a single actionable setup
+  response naming the same merchant, card brand and last four, with no
+  reported login, guest or payment incompatibility. Cancel on mismatch.
+  These are setup checks. The provider can still fail when it actually tries
+  the merchant checkout. Preserve approval, amount ceilings, challenge
+  recording and uncertain-write reconciliation. Never retry through another
+  merchant, another payment path or an account login.
+- Known Shopify items retain indexed seller, suppression, SKU and price checks.
+  Conflicts with existing records cannot be used to create a new live identity.
+
+**Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
+on the named public host. Public reads pin DNS, reject redirects and stale or
+oversized responses, and send no credentials or buyer data. Migration 318 stores
+the selection with the purchase. The non-Shopify key prefix is
+`storefront_live:v1:` and its store ID binds platform, host, path, product, SKU,
+name, brand and cart strategy. The worker checks the saved selection again before dispatch.
+
+| Platform | Web setting | Required live selection |
+|---|---|---|
+| Shopify | `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` | Tokenless Storefront query for an exact variant under `/products/<handle>`. |
+| WooCommerce | `A2A_WOO_CHECKOUT_LINK_ENABLED=1` | A simple product on `/product/<slug>/`, matching Store API ID, brand, price, stock and limits. Uses the [checkout link](https://developer.woocommerce.com/docs/best-practices/urls-and-routing/checkout-urls/). The static Woo merchant list is unnecessary for this grant. |
+| BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | A root hyphenated slug, canonical product page, native template, single matching product form with no options, and one in-stock USD structured offer. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
+| Structured links | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with an exact numeric SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
+| HTML cart forms | `AGENPAZ_GUEST_CART_ENABLED=1` on web and worker | Same exact Product and Offer without a template. A single unambiguous GET or POST add-to-cart form must bind that ID and one unit. |
+
+Product routes include hyphenated root slugs, paths under product, item, p,
+shop and store, nested product pages, .html pages and trailing /p. Native
+adapters take priority. Only an absent native endpoint may lead to another
+adapter. A declined item, malformed response, authentication failure or
+challenge stops the attempt. Explicitly incompatible payment methods veto
+the offer. A structured template can bind the item using a path such as
+`/cart/{id}` or `/checkout?items={VARIANT_ID_1}:{Quantity_1}`. The agent
+supplies only a product selector.
+
+**Deferred cart construction.** Start stores the product URL as a non-secret
+anchor for forms. The selection hash covers the form method, action, item,
+quantity and anti-forgery field names. Preview, start, replay, polling and
+reconciliation never submit a cart form. Only the worker holding the pending
+relay write can build a cart, after matching the buyer's active token. The
+resolver receives no buyer, shipping or card data. A seven-second timeout,
+failed proof or uncertain cart action aborts checkout without a second cart
+attempt. The merchant may retain an abandoned cart until its own expiry.
+
+- On a public Shopify variant the default remains the attributed permalink.
+  Enable `AGENPAZ_SHOPIFY_CART_API_ENABLED=1` on the worker to use
+  [cartCreate](https://shopify.dev/docs/api/storefront/2026-04/mutations/cartCreate)
+  for approved first-sight purchases. Check the returned click, exact line,
+  US country, USD unit and subtotal, and same-host checkout URL. A failed
+  mutation never falls back to the permalink.
+- For an HTML form the worker reads the same product afresh and submits
+  only the bound fields and fresh anti-forgery values to a recognized cart
+  action on that host. It can follow one cart page and one checkout entry
+  redirect. It opens the resulting opaque checkout URL without the cart
+  cookies and verifies the exact single item, quantity and USD unit from
+  a Schema.org Order or embedded cart JSON with line and subtotal amounts.
+  The partner receives only the validated URL as its cart input. Cookies,
+  form tokens and that URL stay out of the purchase ledger. The click is
+  attributed locally for forms. No merchant-side click tracking is assumed.
+- Unsupported cart APIs, a Magento guest mask alone, ambiguous choice,
+  cross-host handoff or unverifiable checkout stay closed. A successful preview
+  cannot guarantee that the partner can pay.
+
+**JavaScript and cookie-bound sessions.** Browser support is off by default.
+The [browser contract](https://github.com/pengxu9-rgb/PIVOTA-Agent/blob/main/docs/guest-browser.md)
+defines the private signed requests, network policy and payment partner integration.
+Configure the dedicated `AGENPAZ_BROWSER_ORIGIN` and separate
+`AGENPAZ_BROWSER_INSPECT_KEY` (web and worker) and `AGENPAZ_BROWSER_OPEN_KEY`
+(worker only). Inspect runs before admission and again during worker checks.
+It requires a single hydrated product and exact add control. Conflicting
+static metadata vetoes the attempt. The worker alone opens a cart under the
+pending relay write after matching buyer approval. No card, contact, cookie
+or raw page data crosses the browser RPC.
+
+- `AGENPAZ_BROWSER_CART_MODE=portable` verifies the rendered checkout from
+  a second clean context. Only a verified opaque same-origin URL can pass.
+- `AGENPAZ_BROWSER_CART_MODE=partner` additionally requires
+  `AGENPAZ_PARTNER_SESSION_VERIFIED=1` on web and worker, and the partner's
+  embedded browser service. The partner claims the exact page once using
+  its existing checkout idempotency key and URL. It returns the private
+  adoption receipt as `guestCartReceipt` on the checkout confirmation card.
+  The worker cancels on a missing or wrong receipt. Never switch modes on
+  failure. This requires partner certification before production activation.
+
+**Rollout.** Deploy reviewed merges to main using their triggered workflows.
+Verify web, worker and gateway versions, purchase OIDC audience, issuer bindings,
+seller decision functions, migration 295, 318, 329 for hosted terms, 330 for
+seller binding, and existing negative-observation tables. Disabled migrations
+need separate approval. Configure the following through the approved rollout.
+
+- Verify the trusted purchase OIDC hop, both A2A token and checkout steps on
+  the payment worker, and the partner's guest-card setup contract. Web and
+  worker need `SELLER_EXCLUSION` enabled and working pinned product reads.
+  Keep the grant empty if the partner cannot complete guest checkout.
+  Keep the VIC order path off for deferred carts. Deploy capable workers
+  before enabling form reads on web. Keep worker settings stable until
+  outstanding purchases drain, including during rollback.
+- Enable only validated adapters and approved agent IDs. Check authenticated
+  ChatGPT and partner previews independently. Stop for buyer approval before
+  start. Roll back new grants first. Keep worker protections,
+  exclusion checks and evidence available until in-flight orders drain.
 
 #### Installed Shopify storefronts
 

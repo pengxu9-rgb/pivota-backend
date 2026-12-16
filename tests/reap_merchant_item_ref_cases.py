@@ -1195,29 +1195,53 @@ async def test_link_prepare_hidden_gates_answer_before_the_market(client, monkey
     assert response.status_code == 404 and error(response) == "not_available", response.text
 
 
-async def test_link_prepare_woo_seller_answers_before_the_market(client, monkeypatch, link_pilot):
-    # The Shopify-only lane is a lane gate (configuration only): dark, market or not, as on the create.
+async def test_link_prepare_woo_seller_is_refused_by_market_like_any_seller(client, monkeypatch, link_pilot):
+    # Since #3164 a WooCommerce seller is a store fact (its live page is read on the dynamic path), not a lane gate:
+    # an unserved market is refused by name before it, exactly as for any seller, and that refusal reads only the
+    # request, so it reveals nothing about the store. A served market still answers dark for it here.
     import routes.agent_commerce_woo_cart as woo_cart
 
     await seed(monkeypatch)
     monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
     monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="GB"))
+    assert response.status_code == 400 and error(response) == "market_not_supported", response.text
+    response = await client.post(LINK_PREPARE, json=url_body(market_country="US"))
+    assert response.status_code == 404 and error(response) == "not_available", response.text
+
+
+async def test_link_create_woo_seller_is_refused_by_market_like_any_seller(client, monkeypatch, link_pilot):
+    # The create's twin of the prepare test above: an unserved shipping country at a WooCommerce seller is refused by
+    # name before any store read, as at every seller; a served one answers dark, and nothing is read or written.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    answers = {}
     for market in ("GB", "US"):
-        response = await client.post(LINK_PREPARE, json=url_body(market_country=market))
-        assert response.status_code == 404 and error(response) == "not_available", (market, response.text)
+        request = url_create_body(selected, f"woo-market-{market}")
+        request["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+        request["buyer"]["shipping_address"]["country"] = market
+        response = await client.post(DOOR, json=request)
+        answers[market] = (response.status_code, error(response))
+    assert answers == {"GB": (400, "market_not_supported"), "US": (404, "not_available")}, answers
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
 
 
 @pytest.mark.parametrize("gate, expected", [
     ("not_pilot", (404, "not_available")), ("lane_off", (404, "not_available")),
     ("wrong_rail", (404, "not_available")), ("not_cart_link", (404, "not_available")),
-    ("woo_seller", (404, "not_available")),
     # A lane item named by URL is malformed (the URL is the cart-link lane's selector): refused as malformed first.
     ("not_cart_link_by_url", (400, "invalid_request")),
 ])
 async def test_link_create_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate, expected):
     # The create's dark gates hide whether this caller may use the lane, on which rail, for which item, at which
     # seller: each answers first, exactly as it does for a served market, and never `market_not_supported`.
-    import routes.agent_commerce_woo_cart as woo_cart
     from services.payment_orchestration import router as rails
 
     await seed(monkeypatch)
@@ -1226,9 +1250,6 @@ async def test_link_create_hidden_gates_answer_before_the_market(client, monkeyp
         monkeypatch.setenv(rails.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
     elif gate == "lane_off":
         monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
-    elif gate == "woo_seller":
-        monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
-        monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
     forbid_resolution(monkeypatch)
     before = await unchanged_state()
     answers = {}
