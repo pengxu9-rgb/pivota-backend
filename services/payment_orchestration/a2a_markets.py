@@ -138,8 +138,9 @@ MARKET_NOT_SUPPORTED = "market_not_supported"
 def market_not_supported_refusal(field: str, value: str) -> Any:
     """The refusal (`services.reap_agentic_purchase.PurchaseRefused`), with its data for the wire on `market_refusal`:
     the request field that named the market, its value (a code that already passed its format check), and the
-    markets served (`served_markets`; with the currencies on when the market came from the currency). Decided from the request and this
-    module's setting alone, never from a store or a seller. The refusal's message carries no request value.
+    markets served (`served_markets`; with the currencies on when the market came from the currency). Decided from
+    the request and this module's setting alone, never from a store or a seller. The refusal's message carries no
+    request value.
 
     THE ONE BUILDER, for every route that answers it (the product-link prepare and create, routes/
     agent_commerce_purchases.py; the product-selection create, routes/agent_product_selections.py)."""
