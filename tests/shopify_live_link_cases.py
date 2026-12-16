@@ -492,9 +492,13 @@ async def test_318_down_is_refused_while_evidence_exists_and_drops_the_empty_tab
     assert await database.fetch_val("SELECT to_regclass('public.a2a_shopify_link_evidence') IS NULL")
 
 
+from tests.store_check_fixtures import apply_331, reset_store_checks, verdict_rows  # noqa: E402,F401
+
+
 @pytest.fixture
 async def public_shop(connected, monkeypatch):
     """Same real routes with no installed merchant or Storefront credential."""
+    await reset_store_checks()
     await database.execute("DELETE FROM merchant_stores")
     monkeypatch.delenv(live._STORES)
     monkeypatch.delenv(live._SWITCH)
@@ -710,7 +714,7 @@ async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepa
     await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain=:h", {"h": DOMAIN})
     try:
         yield SimpleNamespace(caller=caller, headers={policy.HEADER: policy.VERSION}, calls=public_shop.calls,
-                              routes=routes, policy=policy, real_condition=real_condition)
+                              routes=routes, policy=policy, real_condition=real_condition, shop=public_shop)
     finally:
         await database.execute("DELETE FROM merchant_purchasability WHERE merchant_domain=:h", {"h": DOMAIN})
 
@@ -775,8 +779,8 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
 
 @pytest.mark.parametrize("case", [
     "other", "wildcard", "checkout_token", "empty_scope", "unverified", "no_header", "version",
-    "block", "unreadable", "negative", "no_payment", "cards_false", "wrong_currency",
-    "exclusion_disabled", "seller_excluded", "tierb_veto", "disabled", "untagged",
+    "block", "unreadable", "store_negative", "checkout_negative",
+    "exclusion_disabled", "seller_excluded", "disabled", "untagged",
 ])
 async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, monkeypatch, case):
     d = dynamic_shop
@@ -801,9 +805,6 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
         monkeypatch.setattr(d.policy.sx, "seller_exclusion_enabled", lambda: False)
     elif case == "seller_excluded":
         d.policy.sx.require_seller_not_excluded.side_effect = live.sx.SellerRefused("seller_excluded")
-    elif case == "tierb_veto":
-        await database.execute("""INSERT INTO tierb_cart_link_eligibility (shop_domain,market,verdict,checked_at)
-                               VALUES (:h,'US','LOGIN_REQUIRED',CURRENT_TIMESTAMP)""", {"h": DOMAIN})
     elif case == "disabled":
         await database.execute("""INSERT INTO reap_agentic_eligibility
             (merchant_domain,product_key,variant_key,market_country,enabled)
@@ -811,12 +812,12 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
     elif case == "untagged":
         body["payment_preference"].pop("source")
     else:
-        await database.execute("""INSERT INTO merchant_purchasability
-            (merchant_domain, market_country, vantage, verdict, checked_at, card_available, landed_currency)
-            VALUES (:h, 'US', :v, :verdict, CURRENT_TIMESTAMP, :available, :currency)""",
-            {"h": DOMAIN, "v": d.policy.cards.buyer_vantage(), "available": case != "cards_false",
-             "currency": "CAD" if case == "wrong_currency" else "USD",
-             "verdict": {"negative": "LOGIN_REQUIRED", "no_payment": "NO_CARD_PAYMENT"}.get(case, "ELIGIBLE")})
+        # A store-side negative from a live read (the prepare above recorded the first-sight positive it replaces).
+        from db import agenpaz_store_verdicts as verdicts
+
+        assert await verdicts.record_negative(
+            "www." + DOMAIN, "US", "card_not_accepted" if case == "store_negative" else "no_guest_checkout",
+            source="first_sight" if case == "store_negative" else "checkout")
     if case != "untagged":
         res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
         assert res.status_code in (403, 404, 409), res.text
@@ -838,6 +839,7 @@ async def test_dynamic_standing_vetoes(client, dynamic_shop, case, monkeypatch):
     else:
         store.may_show.return_value = admission.MayShow(False, "unverified", case)
     for path, body in [(LINK_PREPARE, preview()), (DOOR, start())]:
+        await forget_first_sights()  # each call is judged on the veto, not on the first sight the last one spent
         res = await client.post(path, json=dict(body, quantity=1), headers=d.headers)
         assert res.status_code in (404, 409), res.text
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
@@ -1082,9 +1084,122 @@ async def test_first_sight_structured_page_requires_absent_native_api(
     monkeypatch.setattr(links, "_read", read)
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
     assert not reads
+    assert await verdict_rows() == []  # a 403 from the API route is not the store's verdict on checkout
+    await forget_first_sights()  # that read spent the host's first sight (test_store_check_own_error_...)
     public_shop.status = 404
     res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
     assert res.status_code == 200, res.text
     assert reads == [(DOMAIN, path)]
     offer["acceptedPaymentMethod"] = ["Cash"]
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
+    # The store's own Offer names no card: a store negative, and the next try is refused before any read.
+    assert await verdict_rows() == [(DOMAIN, "US", "negative", "first_sight", "card_not_accepted")]
+    assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code == 404
+    assert len(reads) == 2
+
+
+# ── the shared store budget and the live store verdicts (store_fetch_budget, agenpaz_store_verdicts) ──────────────
+
+async def forget_first_sights():
+    await database.execute("DELETE FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:first:%'")
+
+
+async def _buckets():
+    return {r[0]: int(r[1]) for r in await database.fetch_all(
+        "SELECT bucket, leases FROM crawl_egress_pacer WHERE bucket LIKE 'store_check:%'")}
+
+
+async def test_store_check_first_sight_records_a_positive_and_is_not_taken_again(client, dynamic_shop):
+    """The real route reads the store once as a first sight, records the positive, and the create that follows
+    (a positive inside its TTL) reads the store again without a second first sight."""
+    d = dynamic_shop
+    payload = dict(preview(), quantity=1)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 200, res.text
+    assert len(d.calls) == 1
+    assert await verdict_rows() == [(DOMAIN, "US", "positive", "first_sight", "first_sight_passed")]
+    buckets = await _buckets()
+    assert buckets["store_check:first:" + DOMAIN] == 1 and buckets["store_check:host:" + DOMAIN] == 1
+    assert [b for b in buckets if b.startswith("store_check:agent:")] != []
+    # The first-sight bucket is spent for ten minutes, and the positive needs none.
+    res = await client.post(DOOR, headers=d.headers, json=dict(start(), quantity=1))
+    assert res.status_code == 202, res.text
+    assert (await _buckets())["store_check:first:" + DOMAIN] == 1
+    assert len(d.calls) == 2
+
+
+async def test_store_check_own_error_is_no_negative_and_the_next_first_sight_waits(client, dynamic_shop):
+    """A store 5xx is not the store's verdict: nothing is recorded. The host's first sight is spent all the same,
+    so the next try inside ten minutes is refused before any store request, with a Retry-After."""
+    d = dynamic_shop
+    payload = dict(preview(), quantity=1)
+    mock = d.shop
+    mock.status = 503
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code != 200, res.text
+    assert len(d.calls) == 1
+    assert await verdict_rows() == []
+    mock.status = 200
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 429, res.text
+    retry = int(res.headers["Retry-After"])
+    assert 500 <= retry <= 600
+    assert "store_check_rate_limited" in res.text
+    assert len(d.calls) == 1, "refused before any store request"
+    assert await verdict_rows() == []
+
+
+@pytest.mark.parametrize("age_seconds,refused", [(0, True), (7 * 86400 - 120, True), (7 * 86400 + 120, False)])
+async def test_store_check_a_store_negative_refuses_until_it_expires(client, dynamic_shop, age_seconds, refused):
+    from db import agenpaz_store_verdicts as verdicts
+
+    d = dynamic_shop
+    assert await verdicts.record_negative("www." + DOMAIN, "US", "no_guest_checkout", source="checkout")
+    shift = f"now() - interval '{age_seconds} seconds'" if IS_POSTGRES else f"datetime('now', '-{age_seconds} seconds')"
+    await database.execute(f"UPDATE agenpaz_store_verdicts SET checked_at = {shift}")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    if refused:
+        assert res.status_code == 404, res.text
+        assert len(d.calls) == 0, "an unexpired negative refuses before any store request"
+        assert await verdict_rows() == [(DOMAIN, "US", "negative", "checkout", "no_guest_checkout")]
+    else:
+        assert res.status_code == 200, res.text
+        assert await verdict_rows() == [(DOMAIN, "US", "positive", "first_sight", "first_sight_passed")]
+
+
+async def test_store_check_legacy_index_vetoes_are_not_read(client, dynamic_shop):
+    """Tier B and merchant_purchasability negatives (the legacy index) no longer refuse: only live verdicts do."""
+    d = dynamic_shop
+    await database.execute("""INSERT INTO tierb_cart_link_eligibility (shop_domain,market,verdict,checked_at)
+                              VALUES (:h,'US','LOGIN_REQUIRED',CURRENT_TIMESTAMP)""", {"h": DOMAIN})
+    await database.execute("""INSERT INTO merchant_purchasability
+        (merchant_domain, market_country, vantage, verdict, checked_at, card_available, landed_currency)
+        VALUES (:h, 'US', 'worker', 'NO_CARD_PAYMENT', CURRENT_TIMESTAMP, FALSE, 'CAD')""", {"h": DOMAIN})
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1))
+    assert res.status_code == 200, res.text
+
+
+async def test_store_check_agent_hourly_budget_refuses_with_retry_after(client, dynamic_shop, monkeypatch):
+    from services.payment_orchestration import store_fetch_budget as budget
+
+    d = dynamic_shop
+    monkeypatch.setenv(budget.AGENT_PER_HOUR, "1")
+    payload = dict(preview(), quantity=1)
+    assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 200
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
+    assert res.status_code == 429, res.text
+    assert 3500 <= int(res.headers["Retry-After"]) <= 3600
+    assert len(d.calls) == 1
+    # The host's own bucket was not charged by the refused take (all or none).
+    assert (await _buckets())["store_check:host:" + DOMAIN] == 1
+
+
+async def test_store_check_flags_off_writes_no_budget_or_verdict(client, connected):
+    """An installed store's credentialed read (the path that predates the AgenPaz lanes) spends no store budget and
+    records no verdict: with the AgenPaz flags off nothing here is touched."""
+    await reset_store_checks()
+    res = await client.post(LINK_PREPARE, json=preview())
+    assert res.status_code == 200, res.text
+    assert len(connected.calls) == 1
+    assert await _buckets() == {}
+    assert await verdict_rows() == []

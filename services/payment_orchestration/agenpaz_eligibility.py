@@ -6,16 +6,14 @@ The rail performs guest card checkout after consent, independently of UCP and AC
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import os
 import re
-import time
 
-from db import merchant_purchasability as cards, tierb_cart_link_eligibility as tierb
+from db import agenpaz_store_verdicts as verdicts
 from db.database import database
 from db.reap_agentic_ledger import merchant_disabled
 from services import pinned_fetch, test_merchant_policy
-from services.payment_orchestration import agent_run_condition, router
+from services.payment_orchestration import agent_run_condition, router, store_fetch_budget as budget
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import agent_admission as admission, exclusion_check as sx
 from services.tierb_cart_link_merchants import canonical_merchant_domain
@@ -53,48 +51,35 @@ class SellerScope:
         return bool(self.seller and self.seller == merchant_id)
 
 
-# These negative observations concern the whole store. A missing observation, a
-# different item's stock or price, or an expired positive says nothing about this item.
-_VETOES = {"LOGIN_REQUIRED", "PASSWORD_PAGE", "NOT_ACCEPTING_ORDERS", "BLOCKED_UNKNOWN",
-           "CHECKOUT_MARKET_MISMATCH", "NO_CARD_PAYMENT", "CHECKOUT_PREFILL_MISSING"}
-
-
-def _recent_veto(row, *, card_check: bool = False) -> bool:
-    if not row:
-        return False
-    incompatible = card_check and (row["card_available"] == 0 or row["landed_currency"] not in (None, "USD"))
-    if not incompatible and row["verdict"] not in _VETOES:
-        return False
-    when = row["checked_at"]
-    if isinstance(when, str):
-        when = datetime.fromisoformat(when)
-    if when is None:
-        return True
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return time.time() - when.timestamp() <= 3600 * tierb.effective_max_age_hours()
-
-
-async def clear(host: str) -> bool:
+async def clear(host: str, *, worker: bool = False) -> bool:
+    """Our own controls first (host shape, exclusions on, merchant disabled, run-condition block), then what LIVE
+    reads showed (db/agenpaz_store_verdicts): an unexpired store-side negative refuses; a positive inside its TTL
+    passes; no verdict passes, and the request's first read of the store is then charged as a first-sight check
+    on the shared budget (web only: the worker re-proves the item itself and never starts a first sight). Index
+    rows (Tier B, merchant_purchasability) are not read. Any failure is False."""
     try:
         if not safe_host(host) or not sx.seller_exclusion_enabled() or await merchant_disabled(host, "US"):
             return False
         if await agent_run_condition.block_cause("a2a", host) is not None:
             return False
-        if _recent_veto(await tierb.get_eligibility(host, "US")):
+        standing = await verdicts.standing(host, "US")
+        if standing.negative is not None:
             return False
-        row = await database.fetch_one(
-            """SELECT verdict, checked_at, card_available, landed_currency FROM merchant_purchasability
-                WHERE merchant_domain=:host AND market_country='US' AND vantage=:vantage""",
-            {"host": host, "vantage": cards.buyer_vantage()},
-        )
-        return not _recent_veto(row, card_check=True)
+        if not standing.positive and not worker:
+            budget.need_first_sight(host)
+        return True
     except Exception:
         return False
 
 
+async def first_sight_passed(host: str) -> None:
+    """After a dynamic selection passed every check: record the first sight this request took, if it took one."""
+    if budget.took_first_sight(host):
+        await verdicts.record_positive(host, "US", source="first_sight")
+
+
 async def eligible(host: str, *, worker: bool = False) -> bool:
-    if not await clear(host):
+    if not await clear(host, worker=worker):
         return False
     try:
         await sx.require_seller_not_excluded(domain=host, market="US", worker=worker,

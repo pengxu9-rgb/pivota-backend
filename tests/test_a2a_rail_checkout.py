@@ -100,6 +100,9 @@ async def _db():
     for table in tables:
         await database.execute(f"DROP TABLE IF EXISTS {table}")
     await ensure_required_schema_light()
+    from tests.store_check_fixtures import reset_store_checks
+
+    await reset_store_checks()
     if not IS_POSTGRES:
         yield
         return
@@ -5820,6 +5823,14 @@ async def test_guest_card_uses_partner_setup_without_protocol_discovery(monkeypa
     data = dict({"merchant": "merchant.example", "cardLast4": "3478", "cardBrand": "visa"}, **(change or {}))
     rail = _approved(Rail(), setup_answer=_confirm_with(data)).on("checkout.confirm#cancel", CANCELLED)
     assert await _step(rail, pid) == ("failed" if change else "placing")
+    from tests.store_check_fixtures import verdict_rows
+
+    # Only the store's own refusal on the checkout's card is a store verdict; another merchant or a missing brand
+    # is not the store's answer, and a placed checkout is not yet a completed one.
+    store_reason = {"login_required": "login_required", "card_available": "card_not_accepted"}.get(
+        next(iter(change or {}), None))
+    assert await verdict_rows() == (
+        [("merchant.example", "US", "negative", "checkout", store_reason)] if store_reason else [])
     assert rail.actions() == ["payment.visa-action-required#paid", "checkout.setup#submit",
                               "checkout.confirm#cancel" if change else "checkout.confirm#confirm"]
     condition.checkout_facts.run_condition_answer.assert_not_awaited()
@@ -5855,6 +5866,83 @@ async def test_guest_cart_requires_this_approval_and_never_relays_the_anchor(mon
     else:
         resolve.assert_awaited_once_with(req)
         assert provider.sent()[1]["payload"]["checkout_url"] == resolved
+
+
+@pytest.mark.parametrize("failure,recorded", [
+    ("store_refused", "guest_cart_unavailable"), ("login_wall", "login_required"), ("timeout", None),
+    ("our_check", None), ("budget", None),
+])
+async def test_guest_cart_failure_records_only_the_stores_own_refusal(monkeypatch, failure, recorded):
+    """The real relay and worker: a guest cart the STORE refused records a store negative for a dynamic purchase;
+    a timeout, a check of ours or the budget fails the cart the same way and records nothing."""
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import guest_cart, store_fetch_budget
+    from tests.store_check_fixtures import verdict_rows
+
+    pid = await _approving()
+    if IS_POSTGRES:
+        from pathlib import Path
+        from tests.store_check_fixtures import one_part
+
+        async with database.transaction():
+            for statement in one_part(Path(__file__).parents[1] / "db/migrations/330_agenpaz_seller.sql.disabled"):
+                await database.execute(statement)
+    anchor = "https://merchant.example/item/one"
+    await database.execute("""UPDATE a2a_rail_purchases SET product_key=:key, checkout_url=:url,
+                              agenpaz_seller_id='merch_fixture' WHERE id=:pid""",
+                           {"key": guest_cart.FORM_PREFIX + "post.fixture:123", "url": anchor, "pid": pid})
+    monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=None))
+    raised = {"store_refused": guest_cart.links.StoreSide("guest_cart_unavailable"),
+              "login_wall": guest_cart.links.StoreSide("login_required"), "timeout": TimeoutError(),
+              "our_check": ValueError(), "budget": store_fetch_budget.StoreCheckRateLimited(5)}[failure]
+    monkeypatch.setattr(guest_cart, "resolve", AsyncMock(side_effect=raised))
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == "failed"
+    assert (await _row(pid))["last_error_code"] == "guest_cart_unavailable"
+    assert await verdict_rows() == (
+        [("merchant.example", "US", "negative", "checkout", recorded)] if recorded else [])
+
+
+async def test_guest_cart_over_the_store_budget_is_held_with_nothing_sent(monkeypatch):
+    """The relay reserves the whole cart's store requests first: over budget, nothing is sent, no write is pending,
+    and the lease goes back for the next tick."""
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import guest_cart, store_fetch_budget
+
+    pid = await _approving()
+    await database.execute("""UPDATE a2a_rail_purchases SET product_key=:key, checkout_url=:url WHERE id=:pid""",
+                           {"key": guest_cart.FORM_PREFIX + "post.fixture:123",
+                            "url": "https://merchant.example/item/one", "pid": pid})
+    monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=None))
+    resolve = AsyncMock(return_value="https://merchant.example/checkout/ephemeralkey123")
+    monkeypatch.setattr(guest_cart, "resolve", resolve)
+    # Another worker's carts spent this host's minute.
+    scope = store_fetch_budget.enter("agent_other", worker=True)
+    try:
+        await store_fetch_budget.spend("www.merchant.example", 12)
+    finally:
+        store_fetch_budget.leave(scope)
+    rail = _approved(Rail())
+    assert await _step(rail, pid) == worker.STORE_CHECK_RATE_LIMITED
+    row = await _row(pid)
+    # The schedule the row carried is kept; the reason rides after it.
+    assert row["last_error_code"] == "paid_sent:0:visa:" + worker.STORE_CHECK_RATE_LIMITED
+    assert row["pending_write"] is None
+    assert row["state"] == "awaiting_authorization" and rail.actions() == []
+    resolve.assert_not_awaited()
+
+
+@pytest.mark.parametrize("seller", ["merch_fixture", None])
+async def test_a_completed_dynamic_checkout_records_a_positive_and_a_legacy_one_nothing(seller):
+    from types import SimpleNamespace
+    from tests.store_check_fixtures import verdict_rows
+
+    pid = await _approving()
+    row = dict(await _row(pid), agenpaz_seller_id=seller, merchant_domain="www.merchant.example")
+    step = SimpleNamespace(row=row, id=pid, worker=W)
+    assert await worker._settled(step, {"state": "completed", "claimed_by": None}, "completed") == "completed"
+    assert await verdict_rows() == (
+        [("merchant.example", "US", "positive", "checkout", "checkout_completed")] if seller else [])
 
 
 @pytest.mark.parametrize("fail", [False, True])

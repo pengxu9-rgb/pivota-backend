@@ -17,6 +17,8 @@ from db.database import database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
 from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
+from services.payment_orchestration import store_fetch_budget
+from db import agenpaz_store_verdicts as verdicts
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
@@ -66,8 +68,18 @@ class _NoStoreApi(ValueError):
     """An absent native route may still have a structured product page."""
 
 
+class StoreSide(ValueError):
+    """The STORE's own answer refuses us (db/agenpaz_store_verdicts.STORE_REASONS), not a check of ours, a
+    timeout or a parse we could not do. Recorded as a store negative where it ends a check."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     """One credential-free, bounded HTTPS GET. Ignore all links in the response."""
+    await store_fetch_budget.spend(host)
     addresses = await pinned_fetch.resolve_public_addresses(host)
     refused = pinned_fetch.refused_lb_ip_digests()
     if refused:
@@ -200,8 +212,12 @@ def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
         offer, = offer
     sku = product["sku"]
     if (product.get("url", url) != url or offer.get("url", url) != url or offer["@type"] != "Offer"
-            or offer.get("sku", sku) != sku or not _accepts_cards(offer)
-            or offer["availability"] != "https://schema.org/InStock"
+            or offer.get("sku", sku) != sku):
+        raise ValueError()
+    if not _accepts_cards(offer):
+        # The store's own Offer lists its payment methods, and no card is among them.
+        raise StoreSide("card_not_accepted")
+    if (offer["availability"] != "https://schema.org/InStock"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sku)):
         raise ValueError()
     checkout_path = None
@@ -335,6 +351,9 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         return result
     except PurchaseRefused:
         raise
+    except StoreSide as exc:
+        await verdicts.record_negative(host, "US", exc.reason, source="checkout" if existing else "first_sight")
+        raise PurchaseRefused("row_variant_unverified") from None
     except Exception:
         raise PurchaseRefused("row_variant_unverified") from None
 

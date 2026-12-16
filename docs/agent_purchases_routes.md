@@ -727,9 +727,29 @@ and buyer. An exact owner replay returns before fresh merchant reads.
 
 - Keep seller exclusions, operator vetoes, open rail blocks, quarantine,
   marketplace, test-store and seller standing checks. Unreadable controls refuse
-  admission. Missing Tier B and card observations are allowed. Recent store-wide
-  refusals such as login required, no card payment or wrong market still veto
-  within the Tier B freshness window. Variant stock and price come from the item.
+  admission. Variant stock and price come from the item.
+- **Store verdicts come from live reads only** (migration 331,
+  `agenpaz_store_verdicts`). Tier B and `merchant_purchasability` rows are not
+  read. An unexpired store-side negative refuses (`AGENPAZ_STORE_NEGATIVE_DAYS`,
+  default 7). A positive passes without a new first sight for
+  `AGENPAZ_STORE_POSITIVE_HOURS` (default 24). With no verdict, the request's
+  first store read is a first-sight check. A passed check or a completed
+  checkout records a positive. A negative is recorded only for the store's own
+  refusal: `card_not_accepted` (its Offer lists no card, or the checkout card
+  says so), `login_required`, `no_guest_checkout`, `guest_cart_unavailable` (a
+  fresh 401, 403 or 405 on a cart action), `checkout_pay_disabled`. Our own
+  errors, timeouts, store 5xx and 429 answers and the budget below record
+  nothing.
+- **One shared store budget** (`store_fetch_budget`, rows of
+  `crawl_egress_pacer`): one first sight per store host per
+  `AGENPAZ_STORE_FIRST_SIGHT_SECONDS` (default 600);
+  `AGENPAZ_STORE_HOST_PER_MINUTE` (default 12) requests per host, web and
+  worker together, of which the web may use all but
+  `AGENPAZ_STORE_HOST_WORKER_RESERVE` (default 4); and
+  `AGENPAZ_STORE_AGENT_PER_HOUR` (default 120) requests per agent. A refusal is
+  429 `store_check_rate_limited` with `Retry-After` and `retry_after_seconds`.
+  The worker reserves a guest cart's six requests before the relay and, over
+  budget, holds the purchase with nothing sent.
 - The approved guest-card path requires neither UCP nor ACP. A negative census
   result, no published profile or an unavailable protocol service does not
   block it. An open merchant block still wins. The separate legacy run
@@ -826,7 +846,7 @@ or raw page data crosses the browser RPC.
 **Rollout.** Deploy reviewed merges to main using their triggered workflows.
 Verify web, worker and gateway versions, purchase OIDC audience, issuer bindings,
 seller decision functions, migration 295, 318, 329 for hosted terms, 330 for
-seller binding, and existing negative-observation tables. Disabled migrations
+seller binding, 331 for store verdicts, and the `crawl_egress_pacer` table (251). Disabled migrations
 need separate approval. Configure the following through the approved rollout.
 
 - Verify the trusted purchase OIDC hop, both A2A token and checkout steps on

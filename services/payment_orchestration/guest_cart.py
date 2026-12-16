@@ -101,6 +101,9 @@ class _Session:
             self.cookies.extract_cookies(response)
             if cart_action and response.status_code in (302, 303):
                 return response.headers["Location"], None
+            if cart_action and response.status_code in (401, 403, 405):
+                # The store's fresh answer refuses a guest cart action (never a 429 or a 5xx: those are not its verdict).
+                raise links.StoreSide("guest_cart_unavailable")
             if (response.status_code != 200 or response.headers["Content-Type"].split(";")[0].strip().lower() != mime
                     or (graphql and response.headers.get("X-Shopify-API-Version") != live._VERSION)):
                 raise ValueError()
@@ -174,8 +177,10 @@ class _CartPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if (tag == "base" or (tag == "meta" and a.get("http-equiv", "").lower() == "refresh")
-                or (tag == "input" and a.get("type", "").lower() == "password")):
+        if tag == "input" and a.get("type", "").lower() == "password":
+            # The store's cart or checkout page asks for a sign-in: no guest checkout for us.
+            raise links.StoreSide("login_required")
+        if tag == "base" or (tag == "meta" and a.get("http-equiv", "").lower() == "refresh"):
             raise ValueError()
         if tag == "a" and "checkout" in a.get("href", "").lower():
             self.links.append(a["href"])

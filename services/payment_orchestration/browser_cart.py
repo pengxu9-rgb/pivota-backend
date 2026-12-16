@@ -84,6 +84,10 @@ async def inspect_product(host, path, variant):
     platform = strategy()
     if not platform:
         raise ValueError()
+    # The browser service reads the store page for us: one request from the shared outbound budget.
+    from services.payment_orchestration import store_fetch_budget
+
+    await store_fetch_budget.spend(host)
     proof = await _call("inspect", dict(host=host, path=path, variant=variant, strategy=platform))
     if (set(proof) != {"name", "brand", "unit", "control", "variant", "currency", "quantity", "observed"}
             or proof["variant"] != variant or proof["currency"] != "USD"

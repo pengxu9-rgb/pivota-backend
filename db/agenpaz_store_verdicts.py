@@ -1,0 +1,134 @@
+"""db/agenpaz_store_verdicts.py -- what live store reads showed about a store, for the AgenPaz product-link lanes
+(migration 331, hand-applied).
+
+ONE ROW PER STORE HOST (www folded) AND MARKET: the latest verdict a LIVE read or a checkout gave.
+  * `positive`: a first-sight check passed (source `first_sight`), or a checkout completed (`checkout`);
+  * `negative`: a check or a checkout failed for a reason the STORE gave (`reason`: card_not_accepted,
+    login_required, no_guest_checkout, guest_cart_unavailable, checkout_pay_disabled). Our own errors, timeouts
+    and rate limits are never written here.
+
+NEVER BUILT FROM THE INDEX. Nothing here reads catalog, Tier B or merchant_purchasability rows: only the
+recorders below, called from the live paths, write it.
+
+EXPIRY IS READ TIME. A row is never deleted to expire it: `standing` compares `checked_at` with the dials
+(`AGENPAZ_STORE_NEGATIVE_DAYS`, default 7; `AGENPAZ_STORE_POSITIVE_HOURS`, default 24), so a dial change applies
+at once. An expired row is as if absent.
+
+WHO WINS. A negative and a checkout positive replace whatever is there. A first-sight positive never replaces an
+unexpired negative (a product read does not prove the checkout a negative was about).
+
+UNREADABLE IS NOT CLEAR. `standing` raises on any database error (a missing table included); the caller refuses.
+A recorder never raises: a lost record is logged.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+from db.database import IS_POSTGRES, database
+
+logger = logging.getLogger(__name__)
+
+TABLE = "agenpaz_store_verdicts"
+NEGATIVE_DAYS = "AGENPAZ_STORE_NEGATIVE_DAYS"
+POSITIVE_HOURS = "AGENPAZ_STORE_POSITIVE_HOURS"
+
+STORE_REASONS = frozenset({
+    "card_not_accepted", "login_required", "no_guest_checkout", "guest_cart_unavailable", "checkout_pay_disabled",
+})
+POSITIVE_REASONS = frozenset({"first_sight_passed", "checkout_completed"})
+SOURCES = frozenset({"first_sight", "checkout"})
+
+
+def _dial(name: str, default: float, low: float, high: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        logger.error("agenpaz_store_verdicts: %s=%r is not usable; using %s", name, raw, default)
+        return default
+    return min(high, max(low, value))
+
+
+def negative_seconds() -> float:
+    return _dial(NEGATIVE_DAYS, 7, 1 / 24, 90) * 86400
+
+
+def positive_seconds() -> float:
+    return _dial(POSITIVE_HOURS, 24, 1 / 60, 24 * 30) * 3600
+
+
+def fold(host: str) -> str:
+    return str(host or "").strip().lower().rstrip(".").removeprefix("www.")
+
+
+@dataclass(frozen=True)
+class Standing:
+    negative: Optional[str] = None  # the store's reason, while unexpired
+    positive: bool = False  # a positive inside its TTL
+
+
+_AGE_PG = "CAST(EXTRACT(EPOCH FROM (now() - checked_at)) AS DOUBLE PRECISION)"
+_AGE_SQLITE = "((julianday('now') - julianday(checked_at)) * 86400.0)"
+
+_READ = """SELECT verdict, reason, {age} AS age_seconds FROM agenpaz_store_verdicts
+            WHERE store_host = :host AND market_country = :market"""
+
+
+async def standing(host: str, market: str) -> Standing:
+    row = await database.fetch_one(_READ.format(age=_AGE_PG if IS_POSTGRES else _AGE_SQLITE),
+                                   {"host": fold(host), "market": market})
+    if row is None:
+        return Standing()
+    age = float(row["age_seconds"])
+    if row["verdict"] == "negative":
+        return Standing(negative=row["reason"]) if age <= negative_seconds() else Standing()
+    return Standing(positive=age <= positive_seconds())
+
+
+_UPSERT = """
+    INSERT INTO agenpaz_store_verdicts AS v (store_host, market_country, verdict, source, reason, checked_at)
+    VALUES (:host, :market, :verdict, :source, :reason, CURRENT_TIMESTAMP)
+    ON CONFLICT (store_host, market_country) DO UPDATE
+       SET verdict = EXCLUDED.verdict, source = EXCLUDED.source, reason = EXCLUDED.reason,
+           checked_at = EXCLUDED.checked_at
+     {where}
+    """
+# A first-sight positive leaves an unexpired negative standing.
+_KEEP_NEGATIVE = "WHERE NOT (v.verdict = 'negative' AND {age} <= CAST(:negative_seconds AS DOUBLE PRECISION))"
+
+
+async def _write(host: str, market: str, verdict: str, source: str, reason: str) -> bool:
+    keep = verdict == "positive" and source == "first_sight"
+    sql = _UPSERT.format(where=_KEEP_NEGATIVE.format(
+        age=(_AGE_PG if IS_POSTGRES else _AGE_SQLITE).replace("checked_at", "v.checked_at")) if keep else "")
+    params = {"host": fold(host), "market": market, "verdict": verdict, "source": source, "reason": reason}
+    if keep:
+        params["negative_seconds"] = negative_seconds()
+    try:
+        await database.execute(sql, params)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a lost record never fails the purchase it describes
+        logger.warning("agenpaz_store_verdicts: %s not recorded host=%s error_type=%s",
+                       verdict, fold(host), type(exc).__name__)
+        return False
+
+
+async def record_negative(host: str, market: str, reason: str, *, source: str) -> bool:
+    if reason not in STORE_REASONS or source not in SOURCES:
+        raise ValueError("not a store-side reason")
+    return await _write(host, market, "negative", source, reason)
+
+
+async def record_positive(host: str, market: str, *, source: str) -> bool:
+    if source not in SOURCES:
+        raise ValueError("source")
+    reason = "first_sight_passed" if source == "first_sight" else "checkout_completed"
+    return await _write(host, market, "positive", source, reason)

@@ -1,0 +1,66 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing): the boot runner never reads it. Applied by hand, as a
+-- gated one-off with its own go, with scripts/ops/apply_parted_migration.py (dry run by default; --apply), after its
+-- PR is deployed and BEFORE AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS names any agent. Until it is applied the AgenPaz
+-- eligibility read fails and every dynamic product link is refused (services/payment_orchestration/
+-- agenpaz_eligibility.clear), so the code may ship first.
+--
+-- 331: WHAT LIVE STORE READS SHOWED ABOUT A STORE. One row per store host (www folded) and market: the latest
+-- positive (a first-sight check passed, a checkout completed) or negative (a store-side failure, with its reason).
+-- Written only by live reads and checkouts (db/agenpaz_store_verdicts.py); never built from the index. Expiry is
+-- read time: no job deletes a row. No buyer, purchase, price or payment detail is stored.
+--
+-- ONE PART, ONE TRANSACTION. A new table, no foreign key: no lock on any existing table.
+--
+-- A TABLE THAT ALREADY EXISTS is not repaired by CREATE TABLE IF NOT EXISTS, so the part ends by checking the shape
+-- it finds (every column with its type, length and NOT NULL; one primary key and three CHECKs). Any other shape
+-- raises, and the part rolls back with nothing changed. Rerunning it on the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a
+-- dump and restore and under any role's search_path. The reverse is down/331_agenpaz_store_verdicts_down.sql.
+--
+-- schema-guard-exempt: this migration adds no column to an existing table.
+
+-- @part 1-table transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+
+CREATE TABLE IF NOT EXISTS public.agenpaz_store_verdicts (
+    store_host VARCHAR(253) NOT NULL,
+    market_country VARCHAR(2) NOT NULL,
+    verdict VARCHAR(8) NOT NULL
+        CONSTRAINT ck_agenpaz_store_verdicts_verdict CHECK (verdict::text IN ('positive', 'negative')),
+    source VARCHAR(16) NOT NULL
+        CONSTRAINT ck_agenpaz_store_verdicts_source CHECK (source::text IN ('first_sight', 'checkout')),
+    reason VARCHAR(64) NOT NULL,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+    CONSTRAINT pk_agenpaz_store_verdicts PRIMARY KEY (store_host, market_country),
+    CONSTRAINT ck_agenpaz_store_verdicts_reason CHECK (
+        (verdict::text = 'positive' AND reason::text IN ('first_sight_passed', 'checkout_completed'))
+        OR (verdict::text = 'negative' AND reason::text IN ('card_not_accepted', 'login_required', 'no_guest_checkout',
+                                                            'guest_cart_unavailable', 'checkout_pay_disabled')))
+);
+
+DO $shape$
+DECLARE
+    found_columns text;
+    found_constraints text;
+BEGIN
+    SELECT string_agg(c.column_name || ' ' || c.data_type || coalesce('(' || c.character_maximum_length || ')', '')
+                      || CASE WHEN c.is_nullable = 'NO' THEN ' not null' ELSE '' END, ', ' ORDER BY c.column_name)
+      INTO found_columns
+      FROM information_schema.columns c
+     WHERE c.table_schema = 'public' AND c.table_name = 'agenpaz_store_verdicts';
+    SELECT string_agg(k.contype::text, '' ORDER BY k.contype)
+      INTO found_constraints
+      FROM pg_catalog.pg_constraint k
+     WHERE k.conrelid = pg_catalog.to_regclass('public.agenpaz_store_verdicts') AND k.contype IN ('c', 'f', 'p', 'u');
+    IF found_columns IS DISTINCT FROM
+           'checked_at timestamp with time zone not null, market_country character varying(2) not null, '
+        || 'reason character varying(64) not null, source character varying(16) not null, '
+        || 'store_host character varying(253) not null, verdict character varying(8) not null'
+       OR found_constraints IS DISTINCT FROM 'cccp' THEN
+        RAISE EXCEPTION '331 refused: public.agenpaz_store_verdicts exists with another shape (columns %, constraints %)',
+            found_columns, found_constraints;
+    END IF;
+END
+$shape$;

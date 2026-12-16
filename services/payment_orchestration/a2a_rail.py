@@ -876,11 +876,14 @@ class TokenRelay:
     checkout  the answer to `checkout.setup#submit`, or None when it was not sent
     refused   why it was not sent although the answer was THIS purchase's ACTIVE token (a code:
               `network_token_missing`, `davv_missing`, `card_unmappable`, `cart_unavailable`); None otherwise
+    store_reason  with `cart_unavailable`: the store's own refusal (db/agenpaz_store_verdicts.STORE_REASONS), or
+              None when the cart failed on our side (a timeout, a check of ours, the budget)
     """
 
     token: A2AResult
     checkout: Optional[A2AResult] = None
     refused: Optional[str] = None
+    store_reason: Optional[str] = None
 
 
 #: A known credential value shorter than this is matched exactly, never as a substring: an expiry like
@@ -1301,9 +1304,11 @@ class A2ARailClient:
                         url = resolved
                     else:
                         raise ValueError()
-                except Exception:
+                except Exception as exc:
                     # No setup sent. Never fall back to the anchor or retry a possibly created cart.
                     relay.refused = "cart_unavailable"
+                    # Only the store's own refusal is a store verdict (guest_cart.StoreSide); ours never is.
+                    relay.store_reason = getattr(exc, "reason", None) if isinstance(exc, guest_cart.links.StoreSide) else None
                     return relay
             checkout_payload = {
                 "checkout_url": url,

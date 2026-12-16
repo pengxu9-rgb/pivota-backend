@@ -244,6 +244,10 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> t
         host = store.merchant_domain
         if token is not None or not _public_host(host, existing=True, dynamic=store.dynamic):
             raise PurchaseRefused("row_variant_unverified")
+        # A cold store read: one request from the shared outbound budget (an installed store's API is not).
+        from services.payment_orchestration import store_fetch_budget
+
+        await store_fetch_budget.spend(host)
         addresses = await pinned_fetch.resolve_public_addresses(host)
         if store.dynamic:
             refused = pinned_fetch.refused_lb_ip_digests()
