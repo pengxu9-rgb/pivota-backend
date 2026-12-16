@@ -1958,11 +1958,14 @@ def test_a_random_id_never_says_a_number():
     assert "731" in text  # and the text is not empty of digits
 
 
-# ---- the token step names the amount's currency outside USD (measured on the sandbox 2026-12-15 for CAD) ----------
+# ---- the token step names the amount's currency outside USD (measured on the sandbox: CAD 2026-12-15, SGD and AUD
+# 2026-12-16; NZD refused by the provider's approval page 2026-12-16) -------------------------------------------------
 
 
 _MARKET_ADDRESS = {"USD": ADDRESS, "CAD": {**ADDRESS, "city": "Placeholder City", "country": "CA"},
-                   "SGD": {**ADDRESS, "city": "Placeholder City", "country": "SG"}}
+                   "SGD": {**ADDRESS, "city": "Placeholder City", "country": "SG"},
+                   "AUD": {**ADDRESS, "city": "Placeholder City", "country": "AU"},
+                   "NZD": {**ADDRESS, "city": "Placeholder City", "country": "NZ"}}
 
 
 async def _locked_in(currency, monkeypatch, markets="US,CA,SG"):
@@ -2004,8 +2007,19 @@ async def test_a_usd_token_request_is_byte_for_byte_what_it_was(monkeypatch):
     assert rail.sent[2][1] == {"id": "pm_visa", "payment_brand": "visa"}
 
 
+@pytest.mark.parametrize("currency", ["SGD", "AUD"])
+async def test_a_measured_market_names_its_currency_on_the_token_request(monkeypatch, currency):
+    pid = await _locked_in(currency, monkeypatch, markets="US,SG,AU")
+    rail = Rail().on("payment.method-view#submit", _methods(VISA)).on("payment.token-setup#submit", _visa_page())
+    assert await _step(rail, pid) == "approval_page_issued"
+    assert rail.actions() == ["payment.method-view#submit", "payment.token-setup#submit"]
+    assert rail.sent[1][1] == {"amount_cents": 5149, "external_transaction_id": ORDER, "payment_method_id": "pm_visa",
+                               "currency": currency}
+
+
 async def test_a_market_that_is_on_but_whose_currency_field_is_unmeasured_mints_nothing(monkeypatch):
-    pid = await _locked_in("SGD", monkeypatch)  # SG switched on; SGD was never measured with the field
+    # NZ switched on; NZD's request was accepted but the provider's approval page refused the currency (2026-12-16)
+    pid = await _locked_in("NZD", monkeypatch, markets="US,NZ")
     rail = Rail().on("payment.method-view#submit", _methods(VISA))
     assert await _step(rail, pid) == "failed"
     assert rail.actions() == ["payment.method-view#submit"]  # the card read only: no token request
@@ -2022,7 +2036,8 @@ async def test_a_cad_purchase_whose_market_is_off_is_still_refused_as_before(mon
     assert (row["state"], row["last_error_code"]) == ("failed", "token_currency_unsupported")
 
 
-def test_the_measured_currency_field_set_is_cad_only_and_never_usd():
-    assert a2a_rail.TOKEN_CURRENCY_FIELD == frozenset({"CAD"})
+def test_the_measured_currency_field_set_is_cad_sgd_aud_and_never_usd_or_nzd():
+    assert a2a_rail.TOKEN_CURRENCY_FIELD == frozenset({"CAD", "SGD", "AUD"})
     assert "USD" not in a2a_rail.TOKEN_CURRENCY_FIELD
+    assert "NZD" not in a2a_rail.TOKEN_CURRENCY_FIELD  # the provider's approval page refuses NZD
     assert a2a_rail.TOKEN_CURRENCIES == frozenset({"USD"})  # the VIC order set is not widened here
