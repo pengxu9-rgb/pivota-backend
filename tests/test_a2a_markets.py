@@ -252,7 +252,7 @@ def test_no_market_asks_for_a_region_or_postcode_and_the_relay_sends_neither_wit
 
 @pytest.mark.usefixtures("_a2a_router")
 def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped_before_the_purchase(monkeypatch):
-    # JP on, the yen unmeasured (a2a_rail.TOKEN_CURRENCY_FIELD is CAD only): the rail is dropped by name before any
+    # JP on, the yen unmeasured (not in a2a_rail.TOKEN_CURRENCY_FIELD): the rail is dropped by name before any
     # purchase is opened. With no choice the request goes to Reap; an explicit choice is refused.
     from services.payment_orchestration import a2a_rail
 
