@@ -531,7 +531,7 @@ async def _indexed_link(context: AgentContext, host: str, url: str, market: str,
     key = await reap_routes._resolved_product_key(None, url, market)
     row = await database.fetch_one(reap_routes._CART_PRODUCT_SQL, reap_routes._cart_product_params(key, host))
     seller = row["merchant_id"] if row else None
-    await agenpaz.require_seller(host, seller, product_key=key)
+    await agenpaz.require_seller(host, seller, product_key=key, market=market)
     return key, agenpaz.SellerScope(seller)
 
 

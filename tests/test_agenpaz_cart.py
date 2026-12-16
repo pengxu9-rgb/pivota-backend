@@ -223,3 +223,30 @@ def test_cart_resolution_only_product_paths():
     for path in ("/p", "/p/", "/shop/cart/add", "/cart/add.html", "/checkout/p", "/products/../admin",
                  "/collections/skin/products/serum", "/en-us/products/serum"):
         assert not links.product_page(path)
+
+
+@pytest.mark.parametrize("currency,market", [("CAD", "CA"), ("USD", "US")])
+async def test_the_cart_checks_the_seller_in_the_purchases_own_market(monkeypatch, currency, market):
+    """resolve() checks the live seller in the purchase's market, never the US by default: an exclusion that holds
+    only in Canada refuses a CAD purchase's cart, and leaves a USD one alone."""
+    from unittest.mock import AsyncMock
+
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    monkeypatch.setenv("A2A_RAIL_MARKETS", "US,CA")
+    item = dict(handle=PATH, vendor="Brand", product_id="123", variant_id="123", unit_minor=1450, store_id="s",
+                merchant_id="merch_fixture", click_id="clk_fixture1", currency=currency)
+    monkeypatch.setattr(cart, "_evidence", AsyncMock(return_value=item))
+    monkeypatch.setattr(cart.live, "_public_host", lambda *a, **k: True)
+
+    async def require_seller(host, seller, *, market, **kwargs):
+        if market == "CA":
+            raise PurchaseRefused("seller_excluded")
+
+    checked = AsyncMock(side_effect=require_seller)
+    monkeypatch.setattr(cart.policy, "require_seller", checked)
+    req = cart.CartRequest("ap_fixture", "worker", "not-a-cart-key", HOST, ORIGIN + PATH)
+    with pytest.raises((PurchaseRefused, ValueError)) as raised:
+        await cart.resolve(req)
+    assert checked.await_args.kwargs["market"] == market
+    assert isinstance(raised.value, PurchaseRefused) is (market == "CA")

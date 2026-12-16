@@ -795,18 +795,24 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   the item is indexed. The live read is the only source of price, variant, stock
   and currency; the index never prices this path (no live read is a refusal).
   The index is read for exclusion signals only: the sellers and brands of the
-  indexed products matching the item go through the seller-exclusion check. A
+  indexed products matching the item (its own page exactly, optionally with a
+  query, or its product or variant ID) go through the seller-exclusion check,
+  every one of them; more than 200 refuses as `seller_check_unavailable`. A
   Shopify store is read in the buyer's market (Storefront
   `@inContext(country:)`) and priced in its presentment currency, which must be
   the market's. A market is served only when `A2A_RAIL_MARKETS` has it on and
   the token step reads its currency (USD or `a2a_rail.TOKEN_CURRENCY_FIELD`).
-  Otherwise prepare and create answer 400 `market_not_supported` (`field`,
+  The seller check, guest cart included, runs in the purchase's own market,
+  and a checkout's store verdict is recorded only in the market its currency
+  names. Otherwise prepare and create answer 400 `market_not_supported` (`field`,
   `value`, `supported_markets`, and `supported_currencies` when the currency
   named the market), before any store read. Preview lists every live variant
   (`variants`: id, title, options, price, availability); the order re-reads the
   buyer's chosen variant, and the worker re-proves it in its market. Store pages
-  other than Shopify's stay US. Turned off, an open purchase made under it is
-  held, never re-proved the old way.
+  other than Shopify's stay US. Turned off, an open purchase made under it in
+  another currency is held (seller_check_unavailable), never re-proved in the
+  US; an open USD purchase of an item that is not indexed is re-proved by the
+  legacy US live proof, as any dial-off live purchase is.
 
 **Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or

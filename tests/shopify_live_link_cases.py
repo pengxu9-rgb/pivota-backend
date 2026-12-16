@@ -1357,6 +1357,63 @@ async def test_any_item_an_index_exclusion_still_refuses(client, dynamic_shop, m
     assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == d.shop.previous_purchases
 
 
+async def _index_rows_around(item_url, count, *, same_page=False):
+    """`count` more catalog_products rows of this store, each its own brand and seller, on pages whose path merely
+    CONTAINS the item's (or, with `same_page`, on the item's own page). Inserted before the item's own row."""
+    from urllib.parse import urlsplit
+
+    host = urlsplit(item_url).hostname
+    items = [dict(r) for r in await database.fetch_all("SELECT * FROM catalog_products WHERE source_domain=:h",
+                                                       {"h": host})]
+    assert items
+    await database.execute("DELETE FROM catalog_products WHERE source_domain=:h", {"h": host})
+    columns = list(items[0])
+    sql = (f"INSERT INTO catalog_products ({', '.join(columns)}) VALUES ({', '.join(':' + c for c in columns)})")
+    for n in range(count):
+        await database.execute(sql, dict(items[0], product_key=f"{items[0]['product_key']}_other{n:03d}",
+                                         brand=f"Other Brand {n:03d}", merchant_id=f"merch_other_{n:03d}",
+                                         canonical_url=item_url if same_page else f"{item_url}-shade-{n:03d}",
+                                         source_product_id=f"9{n:05d}"))
+    for item in items:
+        await database.execute(sql, item)
+
+
+async def test_any_item_thirty_other_brands_never_hide_the_items_own_excluded_brand(client, dynamic_shop,
+                                                                                  monkeypatch):
+    from unittest.mock import AsyncMock
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    await database.execute("UPDATE catalog_products SET brand='Index Only Brand' WHERE source_domain=:h", {"h": DOMAIN})
+    await _index_rows_around(INDEXED_URL, 30)
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+        if kwargs.get("brand") == "Index Only Brand":
+            raise live.sx.SellerRefused("seller_excluded")
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    monkeypatch.setattr(d.policy.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 409 and error(res) == "seller_excluded", res.text
+    # Only the item's own page was read: no "other shade" page merely containing its path.
+    assert not any(str(b).startswith("Other Brand") for b in seen), seen
+
+
+async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
+
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    _market_response(d.shop, amount="15.25", variant=VARIANT, handle="lip-ink", url=INDEXED_URL, variants=[])
+    await _index_rows_around(INDEXED_URL, live._INDEX_EXCLUSION_ROWS, same_page=True)
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=known_request())
+    assert res.status_code == 503 and error(res) == "seller_check_unavailable", res.text
+
+
 async def test_any_item_another_market_reads_in_its_country_and_currency(client, dynamic_shop, monkeypatch):
     """CA on (A2A_RAIL_MARKETS) and CAD in the provider's list (a2a_rail.TOKEN_CURRENCY_FIELD): the store is read
     in CA, priced in its presentment currency, the cart link pins CA, and the worker re-proves it in CA."""
@@ -1568,6 +1625,30 @@ def test_www_policy_host_and_page_host_rules():
     assert policy.page_host_ok(WWW) is True
     for host in ("www.www." + DOMAIN, "shop." + DOMAIN + ".", "WWW." + DOMAIN, "127.0.0.1"):
         assert policy.page_host_ok(host) is False, host
+
+
+@pytest.mark.parametrize("answer", ["refused", "private", "other_host"])
+def test_www_a_page_host_must_resolve_publicly_on_its_own(monkeypatch, answer):
+    """The canonical host passing is not enough for its www twin: the www host's own address check runs, and a
+    refusal (no public address, a private one, a prod target) refuses the page host. The canonical host needs no
+    second check."""
+    from services.payment_orchestration import agenpaz_eligibility as policy
+
+    asked = []
+
+    def check_url(url, *, refuse_prod_targets):
+        asked.append((url, refuse_prod_targets))
+        if "www." not in url:
+            return (DOMAIN, ["203.0.113.8"])
+        if answer == "other_host":
+            return ("elsewhere.example", ["203.0.113.9"])
+        raise (ValueError if answer == "private" else policy.pinned_fetch.PinnedFetchRefused)("refused")
+
+    monkeypatch.setattr(policy.pinned_fetch, "check_url", check_url)
+    assert policy.page_host_ok(WWW) is False
+    assert (f"https://{WWW}/", True) in asked
+    asked.clear()
+    assert policy.page_host_ok(DOMAIN) is True and asked == [(f"https://{DOMAIN}/", True)]
 
 
 @pytest.mark.parametrize("spelling", ["trailing_slash", "upper_case_handle"])

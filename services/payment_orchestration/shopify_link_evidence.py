@@ -276,6 +276,14 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
     ))
 
 
+_INDEX_EXCLUSION_ROWS = 200
+
+
+def _like_prefix(text: str) -> str:
+    """`text` as a LIKE prefix (ESCAPE '\\'): its own % and _ match only themselves."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
                            *, path: Optional[str] = None, market: str, worker: bool = False) -> None:
     """Under `ANY_ITEM`, the legacy index is read for ONE thing: exclusion signals. The sellers and brands of the
@@ -283,19 +291,28 @@ async def _index_exclusion(store: Store | PublicHost, handle: str, variant: str,
     brand do. Never a price, variant, stock or currency source, and an indexed match alone refuses nothing. Raises
     `PurchaseRefused` with the exclusion's code; an unreadable check refuses."""
     canonical = agenpaz_eligibility.policy_host(store.merchant_domain) or store.merchant_domain
-    params = {"host": canonical, "www": "www." + canonical,
-              "path": "%" + (path or "/products/" + handle) + "%", "vid": variant,
+    page = (path or "/products/" + handle).lower()
+    exact = [f"https://{h}{page}" for h in (canonical, "www." + canonical)]
+    params = {"host": canonical, "www": "www." + canonical, "url": exact[0], "wurl": exact[1],
+              "query": _like_prefix(exact[0] + "?"), "wquery": _like_prefix(exact[1] + "?"), "vid": variant,
               "shop": store.shop_domain if isinstance(store, Store) else store.merchant_domain,
               "merchant": store.merchant_id if isinstance(store, Store) else None, "pid": product_id,
               "pgid": "gid://shopify/Product/" + (product_id or ""), "vgid": "gid://shopify/ProductVariant/" + variant,
               "suffix": "%:" + variant}
+    # The item's own page exactly (optionally with a query), never a page whose path merely contains it; every
+    # match is read (more than _INDEX_EXCLUSION_ROWS refuses as unreadable): none can hide the item's own brand.
     rows = await database.fetch_all(
         """SELECT DISTINCT p.merchant_id, p.brand FROM catalog_products p
             WHERE (lower(trim(p.source_domain)) IN (:host, :www, :shop) OR p.merchant_id = :merchant)
-              AND (lower(p.canonical_url) LIKE :path OR p.source_product_id IN (:pid, :pgid)
+              AND (lower(p.canonical_url) IN (:url, :wurl)
+                   OR lower(p.canonical_url) LIKE :query ESCAPE '\\' OR lower(p.canonical_url) LIKE :wquery ESCAPE '\\'
+                   OR p.source_product_id IN (:pid, :pgid)
                    OR EXISTS (SELECT 1 FROM catalog_skus s WHERE s.product_key = p.product_key
                                 AND (s.source_variant_id IN (:vid, :vgid) OR s.source_variant_id LIKE :suffix)))
-            LIMIT 20""", params)
+            ORDER BY p.merchant_id, p.brand
+            LIMIT """ + str(_INDEX_EXCLUSION_ROWS + 1), params)
+    if len(rows) > _INDEX_EXCLUSION_ROWS:
+        raise PurchaseRefused(sx.SELLER_CHECK_UNAVAILABLE)
     try:
         for row in rows:
             await sx.require_seller_not_excluded(
@@ -512,7 +529,7 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
                            market=market, currency=currency, variants=True)
     if source.dynamic:
         await agenpaz_eligibility.require_seller(host, seller, brand=selection.brand, worker=existing,
-                                                 **({} if market is None else {"market": market}))
+                                                 market="US" if market is None else market)  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
     if market is None:
         if (await _known(store, handle, variant, selection.product_id)
                 or not _public_host(host, existing=existing, dynamic=source.dynamic)):

@@ -313,7 +313,12 @@ async def resolve(req: CartRequest) -> str | browser_cart.Session:
     host = req.host
     if not live._public_host(host, existing=True, dynamic=True):
         raise ValueError()
-    await policy.require_seller(host, item["merchant_id"], brand=item["vendor"], worker=True)
+    # The purchase's own market: its currency's under live.ANY_ITEM (checked in _evidence), else the US.
+    currency = item.get("currency", "USD")  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    market = "US" if currency == "USD" else a2a_markets.market_for_currency(currency)
+    if market is None:
+        raise ValueError()
+    await policy.require_seller(host, item["merchant_id"], brand=item["vendor"], worker=True, market=market)
     if req.product_key.startswith(BROWSER_PREFIX):
         if req.product_key != live.OTHER_PREFIX + item["store_id"] + ":" + item["product_id"]:
             raise ValueError()

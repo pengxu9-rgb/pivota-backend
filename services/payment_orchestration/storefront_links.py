@@ -369,7 +369,7 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
                                          or not v.isprintable() for v in (name, brand))):
             raise ValueError()
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
-        await policy.require_seller(host, seller, brand=brand, worker=existing)
+        await policy.require_seller(host, seller, brand=brand, worker=existing, market="US")  # non-Shopify store pages stay US (#3164)
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
         store = live.Store(host, host, store_id, seller)
         if live.any_item():

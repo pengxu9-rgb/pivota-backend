@@ -639,7 +639,11 @@ async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
 
     host = str(s.row.get("merchant_domain") or "")
     # The purchase's market: the US for USD (every purchase before live_link.ANY_ITEM), else the one its currency names.
-    market = a2a_markets.market_for_currency(s.row.get("currency")) or "US"  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    market = a2a_markets.market_for_currency(s.row.get("currency"))
+    if market is None:
+        # No market its currency names: nothing is recorded (never another market's verdict).
+        logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s: no market", s.id)
+        return
     try:
         if negative is None:
             await verdicts.record_positive(host, market, source="checkout")
@@ -1057,7 +1061,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
                 return SELLER_CHECK_UNAVAILABLE
             if not str(s.row["product_key"]).startswith(live_link.LIVE_PREFIXES):
                 await policy.require_seller(host, s.row["agenpaz_seller_id"],
-                                            product_key=s.row["product_key"], worker=True)
+                                            product_key=s.row["product_key"], worker=True, market=market)
                 return None
         except PurchaseRefused as exc:
             return SELLER_EXCLUDED if exc.reason == SELLER_EXCLUDED else SELLER_CHECK_UNAVAILABLE

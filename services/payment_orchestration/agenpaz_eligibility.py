@@ -127,7 +127,8 @@ async def require_schema() -> None:
 
 
 async def require_seller(host: str, seller: str, *, product_key: str | None = None, brand: str | None = None,
-                         worker: bool = False, market: str = "US") -> None:  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+                         worker: bool = False, market: str) -> None:
+    """The live seller of `host` may sell here, in `market` (required: the purchase's own, never assumed)."""
     host = policy_host(host)
     if (host is None or not isinstance(seller, str) or not seller.strip() or len(seller) > 50
             or not sx.seller_exclusion_enabled()):
