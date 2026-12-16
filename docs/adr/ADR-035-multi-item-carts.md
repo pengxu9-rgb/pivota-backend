@@ -152,7 +152,12 @@ Every answer is checked in a sandbox run before a lane is marked capable.
 **Several stores (D6), Reap:**
 
 11. Each checkout gets its own hosted approval page. Can one buyer approve two or more checkouts, one per store, on one page or with one passkey?
+    *Answered 2026-12-16 by the owner, by analogy (Reap is VIC-ready like the A2A rail's provider; not a statement from
+    Reap):* the same as 13. One Visa passkey verification with a spending limit can cover several stores' checkouts,
+    with one token per store.
 12. Can two or more checkouts on the same enrollment be open at the same time, each with its own single-use credential and amount?
+    *Answered 2026-12-16 by the owner, by the same analogy (see 11):* yes. Several checkouts on one enrollment can be
+    open at once, each with its own token and amount.
 
 **Several stores (D6), the A2A rail's provider:**
 
