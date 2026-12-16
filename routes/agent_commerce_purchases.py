@@ -810,8 +810,15 @@ async def _prepare_link_selection_scoped(
     _require_link_selector(req)
     market = req.market_country.upper()
     currency = a2a_markets.currency_for(market)
+    if not a2a_markets.market_enabled(market):
+        # THE MARKET REFUSAL'S PLACE (the create's is the same): after the agent and lane dark gates (the lane on for
+        # this agent, merchant scope above) and every malformed-request check, and before the store, seller and rail
+        # gates (the rail router, the store's eligibility, the seller exclusions below). It reads only the request
+        # and `A2A_RAIL_MARKETS`, so it reveals nothing about a store or a seller.
+        raise a2a_markets.market_not_supported_refusal("market_country", market)
     if live_link.any_item() and agenpaz.approved(agent_id) and live_link.market_currency(market) is None:
-        # Well formed (two letters, checked by the caller), and not a market the live path serves: by name.
+        # live_link.ANY_ITEM, at this path's own call site: a market switched on but not served (its currency is not
+        # one the token step reads, a2a_markets.served_markets) is refused by name too, never dark.
         raise a2a_markets.market_not_supported_refusal("market_country", market)
     if not _link_market_enabled(market, currency):
         return _dark()
@@ -1104,11 +1111,22 @@ async def _create_attempt_scoped(
     if link_policy and (
         preferred != _link_rail() or req.item_source != "cart_link" or not product_url
         or not _link_prepare_enabled(agent_id)
-        or not _link_market_enabled(market_country, req.expected_currency)
+        or (a2a_markets.market_enabled(market_country)
+            and not _link_market_enabled(market_country, req.expected_currency))
     ):
         return _dark()
     if link_policy:
         _require_link_selector(req)
+        if not a2a_markets.market_enabled(market_country):
+            # A market not on, from the address (two letters, checked above) or from the currency: refused by name.
+            # THE MARKET REFUSAL'S PLACE (prepare's is the same): after the key lookup (a retry replays), the agent
+            # and lane dark gates (the lane's rail, item source and URL, the lane on for this agent, just above) and
+            # every malformed-request check; before the store, seller and rail gates (the Magento evidence, the rail
+            # router, the store's eligibility, the seller exclusions below) and any read or write. It reads only the
+            # request and `A2A_RAIL_MARKETS`, so it reveals nothing about a store or a seller.
+            raise (a2a_markets.market_not_supported_refusal("buyer.shipping_address.country", market_country)
+                   if req.buyer.shipping_address is not None
+                   else a2a_markets.market_not_supported_refusal("expected_currency", str(req.expected_currency)))
     magento_refusals = None
     if req.magento_checkout:
         if not magento_acceptance.preflight_enabled() or not req.buyer.shipping_address:

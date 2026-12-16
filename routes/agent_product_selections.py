@@ -15,9 +15,16 @@ PARTNER CREATE   POST /agent/v2/commerce/product-selections (the gateway's `crea
           gates say today (it opens nothing); another product under the same reference is 409
           idempotency_conflict. A replay never extends or reopens the row.
   GATES   for a new row only, the product-link lane's own, in prepare's order: the lane is on for this agent
-          (`_link_prepare_enabled`) and the agent has merchant scope; US/USD; not a WooCommerce seller; the rail router
-          answers the lane's rail; the store is purchasable, not disabled and Tier B cart-link eligible
-          (`_eligible_link_store`). A lane that is off is the dark 404; a store refusal is its named reason.
+          (`_link_prepare_enabled`) and the agent has merchant scope; not a WooCommerce seller; THE MARKET (below);
+          US/USD switched on; the rail router answers the lane's rail; the store is purchasable, not disabled and Tier
+          B cart-link eligible (`_eligible_link_store`). A lane that is off is the dark 404; a store refusal is its
+          named reason.
+  MARKET  the US only, as before. A well-formed two-letter market the A2A rail does not serve (not in
+          `A2A_RAIL_MARKETS`) is 400 `market_not_supported` (a2a_markets.market_not_supported_refusal, field
+          `market_country`), in prepare's place: after the agent and lane dark gates above, before the store, seller
+          and rail gates. It reads only the request and that setting. Anything else that is not exactly "US" (a served
+          market other than the US, "us", a padded or malformed value) is 400 invalid_request, as before. Such a
+          request never replays a reference's row: the row is always the US.
   ANSWER  201 created | 200 replayed: {selection_id, status, phase, version, expires_at, merchant_domain,
           product_url, suggested_variant_id, purchase_id}. `status` is what the partner shows: awaiting_buyer
           (choosing, verified, review_required), starting, started, closed. No buyer data, no picks.
@@ -236,9 +243,15 @@ async def _json_body(request: Request, max_bytes: int) -> Optional[Dict[str, Any
 
 
 def _create_fields(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The create's fields, or None (400 invalid_request). `market_country` is "US", or a well-formed market the A2A
+    rail does not serve (exactly two letters, upper-cased here), refused by name after the dark gates (`_store_gates`).
+    Any other value, a served market included, is None, as before: this route takes the US only."""
     if body is None or not (_CREATE_REQUIRED <= set(body) <= _CREATE_KEYS):
         return None
-    if body["market_country"] != "US" or not all(type(body[k]) is str for k in _CREATE_REQUIRED):
+    if not all(type(body[k]) is str for k in _CREATE_REQUIRED):
+        return None
+    market = body["market_country"]
+    if market != "US" and not (re.fullmatch(r"[A-Za-z]{2}", market) and not a2a_markets.market_enabled(market)):
         return None
     variant = body.get("suggested_variant_id")
     if variant is not None and type(variant) is not str:
@@ -247,17 +260,24 @@ def _create_fields(body: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return {
         "product_url": body["product_url"], "merchant_domain": host, "client_reference": body["client_reference"],
         "gateway_user_ref": body["gateway_user_ref"], "suggested_variant_id": variant,
+        "market_country": market.upper(),
     }
 
 
-async def _store_gates(context: AgentContext, host: str) -> Optional[JSONResponse]:
-    """The product-link lane's store-level gates, in prepare's order. None: passed."""
+async def _store_gates(context: AgentContext, host: str, requested_market: str) -> Optional[JSONResponse]:
+    """The product-link lane's gates after the agent's, in prepare's order. None: passed. `requested_market`: the
+    request's (`_create_fields`: "US", or a market the rail does not serve, refused here by name)."""
     agent_id = str(context.agent_id)
-    market, currency = "US", a2a_markets.currency_for("US")
-    if not purchases_door._link_market_enabled(market, currency):
-        return _error(404, "not_available")
     domain = reap_routes._merchant_domain_key(host)
     if woo_cart.is_woo_merchant(domain):
+        # The Shopify-only lane: a lane gate, from configuration only. Dark, market or not.
+        return _error(404, "not_available")
+    if requested_market != "US":
+        # Prepare's place (routes/agent_commerce_purchases.py `_prepare_link_selection`): after the agent and lane
+        # dark gates, before the store, seller and rail gates below. Reads only the request and A2A_RAIL_MARKETS.
+        raise a2a_markets.market_not_supported_refusal("market_country", requested_market)
+    market, currency = "US", a2a_markets.currency_for("US")
+    if not purchases_door._link_market_enabled(market, currency):
         return _error(404, "not_available")
     link_rail = purchases_door._link_rail()
     route_facts = dict(
@@ -296,7 +316,8 @@ async def create_product_selection(
         if fields is None:
             return _error(400, "invalid_request")
         scope = dict(agent_id=agent_id, agent_user_ref_hash=owner, client_reference=fields["client_reference"])
-        existing = await selections.read_for_owner(**scope)
+        # A row is always the US: a request naming another market never replays one (it is refused below).
+        existing = await selections.read_for_owner(**scope) if fields["market_country"] == "US" else None
         if existing is not None:
             if existing["product_url"] != fields["product_url"]:
                 return _error(409, "idempotency_conflict")
@@ -304,7 +325,7 @@ async def create_product_selection(
 
         if not purchases_door._link_prepare_enabled(agent_id) or has_no_merchant_scope(context):
             return _error(404, "not_available")
-        refused = await _store_gates(context, fields["merchant_domain"])
+        refused = await _store_gates(context, fields["merchant_domain"], fields["market_country"])
         if refused is not None:
             return refused
         now = _now()

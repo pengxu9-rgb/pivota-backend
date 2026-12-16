@@ -1631,14 +1631,19 @@ async def test_any_item_a_market_not_served_is_refused_by_name(client, dynamic_s
     assert error(res) == "market_not_supported"
     payload = res.json()
     details = payload.get("details") or payload.get("error", {}).get("details") or payload
-    assert {k: details[k] for k in ("code", "field", "value", "supported_markets", "problems")} == {
-        "code": "MARKET_NOT_SUPPORTED", "field": "market_country", "value": market, "supported_markets": ["US"],
-        "problems": [{"field": "market_country", "value": market}]}
-    assert "supported_currencies" not in details
+    # main's one builder (a2a_markets.market_not_supported_refusal, #3168): error, field, value, supported_markets;
+    # `code` and `problems` are the gateway's to add, never the backend's.
+    assert {k: details[k] for k in ("error", "field", "value", "supported_markets")} == {
+        "error": "market_not_supported", "field": "market_country", "value": market, "supported_markets": ["US"]}
+    assert not {"supported_currencies", "code", "problems"} & set(details), details
     selection = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VID, "quantity": 1,
                  "unit_price_minor": 2100, "currency": currency or "USD"}
     res = await client.post(DOOR, headers=d.headers, json=_live_create(selection, URL, "any-market-no", country=market))
     assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    created = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+    assert {k: created[k] for k in ("field", "value", "supported_markets")} == {
+        "field": "buyer.shipping_address.country", "value": market, "supported_markets": ["US"]}
+    assert not {"supported_currencies", "code", "problems"} & set(created), created
     assert len(d.calls) == 0, "refused from our configuration alone, before any store read"
     assert await unchanged_state() == before
 
@@ -1650,9 +1655,11 @@ async def test_any_item_off_another_market_stays_dark(client, dynamic_shop, monk
     res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country="CA"))
     assert res.status_code == 404, res.text
     assert len(d.calls) == 0
+    # A market not switched on is main's refusal by name (#3168), for every agent, dial or not; never a store read.
     monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US")
     res = await client.post(LINK_PREPARE, headers=d.headers, json=dict(preview(), quantity=1, market_country="SG"))
-    assert res.status_code == 404 and "market_not_supported" not in res.text
+    assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    assert len(d.calls) == 0
 
 
 # ── a `www.` page host: every policy check on the canonical host, the page host only to bind and fetch ────────────
