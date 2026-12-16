@@ -311,7 +311,9 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         else:
             raise ValueError()
         await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
-        if await live._known(live.PublicHost(host, True), path, variant, variant, path=path.rstrip("/")):
+        # Under live.ANY_ITEM an indexed item takes this read too (the index is read below for exclusions only).
+        if not live.any_item() and await live._known(live.PublicHost(host, True), path, variant, variant,
+                                                     path=path.rstrip("/")):
             raise ValueError()
         started = time.monotonic()
         try:
@@ -342,7 +344,12 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
         await policy.require_seller(host, seller, brand=brand, worker=existing)
         store_id = binding_id(platform, host, path, variant, sku, name, brand, checkout_path)
         store = live.Store(host, host, store_id, seller)
-        if (not live._public_host(host, existing=True, dynamic=True)
+        if live.any_item():
+            await live._index_exclusion(store, path, variant, variant, path=path.rstrip("/"), market="US",
+                                        worker=existing)
+            if not live._public_host(host, existing=True, dynamic=True):
+                raise ValueError()
+        elif (not live._public_host(host, existing=True, dynamic=True)
                 or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
             raise ValueError()
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, name, None,

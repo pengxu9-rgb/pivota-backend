@@ -115,3 +115,35 @@ def enabled_currencies() -> FrozenSet[str]:
 
 def market_enabled(market: Any) -> bool:
     return str(market or "").strip().upper() in enabled_markets()
+
+
+def served_markets() -> FrozenSet[str]:
+    """The markets a purchase can be taken in: switched on (`enabled_markets`) AND in a currency the provider's token
+    step reads (USD, or one in a2a_rail.TOKEN_CURRENCY_FIELD, read here, never copied). A market on in an unmeasured
+    currency is not served: the router drops the rail for it (`currency_unmeasured`) and the worker mints nothing."""
+    from services.payment_orchestration import a2a_rail
+
+    return frozenset(m for m in enabled_markets()
+                     if currency_for(m) == "USD" or currency_for(m) in a2a_rail.TOKEN_CURRENCY_FIELD)
+
+
+#: The refusal's code on the backend wire; the gateway maps it to MARKET_NOT_SUPPORTED (same detail shape).
+MARKET_NOT_SUPPORTED = "market_not_supported"
+
+
+def market_not_supported_refusal(field: str, value: str):
+    """A purchase for a market that is not served (`served_markets`), refused by name: a `PurchaseRefused` whose
+    `market_refusal` is the gateway's MARKET_NOT_SUPPORTED detail: code, the request field that named the market,
+    its value (already format-checked by the caller), the markets served, their currencies when the currency named
+    the market, and `problems` ([{field, value}], first one first). Decided from the request and our configuration
+    alone, never from a store. The message carries no request value."""
+    from services.reap_agentic_purchase import PurchaseRefused
+
+    markets = sorted(served_markets())
+    refused = PurchaseRefused(MARKET_NOT_SUPPORTED, "the A2A rail's markets do not include this one")
+    data = {"code": "MARKET_NOT_SUPPORTED", "field": field, "value": value, "supported_markets": markets}
+    if field == "expected_currency":
+        data["supported_currencies"] = sorted({currency_for(m) for m in markets})
+    data["problems"] = [{"field": field, "value": value}]
+    refused.market_refusal = data
+    return refused

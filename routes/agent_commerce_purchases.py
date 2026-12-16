@@ -493,6 +493,13 @@ def _require_link_selector(req: Any) -> None:
         raise reap_svc.PurchaseRefused("invalid_request")
 
 
+def _page_host(req: Any) -> str:
+    """A dynamic link's page host: the product URL's own host (`www.` or bare), which binds and fetches the exact page.
+    `_product_selector` already refused a URL whose host does not fold to the request's merchant (the canonical key
+    every policy check runs on)."""
+    return (urlsplit(req.product_url).hostname or "").lower()
+
+
 async def _dynamic_link(request: Optional[Request], context: AgentContext, host: str, market: str) -> bool:
     """Called only on authenticated product-link preview and fresh tagged A2A create.
 
@@ -500,14 +507,17 @@ async def _dynamic_link(request: Optional[Request], context: AgentContext, host:
     not extend the grant to selection drafts, private installed shops or checkout tokens.
     """
     agent_id = str(context.agent_id)
-    if (request is None or market != "US" or not agenpaz.approved(agent_id)
-            or live_link.configured_store(host, existing=True) is not None):
+    # Under live_link.ANY_ITEM: any market the live path serves (live_link.market_currency), not the US alone.
+    other_market = market != "US" and live_link.any_item() and live_link.market_currency(market) is not None
+    # Policy runs on the canonical host (agenpaz.policy_host): an installed store's `www.` twin is that store.
+    if (request is None or (market != "US" and not other_market) or not agenpaz.approved(agent_id)
+            or live_link.configured_store(agenpaz.policy_host(host) or host, existing=True) is not None):
         return False
     if (getattr(context, "purchase_api_key_verified", False) is not True
             or has_no_merchant_scope(context)
             or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
             or not await door_live_proof.from_gateway(request.headers, state=request.state)
-            or not await agenpaz.eligible(host)):
+            or not await agenpaz.eligible(host, **({"market": market} if other_market else {}))):
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
     await agenpaz.require_schema()
     return True
@@ -550,8 +560,13 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
     path = urlsplit(req.product_url).path
     store = live_link.link_source(host, dynamic=dynamic)
+    # Under live_link.ANY_ITEM a dynamic link takes the live read whether or not the item is indexed, in any market
+    # the live path serves. Store pages other than Shopify's stay US: their carts are built for the US only.
+    any_item = dynamic and live_link.any_item()
 
     async def page_selection() -> live_link.Selection:
+        if any_item and market != "US":
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection = await storefront_links.select(host, req.product_url, req.variant_id, req.quantity,
                                                    woo_only=woo_cart.is_woo_merchant(domain))
         agent_id = str(context.agent_id)
@@ -566,9 +581,13 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         return await page_selection()
     structured = dynamic and storefront_links.page_enabled() and storefront_links.product_page(path)
     if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
-        if not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2], req.variant_id):
+        if any_item or not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2],
+                                                  req.variant_id):
             return await page_selection()
-    if not store or market != "US":
+    if not store or (market != "US" and not (any_item and live_link.market_currency(market))):
+        if any_item:
+            # No live read here, and the index never prices this path.
+            raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         return None
     if not dynamic:
         await _eligible_link_store(host, domain, market)
@@ -583,7 +602,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     try:
         selection = await live_link.select_unseen(
             store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
-            require_seller=require_seller,
+            require_seller=require_seller, **({"market": market} if any_item else {}),
         )
     except live_link.StorefrontApiAbsent:
         if not structured:
@@ -591,7 +610,8 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         return await page_selection()
     if selection is not None:
         if dynamic:
-            if not agenpaz.approved(str(context.agent_id)) or not await agenpaz.clear(host):
+            if (not agenpaz.approved(str(context.agent_id))
+                    or not await agenpaz.clear(host, **({"market": market} if any_item else {}))):
                 raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         else:
             await _eligible_link_store(host, domain, market)
@@ -600,7 +620,10 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
         if dynamic:
-            await agenpaz.first_sight_passed(host)
+            await agenpaz.first_sight_passed(host, *((market,) if any_item else ()))
+    elif any_item:
+        # The live read is the only price source on this path: never the index's.
+        raise reap_svc.PurchaseRefused("row_variant_unverified")
     return selection
 
 
@@ -666,6 +689,9 @@ async def _prepare_link_selection_scoped(context: AgentContext, req: Any, *, hos
     _require_link_selector(req)
     market = req.market_country.upper()
     currency = a2a_markets.currency_for(market)
+    if live_link.any_item() and agenpaz.approved(agent_id) and live_link.market_currency(market) is None:
+        # Well formed (two letters, checked by the caller), and not a market the live path serves: by name.
+        raise a2a_markets.market_not_supported_refusal("market_country", market)
     if not _link_market_enabled(market, currency):
         return _dark()
 
@@ -680,6 +706,8 @@ async def _prepare_link_selection_scoped(context: AgentContext, req: Any, *, hos
     # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
     # (the run-condition reader requires it), before resolving any catalog identity.
     dynamic = link_rail == "a2a" and await _dynamic_link(request, context, merchant_host, market)
+    if dynamic:
+        merchant_host = _page_host(req)
     if not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(
@@ -698,7 +726,11 @@ async def _prepare_link_selection_scoped(context: AgentContext, req: Any, *, hos
     # The live store read (unseen products) is A2A only: the sandbox holds no store credentials.
     live = (await _unseen_link(req, context, merchant_host, merchant_domain, market, dynamic=dynamic)
             if link_rail == "a2a" else None)
+    # Under live_link.ANY_ITEM a dynamic read is priced in the market's own currency: it must be this purchase's.
+    any_item = dynamic and live_link.any_item()
     if live is not None:
+        if any_item and live.currency != currency:
+            raise reap_svc.PurchaseRefused("row_currency_mismatch")
         if not rail_router.amount_ok(live.unit_minor * live.quantity, currency):
             raise reap_svc.PurchaseRefused("amount_over_limit")
         return JSONResponse(content={**consent, "execution_rail": choice.rail, "selection": {
@@ -706,6 +738,8 @@ async def _prepare_link_selection_scoped(context: AgentContext, req: Any, *, hos
             "product_key": live.product_key, "variant_id": live.variant_id, "variant_key": live.variant_key,
             "quantity": live.quantity, "unit_price_minor": live.unit_minor, "currency": currency,
             "product_name": live.product_name, "variant_title": live.variant_title,
+            # Under live_link.ANY_ITEM: every live variant, for the buyer's pick (the order re-proves the pick).
+            **({"variants": [dict(v) for v in live.variants]} if any_item and live.variants else {}),
         }}, headers={"Cache-Control": "no-store"})
 
     async with database.transaction():
@@ -919,6 +953,15 @@ async def _create_attempt_scoped(
     reap_routes._require_keyed_fingerprint(request_hash)
     # Only new attempts reach here. Never require a fresh preview or a live pilot to
     # recover an existing purchase. This policy adds restrictions to normal admission.
+    if (link_policy and live_link.any_item() and agenpaz.approved(agent_id) and preferred == _link_rail()
+            and req.item_source == "cart_link" and product_url and _link_prepare_enabled(agent_id)
+            and live_link.market_currency(market_country) is None):
+        # Under live_link.ANY_ITEM: a market the live path does not serve, from the address (two letters) or the
+        # currency, is refused by name, after the key lookup (a retry replays), before any read or write.
+        _require_link_selector(req)
+        raise (a2a_markets.market_not_supported_refusal("buyer.shipping_address.country", market_country)
+               if req.buyer.shipping_address is not None
+               else a2a_markets.market_not_supported_refusal("expected_currency", str(req.expected_currency)))
     if link_policy and (
         preferred != _link_rail() or req.item_source != "cart_link" or not product_url
         or not _link_prepare_enabled(agent_id)
@@ -941,6 +984,8 @@ async def _create_attempt_scoped(
             raise reap_svc.PurchaseRefused("not_available_on_this_rail") from None
     dynamic = (purchase_endpoint and link_policy and preferred == "a2a" and
                await _dynamic_link(request, context, merchant_host, market_country))
+    if dynamic:
+        merchant_host = _page_host(req)
     if link_policy and not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(

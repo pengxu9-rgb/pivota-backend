@@ -19,7 +19,7 @@ import httpx
 
 from db.database import database
 from services import pinned_fetch
-from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms
+from services.payment_orchestration import a2a_markets, agenpaz_eligibility as policy, browser_cart, cart_forms
 from services.payment_orchestration import shopify_link_evidence as live, storefront_links as links
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 
@@ -46,9 +46,7 @@ def required(row) -> bool:
     )
 
 
-async def _evidence(req: CartRequest):
-    row = await database.fetch_one(
-        """SELECT e.handle, e.store_id, e.vendor, e.merchant_id, e.variant_id, e.unit_minor,
+_EVIDENCE = """SELECT e.handle, e.store_id, e.vendor, e.merchant_id, e.variant_id, e.unit_minor,
                   e.click_id, e.product_id, p.buyer_action_expires_at
              FROM a2a_shopify_link_evidence e JOIN a2a_rail_purchases p ON p.id=e.purchase_id
             WHERE p.id=:purchase AND p.claimed_by=:worker AND p.product_key=:key
@@ -57,11 +55,29 @@ async def _evidence(req: CartRequest):
               AND p.pending_write IN ('checkout.relay#paid','checkout.setup#submit')
               AND e.product_key=p.product_key AND e.merchant_domain=p.merchant_domain
               AND e.shop_domain=p.merchant_domain AND e.merchant_id=p.agenpaz_seller_id
-              AND e.quantity=1 AND p.quantity=1 AND e.unit_minor=p.our_price_minor""",
+              AND e.quantity=1 AND p.quantity=1 AND e.unit_minor=p.our_price_minor"""
+#: Under live.ANY_ITEM: the same row in its own currency, checked below (a Shopify cart only outside USD).
+_EVIDENCE_ANY_MARKET = (_EVIDENCE.replace("e.product_id, p.buyer_action_expires_at",
+                                          "e.product_id, p.currency, p.buyer_action_expires_at")
+                        .replace(" AND p.currency='USD'\n", "\n"))
+assert _EVIDENCE_ANY_MARKET.count("p.currency") == 1
+
+
+async def _evidence(req: CartRequest):
+    any_market = live.any_item()
+    row = await database.fetch_one(
+        _EVIDENCE_ANY_MARKET if any_market else _EVIDENCE,
         {"purchase": req.purchase, "worker": req.worker, "key": req.product_key,
          "anchor": req.anchor, "host": req.host},
     )
-    if not row or not await policy.clear(req.host):
+    market = "US"  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    if row and any_market and row["currency"] != "USD":
+        # Outside USD: a Shopify cart only, in the one market the currency names, still served and provider-read.
+        market = a2a_markets.market_for_currency(row["currency"])
+        if (not req.product_key.startswith(SHOP_PREFIX) or market is None
+                or live.market_currency(market) != row["currency"]):
+            raise ValueError()
+    if not row or not await policy.clear(req.host, **({"market": market} if any_market else {})):
         raise ValueError()
     data = dict(row)
     deadline = data.pop("buyer_action_expires_at")
@@ -117,8 +133,8 @@ class _Session:
             await response.aclose()
 
 
-def _money(money, expected):
-    if (money["currencyCode"] != "USD" or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", money["amount"])):
+def _money(money, expected, currency="USD"):  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    if (money["currencyCode"] != currency or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", money["amount"])):
         raise ValueError()
     dollars, _, cents = money["amount"].partition(".")
     if int(dollars) * 100 + int(cents.ljust(2, "0")) != expected:
@@ -141,23 +157,35 @@ _CREATE = """mutation GuestCart($input: CartInput!) @inContext(country: US) {
 }"""
 
 
+_CREATE_MARKET = _CREATE.replace("mutation GuestCart($input: CartInput!) @inContext(country: US) {",
+                                 "mutation GuestCart($input: CartInput!, $country: CountryCode!)"
+                                 " @inContext(country: $country) {")
+assert "$country" in _CREATE_MARKET
+
+
 async def _shopify(session, item):
     gid = "gid://shopify/ProductVariant/" + item["variant_id"]
-    variables = {"input": {"buyerIdentity": {"countryCode": "US"},
+    # Under live.ANY_ITEM a purchase in another currency is carted in the market that currency names.
+    currency = item.get("currency", "USD")  # market-default-ok: the dial-off lane (#3164) is US/USD by contract; ANY_ITEM passes the purchase's own
+    country = "US" if currency == "USD" else a2a_markets.market_for_currency(currency)
+    variables = {"input": {"buyerIdentity": {"countryCode": country},
                            "attributes": [{"key": "pivota_click_id", "value": item["click_id"]}],
                            "lines": [{"merchandiseId": gid, "quantity": 1}]}}
-    _, raw = await session.read(f"/api/{live._VERSION}/graphql.json", graphql={"query": _CREATE, "variables": variables})
+    query = _CREATE
+    if country != "US":
+        query, variables = _CREATE_MARKET, {**variables, "country": country}
+    _, raw = await session.read(f"/api/{live._VERSION}/graphql.json", graphql={"query": query, "variables": variables})
     result = json.loads(raw)
     create = result["data"]["cartCreate"]
     cart = create["cart"]
     line, = cart["lines"]["nodes"]
     if (result.get("errors") or create["userErrors"] != [] or create["warnings"] != []
-            or cart["buyerIdentity"]["countryCode"] != "US" or cart["attribute"]["value"] != item["click_id"]
+            or cart["buyerIdentity"]["countryCode"] != country or cart["attribute"]["value"] != item["click_id"]
             or any(type(v) is not int or v != 1 for v in (cart["totalQuantity"], line["quantity"]))
             or line["merchandise"]["id"] != gid):
         raise ValueError()
-    _money(line["cost"]["amountPerQuantity"], item["unit_minor"])
-    _money(cart["cost"]["subtotalAmount"], item["unit_minor"])
+    _money(line["cost"]["amountPerQuantity"], item["unit_minor"], currency)
+    _money(cart["cost"]["subtotalAmount"], item["unit_minor"], currency)
     url = cart["checkoutUrl"]
     if not re.fullmatch(re.escape(session.origin) + r"/(?:cart/c|checkouts(?:/cn)?)/[A-Za-z0-9_-]{8,256}"
                         r"(?:[?]key=[A-Za-z0-9_-]{1,256})?", url):

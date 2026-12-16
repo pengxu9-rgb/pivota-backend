@@ -272,3 +272,20 @@ def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped
     monkeypatch.setenv(markets.MARKETS_ENV, "US,JP")
     monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
     assert _choice().rail == "a2a"
+
+
+def test_served_markets_read_the_providers_list_and_the_refusal_names_them(monkeypatch):
+    from services.payment_orchestration import a2a_markets, a2a_rail
+
+    monkeypatch.setenv(a2a_markets.MARKETS_ENV, "US,CA,NZ")
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", frozenset({"CAD"}))
+    assert a2a_markets.served_markets() == {"US", "CA"}
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", frozenset({"CAD", "NZD"}))
+    assert a2a_markets.served_markets() == {"US", "CA", "NZ"}
+    refused = a2a_markets.market_not_supported_refusal("expected_currency", "SGD")
+    assert refused.reason == "market_not_supported" and "SGD" not in str(refused)
+    assert refused.market_refusal == {
+        "code": "MARKET_NOT_SUPPORTED", "field": "expected_currency", "value": "SGD",
+        "supported_markets": ["CA", "NZ", "US"], "supported_currencies": ["CAD", "NZD", "USD"],
+        "problems": [{"field": "expected_currency", "value": "SGD"}]}
+    assert "supported_currencies" not in a2a_markets.market_not_supported_refusal("market_country", "SG").market_refusal

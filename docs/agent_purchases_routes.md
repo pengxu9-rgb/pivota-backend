@@ -769,6 +769,30 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   merchant, another payment path or an account login.
 - Known Shopify items retain indexed seller, suppression, SKU and price checks.
   Conflicts with existing records cannot be used to create a new live identity.
+- **One store, either spelling.** Every policy and fact check of this lane
+  (host safety, store verdicts, the store budget, an operator's merchant off,
+  open rail blocks, exclusions, seller standing) runs on the canonical host, one
+  leading `www.` folded, so a fact recorded under `shop.example` binds
+  `www.shop.example` and the reverse. The product URL's own host (bare or
+  `www.`) is used only to bind and read the exact page, and only when it folds to
+  the request's merchant; `www.www.` and any other host are refused.
+- **Any item, any market** (`AGENPAZ_LIVE_ANY_ITEM_ANY_MARKET=1` on web and
+  worker, default off). Every dynamic link takes the live proof, whether or not
+  the item is indexed. The live read is the only source of price, variant, stock
+  and currency; the index never prices this path (no live read is a refusal).
+  The index is read for exclusion signals only: the sellers and brands of the
+  indexed products matching the item go through the seller-exclusion check. A
+  Shopify store is read in the buyer's market (Storefront
+  `@inContext(country:)`) and priced in its presentment currency, which must be
+  the market's. A market is served only when `A2A_RAIL_MARKETS` has it on and
+  the token step reads its currency (USD or `a2a_rail.TOKEN_CURRENCY_FIELD`).
+  Otherwise prepare and create answer 400 `market_not_supported` (`field`,
+  `value`, `supported_markets`, and `supported_currencies` when the currency
+  named the market), before any store read. Preview lists every live variant
+  (`variants`: id, title, options, price, availability); the order re-reads the
+  buyer's chosen variant, and the worker re-proves it in its market. Store pages
+  other than Shopify's stay US. Turned off, an open purchase made under it is
+  held, never re-proved the old way.
 
 **Live adapters.** One unit, US/USD, exact numeric ID. Use canonical HTTPS URLs
 on the named public host. Public reads pin DNS, reject redirects and stale or
