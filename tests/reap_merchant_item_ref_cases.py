@@ -1137,20 +1137,11 @@ async def test_link_prepare_takes_canada_only_once_ca_is_switched_on(client, mon
 
 # ── MARKET_NOT_SUPPORTED: a well-formed market the A2A rail does not serve (a2a_markets), named by its field ────────
 
-#: Set to a directory to record the two wire answers below for the gateway's contract test
-#: (PIVOTA-Agent tests/fixtures/market-not-supported-backend-wire). Unset: nothing is written.
-_WIRE_OUT = "MARKET_NOT_SUPPORTED_WIRE_OUT"
-
-
 def _record_wire(name, response):
-    import os
-    from pathlib import Path
+    # The wire answers below, for the gateway's contract test (tests/market_not_supported_wire.py).
+    from tests.market_not_supported_wire import record_wire
 
-    out = os.environ.get(_WIRE_OUT)
-    if out:
-        Path(out).mkdir(parents=True, exist_ok=True)
-        record = {"status": response.status_code, "body": response.json()}
-        (Path(out) / f"{name}.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    record_wire(name, response)
 
 
 @pytest.mark.parametrize("sent, named", [("GB", "GB"), ("gb", "GB"), (" ca ", None), ("CA", "CA"), ("JP", "JP")])
@@ -1203,6 +1194,62 @@ async def test_link_prepare_hidden_gates_answer_before_the_market(client, monkey
     assert response.status_code == 404 and error(response) == "not_available", response.text
 
 
+async def test_link_prepare_woo_seller_answers_before_the_market(client, monkeypatch, link_pilot):
+    # The Shopify-only lane is a lane gate (configuration only): dark, market or not, as on the create.
+    import routes.agent_commerce_woo_cart as woo_cart
+
+    await seed(monkeypatch)
+    monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+    monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    for market in ("GB", "US"):
+        response = await client.post(LINK_PREPARE, json=url_body(market_country=market))
+        assert response.status_code == 404 and error(response) == "not_available", (market, response.text)
+
+
+@pytest.mark.parametrize("gate, expected", [
+    ("not_pilot", (404, "not_available")), ("lane_off", (404, "not_available")),
+    ("wrong_rail", (404, "not_available")), ("not_cart_link", (404, "not_available")),
+    ("woo_seller", (404, "not_available")),
+    # A lane item named by URL is malformed (the URL is the cart-link lane's selector): refused as malformed first.
+    ("not_cart_link_by_url", (400, "invalid_request")),
+])
+async def test_link_create_hidden_gates_answer_before_the_market(client, monkeypatch, link_pilot, gate, expected):
+    # The create's dark gates hide whether this caller may use the lane, on which rail, for which item, at which
+    # seller: each answers first, exactly as it does for a served market, and never `market_not_supported`.
+    import routes.agent_commerce_woo_cart as woo_cart
+    from services.payment_orchestration import router as rails
+
+    await seed(monkeypatch)
+    selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
+    if gate == "not_pilot":
+        monkeypatch.setenv(rails.A2A_RAIL_PILOT_AGENT_IDS_ENV, "agent_other")
+    elif gate == "lane_off":
+        monkeypatch.delenv("AGENT_PURCHASE_LINK_PREPARE_ENABLED")
+    elif gate == "woo_seller":
+        monkeypatch.setenv(woo_cart.ENABLED_ENV, "1")
+        monkeypatch.setenv(woo_cart.MERCHANTS_ENV, DOMAIN)
+    forbid_resolution(monkeypatch)
+    before = await unchanged_state()
+    answers = {}
+    for market in ("GB", "US"):
+        request = url_create_body(selected, f"hidden-{gate}-{market}")
+        request["payment_preference"] = {"rail": "reap" if gate == "wrong_rail" else "a2a", "source": "link_policy"}
+        if gate.startswith("not_cart_link"):
+            request["item_source"] = "reap_variant"
+        if gate == "not_cart_link":
+            # The same item by its catalog key: a link-policy create that is not the lane's.
+            request.pop("product_url")
+            request.pop("variant_id")
+            request["product_key"] = selected["product_key"]
+            request["variant_key"] = selected["variant_key"]
+        request["buyer"]["shipping_address"]["country"] = market
+        response = await client.post(DOOR, json=request)
+        answers[market] = (response.status_code, error(response))
+    assert answers["GB"] == answers["US"] == expected, answers
+    assert await unchanged_state() == before
+    assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
 async def test_link_create_names_a_shipping_country_the_rail_does_not_serve(client, monkeypatch, link_pilot):
     await seed(monkeypatch)
     selected = (await client.post(LINK_PREPARE, json=url_body())).json()["selection"]
@@ -1238,6 +1285,7 @@ async def test_link_create_names_a_currency_whose_market_is_not_served(client, m
     assert response.json()["detail"] == {
         "error": "market_not_supported", "field": "expected_currency", "value": "CAD",
         "supported_markets": ["US"], "supported_currencies": ["USD"]}
+    _record_wire("create_400_market_not_supported_currency", response)
 
 
 async def test_link_create_a_served_market_in_another_currency_stays_dark(client, monkeypatch, link_pilot):

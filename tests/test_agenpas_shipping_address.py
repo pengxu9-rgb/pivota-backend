@@ -851,6 +851,11 @@ async def test_the_country_refusal_names_the_markets_that_are_on(monkeypatch, se
     expected = {"error": "shipping_country_unsupported", **({"markets": markets} if markets else {})}
     assert resp.json()["detail"] == expected and resp.json()["error"]["details"] == expected
     assert await database.fetch_all("SELECT id FROM a2a_rail_purchases") == []
+    if setting == "CA,US,AU":
+        # For the gateway's contract test (it relays this as MARKET_NOT_SUPPORTED, keeping `markets`).
+        from tests.market_not_supported_wire import record_wire
+
+        record_wire("create_400_shipping_country_unsupported", resp)
 
 
 async def test_the_country_refusal_sorts_the_markets_whatever_order_they_come_in(monkeypatch):

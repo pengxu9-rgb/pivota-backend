@@ -272,3 +272,43 @@ def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped
     monkeypatch.setenv(markets.MARKETS_ENV, "US,JP")
     monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
     assert _choice().rail == "a2a"
+
+
+# ── market_not_supported_refusal: the one builder of the market refusal (product-link prepare and create, the
+# product-selection create; another route's live path imports this exact name) ──
+
+
+@pytest.mark.parametrize("setting, field, value, data", [
+    (None, "market_country", "GB", {"field": "market_country", "value": "GB", "supported_markets": ["US"]}),
+    ("US,JP,CA", "buyer.shipping_address.country", "GB",
+     {"field": "buyer.shipping_address.country", "value": "GB", "supported_markets": ["CA", "JP", "US"]}),
+    ("CA,US", "expected_currency", "AUD",
+     {"field": "expected_currency", "value": "AUD", "supported_markets": ["CA", "US"],
+      "supported_currencies": ["CAD", "USD"]}),
+])
+def test_the_market_refusal_has_one_shape(monkeypatch, setting, field, value, data):
+    if setting is None:
+        monkeypatch.delenv(markets.MARKETS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(markets.MARKETS_ENV, setting)
+    refused = markets.market_not_supported_refusal(field, value)
+    assert type(refused) is reap_svc.PurchaseRefused
+    assert refused.reason == markets.MARKET_NOT_SUPPORTED == "market_not_supported"
+    assert refused.market_refusal == data
+    # The message is logged: it never carries the request's value.
+    assert str(refused) == "market_not_supported: the A2A rail's markets do not include this one"
+    assert value not in str(refused)
+
+
+def test_the_market_refusal_is_built_in_one_place():
+    # Every route that answers it imports the builder; no route keeps a copy.
+    import inspect
+
+    import routes.agent_commerce_purchases as purchases_door
+
+    for module in (purchases_door,):
+        source = inspect.getsource(module)
+        assert "a2a_markets.market_not_supported_refusal(" in source, module.__name__
+        assert "market_refusal =" not in source and "PurchaseRefused(MARKET_NOT_SUPPORTED" not in source, module.__name__
+        assert '"market_not_supported"' not in source, module.__name__
+    assert inspect.signature(markets.market_not_supported_refusal).parameters.keys() == {"field", "value"}
