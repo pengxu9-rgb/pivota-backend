@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Mapping, Optional
 from urllib.parse import urlsplit
 
+from asyncpg import PostgresError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -121,6 +122,11 @@ async def _store_page_fields(row: Mapping[str, Any], *, merchant_domain: str, pr
     normalisation, variant rule and seed read `prepare_purchase` runs, inside this read-only
     snapshot. No page, another page shape, or a refusal (no seed, or one URL naming two records)
     leaves both fields off; the example itself stays.
+
+    A failed read (a database error, or the snapshot's statement timeout) also only leaves the pair
+    off: the read runs in a savepoint, so the snapshot stays usable for the next example, and the
+    endpoint never answers 503 for a page it could not check. One log line names the error class
+    only: never the page or anything about a buyer.
     """
     page = _store_page(row, merchant_domain)
     if page is None:
@@ -128,8 +134,12 @@ async def _store_page_fields(row: Mapping[str, Any], *, merchant_domain: str, pr
     try:
         normalized = merchant_item.normalize_product_url(page, merchant_domain)
         merchant_item.check_url_variant(page, variant_id)
-        resolved = await merchant_item.resolve_product_key(normalized_url=normalized, market_country="US")
+        async with database.transaction():
+            resolved = await merchant_item.resolve_product_key(normalized_url=normalized, market_country="US")
     except rail.PurchaseRefused:
+        return {}
+    except (PostgresError, asyncio.TimeoutError) as exc:
+        logger.warning("sandbox checkout example store page omitted (%s)", type(exc).__name__)
         return {}
     if resolved != product_key:
         return {}

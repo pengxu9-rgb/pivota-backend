@@ -13,7 +13,7 @@ from tests.test_agent_commerce_reap_routes_postgres import (
 )
 from tests.test_agent_commerce_reap_routes_postgres import client as prepare_client  # noqa: F401
 from tests.reap_selection_prepare_cases import (
-    seed, unchanged_state, edit_seed_snapshot, isolated_prepare_seed_table, SELLER, VARIANT,
+    seed, unchanged_state, edit_seed_snapshot, isolated_prepare_seed_table, respell_seed, SELLER, VARIANT,
     BASE as PREPARE, DOMAIN, PRODUCT,
 )
 
@@ -148,3 +148,61 @@ async def test_example_kept_without_store_page_for_another_page_shape(client):
     [example] = (await client[0].get(URL, headers=HEADERS)).json()["examples"]
     assert example["variant_id"] == VARIANT
     assert "merchant_domain" not in example and "product_url" not in example
+
+
+async def test_example_whose_host_is_not_its_merchant_key_is_kept_without_store_page(client):
+    """The lane folds `www.` off the merchant_domain it is sent, so a store observed as `www.<domain>` is
+    handed out without the pair, even with a store page on that very host. (The candidate read joins the
+    product's host to an eligibility row as stored; the eligibility check itself reads the folded key, so
+    both rows exist here.)"""
+    www = "www." + DOMAIN
+    await database.execute("UPDATE catalog_products SET source_domain=:www", {"www": www})
+    await database.execute(
+        "INSERT INTO tierb_cart_link_eligibility (shop_domain, market, verdict, retryable, checked_at)"
+        " SELECT :www, market, verdict, retryable, checked_at FROM tierb_cart_link_eligibility WHERE shop_domain=:domain",
+        {"www": www, "domain": DOMAIN})
+    await respell_seed(domain=www, url_host=www)  # the seed's page and its proof on that very host
+
+    def proofs_on_www(snapshot):
+        for proof in [snapshot["shopify_cart_proof"], *snapshot["shopify_cart_variant_proofs"].values()]:
+            proof["product_js_url"] = f"https://{www}/products/lip-ink.js"
+
+    await edit_seed_snapshot(proofs_on_www)
+    assert await database.fetch_val("SELECT destination_url FROM external_product_seeds") == f"https://{www}/products/lip-ink"
+    [example] = (await client[0].get(URL, headers=HEADERS)).json()["examples"]
+    assert (example["product_id"], example["variant_id"]) == (SIGNATURE, VARIANT)
+    assert "merchant_domain" not in example and "product_url" not in example
+
+
+@pytest.mark.parametrize("failure", [
+    ("SELECT 1/0",),
+    ("SET LOCAL statement_timeout = '20ms'", "SELECT pg_sleep(1)"),
+], ids=["database_error", "statement_timeout"])
+async def test_a_failed_store_page_read_keeps_the_example_and_the_snapshot(client, monkeypatch, caplog, failure):
+    """Decided: a database error or timeout while checking the page omits the pair and keeps the example,
+    never a 503. The failed read is rolled back to its savepoint: the snapshot answers the next read,
+    with the route's own statement timeout."""
+    async def fails(**kwargs):
+        for sql in failure:
+            await database.execute(sql)
+
+    store_page_fields = examples._store_page_fields
+    after = []
+
+    async def then_read_on(*args, **kwargs):
+        fields = await store_page_fields(*args, **kwargs)
+        after.append(await database.fetch_val("SHOW statement_timeout"))
+        return fields
+
+    monkeypatch.setattr(examples.merchant_item, "resolve_product_key", fails)
+    monkeypatch.setattr(examples, "_store_page_fields", then_read_on)
+    with caplog.at_level("WARNING", logger=examples.logger.name):
+        reply = await client[0].get(URL, headers=HEADERS)
+    assert reply.status_code == 200, reply.text
+    [example] = reply.json()["examples"]
+    assert (example["product_id"], example["variant_id"]) == (SIGNATURE, VARIANT)
+    assert "merchant_domain" not in example and "product_url" not in example
+    assert after == ["3s"]
+    messages = [r.getMessage() for r in caplog.records if r.name == examples.logger.name]
+    assert len(messages) == 1 and messages[0].startswith("sandbox checkout example store page omitted (")
+    assert DOMAIN not in messages[0] and "lip-ink" not in messages[0]

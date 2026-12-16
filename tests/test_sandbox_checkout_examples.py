@@ -1,7 +1,9 @@
 """Sandbox identity, credential boundary, fallback and response handling without a DB."""
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import asyncpg.exceptions as asyncpg_errors
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -141,7 +143,26 @@ def test_store_page_refuses_every_other_shape(url):
     assert examples._store_page({"canonical_url": url}, SHOP) is None
 
 
-async def test_store_page_fields_only_when_the_lane_resolves_this_product(monkeypatch):
+@pytest.fixture
+def savepoints(monkeypatch):
+    """The store-page read's savepoint, without a database: records each one entered and how it ended."""
+    log = []
+
+    @asynccontextmanager
+    async def transaction():
+        log.append("savepoint")
+        try:
+            yield
+        except BaseException as exc:
+            log.append("rolled back: " + type(exc).__name__)
+            raise
+        log.append("released")
+
+    monkeypatch.setattr(database, "transaction", transaction)
+    return log
+
+
+async def test_store_page_fields_only_when_the_lane_resolves_this_product(monkeypatch, savepoints):
     seen = []
 
     async def resolves(*, normalized_url, market_country):
@@ -162,3 +183,35 @@ async def test_store_page_fields_only_when_the_lane_resolves_this_product(monkey
 
     monkeypatch.setattr(examples.merchant_item, "resolve_product_key", refuses)
     assert await examples._store_page_fields(row, merchant_domain=SHOP, product_key="prod::this", variant_id="7") == {}
+
+
+@pytest.mark.parametrize("error", [
+    asyncpg_errors.QueryCanceledError("canceling statement due to statement timeout"),
+    asyncpg_errors.DivisionByZeroError("division by zero"),
+    asyncpg_errors.InFailedSQLTransactionError("current transaction is aborted"),
+    asyncio.TimeoutError(),
+])
+async def test_a_failed_store_page_read_leaves_the_pair_off_and_names_no_page(monkeypatch, savepoints, caplog, error):
+    """Decided: a database error or timeout while checking the page omits the pair; the example stays
+    (the route never answers 503 for it). The read ran in a savepoint, which is rolled back."""
+    async def fails(**kwargs):
+        raise error
+
+    monkeypatch.setattr(examples.merchant_item, "resolve_product_key", fails)
+    row = {"canonical_url": f"https://{SHOP}/products/lip-ink?email=buyer%40example.test"}
+    with caplog.at_level("WARNING", logger=examples.logger.name):
+        assert await examples._store_page_fields(row, merchant_domain=SHOP, product_key="prod::this", variant_id="7") == {}
+    assert savepoints == ["savepoint", "rolled back: " + type(error).__name__]
+    [record] = [r for r in caplog.records if r.name == examples.logger.name]
+    assert record.getMessage() == "sandbox checkout example store page omitted (%s)" % type(error).__name__
+    assert SHOP not in record.getMessage() and "lip-ink" not in record.getMessage()
+
+
+async def test_only_database_errors_and_timeouts_are_absorbed(monkeypatch, savepoints):
+    async def breaks(**kwargs):
+        raise RuntimeError("a bug, not a failed read")
+
+    monkeypatch.setattr(examples.merchant_item, "resolve_product_key", breaks)
+    with pytest.raises(RuntimeError):
+        await examples._store_page_fields({"canonical_url": f"https://{SHOP}/products/lip-ink"},
+                                          merchant_domain=SHOP, product_key="prod::this", variant_id="7")
