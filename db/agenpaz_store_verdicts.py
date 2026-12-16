@@ -130,7 +130,8 @@ _CLEAR_ITEMS = """DELETE FROM agenpaz_store_verdicts
 def item_ref(host: str, path: str, variant: str) -> Optional[str]:
     """THE one name of an item, on the web and in the worker alike: the store host (www folded), the product page's
     path (a bare Shopify handle is its /products/ page; no trailing slash) and the variant ID. Never a product key
-    (it changes with a store's rename). None when a part is missing."""
+    (it changes with a store's rename). A page whose handle (path) changes is a new item: its signals start again.
+    None when a part is missing."""
     host, path, variant = fold(host), str(path or "").strip(), str(variant or "").strip()
     if not host or not path or not variant:
         return None
@@ -198,7 +199,8 @@ async def record_positive(host: str, market: str, *, source: str) -> bool:
         raise ValueError("source")
     reason = "first_sight_passed" if source == "first_sight" else "checkout_completed"
     written = await _write(host, market, "positive", source, reason)
-    if source == "checkout":
+    if source == "checkout" and written:
+        # Only a positive that was written clears them (a lost positive leaves the signals standing).
         # A completed checkout outweighs the item signals before it: only later ones count toward a store negative.
         try:
             await database.execute(_CLEAR_ITEMS, {"host": fold(host), "market": market})
