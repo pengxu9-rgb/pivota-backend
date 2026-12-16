@@ -1,5 +1,6 @@
 """Shared ASGI tests. No merchant, aggregator, or provider is contacted."""
 import email.utils
+import gzip
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,6 +105,11 @@ async def connected(monkeypatch, link_pilot):
 
         async def respond(request):
             state.calls.append(request)
+            if state.headers.get("Content-Encoding") == "gzip":
+                # As a store or CDN sends it when it compresses anyway: the body really is gzip, so a client that
+                # decodes transparently would read the same JSON.
+                return httpx.Response(state.status, content=gzip.compress(json.dumps(state.response).encode()),
+                                      headers={**state.headers, "Content-Type": "application/json"})
             return httpx.Response(state.status, headers=state.headers, json=state.response)
 
         def offline_client(**kw):
@@ -597,7 +603,8 @@ async def test_tokenless_hosted_prepare_create_replay_and_worker(
 
 @pytest.mark.parametrize("case", ["off", "foreign", "installed", "malformed", "dns", "scope", "migration",
                                   "units", "shop", "host", "variant", "url", "market", "sold_out",
-                                  "backorder", "minimum", "currency", "stale", "redirect", "seller_excluded"])
+                                  "backorder", "minimum", "currency", "stale", "redirect", "seller_excluded",
+                                  "cached", "compressed"])
 async def test_tokenless_rejects_unverified_selection(
     client, public_shop, case, monkeypatch, prepare_auth_app,
 ):
@@ -641,6 +648,10 @@ async def test_tokenless_rejects_unverified_selection(
         node["price"]["currencyCode"] = "CAD"
     elif case == "stale":
         public_shop.headers["Date"] = email.utils.formatdate(100, usegmt=True)
+    elif case == "cached":
+        public_shop.headers["Age"] = "38"
+    elif case == "compressed":
+        public_shop.headers["Content-Encoding"] = "gzip"
     elif case == "redirect":
         public_shop.status = 302
         public_shop.headers["Location"] = "https://other.example"
@@ -657,6 +668,15 @@ async def test_tokenless_rejects_unverified_selection(
     assert await database.fetch_val("SELECT COUNT(*) FROM a2a_rail_purchases") == public_shop.previous_purchases
     if case in ("off", "foreign", "installed", "malformed", "dns", "units", "migration"):
         assert not public_shop.calls
+
+
+async def test_tokenless_read_never_carries_a_storefront_credential(public_shop):
+    gid = "gid://shopify/ProductVariant/" + VID
+    data, _ = await live._fetch(live.PublicHost(DOMAIN), None, gid)
+    assert data["node"]["id"] == gid and len(public_shop.calls) == 1
+    with pytest.raises(live.PurchaseRefused):
+        await live._fetch(live.PublicHost(DOMAIN), TOKEN, gid)
+    assert len(public_shop.calls) == 1
 
 
 async def test_tokenless_does_not_override_indexed_rows_or_reuse_preview_price(client, public_shop):
@@ -775,6 +795,32 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     assert await worker._checkout_confirm(step, cards) == "lost"
     mark.assert_awaited_once_with(pid, "worker", worker.CHECKOUT_CANCEL_ACTION)
     assert len(d.calls) == n
+
+
+async def test_dynamic_indexed_create_never_takes_a_gateway_door_read(client, dynamic_shop, monkeypatch):
+    """A dynamic AgenPaz attempt is admitted and priced by its own checks. A store read the gateway proved belongs to
+    the door_live lane and to a product selection's approve (tests/test_agent_product_selections_door_read.py):
+    it never reaches this attempt's loader, even with the proof on and the gateway identity verified."""
+    from a2a_door_live_proof_cases import found
+    from routes import agent_commerce_reap as reap_routes
+
+    d = dynamic_shop
+    monkeypatch.setenv(d.routes.door_live_proof.A2A_DOOR_LIVE_PROOF_ENABLED_ENV, "1")
+    res = await client.post(LINK_PREPARE, headers=d.headers, json=url_body())
+    assert res.status_code == 200, res.text
+    body = url_create_body(res.json()["selection"], "dynamic-door-read", url_body()["product_url"])
+    body["payment_preference"] = {"rail": "a2a", "source": "link_policy"}
+    body["door_read"] = found()
+    real, seen = reap_routes._load_cart_link_item, []
+
+    async def load(**kwargs):
+        seen.append(set(kwargs))
+        return await real(**kwargs)
+
+    monkeypatch.setattr(reap_routes, "_load_cart_link_item", load)
+    result = await client.post(DOOR, headers=d.headers, json=body)
+    assert result.status_code == 202, result.text
+    assert len(seen) == 1 and "door_read" not in seen[0]
 
 
 @pytest.mark.parametrize("case", [
@@ -1099,6 +1145,11 @@ async def test_first_sight_structured_page_requires_absent_native_api(
     # This item's own Offer names no card: the item's signal, not yet the store's.
     rows = await verdict_rows(), await product_rows()
     assert all(row[2] == "positive" for row in rows[0]) and rows[1] == [(DOMAIN, "US", "card_not_accepted")], rows
+    from db import agenpaz_store_verdicts as verdicts
+
+    # Named as the worker names it (verdicts.item_ref): the host, the page's path and the variant.
+    assert await database.fetch_val("SELECT product_ref FROM agenpaz_store_verdicts WHERE product_ref <> ''") == (
+        verdicts.product_ref(verdicts.item_ref(DOMAIN, path, VID)))
     assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
     assert await product_rows() == [(DOMAIN, "US", "card_not_accepted")]  # the same item again: still one
     assert len(reads) == 3

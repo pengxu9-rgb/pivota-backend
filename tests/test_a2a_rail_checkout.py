@@ -5837,6 +5837,9 @@ async def test_guest_card_uses_partner_setup_without_protocol_discovery(monkeypa
     await database.execute(
         """UPDATE a2a_rail_purchases SET agenpaz_seller_id='merch_fixture', product_key='item_1'
              WHERE id=:pid""", {"pid": pid})
+    from tests.store_check_fixtures import add_evidence
+
+    await add_evidence(pid, "merchant.example", "/item/one", "123")
     monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "a2a")
     monkeypatch.setattr(condition.checkout_facts, "run_condition_answer", AsyncMock(return_value=False))
     monkeypatch.setattr(condition.agent_blocks, "clear_answer", AsyncMock(return_value=True))
@@ -5896,8 +5899,8 @@ async def test_guest_cart_requires_this_approval_and_never_relays_the_anchor(mon
 
 
 @pytest.mark.parametrize("failure,recorded", [
-    ("store_refused", "guest_cart_unavailable"), ("login_wall", "login_required"), ("timeout", None),
-    ("our_check", None), ("budget", None),
+    ("store_refused", "guest_cart_unavailable"), ("same_item_on_the_web", "guest_cart_unavailable"),
+    ("login_wall", "login_required"), ("timeout", None), ("our_check", None), ("budget", None),
 ])
 async def test_guest_cart_failure_records_only_the_stores_own_refusal(monkeypatch, failure, recorded):
     """The real relay and worker: a guest cart the STORE refused records a store negative for a dynamic purchase;
@@ -5924,9 +5927,21 @@ async def test_guest_cart_failure_records_only_the_stores_own_refusal(monkeypatc
     # The run condition's block read, as in the confirm-card test: never the table another test left behind.
     monkeypatch.setattr(condition.agent_blocks, "clear_answer", AsyncMock(return_value=True))
     raised = {"store_refused": guest_cart.links.StoreSide("guest_cart_unavailable"),
+              "same_item_on_the_web": guest_cart.links.StoreSide("guest_cart_unavailable"),
               "login_wall": guest_cart.links.StoreSide("login_required"), "timeout": TimeoutError(),
               "our_check": ValueError(), "budget": store_fetch_budget.StoreCheckRateLimited(5)}[failure]
     monkeypatch.setattr(guest_cart, "resolve", AsyncMock(side_effect=raised))
+    from tests.store_check_fixtures import add_evidence
+
+    await add_evidence(pid, "merchant.example", "/item/one", "123")
+    from db import agenpaz_store_verdicts as verdicts
+
+    if failure == "same_item_on_the_web":
+        # The web saw this very item first (its page with a trailing slash, under www): the worker's signal for it
+        # is the same item, never a second one that would make the store's negative alone.
+        assert await verdicts.record_negative("www.merchant.example", "US", "card_not_accepted",
+                                              source="first_sight",
+                                              product=verdicts.item_ref("www.merchant.example", "/item/one/", "123"))
     rail = _approved(Rail())
     assert await _step(rail, pid) == "failed"
     from tests.store_check_fixtures import product_rows
@@ -5937,6 +5952,9 @@ async def test_guest_cart_failure_records_only_the_stores_own_refusal(monkeypatc
         [("merchant.example", "US", "negative", "checkout", recorded)] if recorded == "login_required" else [])
     assert await product_rows() == (
         [("merchant.example", "US", recorded)] if recorded == "guest_cart_unavailable" else [])
+    if recorded == "guest_cart_unavailable":
+        ref = await database.fetch_val("SELECT product_ref FROM agenpaz_store_verdicts WHERE product_ref <> ''")
+        assert ref == verdicts.product_ref(verdicts.item_ref("merchant.example", "/item/one", "123"))
 
 
 async def test_guest_cart_over_the_store_budget_is_held_with_nothing_sent(monkeypatch):

@@ -51,3 +51,32 @@ async def product_rows():
     return [(r["store_host"], r["market_country"], r["reason"]) for r in await database.fetch_all(
         "SELECT store_host, market_country, reason FROM agenpaz_store_verdicts WHERE product_ref <> ''"
         " ORDER BY store_host, product_ref")]
+
+
+EVIDENCE = Path(__file__).parents[1] / "db/migrations/318_a2a_shopify_link_evidence.sql.disabled"
+
+
+async def add_evidence(purchase_id, host, handle, variant, *, key="fixture_key", seller="merch_fixture"):
+    """A purchase's live evidence row (migration 318), as shopify_link_evidence.save writes it: the page and variant
+    the worker names an item signal by (db/agenpaz_store_verdicts.item_ref)."""
+    exists = await database.fetch_val(
+        "SELECT to_regclass('public.a2a_shopify_link_evidence') IS NOT NULL" if IS_POSTGRES
+        else "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='a2a_shopify_link_evidence'")
+    if not exists:
+        statements = one_part(EVIDENCE)
+        if IS_POSTGRES:
+            async with database.transaction():
+                for statement in statements:
+                    await database.execute(statement)
+        else:
+            [create] = [s for s in statements if "CREATE TABLE" in s]
+            await database.execute(create.replace("public.", ""))
+    await database.execute("DELETE FROM a2a_shopify_link_evidence WHERE purchase_id=:p", {"p": purchase_id})
+    await database.execute(
+        """INSERT INTO a2a_shopify_link_evidence
+              (purchase_id, product_key, store_id, merchant_id, merchant_domain, shop_domain, click_id, product_id,
+               handle, variant_id, quantity, unit_minor, available, vendor, observed_at)
+           VALUES (:p, :key, 'store_fixture', :seller, :host, :host, :click, :variant, :handle, :variant, 1,
+                   1450, 1, 'Brand', :observed)""",
+        {"p": purchase_id, "key": key, "seller": seller, "host": host, "handle": handle, "variant": variant,
+         "click": "clk_" + "".join(c for c in str(purchase_id) if c.isalnum())[-40:], "observed": 1700000000})

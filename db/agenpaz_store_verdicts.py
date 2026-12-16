@@ -15,9 +15,11 @@ EXPIRY IS READ TIME. A row is never deleted to expire it: `standing` compares `c
 at once. An expired row is as if absent.
 
 A PRODUCT-LEVEL SIGNAL IS NOT A STORE'S VERDICT ON ITS OWN. `card_not_accepted` and `guest_cart_unavailable`
-come from one item (its Offer, its cart). Each is first recorded for that item alone (product_ref: a digest of the
-item); it refuses nothing. Only when unexpired signals stand for at least `STORE_WIDE_AFTER` (2) DISTINCT items of
-the store and market is the store's negative written. Without an item named, nothing is recorded.
+come from one item (its Offer, its cart). Each is first recorded for that item alone (product_ref: a digest of
+`item_ref`, the same on the web and in the worker); it refuses nothing. Only when unexpired signals stand for at
+least `STORE_WIDE_AFTER` (2) DISTINCT items of the store and market is the store's negative written, with the reason
+most of those items gave (the latest on a tie). Without an item named, nothing is recorded. A completed checkout
+clears the store's item signals in that market: only signals after it count.
 
 WHO WINS. A negative and a checkout positive replace whatever is there, except that a FIRST-SIGHT negative never
 replaces an unexpired CHECKOUT positive (a completed checkout outweighs a product read). A first-sight positive never
@@ -117,9 +119,24 @@ _KEEP_NEGATIVE = "WHERE NOT (v.verdict = 'negative' AND {age} <= CAST(:keep_seco
 # A first-sight negative leaves an unexpired checkout positive standing.
 _KEEP_CHECKOUT = ("WHERE NOT (v.verdict = 'positive' AND v.source = 'checkout'"
                   " AND {age} <= CAST(:keep_seconds AS DOUBLE PRECISION))")
-_ITEMS = """SELECT COUNT(*) FROM agenpaz_store_verdicts
+_ITEMS = """SELECT reason, COUNT(*) AS items FROM agenpaz_store_verdicts
              WHERE store_host = :host AND market_country = :market AND product_ref <> '' AND verdict = 'negative'
-               AND {age} <= CAST(:negative_seconds AS DOUBLE PRECISION)"""
+               AND {age} <= CAST(:negative_seconds AS DOUBLE PRECISION)
+             GROUP BY reason ORDER BY COUNT(*) DESC, MAX(checked_at) DESC, reason"""
+_CLEAR_ITEMS = """DELETE FROM agenpaz_store_verdicts
+                   WHERE store_host = :host AND market_country = :market AND product_ref <> ''"""
+
+
+def item_ref(host: str, path: str, variant: str) -> Optional[str]:
+    """THE one name of an item, on the web and in the worker alike: the store host (www folded), the product page's
+    path (a bare Shopify handle is its /products/ page; no trailing slash) and the variant ID. Never a product key
+    (it changes with a store's rename). None when a part is missing."""
+    host, path, variant = fold(host), str(path or "").strip(), str(variant or "").strip()
+    if not host or not path or not variant:
+        return None
+    if not path.startswith("/"):
+        path = "/products/" + path
+    return f"{host}|{path.rstrip('/') or '/'}|{variant}"
 
 
 def product_ref(item: str) -> str:
@@ -161,20 +178,31 @@ async def record_negative(host: str, market: str, reason: str, *, source: str, p
     if not await _write(host, market, "negative", source, reason, ref=product_ref(product)):
         return False
     try:
-        items = await database.fetch_val(
+        counted = await database.fetch_all(
             _ITEMS.format(age=_AGE_PG if IS_POSTGRES else _AGE_SQLITE),
             {"host": fold(host), "market": market, "negative_seconds": negative_seconds()})
     except Exception as exc:  # noqa: BLE001 - uncounted: the store-wide negative waits for the next signal
         logger.warning("agenpaz_store_verdicts: items not counted host=%s error_type=%s", fold(host),
                        type(exc).__name__)
         return False
-    if int(items or 0) < STORE_WIDE_AFTER:
+    if sum(int(row["items"]) for row in counted) < STORE_WIDE_AFTER:
         return True
-    return await _write(host, market, "negative", source, reason)
+    # Mixed reasons: the one most items gave; on a tie the latest, this signal's own when it is among them.
+    most = int(counted[0]["items"])
+    tied = [row["reason"] for row in counted if int(row["items"]) == most]
+    return await _write(host, market, "negative", source, reason if reason in tied else tied[0])
 
 
 async def record_positive(host: str, market: str, *, source: str) -> bool:
     if source not in SOURCES:
         raise ValueError("source")
     reason = "first_sight_passed" if source == "first_sight" else "checkout_completed"
-    return await _write(host, market, "positive", source, reason)
+    written = await _write(host, market, "positive", source, reason)
+    if source == "checkout":
+        # A completed checkout outweighs the item signals before it: only later ones count toward a store negative.
+        try:
+            await database.execute(_CLEAR_ITEMS, {"host": fold(host), "market": market})
+        except Exception as exc:  # noqa: BLE001 - a lost clear leaves old signals counting until they expire
+            logger.warning("agenpaz_store_verdicts: item signals not cleared host=%s error_type=%s", fold(host),
+                           type(exc).__name__)
+    return written

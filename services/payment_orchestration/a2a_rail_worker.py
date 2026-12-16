@@ -630,6 +630,17 @@ async def _read_failed(s: _Step, read: Any, prefix: str) -> str:
 _DUE_AFTER_ENTERING = {"needs_payment_method": POLL_BINDING, "quoting": 0, "awaiting_authorization": POLL_APPROVAL}
 
 
+async def _verdict_item(s: _Step, host: str) -> Optional[str]:
+    """The purchase's item as `verdicts.item_ref` names it, from its live evidence (page and variant). None when
+    there is none: an item signal is then not recorded."""
+    from db import agenpaz_store_verdicts as verdicts
+    from db.database import database
+
+    row = await database.fetch_one(
+        "SELECT handle, variant_id FROM a2a_shopify_link_evidence WHERE purchase_id = :id", {"id": s.id})
+    return verdicts.item_ref(host, row["handle"], row["variant_id"]) if row else None
+
+
 async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
     """A dynamic (AgenPaz) purchase's store verdict from its checkout: a positive when it completed, else the
     store's own reason (db/agenpaz_store_verdicts.STORE_REASONS). Never raises; legacy rows record nothing."""
@@ -648,9 +659,11 @@ async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
         if negative is None:
             await verdicts.record_positive(host, market, source="checkout")
         else:
-            # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only.
-            await verdicts.record_negative(host, market, negative, source="checkout",
-                                           product=str(s.row.get("product_key") or "") or None)
+            # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only, named as the
+            # web names it (verdicts.item_ref: the page and variant the purchase's live evidence bound).
+            # A store-wide reason needs no item (nor its evidence read).
+            item = await _verdict_item(s, host) if negative in verdicts.PRODUCT_REASONS else None
+            await verdicts.record_negative(host, market, negative, source="checkout", product=item)
     except Exception as exc:  # noqa: BLE001 - a lost verdict never changes the purchase's own outcome
         logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s error_type=%s", s.id, type(exc).__name__)
 

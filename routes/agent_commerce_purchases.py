@@ -1073,8 +1073,9 @@ async def _create_attempt_scoped(
         raise refused
     # A store's live read counts only from the gateway itself (services/a2a_door_live_proof.py `from_gateway`):
     # asked only while its flag is on and a read naming a variant was sent; anything else, no read at all.
+    # Never on a dynamic AgenPaz attempt: it is admitted and priced by its own live checks, not a door read.
     door_read_from_gateway = (
-        req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
+        not dynamic and req.door_read is not None and req.variant_id is not None and door_live_proof.enabled()
         and (door_read_admitted or await door_live_proof.from_gateway(request.headers, state=request.state)))
     try:
         return await _open_a2a_purchase(
