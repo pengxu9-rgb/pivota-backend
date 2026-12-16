@@ -166,6 +166,17 @@ async def test_a_write_waits_longer_than_a_read():
 
 # --- reads ---------------------------------------------------------------------------------------------------------
 
+async def test_a_read_of_a_pending_token_may_omit_the_link_but_a_create_answer_may_not():
+    pending = {k: v for k, v in MEASURED_ROOT.items() if k != "network_token"} | {"status": "PENDING"}
+    c, _ = client(ok(pending))
+    assert await c.read(CREATE, now=100, lookup_id=ROOT, root_id=None, **IDS) == Observation(ROOT, "PENDING")
+    with pytest.raises(tc.OutcomeUnknown):
+        await c.send(CREATE, now=100, root_id=None, **IDS)
+    c, _ = client(ok(pending | {"payment_url": "not a link"}))
+    with pytest.raises(tc.Inconclusive):
+        await c.read(CREATE, now=100, lookup_id=ROOT, root_id=None, **IDS)
+
+
 async def test_read_checks_the_token_against_its_operation():
     c, calls = client(ok(MEASURED_ROOT))
     assert await c.read(CREATE, now=100, lookup_id=ROOT, root_id=None, **IDS) == Observation(ROOT, "ACTIVE")
