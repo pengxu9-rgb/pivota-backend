@@ -1674,7 +1674,10 @@ async def choose_limit(
 ) -> Optional[Dict[str, Any]]:
     """Set the limit fence on this owner's waiting purchase (the SQL above). None when it no longer waits with exactly
     those cards, is confirmed, or already chose a limit: the caller re-reads to tell a repeat from a refusal. The caller
-    holds the purchase's action guard (services/payment_orchestration/vic_checkout.choose_limit)."""
+    holds the purchase's action guard (services/payment_orchestration/vic_checkout.choose_limit). Its own switch first:
+    with AGENPAS_VIC_CHECKOUT_ENABLED off nothing is written, whoever calls."""
+    if not vic_checkout_enabled():
+        return None
     if decode_card_options(options_text) is None:
         raise ValueError("options_text must be the stored card list")
     values = {**_owner_values(purchase_id, agent_id, agent_user_ref_hash), "card_options": options_text}

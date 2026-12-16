@@ -3624,6 +3624,12 @@ async def operator_fail_held_checkout(purchase_id: str, *, expected_code: str, o
         return {"outcome": "refused", "reason": "row_not_held_with_that_code_claimed_or_held_too_recently"}
     logger.warning("a2a_rail_worker: operator resolved held checkout purchase=%s from=%s operator=%s",
                    purchase_id, expected_code, operator)
+    if ledger.limit_mode(moved):
+        # A held limit checkout is a drawn one (only the relay moves a limit row past `quoting`): the person confirmed
+        # nothing was charged, so the capacity rule gives it back (vic_checkout.settle; never raises).
+        from services.payment_orchestration import vic_checkout
+
+        await vic_checkout.settle(moved, drawn=True)
     return {"outcome": "resolved", "reason": CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED, "state": moved.get("state")}
 
 
@@ -3810,8 +3816,9 @@ async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optiona
     order client; the VIC order step runs only with it AND its dial on."""
     s = _Step(client, row, worker, vic)
     outcome = await _step(s, row, worker)
-    if s.limit and ledger.vic_checkout_enabled():
-        # A limit purchase's checkout that failed with nothing submitted gives its capacity back (vic_checkout).
+    if s.limit:
+        # A limit purchase's checkout that failed with nothing submitted gives its capacity back (vic_checkout), with
+        # the switch off too: a draw made while it was on is still owed back.
         await _limit_settle(s)
     return outcome
 

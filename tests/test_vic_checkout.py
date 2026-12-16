@@ -29,7 +29,7 @@ from services.payment_orchestration import purchase_consent, vic_autodraw, vic_c
 
 # The checkout tests' fake rail, its answers and its autouse fixtures (the dials, the clean tables).
 from tests.test_a2a_rail_checkout import (  # noqa: E402,F401
-    ADDRESS, CONFIRM_CARD, EMAIL, SETUP_FORM, TOTAL, W, Rail, _ago, _checkout_await, _checkout_result, _client, _db,
+    ADDRESS, CANCELLED, CONFIRM_CARD, EMAIL, SETUP_FORM, TOTAL, W, Rail, _ago, _checkout_await, _checkout_result, _client, _db,
     _dials, _methods, _row, _step, _task, _card,
 )
 
@@ -871,3 +871,87 @@ async def test_a_limit_relay_whose_write_vanished_is_held_as_an_unseen_setup(mon
     # Later ticks: parked unread (the checkout hold's own path), nothing sent.
     for _ in range(2):
         assert await _step(rail, pid) == "checkout_held" and rail.sent == []
+
+
+
+# ── the capacity rule with the switch off and on an operator's close; the fence's own switch ─────
+
+
+async def test_a_drawn_checkout_that_failed_gives_its_capacity_back_with_the_switch_off(monkeypatch):
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    draws.capacity_answers = ("released", "revoked")
+    # Drawn and relayed while on; the setup's answer then fails it after the switch went off.
+    await database.execute(
+        "UPDATE a2a_rail_purchases SET state = 'awaiting_authorization', pending_write = :w WHERE id = :i",
+        {"w": worker.LIMIT_RELAY_ACTION, "i": pid})
+    monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
+    await _ago("next_poll_at", 1, pid)
+    [row] = [r for r in await ledger.claim_due_purchases(W, limit=50) if r["id"] == pid]
+    s = worker._Step(_client(Rail()), row, W, None)
+    s.limit = True
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'failed', pending_write = NULL, "
+                           "last_error_code = 'checkout_setup_incomplete' WHERE id = :i", {"i": pid})
+    await worker._limit_settle(s)
+    assert draws.released == [pid] and draws.revoked == [pid]
+    # And `step` itself settles a limit row with the switch off (the gate is gone from it).
+    import inspect
+
+    assert "vic_checkout_enabled" not in inspect.getsource(worker.step)
+
+
+async def test_an_operators_close_of_a_held_limit_checkout_gives_its_capacity_back(monkeypatch):
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    draws.capacity_answers = ("released", "revoked")
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization', pending_write = :w "
+                           "WHERE id = :i", {"w": worker.LIMIT_RELAY_ACTION, "i": pid})
+    assert await _step(Rail(), pid) == worker.CHECKOUT_SETUP_UNRESOLVED
+    assert draws.released == [] and draws.revoked == []  # held: a charge may exist, capacity kept
+    await database.execute("UPDATE a2a_rail_purchases SET state_entered_at = :t WHERE id = :i",
+                           {"t": datetime.now(timezone.utc) - timedelta(hours=2), "i": pid})
+    code, rows = await _operator("list-held")
+    assert pid in [r["id"] for r in rows]
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.CHECKOUT_SETUP_UNRESOLVED)
+    code, [result] = await _operator(*resolve, *_APPLY)
+    assert (code, result["outcome"]) == (0, "resolved")
+    assert (await _row(pid))["state"] == "failed"
+    assert draws.released == [pid] and draws.revoked == [pid]
+
+
+async def test_the_ledgers_limit_choice_checks_its_own_switch(monkeypatch):
+    pid = await _waiting()
+    monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
+    assert await ledger.choose_limit(pid, AGENT, OWNER, options_text=await _options_text(pid)) is None
+    assert (await _row(pid))["payment_mode"] is None
+    monkeypatch.setenv(ledger.VIC_CHECKOUT_ENABLED_ENV, "1")
+    assert (await ledger.choose_limit(pid, AGENT, OWNER, options_text=await _options_text(pid)))["payment_mode"] == (
+        "limit")
+
+
+async def test_an_amount_over_the_ceiling_in_the_limit_setup_answers_prose_cancels(monkeypatch):
+    """The limit relay reads the setup answer's prose like the token's: an amount above the ceiling cancels, nothing is
+    confirmed (the transport's text_amounts_refused, then setup_answer_refused)."""
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    draws.capacity_answers = ("released", "revoked")
+    answer = _task({"kind": "text", "text": "Order total: $999.00"},
+                   _card("checkout.confirm", {"merchant": "merchant.example", "cardLast4": "9921"},
+                         ("confirm", "edit", "cancel"), kind="confirm"))
+    rail = Rail().on("checkout.setup#submit", answer).on("checkout.confirm#cancel", CANCELLED)
+    assert await _step(rail, pid) == "failed"
+    assert "checkout.confirm#confirm" not in rail.actions() and "checkout.confirm#cancel" in rail.actions()
+    assert draws.calls == [pid] and draws.reads == 1
+    assert draws.released == [pid] and draws.revoked == [pid]  # failed with nothing submitted: given back
+    # The same answer with the amount within the ceiling confirms (the prose rule, not any text, cancelled it).
+    pid2 = await _waiting()
+    assert await _choose(pid2) == vic_checkout.CHOSEN
+    ok = _task({"kind": "text", "text": "Order total: $51.49"},
+               _card("checkout.confirm", {"merchant": "merchant.example", "cardLast4": "9921"},
+                     ("confirm", "edit", "cancel"), kind="confirm"))
+    rail = Rail().on("checkout.setup#submit", ok).on("checkout.confirm#confirm", _checkout_await())
+    assert await _step(rail, pid2) == "placing"
