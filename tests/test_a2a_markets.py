@@ -164,6 +164,9 @@ def _choice(**over):
 
 @pytest.mark.usefixtures("_a2a_router")
 def test_the_router_takes_a_currency_only_while_its_market_is_on(monkeypatch):
+    from services.payment_orchestration import a2a_rail
+
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})  # as if measured
     assert _choice().dropped == {"a2a": "currency_unsupported"}
     assert _choice(preferred="a2a").refusal == "currency_unsupported"
     monkeypatch.setenv(markets.MARKETS_ENV, "US,JP")
@@ -245,3 +248,27 @@ def test_no_market_asks_for_a_region_or_postcode_and_the_relay_sends_neither_wit
     no_state = {k: v for k, v in us.items() if k != "state"}
     assert a2a_rail.checkout_shipping(no_state) == no_state  # no state required either, the US included
     assert a2a_rail.checkout_shipping({k: v for k, v in hk.items() if k != "country"}) is None
+
+
+@pytest.mark.usefixtures("_a2a_router")
+def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped_before_the_purchase(monkeypatch):
+    # JP on, the yen unmeasured (a2a_rail.TOKEN_CURRENCY_FIELD is CAD only): the rail is dropped by name before any
+    # purchase is opened. With no choice the request goes to Reap; an explicit choice is refused.
+    from services.payment_orchestration import a2a_rail
+
+    monkeypatch.setenv(markets.MARKETS_ENV, "US,JP,CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MERCHANTS_ENV, "shop.example:JP,shop.example:US,shop.example:CA")
+    monkeypatch.setenv(rail_router.A2A_RAIL_MAX_TOTAL_MINOR_ENV, "USD:50000,JPY:30000,CAD:50000")
+    assert "JPY" not in a2a_rail.TOKEN_CURRENCY_FIELD
+    assert (_choice().rail, _choice().dropped) == ("reap", {"a2a": "currency_unmeasured"})
+    assert (_choice(preferred="a2a").rail, _choice(preferred="a2a").refusal) == (None, "currency_unmeasured")
+    # The measured one and USD take the rail, as before.
+    assert _choice(market_country="CA", currency="CAD").rail == "a2a"
+    assert _choice(market_country="US", currency="USD").rail == "a2a"
+    # A market that is off is still named as off, not as unmeasured.
+    monkeypatch.setenv(markets.MARKETS_ENV, "US")
+    assert _choice().dropped == {"a2a": "currency_unsupported"}
+    # Measured, the yen takes it.
+    monkeypatch.setenv(markets.MARKETS_ENV, "US,JP")
+    monkeypatch.setattr(a2a_rail, "TOKEN_CURRENCY_FIELD", a2a_rail.TOKEN_CURRENCY_FIELD | {"JPY"})
+    assert _choice().rail == "a2a"

@@ -305,6 +305,16 @@ VALUES: Dict[Any, Any] = {
     ("payments", "status"): "'succeeded'", ("refund_records", "status"): "'completed'",
     ("refund_retry_queue", "retry_count"): "3", ("refund_retry_queue", "max_retries"): "3",
     ("reviews_invitation_send_jobs", "status"): "'sent'", ("webhook_outbox", "status"): "'completed'",
+    # 325: fixed-width ids, an approval that is all four facts, and a purchase id only on a started/closed row.
+    ("agent_product_selections", "selection_id"): "'sel_' || substr(md5(random()::text), 1, 24)",
+    ("agent_product_selections", "agent_user_ref_hash"): "md5(random()::text) || md5(random()::text)",
+    ("agent_product_selections", "display_hash"): "md5(random()::text) || md5(random()::text)",
+    ("agent_product_selections", "idempotency_key"): "'psk_' || substr(md5(random()::text) || md5(random()::text), 1, 36)",
+    ("agent_product_selections", "purchase_id"): "'pp_' || substr(md5(random()::text), 1, 24)",
+    ("agent_product_selections", "phase"): "'closed'", ("agent_product_selections", "version"): "1",
+    ("agent_product_selections", "approved_at"): "1", ("agent_product_selections", "approved_variant_id"): "'101'",
+    ("agent_product_selections", "approved_unit_minor"): "2800", ("agent_product_selections", "created_at"): "1",
+    ("agent_product_selections", "updated_at"): "1", ("agent_product_selections", "expires_at"): "301",
     # 321 requires expiry after issue, and no decision time on a pending review.
     ("saved_card_reviews", "issued_at"): "1", ("saved_card_reviews", "expires_at"): "301",
     ("saved_card_reviews", "currency"): "'USD'", ("saved_card_reviews", "status"): "'pending'",
