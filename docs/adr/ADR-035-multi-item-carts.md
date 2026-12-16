@@ -1,6 +1,6 @@
 # ADR-035: Several items from one store in one purchase, only once a rail's quote names every line
 
-**Status:** Proposed, 2026-11-25; amendment 2 (D7) 2026-12-15. It records the owner decisions of 2026-11-25 (per-line quotes for one store; several stores as several purchases, amendment 1, D6) and of 2026-12-15 (one approval for a basket across stores, with several lines per store, amendment 2, D7). Nothing here is built or switched on by this ADR. Outside a basket that D7 governs, until a rail meets D1 every purchase on that rail stays one line, exactly as today.
+**Status:** Proposed, 2026-11-25; amendments 2 (D7) and 3 (D7.1) 2026-12-15. It records the owner decisions of 2026-11-25 (per-line quotes for one store; several stores as several purchases, amendment 1, D6) and of 2026-12-15 (one approval for a basket across stores, with several lines per store, amendment 2, D7; the buyer's presence at that approval, amendment 3, D7.1). Nothing here is built or switched on by this ADR. Outside a basket that D7 governs, until a rail meets D1 every purchase on that rail stays one line, exactly as today.
 
 **Decision owner:** Founder. **Runtime owners:** the backend's agent-purchase code owner (both rails, the unified ledger and the views) and the AgenPas gateway's code owner (the `start_purchase` tool, the buyer page), to be named at acceptance.
 
@@ -65,6 +65,14 @@ On 2026-12-15 the owner asked that a buyer who picks products from several store
 4. the approval is usable for 30 minutes;
 5. agents start a basket with a new tool, `create_basket`; `create_product_selection` stays unchanged for one product.
 
+### 4. The buyer is present at the money step (amendment 3)
+
+A review of the basket build (2026-12-15) found that the basket page's approve and re-approve steps were bearer-link actions: the agent always holds a live link, so it could call them server to server, with a forged `Origin`, and no buyer present. The owner chose the hybrid of three options the same day:
+
+1. the agent's "yes" in the chat only prepares the basket: every store is checked and the AgenPaz confirm page is ready, with no picking or browsing again;
+2. the money step needs proof of the buyer's presence that the agent cannot produce. Approving the basket is "Confirm with passkey": one passkey for the whole basket, because it is one instruction with a mandate per store. The passkey is the card network's own, run through the A2A rail provider, which is the agentic-token enabler for both networks (Visa Intelligent Commerce for a Visa card, Mastercard Agent Pay for a Mastercard); Pivota calls neither network itself, and a passkey Pivota registers itself never counts. Re-approving a paused store is a new single-store instruction, so it takes its own passkey. On other rails, the wallet's own sign-in (Shop Pay, Link) is the proof;
+3. later, a partner that holds the buyer's own session may send a signed confirmation of the exact basket and limits instead of the passkey (in the style of AP2 mandates). This amendment leaves a seam for it and builds nothing.
+
 ## Decision
 
 ### D1. A rail may carry several lines only once its quote names every line
@@ -124,7 +132,18 @@ D1 governs purchases a payment partner places on a store's checkout from our car
 - **A store over its limit.** That store is not charged and pauses. The buyer may approve that store's new amount alone, which is a new single-store approval (a Visa mandate cannot be changed), or skip it. The other stores are not affected.
 - **The rest of the approval.** When every store is placed, failed or skipped, the instruction is closed. Visa keeps a credential already issued valid at its store after a cancel, so the close comes only after every draw is resolved. An unused part is never drawn after the 30 minutes.
 - **The agent tool.** `create_basket` takes up to 5 stores and 20 lines in all, each line a product URL with the buyer's options or an explicit variant. It answers per line what is still to ask, and after the approval each store's `purchase_id`, which `get_order` follows as today.
+- **The buyer's presence.** See D7.1: no store is charged and no limit is written or raised without the buyer's passkey or wallet sign-in.
 - **Capability and dials.** The agentic-card lane is basket-capable only when the A2A rail's provider passes one mandate per store and a draw per mandate, confirmed by a sandbox run that pays two different merchants under one approval (question 15). Until then the basket's ledger, tool and page may be built dark, and nothing is drawn. Everything is behind a dial, off by default; switching it on is the owner's go.
+
+### D7.1. The buyer is present at the money step (amendment 3)
+
+- **The rule.** No charge, and no spending limit written or raised, without a passkey or a wallet sign-in by the buyer. Holding the link (the page token, its session, any `Origin`) never completes an approval or a re-approval.
+- **The backend enforces it, not the page.** The basket's approval record and every store's limit carry their proof: its kind (`card_passkey` or `wallet_sign_in`) and the reference of the instruction, or wallet session, that the proof created. The backend writes an approval only when its own presence verifier confirms that reference: it was created for this basket, with exactly the limits being approved (each store's merchant and limit, and the total; for a re-approval, the one store and its new limit); Pivota's own read of the provider saw its passkey, or sign-in, completed (for the agentic card, the VIC broker's rule: a create journaled PENDING and later read ACTIVE); and no other approval used it. In the ledger, a store's limit and its proof are written together, and a limit without a proof cannot exist (a database check).
+- **Placing draws only under that proof.** The placing driver opens a store's purchase only under the instruction its limit's proof names, and refuses a store whose limit has none.
+- **Whose passkey counts.** Only one the card network or the card's issuer bound to the card, outside our link. Pivota has no buyer accounts, so a passkey Pivota or AgenPaz registered would be enrolled through the basket link the agent also holds, and the agent could enrol its own: it proves nothing about the buyer, and the network would not accept it for the instruction either. The kind check admits no such kind.
+- **No verifier, no approval.** Until a rail's presence verifier exists (the agentic card's through the rail: Visa's with the reusable VIC build, Mastercard's the same way once its instruction and mandate shape is confirmed; the wallets' with their sign-in), approve and re-approve refuse with `buyer_presence_required`, write nothing, and the basket stays on its confirm page. The tests show that the agent calling approve or re-approve server to server, without a verified proof, is refused.
+- **The page.** The approval button is "Confirm with passkey" (or the wallet's sign-in). It first asks the backend to start the presence step for exactly the terms shown; the provider's passkey step follows; the approval then carries the proof's reference. Nothing on the page reads as approved before the backend has written the approval.
+- **The seam for a partner's signed confirmation.** A later kind, `partner_signed`: the partner's registered key signs the basket id, the line-set digest, each store's limit, the total and an expiry, and the verifier checks the signature against the key registered for that partner. Adding it needs its own amendment, a migration widening the kind check and the owner's go. It is not built.
 
 ## Questions for the partners (not sent; to send once this ADR is accepted)
 
@@ -204,7 +223,7 @@ checked in a sandbox run before a lane is marked capable.
 
 **D6, the group,** is independent of phases 1 to 5 and needs no partner answer: the group table, `group_ref`, `get_purchase_group` and the group page, behind a dial off by default. It is not built ahead of the single-line path's first supervised order (owner decision 2, point 5).
 
-**D7, the basket,** builds on D6's group and the single-product selection. Phase B1: the basket's ledger, `create_basket` and the basket page, dark, drawing nothing. Phase B2: payment, once question 15 is answered yes and a sandbox run pays two merchants under one approval. Phase B3: on, with the owner's go.
+**D7, the basket,** builds on D6's group and the single-product selection. Phase B1: the basket's ledger, `create_basket` and the basket page, dark, drawing nothing. Phase B2: payment, once question 15 is answered yes, a sandbox run pays two merchants under one approval, and the rail's presence verifier (D7.1) exists. Phase B3: on, with the owner's go.
 
 ## Rail capability
 
@@ -221,6 +240,7 @@ checked in a sandbox run before a lane is marked capable.
 - Multi-item carts wait on the partners; the work starts with sending ten questions, not with code.
 - Phase 2 is safe to build ahead (one line still), and shortens the path once a partner says yes.
 - A basket (D7) trades a weaker check inside one store (no line echo before the charge) for one approval across stores; the store's limit bounds what that can cost. Its payment waits on question 15.
+- The buyer confirms a basket with a passkey or a wallet sign-in (D7.1), so an agent holding the link can prepare a basket but can never approve one. Until a rail's verifier exists, no basket on it can be approved.
 - Several stores never wait on a partner: each store is today's purchase, and the group only shows them together. The cost is one approval per store until a partner allows one approval for several.
 
 ## Alternatives considered

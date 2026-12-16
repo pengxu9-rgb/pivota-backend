@@ -867,3 +867,59 @@ async def test_live_quote_cannot_bypass_offer_or_trust_checks(
                      door_read=None if case == "silent" else found(price_minor=1299))
     assert error(r) == reason, r.text
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
+
+
+# ── a product selection's check (routes/agent_product_selections.py: eligibility and quote) ─────────────────────
+# The picker's server reads the same door and hands the same block to `_checked_cart_selection`, which hands it to the
+# SAME loader: the real catalog, seed and offer reads, the real rule. The route's own gate (the flag, the internal key)
+# is tests/test_agent_product_selections_door_read.py's.
+
+
+class _AnyMerchant:
+    def can_access_merchant(self, seller):
+        return True
+
+
+async def _selection_check(door_read=None):
+    return await reap._checked_cart_selection(
+        context=_AnyMerchant(), merchant_host=DOMAIN, market="US", product_key=PRODUCT, variant_id=VARIANT,
+        market_currency="USD", **({"door_read": door_read} if door_read is not None else {}))
+
+
+async def test_selection_a_found_read_proves_the_pick_the_stale_stored_proof_could_not(monkeypatch):
+    await seed(monkeypatch, proof_age_days=STALE)
+    with pytest.raises(svc.PurchaseRefused) as refused:
+        await _selection_check()
+    assert refused.value.reason == "row_variant_unverified"
+    facts, resolved, sku = await _selection_check(found())
+    assert (resolved, sku, facts["our_price_minor"], facts["currency"]) == (VARIANT, SKU, 1399, "USD")
+    assert "door_quote" not in facts  # the store's price is the offer's: nothing to quote
+
+
+async def test_selection_a_live_negative_refuses_even_a_fresh_stored_proof(monkeypatch):
+    await seed(monkeypatch)
+    await _selection_check()  # the fresh stored proof alone sells it
+    with pytest.raises(svc.PurchaseRefused) as refused:
+        await _selection_check(golden("not_found.json"))
+    assert refused.value.reason == "row_variant_unverified"
+
+
+@pytest.mark.parametrize("change", [{"variant_id": "1234567"}, {"available": False}, {"host": "other.example"}],
+                         ids=["another-variant", "unavailable", "another-host"])
+async def test_selection_a_read_that_is_not_about_this_pick_is_refused(monkeypatch, change):
+    await seed(monkeypatch, proof_age_days=STALE)
+    with pytest.raises(svc.PurchaseRefused) as refused:
+        await _selection_check(found(**change))
+    assert refused.value.reason == "row_variant_unverified"
+
+
+async def test_selection_a_store_price_other_than_the_offer_is_quoted_only_with_the_quote_switch(monkeypatch):
+    await seed(monkeypatch, proof_age_days=STALE)
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "0")
+    with pytest.raises(svc.PurchaseRefused) as refused:
+        await _selection_check(found(price_minor=1299))
+    assert refused.value.reason == "row_price_stale"
+    monkeypatch.setenv(door_live.A2A_DOOR_LIVE_QUOTE_ENABLED_ENV, "1")
+    facts, _resolved, _sku = await _selection_check(found(price_minor=1299))
+    assert facts["our_price_minor"] == 1399 and facts["door_quote"].quoted_unit_minor() == 1299

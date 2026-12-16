@@ -38,6 +38,11 @@ utils/gateway_oidc_auth.py `verify_purchase_gateway_identity`: the PURCHASE chan
 unset, or the audience equal to the ops one, = nothing verifies. A `door_read` without a verified identity is IGNORED -- never parsed,
 never an error, the stored proof decides exactly as if none had been sent -- so a forged read buys nothing and a
 gateway whose token failed loses only the live read.
+
+THE ONE OTHER SENDER: the AgenPas picker's server, on the backend's internal product-selection routes
+(routes/agent_product_selections.py: eligibility, quote, approve). Those routes authenticate their caller with
+AGENPAS_INTERNAL_SELECTION_KEY, which no agent holds, and that authentication admits the read in place of the gateway
+identity. The flag, the named variant and every field rule above are the same.
 """
 from __future__ import annotations
 
