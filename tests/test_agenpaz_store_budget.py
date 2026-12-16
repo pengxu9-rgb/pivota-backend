@@ -731,3 +731,19 @@ def test_one_item_has_one_name_whoever_sees_it():
     assert name == verdicts.item_ref("www." + HOST, "lip-ink", "123")  # a Shopify handle is its /products/ page
     assert name != verdicts.item_ref(HOST, "/products/lip-ink", "124")
     assert verdicts.item_ref(HOST, "", "1") is None and verdicts.item_ref(HOST, "/x", None) is None
+
+
+
+async def test_a_checkout_positive_that_was_not_written_clears_nothing(monkeypatch):
+    from db import agenpaz_store_verdicts as verdicts
+    from tests.store_check_fixtures import product_rows
+
+    one = verdicts.item_ref(HOST, "/item/one", "1")
+    assert await verdicts.record_negative(HOST, "US", "card_not_accepted", source="first_sight", product=one)
+
+    async def lost(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(verdicts, "_write", lost)
+    assert not await verdicts.record_positive(HOST, "US", source="checkout")
+    assert await product_rows() == [(HOST, "US", "card_not_accepted")]
