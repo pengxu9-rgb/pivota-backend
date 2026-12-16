@@ -190,3 +190,35 @@ def test_cart_resolution_only_product_paths():
     for path in ("/p", "/p/", "/shop/cart/add", "/cart/add.html", "/checkout/p", "/products/../admin",
                  "/collections/skin/products/serum", "/en-us/products/serum"):
         assert not links.product_page(path)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_storefront_read_refuses_a_page_served_from_a_cache(monkeypatch, cached):
+    """A CDN answers a cache hit with an Age header: a copy of an earlier page, not this read."""
+    async def resolve(host):
+        assert host == HOST
+        return ["93.184.215.14"]
+
+    page = (f'<link rel="canonical" href="{ORIGIN}{PATH}">' + _html(PRODUCT)).encode()
+    headers = {"Date": email.utils.formatdate(usegmt=True), "Content-Type": "text/html; charset=utf-8",
+               "Cache-Control": "public, max-age=300", "Vary": "Accept-Encoding"}
+    if cached:
+        headers["Age"] = "212"
+    seen = []
+
+    async def respond(request):
+        seen.append(request)
+        return httpx.Response(200, headers=headers, content=page)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(links.pinned_fetch, "_resolve", resolve)
+    monkeypatch.setattr(links.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(respond),
+                                          **{k: v for k, v in kw.items() if k != "transport"}))
+    if cached:
+        with pytest.raises(ValueError):
+            await links._read(HOST, PATH, "text/html")
+    else:
+        raw, observed = await links._read(HOST, PATH, "text/html")
+        assert raw == page and observed > 0
+    assert len(seen) == 1 and seen[0].url.path == PATH
