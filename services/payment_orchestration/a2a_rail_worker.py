@@ -655,8 +655,9 @@ async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
         else:
             # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only, named as the
             # web names it (verdicts.item_ref: the page and variant the purchase's live evidence bound).
-            await verdicts.record_negative(host, "US", negative, source="checkout",
-                                           product=await _verdict_item(s, host))
+            # A store-wide reason needs no item (nor its evidence read).
+            item = await _verdict_item(s, host) if negative in verdicts.PRODUCT_REASONS else None
+            await verdicts.record_negative(host, "US", negative, source="checkout", product=item)
     except Exception as exc:  # noqa: BLE001 - a lost verdict never changes the purchase's own outcome
         logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s error_type=%s", s.id, type(exc).__name__)
 
