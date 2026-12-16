@@ -94,23 +94,28 @@ def _dials(monkeypatch):
 async def _db():
     if not database.is_connected:
         await database.connect()
-    # On Postgres agent_purchases is shared with other files: only this rail's tables are dropped.
-    tables = ("a2a_rail_purchases", "a2a_rail_buyer_refs", "a2a_rail_worker_heartbeat") if IS_POSTGRES else (
-        "agent_purchases", "a2a_rail_purchases", "a2a_rail_buyer_refs", "a2a_rail_worker_heartbeat")
+    # On Postgres agent_purchases is shared with other files: only this rail's tables are dropped. The live evidence
+    # table (318) that store_check_fixtures.add_evidence creates goes first: its purchase_id references
+    # a2a_rail_purchases, so on Postgres the rail table cannot be dropped while it exists.
+    tables = ("a2a_shopify_link_evidence", "a2a_rail_purchases", "a2a_rail_buyer_refs",
+              "a2a_rail_worker_heartbeat") if IS_POSTGRES else (
+        "a2a_shopify_link_evidence", "agent_purchases", "a2a_rail_purchases", "a2a_rail_buyer_refs",
+        "a2a_rail_worker_heartbeat")
     for table in tables:
         await database.execute(f"DROP TABLE IF EXISTS {table}")
     await ensure_required_schema_light()
     from tests.store_check_fixtures import reset_store_checks
 
     await reset_store_checks()
-    if not IS_POSTGRES:
-        yield
-        return
-    # asyncpg's pool belongs to this test's event loop: give it back at the end of every test.
     try:
         yield
     finally:
-        await database.disconnect()
+        # add_evidence creates the evidence table on demand: drop it here so no later file (e.g. the live-link
+        # suite, which expects to start with none) inherits its rows or its foreign key.
+        await database.execute("DROP TABLE IF EXISTS a2a_shopify_link_evidence")
+        if IS_POSTGRES:
+            # asyncpg's pool belongs to this test's event loop: give it back at the end of every test.
+            await database.disconnect()
 
 
 # ── fake provider ────────────────────────────────────────────────────────────────────────────
