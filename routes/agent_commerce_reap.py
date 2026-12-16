@@ -186,6 +186,8 @@ router = APIRouter(prefix="/agent/v2/commerce/reap", tags=["agent-commerce-reap"
 #: we chose to make; answering 500 would page somebody for a decision the code made on purpose,
 #: and answering 422 would tell the caller to edit a request that may be perfectly well-formed.
 _REFUSAL_STATUS: Dict[str, int] = {
+    # The shared store-request budget (services/payment_orchestration/store_fetch_budget): try again later.
+    "store_check_rate_limited": 429,
     "checkout_dispatch_unresolved": 409,
     "contact_reentry_not_required": 409,
     "resume_raced": 409,
@@ -317,6 +319,12 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     if reason == "shipping_country_unsupported" and isinstance(markets, tuple) and markets:
         # Set only by the A2A door, from `a2a_markets.enabled_markets()`: the markets switched on (our codes).
         content["markets"] = list(markets)
+    headers = None
+    retry_after = getattr(exc, "retry_after", None)
+    if reason == "store_check_rate_limited" and type(retry_after) is int and retry_after > 0:
+        # Set only by store_fetch_budget.StoreCheckRateLimited: whole seconds until the budget has room.
+        content["retry_after_seconds"] = retry_after
+        headers = {"Retry-After": str(retry_after)}
     market_refusal = getattr(exc, "market_refusal", None)
     if reason == "market_not_supported" and isinstance(market_refusal, dict):
         # Set only by `a2a_markets.market_not_supported_refusal`: the field, its code, and the markets on (our codes).
@@ -324,6 +332,7 @@ def _refused(exc: svc.PurchaseRefused) -> JSONResponse:
     return JSONResponse(
         status_code=_REFUSAL_STATUS.get(reason, _DEFAULT_REFUSAL_STATUS),
         content=content,
+        headers=headers,
     )
 
 

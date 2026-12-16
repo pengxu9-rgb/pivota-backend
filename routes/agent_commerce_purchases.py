@@ -64,6 +64,7 @@ from services.commerce_attribution_service import IssuedClick, issue_click, new_
 from services.outbound_links_service import build_shopify_cart_permalink, build_woo_checkout_link
 from services.payment_orchestration import a2a_markets, agenpaz_eligibility as agenpaz
 from services.payment_orchestration import shopify_link_evidence as live_link, storefront_links
+from services.payment_orchestration import store_fetch_budget
 from services.payment_orchestration import a2a_purchase_view, agent_run_condition, purchase_consent, purchase_view
 from services.payment_orchestration import shop_pay_purchase_view
 from services.payment_orchestration import a2a_shipping_address as shipping_capture
@@ -558,6 +559,7 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
                 or not await agenpaz.clear(host) or not storefront_links.enabled(selection.platform)):
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
+        await agenpaz.first_sight_passed(host)
         return selection
 
     if dynamic and "/products/" not in path:
@@ -597,6 +599,8 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host, dynamic=dynamic) != store:
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
+        if dynamic:
+            await agenpaz.first_sight_passed(host)
     return selection
 
 
@@ -641,6 +645,18 @@ async def prepare_purchase_link(
 
 
 async def _prepare_link_selection(
+    context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
+    request: Optional[Request] = None,
+) -> JSONResponse:
+    """Every store request this preview makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    scope = store_fetch_budget.enter(str(context.agent_id))
+    try:
+        return await _prepare_link_selection_scoped(context, req, hosted=hosted, door_read=door_read, request=request)
+    finally:
+        store_fetch_budget.leave(scope)
+
+
+async def _prepare_link_selection_scoped(
     context: AgentContext, req: Any, *, hosted: bool = False, door_read: Optional[Mapping[str, Any]] = None,
     request: Optional[Request] = None,
 ) -> JSONResponse:
@@ -830,7 +846,16 @@ async def create_purchase(
         return reap_routes._refused(exc)
 
 
-async def _create_attempt(
+async def _create_attempt(**kwargs: Any) -> JSONResponse:
+    """Every store request this create makes is charged to the caller's agent (store_fetch_budget; no I/O here)."""
+    scope = store_fetch_budget.enter(str(kwargs["context"].agent_id))
+    try:
+        return await _create_attempt_scoped(**kwargs)
+    finally:
+        store_fetch_budget.leave(scope)
+
+
+async def _create_attempt_scoped(
     *, request: Request, context: AgentContext, req: CreatePurchaseRequest, link_policy: bool, preferred: Optional[str],
     capture: bool, capture_replay_only: bool, door_dark: bool,
     owner_of: Callable[[str], Awaitable[str]], reap_handoff: Callable[[], Awaitable[JSONResponse]],

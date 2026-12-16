@@ -75,6 +75,18 @@ async def _evidence(req: CartRequest):
     return data
 
 
+_LOGIN_PATHS = re.compile(r"/(?:account|customer/account|customers?|my-account)/(?:login|sign_?in)(?:[/?#.]|$)"
+                          r"|/(?:login|signin|sign-in)(?:[/?#.]|$)", re.I)
+
+
+def _login_gate(location, origin) -> bool:
+    """A redirect to the store's own sign-in page (same origin, or a path)."""
+    if not isinstance(location, str):
+        return False
+    path = location[len(origin):] if location.startswith(origin + "/") else location
+    return path.startswith("/") and not path.startswith("//") and bool(_LOGIN_PATHS.match(path))
+
+
 class _Session:
     """One pinned origin, ephemeral jar and bounded raw responses. No HTTP client URL logging."""
     def __init__(self, transport, host):
@@ -99,8 +111,16 @@ class _Session:
                     or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
                 raise ValueError()
             self.cookies.extract_cookies(response)
+            if response.status_code in (301, 302, 303, 307, 308) and _login_gate(response.headers.get("Location"),
+                                                                                  self.origin):
+                # The store sends a guest to its sign-in page: a real login gate.
+                raise links.StoreSide("login_required")
             if cart_action and response.status_code in (302, 303):
                 return response.headers["Location"], None
+            if cart_action and response.status_code == 401:
+                # The store's fresh answer asks for credentials on a guest cart action: its verdict. A 403 (a WAF or
+                # a challenge page), a 405 (a method we chose), a 429 or a 5xx is not: nothing is recorded.
+                raise links.StoreSide("guest_cart_unavailable")
             if (response.status_code != 200 or response.headers["Content-Type"].split(";")[0].strip().lower() != mime
                     or (graphql and response.headers.get("X-Shopify-API-Version") != live._VERSION)):
                 raise ValueError()
@@ -174,8 +194,9 @@ class _CartPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if (tag == "base" or (tag == "meta" and a.get("http-equiv", "").lower() == "refresh")
-                or (tag == "input" and a.get("type", "").lower() == "password")):
+        # A password input proves nothing (a header sign-in box is on most pages): only a redirect to the store's
+        # sign-in page is a login gate (`_login_gate`).
+        if tag == "base" or (tag == "meta" and a.get("http-equiv", "").lower() == "refresh"):
             raise ValueError()
         if tag == "a" and "checkout" in a.get("href", "").lower():
             self.links.append(a["href"])
