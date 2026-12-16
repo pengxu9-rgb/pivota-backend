@@ -1264,7 +1264,7 @@ async def _commit_a2a_selection(
     quote = facts.get("door_quote")
     routing = rail_router.decision_record(choice, market_country=market_country)
     if dynamic:
-        routing["policy"] = "agenpaz_guest_cart_v4"
+        routing["policy"] = "agenpaz_guest_browser_v5"
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()

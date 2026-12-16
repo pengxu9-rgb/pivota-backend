@@ -22,7 +22,7 @@ from services.tierb_cart_link_merchants import canonical_merchant_domain
 
 AGENTS = "AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS"
 HEADER = "X-Pivota-AgenPaz-Policy"
-VERSION = "guest-cart-v4"
+VERSION = "guest-browser-v5"
 
 
 def approved(agent_id: str) -> bool:

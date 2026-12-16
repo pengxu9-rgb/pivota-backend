@@ -871,12 +871,32 @@ async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monk
         await clear()
 
 
-@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured", "formget", "formpost"])
+@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured", "formget", "formpost",
+                                      "browserlink", "browsersession"])
 async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatch):
     d = dynamic_shop
     woo = platform == "woocommerce"
     generic = platform not in ("woocommerce", "bigcommerce")
     form = platform.startswith("form")
+    browser = platform.startswith("browser")
+    rpc = []
+    if browser:
+        from services.payment_orchestration import browser_cart
+        monkeypatch.setenv("AGENPAZ_BROWSER_CART_MODE", "partner" if platform == "browsersession" else "portable")
+        monkeypatch.setenv("AGENPAZ_PARTNER_SESSION_VERIFIED", "1")
+
+        async def exchange(action, body):
+            rpc.append(action)
+            if action == "inspect":
+                return dict(name="New Shade", brand="Brand A", unit=int(product["prices"]["price"]),
+                            variant=VID, currency="USD", quantity=1, control="a" * 64, observed=int(live.time.time()))
+            assert body["unit"] == 1450 and body["store"].startswith(platform + ".")
+            assert set(body) == {"host", "path", "variant", "store", "unit", "strategy", "binding"}
+            if platform == "browsersession":
+                return dict(url="https://" + DOMAIN + "/checkout", receipt="gc" + "-0123abcd" * 4)
+            return dict(url="https://" + DOMAIN + "/checkout/fixturecheckout")
+
+        monkeypatch.setattr(browser_cart, "_call", exchange)
     monkeypatch.setenv("AGENPAZ_GUEST_CART_ENABLED", "1")
     path = "/product/new-shade/" if woo else ("/item/new-shade" if generic else "/new-shade/")
     if form:
@@ -912,6 +932,8 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
           <script type="application/ld+json">{json.dumps(ld)}</script>'''
         if generic:
             html = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        if browser:
+            html = '<div id="app"></div><script src="/app.js"></script>'
         if form:
             html += f'<form method="{platform[4:]}" action="/basket/add"><input name="id" value="{VID}"></form>'
         return httpx.Response(200, headers={**headers, "Content-Type": "text/html"}, text=html)
@@ -943,7 +965,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     pid = res.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
     assert row["product_key"].startswith(live.OTHER_PREFIX)
-    expected = {"formget": path, "formpost": path, "woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
+    expected = {"browserlink": path, "browsersession": path, "formget": path, "formpost": path, "woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
                 "structured": f"/checkout?items={VID}:1&pvt_click_id=clk_"}
     assert row["checkout_url"].startswith("https://" + DOMAIN + expected[platform])
     assert len(requests) == 3
@@ -958,7 +980,7 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     row["checkout_url"] += "&sku=wrong"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
     row["checkout_url"] = cart
-    if form:
+    if form or browser:
         from services.payment_orchestration import guest_cart
         req = guest_cart.CartRequest(pid, "holder", row["product_key"], DOMAIN, cart)
         built = []
@@ -975,9 +997,14 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
             WHERE id=:pid""", {"pid": pid})
         with pytest.raises(ValueError):
             await guest_cart.resolve(guest_cart.CartRequest(pid, "other", row["product_key"], DOMAIN, cart))
-        assert not built
-        assert await guest_cart.resolve(req) == "https://" + DOMAIN + "/checkout/fixturecheckout"
-        assert built == [VID]
+        assert not built and "open" not in rpc
+        result = await guest_cart.resolve(req)
+        if platform == "browsersession":
+            assert result.url == "https://" + DOMAIN + "/checkout" and result.receipt.startswith("gc-")
+        else:
+            assert result == "https://" + DOMAIN + "/checkout/fixturecheckout"
+        assert built == ([] if browser else [VID])
+        assert rpc.count("open") == int(browser)
     product["prices"]["price"] = "1475"
     if generic:
         ld["offers"]["checkoutPageURLTemplate"] = "https://" + DOMAIN + "/cart/{id}"

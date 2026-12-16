@@ -2837,6 +2837,9 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
+    if (str(s.row.get("product_key") or "").startswith(guest_cart.SESSION_PREFIX)
+            and (not s.row.get("agenpaz_seller_id") or getattr(setup, "guest_session_verified", False) is not True)):
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     if s.row.get("agenpaz_seller_id") is not None and not _guest_card_ready(setup, s.row["merchant_domain"]):
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     if recheck and await _seller_cause(s) is not None:

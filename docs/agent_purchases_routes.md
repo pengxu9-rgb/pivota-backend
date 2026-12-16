@@ -721,7 +721,7 @@ OAuth client and hosted terms. Chance.ai and future partners use their own
 approved API key, verified buyer JWT and consent record. No new permission
 applies to catalog calls, picker drafts or installed-shop credentials.
 
-**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: guest-cart-v4`
+**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: guest-browser-v5`
 with its purchase OIDC identity. Web independently verifies the identity, agent
 and buyer. An exact owner replay returns before fresh merchant reads.
 
@@ -798,10 +798,30 @@ attempt. The merchant may retain an abandoned cart until its own expiry.
   The partner receives only the validated URL as its cart input. Cookies,
   form tokens and that URL stay out of the purchase ledger. The click is
   attributed locally for forms. No merchant-side click tracking is assumed.
-- A bare cookie-dependent checkout, JavaScript-only control, unsupported
-  cart API, Magento guest mask alone, ambiguous choice, cross-host handoff
-  or unverifiable checkout stays closed. A successful preview cannot guarantee
-  that a guest checkout is transferable or that the partner can pay.
+- Unsupported cart APIs, a Magento guest mask alone, ambiguous choice,
+  cross-host handoff or unverifiable checkout stay closed. A successful preview
+  cannot guarantee that the partner can pay.
+
+**JavaScript and cookie-bound sessions.** Browser support is off by default.
+The [browser contract](https://github.com/pengxu9-rgb/PIVOTA-Agent/blob/main/docs/guest-browser.md)
+defines the private signed requests, network policy and payment partner integration.
+Configure the dedicated `AGENPAZ_BROWSER_ORIGIN` and separate
+`AGENPAZ_BROWSER_INSPECT_KEY` (web and worker) and `AGENPAZ_BROWSER_OPEN_KEY`
+(worker only). Inspect runs before admission and again during worker checks.
+It requires a single hydrated product and exact add control. Conflicting
+static metadata vetoes the attempt. The worker alone opens a cart under the
+pending relay write after matching buyer approval. No card, contact, cookie
+or raw page data crosses the browser RPC.
+
+- `AGENPAZ_BROWSER_CART_MODE=portable` verifies the rendered checkout from
+  a second clean context. Only a verified opaque same-origin URL can pass.
+- `AGENPAZ_BROWSER_CART_MODE=partner` additionally requires
+  `AGENPAZ_PARTNER_SESSION_VERIFIED=1` on web and worker, and the partner's
+  embedded browser service. The partner claims the exact page once using
+  its existing checkout idempotency key and URL. It returns the private
+  adoption receipt as `guestCartReceipt` on the checkout confirmation card.
+  The worker cancels on a missing or wrong receipt. Never switch modes on
+  failure. This requires partner certification before production activation.
 
 **Rollout.** Deploy reviewed merges to main using their triggered workflows.
 Verify web, worker and gateway versions, purchase OIDC audience, issuer bindings,

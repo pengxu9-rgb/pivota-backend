@@ -51,7 +51,7 @@
 
 The owner requested protocol-optional guest card checkout for approved
 purchasing agents. This exception to D8/D11 and ADR-029 Amendment 3 item 5
-applies only to authenticated `guest-cart-v4` product links on A2A.
+applies only to authenticated `guest-browser-v5` product links on A2A.
 It covers ChatGPT, Chance.ai and future agents with the same explicit grant.
 The seller need not publish UCP or ACP, and there is no prior checkout or card
 measurement prerequisite. Eligibility to attempt checkout is distinct from
@@ -60,8 +60,11 @@ selection, seller controls, an unblocked rail and buyer authorization are
 required at their respective steps. The payment partner handles guest card
 checkout and must stop on login requirements, challenges or refusal.
 The worker can construct a cart after approval using a storefront API or
-a verified add-to-cart form. This requires a checkout URL that the partner
-can open independently. No prepublished checkout link is required.
+a verified form or a bounded JavaScript add action. The partner either
+opens an independently verified URL or claims the exact session in its
+own checkout process. A single-use receipt binds that claim before
+confirmation. The isolated renderer never receives a card or completes payment.
+No prepublished checkout link is required.
 
 This changes no legacy rail, merchant exclusion, opt-out, challenge handling,
 agent identification, buyer confirmation or price limit. See the

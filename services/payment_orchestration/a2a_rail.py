@@ -399,6 +399,7 @@ class A2AResult:
     #: Set on a checkout setup's answer only: a text part shows an amount the ceiling cannot be verified
     #: against (read here with services/payment_orchestration/checkout_amounts; the text is never returned).
     text_amounts_refused: bool = False
+    guest_session_verified: bool = False
     elapsed_s: float = 0.0
 
     @property
@@ -1282,6 +1283,7 @@ class A2ARailClient:
                 relay.refused = "card_unmappable"
                 return relay
             url = setup.checkout_url
+            receipt = None
             if setup.cart_request is not None:
                 # The resolver has no access to the approval, card, shipping or partner context.
                 from services.payment_orchestration import guest_cart
@@ -1290,7 +1292,15 @@ class A2ARailClient:
                     if (not isinstance(req, guest_cart.CartRequest) or req.anchor != url
                             or setup.idempotency_key != f"pvt-{req.purchase}-checkout"):
                         raise ValueError()
-                    url = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
+                    resolved = await asyncio.wait_for(guest_cart.resolve(req), timeout=7)
+                    if req.product_key.startswith(guest_cart.SESSION_PREFIX):
+                        if not isinstance(resolved, guest_cart.browser_cart.Session):
+                            raise ValueError()
+                        url, receipt = resolved.url, resolved.receipt
+                    elif isinstance(resolved, str):
+                        url = resolved
+                    else:
+                        raise ValueError()
                 except Exception:
                     # No setup sent. Never fall back to the anchor or retry a possibly created cart.
                     relay.refused = "cart_unavailable"
@@ -1309,7 +1319,14 @@ class A2ARailClient:
                 _scrub_values(result, known)
                 if setup.cart_request is not None:
                     # The partner may echo a bearer checkout URL or just its opaque key.
-                    _scrub_values(result, {"value": url, "cryptogram": re.split(r"[/=?]", url)[-1]})
+                    key = re.split(r"[/=?]", url)[-1]
+                    _scrub_values(result, {"value": url, "cryptogram": key if key != "checkout" else ""})
+                if receipt is not None:
+                    # Only the partner's single-use adoption callback receives this receipt.
+                    confirm = result.card("checkout.confirm")
+                    proof = confirm.data.get("guestCartReceipt") if confirm else None
+                    result.guest_session_verified = isinstance(proof, str) and hmac.compare_digest(
+                        proof.encode(), receipt.encode())
                 # The answer's prose: read for amounts HERE, with the token's own values removed first, and
                 # only a yes/no kept. Prose never leaves this module (rule 1).
                 result.text_amounts_refused = _text_parts_refused(body, known, ceiling, currency)

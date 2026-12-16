@@ -5891,3 +5891,38 @@ async def test_guest_cart_worker_holds_write_and_substitutes_once(monkeypatch, f
         assert row["last_error_code"] == "guest_cart_unavailable" and row["pending_write"] is None
     else:
         assert rail.sent[1]["payload"]["checkout_url"] == target
+
+
+@pytest.mark.parametrize("proof", ["gc" + "-a2b3c4d5" * 4, "gc" + "-abcdef09" * 4, None])
+async def test_browser_cart_partner_session_proof_required_for_confirm(monkeypatch, proof):
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import browser_cart, guest_cart
+    from pathlib import Path
+
+    pid = await _approving()
+    if IS_POSTGRES:
+        from db.sql_migrations import split_parts
+        path = Path(__file__).parents[1] / "db/migrations/330_agenpaz_seller.sql.disabled"
+        [(_, _, statements)] = split_parts(path.read_text())
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+    key = guest_cart.SESSION_PREFIX + "a" * 64 + ":123"
+    await database.execute("""UPDATE a2a_rail_purchases SET product_key=:key, agenpaz_seller_id='merch_fixture',
+        checkout_url='https://merchant.example/item/one' WHERE id=:pid""", {"key": key, "pid": pid})
+    monkeypatch.setattr(worker, "_seller_cause", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "_run_condition_unmet", AsyncMock(return_value=None))
+    session = browser_cart.Session("https://merchant.example/checkout", "gc" + "-a2b3c4d5" * 4)
+    resolver = AsyncMock(return_value=session)
+    monkeypatch.setattr(guest_cart, "resolve", resolver)
+    data = {"merchant": "merchant.example", "cardLast4": "3478", "cardBrand": "visa"}
+    if proof:
+        data["guestCartReceipt"] = proof
+    rail = _approved(Rail(), setup_answer=_confirm_with(data)).on("checkout.confirm#cancel", CANCELLED)
+    result = await _step(rail, pid)
+    valid = proof == session.receipt
+    assert result == ("placing" if valid else "failed"), (result, (await _row(pid))["last_error_code"])
+    assert rail.actions()[-1] == ("checkout.confirm#confirm" if valid else "checkout.confirm#cancel")
+    assert rail.sent[1]["payload"]["checkout_url"] == session.url
+    assert session.receipt not in str(rail.sent) and session.receipt not in await _stored_text()
+    resolver.assert_awaited_once()

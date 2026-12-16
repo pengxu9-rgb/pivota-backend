@@ -19,11 +19,13 @@ import httpx
 
 from db.database import database
 from services import pinned_fetch
-from services.payment_orchestration import agenpaz_eligibility as policy, cart_forms
+from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms
 from services.payment_orchestration import shopify_link_evidence as live, storefront_links as links
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 
 FORM_PREFIX = live.OTHER_PREFIX + "form"
+BROWSER_PREFIX = live.OTHER_PREFIX + "browser"
+SESSION_PREFIX = live.OTHER_PREFIX + browser_cart.PARTNER + "."
 SHOP_PREFIX = live.PREFIX + "sf."
 
 
@@ -38,7 +40,7 @@ class CartRequest:
 
 def required(row) -> bool:
     key = str(row.get("product_key") or "")
-    return key.startswith(FORM_PREFIX) or (
+    return key.startswith((FORM_PREFIX, BROWSER_PREFIX)) or (
         key.startswith(SHOP_PREFIX) and bool(row.get("agenpaz_seller_id"))
         and os.getenv("AGENPAZ_SHOPIFY_CART_API_ENABLED") == "1"
     )
@@ -257,12 +259,19 @@ async def _form(session, item):
     return session.origin + target
 
 
-async def resolve(req: CartRequest) -> str:
+async def resolve(req: CartRequest) -> str | browser_cart.Session:
     item = await _evidence(req)
     host = req.host
     if not live._public_host(host, existing=True, dynamic=True):
         raise ValueError()
     await policy.require_seller(host, item["merchant_id"], brand=item["vendor"], worker=True)
+    if req.product_key.startswith(BROWSER_PREFIX):
+        if req.product_key != live.OTHER_PREFIX + item["store_id"] + ":" + item["product_id"]:
+            raise ValueError()
+        checkout = await browser_cart.open_cart(req, item)
+        if await _evidence(req) != item:
+            raise ValueError()
+        return checkout
     if req.product_key.startswith(FORM_PREFIX):
         if (not links.enabled("formpost") or req.anchor != "https://" + host + item["handle"]
                 or req.product_key != live.OTHER_PREFIX + item["store_id"] + ":" + item["product_id"]):

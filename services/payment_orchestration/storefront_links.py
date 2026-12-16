@@ -16,7 +16,7 @@ import httpx
 from db.database import database
 from services import pinned_fetch
 from services.outbound_links_service import build_woo_checkout_link
-from services.payment_orchestration import agenpaz_eligibility as policy, cart_forms, shopify_link_evidence as live
+from services.payment_orchestration import agenpaz_eligibility as policy, browser_cart, cart_forms, shopify_link_evidence as live
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_identity import resolve_seed_seller_identity
@@ -46,10 +46,12 @@ def product_page(path: str) -> bool:
 
 
 def page_enabled() -> bool:
-    return enabled("structured") or enabled("formpost")
+    return enabled("structured") or enabled("formpost") or browser_cart.strategy() is not None
 
 
 def enabled(platform: str) -> bool:
+    if platform in browser_cart.STRATEGIES:
+        return browser_cart.strategy() == platform
     if platform in ("formget", "formpost"):
         return os.getenv("AGENPAZ_GUEST_CART_ENABLED") == "1"
     if platform == "structured":
@@ -186,7 +188,7 @@ def _accepts_cards(offer: dict) -> bool:
     return False
 
 
-def _page_item(raw: bytes, url: str, variant: str):
+def _page_item(raw: bytes, url: str, variant: str, *, rendered=False):
     page = _Page(url)
     page.feed(raw.decode("utf-8"))
     page.close()
@@ -218,6 +220,8 @@ def _page_item(raw: bytes, url: str, variant: str):
         if "checkoutPageURLTemplate" in offer:
             checkout_path = _checkout_path(host, offer["checkoutPageURLTemplate"], variant)
             platform = "structured"
+        elif rendered:
+            platform = "render"
         else:
             plan = cart_forms.parse(raw, host, variant)
             checkout_path = plan.binding
@@ -237,7 +241,41 @@ def binding_id(platform, host, path, variant, sku, name, brand, checkout_path):
     binding = [platform, host, path, variant, sku, name, brand]
     if checkout_path:
         binding.append(checkout_path)
+    if platform in browser_cart.STRATEGIES:
+        return platform + "." + hashlib.sha256(json.dumps(
+            binding, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return platform + "." + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+
+async def _select_page(raw, url, host, path, variant, original):
+    # A shell may lack product data. Any product data it DOES expose still binds.
+    mode = browser_cart.strategy()
+    if not mode or (original and original not in browser_cart.STRATEGIES):
+        return _page_item(raw, url, variant), None
+    if original and original != mode:
+        raise ValueError()
+    page = _Page(url)
+    page.feed(raw.decode("utf-8"))
+    page.close()
+    if page.native:
+        return _page_item(raw, url, variant), None
+    static = None
+    if page.products:
+        static = _page_item(raw, url, variant, rendered=True)
+        if static[0] != "render":
+            return static, None
+        if mode == browser_cart.PORTABLE and enabled("formpost") and b"<form" in raw.lower() and not original:
+            try:
+                return _page_item(raw, url, variant), None
+            except (ValueError, KeyError):
+                pass  # JS-managed form, verified again before its one permitted request
+    elif ((page.canonical and page.canonical != [url]) or page.forms or b"<script" not in raw.lower()
+          or re.search(rb"captcha|challenge-platform|cf-chl-|type=[\"']password", raw, re.I)):
+        raise ValueError()
+    result, observed = await asyncio.wait_for(browser_cart.inspect_product(host, path, variant), timeout=3)
+    if static and static[1:5] != result[1:5]:
+        raise ValueError()
+    return result, observed
 
 
 async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False,
@@ -271,7 +309,12 @@ async def select(host: str, url: str, variant: str, quantity: int, *, existing: 
             platform, checkout_path = "woocommerce", None
             name, brand, minor, sku = _woo(raw, url, variant)
         else:
-            platform, name, brand, minor, sku, checkout_path = _page_item(raw, url, variant)
+            item, rendered_at = await _select_page(raw, url, host, path, variant, original_platform)
+            platform, name, brand, minor, sku, checkout_path = item
+            if rendered_at is not None:
+                observed = min(observed, rendered_at)
+                if not live._fresh(rendered_at):
+                    raise ValueError()
             if platform == "bigcommerce" and not single_product_path(path):
                 raise ValueError()
         if (existing and platform != original_platform) or (not existing and not enabled(platform)):
@@ -300,7 +343,7 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
     host = selection.store.merchant_domain
     if selection.quantity != 1 or not re.fullmatch(r"clk_[A-Za-z0-9_-]{6,64}", click_id):
         return None
-    if selection.platform in ("formget", "formpost") and product_page(selection.handle):
+    if selection.platform in ("formget", "formpost", *browser_cart.STRATEGIES) and product_page(selection.handle):
         # Non-secret ledger anchor only. The worker must replace this before relay.
         if not enabled(selection.platform) or not selection.checkout_path:
             return None
