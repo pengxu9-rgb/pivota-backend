@@ -500,7 +500,7 @@ async def _eligible_link_store(host: str, domain: str, market: str) -> None:
 
 async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, market: str) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
-    store = live_link.configured_store(host)
+    store = live_link.link_source(host)
     if not store or market != "US":
         return None
     await _eligible_link_store(host, domain, market)
@@ -510,8 +510,8 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
     )
     if selection is not None:
         await _eligible_link_store(host, domain, market)
-        reap_routes._require_link_seller(context, store.merchant_id)
-        if not _link_prepare_enabled(str(context.agent_id)) or live_link.configured_store(host) != store:
+        reap_routes._require_link_seller(context, selection.store.merchant_id)
+        if not _link_prepare_enabled(str(context.agent_id)) or live_link.link_source(host) != store:
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
     return selection
