@@ -80,6 +80,7 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "323_shop_pay_rail_stops.sql.disabled",
         "325_agent_product_selections.sql.disabled",
         "329_a2a_hosted_terms_version.sql.disabled",
+        "330_agenpaz_seller.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()
