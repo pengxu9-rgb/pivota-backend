@@ -84,17 +84,30 @@ class Broker:
         _require(type(cookie) is str and bool(cookie) and isinstance(client, tokens.TokenClient))
         self._cookie = cookie
         self._client = client
+        self.read_only = False
+
+    @classmethod
+    def service(cls, client: tokens.TokenClient) -> "Broker":
+        """READ-ONLY, for recovery with no buyer present (jobs/vic_recovery). Every lookup stays scoped to the
+        ledger row's own agent and owner; `claim` is refused, so no write can be routed through it."""
+        _require(isinstance(client, tokens.TokenClient))
+        broker = cls.__new__(cls)
+        broker._cookie = None
+        broker._client = client
+        broker.read_only = True
+        return broker
 
     def __repr__(self) -> str:
-        return "Broker(<session>)"
+        return "Broker(<service>)" if self.read_only else "Broker(<session>)"
 
     async def _owned(self, operation_id: str) -> tuple[dict, Request]:
         """The ledger operation and its exact request, only for the signed-in buyer who owns it."""
         op = await store.operation(operation_id)
         _require(op is not None)
-        buyer = await _buyer(self._cookie)
-        _require(_now() < buyer.valid_until and buyer.agent_id == op["agent_id"]
-                 and buyer.owner_hash == op["owner_hash"])
+        if not self.read_only:
+            buyer = await _buyer(self._cookie)
+            _require(_now() < buyer.valid_until and buyer.agent_id == op["agent_id"]
+                     and buyer.owner_hash == op["owner_hash"])
         entry = await ledger.operation(ledger.Scope(op["agent_id"], op["owner_hash"], op["authorization_id"]),
                                        operation_id)
         validate_request(entry.request, now=_now(), reconciliation=True)
@@ -108,6 +121,7 @@ class Broker:
                      root_id=row["root_token_id"])
 
     async def claim(self, request: Request) -> Route:
+        _require(not self.read_only)  # a claim precedes a write, and a write needs the buyer
         op, req = await self._owned(request.operation_id)
         _require(req == request and op["status"] == "unknown" and op["kind"] == req.operation)
         if req.operation == "create":
