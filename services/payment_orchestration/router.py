@@ -20,7 +20,7 @@ the answer.
                               heartbeat for it and passes False)
      item_source_unsupported  the rail takes a merchant cart link only (`item_source=cart_link`)
      offer_code_unsupported   the rail has no field for the buyer's offer code
-     merchant_not_proven      Unless an AgenPaz product link passed live protocol discovery and merchant veto checks,
+     merchant_not_proven      Unless an AgenPaz product link passed guest-card admission and merchant veto checks,
                               while the run condition is off for A2A, (merchant, market) is not
                               on A2A_RAIL_MERCHANTS, the hand-kept list of merchants where a live order was
                               proven. While PARTNER_AGENT_RUN_CONDITION_RAILS names `a2a`, the list is not
@@ -271,7 +271,7 @@ def a2a_create_dials_on() -> bool:
 
 def a2a_unavailable_reason(
     *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
-    worker_alive: bool, has_offer_code: bool = False, agent_may_run: bool = True, dynamic_checkout_verified: bool = False,
+    worker_alive: bool, has_offer_code: bool = False, agent_may_run: bool = True, guest_card_allowed: bool = False,
 ) -> Optional[str]:
     """None when the A2A rail may take this request (before pricing); else the named reason.
     `agent_may_run` is the route's run-condition read (True when it did not read: the filter is off,
@@ -286,9 +286,9 @@ def a2a_unavailable_reason(
         return "item_source_unsupported"
     if has_offer_code:
         return "offer_code_unsupported"
-    # Verified dynamic links enforce the run condition independently. Otherwise, with
+    # Guest-card links enforce merchant blocks independently. Otherwise, with
     # the run condition on for this rail, that stored fact decides (`agent_run_condition_unmet`, below).
-    if dynamic_checkout_verified is not True and not run_condition_enforced("a2a") and (
+    if guest_card_allowed is not True and not run_condition_enforced("a2a") and (
             (str(merchant_domain or "").lower(), str(market_country or "").upper()) not in proven_merchants()):
         return "merchant_not_proven"
     if str(currency or "").upper() not in a2a_markets.enabled_currencies():
@@ -302,7 +302,7 @@ def a2a_unavailable_reason(
         return "currency_market_mismatch"
     if cap_set() and not max_total_minor():
         return "amount_limit_unset"
-    if agent_may_run is not True and (dynamic_checkout_verified or run_condition_enforced("a2a")):
+    if agent_may_run is not True and (guest_card_allowed or run_condition_enforced("a2a")):
         return "agent_run_condition_unmet"
     return None
 
@@ -381,7 +381,7 @@ def choose_rail(
     *, agent_id: str, merchant_domain: str, market_country: str, item_source: str, currency: str,
     worker_alive: bool, has_offer_code: bool = False, preferred: Optional[str] = None,
     agent_may_run: bool = True, shop_pay_worker_alive: bool = False,
-    magento_refusals: Optional[Dict[str, str]] = None, dynamic_checkout_verified: bool = False,
+    magento_refusals: Optional[Dict[str, str]] = None, guest_card_allowed: bool = False,
 ) -> RailChoice:
     """See the module docstring. `merchant_domain` is the canonical merchant (lower case, no `www.`),
     `currency` the one the buyer was shown, `worker_alive` the A2A worker's heartbeat, `agent_may_run` the
@@ -407,7 +407,7 @@ def choose_rail(
     a2a_reason = a2a_unavailable_reason(
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country, item_source=item_source,
         currency=currency, worker_alive=worker_alive, has_offer_code=has_offer_code, agent_may_run=agent_may_run,
-        dynamic_checkout_verified=dynamic_checkout_verified)
+        guest_card_allowed=guest_card_allowed)
     if preferred == "a2a":
         if a2a_reason is not None:
             return RailChoice(rail=None, basis="buyer_selected_rail", refusal=a2a_reason)

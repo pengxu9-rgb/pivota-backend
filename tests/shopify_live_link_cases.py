@@ -683,9 +683,12 @@ async def dynamic_shop(client, public_shop, monkeypatch, prepare_auth_app, prepa
     monkeypatch.delenv(policy.router.A2A_RAIL_MERCHANTS_ENV)
     monkeypatch.setattr(live.tierb_cart_link_merchants, "load_merchants", lambda: [])
     monkeypatch.setattr(routes.door_live_proof, "from_gateway", AsyncMock(return_value=True))
-    real_condition = policy.blocks.clear_answer
-    monkeypatch.setattr(policy.blocks, "clear_answer", AsyncMock(return_value=True))
-    monkeypatch.setattr(policy, "discover", AsyncMock(return_value=True))
+    real_condition = policy.agent_run_condition.agent_blocks.clear_answer
+    monkeypatch.setattr(policy.agent_run_condition.agent_blocks, "clear_answer", AsyncMock(return_value=True))
+    # A real buyer may arrive before any protocol census has run. This path
+    # must not consult it, even when legacy enforcement is on.
+    monkeypatch.setattr(policy.agent_run_condition.checkout_facts, "run_condition_answer",
+                        AsyncMock(side_effect=AssertionError("protocol gate reached")))
     monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "a2a")
     monkeypatch.setattr(routes.purchasability, "is_enforcement_enabled", lambda: True)
     store = SimpleNamespace(
@@ -759,10 +762,10 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
     record.assert_awaited_once_with("a2a", DOMAIN, "captcha",
                                     source=worker.agent_blocks.SOURCE_WORKER, purchase_id=pid)
     n = len(d.calls)
-    d.policy.blocks.clear_answer.return_value = False
+    d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False
     assert await worker._seller_cause(step) == "seller_check_unavailable"
     row.update(state="paying", last_error_code=worker.CHECKOUT_CONFIRM_PENDING_CHECK, quoted_total_minor=4000)
-    cards = SimpleNamespace(cards=[SimpleNamespace(data={"merchant": DOMAIN})])
+    cards = SimpleNamespace(cards=[_guest_card()])
     mark = AsyncMock(return_value=None)
     monkeypatch.setattr(worker.ledger, "mark_pending_write", mark)
     assert await worker._checkout_confirm(step, cards) == "lost"
@@ -772,7 +775,7 @@ async def test_dynamic_link_separate_agent_grant(client, dynamic_shop, buyer, pr
 
 @pytest.mark.parametrize("case", [
     "other", "wildcard", "checkout_token", "empty_scope", "unverified", "no_header", "version",
-    "block", "unreadable", "no_protocol", "negative", "no_payment",
+    "block", "unreadable", "negative", "no_payment", "cards_false", "wrong_currency",
     "exclusion_disabled", "seller_excluded", "tierb_veto", "disabled", "untagged",
 ])
 async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, monkeypatch, case):
@@ -793,9 +796,7 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
     elif case == "version":
         d.headers[d.policy.HEADER] = "no"
     elif case in ("block", "unreadable"):
-        d.policy.blocks.clear_answer.return_value = False if case == "block" else None
-    elif case == "no_protocol":
-        d.policy.discover.return_value = False
+        d.policy.agent_run_condition.agent_blocks.clear_answer.return_value = False if case == "block" else None
     elif case == "exclusion_disabled":
         monkeypatch.setattr(d.policy.sx, "seller_exclusion_enabled", lambda: False)
     elif case == "seller_excluded":
@@ -811,10 +812,11 @@ async def test_dynamic_link_fails_closed_after_prepare(client, dynamic_shop, mon
         body["payment_preference"].pop("source")
     else:
         await database.execute("""INSERT INTO merchant_purchasability
-            (merchant_domain, market_country, vantage, verdict, checked_at)
-            VALUES (:h, 'US', :v, :verdict, CURRENT_TIMESTAMP)""",
-            {"h": DOMAIN, "v": d.policy.cards.buyer_vantage(),
-             "verdict": "LOGIN_REQUIRED" if case == "negative" else "NO_CARD_PAYMENT"})
+            (merchant_domain, market_country, vantage, verdict, checked_at, card_available, landed_currency)
+            VALUES (:h, 'US', :v, :verdict, CURRENT_TIMESTAMP, :available, :currency)""",
+            {"h": DOMAIN, "v": d.policy.cards.buyer_vantage(), "available": case != "cards_false",
+             "currency": "CAD" if case == "wrong_currency" else "USD",
+             "verdict": {"negative": "LOGIN_REQUIRED", "no_payment": "NO_CARD_PAYMENT"}.get(case, "ELIGIBLE")})
     if case != "untagged":
         res = await client.post(LINK_PREPARE, headers=d.headers, json=payload)
         assert res.status_code in (403, 404, 409), res.text
@@ -843,12 +845,12 @@ async def test_dynamic_standing_vetoes(client, dynamic_shop, case, monkeypatch):
 
 async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monkeypatch):
     """Use the production condition reader and writers, including the rails' separate blocks."""
-    from tests.test_merchant_agent_checkout_facts import _create_table as create_facts
+    from tests.test_merchant_agent_checkout_facts import NEGATIVE, _create_table as create_facts
     from tests.test_partner_agent_merchant_blocks import _create_table as create_blocks
     from db import partner_agent_merchant_blocks as blocks
 
     d = dynamic_shop
-    monkeypatch.setattr(d.policy.blocks, "clear_answer", d.real_condition)
+    monkeypatch.setattr(d.policy.agent_run_condition.agent_blocks, "clear_answer", d.real_condition)
     await create_facts()
     await create_blocks()
     payload = dict(preview(), quantity=1)
@@ -859,6 +861,7 @@ async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monk
 
     await clear()
     try:
+        assert await d.policy.agent_run_condition.checkout_facts.record_check(DOMAIN, NEGATIVE)
         assert (await client.post(LINK_PREPARE, headers=d.headers, json=payload)).status_code == 200
         assert await blocks.record_block("a2a", DOMAIN, "captcha", source=blocks.SOURCE_WORKER,
                                          purchase_id="ap_test_dynamic") == "recorded"
@@ -868,15 +871,17 @@ async def test_dynamic_protocol_and_challenge_records(client, dynamic_shop, monk
         await clear()
 
 
-@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce"])
+@pytest.mark.parametrize("platform", ["woocommerce", "bigcommerce", "structured"])
 async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatch):
     d = dynamic_shop
     woo = platform == "woocommerce"
-    path = "/product/new-shade/" if woo else "/new-shade/"
+    generic = platform == "structured"
+    path = "/product/new-shade/" if woo else ("/item/new-shade" if generic else "/new-shade/")
     url = f"https://{DOMAIN}{path}"
     monkeypatch.delenv(live._PUBLIC_SWITCH)
     monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
     monkeypatch.setenv("AGENPAZ_BIGCOMMERCE_LINK_ENABLED", "1")
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
     monkeypatch.delenv("A2A_WOO_MERCHANTS", raising=False)
     requests = []
     product = {"id": int(VID), "permalink": url, "name": "New Shade", "brands": [{"name": "Brand A"}],
@@ -888,6 +893,10 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
           "offers": {"@type": "Offer", "priceCurrency": "USD", "price": "14.50",
                      "availability": "https://schema.org/InStock"}}
 
+    if generic:
+        ld.update({"@context": "https://schema.org", "sku": VID})
+        ld["offers"]["checkoutPageURLTemplate"] = "https://" + DOMAIN + "/checkout?items={VARIANT_ID_1}:{Quantity_1}"
+
     async def respond(request):
         requests.append(request)
         headers = {"Date": email.utils.formatdate(usegmt=True)}
@@ -896,6 +905,8 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
         html = f'''<link rel="canonical" href="{url}"><meta name="generator" content="BigCommerce">
           <form action="/cart.php" method="post"><input name="product_id" value="{VID}"></form>
           <script type="application/ld+json">{json.dumps(ld)}</script>'''
+        if generic:
+            html = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(ld)}</script>'
         return httpx.Response(200, headers={**headers, "Content-Type": "text/html"}, text=html)
 
     def offline(**kw):
@@ -914,23 +925,25 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert res.status_code == 200, res.text
     assert res.json()["selection"]["unit_price_minor"] == 1450
     assert await unchanged_state() == before
-    d.policy.discover.assert_awaited_once_with(DOMAIN, preview=True)
+    d.policy.agent_run_condition.checkout_facts.run_condition_answer.assert_not_awaited()
     body = dict(start(), product_url=url, quantity=1)
     drift = await client.post(DOOR, json=dict(body, expected_unit_price_minor=1451), headers=d.headers)
     assert drift.status_code == 409, drift.text
     assert await database.fetch_val("SELECT COUNT(*) FROM surface_click_events") == 0
     res = await client.post(DOOR, json=body, headers=d.headers)
     assert res.status_code == 202, res.text
-    d.policy.discover.assert_awaited_with(DOMAIN, preview=False)
+    d.policy.agent_run_condition.checkout_facts.run_condition_answer.assert_not_awaited()
     pid = res.json()["purchase_id"]
     row = dict(await database.fetch_one("SELECT * FROM a2a_rail_purchases WHERE id=:id", {"id": pid}))
     assert row["product_key"].startswith(live.OTHER_PREFIX)
-    assert ("/checkout-link/" if woo else "/cart.php?action=buy&sku=BLUE-1") in row["checkout_url"]
+    expected = {"woocommerce": "/checkout-link/", "bigcommerce": "/cart.php?action=buy&sku=BLUE-1",
+                "structured": f"/checkout?items={VID}:1&pvt_click_id=clk_"}
+    assert row["checkout_url"].startswith("https://" + DOMAIN + expected[platform])
     assert len(requests) == 3
     monkeypatch.delenv(d.policy.AGENTS)
     replay = await client.post(DOOR, json=body)
     assert replay.status_code == 202 and replay.json()["purchase_id"] == pid
-    assert len(requests) == 3 and d.policy.discover.await_count == 3
+    assert len(requests) == 3
     step = SimpleNamespace(row=row, id=pid, worker="worker")
     assert await worker._seller_cause(step) is None
     assert await worker._run_condition_unmet(step) is None
@@ -939,7 +952,10 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert await worker._seller_cause(step) == "seller_check_unavailable"
     row["checkout_url"] = cart
     product["prices"]["price"] = "1475"
-    ld["sku"] = "BLUE-2"
+    if generic:
+        ld["offers"]["checkoutPageURLTemplate"] = "https://" + DOMAIN + "/cart/{id}"
+    else:
+        ld["sku"] = "BLUE-2"
     assert await worker._seller_cause(step) == "seller_check_unavailable"
     product["type"] = "variable"
     ld["offers"] = [ld["offers"], ld["offers"]]
@@ -950,24 +966,71 @@ async def test_first_sight_storefront(client, dynamic_shop, platform, monkeypatc
     assert await database.fetch_val("SELECT COUNT(*) FROM merchant_stores") == 0
 
 
-async def test_first_sight_discovery_contract(monkeypatch):
-    from services.payment_orchestration import agenpaz_eligibility as policy
-    key = "k" * 32
-    monkeypatch.setenv("AGENPAZ_DISCOVERY_KEY", key)
-    monkeypatch.setenv("AGENPAZ_DISCOVERY_ORIGIN", "https://relay.example")
-    response = {"host": DOMAIN, "protocol": "ucp", "observed_at": int(live.time.time())}
+def _guest_card(**changes):
+    return SimpleNamespace(component="checkout.confirm", action_ids=lambda: ["confirm", "cancel"],
+                           data=dict({"merchant": DOMAIN, "cardBrand": "visa", "cardLast4": "1234"}, **changes))
 
-    async def send(req):
-        assert str(req.url) == "https://relay.example/internal/agenpaz/v1/discover"
-        assert req.headers["X-Internal-Key"] == key
-        assert json.loads(req.content) == {"host": DOMAIN, "preview": False}
-        return httpx.Response(200, json=response)
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(send), **kw))
-    assert await policy.discover(DOMAIN, preview=False)
-    response["host"] = "another.example"
-    assert not await policy.discover(DOMAIN, preview=False)
-    response.update(host=DOMAIN, observed_at=int(live.time.time()) - 10)
-    assert not await policy.discover(DOMAIN, preview=False)
-    monkeypatch.delenv("AGENPAZ_DISCOVERY_KEY")
-    assert not await policy.discover(DOMAIN, preview=False)
+def test_first_sight_partner_card_before_confirm():
+    def ready(*cards):
+        return worker._guest_card_ready(SimpleNamespace(cards=cards), DOMAIN)
+
+    assert ready(_guest_card())
+    assert not ready()
+    assert not ready(_guest_card(), _guest_card())
+    for delta in ({"cardBrand": ""}, {"cardLast4": None}, {"merchant": "other.example"},
+                  {"guest_checkout": False}, {"login_required": True}, {"card_available": False},
+                  {"missing_required": ["account"]}, {"errors": ["challenge"]}):
+        assert not ready(_guest_card(**delta))
+
+
+def test_first_sight_template_must_bind_one_exact_item():
+    from services.payment_orchestration import storefront_links as links
+    origin = "https://" + DOMAIN
+    assert links._checkout_path(DOMAIN, origin + "/cart/{id}", VID) == "/cart/" + VID
+    for path in ("/checkout", "/checkout?items=123:1", "/cart/{id}:2", "/checkout?items={id}:1,{id}:1",
+                 "/checkout?id={id}&next=evil", "/checkout?id={id}#pay", "/cart/../pay/{id}",
+                 ".attacker.example/cart/{id}", "@attacker.example/cart/{id}", "/checkout?id=%31"):
+        with pytest.raises(ValueError):
+            links._checkout_path(DOMAIN, origin + path, VID)
+    assert not links._accepts_cards({"acceptedPaymentMethod": ["Cash"]})
+    assert links._accepts_cards({"acceptedPaymentMethod": "https://schema.org/CreditCard"})
+
+
+@pytest.mark.parametrize("path", ["/products/new-shade", "/product/new-shade/"])
+async def test_first_sight_structured_page_requires_absent_native_api(
+        client, dynamic_shop, public_shop, monkeypatch, path):
+    from services.payment_orchestration import storefront_links as links
+
+    d = dynamic_shop
+    monkeypatch.setenv("AGENPAZ_STRUCTURED_LINK_ENABLED", "1")
+    monkeypatch.setenv("A2A_WOO_CHECKOUT_LINK_ENABLED", "1")
+    monkeypatch.delenv("A2A_WOO_MERCHANTS", raising=False)
+    url = "https://" + DOMAIN + path
+    payload = dict(preview(), product_url=url, quantity=1)
+    reads = []
+    public_shop.status = 403
+    public_shop.headers.pop("X-Shopify-API-Version", None)
+    offer = {"@type": "Offer", "price": "14.50", "priceCurrency": "USD",
+             "availability": "https://schema.org/InStock", "checkoutPageURLTemplate": "https://" + DOMAIN + "/cart/{id}"}
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": "New Shade",
+          "brand": {"name": "Brand A"}, "sku": VID, "offers": offer}
+
+    async def read(host, target, mime):
+        if mime == "application/json":
+            if public_shop.status == 404:
+                raise links._NoStoreApi()
+            raise ValueError()
+        reads.append((host, target))
+        html = f'<link rel="canonical" href="{url}"><script type="application/ld+json">{json.dumps(ld)}</script>'
+        return html.encode(), int(live.time.time())
+
+    monkeypatch.setattr(links, "_read", read)
+    assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200
+    assert not reads
+    public_shop.status = 404
+    res = await client.post(LINK_PREPARE, json=payload, headers=d.headers)
+    assert res.status_code == 200, res.text
+    assert reads == [(DOMAIN, path)]
+    offer["acceptedPaymentMethod"] = ["Cash"]
+    assert (await client.post(LINK_PREPARE, json=payload, headers=d.headers)).status_code != 200

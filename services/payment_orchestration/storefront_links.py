@@ -32,11 +32,25 @@ def single_product_path(path: str) -> bool:
                 and not re.match(r"/(?:wp|cart|basket|checkout|login|logout|account|admin|pay|payment|order|api)-", path))
 
 
+def product_page(path: str) -> bool:
+    """Read only product-shaped paths. Never read a cart or a supplied checkout URL."""
+    return single_product_path(path) or bool(
+        re.fullmatch(r"/(?:p|item|shop|store|products?)/[a-zA-Z0-9_-]+(?:[.]html)?/?", path)
+        and not re.search(r"/(?:cart|checkout|login|logout|account|admin|pay|payment|order|api)(?:[-./]|$)", path, re.I)
+    )
+
+
 def enabled(platform: str) -> bool:
+    if platform == "structured":
+        return os.getenv("AGENPAZ_STRUCTURED_LINK_ENABLED") == "1"
     if platform == "woocommerce":
         from routes.agent_commerce_woo_cart import is_enabled
         return is_enabled()
     return platform == "bigcommerce" and os.getenv("AGENPAZ_BIGCOMMERCE_LINK_ENABLED") == "1"
+
+
+class _NoStoreApi(ValueError):
+    """An absent native route may still have a structured product page."""
 
 
 async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
@@ -51,6 +65,9 @@ async def _read(host: str, path: str, mime: str) -> tuple[bytes, int]:
     async with httpx.AsyncClient(transport=transport, timeout=2, follow_redirects=False,
                                  trust_env=False) as client:
         async with client.stream("GET", f"https://{host}{path}", headers=headers) as response:
+            if (mime == "application/json" and response.status_code == 404
+                    and response.headers.get("Content-Type", "").startswith("text/html")):
+                raise _NoStoreApi()
             if (response.status_code != 200 or response.headers.get("Age", "0") != "0"
                     or response.headers.get("Content-Encoding", "identity").lower() != "identity"
                     or response.headers.get("Content-Type", "").split(";")[0].strip().lower() != mime):
@@ -80,7 +97,7 @@ def _woo(raw: bytes, url: str, variant: str):
 
 
 class _Page(HTMLParser):
-    """Require a BigCommerce template, canonical URL, one add form and one matching offer."""
+    """Extract canonical and Product metadata, plus native BigCommerce form bindings."""
 
     def __init__(self, url: str):
         super().__init__()
@@ -125,12 +142,44 @@ class _Page(HTMLParser):
                 self.products.append(doc)
 
 
-def _bigcommerce(raw: bytes, url: str, variant: str):
+def _checkout_path(host: str, template: str, variant: str) -> str:
+    """Only a single item in a fixed same-origin cart or checkout. No opaque or redirect parameters."""
+    origin = f"https://{host}"
+    if (not isinstance(template, str) or not template.startswith(origin + "/") or len(template) > 512
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)):
+        raise ValueError()
+    path = template[len(origin):]
+    for token in ("{VARIANT_ID_1}", "{id}"):
+        path = path.replace(token, variant)
+    path = path.replace("{Quantity_1}", "1")
+    if not re.fullmatch(
+        r"/(?:cart|checkout)(?:/?[?](?:(?:product_id|variant_id|id|sku)=" + variant
+        + r"(?:&quantity=1)?|items=" + variant + r":1)|/" + variant + r"(?::1)?/?)", path
+    ):
+        raise ValueError()
+    return path
+
+
+def _accepts_cards(offer: dict) -> bool:
+    # Missing payment metadata defers to the partner. An explicit incompatible list vetoes.
+    if "acceptedPaymentMethod" not in offer:
+        return True
+    entries = offer["acceptedPaymentMethod"]
+    for entry in entries if isinstance(entries, list) else [entries]:
+        if isinstance(entry, dict):
+            entry = entry.get("@id") or entry.get("@type")
+        if isinstance(entry, str) and re.split(r"[/#]", entry)[-1].lower() in {
+            "creditcard", "debitcard", "paymentcard", "visa", "mastercard", "americanexpress", "discover",
+        }:
+            return True
+    return False
+
+
+def _page_item(raw: bytes, url: str, variant: str):
     page = _Page(url)
     page.feed(raw.decode("utf-8"))
     page.close()
-    if (not page.native or page.canonical != [url] or page.forms != 1 or page.ids != [variant]
-            or len(page.products) != 1):
+    if page.canonical != [url] or len(page.products) != 1:
         raise ValueError()
     product = page.products[0]
     offer = product["offers"]
@@ -138,52 +187,86 @@ def _bigcommerce(raw: bytes, url: str, variant: str):
         offer, = offer
     sku = product["sku"]
     if (product.get("url", url) != url or offer.get("url", url) != url or offer["@type"] != "Offer"
-            or offer["priceCurrency"] != "USD" or offer.get("sku", sku) != sku
+            or offer.get("sku", sku) != sku or not _accepts_cards(offer)
             or offer["availability"] != "https://schema.org/InStock"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sku)):
         raise ValueError()
-    price = str(offer["price"])
-    if not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", price):
+    checkout_path = None
+    if page.native:
+        if page.forms != 1 or page.ids != [variant]:
+            raise ValueError()
+        platform = "bigcommerce"
+    else:
+        # A platform-independent Offer binds this checkout link to the exact SKU.
+        # Refuse conflicting form data, options, aggregates and other products.
+        if (product.get("@context") not in ("https://schema.org", "https://schema.org/")
+                or sku != variant or product.get("hasVariant") or product.get("isVariantOf")
+                or page.forms or page.ids or "eligibleQuantity" in offer):
+            raise ValueError()
+        checkout_path = _checkout_path(urlsplit(url).netloc, offer["checkoutPageURLTemplate"], variant)
+        platform = "structured"
+    money = offer.get("priceSpecification", offer)
+    if money is not offer and ("price" in offer or money.get("@type") != "PriceSpecification"):
+        raise ValueError()
+    price = str(money["price"])
+    if money["priceCurrency"] != "USD" or not re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]{1,2})?", price):
         raise ValueError()
     whole, _, cents = price.partition(".")
-    return product["name"], product["brand"]["name"], int(whole) * 100 + int(cents.ljust(2, "0")), sku
+    minor = int(whole) * 100 + int(cents.ljust(2, "0"))
+    return platform, product["name"], product["brand"]["name"], minor, sku, checkout_path
 
 
-async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False) -> live.Selection:
+async def select(host: str, url: str, variant: str, quantity: int, *, existing: bool = False,
+                 original_platform: str | None = None, woo_only: bool = False) -> live.Selection:
     try:
         path = urlsplit(url).path
         if (url != f"https://{host}{path}" or len(path) > 200 or type(quantity) is not int or quantity != 1
                 or not re.fullmatch(r"[1-9][0-9]{0,19}", variant)
                 or not live._public_host(host, existing=True, dynamic=True)):
             raise ValueError()
-        if woo_path(url):
-            platform, fetch_path, mime = "woocommerce", "/wp-json/wc/store/v1/products/" + variant, "application/json"
-            parse = _woo
-        elif single_product_path(path):
-            platform, fetch_path, mime = "bigcommerce", path, "text/html"
-            parse = _bigcommerce
+        woo = woo_path(url) and (enabled("woocommerce") if not existing else original_platform == "woocommerce")
+        if woo:
+            fetch_path, mime = "/wp-json/wc/store/v1/products/" + variant, "application/json"
+        elif product_page(path) and (existing or enabled("structured") or
+                                     (single_product_path(path) and enabled("bigcommerce"))):
+            fetch_path, mime = path, "text/html"
         else:
-            raise ValueError()
-        if not existing and not enabled(platform):
             raise ValueError()
         await database.fetch_one("SELECT purchase_id, shop_domain, click_id FROM a2a_shopify_link_evidence WHERE 1=0")
         if await live._known(live.PublicHost(host, True), path, variant, variant, path=path.rstrip("/")):
             raise ValueError()
         started = time.monotonic()
-        raw, observed = await asyncio.wait_for(_read(host, fetch_path, mime), timeout=2.25)
-        name, brand, minor, sku = parse(raw, url, variant)
+        try:
+            raw, observed = await asyncio.wait_for(_read(host, fetch_path, mime), timeout=2.25)
+        except _NoStoreApi:
+            if existing or woo_only or not woo or not enabled("structured") or not product_page(path):
+                raise
+            woo = False
+            raw, observed = await asyncio.wait_for(_read(host, path, "text/html"), timeout=2.25)
+        if woo:
+            platform, checkout_path = "woocommerce", None
+            name, brand, minor, sku = _woo(raw, url, variant)
+        else:
+            platform, name, brand, minor, sku, checkout_path = _page_item(raw, url, variant)
+            if platform == "bigcommerce" and not single_product_path(path):
+                raise ValueError()
+        if (existing and platform != original_platform) or (not existing and not enabled(platform)):
+            raise ValueError()
         if (not 0 < minor < 10**10 or any(not isinstance(v, str) or not v.strip() or len(v) > 255
                                          or not v.isprintable() for v in (name, brand))):
             raise ValueError()
         seller = resolve_seed_seller_identity(brand=brand, domain=host)["merchant_id"]
         await policy.require_seller(host, seller, brand=brand, worker=existing)
-        identity = json.dumps([platform, host, path, variant, sku, name, brand]).encode()
+        binding = [platform, host, path, variant, sku, name, brand]
+        if checkout_path:
+            binding.append(checkout_path)
+        identity = json.dumps(binding).encode()
         store = live.Store(host, host, platform + "." + hashlib.sha256(identity).hexdigest(), seller)
         if (not live._public_host(host, existing=True, dynamic=True)
                 or await live._known(store, path, variant, variant, path=path.rstrip("/"))):
             raise ValueError()
         result = live.Selection(store, variant, path, variant, 1, minor, 1, brand, name, None,
-                                observed, started, platform, sku)
+                                observed, started, platform, sku, checkout_path)
         result.require_fresh()
         return result
     except PurchaseRefused:
@@ -196,6 +279,12 @@ def checkout_url(selection: live.Selection, click_id: str) -> str | None:
     host = selection.store.merchant_domain
     if selection.quantity != 1 or not re.fullmatch(r"clk_[A-Za-z0-9_-]{6,64}", click_id):
         return None
+    if selection.platform == "structured" and selection.checkout_path:
+        url = f"https://{host}{selection.checkout_path}"
+        if _checkout_path(host, url, selection.variant_id) != selection.checkout_path:
+            return None
+        separator = "&" if "?" in url else "?"
+        return f"{url}{separator}pvt_click_id={click_id}"
     if selection.platform == "woocommerce":
         return build_woo_checkout_link(shop_domain=host, product_id=selection.variant_id, click_id=click_id, quantity=1)
     if selection.platform == "bigcommerce" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", selection.checkout_sku or ""):

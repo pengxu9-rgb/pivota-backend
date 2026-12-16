@@ -5792,3 +5792,35 @@ async def test_offer_observation_counts_only_actual_confirms(monkeypatch, missed
         completed = next(r for r in seen if r[1] == "rail_completed")
         assert sent[0][0] == completed[0] == pid and sent[0][2] <= completed[2]
         assert completed[3:] == (5000, "USD")
+
+
+@pytest.mark.parametrize("change", [None, {"merchant": "other.example"}, {"cardBrand": ""},
+                                    {"login_required": True}, {"card_available": False}])
+async def test_guest_card_uses_partner_setup_without_protocol_discovery(monkeypatch, change):
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+    from services.payment_orchestration import agenpaz_eligibility as policy, agent_run_condition as condition
+
+    pid = await _approving()
+    if IS_POSTGRES:
+        from db.sql_migrations import split_parts
+        path = Path(__file__).parents[1] / "db/migrations/330_agenpaz_seller.sql.disabled"
+        [(_, _, statements)] = split_parts(path.read_text())
+        async with database.transaction():
+            for statement in statements:
+                await database.execute(statement)
+    await database.execute(
+        """UPDATE a2a_rail_purchases SET agenpaz_seller_id='merch_fixture', product_key='item_1'
+             WHERE id=:pid""", {"pid": pid})
+    monkeypatch.setenv("PARTNER_AGENT_RUN_CONDITION_RAILS", "a2a")
+    monkeypatch.setattr(condition.checkout_facts, "run_condition_answer", AsyncMock(return_value=False))
+    monkeypatch.setattr(condition.agent_blocks, "clear_answer", AsyncMock(return_value=True))
+    monkeypatch.setattr(policy, "eligible", AsyncMock(return_value=True))
+    monkeypatch.setattr(policy, "require_seller", AsyncMock(return_value=None))
+    data = dict({"merchant": "merchant.example", "cardLast4": "3478", "cardBrand": "visa"}, **(change or {}))
+    rail = _approved(Rail(), setup_answer=_confirm_with(data)).on("checkout.confirm#cancel", CANCELLED)
+    assert await _step(rail, pid) == ("failed" if change else "placing")
+    assert rail.actions() == ["payment.visa-action-required#paid", "checkout.setup#submit",
+                              "checkout.confirm#cancel" if change else "checkout.confirm#confirm"]
+    condition.checkout_facts.run_condition_answer.assert_not_awaited()
+    condition.agent_blocks.clear_answer.assert_awaited()

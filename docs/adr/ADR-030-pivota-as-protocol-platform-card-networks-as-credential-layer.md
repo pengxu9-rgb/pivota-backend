@@ -47,6 +47,24 @@
 
   ADR-029 carries notes at each of these places that point here.
 
+## Approved AgenPaz guest checkout links (2026-12-16)
+
+The owner requested protocol-optional guest card checkout for approved
+purchasing agents. This exception to D8/D11 and ADR-029 Amendment 3 item 5
+applies only to authenticated `guest-card-v3` product links on A2A.
+It covers ChatGPT, Chance.ai and future agents with the same explicit grant.
+The seller need not publish UCP or ACP, and there is no prior checkout or card
+measurement prerequisite. Eligibility to attempt checkout is distinct from
+acceptance. An exact live product with a supported handoff or a checked indexed
+selection, seller controls, an unblocked rail and buyer authorization are
+required at their respective steps. The payment partner handles guest card
+checkout and must stop on login requirements, challenges or refusal.
+
+This changes no legacy rail, merchant exclusion, opt-out, challenge handling,
+agent identification, buyer confirmation or price limit. See the
+[route contract](../agent_purchases_routes.md#agenpaz-first-sight-eligibility-for-approved-agents)
+for the scope, configuration and remaining limitations.
+
 ## Amendment 2 (owner, 2026-11-26): facts read in a request may decide
 
 *Decided by the owner on 2026-11-26; this ADR stays Proposed. Where it conflicts with the text below, this amendment governs. Companions: ADR-029 Amendment 2, ADR-031 Amendment 1, ADR-033 Amendment 1.*

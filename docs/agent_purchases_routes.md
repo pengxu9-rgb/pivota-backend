@@ -721,7 +721,7 @@ OAuth client and hosted terms. Chance.ai and future partners use their own
 approved API key, verified buyer JWT and consent record. No new permission
 applies to catalog calls, picker drafts or installed-shop credentials.
 
-**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: storefront-link-v2`
+**Admission.** The gateway supplies `X-Pivota-AgenPaz-Policy: guest-card-v3`
 with its purchase OIDC identity. Web independently verifies the identity, agent
 and buyer. An exact owner replay returns before fresh merchant reads.
 
@@ -730,16 +730,23 @@ and buyer. An exact owner replay returns before fresh merchant reads.
   admission. Missing Tier B and card observations are allowed. Recent store-wide
   refusals such as login required, no card payment or wrong market still veto
   within the Tier B freshness window. Variant stock and price come from the item.
-- For this grant only, replace the stored protocol prerequisite in ADR-030 D8/D11
-  with a live read of the store's UCP checkout capability or ACP checkout service.
-  The gateway uses the merchant relay for two fixed well-known paths, never a
-  supplied checkout URL. Only a preview may reuse a positive for up to 15 seconds.
-  No census, cart, checkout, catalog, seller or consent writes at preview.
-- Fresh starts repeat discovery, verify the exact price and currency, and bind
-  a purchase to its seller in migration 330. The worker uses that marker while
-  draining, even after new grants are disabled. Recheck the live selection and
-  generated URL before sends for unindexed products. Keep challenge recording
-  active. Reconciliation reads remain independent of discovery.
+- The approved guest-card path requires neither UCP nor ACP. A negative census
+  result, no published profile or an unavailable protocol service does not
+  block it. An open merchant block still wins. The separate legacy run
+  condition and other rails keep their policy. There is no new discovery
+  endpoint, discovery key, relay requirement or protocol request.
+- Preview reads the item without creating a guest cart or testing a card.
+  A fresh start repeats admission and price checks before opening a purchase,
+  with the exact seller persisted by migration 330. The worker rechecks
+  the seller, item and bound checkout link even while grants drain.
+- The payment partner runs guest checkout with the buyer-authorized card.
+  Before the A2A checkout confirm action, require a single actionable setup
+  response naming the same merchant, card brand and last four, with no
+  reported login, guest or payment incompatibility. Cancel on mismatch.
+  These are setup checks. The provider can still fail when it actually tries
+  the merchant checkout. Preserve approval, amount ceilings, challenge
+  recording and uncertain-write reconciliation. Never retry through another
+  merchant, another payment path or an account login.
 - Known Shopify items retain indexed seller, suppression, SKU and price checks.
   Conflicts with existing records cannot be used to create a new live identity.
 
@@ -755,6 +762,18 @@ name and brand. The worker regenerates the link from live data and the saved cli
 | Shopify | `AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED=1` | Tokenless Storefront query for an exact variant under `/products/<handle>`. |
 | WooCommerce | `A2A_WOO_CHECKOUT_LINK_ENABLED=1` | A simple product on `/product/<slug>/`, matching Store API ID, brand, price, stock and limits. Uses the [checkout link](https://developer.woocommerce.com/docs/best-practices/urls-and-routing/checkout-urls/). The static Woo merchant list is unnecessary for this grant. |
 | BigCommerce | `AGENPAZ_BIGCOMMERCE_LINK_ENABLED=1` | A root hyphenated slug, canonical product page, native template, single matching product form with no options, and one in-stock USD structured offer. Uses [single-SKU direct checkout](https://support.bigcommerce.com/s/article/How-can-I-add-a-product-to-the-cart-with-a-link?language=en_US). |
+| Other storefronts | `AGENPAZ_STRUCTURED_LINK_ENABLED=1` | One canonical Schema.org Product with an exact numeric SKU, a single in-stock USD Offer and a [checkoutPageURLTemplate](https://schema.org/checkoutPageURLTemplate) tied to that SKU. |
+
+The structured adapter accepts one product on a root hyphenated slug or under
+`/p/`, `/item/`, `/shop/`, `/store/`, `/product/` or `/products/`. Native adapters
+take priority when enabled. Only an absent native endpoint may lead to another
+adapter. A declined item, malformed response, authentication failure or challenge
+cannot. A structured checkout must use the identical HTTPS host and a bounded
+single-item cart or checkout path. Examples include `/cart/{id}` and
+`/checkout?items={VARIANT_ID_1}:{Quantity_1}`. The product page provides the
+template. No raw checkout URL from an agent is accepted. The page reader never
+opens that URL. The worker compares the regenerated URL including attribution
+before dispatch. A stated incompatible payment-method list vetoes the offer.
 
 Storefront audit coverage alone does not create a transferable partner checkout.
 Magento guest cart masks, ambiguous options and unsupported routes remain closed.
@@ -765,15 +784,13 @@ seller decision functions, migration 295, 318, 329 for hosted terms, 330 for
 seller binding, and existing negative-observation tables. Disabled migrations
 need separate approval. Configure the following through the approved rollout.
 
-- Gateway requires `MERCHANT_DOOR_RELAY=on`, its HTTPS `MERCHANT_DOOR_RELAY_URL`
-  and working relay IAM. Assign a dedicated random `AGENPAZ_DISCOVERY_KEY`
-  of 32 or more characters through Secret Manager to gateway, web and worker.
-- Web and worker need `AGENPAZ_DISCOVERY_ORIGIN` set to the trusted gateway
-  HTTPS origin without a trailing slash, `SELLER_EXCLUSION` enabled and working
-  pinned product reads. Discovery failure closes the grant.
+- Verify the trusted purchase OIDC hop, both A2A token and checkout steps on
+  the payment worker, and the partner's guest-card setup contract. Web and
+  worker need `SELLER_EXCLUSION` enabled and working pinned product reads.
+  Keep the grant empty if the partner cannot complete guest checkout.
 - Enable only validated adapters and approved agent IDs. Check authenticated
   ChatGPT and partner previews independently. Stop for buyer approval before
-  start. Roll back new grants first. Keep worker protections, discovery,
+  start. Roll back new grants first. Keep worker protections,
   exclusion checks and evidence available until in-flight orders drain.
 
 #### Installed Shopify storefronts

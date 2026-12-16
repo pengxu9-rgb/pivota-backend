@@ -435,7 +435,7 @@ async def _a2a_agent_may_run(route_facts: Mapping[str, Any], *, merchant_host: s
     read only while it is enforced for that rail AND the rail would otherwise take this request: Reap not chosen
     explicitly and every other filter passing. Otherwise True, with nothing read, so a create the filter cannot
     change pays for no read and its answer cannot be told apart by timing. Keyed by the host the request names."""
-    if route_facts.get("dynamic_checkout_verified") is True:  # fresh protocol and block check in _dynamic_link
+    if route_facts.get("guest_card_allowed") is True:  # agent grant and merchant checks in _dynamic_link
         return True
     if not rail_router.run_condition_enforced("a2a") or preferred in ("reap", "shop_pay"):
         return True
@@ -492,11 +492,10 @@ def _require_link_selector(req: Any) -> None:
         raise reap_svc.PurchaseRefused("invalid_request")
 
 
-async def _dynamic_link(request: Optional[Request], context: AgentContext, host: str, market: str,
-                        *, preview: bool = False) -> bool:
+async def _dynamic_link(request: Optional[Request], context: AgentContext, host: str, market: str) -> bool:
     """Called only on authenticated product-link preview and fresh tagged A2A create.
 
-    No implicit fallback to the static pilot when a dynamic agent lacks evidence. Do
+    No implicit fallback to the static pilot when a dynamic agent fails admission. Do
     not extend the grant to selection drafts, private installed shops or checkout tokens.
     """
     agent_id = str(context.agent_id)
@@ -507,7 +506,7 @@ async def _dynamic_link(request: Optional[Request], context: AgentContext, host:
             or has_no_merchant_scope(context)
             or request.headers.getlist(agenpaz.HEADER) != [agenpaz.VERSION]
             or not await door_live_proof.from_gateway(request.headers, state=request.state)
-            or not await agenpaz.eligible(host, preview=preview)):
+            or not await agenpaz.eligible(host)):
         raise reap_svc.PurchaseRefused("not_available_on_this_rail")
     await agenpaz.require_schema()
     return True
@@ -535,12 +534,13 @@ async def _eligible_link_store(host: str, domain: str, market: str) -> None:
 
 def _link_platform_allowed(domain: str, url: str, dynamic: bool) -> bool:
     # New product routes cannot fall through to the legacy indexed Shopify loader.
-    if storefront_links.woo_path(url):
-        return dynamic and storefront_links.enabled("woocommerce")
+    path = urlsplit(url).path
     if woo_cart.is_woo_merchant(domain):
-        return False
-    if storefront_links.single_product_path(urlsplit(url).path):
-        return dynamic and storefront_links.enabled("bigcommerce")
+        return dynamic and storefront_links.woo_path(url) and storefront_links.enabled("woocommerce")
+    if storefront_links.product_page(path) and not path.startswith("/products/"):
+        return dynamic and (storefront_links.enabled("structured")
+                            or (storefront_links.woo_path(url) and storefront_links.enabled("woocommerce"))
+                            or (storefront_links.single_product_path(path) and storefront_links.enabled("bigcommerce")))
     return True
 
 
@@ -548,15 +548,24 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
                        *, dynamic: bool = False) -> Optional[live_link.Selection]:
     """Pilot only, after routing and (on start) owner replay. No SQL snapshot over a network read."""
     path = urlsplit(req.product_url).path
-    if dynamic and "/products/" not in path:
-        selection = await storefront_links.select(host, req.product_url, req.variant_id, req.quantity)
+    store = live_link.link_source(host, dynamic=dynamic)
+
+    async def page_selection() -> live_link.Selection:
+        selection = await storefront_links.select(host, req.product_url, req.variant_id, req.quantity,
+                                                   woo_only=woo_cart.is_woo_merchant(domain))
         agent_id = str(context.agent_id)
         if (not _link_prepare_enabled(agent_id) or not agenpaz.approved(agent_id)
                 or not await agenpaz.clear(host) or not storefront_links.enabled(selection.platform)):
             raise reap_svc.PurchaseRefused("not_available_on_this_rail")
         selection.require_fresh()
         return selection
-    store = live_link.link_source(host, dynamic=dynamic)
+
+    if dynamic and "/products/" not in path:
+        return await page_selection()
+    structured = dynamic and storefront_links.enabled("structured") and storefront_links.product_page(path)
+    if structured and (store is None or not re.fullmatch(r"/products/[a-z0-9-]+", path)):
+        if not await live_link._known(live_link.PublicHost(host, True), path.split("/")[2], req.variant_id):
+            return await page_selection()
     if not store or market != "US":
         return None
     if not dynamic:
@@ -569,10 +578,15 @@ async def _unseen_link(req: Any, context: AgentContext, host: str, domain: str, 
         if not dynamic:
             reap_routes._require_link_seller(context, seller)
 
-    selection = await live_link.select_unseen(
-        store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
-        require_seller=require_seller,
-    )
+    try:
+        selection = await live_link.select_unseen(
+            store=store, url=req.product_url, variant=req.variant_id, quantity=req.quantity,
+            require_seller=require_seller,
+        )
+    except live_link.StorefrontApiAbsent:
+        if not structured:
+            raise
+        return await page_selection()
     if selection is not None:
         if dynamic:
             if not agenpaz.approved(str(context.agent_id)) or not await agenpaz.clear(host):
@@ -651,11 +665,11 @@ async def _prepare_link_selection(context: AgentContext, req: Any, *, hosted: bo
         consent = {"consent_version": version, "consent_required": True, "consent_mode": "hosted"}
     # Ask the same policy as an explicit create on the lane's rail. Do this outside the snapshot
     # (the run-condition reader requires it), before resolving any catalog identity.
-    dynamic = link_rail == "a2a" and await _dynamic_link(request, context, merchant_host, market, preview=True)
+    dynamic = link_rail == "a2a" and await _dynamic_link(request, context, merchant_host, market)
     if not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(
-        dynamic_checkout_verified=dynamic,
+        guest_card_allowed=dynamic,
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market,
         item_source=req.item_source, currency=currency, has_offer_code=False,
         worker_alive=await _a2a_worker_alive(agent_id=agent_id, preferred=link_rail),
@@ -907,7 +921,7 @@ async def _create_attempt(
     if link_policy and not _link_platform_allowed(merchant_domain, req.product_url, dynamic):
         return _dark()
     route_facts = dict(
-        dynamic_checkout_verified=dynamic,
+        guest_card_allowed=dynamic,
         agent_id=agent_id, merchant_domain=merchant_domain, market_country=market_country,
         item_source=req.item_source, currency=str(req.expected_currency or ""),
         worker_alive=False if req.magento_checkout else await _a2a_worker_alive(agent_id=agent_id, preferred=preferred),
@@ -1250,7 +1264,7 @@ async def _commit_a2a_selection(
     quote = facts.get("door_quote")
     routing = rail_router.decision_record(choice, market_country=market_country)
     if dynamic:
-        routing["policy"] = "agenpaz_storefront_v2"
+        routing["policy"] = "agenpaz_guest_card_v3"
 
     # MINTED HERE, NEVER THE CALLER'S: the click that attributes the order, and the link that carries it.
     click_id = new_click_id()

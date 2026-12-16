@@ -99,6 +99,7 @@ class Selection:
     started: float = field(repr=False)
     platform: str = "shopify"
     checkout_sku: Optional[str] = None
+    checkout_path: Optional[str] = None
 
     @property
     def product_key(self) -> str:
@@ -232,6 +233,10 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
     ))
 
 
+class StorefrontApiAbsent(PurchaseRefused):
+    """The host has a /products/ page but no Shopify API. Never raised on a variant refusal."""
+
+
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> tuple[dict, int]:
     """One bounded read. A public host never receives a credential, cookie or buyer details."""
     headers = {"Cache-Control": "no-cache"}
@@ -259,6 +264,9 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> t
         async with client.stream(
             "POST", url, headers=headers, json={"query": query, "variables": {"id": gid}},
         ) as reply:
+            if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
+                    and "X-Shopify-API-Version" not in reply.headers):
+                raise StorefrontApiAbsent("row_variant_unverified")
             if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and
@@ -476,7 +484,8 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
                         a2a_shipping_address._address(row["shipping_address"]), "USD")):
                 return "seller_check_unavailable"
             fresh = await storefront_links.select(host, "https://" + host + evidence["handle"],
-                                                  evidence["variant_id"], row["quantity"], existing=True)
+                                                  evidence["variant_id"], row["quantity"], existing=True,
+                                                  original_platform=evidence["store_id"].split(".", 1)[0])
             if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
                     or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
                     or fresh.product_id != evidence["product_id"] or fresh.unit_minor != row["our_price_minor"]

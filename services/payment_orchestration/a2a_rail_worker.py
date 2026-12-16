@@ -71,7 +71,7 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
 
   With the dial on (and the token dial: the step follows the token), an ACTIVE token is not the end: the
   transport relays it into the rail provider's checkout skill (a2a_rail.relay_token_to_checkout), which
-  fills and submits the merchant's Shopify checkout itself (guest checkout). THE TOKEN NEVER REACHES THIS
+  fills and submits the merchant's checkout itself (guest checkout). THE TOKEN NEVER REACHES THIS
   MODULE: it is used inside the transport call that received it, and both answers come back stripped.
   So the setup runs in the same call (the same tick) as the answer carrying the token: the value cannot
   be kept, and whether the await poll hands the token out a second time is not measured.
@@ -984,12 +984,9 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
     else the cause, which also goes to agent_run_condition's WARNING line. Called right before a send, never on a
     read or a reconcile (see the module docstring)."""
     if s.row.get("agenpaz_seller_id") is not None:
-        # _seller_cause just checked live publication and the exact selection. Read
-        # the rail block once more at dispatch, without consulting the older census.
-        answer = await agent_blocks.clear_answer(RUN_CONDITION_RAIL, s.row["merchant_domain"])
-        if answer is None:
-            return agent_run_condition.RECORD_UNREADABLE
-        return None if answer is True else "open_block"
+        # The approved guest-card path checks the rail block at dispatch even if
+        # the legacy protocol gate is disabled. Publication cannot clear a block.
+        return await agent_run_condition.block_cause(RUN_CONDITION_RAIL, s.row["merchant_domain"])
     return await agent_run_condition.enforced_unmet_cause(
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
@@ -1015,7 +1012,7 @@ async def _seller_cause(s: _Step) -> Optional[str]:
 
         try:
             host = s.row["merchant_domain"]
-            if s.row["currency"] != "USD" or not await policy.eligible(host):
+            if s.row["currency"] != "USD" or not await policy.eligible(host, worker=True):
                 return SELLER_CHECK_UNAVAILABLE
             if not str(s.row["product_key"]).startswith(live_link.LIVE_PREFIXES):
                 await policy.require_seller(host, s.row["agenpaz_seller_id"],
@@ -2794,6 +2791,27 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     return not cards or any(confirm_card_refused(card.data, ceiling) for card in cards)
 
 
+def _guest_card_ready(setup: Any, host: str) -> bool:
+    """The guest-only setup must return one actionable card for this merchant.
+
+    This binds the measured setup response before confirm. It does not imply
+    that the issuer or the merchant has accepted the payment.
+    """
+    cards = [c for c in setup.cards if getattr(c, "component", None) == "checkout.confirm"]
+    if len(cards) != 1 or "confirm" not in cards[0].action_ids():
+        return False
+    data = cards[0].data
+    if not isinstance(data, Mapping):
+        return False
+    merchant, brand, last = data.get("merchant"), data.get("cardBrand"), data.get("cardLast4")
+    return bool(isinstance(merchant, str) and merchant.lower().removeprefix("www.") == host
+                and isinstance(brand, str) and brand.strip() and isinstance(last, str)
+                and re.fullmatch(r"[0-9]{4}", last)
+                and not data.get("missing_required") and not data.get("errors")
+                and not data.get("login_required") and data.get("guest_checkout", True) is True
+                and data.get("card_available", True) is True)
+
+
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
@@ -2809,6 +2827,8 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
+    if s.row.get("agenpaz_seller_id") is not None and not _guest_card_ready(setup, s.row["merchant_domain"]):
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
     if recheck and await _seller_cause(s) is not None:
         # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
         # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.

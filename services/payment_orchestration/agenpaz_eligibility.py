@@ -1,32 +1,28 @@
 """First-sight admission for approved US product links, independent of catalog scope.
 
-Check the merchant's published protocol live, without creating a cart or writing census facts.
-Preview, new attempts and pre-send checks each require a bounded, authenticated answer.
+Admit an attempt only. Product reads do not open carts or attest payment acceptance.
+The rail performs guest card checkout after consent, independently of UCP and ACP.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 import re
 import time
 
-import httpx
-
-from db import partner_agent_merchant_blocks as blocks
 from db import merchant_purchasability as cards, tierb_cart_link_eligibility as tierb
 from db.database import database
 from db.reap_agentic_ledger import merchant_disabled
 from services import pinned_fetch, test_merchant_policy
-from services.payment_orchestration import router
+from services.payment_orchestration import agent_run_condition, router
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import agent_admission as admission, exclusion_check as sx
 from services.tierb_cart_link_merchants import canonical_merchant_domain
 
 AGENTS = "AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS"
 HEADER = "X-Pivota-AgenPaz-Policy"
-VERSION = "storefront-link-v2"
+VERSION = "guest-card-v3"
 
 
 def approved(agent_id: str) -> bool:
@@ -63,8 +59,11 @@ _VETOES = {"LOGIN_REQUIRED", "PASSWORD_PAGE", "NOT_ACCEPTING_ORDERS", "BLOCKED_U
            "CHECKOUT_MARKET_MISMATCH", "NO_CARD_PAYMENT", "CHECKOUT_PREFILL_MISSING"}
 
 
-def _recent_veto(row) -> bool:
-    if not row or row["verdict"] not in _VETOES:
+def _recent_veto(row, *, card_check: bool = False) -> bool:
+    if not row:
+        return False
+    incompatible = card_check and (row["card_available"] == 0 or row["landed_currency"] not in (None, "USD"))
+    if not incompatible and row["verdict"] not in _VETOES:
         return False
     when = row["checked_at"]
     if isinstance(when, str):
@@ -80,43 +79,27 @@ async def clear(host: str) -> bool:
     try:
         if not safe_host(host) or not sx.seller_exclusion_enabled() or await merchant_disabled(host, "US"):
             return False
-        if await blocks.clear_answer("a2a", host) is not True:
+        if await agent_run_condition.block_cause("a2a", host) is not None:
             return False
         if _recent_veto(await tierb.get_eligibility(host, "US")):
             return False
         row = await database.fetch_one(
-            """SELECT verdict, checked_at FROM merchant_purchasability
+            """SELECT verdict, checked_at, card_available, landed_currency FROM merchant_purchasability
                 WHERE merchant_domain=:host AND market_country='US' AND vantage=:vantage""",
             {"host": host, "vantage": cards.buyer_vantage()},
         )
-        return not _recent_veto(row)
+        return not _recent_veto(row, card_check=True)
     except Exception:
         return False
 
 
-async def discover(host: str, *, preview: bool) -> bool:
-    origin = os.getenv("AGENPAZ_DISCOVERY_ORIGIN", "")
-    key = os.getenv("AGENPAZ_DISCOVERY_KEY", "")
-    if len(key) < 32 or not re.fullmatch(r"https://[a-z0-9.-]+", origin):
-        return False
-    async with httpx.AsyncClient(timeout=2.1, trust_env=False, follow_redirects=False) as client:
-        response = await client.post(origin + "/internal/agenpaz/v1/discover",
-                                     headers={"X-Internal-Key": key},
-                                     json={"host": host, "preview": preview})
-        if response.status_code != 200:
-            return False
-        doc = response.json()
-        stamp = doc.get("observed_at")
-        return (doc.get("host") == host and doc.get("protocol") in ("ucp", "acp")
-                and type(stamp) is int and -2 <= time.time() - stamp <= (15 if preview else 3))
-
-
-async def eligible(host: str, *, preview: bool = False) -> bool:
+async def eligible(host: str, *, worker: bool = False) -> bool:
     if not await clear(host):
         return False
     try:
-        await sx.require_seller_not_excluded(domain=host, market="US", surface="reap_checkout")
-        return await asyncio.wait_for(discover(host, preview=preview), timeout=2.35)
+        await sx.require_seller_not_excluded(domain=host, market="US", worker=worker,
+                                             surface="a2a_rail" if worker else "reap_checkout")
+        return True
     except Exception:
         return False
 

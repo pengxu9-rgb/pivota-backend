@@ -1,3 +1,4 @@
+-- HAND-APPLIED ONLY (disabled for automatic startup migrations).
 -- Hand-applied before enabling AGENPAZ_DYNAMIC_PURCHASE_AGENT_IDS. NULL for every legacy purchase.
 -- Store the exact authorized seller so worker checks survive changes to rollout settings.
 -- Rerunnable, bounded metadata-only change. See down/330_agenpaz_seller_down.sql.
