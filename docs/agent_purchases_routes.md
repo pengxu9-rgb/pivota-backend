@@ -1050,6 +1050,10 @@ door, the address write, the router, the worker's token and ceiling steps and th
    no card, then the picker's select): the select ignores currency (12.37 USD when only the select named CAD); the
    token-setup's currency survives the picker (12.38 CAD). So the token-setup's field decides. The select still
    names it: harmless, and the shape the rail answered with.
+   Measured for SGD and AUD on the sandbox (2026-12-16, production's shape): the approval pages showed 12.41 SGD
+   and 12.42 AUD for amount_cents 1241 and 1242. NZD was accepted by `token-setup`, but the provider's approval
+   page refused it ("Currency NZD is not supported for Visa hosted payment"), so NZD is not in the set and NZ
+   cannot go on this path.
 2. One checkout end to end: the address fills the store's form (a region given as `state`), and the
    `checkout.result` total reads (`checkout_total_minor`) or is held. A store that refuses the address answers
    in its checkout, and that answer is what the buyer is shown.
