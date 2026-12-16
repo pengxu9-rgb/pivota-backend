@@ -86,7 +86,7 @@ _MARKET_QUERY = (_PUBLIC_QUERY
                           f"        variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }}"
                           " nodes { id title availableForSale price { amount currencyCode }"
                           " selectedOptions { name value } } } }"))
-assert "$country" in _MARKET_QUERY and "variants(first: 50) { pageInfo { hasNextPage } nodes" in _MARKET_QUERY
+assert "$country" in _MARKET_QUERY and f"variants(first: {_VARIANTS_PAGE}) {{ pageInfo {{ hasNextPage }} nodes" in _MARKET_QUERY
 _MAX_BODY = 32768
 _MARKET_MAX_BODY = 65536
 
