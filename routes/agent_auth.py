@@ -553,6 +553,8 @@ async def get_agent_context(
     
     # 7. 创建上下文
     context = AgentContext(agent, request)
+    # Only the normal verified API key path. Checkout tokens never acquire a broader purchase grant.
+    context.purchase_api_key_verified = True
     try:
         request.state.agent_id = context.agent_id
         # See the note on the checkout-token path above: this is the per-agent
