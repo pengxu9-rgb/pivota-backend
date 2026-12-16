@@ -286,7 +286,7 @@ def test_a_market_on_whose_currency_the_token_step_was_never_measured_is_dropped
     (None, None, {"US"}),                    # unset: the US only, in USD
     ("US,CA", None, {"US", "CA"}),           # on + USD; on + CAD (measured)
     ("US,JP", None, {"US"}),                 # JP on, JPY neither USD nor measured: not served
-    ("US,JP,AU,HK", None, {"US"}),           # the same for every unmeasured currency
+    ("US,JP,AU,HK", None, {"US", "AU"}),     # JPY and HKD unmeasured: not served; AUD measured (#3166): served
     ("CA", None, {"CA"}),                    # the US off: not served, USD or not
     ("JP", None, set()),                     # nothing served
     ("US,JP", {"JPY"}, {"US", "JP"}),        # measured, the yen is served
@@ -337,7 +337,7 @@ def test_served_markets_is_the_routers_currency_rule(monkeypatch):
     assert markets.served_markets() == frozenset(
         m for m in markets.MARKETS
         if markets.currency_for(m) == "USD" or markets.currency_for(m) in a2a_rail.TOKEN_CURRENCY_FIELD)
-    assert markets.served_markets() == {"US", "CA"}  # today's measurements: USD and CAD
+    assert markets.served_markets() == {"US", "CA", "SG", "AU"}  # today's measurements: USD, CAD, SGD, AUD (#3166)
 
 
 @pytest.mark.parametrize("setting, field, value, data", [
