@@ -795,7 +795,14 @@ async def test_link_policy_can_only_narrow_and_never_falls_back(client, stubs, m
     else:
         request["expected_currency"] = "CAD"
     response = await client.post(BASE, request)
-    assert response.status_code == 404, response.text
+    if case == "country":
+        # A market the rail does not serve is named (routes/agent_commerce_purchases.py `_market_not_supported`): still
+        # nothing read, opened or written, and no other rail.
+        assert response.status_code == 400 and response.json()["detail"] == {
+            "error": "market_not_supported", "field": "buyer.shipping_address.country", "value": "CA",
+            "supported_markets": ["US"]}, response.text
+    else:
+        assert response.status_code == 404, response.text
     assert not stubs.clicks and not stubs.catalog and not stubs.reap
     await _nothing_written()
 
@@ -2451,7 +2458,12 @@ async def test_the_sandbox_link_lane_can_only_narrow(client, stubs, monkeypatch,
     else:
         request["expected_currency"] = "CAD"
     response = await client.post(BASE, request)
-    assert response.status_code == 404, response.text
+    if case == "country":
+        # Named, as on the A2A lane: the sandbox's markets are the default (the US only).
+        assert response.status_code == 400 and response.json()["detail"]["error"] == "market_not_supported", response.text
+        assert response.json()["detail"]["supported_markets"] == ["US"]
+    else:
+        assert response.status_code == 404, response.text
     assert not stubs.reap and not stubs.clicks and not stubs.catalog
     await _nothing_written()
 
