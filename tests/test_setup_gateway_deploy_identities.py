@@ -138,6 +138,8 @@ def test_each_provider_is_pinned_to_its_own_workflow_on_main(tmp_path):
         assert f"assertion.event_name in {events}" in cond
         mapping = _flag(created[provider], "--attribute-mapping")
         assert "repository_id" not in mapping, "mapping repository_id would let the image-build provider's tokens in"
+        assert "attribute.repository" not in mapping, "no pool-wide repository principalSet may hold a deploy token"
+        assert mapping.split(",", 1)[0] == "google.subject=assertion.sub"
         assert f"attribute.deploy_lane=(assertion.workflow_ref == '{ref}' ? '{lane}' : 'none')" in mapping
 
 

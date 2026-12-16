@@ -38,7 +38,8 @@
 #                                              the nonce cache is in-process), concurrency 4, 2 CPU / 4Gi, CPU
 #                                              always allocated (--no-cpu-throttling), gen2 (Chromium's sandbox
 #                                              needs user namespaces). The browser sandbox is NEVER disabled:
-#                                              a command, arg or env value naming no-sandbox is refused.
+#                                              a command, arg or env value naming no-sandbox or
+#                                              disable-setuid-sandbox is refused.
 #   IAM      roles/run.invoker on the service for the backend's web and worker identities (the callers per
 #            docs/guest-browser.md). The deploy probe's invoker grant is setup_gateway_deploy_identities.sh's.
 #
@@ -194,7 +195,7 @@ elif kind == "service":
     names = sorted(e.get("name") for e in env if (e.get("valueFrom") or {}).get("secretKeyRef"))
     want("secrets", names == sorted(secrets.split(",")))
     blob = " ".join([*(c.get("command") or []), *(c.get("args") or [])] + [str(e.get("value") or "") for e in env])
-    want("browser-sandbox", "no-sandbox" not in blob)
+    want("browser-sandbox", "no-sandbox" not in blob and "disable-setuid-sandbox" not in blob)
 print(",".join(bad) or "ok")
 '
 verdict(){ python3 -c "$CHECK_PY" "$@" 2>/dev/null || echo unreadable; }

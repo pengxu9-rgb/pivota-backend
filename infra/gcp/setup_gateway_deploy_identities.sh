@@ -48,7 +48,8 @@
 # sa-gateway-image-build to principalSet .../attribute.repository_id/<PIVOTA-Agent id>. If these providers
 # mapped repository_id too, a token from EITHER deploy workflow could impersonate the image-build account,
 # and a token from the build workflow could impersonate a deploy account. So these providers map NO
-# repository_id. Each maps `attribute.deploy_lane`, computed from the token's workflow_ref (and `none` for
+# repository_id, and no attribute.repository either (the pool's other accounts are bound by
+# attribute.repository_id, and were once by attribute.repository; a deploy token must land in neither). Each maps `attribute.deploy_lane`, computed from the token's workflow_ref (and `none` for
 # anything else), and each deploy account is bound to its lane alone:
 #   principalSet://.../attribute.deploy_lane/gateway-prod        -> sa-gateway-deploy
 #   principalSet://.../attribute.deploy_lane/guest-browser-prod  -> sa-guest-browser-deploy
@@ -194,8 +195,10 @@ ensure_provider(){ # <provider> <workflow> <lane> <events> <display>
   ref="$REPO/$workflow@refs/heads/main"
   condition="assertion.repository_id == '$REPO_ID' && assertion.ref == 'refs/heads/main'"
   condition="$condition && assertion.workflow_ref == '$ref' && assertion.event_name in [$events]"
-  # NO attribute.repository_id (see LANES). attribute.repository is a readable label for audit logs only.
-  mapping="google.subject=assertion.sub,attribute.repository=assertion.repository"
+  # NO attribute.repository_id and NO attribute.repository (see LANES): either would put these tokens in a
+  # pool-wide principalSet another provider's account may be bound to. google.subject still names the repo,
+  # ref and workflow run in audit logs.
+  mapping="google.subject=assertion.sub"
   mapping="$mapping,attribute.deploy_lane=(assertion.workflow_ref == '$ref' ? '$lane' : 'none')"
   if exists iam workload-identity-pools providers describe "$provider" \
        --workload-identity-pool="$POOL" --location=global --project="$SHARED"; then

@@ -160,6 +160,7 @@ def test_an_existing_service_is_checked_never_redeployed(tmp_path):
     assert "shape ok" in r.stdout
     assert _deploy(calls) == []
     for broken, why in [(_live_service(max_scale="3"), "max-instances"), (_live_service(args=["--no-sandbox"]), "browser-sandbox"),
+                        (_live_service(args=["--disable-setuid-sandbox"]), "browser-sandbox"),
                         (_live_service(ingress="all"), "ingress")]:
         rules = _base_rules(["run services describe agenpaz-guest-browser", json.dumps(broken), 0])
         r, calls = _run(tmp_path, apply="1", rules=rules)
