@@ -1648,6 +1648,37 @@ async def test_any_item_a_market_not_served_is_refused_by_name(client, dynamic_s
     assert await unchanged_state() == before
 
 
+@pytest.mark.parametrize("named_by", ["address", "currency"])
+async def test_any_item_a_create_in_a_market_on_but_not_served_is_refused_by_name(client, dynamic_shop, monkeypatch,
+                                                                                named_by):
+    """The create's order: under live_link.ANY_ITEM a market switched on whose currency the token step does not read
+    (NZ, NZD unmeasured) is refused by name at this path's own call site, never the dark answer the enabled check
+    below it would leave. Named by the address (shown USD): the address field; named by the currency alone (no
+    address): the currency field, with the served currencies."""
+    d = dynamic_shop
+    monkeypatch.setenv(live.ANY_ITEM, "1")
+    monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,NZ")
+    before = await unchanged_state()
+    currency = "USD" if named_by == "address" else "NZD"
+    selection = {"merchant_domain": DOMAIN, "product_key": "unused", "variant_id": VID, "quantity": 1,
+                 "unit_price_minor": 2100, "currency": currency}
+    body = _live_create(selection, URL, "nz-on-unserved-" + named_by, country="NZ")
+    if named_by == "currency":
+        body["buyer"].pop("shipping_address")
+    res = await client.post(DOOR, headers=d.headers, json=body)
+    assert res.status_code == 400 and error(res) == "market_not_supported", res.text
+    details = res.json().get("details") or res.json().get("error", {}).get("details") or res.json()
+    if named_by == "address":
+        assert {k: details[k] for k in ("field", "value", "supported_markets")} == {
+            "field": "buyer.shipping_address.country", "value": "NZ", "supported_markets": ["US"]}
+        assert "supported_currencies" not in details
+    else:
+        assert {k: details[k] for k in ("field", "value", "supported_markets", "supported_currencies")} == {
+            "field": "expected_currency", "value": "NZD", "supported_markets": ["US"], "supported_currencies": ["USD"]}
+    assert not {"code", "problems"} & set(details), details
+    assert len(d.calls) == 0 and await unchanged_state() == before
+
+
 async def test_any_item_off_another_market_stays_dark(client, dynamic_shop, monkeypatch):
     d = dynamic_shop
     monkeypatch.setenv(live.a2a_markets.MARKETS_ENV, "US,CA")
