@@ -57,7 +57,7 @@ def _card_key(ev, buyer) -> bytes:
                  ev.consent.CONSENT_KEY_ENV, ev.consent.OFFER_SECRET_ENV, ev.consent.OFFER_SECRET_PREVIOUS_ENV,
                  "A2A_RAIL_API_KEY", "A2A_RAIL_CONTEXT_SECRET", "AGENT_AUTH_INTROSPECT_INTERNAL_KEY",
                  "BUYER_ACTION_TOKEN_SECRET", "AGENT_CHECKOUT_TOKEN_SECRET", "CHECKOUT_TOKEN_SECRET",
-                 "BUYER_IDENTITY_LINK_LEGACY_SECRET", "AGENPAS_VIC_QUOTE_SIGNING_KEY")))
+                 "BUYER_IDENTITY_LINK_LEGACY_SECRET")))
     if key == buyer.secret or any(s.lower() == encoded or s.encode() == key for s in other):
         raise ReviewUnavailable
     return key

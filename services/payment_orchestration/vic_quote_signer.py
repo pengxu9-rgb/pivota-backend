@@ -1,8 +1,15 @@
 """The QUOTE attestation for a reusable Visa approval: Pivota's own statement that the exact merchant total will be
 enforced at checkout (vic_approval.quote_message, verified by vic_approval.verify_approval with
-AGENPAS_VIC_QUOTE_PUBLIC_KEY). Ed25519, the seed in AGENPAS_VIC_QUOTE_SIGNING_KEY (64 lower-case hex).
+AGENPAS_VIC_QUOTE_PUBLIC_KEY).
 
-It signs only what it has just checked on the rail row itself, never what a caller says:
+WHO SIGNS. Pivota's internal signer service, one separate service that holds the private keys in Cloud KMS (the owner's
+decision, 2026-12-16). That service is NOT BUILT YET. The backend holds ONLY the public key: no private key, no seed,
+no signing code and no signing env name live here. `attestation` checks the rail row (below), asks the service for its
+signature over the exact quote message (`_signer_service`, the service's client: until it exists it answers None), and
+VERIFIES what comes back with AGENPAS_VIC_QUOTE_PUBLIC_KEY before handing it on. No service, no answer, or an answer
+that does not verify: QuoteRefused, nothing attested (dark).
+
+The check runs before the service is asked, on the rail row itself, never on what a caller says:
 
   HOW CHECKOUT ENFORCES THE TOTAL TODAY (services/payment_orchestration/a2a_rail_worker.py, the checkout step) and
   what a limit purchase adds:
@@ -12,25 +19,22 @@ It signs only what it has just checked on the rail row itself, never what a call
        is refused, and the checkout cancelled, when it shows an amount above it or one that cannot be read
        (setup_answer_refused, confirm_card_refused); the result completes only on a verified total within it;
     3. only in USD (no other currency's amounts are measured on the checkout).
-  So it signs only when, re-read now: the row is THIS binding's (rail id, parent, agent, owner, merchant), is paid from
-  a limit (payment_mode 'limit': the worker relays it through that checkout, never a one-time token or the VIC order
-  API), waits in `quoting` with no token, no confirmed card and nothing pending but the worker's own draw, carries the
-  MERCHANT's quote (quote_id and the shipping and tax breakdown, never the token path's allowance ceiling or an order
-  lock) for exactly `binding.total_minor` in USD, the checkout setup can be built from it with that ceiling, and both
-  switches (the checkout relay's and AGENPAS_VIC_CHECKOUT_ENABLED) are on. Anything else: QuoteRefused, nothing signed.
+  So a signature is asked for only when, re-read now: the row is THIS binding's (rail id, parent, agent, owner,
+  merchant), is paid from a limit (payment_mode 'limit': the worker relays it through that checkout, never a one-time
+  token or the VIC order API), waits in `quoting` with no token, no confirmed card and nothing pending but the
+  worker's own draw, carries the MERCHANT's quote (quote_id and the shipping and tax breakdown, never the token path's
+  allowance ceiling or an order lock) for exactly `binding.total_minor` in USD, the checkout setup can be built from
+  it with that ceiling, and both switches (the checkout relay's and AGENPAS_VIC_CHECKOUT_ENABLED) are on. Anything
+  else: QuoteRefused, nothing asked.
 
-The key must differ from the buyer approval key and every other VIC and rail secret (the same list as
-vic_review_binding's card key; that list names this key too). Never logs a key, a signature or a row field.
+The quote public key must differ from the buyer approval key. Never logs a key, a signature or a row field.
 """
 from __future__ import annotations
 
 import dataclasses
 import os
-import re
 import time
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from typing import Optional
 
 from db import a2a_rail_ledger as ledger
 from db import agent_purchase_ledger as purchases
@@ -39,20 +43,13 @@ from services.payment_orchestration import vic_approval
 from services.payment_orchestration.vic_approval import Approval, quote_message
 from services.payment_orchestration.vic_review_binding import ReviewBinding
 
-SIGNING_KEY_ENV = "AGENPAS_VIC_QUOTE_SIGNING_KEY"
 #: A quote is attested for at most this long (the card choice's own wait), and never past the review or the row's wait.
 QUOTE_MAX_SECONDS = 1800
-#: Secrets this seed must never equal (hex or raw), besides the two VIC public keys.
-_OTHER_SECRETS = (
-    "AGENPAS_VIC_APPROVAL_SIGNING_KEY", "AGENPAS_VIC_CARD_BINDING_SECRET", "AGENPAS_VIC_JOURNAL_KEY",
-    "AGENPAS_VIC_TOKEN_API_KEY", "AGENPAS_INTERNAL_VIC_KEY", "A2A_RAIL_API_KEY", "A2A_RAIL_CONTEXT_SECRET",
-    "AGENT_AUTH_INTROSPECT_INTERNAL_KEY", "BUYER_ACTION_TOKEN_SECRET", "AGENT_CHECKOUT_TOKEN_SECRET",
-    "CHECKOUT_TOKEN_SECRET", "BUYER_IDENTITY_LINK_LEGACY_SECRET", "JWT_SECRET_KEY",
-)
+_SIGNATURE_BYTES = 64
 
 
 class QuoteRefused(Exception):
-    """Nothing was signed. Carries no key, amount or identifier."""
+    """Nothing was attested. Carries no key, amount or identifier."""
 
 
 def _require(ok: bool) -> None:
@@ -60,20 +57,24 @@ def _require(ok: bool) -> None:
         raise QuoteRefused
 
 
-def _signing_key() -> Ed25519PrivateKey:
-    seed = os.getenv(SIGNING_KEY_ENV, "")
-    _require(re.fullmatch(r"[0-9a-f]{64}", seed) is not None)
-    raw = bytes.fromhex(seed)
-    others = [os.getenv(name, "").strip() for name in _OTHER_SECRETS]
-    _require(not any(o and (o.lower() == seed or o.encode() == raw) for o in others))
-    key = Ed25519PrivateKey.from_private_bytes(raw)
-    public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+async def _signer_service(message: bytes) -> Optional[bytes]:
+    """The internal signer service's client: its Ed25519 signature over `message`, or None. The service (keys in Cloud
+    KMS) is not built yet, so there is no signature: every attestation is refused until it is."""
+    del message
+    return None
+
+
+def _verified(message: bytes, signature: object) -> bytes:
+    """`signature` when it is the quote key's over `message` (AGENPAS_VIC_QUOTE_PUBLIC_KEY, never the buyer key's)."""
+    _require(type(signature) is bytes and len(signature) == _SIGNATURE_BYTES)
+    public = os.getenv(vic_approval.QUOTE_KEY_ENV, "")
     buyer = os.getenv(vic_approval.BUYER_KEY_ENV, "")
-    # The verifier's key, exactly as it reads it, must be this seed's (else every approval signed here is refused
-    # later), and never the buyer approval key or the seed itself.
-    _require(os.getenv(vic_approval.QUOTE_KEY_ENV, "") == public)
-    _require(buyer.strip().lower() not in ("", public, seed))
-    return key
+    _require(buyer.strip().lower() not in ("", public.strip().lower()))
+    try:
+        vic_approval._key(public).verify(signature, message)
+    except Exception:  # noqa: BLE001 - a bad key or a bad signature is "not attested"
+        raise QuoteRefused from None
+    return signature
 
 
 async def enforced(binding: ReviewBinding, quote_expires_at: int, *, now: int) -> bool:
@@ -109,11 +110,16 @@ async def enforced(binding: ReviewBinding, quote_expires_at: int, *, now: int) -
         return False
 
 
-async def sign(binding: ReviewBinding, approval: Approval, quote_expires_at: int) -> bytes:
-    """The quote signature `vic_approval.verify_approval` checks for `approval` with `quote_expires_at`: 64 bytes.
-    Raises QuoteRefused (nothing signed) unless the key is sound and `enforced` holds now."""
+async def attestation(binding: ReviewBinding, approval: Approval, quote_expires_at: int) -> bytes:
+    """The quote signature `vic_approval.verify_approval` checks for `approval` with `quote_expires_at`: 64 bytes,
+    from the internal signer service and verified here with the quote public key. Raises QuoteRefused (nothing
+    attested) unless `enforced` holds now and the service's answer verifies. Signs nothing itself."""
     _require(type(binding) is ReviewBinding and type(approval) is Approval and type(quote_expires_at) is int)
-    key = _signing_key()
     _require(await enforced(binding, quote_expires_at, now=int(time.time())))
     attested = dataclasses.replace(approval, quote_expires_at=quote_expires_at)
-    return key.sign(quote_message(binding, attested))
+    message = quote_message(binding, attested)
+    try:
+        signature = await _signer_service(message)
+    except Exception:  # noqa: BLE001 - an unreachable service is "not attested"
+        raise QuoteRefused from None
+    return _verified(message, signature)

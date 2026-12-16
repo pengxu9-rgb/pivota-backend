@@ -20,7 +20,8 @@ THE CONTRACT 5c MUST KEEP (the worker relies on each line; services/payment_orch
                      PURCHASE: a second call for the same row (a crash, an unseen answer, the next tick) returns the
                      first operation's outcome by a READ (vic_lifecycle.recover / recover_unattended), never a second
                      draw. The draw is for exactly the row's `quoted_total_minor`, in its currency, at its merchant; the
-                     quote attestation is vic_quote_signer's, which re-reads this row.
+                     quote attestation comes from the internal signer service (vic_quote_signer.attestation, which
+                     re-reads this row first and verifies what the service returns; the backend holds no private key).
                        issued       a credential exists for this purchase; `credential` reads it (below)
                        declined     definitely none (over the limit, expired, revoked, another store): the purchase
                                     falls back to "Pay for this item" (the card choice)
