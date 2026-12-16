@@ -212,6 +212,10 @@ def filter_sensitive_data(event, hint):
             "x-pivota-buyer-token",
             # utils/purchase_gateway_channel.py: the gateway's Google-signed identity token (a bearer credential).
             "x-pivota-gateway-identity",
+            # routes/mcp_purchase_identity.py: the buyer's OAuth access token on native MCP purchases, and a
+            # partner's buyer JWT (both bearer credentials).
+            "x-pivota-purchase-oauth",
+            "x-agent-user-jwt",
         }
 
         if isinstance(headers, dict):

@@ -1,0 +1,42 @@
+-- HAND-APPLIED ONLY (the *.sql.disabled suffix is load-bearing). The boot runner never reads it: production skips
+-- startup migrations (SKIP_HEAVY_STARTUP_INIT) and the suffix keeps the file out of the runner wherever the full
+-- startup runs. It is applied by hand, as a gated one-off with its own go, with scripts/ops/apply_parted_migration.py
+-- (dry run by default; --apply), after its PR is deployed and BEFORE MCP_PURCHASE_OAUTH_ENABLED goes on. Until it is
+-- applied no hosted-consent purchase can open: the create writes this column in the same transaction as the row, so
+-- a missing column rolls the whole attempt back. The code may ship first.
+--
+-- 329: THE TERMS VERSION A HOSTED-CONSENT PURCHASE WAS OFFERED (native MCP purchases over OAuth, be#3149). The
+-- OFFERED version only, never an acceptance: the buyer's acceptance is recorded on the AgenPas page, in
+-- agent_purchase_consents. NULL on every other purchase. No buyer data.
+--
+-- ONE PART, ONE TRANSACTION. A nullable column with no default: a catalog-only change, no table rewrite. The part
+-- takes ACCESS EXCLUSIVE on a2a_rail_purchases for that instant, under a 3 s lock_timeout, so a busy table makes it
+-- fail and roll back rather than queue the rail behind it.
+--
+-- A COLUMN THAT ALREADY EXISTS is not repaired by ADD COLUMN IF NOT EXISTS, so the part ends by checking the shape it
+-- finds (character varying(32), nullable, no default). Any other shape raises and the part rolls back. Rerunning it on
+-- the right shape changes nothing.
+--
+-- Every name is schema-qualified and the part's search_path is pg_catalog, pg_temp, so it means the same after a dump
+-- and restore and under any role's search_path. The reverse is down/329_a2a_hosted_terms_version_down.sql.
+
+-- @part 1-column transaction
+SET LOCAL lock_timeout = '3s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+ALTER TABLE public.a2a_rail_purchases ADD COLUMN IF NOT EXISTS hosted_terms_version pg_catalog.varchar(32);
+DO $shape$
+DECLARE
+    found_type text;
+    found_notnull boolean;
+    found_default boolean;
+BEGIN
+    SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, a.atthasdef
+      INTO found_type, found_notnull, found_default
+      FROM pg_catalog.pg_attribute a
+     WHERE a.attrelid = pg_catalog.to_regclass('public.a2a_rail_purchases')
+       AND a.attname = 'hosted_terms_version' AND NOT a.attisdropped;
+    IF found_type IS DISTINCT FROM 'character varying(32)' OR found_notnull OR found_default THEN
+        RAISE EXCEPTION '329: a2a_rail_purchases.hosted_terms_version has an unexpected shape';
+    END IF;
+END
+$shape$;

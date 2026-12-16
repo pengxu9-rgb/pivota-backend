@@ -9,11 +9,12 @@ the markets that are on. Unset or blank means exactly today's rail: the US only.
 US off.
 
 A MARKET IS SWITCHED ON ONLY AFTER ITS OWN SANDBOX MEASURE (docs/agent_purchases_routes.md, "A2A markets"). The
-provider's `token-setup` takes `amount_cents` with no currency field. This module assumes the amount is in the
-currency's ISO 4217 minor units, which is how every amount here is stored (`utils/money`,
-`db/reap_agentic_ledger.amount_minor_or_none`): yen and won are whole units, the rest are hundredths. One sandbox
-token per currency must echo the cap we sent before that market goes on. Until then a wrong reading would set
-the cap 100 times too high or too low.
+provider's `token-setup` reads `amount_cents` as USD unless a `currency` field names another currency, which was
+measured to work for CAD (a2a_rail.TOKEN_CURRENCY_FIELD; the worker mints nothing in an unmeasured one). This
+module assumes the amount is in the currency's ISO 4217 minor units, which is how every amount here is stored
+(`utils/money`, `db/reap_agentic_ledger.amount_minor_or_none`): yen and won are whole units, the rest are
+hundredths. One sandbox token per currency must echo the cap we sent before that market goes on. Until then a
+wrong reading would set the cap 100 times too high or too low.
 
 THE CURRENCY of a market is the market registry's (`services.market_registry.currency_for`, ADR-026). This table
 does not repeat it as a literal: `currency_for` below reads the registry, and tests/test_a2a_markets.py pins

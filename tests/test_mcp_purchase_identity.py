@@ -1,0 +1,89 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException, Request
+
+from routes import mcp_purchase_identity as bridge
+from services import mcp_oauth_as as oauth
+from services.payment_orchestration import a2a_rail_worker as worker
+
+
+@pytest.mark.asyncio
+async def test_purchase_token_binding(monkeypatch):
+    resource = "https://commerce.example/mcp"
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    for name, value in {
+        "MCP_OAUTH_AS_PRIVATE_KEY_PEM": pem, "MCP_OAUTH_AS_ISSUER": "https://auth.example",
+        "MCP_OAUTH_AS_ALLOWED_RESOURCES": resource, "MCP_PURCHASE_RESOURCE": resource,
+        "MCP_PURCHASE_CLIENT_ID": "client", "MCP_PURCHASE_AGENT_ID": "agent",
+        "MCP_PURCHASE_OAUTH_ENABLED": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    lookup = AsyncMock(return_value="agent")
+    monkeypatch.setattr(bridge.issuing_agent_assertion, "agent_for_oauth_client", lookup)
+
+    async def verify(sub="alice", aud=resource, client="client", scope="pivota.checkout", agent="agent",
+                     ttl=120, ordinary=None):
+        token = oauth.mint_access_token(subject=sub, audience=aud, scope=[scope], ttl_seconds=ttl,
+                                        extra_claims={"client_id": client})
+        req = Request({"type": "http", "headers": [(b"x-pivota-purchase-oauth", token.encode()),
+                                                    (b"x-api-key", b"fixture")]})
+        return await bridge.purchase_buyer(req, SimpleNamespace(agent_id=agent), ordinary)
+
+    alice = await verify()
+    assert alice.agent_user_ref == (await verify()).agent_user_ref
+    assert alice.agent_user_ref != (await verify(sub="bob")).agent_user_ref
+    for args in (dict(sub="mcpguest_x"), dict(aud="other"), dict(client="unknown"), dict(agent="other"),
+                 dict(scope="pivota.account"), dict(ttl=-1), dict(ordinary=alice)):
+        with pytest.raises(HTTPException):
+            await verify(**args)
+    lookup.return_value = None
+    with pytest.raises(HTTPException):
+        await verify()
+    monkeypatch.delenv("MCP_PURCHASE_OAUTH_ENABLED")
+    with pytest.raises(HTTPException):
+        await verify()
+
+
+@pytest.mark.asyncio
+async def test_gate_shutdown_parks_hosted_purchase(monkeypatch):
+    monkeypatch.setattr(worker.purchase_consent, "gate_on", lambda: False)
+    release = AsyncMock()
+    monkeypatch.setattr(worker.ledger, "release_claim", release)
+    for state in ("opened", "needs_payment_method", "quoting"):
+        release.reset_mock()
+        row = {"id": "ap_test", "member_id": "buyer", "hosted_terms_version": "v1", "state": state}
+        assert await worker.step(Mock(), row, "worker") == "hosted_consent_unavailable"
+        release.assert_awaited_once()
+        assert release.await_args.kwargs["last_error_code"] == "hosted_consent_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gate_shutdown_never_strands_an_approved_or_writing_hosted_purchase(monkeypatch):
+    monkeypatch.setattr(worker.purchase_consent, "gate_on", lambda: False)
+    monkeypatch.setattr(worker.ledger, "release_claim", AsyncMock())
+    seen = []
+
+    async def fake_step(s):
+        seen.append(s.row["state"])
+        return "handled"
+
+    monkeypatch.setitem(worker._STEPS, "awaiting_authorization", fake_step)
+    monkeypatch.setitem(worker._STEPS, "opened", fake_step)
+    approved = {"id": "ap_a", "member_id": "buyer", "hosted_terms_version": "v1", "state": "awaiting_authorization"}
+    assert await worker.step(Mock(), approved, "worker") != "hosted_consent_unavailable"
+    ordinary = {"id": "ap_o", "member_id": "buyer", "hosted_terms_version": None, "state": "opened"}
+    assert await worker.step(Mock(), ordinary, "worker") != "hosted_consent_unavailable"
+    assert seen == ["awaiting_authorization", "opened"]
+
+
+def test_sentry_redacts_the_purchase_bearers():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "config" / "sentry_config.py").read_text()
+    assert '"x-pivota-purchase-oauth"' in text and '"x-agent-user-jwt"' in text

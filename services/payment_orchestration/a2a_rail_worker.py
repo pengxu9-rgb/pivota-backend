@@ -1111,10 +1111,14 @@ async def _start_token(s: _Step) -> str:
         return await _token_failed(s, "quoting", "token_method_unavailable")
     if not purchase_consent.gate_on():
         await _record_payment_card(s, method)
-    if str(s.row.get("currency") or "").upper() not in a2a_markets.enabled_currencies():
-        # No currency goes with the amount: a total in a currency whose market is not switched on (so not
-        # measured) could be read in another currency's units. Refused.
+    currency = str(s.row.get("currency") or "").upper()
+    if currency not in a2a_markets.enabled_currencies():
+        # A total in a currency whose market is not switched on could be read in another currency's units. Refused.
         return await _token_failed(s, "quoting", "token_currency_unsupported")
+    if currency != "USD" and currency not in a2a_rail.TOKEN_CURRENCY_FIELD:
+        # Outside USD the amount means the purchase's currency only with a `currency` field the rail was measured
+        # to honour for it (a2a_rail.TOKEN_CURRENCY_FIELD). Its market is on, but nothing is minted.
+        return await _token_failed(s, "quoting", "token_currency_unmeasured")
     address = a2a_shipping_address._address(s.row.get("shipping_address"))
     if address and not a2a_markets.address_matches_currency(address, s.row.get("currency")):
         # The address is not in the market of the purchase's currency (a CAD purchase with a US address): the
@@ -1136,6 +1140,9 @@ async def _start_token(s: _Step) -> str:
         # The checkout fills a card form: the provider mints a DAVV (a 3-digit dynamic CVV) for it, not a TAVV
         # (a gateway cryptogram no form takes). Off the checkout path the mint is exactly as before.
         payload["dynamic_data_type"] = DYNAMIC_DATA_TYPE
+    # The amount's currency, named outside USD (measured: the rail reads `amount_cents` in it). USD as before.
+    currency_field = {"currency": currency} if currency != "USD" else {}
+    payload.update(currency_field)
     action = _action(TOKEN_SETUP)
     refused = await _refused_before_approval(s, action)
     if refused is not None:
@@ -1158,6 +1165,10 @@ async def _start_token(s: _Step) -> str:
             # The picker mints the credential too. Whether it reads `dynamic_data_type` is NOT measured; sent
             # the same way. If it is ignored and a TAVV comes back, the card is unmappable: nothing is sent.
             select["dynamic_data_type"] = DYNAMIC_DATA_TYPE
+        # The picker's select mints the token, so it names the amount's currency too. Whether the select READS the
+        # field is NOT measured (only token-setup was, and the measure's answers came without the picker); sent the
+        # same way, like DAVV above. To be measured on the sandbox before a market other than the US goes on.
+        select.update(currency_field)
         result = await s.send(SELECT_METHOD, select, context=s.pay_context)
     return await _token_answer(s, action, result)
 
@@ -3471,10 +3482,21 @@ _STEPS: Dict[str, Callable[[_Step], Any]] = {
 }
 
 
+_HOSTED_PRE_APPROVAL_STATES = frozenset({"opened", "needs_payment_method", "quoting"})
+
+
 async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optional[Any] = None) -> str:
     """Take one step on a purchase this worker has claimed. Returns the outcome name. `vic` is the VIC
     order client; the VIC order step runs only with it AND its dial on."""
     s = _Step(client, row, worker, vic)
+    # A hosted-consent purchase (native MCP over OAuth) has no upstream acceptance: its only acceptance is the AgenPas
+    # page's, which the consent gate enforces. With the gate off, no PRE-approval step may start (no card bind, no
+    # quote, no token). A pending write still reconciles, and a row past the buyer's approval (awaiting_authorization)
+    # keeps its own watch and holds, so switching the gate off mid-flight never strands an approved token.
+    if (row.get("hosted_terms_version") and not row.get("pending_write")
+            and row.get("state") in _HOSTED_PRE_APPROVAL_STATES and not purchase_consent.gate_on()):
+        await s.release(POLL_PARKED, "hosted_consent_unavailable")
+        return "hosted_consent_unavailable"
     if "money_result_seen" in str(row.get("last_error_code") or ""):
         # An answer said money moved where none should have. Parked for a human, for good: nothing is
         # read, reconciled, resent or cleared here, whatever is pending.
