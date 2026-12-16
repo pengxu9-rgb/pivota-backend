@@ -2354,11 +2354,19 @@ async def test_known_item_is_never_opened_by_another_rail(client, known_item, mo
 
     d = known_item
     monkeypatch.setenv("REAP_RAIL_ENABLED", "1")
+    handed = []
     if rail == "router_picks_reap":
         monkeypatch.setattr(door.rail_router, "choose_rail", lambda **kwargs: door.rail_router.RailChoice(
             rail="reap", basis="orchestrator_selected_rail", dropped={"a2a": "test"}))
+
+        async def reap_route(*args, **kwargs):
+            handed.append(args)
+            raise AssertionError("a known item was handed to the Reap route")
+
+        monkeypatch.setattr(door.reap_routes, "start_reap_purchase", reap_route)
     preference = {} if rail == "router_picks_reap" else {"payment_preference": {"rail": rail}}
     res = await client.post(DOOR, headers=_gateway_headers(),
                             json=_gateway_create(idempotency_key="rail-" + rail, **preference))
     assert res.status_code == 404 and error(res) == "not_available_on_this_rail", res.text
+    assert handed == [], "never handed to the Reap route (which prices from our catalog)"
     assert len(d.calls) == 0 and await _purchases() == d.shop.previous_purchases
