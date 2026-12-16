@@ -1509,6 +1509,32 @@ async def test_any_item_like_metacharacters_in_a_page_path_match_only_themselves
     assert seen == ["Brand lit"], seen
 
 
+@pytest.mark.parametrize("item_path", ["/products/lip-ink", "/en-ca/products/lip-ink/",
+                                       "/collections/lips/products/Lip-Ink"])
+async def test_any_item_the_index_read_takes_the_items_page_only(monkeypatch, item_path):
+    """Whatever prefix the buyer's link carries, the item is its /products/<handle>: every stored spelling of that
+    page is read, and never a page whose handle merely starts with it."""
+    from unittest.mock import AsyncMock
+
+    host = "spell.example"
+    stored = {"plain": "/products/lip-ink", "locale": "/fr-ca/products/lip-ink/", "query": "/products/lip-ink?v=1",
+              "longer": "/products/lip-ink-shade", "longer2": "/products/lip-inkwell", "other": "/products/gloss"}
+    for key, page in stored.items():
+        await database.execute(
+            "INSERT INTO catalog_products (product_key,merchant_id,platform,source_product_id,title,brand,"
+            "source_domain,canonical_url) VALUES (:k,:m,'other',:k,'T',:b,:h,:u)",
+            {"k": "spell_" + key, "m": "merch_spell_" + key, "b": "Brand " + key, "h": host,
+             "u": f"https://{host}{page}"})
+    seen = []
+
+    async def exclusion(**kwargs):
+        seen.append(kwargs.get("brand"))
+
+    monkeypatch.setattr(live.sx, "require_seller_not_excluded", AsyncMock(side_effect=exclusion))
+    await live._index_exclusion(live.PublicHost(host, True), "unused", "1", path=item_path, market="US")
+    assert sorted(seen) == ["Brand locale", "Brand plain", "Brand query"], seen
+
+
 async def test_any_item_more_index_matches_than_it_reads_refuses_as_unreadable(client, dynamic_shop, monkeypatch):
     from reap_merchant_item_ref_cases import URL as INDEXED_URL, VARIANT, url_body as known_request
 
