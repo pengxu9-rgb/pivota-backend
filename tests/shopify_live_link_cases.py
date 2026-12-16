@@ -1898,6 +1898,24 @@ async def test_known_item_the_gateways_create_is_priced_by_the_live_read(client,
     assert await worker._seller_cause(step) is None and len(d.calls) == 2
 
 
+async def test_known_item_the_buyers_variant_is_the_one_read_even_one_the_index_does_not_hold(client, known_item):
+    """The buyer named a variant (`variant_id`) our catalog row does not hold: the live read asks the store for THAT
+    variant (never the row's only one), and the store's answer for it prices it."""
+    from reap_merchant_item_ref_cases import URL as INDEXED_URL
+
+    d = known_item
+    chosen = "40000000000009"
+    _market_response(d.shop, amount="17.40", variant=chosen, handle="lip-ink", url=INDEXED_URL, variants=[])
+    opened = await client.post(DOOR, headers=_gateway_headers(),
+                               json=_gateway_create(variant_id=chosen, expected_unit_price_minor=1740))
+    assert opened.status_code == 202, opened.text
+    sent = json.loads(d.calls[0].content)
+    assert sent["variables"]["id"] == "gid://shopify/ProductVariant/" + chosen
+    row = await database.fetch_one("SELECT our_price_minor, checkout_url FROM a2a_rail_purchases WHERE id=:id",
+                                   {"id": opened.json()["purchase_id"]})
+    assert row["our_price_minor"] == 1740 and row["checkout_url"].startswith(f"https://{DOMAIN}/cart/{chosen}:1?")
+
+
 @pytest.mark.parametrize("dials", ["off", "any_item_only", "known_item_only"])
 async def test_known_item_off_the_gateways_create_is_priced_from_the_index(client, dynamic_shop, monkeypatch, dials):
     """Off (either dial missing): exactly as before -- the indexed row takes the legacy path (it asks the legacy
