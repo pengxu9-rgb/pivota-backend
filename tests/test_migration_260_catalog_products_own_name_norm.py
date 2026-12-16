@@ -63,7 +63,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
     # 317 widens the consent table for the Shop Pay sign-in, tests/test_agent_purchase_consents_317_postgres.py;
     # 318 is the live Shopify link evidence, tests/shopify_live_link_cases.py;
     # 323 is the Shop Pay rail's stop rows, tests/test_shop_pay_rail_stops_postgres.py;
-    # 324 is the VIC broker's journal, tests/test_vic_broker_postgres.py.)
+    # 324 is the VIC broker's journal, tests/test_vic_broker_postgres.py;
+    # 329 is the hosted terms version on A2A purchases, tests/test_mcp_purchase_identity.py.)
     assert [Path(f).name for f in list_hand_applied_migration_files(str(REPO))] == [
         UP_260.name, UP_261.name, "270_external_seed_active_any_trgm_indexes.sql.disabled",
         "271_external_seed_active_seed_title_trgm_index.sql.disabled",
@@ -79,6 +80,8 @@ def test_both_files_are_invisible_to_the_boot_runner_and_say_why() -> None:
         "322_vic_reusable_authorizations.sql.disabled",
         "323_shop_pay_rail_stops.sql.disabled",
         "324_vic_provider_journal.sql.disabled",
+        "325_agent_product_selections.sql.disabled",
+        "329_a2a_hosted_terms_version.sql.disabled",
     ]
     assert not (set(Path(f).name for f in list_hand_applied_migration_files(str(REPO))) & active)
     assert UP_260.exists() and UP_261.exists()

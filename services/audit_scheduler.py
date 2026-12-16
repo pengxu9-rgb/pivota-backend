@@ -72,6 +72,9 @@ Job registration happens at start-up time. Currently registers:
   minutes ago (jobs/login_otp_purge). On by default; LOGIN_OTP_PURGE_DISABLED is its off switch.
 - `vic_recovery` — cron every 5 minutes: READ the reusable-Visa operations whose answer was lost, with no
   buyer present (jobs/vic_recovery). Off by default: AGENPAS_VIC_RECOVERY_ENABLED=1 turns it on.
+- `agent_product_selection_purge` — cron at :11/:26/:41/:56: clear product-selection snapshots and delete selections
+  that never opened a purchase, 72 h after expiry (jobs/agent_product_selection_purge); skips while migration 325's
+  table is absent. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED is its off switch.
 - `agent_purchase_events` — every AGENT_PURCHASE_EVENTS_INTERVAL_SECONDS (default 30):
   detect purchase.* webhook events from the agent_purchases ledger and hand them to the agent
   webhook sender. Dormant unless AGENT_PURCHASE_WEBHOOKS_ENABLED and AGENT_PURCHASE_LEDGER_ENABLED.
@@ -303,6 +306,8 @@ _JOB_RUN_DEADLINES = {
     # At most 20 operations, none started after 180 s (one makes at most three reads of at most 20 s each),
     # two counts, one DELETE.
     "vic_recovery": 300,
+    # One transaction of two statements on one table (bounded by the table); no outside call.
+    "agent_product_selection_purge": 120,
 }
 
 
@@ -773,6 +778,21 @@ async def start_scheduler() -> None:
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=300,
+            coalesce=True,
+        )
+
+        # Product-selection data past its use (jobs/agent_product_selection_purge): 72 h after expiry, the page's
+        # snapshot is cleared and a selection that opened nothing is deleted. Skips until migration 325's table
+        # exists. On by default; AGENT_PRODUCT_SELECTION_PURGE_DISABLED (checked inside the job) is the off switch.
+        from jobs.agent_product_selection_purge import run_agent_product_selection_purge
+        _add_job(
+            run_agent_product_selection_purge,
+            "cron",
+            minute="11,26,41,56",
+            id="agent_product_selection_purge",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=900,
             coalesce=True,
         )
 
