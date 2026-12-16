@@ -69,6 +69,13 @@ is configured and refuses on an answer that reports payment (with no client, or 
 The write is a compare-and-swap on `--expected-code` (the hold code the operator read): a row that moved
 since, or that a worker holds right now, is not touched.
 
+A LIMIT DRAW HELD AS `limit_draw_unspent` (PR 5c: a credential drawn from a buyer's reusable Visa limit whose purchase then
+failed its seller or run-condition check; never relayed, the row in `quoting` with the draw's write pending) is listed too.
+`resolve-held --expected-code limit_draw_unspent` previews it (no --lookup: there is no checkout); `--apply` (the same
+guards) re-runs the give-back (the drawn child token revoked, never the limit's root; the capacity returned only after a
+read says REVOKED) and only then ends it `failed` / `operator_confirmed_not_charged`. A give-back that is not done
+refuses (`give_back_not_done`) and changes nothing. Nothing is ever sent to the checkout.
+
 THE LIST SHOWS EVERY ROW THAT IS HELD, up to --limit of each kind, the oldest first: the held checkouts, and (with `ended_by`) a
 write a crashed step left pending and an answer that reported money moving, in any state, which no command ends but a card
 terms' wait (CLOSE-HELD-WAIT; a VIC order's row says what it is). THE ALERT FIRED AND ITS ROW IS NOT HERE: look at that purchase at once. Its hold may never have been written (the line then
@@ -160,6 +167,8 @@ def _apply_guard_problem(args: argparse.Namespace) -> Optional[str]:
 #: On a listed row that resolve-held and close-declined refuse: the operator is told, not left to try.
 NO_COMMAND = "no command ends this row: a person decides (docs/agent_purchases_routes.md, Held A2A checkouts)"
 VIC_ORDER = "a VIC order: no command here ends it, and its step has its own holds; a person decides"
+LIMIT_UNSPENT_COMMAND = ("resolve-held --expected-code limit_draw_unspent: gives the drawn limit credential back (child "
+                         "revoked, capacity returned once REVOKED is read), then ends it failed; nothing is sent")
 WAIT_COMMAND = "close-held-wait, if its preview takes the row, on the provider's written statement and the owner's word; nothing else"
 
 
@@ -172,7 +181,49 @@ async def _held(limit: int) -> List[Dict[str, Any]]:
     unread = await ledger.list_unread_holds(limit=limit)
     for row in unread:
         row["ended_by"] = VIC_ORDER if row.pop("vic") else WAIT_COMMAND if wait_close.may_close(row) else NO_COMMAND
-    return held + unread
+    unspent = []
+    if _limit_draws_on():  # dark: no limit draw can be held, so no read
+        unspent = await ledger.list_limit_unspent(code=worker.LIMIT_DRAW_UNSPENT,
+                                                  draw_action=worker.LIMIT_DRAW_ACTION, limit=limit)
+    for row in unspent:
+        row["ended_by"] = LIMIT_UNSPENT_COMMAND
+    return held + unread + unspent
+
+
+def _limit_draws_on() -> bool:
+    """A limit draw can be held only once the limit checkout (AGENPAS_VIC_CHECKOUT_ENABLED) is on. On: held limit draws
+    are listed; off: list-held does not read for them."""
+    import db.a2a_rail_ledger as ledger
+
+    return ledger.vic_checkout_enabled()
+
+
+async def _resolve_limit_unspent(args: argparse.Namespace, out) -> int:
+    """resolve-held for a limit draw held as limit_draw_unspent (PR 5c): the preview (default) or the apply. No
+    checkout lookup (there is no checkout): the apply's give-back reads the token provider itself."""
+    import db.a2a_rail_ledger as ledger
+    from services.payment_orchestration import a2a_rail_worker as worker
+
+    if args.lookup:
+        print(json.dumps({"outcome": "refused", "reason": "--lookup reads a checkout; a held limit draw has none"}),
+              file=out)
+        return EXIT_BAD_ARGS
+    if args.apply:
+        result = await worker.operator_resolve_limit_unspent(
+            args.purchase_id, expected_code=args.expected_code, operator=args.operator)
+        print(json.dumps(result, default=str, sort_keys=True), file=out)
+        return EXIT_OK if result["outcome"] == "resolved" else EXIT_REFUSED
+    row = await ledger.get_limit_unspent(args.purchase_id, draw_action=worker.LIMIT_DRAW_ACTION)
+    eligible, reason = worker.operator_limit_unspent_eligibility(row, args.expected_code)
+    entered = row.get("state_entered_at") if row else None
+    age = int((datetime.now(timezone.utc) - entered).total_seconds()) if isinstance(entered, datetime) else None
+    preview = {"outcome": "dry_run", "eligible": eligible, "reason": reason,
+               "code": row.get("last_error_code") if row else None, "held_for_seconds": age, "row": row,
+               "on_resolve": "revokes the purchase's drawn child token (never the limit), gives its capacity back once "
+                             "the token reads REVOKED, then ends the purchase failed / operator_confirmed_not_charged; "
+                             "nothing is sent to the checkout"}
+    print(json.dumps(preview, default=str, sort_keys=True), file=out)
+    return EXIT_OK if eligible else EXIT_REFUSED
 
 
 #: `run(client=...)` default: the configured rail client (a2a_rail.from_env). A caller passing None means none.
@@ -391,6 +442,8 @@ async def run(argv: List[str], out=sys.stdout, client: Any = _FROM_ENV) -> int:
             return await _close_held_wait(args, out)
         if args.command == "close-declined":
             return await _close_declined(args, out, client)
+        if args.expected_code == worker.LIMIT_DRAW_UNSPENT:
+            return await _resolve_limit_unspent(args, out)
         import db.a2a_rail_ledger as ledger
 
         row = await ledger.get_paying_checkout(args.purchase_id)  # THIS row, by id

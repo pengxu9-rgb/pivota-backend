@@ -1109,7 +1109,8 @@ async def _start_token(s: _Step) -> str:
     if ledger.limit_mode(s.row):
         # The fence: a purchase paid from a limit never gets a one-time token (only `_limit_quoting` steps it).
         logger.error("a2a_rail_worker: token step reached on a limit purchase purchase=%s; nothing minted", s.id)
-        return await _parked(s, LIMIT_FENCE_HELD)
+        await _release_held(s, LIMIT_FENCE_HELD)
+        return LIMIT_FENCE_HELD
     refused = await _run_condition_refusal(s)
     if refused is not None:
         return refused
@@ -2556,8 +2557,16 @@ def checkout_ship_to(row: Mapping[str, Any]) -> Optional[Dict[str, str]]:
     return None if setup is None else {k: setup.shipping[k] for k in SHIP_TO_FIELDS if k in setup.shipping}
 
 
+#: A limit draw read back as issued whose purchase then failed the seller or run-condition check: never relayed, held
+#: for a person (its capacity is given back and its child token revoked, vic_autodraw). PR 4's settled decision 2.
+LIMIT_DRAW_UNSPENT = "limit_draw_unspent"
+#: A limit purchase in a state the fence makes impossible (a confirmed card or a token with the limit, the token step
+#: reached, a draw's write on a row that no longer waits, a relay with no write): held for a person, never re-parked
+#: as a plain wait (a2a_rail_worker review, PR 4).
+LIMIT_FENCE_HELD = "vic_limit_fence_held"
 #: A code's segment that means a person decides (the checkout's and the VIC step's own sets come with it).
-_HELD_SEGMENTS = frozenset({MONEY_RESULT_SEEN, "pending_write_unreconcilable", "vic_order_mismatch"})
+_HELD_SEGMENTS = frozenset({MONEY_RESULT_SEEN, "pending_write_unreconcilable", "vic_order_mismatch",
+                            LIMIT_DRAW_UNSPENT, LIMIT_FENCE_HELD})
 
 
 def held_for_a_person(row: Mapping[str, Any]) -> bool:
@@ -3291,7 +3300,6 @@ async def _checkout_result(s: _Step, card: Any) -> str:
 # setup), as vic_quote_signer checks; otherwise nothing is drawn.
 
 LIMIT_DISABLED = "vic_checkout_disabled"
-LIMIT_FENCE_HELD = "vic_limit_fence_held"
 LIMIT_DRAW_UNKNOWN = "vic_limit_draw_unknown"
 LIMIT_WAIT = "waiting_on_limit"
 #: The limit checkout is refused in production, whatever any switch says (a2a_rail.limit_checkout_refused_in_production).
@@ -3337,7 +3345,8 @@ async def _limit_quoting(s: _Step) -> str:
     if row.get("card_confirmed_at") is not None or row.get("payment_token_id") or row.get("card_new_requested_at"):
         # Both paths at once: the fence's statements make this impossible. Nothing is sent; a person decides.
         logger.error("a2a_rail_worker: limit purchase with a confirmed card or a token purchase=%s; held", s.id)
-        return await _parked(s, LIMIT_FENCE_HELD)
+        await _release_held(s, LIMIT_FENCE_HELD)
+        return LIMIT_FENCE_HELD
     problem = _limit_relay_problem(row)
     if problem is not None:
         return await _limit_fall_back(s, problem)
@@ -3378,16 +3387,36 @@ async def _call_draw(s: _Step) -> Any:
     return result
 
 
+async def _limit_unspend(s: _Step) -> None:
+    """A drawn credential that will never be relayed: its child revoked, its capacity given back (vic_autodraw; both
+    idempotent). Never raises; what is not done is logged for an operator and tried again on the next tick."""
+    answers = []
+    for port in (vic_autodraw.revoke_drawn, vic_autodraw.release_capacity):
+        try:
+            answers.append(str(await port(s.row)))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("a2a_rail_worker: limit unspend raised purchase=%s error_type=%s", s.id, type(exc).__name__)
+            answers.append("error")
+    if answers != ["revoked", "released"]:
+        logger.error("vic_limit_capacity_unreleased purchase=%s revoke=%s release=%s", s.id, *answers)
+
+
 async def _limit_draw_pending(s: _Step) -> str:
     """The draw's write-ahead is on the row: its outcome was not recorded. Read it back (never a second draw)."""
     s.limit = True
+    if LIMIT_DRAW_UNSPENT in str(s.row.get("last_error_code") or "").split(":"):
+        # Held for a person (below): nothing is read, drawn or sent; the give-back is retried until it is done.
+        await _limit_unspend(s)
+        await s.release(POLL_PARKED, LIMIT_DRAW_UNSPENT)
+        return LIMIT_DRAW_UNSPENT
     if not ledger.vic_checkout_enabled():
         # Kept: the pending write keeps the sweep off; nothing is drawn or read until the switch is on again.
         await s.release(POLL_PARKED, LIMIT_DISABLED)
         return "parked"
     if s.row.get("state") != "quoting" or not ledger.limit_mode(s.row):
         logger.error("a2a_rail_worker: limit draw write on a row that is not a waiting limit purchase=%s", s.id)
-        return await _parked(s, LIMIT_FENCE_HELD)
+        await _release_held(s, LIMIT_FENCE_HELD)
+        return LIMIT_FENCE_HELD
     result = await _call_draw(s)
     if result.status == vic_autodraw.ISSUED:
         # Before relaying a credential read back later: the seller and run-condition checks again. With the draw's
@@ -3396,11 +3425,20 @@ async def _limit_draw_pending(s: _Step) -> str:
         cause = await _seller_cause(s)
         if cause is None:
             cause = await _run_condition_unmet(s)
-        if cause is not None:
+        if cause in (SELLER_CHECK_UNAVAILABLE, agent_run_condition.RECORD_UNREADABLE):
+            # The check could not be read: nothing is sent, asked again.
             logger.warning("a2a_rail_worker: drawn limit purchase not relayed purchase=%s cause=%s", s.id, cause)
-            await s.release(POLL_RETRY, LIMIT_DRAW_UNKNOWN if cause in (
-                SELLER_CHECK_UNAVAILABLE, agent_run_condition.RECORD_UNREADABLE) else LIMIT_FENCE_HELD)
+            await s.release(POLL_RETRY, LIMIT_DRAW_UNKNOWN)
             return "parked"
+        if cause is not None:
+            # A definite no on a credential that exists (PR 4's settled decision 2): never relayed and never a silent
+            # wait. Its child is revoked and its capacity given back; the row is held for a person, the draw's write
+            # kept (the sweep stays off it, and nothing else may take the purchase).
+            logger.error("a2a_rail_worker: drawn limit purchase failed its check purchase=%s cause=%s; held", s.id,
+                         cause)
+            await _limit_unspend(s)
+            await _release_held(s, LIMIT_DRAW_UNSPENT)
+            return LIMIT_DRAW_UNSPENT
     return await _limit_draw_answer(s, result)
 
 
@@ -3589,6 +3627,58 @@ async def operator_fail_held_checkout(purchase_id: str, *, expected_code: str, o
     return {"outcome": "resolved", "reason": CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED, "state": moved.get("state")}
 
 
+def operator_limit_unspent_eligibility(row: Optional[Mapping[str, Any]], expected_code: str) -> Tuple[bool, str]:
+    """(eligible, reason) for resolving a limit draw held as LIMIT_DRAW_UNSPENT (`row`: ledger.get_limit_unspent's).
+    The same checks the write makes; the give-back's own answer is the apply's (it reads the provider)."""
+    if expected_code != LIMIT_DRAW_UNSPENT:
+        return False, "not_a_limit_unspent_code"
+    if row is None:
+        return False, "not_a_held_limit_draw"
+    if str(row.get("last_error_code") or "") != expected_code:
+        return False, "code_changed"
+    if row.get("claimed_by"):
+        return False, "claimed_by_a_worker"
+    return True, "eligible"
+
+
+async def operator_resolve_limit_unspent(purchase_id: str, *, expected_code: str, operator: str) -> Dict[str, Any]:
+    """A HUMAN's decision on a limit draw held as LIMIT_DRAW_UNSPENT (PR 5c): its credential was never relayed. Runs the
+    give-back again (vic_autodraw.revoke_drawn, then release_capacity: the capacity comes back only once the child token
+    reads REVOKED), and only when both are done ends the purchase as `failed` / `operator_confirmed_not_charged`.
+    Nothing is sent to the checkout, ever. Only jobs/a2a_rail_operator.py `resolve-held --apply` calls it."""
+    if expected_code != LIMIT_DRAW_UNSPENT:
+        return {"outcome": "refused", "reason": "not_a_limit_unspent_code"}
+    if not _OPERATOR_RE.match(str(operator or "")):
+        return {"outcome": "refused", "reason": "operator_handle_invalid"}
+    try:
+        listed = await ledger.get_limit_unspent(purchase_id, draw_action=LIMIT_DRAW_ACTION)
+    except ValueError:
+        return {"outcome": "refused", "reason": "purchase_id_invalid"}
+    eligible, reason = operator_limit_unspent_eligibility(listed, expected_code)
+    if not eligible:
+        return {"outcome": "refused", "reason": reason}
+    row = await ledger.get_purchase_internal(purchase_id)  # the give-back's own read; never printed
+    answers = []
+    for port in (vic_autodraw.revoke_drawn, vic_autodraw.release_capacity):
+        try:
+            answers.append(str(await port(row)))
+        except Exception as exc:  # noqa: BLE001 - reported, never thrown
+            answers.append("error:" + type(exc).__name__)
+    if answers != ["revoked", "released"]:
+        logger.error("vic_limit_capacity_unreleased purchase=%s revoke=%s release=%s (operator resolve)",
+                     purchase_id, *answers)
+        return {"outcome": "refused", "reason": "give_back_not_done", "revoke": answers[0], "release": answers[1]}
+    moved = await ledger.operator_resolve_limit_unspent(
+        purchase_id, expected_code=expected_code, code=CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED,
+        draw_action=LIMIT_DRAW_ACTION)
+    if moved is None:
+        return {"outcome": "refused", "reason": "row_moved_or_claimed"}
+    logger.warning("a2a_rail_worker: operator resolved held limit draw purchase=%s from=%s operator=%s",
+                   purchase_id, expected_code, operator)
+    return {"outcome": "resolved", "reason": CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED, "state": moved.get("state"),
+            "revoke": "revoked", "release": "released"}
+
+
 #: The park reason when the token step is refused because this is production (not just dialled off).
 TOKEN_STEP_REFUSED_PRODUCTION = "token_step_refused_production"
 #: The refusal is logged at ERROR at most this often (per process) while the dial is on in production.
@@ -3686,9 +3776,10 @@ async def _quoting(s: _Step) -> str:
 async def _awaiting_authorization(s: _Step) -> str:
     if ledger.limit_mode(s.row):
         # Only `start_limit_relay_as_holder` moves a limit row here, with the relay's write pending (handled before this,
-        # `_checkout_pending`). Without it, something else cleared that write: whether the setup went out is unknown.
+        # `_checkout_pending`). Without it, something else cleared that write: whether the setup went out is unknown,
+        # so it is held as the relay's own unseen setup is: moved to `paying` (never swept), listed, a person decides.
         logger.error("a2a_rail_worker: limit purchase awaiting authorization with no relay write purchase=%s", s.id)
-        return await _parked(s, LIMIT_FENCE_HELD)
+        return await _hold_before_paying(s, None, CHECKOUT_SETUP_UNRESOLVED)
     if _is_vic_order(s.row):
         return await _vic_watch(s)
     if _token_active(s.row):
@@ -3742,6 +3833,11 @@ async def _step(s: _Step, row: Mapping[str, Any], worker: str) -> str:
         logger.error("a2a_rail_worker: purchase=%s still parked after a money-result answer", s.id)
         await ledger.release_claim(s.id, worker, next_poll_at=_later(POLL_PARKED))
         return "money_result_parked"
+    if LIMIT_FENCE_HELD in str(row.get("last_error_code") or "").split(":"):
+        # A limit purchase held for a person (LIMIT_FENCE_HELD): parked unread, nothing read, drawn, sent or cleared;
+        # the hold was said once, when it was written. Listed by `list-held`; with no write pending the sweep ends it.
+        await ledger.release_claim(s.id, worker, next_poll_at=_later(POLL_PARKED))
+        return LIMIT_FENCE_HELD
     if row.get("pending_write") in _VIC_WRITES:
         # Before `_reconcile`: a VIC order's pending write is resolved by READING the rail's order (its
         # status), which is safe after any crash; nothing here resends a VIC write.

@@ -276,7 +276,7 @@ async def test_the_worker_never_mints_for_a_limit_row_even_with_a_card_confirmed
         "UPDATE a2a_rail_purchases SET payment_mode = 'limit', card_confirmed_at = CURRENT_TIMESTAMP WHERE id = :i",
         {"i": pid})
     rail = Rail().on("payment.method-view#submit", _methods()).on("payment.token-setup#submit", _task())
-    assert await _step(rail, pid) == "parked"
+    assert await _step(rail, pid) == worker.LIMIT_FENCE_HELD
     assert rail.sent == []
     row = await _row(pid)
     assert row["last_error_code"] == worker.LIMIT_FENCE_HELD and row["payment_token_id"] is None
@@ -292,7 +292,7 @@ async def test_the_token_step_refuses_a_limit_row(monkeypatch, on):
     [row] = await ledger.claim_due_purchases(W, limit=50)
     rail = Rail()
     s = worker._Step(_client(rail), row, W, None)
-    assert await worker._start_token(s) == "parked"
+    assert await worker._start_token(s) == worker.LIMIT_FENCE_HELD
     assert rail.sent == []
 
 
@@ -723,3 +723,151 @@ def test_the_credential_never_prints_or_pickles():
         vic_autodraw.DrawResult(vic_autodraw.ISSUED)
     with pytest.raises(ValueError):
         vic_autodraw.DrawResult("paid")
+
+
+# ── a limit purchase held for a person: reached once, never looped (PR 4 review) ───────────────
+
+
+_APPLY = ("--apply", "--operator", "ops.one", "--expect-env", "staging", "--provider-checked")
+
+
+async def _operator(*argv):
+    import io
+
+    import jobs.a2a_rail_operator as operator
+
+    out = io.StringIO()
+    code = await operator.run(list(argv), out=out, client=None)
+    return code, [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+
+def _alerts(caplog):
+    return [r for r in caplog.records if "checkout held for a human purchase=" in r.getMessage()]
+
+
+async def _later_ticks(pid, expected, n=3):
+    for _ in range(n):
+        rail = Rail().on("checkout.setup#submit", CONFIRM_CARD)
+        assert await _step(rail, pid) == expected
+        assert rail.sent == []
+        row = await _row(pid)
+        # Parked for a person: its next look is the parked poll, never the short retry.
+        due = row["next_poll_at"]
+        due = due if due.tzinfo else due.replace(tzinfo=timezone.utc)
+        assert due > datetime.now(timezone.utc) + timedelta(seconds=worker.POLL_PARKED - 60)
+
+
+async def test_a_drawn_credential_that_fails_its_check_is_held_once_then_an_operator_ends_it(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("PIVOTA_ENV", "staging")
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch, outcomes=[vic_autodraw.UNKNOWN, vic_autodraw.ISSUED])
+    assert await _step(Rail(), pid) == "outcome_unknown"
+
+    async def excluded(_s):
+        return worker.SELLER_EXCLUDED
+
+    monkeypatch.setattr(worker, "_seller_cause", excluded)
+    assert await _step(Rail(), pid) == worker.LIMIT_DRAW_UNSPENT
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"], row["pending_write"]) == (
+        "quoting", worker.LIMIT_DRAW_UNSPENT, worker.LIMIT_DRAW_ACTION)
+    assert worker.held_for_a_person(row) and await vic_checkout.checkout_outcome(pid) == {"status": "checking"}
+    # The give-back was tried (this base's ports answer not_available: logged for an operator).
+    assert draws.revoked == [pid] and draws.released == [pid] and draws.reads == 0
+    assert len(_alerts(caplog)) == 1
+    # Later ticks: nothing drawn, read or sent, never the short retry; the give-back is tried again; no new alert.
+    calls = list(draws.calls)
+    await _later_ticks(pid, worker.LIMIT_DRAW_UNSPENT)
+    assert draws.calls == calls and draws.reads == 0 and len(_alerts(caplog)) == 1
+    assert draws.revoked == [pid] * 4
+    # The operator sees it, with its command; an apply whose give-back is not done changes nothing.
+    code, rows = await _operator("list-held")
+    [listed] = [r for r in rows if r["id"] == pid]
+    assert listed["last_error_code"] == worker.LIMIT_DRAW_UNSPENT and "resolve-held" in listed["ended_by"]
+    resolve = ("resolve-held", "--purchase-id", pid, "--expected-code", worker.LIMIT_DRAW_UNSPENT)
+    code, [result] = await _operator(*resolve, *_APPLY)
+    assert (code, result["reason"]) == (3, "give_back_not_done")
+    assert (await _row(pid))["state"] == "quoting"
+    # Once the give-back can be done: TERMINAL, nothing sent to a checkout.
+    draws.capacity_answers = ("released", "revoked")
+    code, [result] = await _operator(*resolve, *_APPLY)
+    assert (code, result["outcome"]) == (0, "resolved")
+    row = await _row(pid)
+    assert (row["state"], row["pending_write"], row["last_error_code"]) == (
+        "failed", None, worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED)
+    assert row["terminal_at"] is not None
+    assert await vic_checkout.checkout_outcome(pid) == {
+        "status": "failed", "reason": worker.CHECKOUT_OPERATOR_CONFIRMED_NOT_CHARGED}
+    _no_drawn_values_in(caplog.text, await _stored_text())
+
+
+async def test_with_the_switch_off_held_limit_draws_are_not_read_by_list_held(monkeypatch):
+    import db.a2a_rail_ledger as rail_ledger
+
+    reads = []
+
+    async def counted(**kwargs):
+        reads.append(kwargs)
+        return []
+
+    monkeypatch.setattr(rail_ledger, "list_limit_unspent", counted)
+    monkeypatch.delenv(ledger.VIC_CHECKOUT_ENABLED_ENV)
+    assert (await _operator("list-held"))[0] == 0 and reads == []
+    monkeypatch.setenv(ledger.VIC_CHECKOUT_ENABLED_ENV, "1")
+    assert (await _operator("list-held"))[0] == 0 and len(reads) == 1
+
+
+@pytest.mark.parametrize("site", ["card_confirmed", "token_step", "draw_write_not_waiting"])
+async def test_a_broken_fence_is_held_for_a_person_once_listed_and_never_looped(monkeypatch, caplog, site):
+    caplog.set_level(logging.DEBUG)
+    pid = await _waiting()
+    draws = Draws(monkeypatch)
+    rail = Rail().on("payment.method-view#submit", _methods()).on("payment.token-setup#submit", _task())
+    if site == "card_confirmed":
+        await database.execute("UPDATE a2a_rail_purchases SET payment_mode = 'limit', "
+                               "card_confirmed_at = CURRENT_TIMESTAMP WHERE id = :i", {"i": pid})
+        assert await _step(rail, pid) == worker.LIMIT_FENCE_HELD
+    elif site == "token_step":
+        await database.execute("UPDATE a2a_rail_purchases SET payment_mode = 'limit' WHERE id = :i", {"i": pid})
+        await _ago("next_poll_at", 1, pid)
+        [row] = await ledger.claim_due_purchases(W, limit=50)
+        assert await worker._start_token(worker._Step(_client(rail), row, W, None)) == worker.LIMIT_FENCE_HELD
+    else:
+        # A draw's write on a row that no longer waits as a limit purchase (the fence's statements forbid it).
+        await database.execute("UPDATE a2a_rail_purchases SET pending_write = :w WHERE id = :i",
+                               {"w": worker.LIMIT_DRAW_ACTION, "i": pid})
+        assert await _step(rail, pid) == worker.LIMIT_FENCE_HELD
+    assert rail.sent == [] and draws.calls == []
+    row = await _row(pid)
+    assert worker.LIMIT_FENCE_HELD in row["last_error_code"] and worker.held_for_a_person(row)
+    assert len(_alerts(caplog)) == 1
+    await _later_ticks(pid, worker.LIMIT_FENCE_HELD)
+    assert draws.calls == [] and draws.asked == 0 and len(_alerts(caplog)) == 1
+    code, rows = await _operator("list-held")
+    assert pid in [r["id"] for r in rows]
+    if site != "draw_write_not_waiting":
+        # Nothing pending: the sweep ends it at its deadline (terminal), as any waiting row.
+        await database.execute("UPDATE a2a_rail_purchases SET buyer_action_expires_at = :t WHERE id = :i",
+                               {"t": datetime.now(timezone.utc) - timedelta(minutes=5), "i": pid})
+        await ledger.expire_overdue_purchases()
+        assert (await _row(pid))["state"] in ledger.TERMINAL_STATES
+
+
+async def test_a_limit_relay_whose_write_vanished_is_held_as_an_unseen_setup(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    pid = await _waiting()
+    assert await _choose(pid) == vic_checkout.CHOSEN
+    draws = Draws(monkeypatch)
+    await database.execute("UPDATE a2a_rail_purchases SET state = 'awaiting_authorization' WHERE id = :i", {"i": pid})
+    rail = Rail()
+    assert await _step(rail, pid) == worker.CHECKOUT_SETUP_UNRESOLVED
+    row = await _row(pid)
+    assert (row["state"], row["last_error_code"]) == ("paying", worker.CHECKOUT_SETUP_UNRESOLVED)
+    assert worker.held_for_a_person(row) and rail.sent == [] and draws.calls == []
+    code, rows = await _operator("list-held")
+    assert pid in [r["id"] for r in rows]
+    # Later ticks: parked unread (the checkout hold's own path), nothing sent.
+    for _ in range(2):
+        assert await _step(rail, pid) == "checkout_held" and rail.sent == []

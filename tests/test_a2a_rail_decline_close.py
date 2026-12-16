@@ -740,6 +740,7 @@ _REVIEWED_UNFENCED = {
     "_CHOOSE_LIMIT_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, no new card, the cards as read",
     "_RELEASE_LIMIT_SQL": "quoting only, unheld, a limit row, no token, no pending write, unconfirmed",
     "_OPERATOR_FAIL_HELD_CHECKOUT_SQL": "paying only, never a closed row",
+    "_RESOLVE_LIMIT_UNSPENT_SQL": "quoting only, unheld, no token, its exact hold code and the draw's own pending write",
     "_SUBMIT_SHIPPING_ADDRESS_SQL": "opened only",
     "_CONFIRM_CARD_CHOICE_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, the cards as read",
     "_REQUEST_NEW_CARD_SQL": "quoting only, unheld, no token, no pending write, unconfirmed, a card list offered",

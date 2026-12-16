@@ -652,7 +652,12 @@ def test_the_alert_s_line_is_written_in_three_places_and_each_writes_a_listed_co
     assert source.count("a2a_rail_worker: checkout held for a human purchase=") == 3
     for writer in (worker._hold_before_paying, worker._checkout_hold, worker._release_held):
         assert inspect.getsource(writer).count("checkout held for a human purchase=") == 1
-    assert sorted(re.findall(r"_release_held\(s, ([^,)]+)", source)) == ["HELD_WAIT", "MONEY_RESULT_SEEN"]
+    # LIMIT_DRAW_UNSPENT and LIMIT_FENCE_HELD (PR 4): a limit purchase held for a person (`held_for_a_person`).
+    assert sorted(re.findall(r"_release_held\(s, ([^,)]+)", source)) == [
+        "HELD_WAIT", "LIMIT_DRAW_UNSPENT", "LIMIT_FENCE_HELD", "LIMIT_FENCE_HELD", "LIMIT_FENCE_HELD",
+        "MONEY_RESULT_SEEN"]
+    assert worker.held_for_a_person({"last_error_code": worker.LIMIT_DRAW_UNSPENT})
+    assert worker.held_for_a_person({"last_error_code": worker.LIMIT_FENCE_HELD})
     # The two that take a code are given a hold code only: a constant of the list, or the lookup of one.
     given = [a.split(", ", 1)[-1] if a.startswith(("action, ", "resolves, ", "None, ")) else a for a in re.findall(
         r"return await _(?:checkout_hold|hold_before_paying)\(s, (.*)\)$", source, re.M)]
