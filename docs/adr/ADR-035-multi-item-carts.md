@@ -179,7 +179,13 @@ Every answer is checked in a sandbox run before a lane is marked capable.
     the instruction; revoking one store's token does not cancel the other stores' tokens under the same
     verification. On the passkey page the buyer sees a spending limit authorization.
 
-D6 works if 11 and 13 are answered "one approval per purchase": the page then shows one approve step per store.
+11 and 13 are answered (11 by the owner, by analogy for Reap; 13 by the A2A rail's provider): one passkey
+verification with a spending limit spans every store in the basket, with one token per store under it, each with its
+own amount cap, merchant name and end (15). So a basket takes D7's single approval. Like every answer above, this is
+checked in a sandbox run before a lane is marked capable.
+
+*Note, kept only for a rail whose sandbox run disproves this:* if that rail allows one approval per purchase, D6
+works with one approve step per store on the page.
 
 ## Open decisions (at acceptance)
 
