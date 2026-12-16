@@ -71,7 +71,7 @@ runs it only while A2A_RAIL_WORKER_ENABLED is on and the client is configured.
 
   With the dial on (and the token dial: the step follows the token), an ACTIVE token is not the end: the
   transport relays it into the rail provider's checkout skill (a2a_rail.relay_token_to_checkout), which
-  fills and submits the merchant's Shopify checkout itself (guest checkout). THE TOKEN NEVER REACHES THIS
+  fills and submits the merchant's checkout itself (guest checkout). THE TOKEN NEVER REACHES THIS
   MODULE: it is used inside the transport call that received it, and both answers come back stripped.
   So the setup runs in the same call (the same tick) as the answer carrying the token: the value cannot
   be kept, and whether the await poll hands the token out a second time is not measured.
@@ -241,6 +241,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from dataclasses import replace
 import logging
 import os
 import re
@@ -251,7 +252,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 import db.a2a_rail_ledger as ledger
 import db.partner_agent_merchant_blocks as agent_blocks
 from services import offer_payments
-from services.payment_orchestration import a2a_markets
+from services.payment_orchestration import a2a_markets, guest_cart
 from services.payment_orchestration import a2a_expiry, a2a_rail, a2a_shipping_address, agent_run_condition, checkout_amounts, purchase_consent, vic_order
 from services.payment_orchestration import router as rail_router
 from services.payment_orchestration import shopify_link_evidence as live_link
@@ -465,6 +466,9 @@ class _Step:
     async def relay(self, pair: Tuple[str, str], setup: Any):
         """Send `pair` (`paid` or the await poll) through the transport's checkout relay: when the answer
         is this purchase's ACTIVE token, the transport sets the checkout up with it in the same call."""
+        if guest_cart.required(self.row):
+            setup = replace(setup, cart_request=guest_cart.CartRequest(
+                self.id, self.worker, self.row["product_key"], self.row["merchant_domain"], setup.checkout_url))
         return await self.client.relay_token_to_checkout(
             member_id=str(self.row["member_id"]), context_id=self.pay_context, component=pair[0], action=pair[1],
             payload={}, expected_token_id=str(self.row.get("payment_token_id") or ""),
@@ -626,12 +630,46 @@ async def _read_failed(s: _Step, read: Any, prefix: str) -> str:
 _DUE_AFTER_ENTERING = {"needs_payment_method": POLL_BINDING, "quoting": 0, "awaiting_authorization": POLL_APPROVAL}
 
 
+async def _verdict_item(s: _Step, host: str) -> Optional[str]:
+    """The purchase's item as `verdicts.item_ref` names it, from its live evidence (page and variant). None when
+    there is none: an item signal is then not recorded."""
+    from db import agenpaz_store_verdicts as verdicts
+    from db.database import database
+
+    row = await database.fetch_one(
+        "SELECT handle, variant_id FROM a2a_shopify_link_evidence WHERE purchase_id = :id", {"id": s.id})
+    return verdicts.item_ref(host, row["handle"], row["variant_id"]) if row else None
+
+
+async def _store_verdict(s: _Step, negative: Optional[str] = None) -> None:
+    """A dynamic (AgenPaz) purchase's store verdict from its checkout: a positive when it completed, else the
+    store's own reason (db/agenpaz_store_verdicts.STORE_REASONS). Never raises; legacy rows record nothing."""
+    if s.row.get("agenpaz_seller_id") is None:
+        return
+    from db import agenpaz_store_verdicts as verdicts
+
+    host = str(s.row.get("merchant_domain") or "")
+    try:
+        if negative is None:
+            await verdicts.record_positive(host, "US", source="checkout")
+        else:
+            # An item's own signal (verdicts.PRODUCT_REASONS) counts for this purchase's item only, named as the
+            # web names it (verdicts.item_ref: the page and variant the purchase's live evidence bound).
+            # A store-wide reason needs no item (nor its evidence read).
+            item = await _verdict_item(s, host) if negative in verdicts.PRODUCT_REASONS else None
+            await verdicts.record_negative(host, "US", negative, source="checkout", product=item)
+    except Exception as exc:  # noqa: BLE001 - a lost verdict never changes the purchase's own outcome
+        logger.warning("a2a_rail_worker: store verdict not recorded purchase=%s error_type=%s", s.id, type(exc).__name__)
+
+
 async def _settled(s: _Step, moved: Optional[Mapping[str, Any]], outcome: str) -> str:
     """`outcome` when the transition happened. A None transition is a lost race only if the row moved
     on; if this worker still holds it (the ledger refused the transition, e.g. its contact was
     purged), give the lease back with a reason instead of sitting on it until the requeue."""
     if moved is not None:
         state = moved.get("state")
+        if state == "completed":
+            await _store_verdict(s)
         if state not in ledger.TERMINAL_STATES and moved.get("claimed_by") == s.worker:
             # A move to a live state keeps the lease (only a terminal write clears it): give it back,
             # or the row waits out the stale-claim requeue (STALE_LEASE_SECONDS) before its next step.
@@ -983,6 +1021,10 @@ async def _run_condition_unmet(s: _Step) -> Optional[str]:
     """None when the step may send (the setting does not name this rail: nothing is read; or the condition is met),
     else the cause, which also goes to agent_run_condition's WARNING line. Called right before a send, never on a
     read or a reconcile (see the module docstring)."""
+    if s.row.get("agenpaz_seller_id") is not None:
+        # The approved guest-card path checks the rail block at dispatch even if
+        # the legacy protocol gate is disabled. Publication cannot clear a block.
+        return await agent_run_condition.block_cause(RUN_CONDITION_RAIL, s.row["merchant_domain"])
     return await agent_run_condition.enforced_unmet_cause(
         RUN_CONDITION_RAIL, str(s.row.get("merchant_domain") or ""), agent_id=str(s.row.get("agent_id") or ""))
 
@@ -1001,7 +1043,24 @@ async def _seller_cause(s: _Step) -> Optional[str]:
     Called right before a send, beside the run condition, never on a read or a reconcile."""
     from services.seller_admission import exclusion_check as sx
 
-    if str(s.row.get("product_key") or "").startswith(live_link.PREFIX):
+    if s.row.get("agenpaz_seller_id") is not None:
+        # The purchase, never a current rollout flag, determines which checks are mandatory.
+        from services.payment_orchestration import agenpaz_eligibility as policy
+        from services.reap_agentic_purchase import PurchaseRefused
+
+        try:
+            host = s.row["merchant_domain"]
+            if s.row["currency"] != "USD" or not await policy.eligible(host, worker=True):
+                return SELLER_CHECK_UNAVAILABLE
+            if not str(s.row["product_key"]).startswith(live_link.LIVE_PREFIXES):
+                await policy.require_seller(host, s.row["agenpaz_seller_id"],
+                                            product_key=s.row["product_key"], worker=True)
+                return None
+        except PurchaseRefused as exc:
+            return SELLER_EXCLUDED if exc.reason == SELLER_EXCLUDED else SELLER_CHECK_UNAVAILABLE
+        except Exception:
+            return SELLER_CHECK_UNAVAILABLE
+    if str(s.row.get("product_key") or "").startswith(live_link.LIVE_PREFIXES):
         return await live_link.worker_seller_cause(s.row)
     if not sx.seller_exclusion_enabled():
         return None
@@ -1069,7 +1128,7 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
         return await _token_failed(s, "awaiting_authorization", seller)
     cause = await _run_condition_unmet(s)
     if cause is None:
-        return None
+        return await _guest_cart_budget(s)
     if cause == agent_run_condition.RECORD_UNREADABLE:
         logger.warning("a2a_rail_worker: run condition unreadable at the relay purchase=%s; held, nothing sent", s.id)
         await s.release(POLL_RETRY, RUN_CONDITION_UNREADABLE)
@@ -1077,10 +1136,32 @@ async def _run_condition_at_relay(s: _Step) -> Optional[str]:
     return await _token_failed(s, "awaiting_authorization", RUN_CONDITION_REFUSAL)
 
 
+#: Store requests one guest cart may make (guest_cart.resolve: the form's page, its cart action, a cart page, a
+#: checkout entry and the clean checkout read; the Shopify cart is one). Reserved whole, before anything is sent.
+GUEST_CART_REQUESTS = 6
+STORE_CHECK_RATE_LIMITED = "store_check_rate_limited"
+
+
+async def _guest_cart_budget(s: _Step) -> Optional[str]:
+    """Before a relay that will build a guest cart: reserve its store requests from the shared outbound budget. Over
+    budget, nothing is sent and the lease goes back (the next tick asks again), as for an unreadable seller check:
+    a refusal halfway through a cart could leave a merchant cart behind."""
+    if not guest_cart.required(s.row):
+        return None
+    from services.payment_orchestration import store_fetch_budget
+
+    try:
+        await store_fetch_budget.spend(str(s.row.get("merchant_domain") or ""), GUEST_CART_REQUESTS)
+    except store_fetch_budget.StoreCheckRateLimited:
+        logger.warning("a2a_rail_worker: store budget spent at the relay purchase=%s; held, nothing sent", s.id)
+        await s.release(POLL_RETRY, STORE_CHECK_RATE_LIMITED)
+        return STORE_CHECK_RATE_LIMITED
+    return None
+
+
 async def _record_challenge(s: _Step, status: str) -> None:
-    """Record the merchant's challenge of this rail's agent, for this purchase (only while the setting names the
-    rail). Never raises; a write that did not land is logged at ERROR for an operator to record by hand."""
-    if not rail_router.run_condition_enforced(RUN_CONDITION_RAIL):
+    """Record challenges for dynamic purchases even with the global run condition off."""
+    if s.row.get("agenpaz_seller_id") is None and not rail_router.run_condition_enforced(RUN_CONDITION_RAIL):
         return
     try:
         recorded = await agent_blocks.record_block(
@@ -2685,6 +2766,14 @@ async def _token_approved(s: _Step, *, resolves: Optional[str], relay: Any) -> s
         # The dial is on but the setup could not be built (checked again here: the contact may have gone).
         code = SHIPPING_MARKET_MISMATCH if _market_mismatch(s.row) else CHECKOUT_CONTACT_INCOMPLETE
         return await _token_failed(s, "awaiting_authorization", code, resolves=resolves)
+    if relay.refused == "cart_unavailable":
+        # A timeout can leave a merchant cart behind. Never expose a retry window.
+        if getattr(relay, "store_reason", None) is not None:
+            await _store_verdict(s, relay.store_reason)
+        moved = await ledger.transition_as_holder(
+            s.id, s.worker, from_states=["awaiting_authorization"], to_state="failed",
+            last_error_code="guest_cart_unavailable", resolves_write=resolves)
+        return await _settled(s, moved, "failed")
     if relay.refused is not None:
         # This purchase's ACTIVE token, in a shape the checkout card cannot be made from: nothing was sent.
         logger.warning("a2a_rail_worker: approved token not relayable purchase=%s reason=%s", s.id, relay.refused)
@@ -2771,11 +2860,55 @@ def setup_answer_refused(setup: Any, ceiling: Any, currency: Any) -> bool:
     return not cards or any(confirm_card_refused(card.data, ceiling) for card in cards)
 
 
+def _guest_card_ready(setup: Any, host: str) -> bool:
+    """The guest-only setup must return one actionable card for this merchant.
+
+    This binds the measured setup response before confirm. It does not imply
+    that the issuer or the merchant has accepted the payment.
+    """
+    cards = [c for c in setup.cards if getattr(c, "component", None) == "checkout.confirm"]
+    if len(cards) != 1 or "confirm" not in cards[0].action_ids():
+        return False
+    data = cards[0].data
+    if not isinstance(data, Mapping):
+        return False
+    merchant, brand, last = data.get("merchant"), data.get("cardBrand"), data.get("cardLast4")
+    return bool(isinstance(merchant, str) and merchant.lower().removeprefix("www.") == host
+                and isinstance(brand, str) and brand.strip() and isinstance(last, str)
+                and re.fullmatch(r"[0-9]{4}", last)
+                and not data.get("missing_required") and not data.get("errors")
+                and not data.get("login_required") and data.get("guest_checkout", True) is True
+                and data.get("card_available", True) is True)
+
+
+def _guest_card_store_reason(setup: Any, host: str) -> Optional[str]:
+    """Why `_guest_card_ready` failed, when the checkout's own card says the STORE refused: a sign-in, no guest
+    checkout, no card. Only a card naming THIS purchase's merchant (`host`) speaks for it: a card for another
+    merchant says nothing about ours, whatever it holds. Anything else (a missing brand or last4, missing fields,
+    errors) is not the store's verdict and returns None."""
+    cards = [c for c in getattr(setup, "cards", None) or [] if getattr(c, "component", None) == "checkout.confirm"]
+    data = cards[0].data if len(cards) == 1 else None
+    if not isinstance(data, Mapping):
+        return None
+    merchant = data.get("merchant")
+    if (not isinstance(merchant, str) or not isinstance(host, str)
+            or merchant.strip().lower().removeprefix("www.") != host.strip().lower().removeprefix("www.")):
+        return None
+    if data.get("login_required"):
+        return "login_required"
+    if data.get("guest_checkout", True) is False:
+        return "no_guest_checkout"
+    if data.get("card_available", True) is False:
+        return "card_not_accepted"
+    return None
+
+
 async def _checkout_confirm(s: _Step, setup: Any) -> str:
     """Submit the merchant's checkout, IN THE SETUP'S OWN STEP, after checking THIS step's setup answer (every
     card in it). A MONEY WRITE: recorded first, never resent on an answer from the provider."""
-    live = str(s.row.get("product_key") or "").startswith(live_link.PREFIX)
-    if live and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
+    recheck = (s.row.get("agenpaz_seller_id") is not None
+               or str(s.row.get("product_key") or "").startswith(live_link.LIVE_PREFIXES))
+    if recheck and (s.row.get("state") != "paying" or s.row.get("pending_write") or s.row.get("checkout_task_id")
                  or s.row.get("last_error_code") != CHECKOUT_CONFIRM_PENDING_CHECK):
         # Never re-enter a submitted or unresolved checkout. Recovery owns those rows.
         return "lost"
@@ -2785,7 +2918,15 @@ async def _checkout_confirm(s: _Step, setup: Any) -> str:
         # the relay scrubbed): never confirmed. Cancelled instead; nothing has been submitted yet.
         logger.error("a2a_rail_worker: confirm card amount not within the ceiling purchase=%s; cancelling", s.id)
         return await _cancel_checkout(s, CHECKOUT_CONFIRM_TOTAL_REFUSED)
-    if live and await _seller_cause(s) is not None:
+    if (str(s.row.get("product_key") or "").startswith(guest_cart.SESSION_PREFIX)
+            and (not s.row.get("agenpaz_seller_id") or getattr(setup, "guest_session_verified", False) is not True)):
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
+    if s.row.get("agenpaz_seller_id") is not None and not _guest_card_ready(setup, s.row["merchant_domain"]):
+        reason = _guest_card_store_reason(setup, s.row["merchant_domain"])
+        if reason is not None:
+            await _store_verdict(s, reason)
+        return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
+    if recheck and await _seller_cause(s) is not None:
         # A slow setup can outlive the pre-relay proof. At this point setup is resolved and
         # confirm has NOT been journaled or sent. Only a definite cancel may end the attempt.
         return await _cancel_checkout(s, CHECKOUT_LIVE_PROOF_REFUSED)
@@ -3229,6 +3370,9 @@ async def _checkout_result(s: _Step, card: Any) -> str:
         if status in _CHALLENGE_KINDS:
             # ADR-030 D11: the merchant challenged the rail's agent. Recorded before the purchase ends.
             await _record_challenge(s, status)
+        if status == "pay-disabled":
+            # The store's checkout would not take payment: its verdict, not ours.
+            await _store_verdict(s, "checkout_pay_disabled")
         return await _checkout_failed(s, f"checkout_{status.replace('-', '_')}")
     if status in _CHECKOUT_UNKNOWN:
         return await _checkout_hold(s, _CHECKOUT_UNKNOWN[status])
@@ -3416,6 +3560,8 @@ async def _quoting(s: _Step) -> str:
         # It waited for the buyer's card, and the choice is off now: it no longer waits, so the wait's deadline goes.
         s.row = await ledger.end_card_choice_wait_as_holder(s.id, s.worker) or s.row
     row = s.row
+    if guest_cart.required(row) and (_vic_on(s) or not a2a_rail.checkout_step_enabled() or not token_step_enabled()):
+        return await _token_failed(s, "quoting", "guest_cart_relay_required")
     if _vic_on(s) and not row.get("payment_token_id"):
         return await _start_vic_order(s)
     checkout_path = a2a_rail.checkout_step_enabled() and token_step_enabled()
@@ -3487,7 +3633,18 @@ _HOSTED_PRE_APPROVAL_STATES = frozenset({"opened", "needs_payment_method", "quot
 
 async def step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optional[Any] = None) -> str:
     """Take one step on a purchase this worker has claimed. Returns the outcome name. `vic` is the VIC
-    order client; the VIC order step runs only with it AND its dial on."""
+    order client; the VIC order step runs only with it AND its dial on. Every store request the step makes is
+    charged to the shared outbound budget as the worker's, for the purchase's agent (no I/O here)."""
+    from services.payment_orchestration import store_fetch_budget
+
+    scope = store_fetch_budget.enter(row.get("agent_id"), worker=True)
+    try:
+        return await _take_step(client, row, worker, vic=vic)
+    finally:
+        store_fetch_budget.leave(scope)
+
+
+async def _take_step(client: Any, row: Mapping[str, Any], worker: str, *, vic: Optional[Any] = None) -> str:
     s = _Step(client, row, worker, vic)
     # A hosted-consent purchase (native MCP over OAuth) has no upstream acceptance: its only acceptance is the AgenPas
     # page's, which the consent gate enforces. With the gate off, no PRE-approval step may start (no card bind, no

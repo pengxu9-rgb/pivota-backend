@@ -427,6 +427,7 @@ from routes.agent_internal_decision_slates import router as agent_internal_decis
 from routes.identity_request_judge import router as identity_request_judge_router
 import routes.agent_internal_commerce_purchases as agent_internal_commerce_purchases
 import routes.agent_product_selections as agent_product_selections
+import routes.agent_product_baskets as agent_product_baskets
 import routes.agent_internal_shop_pay_login as agent_internal_shop_pay_login
 import routes.agent_internal_shop_pay_checkout as agent_internal_shop_pay_checkout
 from routes.subject_resolve import router as subject_resolve_router
@@ -1547,6 +1548,7 @@ app.include_router(agent_internal_decision_slates_router)  # Gateway-served slat
 app.include_router(identity_request_judge_router)
 agent_internal_commerce_purchases.mount(app)  # AgenPas gateway purchase read, server to server (/agent/internal/commerce/purchases); registered only with AGENPAS_INTERNAL_READ_ENABLED on at startup
 agent_product_selections.mount(app)  # product selections (partner create + gateway page read/state); registered only with AGENT_PRODUCT_SELECTION_ENABLED on at startup
+agent_product_baskets.mount(app)  # baskets across stores (ADR-035 D7: partner create + gateway page read/state); registered only with AGENT_PRODUCT_BASKET_ENABLED on at startup
 agent_internal_shop_pay_login.mount(app)  # Shop Pay rail sign-in for the AgenPas gateway (ADR-036 D4); registered only with SHOP_PAY_LOGIN_ENABLED on at startup
 agent_internal_shop_pay_checkout.mount(app)  # Shop Pay rail review + Pay tap for the AgenPas gateway (ADR-036); registered only with SHOP_PAY_CHECKOUT_ROUTES_ENABLED on at startup
 app.include_router(agent_management_router)  # Agent management

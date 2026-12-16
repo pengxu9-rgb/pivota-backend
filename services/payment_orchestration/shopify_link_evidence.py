@@ -1,6 +1,6 @@
 """Unindexed Shopify selections. A read-only Storefront proof followed by purchase-scoped evidence.
 
-Installed shops use a private binding. Public reads only reach US Tier B stores with pinned DNS.
+Installed shops use a private binding. Public reads require US store admission and pinned DNS.
 Neither branch fetches the product page. Only an installed shop receives its own credential.
 Only a truly unseen item may take this path. A failed proof is a refusal, never a catalog fallback.
 """
@@ -22,7 +22,7 @@ from db.database import database
 from db.reap_agentic_ledger import amount_minor_or_none
 from services import pinned_fetch, reap_cart_link, tierb_cart_link_merchants
 from services.merchant_store_service import parse_api_credentials
-from services.payment_orchestration import a2a_markets, a2a_shipping_address
+from services.payment_orchestration import a2a_markets, a2a_shipping_address, agenpaz_eligibility
 from services.payment_orchestration.pinned_store_transport import _PinnedTransport
 from services.reap_agentic_purchase import PurchaseRefused
 from services.seller_admission import exclusion_check as sx
@@ -32,6 +32,8 @@ from services.text_normalization.display_text import clean_product_name
 
 
 PREFIX = "shopify_live:v1:"
+OTHER_PREFIX = "storefront_live:v1:"
+LIVE_PREFIXES = (PREFIX, OTHER_PREFIX)
 _SWITCH = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_ENABLED"
 _STORES = "AGENT_PURCHASE_LINK_LIVE_SHOPIFY_STORES"
 _PUBLIC_SWITCH = "AGENT_PURCHASE_LINK_PUBLIC_SHOPIFY_ENABLED"
@@ -70,6 +72,7 @@ _PUBLIC_QUERY = _QUERY_TEMPLATE.replace("$shopIdentity", "id name").replace("$in
 @dataclass(frozen=True)
 class PublicHost:
     merchant_domain: str
+    dynamic: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,10 +97,14 @@ class Selection:
     variant_title: Optional[str]
     observed_at: int
     started: float = field(repr=False)
+    platform: str = "shopify"
+    checkout_sku: Optional[str] = None
+    checkout_path: Optional[str] = None
 
     @property
     def product_key(self) -> str:
-        return f"{PREFIX}{self.store.store_id}:{self.product_id}"
+        prefix = PREFIX if self.platform == "shopify" else OTHER_PREFIX
+        return f"{prefix}{self.store.store_id}:{self.product_id}"
 
     @property
     def variant_key(self) -> str:
@@ -146,25 +153,27 @@ def configured_store(host: str, *, existing: bool = False) -> Optional[Store]:
     return next((s for s in _installations() or [] if s.merchant_domain == host), None)
 
 
-def _public_host(host: str, *, existing: bool = False) -> bool:
+def _public_host(host: str, *, existing: bool = False, dynamic: bool = False) -> bool:
     if not existing and os.getenv(_PUBLIC_SWITCH) != "1":
         return False
-    # Restrict egress to the same checked-in US domains we probe for cart eligibility.
+    # A dynamic grant requires separate checkout evidence before the first store read.
     # Never downgrade a configured installation to a credential-free read.
     try:
         bindings = _installations()
         if bindings is None or any(host in (b.merchant_domain, b.shop_domain) for b in bindings):
             return False
+        if dynamic:
+            return agenpaz_eligibility.safe_host(host)
         return any(m.domain == host and m.market == "US" for m in tierb_cart_link_merchants.load_merchants())
     except (ValueError, OSError):
         return False
 
 
-def link_source(host: str) -> Optional[Store | PublicHost]:
+def link_source(host: str, *, dynamic: bool = False) -> Optional[Store | PublicHost]:
     installed = configured_store(host)
     if installed is not None:
         return installed
-    return PublicHost(host) if _public_host(host) else None
+    return PublicHost(host, dynamic) if _public_host(host, dynamic=dynamic) else None
 
 
 async def _store_token(store: Store) -> str:
@@ -193,14 +202,15 @@ async def _store_token(store: Store) -> str:
     return token
 
 
-async def _known(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None) -> bool:
+async def _known(store: Store | PublicHost, handle: str, variant: str, product_id: Optional[str] = None,
+                 *, path: Optional[str] = None) -> bool:
     """Tombstones, incomplete seeds, foreign catalog owners and conflicting IDs all count as known.
 
     This check only disqualifies the new path. Existing listings still have to pass every original
     resolver, availability, seller and offer check. Recheck after the remote read with both native IDs.
     """
     params = {"host": store.merchant_domain, "www": "www." + store.merchant_domain,
-              "path": "%/products/" + handle + "%", "vid": variant}
+              "path": "%" + (path or "/products/" + handle) + "%", "vid": variant}
     if await database.fetch_one(
         """SELECT 1 FROM external_product_seeds
             WHERE lower(trim(domain)) IN (:host, :www) AND
@@ -223,20 +233,39 @@ async def _known(store: Store | PublicHost, handle: str, variant: str, product_i
     ))
 
 
+class StorefrontApiAbsent(PurchaseRefused):
+    """The host has a /products/ page but no Shopify API. Never raised on a variant refusal."""
+
+
 async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> tuple[dict, int]:
-    """One bounded read. A public host never receives a credential, cookie or buyer details."""
+    """One bounded read (2.25 s). A public host never receives a credential, cookie or buyer details. A cold store
+    read is one request from the shared outbound budget (an installed store's API is not), charged BEFORE the read's
+    timeout: a slow budget is a 429 retry, never this read's failure."""
+    if isinstance(store, PublicHost):
+        host = store.merchant_domain
+        if token is not None or not _public_host(host, existing=True, dynamic=store.dynamic):
+            raise PurchaseRefused("row_variant_unverified")
+        from services.payment_orchestration import store_fetch_budget
+
+        return await store_fetch_budget.metered(host, lambda answered: _post(store, None, gid, answered), 2.25)
+    if not token:
+        raise PurchaseRefused("row_variant_unverified")
+    return await asyncio.wait_for(_post(store, token, gid, lambda: None), timeout=2.25)
+
+
+async def _post(store: Store | PublicHost, token: Optional[str], gid: str, answered) -> tuple[dict, int]:
     headers = {"Cache-Control": "no-cache"}
     if isinstance(store, PublicHost):
         host = store.merchant_domain
-        if token is not None or not _public_host(host, existing=True):
-            raise PurchaseRefused("row_variant_unverified")
         addresses = await pinned_fetch.resolve_public_addresses(host)
+        if store.dynamic:
+            refused = pinned_fetch.refused_lb_ip_digests()
+            if refused:
+                await asyncio.to_thread(pinned_fetch._check_digests, addresses, refused)
         transport = _PinnedTransport({host: addresses})
         headers.update({"User-Agent": "PivotaAgent/1.0", "Accept-Encoding": "identity"})
         query = _PUBLIC_QUERY
     else:
-        if not token:
-            raise PurchaseRefused("row_variant_unverified")
         host = store.shop_domain
         transport = None
         headers["X-Shopify-Storefront-Access-Token"] = token
@@ -246,6 +275,10 @@ async def _fetch(store: Store | PublicHost, token: Optional[str], gid: str) -> t
         async with client.stream(
             "POST", url, headers=headers, json={"query": query, "variables": {"id": gid}},
         ) as reply:
+            answered()
+            if (isinstance(store, PublicHost) and store.dynamic and reply.status_code == 404
+                    and "X-Shopify-API-Version" not in reply.headers):
+                raise StorefrontApiAbsent("row_variant_unverified")
             if (reply.status_code != 200 or reply.headers.get("X-Shopify-API-Version") != _VERSION
                     or reply.headers.get("Age", "0") != "0"
                     or (isinstance(store, PublicHost) and
@@ -329,9 +362,7 @@ async def _fresh_proof(store: Store, handle: str, variant: str, quantity: int, *
         raise PurchaseRefused("not_available_on_this_rail")
     token = await _store_token(store)
     started = time.monotonic()
-    data, observed = await asyncio.wait_for(
-        _fetch(store, token, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
-    )
+    data, observed = await _fetch(store, token, "gid://shopify/ProductVariant/" + variant)
     selection = _parse(data, observed, started, store, handle, variant, quantity)
     if (await _known(store, handle, variant, selection.product_id)
             or configured_store(store.merchant_domain, existing=existing) != store
@@ -346,13 +377,11 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     from services.seller_identity import resolve_seed_seller_identity
 
     host = source.merchant_domain
-    if (not _public_host(host, existing=existing) or not _HANDLE.fullmatch(handle)
+    if (not _public_host(host, existing=existing, dynamic=source.dynamic) or not _HANDLE.fullmatch(handle)
             or not _VARIANT.fullmatch(variant) or type(quantity) is not int or quantity != 1):
         raise PurchaseRefused("row_variant_unverified")
     started = time.monotonic()
-    data, observed = await asyncio.wait_for(
-        _fetch(source, None, "gid://shopify/ProductVariant/" + variant), timeout=2.25,
-    )
+    data, observed = await _fetch(source, None, "gid://shopify/ProductVariant/" + variant)
     shop = data["shop"]
     shop_id = re.fullmatch(r"gid://shopify/Shop/([1-9][0-9]{0,19})", shop["id"])
     name = shop["name"]
@@ -364,8 +393,10 @@ async def _public_proof(source: PublicHost, handle: str, variant: str, quantity:
     seller = resolve_seed_seller_identity(brand=name, domain=host)["merchant_id"]
     store = Store(host, host, _PUBLIC_ID + shop_id[1], seller)
     selection = _parse(data, observed, started, store, handle, variant, quantity)
+    if source.dynamic:
+        await agenpaz_eligibility.require_seller(host, seller, brand=selection.brand, worker=existing)
     if (await _known(store, handle, variant, selection.product_id)
-            or not _public_host(host, existing=existing)):
+            or not _public_host(host, existing=existing, dynamic=source.dynamic)):
         raise PurchaseRefused("row_variant_unverified")
     await sx.require_seller_not_excluded(
         domain=host, merchant_id=seller, brand=name, market="US",
@@ -454,6 +485,22 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
         if not -3 <= created.timestamp() - evidence["observed_at"] <= _FRESH_SECONDS + 1:
             return "seller_check_unavailable"
         host = row["merchant_domain"]
+        if row["product_key"].startswith(OTHER_PREFIX):
+            from services.payment_orchestration import storefront_links
+            if (row.get("agenpaz_seller_id") != evidence["merchant_id"] or evidence["shop_domain"] != host
+                    or not a2a_markets.address_matches_currency(
+                        a2a_shipping_address._address(row["shipping_address"]), "USD")):
+                return "seller_check_unavailable"
+            fresh = await storefront_links.select(host, "https://" + host + evidence["handle"],
+                                                  evidence["variant_id"], row["quantity"], existing=True,
+                                                  original_platform=evidence["store_id"].split(".", 1)[0])
+            if (fresh.product_key != row["product_key"] or fresh.store.store_id != evidence["store_id"]
+                    or fresh.store.merchant_id != evidence["merchant_id"] or fresh.brand != evidence["vendor"]
+                    or fresh.product_id != evidence["product_id"] or fresh.unit_minor != row["our_price_minor"]
+                    or not row["checkout_url"]
+                    or storefront_links.checkout_url(fresh, evidence["click_id"]) != row["checkout_url"]):
+                return "seller_check_unavailable"
+            return None
         cart = row["checkout_url"]
         if (not cart or reap_cart_link.validate_cart_link(
                 cart, click_id=evidence["click_id"], shop_domain=host, market="US") != cart
@@ -464,8 +511,11 @@ async def worker_seller_cause(row: Mapping[str, Any]) -> Optional[str]:
             return "seller_check_unavailable"
         store = Store(host, evidence["shop_domain"], evidence["store_id"], evidence["merchant_id"])
         if store.store_id.startswith(_PUBLIC_ID):
-            fresh = await _public_proof(PublicHost(host), evidence["handle"], evidence["variant_id"],
-                                        row["quantity"], existing=True)
+            dynamic = row.get("agenpaz_seller_id") is not None
+            if dynamic and row["agenpaz_seller_id"] != store.merchant_id:
+                return "seller_check_unavailable"
+            fresh = await _public_proof(PublicHost(host, dynamic), evidence["handle"],
+                                        evidence["variant_id"], row["quantity"], existing=True)
             if fresh.store != store:
                 return "seller_check_unavailable"
         else:

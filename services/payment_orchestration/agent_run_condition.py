@@ -1,6 +1,7 @@
 """ADR-030 D11's run condition for a payment partner's checkout agent, read on the create path.
 
-A partner's checkout agent may run on a merchant only while BOTH hold:
+Approved AgenPaz guest-card links use block_cause independently of publication.
+Legacy callers of unmet_cause still require BOTH records:
 
   * the merchant publishes an agentic checkout protocol: a fresh stored fact, and no negative since
     (db/merchant_agent_checkout_facts.run_condition_answer, migration 294);
@@ -60,31 +61,33 @@ OPEN_BLOCK = "open_block"
 RECORD_UNREADABLE = "record_unreadable"
 
 
-async def unmet_cause(rail: str, merchant_host: str) -> Optional[str]:
-    """None when this rail's agent may run on this merchant, else the cause. Reads both records
-    whatever the flag says (the callers check `rail_router.run_condition_enforced` first). Never raises.
-
-    The fact first: it is the broader condition (no protocol means no partner may run), and a
-    merchant with a definite no there is refused without asking about challenges. A fact that
-    cannot be read is not a no: the block record is read too, and its definite no wins."""
-    reader = "checkout_fact"
+async def block_cause(rail: str, merchant_host: str) -> Optional[str]:
+    """Every approved guest checkout checks this even when protocol enforcement is off."""
     try:
-        fact = await checkout_facts.run_condition_answer(merchant_host)
-        if fact is False:
-            return NO_CHECKOUT_FACT
-        reader = "merchant_block"
         clear = await agent_blocks.clear_answer(rail, merchant_host)
-    except Exception as exc:  # noqa: BLE001 - both readers never raise; this is the backstop
-        # A reader that broke its promise: named, since the worker's relay now waits this out (to the page's
-        # deadline) instead of failing the purchase.
-        logger.warning("agent_run_condition: read failed rail=%s reader=%s error_type=%s",
-                       rail, reader, type(exc).__name__)
+    except Exception as exc:
+        logger.warning("agent_run_condition: read failed rail=%s reader=merchant_block error_type=%s",
+                       rail, type(exc).__name__)
         return RECORD_UNREADABLE
     if clear is False:
         return OPEN_BLOCK
-    if fact is not True or clear is not True:
+    return None if clear is True else RECORD_UNREADABLE
+
+
+async def unmet_cause(rail: str, merchant_host: str) -> Optional[str]:
+    """Legacy protocol gate. A definite negative takes precedence over an unreadable record."""
+    try:
+        fact = await checkout_facts.run_condition_answer(merchant_host)
+    except Exception as exc:
+        logger.warning("agent_run_condition: read failed rail=%s reader=checkout_fact error_type=%s",
+                       rail, type(exc).__name__)
         return RECORD_UNREADABLE
-    return None
+    if fact is False:
+        return NO_CHECKOUT_FACT
+    block = await block_cause(rail, merchant_host)
+    if block is not None:
+        return block
+    return None if fact is True else RECORD_UNREADABLE
 
 
 async def enforced_unmet_cause(rail: str, merchant_host: str, *, agent_id: str) -> Optional[str]:
