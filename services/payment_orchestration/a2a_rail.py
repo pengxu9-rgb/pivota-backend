@@ -117,8 +117,11 @@ ALLOWED_HOST_SHA256: FrozenSet[str] = frozenset({
 TOKEN_CURRENCIES: FrozenSet[str] = frozenset({"USD"})
 #: The currencies the rail's `token-setup` was measured to honour as a `currency` field, on the rail's sandbox:
 #: with `"currency": "CAD"` the approval page showed the amount in CAD, `amount_cents` read as CAD cents; without
-#: the field the same request was not in CAD (measured 2026-12-15). The worker sends the field for these, and
-#: mints nothing for another non-USD currency until it is measured the same way. USD sends no field (as before).
+#: the field the same request was not in CAD (measured 2026-12-15). Through the card picker too: the token-setup's
+#: currency survives the picker (12.38 CAD), and the picker's select ignores its own `currency` field (12.37 USD
+#: when only the select named CAD; sandbox, measured 2026-12-15). So the token-setup's field is the one that counts.
+#: The worker sends the field for these, and mints nothing for another non-USD currency until it is measured the
+#: same way. USD sends no field (as before).
 TOKEN_CURRENCY_FIELD: FrozenSet[str] = frozenset({"CAD"})
 AGENT_ID = "base-orchestrator"
 MESSAGE_PATH = f"/a2a/agents/{AGENT_ID}/v1/message:send"
