@@ -1032,6 +1032,9 @@ HOLD_REASONS = {
     "aurora_travel_context_kb": "where a shopper is going is the primary key",
     "a2a_rail_held_wait_close_audit": "append-only by trigger",
     "a2a_rail_manual_resolution_audit": "append-only by trigger",
+    "agent_product_basket_proofs": "the buyer's passkey proof behind each store's limit; clearing it could place without one",
+    "agent_product_basket_stores": "each store's open key replays its one purchase; clearing it could open a second",
+    "agent_product_baskets": "the buyer's one approval of every store's limit; clearing it could place without one",
     "agent_product_selections": "the open key replays the buyer's one purchase; clearing it could open a second",
     "agent_purchase_consents": "insert-only record of what the buyer accepted",
     "buyer_review_idempotency_keys": "a request-key store: the key is what stops a second one",
@@ -1748,6 +1751,9 @@ agent_policies: agent_id max_requests_per_minute max_error_rate status created_a
 agent_product_events: id created_at agent_id session_id=f event_type endpoint query=x merchant_id platform platform_product_id ranking_score position quality_content_score quality_model_readiness
 agent_product_metrics_daily: id date merchant_id platform platform_product_id impressions clicks purchases ctr cvr last_event_at created_at updated_at
 agent_protocols: id agent_id protocol_name version status last_verified_at created_at updated_at last_tested_at protocol_config test_result
+agent_product_basket_proofs: basket_id!f created_at kind limit_minor presence_ref!f store_no
+agent_product_basket_stores: asked_minor basket_id!f idempotency_key!f limit_approved_at limit_minor limit_presence_ref!f merchant_domain purchase_id!f reason state store_no updated_at version
+agent_product_baskets: agent_id agent_user_ref_hash!f approval_expires_at approved_at basket_id!f client_reference!x consent_version created_at data!x display_hash!f expires_at gateway_user_ref!f line_set_digest!f phase store_count total_limit_minor updated_at version
 agent_product_selections: agent_id agent_user_ref_hash!f approved_at approved_unit_minor approved_variant_id client_reference!x created_at data!x display_hash!f expires_at gateway_user_ref!f idempotency_key!f merchant_domain offer_expires_at phase product_url!l purchase_id!f selection_id!f suggested_variant_id updated_at version
 agent_purchase_consents: id purchase_id rail rail_purchase_id!f agent_id step approval_epoch terms_version privacy_version terms_url privacy_url evidence rail_buyer_ref!f offer_issued_at accepted_at
 agent_purchase_events: event_id purchase_id agent_id rail rail_state unified_state event_type payload=x status attempts claimed_by claimed_at delivery_id delivery_status skip_reason created_at handed_over_at checked_at
