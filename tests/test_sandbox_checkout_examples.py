@@ -105,3 +105,60 @@ async def test_skip_refused_then_return_two_inside_read_only_snapshot(monkeypatc
     assert await examples._examples(SimpleNamespace(allowed_merchants=None)) == [{"number": 2}, {"number": 3}]
     assert log[0] == "begin" and log[1].endswith("READ ONLY")
     assert log[3:] == [0, 1, 2, 3, "end"]
+
+
+# ── the store page handed out for the product-URL lane ─────────────────────────────────────────
+
+SHOP = "shop.example"
+
+
+@pytest.mark.parametrize("row,page", [
+    ({"destination_url": f"https://{SHOP}/products/lip-ink"}, f"https://{SHOP}/products/lip-ink"),
+    ({"canonical_url": f"https://www.{SHOP}/products/lip-ink/", "destination_url": f"https://{SHOP}/products/x"},
+     f"https://www.{SHOP}/products/lip-ink"),
+    ({"canonical_url": "", "destination_url": f"https://{SHOP}/products/lip-ink?variant=1#reviews"},
+     f"https://{SHOP}/products/lip-ink"),
+    ({"canonical_url": f"HTTPS://{SHOP.upper()}:443/products/Lip-Ink"}, f"https://{SHOP}/products/Lip-Ink"),
+    ({"canonical_url": f" https://{SHOP}/products/lip_ink-2 "}, f"https://{SHOP}/products/lip_ink-2"),
+    ({"canonical_url": f"https://{SHOP}/products/-x"}, f"https://{SHOP}/products/-x"),
+])
+def test_store_page_is_the_seed_page_without_query_or_fragment(row, page):
+    assert examples._store_page(row, SHOP) == page
+
+
+@pytest.mark.parametrize("url", [
+    None, "", f"http://{SHOP}/products/lip-ink", f"ftp://{SHOP}/products/lip-ink",
+    f"https://{SHOP}:8443/products/lip-ink", f"https://{SHOP}:bad/products/lip-ink",
+    "https://buyer:pw" + chr(64) + f"{SHOP}/products/lip-ink", "https://buyer" + chr(64) + f"{SHOP}/products/lip-ink",
+    f"https://uk.{SHOP}/products/lip-ink", f"https://{SHOP}.evil.example/products/lip-ink",
+    f"https://www.www.{SHOP}/products/lip-ink", f"https://{SHOP}./products/lip-ink", "https://203.0.113.7/products/x",
+    f"https://{SHOP}/", f"https://{SHOP}/products/", f"https://{SHOP}/products/a/b",
+    f"https://{SHOP}/collections/all/products/lip-ink", f"https://{SHOP}/en-us/products/lip-ink",
+    f"https://{SHOP}/products/lip ink", f"https://{SHOP}/products/lip-inké", f"https://{SHOP}/products/caf%C3%A9",
+    f"https://{SHOP}/products/lip.ink", f"https://{SHOP}/products/lip~ink", f"https://{SHOP}/products/" + "a" * 256,
+])
+def test_store_page_refuses_every_other_shape(url):
+    assert examples._store_page({"canonical_url": url}, SHOP) is None
+
+
+async def test_store_page_fields_only_when_the_lane_resolves_this_product(monkeypatch):
+    seen = []
+
+    async def resolves(*, normalized_url, market_country):
+        seen.append((normalized_url, market_country))
+        return answer
+
+    monkeypatch.setattr(examples.merchant_item, "resolve_product_key", resolves)
+    row = {"destination_url": f"https://www.{SHOP}/products/Lip-Ink/"}
+    answer = "prod::this"
+    assert await examples._store_page_fields(row, merchant_domain=SHOP, product_key="prod::this", variant_id="7") == {
+        "merchant_domain": SHOP, "product_url": f"https://www.{SHOP}/products/Lip-Ink"}
+    assert seen == [(f"{SHOP}/products/lip-ink", "US")]
+    answer = "prod::another"
+    assert await examples._store_page_fields(row, merchant_domain=SHOP, product_key="prod::this", variant_id="7") == {}
+
+    async def refuses(**kwargs):
+        raise examples.rail.PurchaseRefused("product_ambiguous")
+
+    monkeypatch.setattr(examples.merchant_item, "resolve_product_key", refuses)
+    assert await examples._store_page_fields(row, merchant_domain=SHOP, product_key="prod::this", variant_id="7") == {}

@@ -10,6 +10,8 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Mapping, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -20,6 +22,7 @@ from db import agent_purchase_ledger, merchant_purchasability, tierb_cart_link_e
 from db.database import IS_POSTGRES, database
 from routes import agent_commerce_reap as cart
 from routes.agent_auth import AgentContext, agent_api_key_format_ok, get_agent_context, has_no_merchant_scope
+from services import merchant_item_resolver as merchant_item
 from services import reap_agentic_purchase as rail
 from services.payment_orchestration import router as routing
 from services.shopify_variant_identity import CART_PROOF_MAX_AGE
@@ -34,7 +37,7 @@ router = APIRouter(prefix="/agent/v2/commerce/purchases", include_in_schema=Fals
 _CANDIDATES_SQL = """
     SELECT p.product_key, p.pivota_signature_id, p.merchant_id, p.source_domain,
            proof->>'variant_id' AS variant_id, proof->>'price_minor' AS price_minor,
-           proof->>'checked_at' AS observed
+           proof->>'checked_at' AS observed, e.canonical_url, e.destination_url
       FROM tierb_cart_link_eligibility t
       JOIN catalog_products p ON p.source_domain = t.shop_domain
       JOIN external_product_seeds e ON e.id = p.source_ref AND e.attached_product_key = p.product_key
@@ -78,6 +81,61 @@ def _sandbox_key(request: Request) -> None:
         raise HTTPException(401)
 
 
+#: The one page shape handed out as `product_url`: a single `/products/<handle>` path whose handle is
+#: letters, digits, `-` and `_`, the shape the gateway's `prepare_purchase` accepts (mcp-server/src/
+#: purchaseLink.js). Locale-prefixed, collection-nested or encoded pages are left out, not rewritten.
+_STORE_PAGE_PATH = re.compile(r"/products/[A-Za-z0-9_-]{1,255}")
+
+
+def _store_page(row: Mapping[str, Any], merchant_domain: str) -> Optional[str]:
+    """The store's own product page for this row, as `https://<host>/products/<handle>`, or None.
+
+    It is the seed's page as the URL lane reads it (`canonical_url`, else `destination_url`), never a
+    page made up from a handle. Its query, fragment and trailing slash are dropped: the lane ignores
+    them (`merchant_item_resolver._normalized`), and a stored `?variant=` could name another variant.
+    Only https on the default port, no credentials, the host `merchant_domain` or `www.` plus it.
+    """
+    stored = row.get("canonical_url") or row.get("destination_url")
+    text = str(stored or "").strip(" ")
+    if not text or len(text) > merchant_item.MAX_PRODUCT_URL_CHARS:
+        return None
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname or ""
+    path = parts.path.rstrip("/")
+    if (parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None
+            or port not in (None, 443) or host not in (merchant_domain, "www." + merchant_domain)
+            or not _STORE_PAGE_PATH.fullmatch(path)):
+        return None
+    return f"https://{host}{path}"
+
+
+async def _store_page_fields(row: Mapping[str, Any], *, merchant_domain: str, product_key: str,
+                             variant_id: str) -> Dict[str, str]:
+    """`merchant_domain` and `product_url` for the product-URL lane, or nothing.
+
+    Handed out only when the lane itself maps them back to this example's product: the same
+    normalisation, variant rule and seed read `prepare_purchase` runs, inside this read-only
+    snapshot. No page, another page shape, or a refusal (no seed, or one URL naming two records)
+    leaves both fields off; the example itself stays.
+    """
+    page = _store_page(row, merchant_domain)
+    if page is None:
+        return {}
+    try:
+        normalized = merchant_item.normalize_product_url(page, merchant_domain)
+        merchant_item.check_url_variant(page, variant_id)
+        resolved = await merchant_item.resolve_product_key(normalized_url=normalized, market_country="US")
+    except rail.PurchaseRefused:
+        return {}
+    if resolved != product_key:
+        return {}
+    return {"merchant_domain": merchant_domain, "product_url": page}
+
+
 async def _example(row, context):
     seller = row["merchant_id"]
     if not context.can_access_merchant(seller):
@@ -118,6 +176,11 @@ async def _example(row, context):
     for key, field in (("title", "product_name"), ("variant_title", "variant_title")):
         if facts.get(field):
             example[key] = facts[field]
+    # The lane lowercases and folds the merchant_domain it is sent. Only a host that is already its own
+    # key is handed out, so prepare_purchase runs the very checks this example just passed.
+    if host == domain:
+        page = {"canonical_url": row["canonical_url"], "destination_url": row["destination_url"]}
+        example.update(await _store_page_fields(page, merchant_domain=host, product_key=product, variant_id=variant))
     return example
 
 
