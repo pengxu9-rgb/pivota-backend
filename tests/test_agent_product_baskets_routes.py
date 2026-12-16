@@ -666,3 +666,109 @@ async def test_a_refused_start_names_its_reason(gates, isolated_db):
     stale = await _call(_app(), "POST", f"{INTERNAL}/{basket['basket_id']}/presence",
                         _terms_body(basket, terms, limits={"1": 1}), page())
     assert (stale.status_code, stale.json()) == (409, {"error": "basket_changed"})
+
+
+# ── the per-store check ──────────────────────────────────────────────────────────────────────────────────────
+
+PRICES = {"101": 1600, "201": 1400, "301": 500, "302": 650}
+
+
+@pytest.fixture
+def priced(gates, monkeypatch):
+    """The selection quote's own preview, stubbed: a price per variant; a refusal or the dark answer per variant."""
+    from fastapi.responses import JSONResponse
+
+    seen = SimpleNamespace(calls=[], refusals={})
+
+    async def agent_context(agent_id, request):
+        if agent_id != AGENT:
+            raise selection_routes._Answer(selection_routes._error(404, "not_available"))
+        return SimpleNamespace(agent_id=agent_id)
+
+    async def prepare(context, req):
+        seen.calls.append((req.merchant_domain, req.product_url, req.variant_id, req.quantity))
+        refusal = seen.refusals.get(req.variant_id)
+        if refusal == "dark":
+            return JSONResponse({"error": "not_available"}, status_code=404)
+        if refusal:
+            raise reap_svc.PurchaseRefused(refusal)
+        return JSONResponse({"selection": {"variant_id": req.variant_id, "unit_price_minor": PRICES[req.variant_id],
+                                           "currency": "USD", "product_name": "Item", "variant_title": "Default"}})
+
+    monkeypatch.setattr(selection_routes, "_agent_context", agent_context)
+    monkeypatch.setattr(door, "_prepare_link_selection", prepare)
+    monkeypatch.delenv("A2A_RAIL_CHECKOUT_CEILING_MAX_MINOR", raising=False)
+    monkeypatch.delenv("A2A_RAIL_CHECKOUT_TAX_ALLOWANCE_BPS", raising=False)
+    monkeypatch.delenv("A2A_RAIL_CHECKOUT_SHIPPING_ALLOWANCE_MINOR", raising=False)
+    return seen
+
+
+async def check(basket_id, body, agent=AGENT):
+    return await _call(_app(), "POST", f"{INTERNAL}/{basket_id}/check", body, page(agent))
+
+
+async def test_checking_every_store_makes_the_basket_ready_with_the_checkouts_own_limits(gates, priced, isolated_db):
+    view = (await create()).json()
+    one = await check(view["basket_id"], {"version": 1, "store_no": 1, "variants": {"1": "101"}})
+    assert one.status_code == 200, one.text
+    assert one.json()["phase"] == "choosing", "one store of two checked"
+    first = one.json()["checks"]["1"]
+    # $16 + 15% tax allowance ($2.40) + one $10 shipping allowance
+    assert (first["limit_minor"], first["parts"]) == (2840, {"items_minor": 1600, "tax_allowance_minor": 240,
+                                                              "shipping_allowance_minor": 1000})
+    assert first["checked_until"] == 1_000 + route.QUOTE_TTL_SECONDS
+    two = await check(view["basket_id"], {"version": 2, "store_no": 2, "variants": {"2": "201", "3": "302"}})
+    after = two.json()
+    assert after["phase"] == "ready" and after["version"] == 3
+    # $14 + 2 x $6.50 = $27; tax $4.05; ONE shipping allowance for the store
+    assert after["checks"]["2"]["limit_minor"] == 2700 + 405 + 1000
+    assert after["terms"]["limits"] == {"1": 2840, "2": 4105} and after["terms"]["total_limit_minor"] == 6945
+    assert priced.calls[-1] == ("shop.example", BALM, "302", 2), "each line at its own quantity"
+    ready = {"basket_id": view["basket_id"], "version": 3}
+    approved = await approve(view["basket_id"], await _confirmed_body(gates, ready, after["terms"]))
+    assert approved.status_code == 200 and approved.json()["approval"]["total_limit_minor"] == 6945
+
+
+async def test_a_refused_line_is_named_and_changes_nothing(priced, isolated_db):
+    view = (await create()).json()
+    priced.refusals = {"302": "variant_out_of_stock"}
+    refused = await check(view["basket_id"], {"version": 1, "store_no": 2, "variants": {"2": "201", "3": "302"}})
+    assert (refused.status_code, refused.json()) == (409, {"error": "variant_out_of_stock", "line_no": 3})
+    priced.refusals = {"201": "dark"}
+    dark = await check(view["basket_id"], {"version": 1, "store_no": 2, "variants": {"2": "201", "3": "301"}})
+    assert (dark.status_code, dark.json()) == (409, {"error": "not_available", "line_no": 2})
+    unchanged = await ledger.read(basket_id=view["basket_id"], agent_id=AGENT)
+    assert unchanged["version"] == 1 and "checks" not in unchanged["data"]
+
+
+async def test_a_check_needs_the_current_version_a_pending_store_and_every_line(priced, isolated_db):
+    view = (await create()).json()
+    for body, expected in (
+        ({"version": 2, "store_no": 1, "variants": {"1": "101"}}, (409, "basket_stale")),
+        ({"version": 1, "store_no": 2, "variants": {"2": "201"}}, (400, "invalid_basket_state")),
+        ({"version": 1, "store_no": 2, "variants": {"2": "201", "3": "301", "1": "101"}}, (400, "invalid_basket_state")),
+        ({"version": 1, "store_no": 3, "variants": {}}, (400, "invalid_basket_state")),
+        ({"version": 1, "store_no": 1, "variants": {"1": 101}}, (400, "invalid_basket_state")),
+        ({"version": 1, "store_no": 1}, (400, "invalid_basket_state")),
+    ):
+        response = await check(view["basket_id"], body)
+        assert (response.status_code, response.json()["error"]) == expected, body
+    await state(view["basket_id"], {"version": 1, "action": "remove_store", "store_no": 2})
+    skipped = await check(view["basket_id"], {"version": 2, "store_no": 2, "variants": {"2": "201", "3": "301"}})
+    assert (skipped.status_code, skipped.json()) == (409, {"error": "basket_stale"})
+    alone = await check(view["basket_id"], {"version": 2, "store_no": 1, "variants": {"1": "101"}})
+    assert alone.json()["phase"] == "ready", "the only store left is checked"
+    assert (await check(view["basket_id"], {"version": 3, "store_no": 1, "variants": {"1": "101"}},
+                        agent="agent_other")).status_code == 404
+
+
+async def test_a_lane_closed_since_the_create_answers_not_available(priced, isolated_db, monkeypatch):
+    view = (await create()).json()
+
+    async def closed(agent_id, request):
+        raise selection_routes._Answer(selection_routes._error(404, "not_available"))
+
+    monkeypatch.setattr(selection_routes, "_agent_context", closed)
+    response = await check(view["basket_id"], {"version": 1, "store_no": 1, "variants": {"1": "101"}})
+    assert (response.status_code, response.json()) == (404, {"error": "not_available"})
+    assert priced.calls == []
